@@ -32,6 +32,7 @@ pub enum ForwardError {
 }
 
 pub struct Outbound {
+    pub method: http::Method,
     pub uri: Uri,
     pub headers: HeaderMap,
     pub body: Bytes,
@@ -78,7 +79,7 @@ impl Relay {
 
 pub async fn forward(client: &UpstreamClient, outbound: Outbound) -> Result<Relay, ForwardError> {
     let mut builder = http::Request::builder()
-        .method(http::Method::POST)
+        .method(outbound.method)
         .uri(outbound.uri);
 
     if let Some(headers) = builder.headers_mut() {

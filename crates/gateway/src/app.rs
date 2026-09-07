@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, FromRef, State};
+use axum::extract::{DefaultBodyLimit, FromRef, OriginalUri, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
-use http::{HeaderMap, StatusCode};
+use http::{HeaderMap, Method, StatusCode};
 use tokio::sync::mpsc::UnboundedSender;
 use tuneloop_core::config::Protocol;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .route("/v1/models", get(models))
+        .fallback(catch_all)
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
         // that routinely, so this would fail on roughly request one.
         .layer(DefaultBodyLimit::disable())
@@ -86,28 +87,67 @@ async fn models(State(state): State<AppState>, _key: ApiKey) -> Response {
 async fn messages(
     State(state): State<AppState>,
     key: ApiKey,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(state, key, headers, body, "/v1/messages").await
+    proxy(state, key, Method::POST, &uri, headers, body).await
 }
 
 /// Claude Code calls this internally and degrades without it.
 async fn count_tokens(
     State(state): State<AppState>,
     key: ApiKey,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(state, key, headers, body, "/v1/messages/count_tokens").await
+    proxy(state, key, Method::POST, &uri, headers, body).await
+}
+
+/// Anything we did not name explicitly.
+///
+/// Forwarding rather than 404ing is deliberate. We do not actually know every
+/// endpoint each harness calls — Claude Code posts telemetry to
+/// `/api/event_logging/batch`, for one — and a gateway that 404s an unknown
+/// route degrades the client in ways that are hard to attribute. Recording
+/// what arrives here is also how we find out what to support next.
+async fn catch_all(
+    State(state): State<AppState>,
+    key: ApiKey,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    tracing::info!(
+        %method,
+        path = uri.path(),
+        key = %key.prefix,
+        "unmatched route"
+    );
+
+    let resolved = match state.registry.default_for(Protocol::Anthropic) {
+        Ok(resolved) => resolved,
+        Err(error) => return not_found(&error.to_string()),
+    };
+    if !resolved.upstream.relays_verbatim() {
+        return not_implemented(&format!(
+            "unmatched route `{}` resolves to the {} upstream, which this build cannot forward",
+            uri.path(),
+            resolved.upstream
+        ));
+    }
+    relay(&state, &resolved, &key, method, &uri, headers, body).await
 }
 
 async fn proxy(
     state: AppState,
     key: ApiKey,
+    method: Method,
+    uri: &http::Uri,
     headers: HeaderMap,
     body: Bytes,
-    path: &str,
 ) -> Response {
     let Some(model) = requested_model(&body) else {
         return bad_request("request body is not a JSON object with a top-level `model` string");
@@ -128,23 +168,33 @@ async fn proxy(
         ));
     }
 
-    relay(&state, &resolved, &key, headers, body, path).await
+    relay(&state, &resolved, &key, method, uri, headers, body).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay(
     state: &AppState,
     resolved: &Resolved,
     key: &ApiKey,
+    method: Method,
+    inbound_uri: &http::Uri,
     inbound_headers: HeaderMap,
     body: Bytes,
-    path: &str,
 ) -> Response {
-    let uri = match Outbound::uri_for(&resolved.base_url, path) {
+    // The whole path *and query* the client sent, not a route constant: a
+    // dropped query string is invisible until an upstream behaves oddly.
+    let path_and_query = inbound_uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(inbound_uri.path());
+
+    let uri = match Outbound::uri_for(&resolved.base_url, path_and_query) {
         Ok(uri) => uri,
         Err(error) => return upstream_unreachable(&error.to_string()),
     };
 
     let outbound = Outbound {
+        method,
         uri,
         headers: upstream_headers(&inbound_headers, &resolved.credential, resolved.upstream),
         body,
@@ -259,5 +309,26 @@ mod tests {
             br#"{"messages":[{"role":"user","content":"model: DECOY"}],"model":"claude-sonnet-5"}"#,
         );
         assert_eq!(requested_model(&body).as_deref(), Some("claude-sonnet-5"));
+    }
+
+    #[test]
+    fn the_query_string_survives_the_hop() {
+        // axum matches routes ignoring the query, so dropping it here would be
+        // invisible until an upstream quietly behaved differently.
+        let uri: http::Uri = "/v1/messages?beta=true&x=1".parse().unwrap();
+        let pq = uri.path_and_query().map(|pq| pq.as_str()).unwrap();
+        let out = Outbound::uri_for("https://api.anthropic.com", pq).unwrap();
+        assert_eq!(
+            out.to_string(),
+            "https://api.anthropic.com/v1/messages?beta=true&x=1"
+        );
+    }
+
+    #[test]
+    fn a_path_with_no_query_is_unchanged() {
+        let uri: http::Uri = "/v1/messages".parse().unwrap();
+        let pq = uri.path_and_query().map(|pq| pq.as_str()).unwrap();
+        let out = Outbound::uri_for("https://api.anthropic.com", pq).unwrap();
+        assert_eq!(out.to_string(), "https://api.anthropic.com/v1/messages");
     }
 }
