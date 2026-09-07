@@ -12,10 +12,16 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls};
 
 use crate::blob::BlobRef;
+use crate::keys::{KeyRecord, Minted};
 use crate::record::{CaptureRecord, UsageSource};
 
-const MIGRATIONS: &[(&str, &str)] =
-    &[("001_init", include_str!("../../../migrations/001_init.sql"))];
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("001_init", include_str!("../../../migrations/001_init.sql")),
+    (
+        "002_api_keys",
+        include_str!("../../../migrations/002_api_keys.sql"),
+    ),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -200,6 +206,84 @@ impl Store {
 
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    // ---- gateway keys ----
+
+    pub async fn create_key(&self, minted: &Minted, name: &str) -> Result<(), StoreError> {
+        self.client
+            .execute(
+                "insert into api_keys (id, name, prefix, hash) values ($1, $2, $3, $4)",
+                &[&minted.id, &name, &minted.prefix, &minted.hash],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(())
+    }
+
+    pub async fn list_keys(&self) -> Result<Vec<KeyRecord>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "select id, name, prefix, hash,
+                        (extract(epoch from created_at) * 1000)::bigint,
+                        (extract(epoch from revoked_at) * 1000)::bigint
+                 from api_keys order by created_at",
+                &[],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+
+        Ok(rows
+            .iter()
+            .map(|row| KeyRecord {
+                id: row.get(0),
+                name: row.get(1),
+                prefix: row.get(2),
+                hash: row.get(3),
+                created_at_ms: row.get::<_, i64>(4) as u64,
+                revoked_at_ms: row.get::<_, Option<i64>>(5).map(|v| v as u64),
+            })
+            .collect())
+    }
+
+    /// Returns false when no such key exists, or it was already revoked.
+    pub async fn revoke_key(&self, id: &str) -> Result<bool, StoreError> {
+        let n = self
+            .client
+            .execute(
+                "update api_keys set revoked_at = now() where id = $1 and revoked_at is null",
+                &[&id],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(n > 0)
+    }
+
+    /// Every hash the gateway should currently accept.
+    pub async fn active_key_hashes(&self) -> Result<Vec<String>, StoreError> {
+        let rows = self
+            .client
+            .query("select hash from api_keys where revoked_at is null", &[])
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// How a key has actually been used, derived from captured requests rather
+    /// than from a counter the request path would have to maintain.
+    pub async fn key_usage(&self, prefix: &str) -> Result<(i64, Option<i64>), StoreError> {
+        let row = self
+            .client
+            .query_one(
+                "select count(*),
+                        (extract(epoch from max(received_at)) * 1000)::bigint
+                 from requests where key_prefix = $1",
+                &[&prefix],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok((row.get(0), row.get(1)))
     }
 }
 

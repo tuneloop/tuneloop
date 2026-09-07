@@ -60,6 +60,13 @@ enum Command {
         #[arg(long, default_value = "model")]
         by: String,
     },
+    /// Mint, list and revoke gateway keys.
+    Keys {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        #[command(subcommand)]
+        action: KeyAction,
+    },
     /// Apply any database migration this database has not seen.
     Migrate {
         /// Postgres connection string.
@@ -79,11 +86,84 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum KeyAction {
+    /// Mint a key. The raw value is printed once and cannot be recovered.
+    Create {
+        #[arg(long)]
+        name: String,
+    },
+    /// Show every key, with how it has actually been used.
+    List,
+    /// Revoke a key by id. The gateway stops accepting it within 30 seconds.
+    Revoke { id: String },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Migrate touches no spool, so resolve it before loading one.
+    if let Command::Keys {
+        database_url,
+        action,
+    } = &cli.command
+    {
+        let store = tuneloop_core::store::Store::connect(database_url).await?;
+        match action {
+            KeyAction::Create { name } => {
+                let minted = tuneloop_core::keys::mint()?;
+                store.create_key(&minted, name).await?;
+                // The key alone on stdout, everything else on stderr, so
+                // `KEY=$(router keys create --name x)` captures just the key.
+                println!("{}", minted.raw);
+                eprintln!();
+                eprintln!("  id    {}", minted.id);
+                eprintln!("  name  {name}");
+                eprintln!();
+                eprintln!("  Shown once. Only its hash is stored.");
+            }
+            KeyAction::List => {
+                let records = store.list_keys().await?;
+                if records.is_empty() {
+                    println!("no keys yet: router keys create --name <name>");
+                    return Ok(());
+                }
+                println!(
+                    "{:<16} {:<16} {:<14} {:<9} {:>8}  LAST USED",
+                    "ID", "NAME", "PREFIX", "STATE", "REQUESTS",
+                );
+                for record in &records {
+                    // Usage comes from captured requests, not a counter the
+                    // request path would have to maintain.
+                    let (count, last) = store.key_usage(&record.prefix).await?;
+                    println!(
+                        "{:<16} {:<16} {:<14} {:<9} {:>8}  {}",
+                        record.id,
+                        truncate(&record.name, 16),
+                        record.prefix,
+                        if record.is_active() {
+                            "active"
+                        } else {
+                            "revoked"
+                        },
+                        count,
+                        last.map(|ms| format!("{} UTC", clock(ms as u64)))
+                            .unwrap_or_else(|| "never".into()),
+                    );
+                }
+            }
+            KeyAction::Revoke { id } => {
+                if store.revoke_key(id).await? {
+                    println!("revoked {id}; the gateway stops accepting it within 30s");
+                } else {
+                    println!("no active key with id {id}");
+                }
+            }
+        }
+        return Ok(());
+    }
+
     if let Command::Migrate { database_url } = &cli.command {
         let store = tuneloop_core::store::Store::connect(database_url).await?;
         let applied = store.migrate().await?;
@@ -130,7 +210,9 @@ async fn main() -> Result<()> {
             raw,
         } => show(&frames, &id, request, response, raw)?,
         Command::Stats { by } => stats(&frames, &by)?,
-        Command::Migrate { .. } | Command::Drain { .. } => unreachable!("handled above"),
+        Command::Migrate { .. } | Command::Drain { .. } | Command::Keys { .. } => {
+            unreachable!("handled above")
+        }
     }
     Ok(())
 }

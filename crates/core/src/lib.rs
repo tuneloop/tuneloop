@@ -1,6 +1,7 @@
 pub mod blob;
 pub mod config;
 pub mod constants;
+pub mod keys;
 pub mod peek;
 pub mod record;
 pub mod registry;

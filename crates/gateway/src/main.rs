@@ -21,6 +21,7 @@ const DEFAULT_BIND: &str = "127.0.0.1:4318";
 const DEFAULT_SPOOL_DIR: &str = "spool";
 const DEFAULT_BLOB_DIR: &str = "blobs";
 const DRAIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const KEY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -52,10 +53,10 @@ async fn main() -> anyhow::Result<()> {
     let base_urls: Vec<String> = providers.iter().map(|p| p.base_url.clone()).collect();
     let registry = Registry::build(providers).context("building the model registry")?;
 
-    // Keys come from the environment until the `router keys` CLI and its
-    // Postgres-backed set land. Refusing to start without one is deliberate:
-    // an unauthenticated proxy holding provider credentials is worse than a
-    // proxy that will not boot.
+    // Keys come from the database when there is one, with ROUTER_API_KEYS as an
+    // additive escape hatch for CI and first boot. Refusing to start with none
+    // is deliberate: an unauthenticated proxy holding provider credentials is
+    // worse than a proxy that will not boot.
     let keys = auth::KeySet::from_raw_keys(
         std::env::var("ROUTER_API_KEYS")
             .unwrap_or_default()
@@ -63,9 +64,6 @@ async fn main() -> anyhow::Result<()> {
             .filter(|key| !key.trim().is_empty())
             .collect::<Vec<_>>(),
     );
-    if keys.is_empty() {
-        bail!("set ROUTER_API_KEYS to one or more comma-separated gateway keys before starting");
-    }
 
     let client = client::build();
     client::prewarm(&client, &base_urls).await;
@@ -83,6 +81,30 @@ async fn main() -> anyhow::Result<()> {
             let store = Store::connect(&url)
                 .await
                 .context("connecting to postgres")?;
+
+            // The keys the database holds, refreshed on a timer so a
+            // revocation takes effect without a restart.
+            let env_hashes: Vec<String> = std::env::var("ROUTER_API_KEYS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .map(|k| tuneloop_core::keys::hash_hex(&k))
+                .collect();
+            refresh_keys(&store, &keys, &env_hashes).await;
+            tracing::info!(keys = keys.len(), "gateway keys loaded");
+
+            let key_store = Store::connect(&url)
+                .await
+                .context("connecting to postgres for key refresh")?;
+            let key_set = keys.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(KEY_REFRESH_INTERVAL).await;
+                    refresh_keys(&key_store, &key_set, &env_hashes).await;
+                }
+            });
+
             let blob_dir =
                 std::env::var("ROUTER_BLOB_DIR").unwrap_or_else(|_| DEFAULT_BLOB_DIR.to_string());
             let blobs = LocalFs::open(&blob_dir)
@@ -110,6 +132,13 @@ async fn main() -> anyhow::Result<()> {
         Err(_) => tracing::info!("DATABASE_URL unset: capturing to the spool only"),
     }
 
+    if keys.is_empty() {
+        bail!(
+            "no gateway keys. Run `router keys create --name <name>`, or set ROUTER_API_KEYS \
+             to one or more comma-separated keys"
+        );
+    }
+
     let state = app::AppState {
         registry: Arc::new(registry),
         client,
@@ -127,4 +156,16 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("serving")?;
     Ok(())
+}
+
+/// Pull the active key hashes from the database, keeping any supplied by the
+/// environment. A failed refresh leaves the previous set in place: a database
+/// blip must not lock every developer out mid-session.
+async fn refresh_keys(store: &Store, keys: &auth::KeySet, env_hashes: &[String]) {
+    match store.active_key_hashes().await {
+        Ok(hashes) => keys.replace_hashes(hashes.into_iter().chain(env_hashes.iter().cloned())),
+        Err(error) => {
+            tracing::warn!(%error, "could not refresh gateway keys; keeping the current set")
+        }
+    }
 }

@@ -14,32 +14,25 @@
 //! that will keep.
 
 use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
 
 use axum::extract::FromRequestParts;
 use axum::response::{IntoResponse, Response};
 use http::request::Parts;
 use http::StatusCode;
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tuneloop_core::keys::{hash_hex, prefix_of};
 
 use crate::error::api_error;
 
-type Digest32 = [u8; 32];
-
-pub fn hash_key(raw: &str) -> Digest32 {
-    let mut hasher = Sha256::new();
-    hasher.update(raw.as_bytes());
-    hasher.finalize().into()
-}
-
-/// A short, non-secret label for logs and capture records.
-pub fn key_prefix(raw: &str) -> String {
-    raw.chars().take(12).collect()
-}
-
+/// The keys the gateway currently accepts.
+///
+/// Shared and swappable, so a key revoked in the database stops working
+/// without a restart. Cloning shares the set rather than copying it, which is
+/// what lets the axum extractor hold one and a refresh task update it.
 #[derive(Debug, Default, Clone)]
 pub struct KeySet {
-    hashes: HashSet<Digest32>,
+    hashes: Arc<RwLock<HashSet<String>>>,
 }
 
 impl KeySet {
@@ -48,26 +41,51 @@ impl KeySet {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        Self {
-            hashes: keys
-                .into_iter()
-                .map(|key| hash_key(key.as_ref().trim()))
-                .collect(),
+        let set = Self::default();
+        set.extend_hashes(keys.into_iter().map(|key| hash_hex(key.as_ref())));
+        set
+    }
+
+    pub fn extend_hashes<I: IntoIterator<Item = String>>(&self, hashes: I) {
+        if let Ok(mut guard) = self.hashes.write() {
+            guard.extend(hashes);
         }
     }
 
+    /// Swap in a fresh set, dropping anything no longer valid. This is how a
+    /// revocation takes effect.
+    pub fn replace_hashes<I: IntoIterator<Item = String>>(&self, hashes: I) {
+        if let Ok(mut guard) = self.hashes.write() {
+            *guard = hashes.into_iter().collect();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.hashes.read().map(|g| g.len()).unwrap_or(0)
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.hashes.is_empty()
+        self.len() == 0
     }
 
     pub fn accepts(&self, presented: &str) -> bool {
-        let candidate = hash_key(presented);
-        // Iterating the whole set keeps the work independent of which key
-        // matched; `fold` rather than `any` so we do not short-circuit.
-        self.hashes.iter().fold(0u8, |seen, known| {
-            seen | known.ct_eq(&candidate).unwrap_u8()
+        let candidate = hash_hex(presented);
+        let Ok(guard) = self.hashes.read() else {
+            // A poisoned lock must fail closed. Rejecting every request is
+            // loud; accepting every request is a silent open door.
+            return false;
+        };
+        // Folding over the whole set keeps the work independent of which key
+        // matched, rather than short-circuiting on the first hit.
+        guard.iter().fold(0u8, |seen, known| {
+            seen | known.as_bytes().ct_eq(candidate.as_bytes()).unwrap_u8()
         }) == 1
     }
+}
+
+/// A short, non-secret label for logs and capture records.
+pub fn key_prefix(raw: &str) -> String {
+    prefix_of(raw)
 }
 
 /// The verified caller, carried into the handler.
@@ -164,6 +182,29 @@ mod tests {
         let keys = KeySet::from_raw_keys(["tl_sk_secret"]);
         let rendered = format!("{keys:?}");
         assert!(!rendered.contains("tl_sk_secret"), "{rendered}");
+    }
+
+    #[test]
+    fn replacing_the_set_is_how_a_revocation_takes_effect() {
+        let keys = KeySet::from_raw_keys(["tl_sk_alpha", "tl_sk_beta"]);
+        let clone = keys.clone();
+        assert!(clone.accepts("tl_sk_beta"));
+
+        keys.replace_hashes([hash_hex("tl_sk_alpha")]);
+        assert!(clone.accepts("tl_sk_alpha"));
+        assert!(
+            !clone.accepts("tl_sk_beta"),
+            "a clone must see the revocation, not a stale copy"
+        );
+    }
+
+    #[test]
+    fn extending_adds_without_dropping() {
+        let keys = KeySet::from_raw_keys(["tl_sk_alpha"]);
+        keys.extend_hashes([hash_hex("tl_sk_beta")]);
+        assert!(keys.accepts("tl_sk_alpha"));
+        assert!(keys.accepts("tl_sk_beta"));
+        assert_eq!(keys.len(), 2);
     }
 
     fn parts_with(pairs: &[(&str, &str)]) -> Parts {
