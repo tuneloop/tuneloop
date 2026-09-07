@@ -273,9 +273,17 @@ fn summary_line(r: &CaptureRecord) -> String {
         tokens.push_str(&format!(" (cache-r {})", human(r.usage.cache_read_tokens)));
     }
     if r.usage.cache_creation_tokens > 0 {
+        // Name the bucket the tokens actually landed in. Claude Code writes 1h
+        // caches, and 1h costs 2x input against 5m's 1.25x, so a line that
+        // labels the wrong bucket is a line that misprices the turn.
+        let ttl = match (r.usage.cache_creation_1h, r.usage.cache_creation_5m) {
+            (h, 0) if h > 0 => "1h",
+            (0, m) if m > 0 => "5m",
+            _ => "mixed",
+        };
         tokens.push_str(&format!(
-            " (cache-w5m {})",
-            human(r.usage.cache_creation_5m)
+            " (cache-w{ttl} {})",
+            human(r.usage.cache_creation_tokens)
         ));
     }
     tokens.push_str(&format!(" out {}", human(r.usage.output_tokens)));
