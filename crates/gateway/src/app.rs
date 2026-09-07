@@ -71,7 +71,7 @@ async fn healthz(State(state): State<AppState>) -> Response {
 async fn models(State(state): State<AppState>, _key: ApiKey) -> Response {
     let entries: Vec<_> = state
         .registry
-        .model_names()
+        .advertised_models()
         .into_iter()
         .map(|id| {
             serde_json::json!({
@@ -167,6 +167,16 @@ async fn proxy(
     let Some(model) = requested_model(&body) else {
         return bad_request("request body is not a JSON object with a top-level `model` string");
     };
+
+    // A pattern is a routing rule, never a model. This is only reachable if a
+    // client saved one from an older build that advertised globs, and saying so
+    // plainly beats forwarding it upstream for a confusing rejection.
+    if model.contains('*') {
+        return bad_request(&format!(
+            "`{model}` is a routing pattern, not a model. Pick a concrete model \
+             (see GET /v1/models); if this was saved as your default, run /model and choose again."
+        ));
+    }
 
     in_flight.model_requested = Some(model.clone());
     in_flight.stream = peek::peek(&body, DEFAULT_PEEK_LIMIT_BYTES)

@@ -4,4 +4,13 @@ providers:
     base_url: https://api.anthropic.com
     api_key_env: ANTHROPIC_API_KEY
     default: true
-    models: ["claude-*"]
+    models:
+      # Concrete names are what GET /v1/models advertises, so these are what a
+      # client's model picker offers.
+      - claude-opus-5
+      - claude-sonnet-5
+      - claude-haiku-4-5
+      - claude-fable-5-1
+      # A routing catch-all for anything not listed above. Never advertised:
+      # a client would send the pattern back verbatim.
+      - "claude-*"

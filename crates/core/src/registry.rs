@@ -120,11 +120,22 @@ impl Registry {
         &self.providers
     }
 
-    /// Every model name a client can ask for, for `GET /v1/models` and for
-    /// the body of an unknown-model error.
+    /// Everything configured, patterns included. For diagnostics — the body of
+    /// an unknown-model error, where seeing the globs is what explains the miss.
     pub fn model_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.exact.keys().cloned().collect();
         names.extend(self.patterns.iter().map(|p| p.source.clone()));
+        names.sort();
+        names
+    }
+
+    /// Only the concrete names, for `GET /v1/models`.
+    ///
+    /// A glob is a routing rule, not a model. A client reads this list as
+    /// "things I may ask for" and will happily send one back verbatim, so
+    /// advertising `claude-*` produces a request for a model no provider has.
+    pub fn advertised_models(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.exact.keys().cloned().collect();
         names.sort();
         names
     }
@@ -410,5 +421,34 @@ providers:
             names.iter().all(|n| !n.contains("(.*)")),
             "leaked a compiled regex: {names:?}"
         );
+    }
+
+    #[test]
+    fn globs_route_but_are_never_advertised() {
+        let r = registry(
+            r#"
+providers:
+  - id: anthropic
+    upstream: anthropic
+    base_url: https://api.anthropic.com
+    api_key_env: K
+    default: true
+    models:
+      - claude-opus-5
+      - claude-haiku-4-5
+      - "claude-*"
+"#,
+        );
+        assert_eq!(
+            r.advertised_models(),
+            vec!["claude-haiku-4-5".to_string(), "claude-opus-5".to_string()],
+            "a client must never be offered a pattern it would send back verbatim"
+        );
+        assert!(
+            r.model_names().contains(&"claude-*".to_string()),
+            "diagnostics still show the pattern"
+        );
+        // The glob keeps routing names nobody enumerated.
+        assert!(r.resolve("claude-sonnet-5", Protocol::Anthropic).is_ok());
     }
 }
