@@ -179,9 +179,6 @@ async fn proxy(
     }
 
     in_flight.model_requested = Some(model.clone());
-    in_flight.stream = peek::peek(&body, DEFAULT_PEEK_LIMIT_BYTES)
-        .stream
-        .unwrap_or(false);
 
     let resolved = match state.registry.resolve(&model, Protocol::Anthropic) {
         Ok(resolved) => resolved,
@@ -303,6 +300,12 @@ async fn relay(
             headers,
             body,
         } => {
+            // Whether this is a stream is the response's answer, not the
+            // request's. `"stream": true` can sit past the peek window in a
+            // 150KB body, and a bigger window only moves the cliff; the
+            // content-type is authoritative and costs nothing.
+            in_flight.stream = is_event_stream(&headers);
+
             let out = match state.capture.clone() {
                 // The body records itself as the client reads it, and emits on
                 // drop -- which is also what catches a mid-turn disconnect.
@@ -319,6 +322,14 @@ async fn relay(
             build_response(status, &headers, out)
         }
     }
+}
+
+/// Whether the upstream is sending server-sent events.
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"))
 }
 
 fn request_id(headers: &HeaderMap) -> Option<String> {
@@ -414,5 +425,25 @@ mod tests {
         let pq = uri.path_and_query().map(|pq| pq.as_str()).unwrap();
         let out = Outbound::uri_for("https://api.anthropic.com", pq).unwrap();
         assert_eq!(out.to_string(), "https://api.anthropic.com/v1/messages");
+    }
+
+    fn content_type(value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(http::header::CONTENT_TYPE, value.parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn a_streamed_response_is_recognised_from_its_content_type() {
+        assert!(is_event_stream(&content_type("text/event-stream")));
+        assert!(is_event_stream(&content_type(
+            "text/event-stream; charset=utf-8"
+        )));
+    }
+
+    #[test]
+    fn a_json_response_is_not_a_stream() {
+        assert!(!is_event_stream(&content_type("application/json")));
+        assert!(!is_event_stream(&HeaderMap::new()));
     }
 }

@@ -260,9 +260,14 @@ fn show(frames: &[Frame], id: &str, request: bool, response: bool, raw: bool) ->
         println!("  not reported by the upstream");
     } else {
         println!(
-            "  in {} · out {} · cache read {} · cache write {} (5m {} / 1h {})",
+            "  in {} · out {}{} · cache read {} · cache write {} (5m {} / 1h {})",
             human(r.usage.input_tokens),
             human(r.usage.output_tokens),
+            if r.usage.thinking_tokens > 0 {
+                format!(" ({} thinking)", human(r.usage.thinking_tokens))
+            } else {
+                String::new()
+            },
             human(r.usage.cache_read_tokens),
             human(r.usage.cache_creation_tokens),
             human(r.usage.cache_creation_5m),

@@ -39,6 +39,10 @@ pub struct Usage {
     /// total.
     pub cache_creation_5m: u64,
     pub cache_creation_1h: u64,
+    /// Thinking tokens, reported inside `output_tokens_details`. Billed as
+    /// output, so this is a share of `output_tokens`, not an addition to it.
+    #[serde(default)]
+    pub thinking_tokens: u64,
 }
 
 impl Usage {
@@ -70,6 +74,9 @@ impl Usage {
         if other.cache_creation_1h > 0 {
             self.cache_creation_1h = other.cache_creation_1h;
         }
+        if other.thinking_tokens > 0 {
+            self.thinking_tokens = other.thinking_tokens;
+        }
     }
 
     fn from_usage_object(value: &serde_json::Value) -> Option<Usage> {
@@ -96,6 +103,11 @@ impl Usage {
             cache_read_tokens: number("cache_read_input_tokens"),
             cache_creation_5m: split("ephemeral_5m_input_tokens"),
             cache_creation_1h: split("ephemeral_1h_input_tokens"),
+            thinking_tokens: object
+                .get("output_tokens_details")
+                .and_then(|d| d.get("thinking_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
         })
     }
 
@@ -479,5 +491,18 @@ mod tests {
         assert_eq!(ids, sorted, "ids must be time-sortable as written");
         let unique: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len(), "collision");
+    }
+
+    #[test]
+    fn captures_thinking_tokens_from_a_real_message_delta() {
+        // Captured from a live Claude Code turn through this gateway.
+        let raw = br#"{"usage":{"input_tokens":350,"cache_creation_input_tokens":423,"cache_read_input_tokens":38358,"output_tokens":628,"output_tokens_details":{"thinking_tokens":623}}}"#;
+        let usage = Usage::from_anthropic_json(raw);
+        assert_eq!(usage.output_tokens, 628);
+        assert_eq!(
+            usage.thinking_tokens, 623,
+            "thinking is a share of output, and most of this turn was thinking"
+        );
+        assert_eq!(usage.cache_read_tokens, 38358);
     }
 }
