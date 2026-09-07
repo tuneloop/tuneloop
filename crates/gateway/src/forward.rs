@@ -10,7 +10,6 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::client::UpstreamClient;
 
@@ -110,21 +109,6 @@ pub async fn forward(client: &UpstreamClient, outbound: Outbound) -> Result<Rela
             body: collected.to_bytes(),
         })
     }
-}
-
-/// Wrap a live upstream body so every frame is also handed to capture.
-///
-/// The clone is a refcount bump, not a copy — which is the whole reason this
-/// design is affordable in the first place. The sink is unbounded and its
-/// receiver may already be gone; a failed send is deliberately ignored, because
-/// capture must never be able to stall a developer's coding session.
-pub fn tee(body: Incoming, sink: UnboundedSender<Bytes>) -> axum::body::Body {
-    axum::body::Body::new(body.map_frame(move |frame| {
-        if let Some(data) = frame.data_ref() {
-            let _ = sink.send(data.clone());
-        }
-        frame
-    }))
 }
 
 #[cfg(test)]

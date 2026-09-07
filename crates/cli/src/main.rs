@@ -1,3 +1,391 @@
-fn main() {
-    println!("router");
+//! `router` — look at what the gateway captured.
+//!
+//! This is the answer to "what does the data actually look like". It reads the
+//! spool directly, so it works whether or not anything downstream of the spool
+//! is running.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use tuneloop_core::record::CaptureRecord;
+use tuneloop_core::spool::{Frame, Spool, SpoolReader};
+
+#[derive(Parser)]
+#[command(name = "router", about = "Inspect captured gateway traffic")]
+struct Cli {
+    /// Where the gateway writes its spool.
+    #[arg(long, global = true, default_value = "spool", env = "ROUTER_SPOOL_DIR")]
+    spool: PathBuf,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// One line per captured request, most recent last.
+    Tail {
+        /// How many to show.
+        #[arg(short = 'n', long, default_value_t = 20)]
+        count: usize,
+        /// Only requests whose model contains this.
+        #[arg(long)]
+        model: Option<String>,
+        /// Only requests that were aborted by the client.
+        #[arg(long)]
+        aborted: bool,
+    },
+    /// Everything recorded about one request.
+    Show {
+        /// Record id, or a unique prefix of one.
+        id: String,
+        /// Print the request body only.
+        #[arg(long, conflicts_with_all = ["response", "raw"])]
+        request: bool,
+        /// Print the response body only.
+        #[arg(long, conflicts_with_all = ["request", "raw"])]
+        response: bool,
+        /// Print the raw response bytes, SSE framing and all.
+        #[arg(long, conflicts_with_all = ["request", "response"])]
+        raw: bool,
+    },
+    /// Aggregate what has been captured.
+    Stats {
+        /// Dimension to group by.
+        #[arg(long, default_value = "model")]
+        by: String,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let frames = load(&cli.spool)?;
+
+    match cli.command {
+        Command::Tail {
+            count,
+            model,
+            aborted,
+        } => tail(&frames, count, model.as_deref(), aborted),
+        Command::Show {
+            id,
+            request,
+            response,
+            raw,
+        } => show(&frames, &id, request, response, raw)?,
+        Command::Stats { by } => stats(&frames, &by)?,
+    }
+    Ok(())
+}
+
+fn load(dir: &PathBuf) -> Result<Vec<Frame>> {
+    let spool = Spool::open(dir).with_context(|| format!("opening spool at {}", dir.display()))?;
+    let mut frames = Vec::new();
+    for path in spool.files()? {
+        frames.extend(
+            SpoolReader::open(&path).with_context(|| format!("reading {}", path.display()))?,
+        );
+    }
+    frames.sort_by(|a, b| a.record.id.cmp(&b.record.id));
+    Ok(frames)
+}
+
+fn tail(frames: &[Frame], count: usize, model: Option<&str>, aborted_only: bool) {
+    let selected: Vec<&Frame> = frames
+        .iter()
+        .filter(|f| {
+            model.is_none_or(|needle| {
+                f.record
+                    .model_requested
+                    .as_deref()
+                    .is_some_and(|m| m.contains(needle))
+            })
+        })
+        .filter(|f| !aborted_only || f.record.client_aborted)
+        .collect();
+
+    if selected.is_empty() {
+        println!("no captured requests match");
+        return;
+    }
+
+    for frame in selected.iter().rev().take(count).rev() {
+        println!("{}", summary_line(&frame.record));
+    }
+}
+
+fn summary_line(r: &CaptureRecord) -> String {
+    let mode = if r.stream { "stream" } else { "single" };
+    let model = r.model_requested.as_deref().unwrap_or("-");
+
+    let mut tokens = format!("in {}", human(r.usage.input_tokens));
+    if r.usage.cache_read_tokens > 0 {
+        tokens.push_str(&format!(" (cache-r {})", human(r.usage.cache_read_tokens)));
+    }
+    if r.usage.cache_creation_tokens > 0 {
+        tokens.push_str(&format!(
+            " (cache-w5m {})",
+            human(r.usage.cache_creation_5m)
+        ));
+    }
+    tokens.push_str(&format!(" out {}", human(r.usage.output_tokens)));
+
+    let ttft = r
+        .ttft_ms
+        .map(|ms| format!("ttft {:.1}s", ms as f64 / 1000.0))
+        .unwrap_or_else(|| "         ".to_string());
+
+    let flag = if r.client_aborted {
+        "  ABORTED"
+    } else if r.status >= 400 {
+        "  ERROR"
+    } else {
+        ""
+    };
+
+    format!(
+        "{}  {:<8}  {:<18} {mode}  {:<34} {ttft}  {:.1}s  {}{flag}",
+        clock(r.received_at_ms),
+        short_id(&r.id),
+        model,
+        tokens,
+        r.duration_ms as f64 / 1000.0,
+        r.status,
+    )
+}
+
+fn show(frames: &[Frame], id: &str, request: bool, response: bool, raw: bool) -> Result<()> {
+    let matches: Vec<&Frame> = frames.iter().filter(|f| f.record.id.contains(id)).collect();
+
+    let frame = match matches.as_slice() {
+        [] => anyhow::bail!("no captured request matching `{id}`"),
+        [one] => *one,
+        many => anyhow::bail!("`{id}` matches {} requests; be more specific", many.len()),
+    };
+
+    if request {
+        print_json_or_raw(&frame.request_body);
+        return Ok(());
+    }
+    if response || raw {
+        if raw || frame.record.stream {
+            print!("{}", String::from_utf8_lossy(&frame.response_body));
+        } else {
+            print_json_or_raw(&frame.response_body);
+        }
+        return Ok(());
+    }
+
+    let r = &frame.record;
+    println!("── request ─────────────────────────────────────────");
+    println!("  id          {}", r.id);
+    println!("  at          {} UTC", clock(r.received_at_ms));
+    println!("  key         {}", r.key_prefix);
+    println!("  {} {}", r.method, r.path);
+    if r.unmatched_route {
+        println!("  (unmatched route: forwarded by the catch-all)");
+    }
+    println!(
+        "  model       {} -> {}",
+        r.model_requested.as_deref().unwrap_or("-"),
+        r.model_upstream
+    );
+    println!("  provider    {} ({} upstream)", r.provider_id, r.upstream);
+    println!("  upstream    {}", r.upstream_url);
+    if let Some(harness) = &r.harness {
+        println!(
+            "  harness     {harness} {}",
+            r.harness_version.as_deref().unwrap_or("")
+        );
+    }
+    if let Some(session) = &r.session_id {
+        println!("  session     {session}");
+    }
+    if !r.betas.is_empty() {
+        println!("  betas       {}", r.betas.join(", "));
+    }
+    println!(
+        "  shape       {} messages · {} tools · system {} · images {} · thinking {}",
+        r.shape.message_count,
+        r.shape.tool_count,
+        human(r.shape.system_bytes),
+        r.shape.has_images,
+        r.shape.thinking_enabled
+    );
+    println!("  body        {} bytes", human(r.request_bytes));
+
+    println!("── response ────────────────────────────────────────");
+    println!(
+        "  status      {}{}",
+        r.status,
+        if r.client_aborted {
+            "  (client aborted mid-stream)"
+        } else {
+            ""
+        }
+    );
+    if let Some(reason) = &r.stop_reason {
+        println!("  stop        {reason}");
+    }
+    if let Some(kind) = &r.error_kind {
+        println!("  error       {kind}");
+    }
+    if r.stream {
+        println!("  sse         {} events", r.sse_event_count);
+    }
+    if let Some(id) = &r.upstream_message_id {
+        println!("  message id  {id}");
+    }
+    println!(
+        "  timing      {}{:.2}s total",
+        r.ttft_ms
+            .map(|ms| format!("ttft {:.2}s · ", ms as f64 / 1000.0))
+            .unwrap_or_default(),
+        r.duration_ms as f64 / 1000.0
+    );
+    println!(
+        "  body        {} bytes{}",
+        human(r.response_bytes),
+        if r.response_truncated {
+            "  (TRUNCATED at the capture cap)"
+        } else {
+            ""
+        }
+    );
+
+    println!("── usage ───────────────────────────────────────────");
+    if matches!(r.usage.source, tuneloop_core::UsageSource::Absent) {
+        println!("  not reported by the upstream");
+    } else {
+        println!(
+            "  in {} · out {} · cache read {} · cache write {} (5m {} / 1h {})",
+            human(r.usage.input_tokens),
+            human(r.usage.output_tokens),
+            human(r.usage.cache_read_tokens),
+            human(r.usage.cache_creation_tokens),
+            human(r.usage.cache_creation_5m),
+            human(r.usage.cache_creation_1h),
+        );
+    }
+    println!();
+    println!("  --request / --response / --raw for the bodies");
+    Ok(())
+}
+
+fn stats(frames: &[Frame], by: &str) -> Result<()> {
+    let key = |r: &CaptureRecord| -> String {
+        match by {
+            "model" => r.model_requested.clone().unwrap_or_else(|| "-".into()),
+            "harness" => r.harness.clone().unwrap_or_else(|| "-".into()),
+            "path" => r.path.clone(),
+            "status" => r.status.to_string(),
+            "provider" => r.provider_id.clone(),
+            "session" => r.session_id.clone().unwrap_or_else(|| "-".into()),
+            _ => "-".into(),
+        }
+    };
+    if !matches!(
+        by,
+        "model" | "harness" | "path" | "status" | "provider" | "session"
+    ) {
+        anyhow::bail!(
+            "unknown dimension `{by}`: try model, harness, path, status, provider, session"
+        );
+    }
+
+    #[derive(Default)]
+    struct Row {
+        count: u64,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        aborted: u64,
+        errors: u64,
+    }
+
+    let mut rows: BTreeMap<String, Row> = BTreeMap::new();
+    for frame in frames {
+        let r = &frame.record;
+        let row = rows.entry(key(r)).or_default();
+        row.count += 1;
+        row.input += r.usage.input_tokens;
+        row.output += r.usage.output_tokens;
+        row.cache_read += r.usage.cache_read_tokens;
+        row.aborted += u64::from(r.client_aborted);
+        row.errors += u64::from(r.status >= 400);
+    }
+
+    println!(
+        "{:<28} {:>7} {:>10} {:>10} {:>10} {:>8} {:>7}",
+        by.to_uppercase(),
+        "COUNT",
+        "IN",
+        "OUT",
+        "CACHE-R",
+        "ABORTED",
+        "ERRORS"
+    );
+    for (name, row) in &rows {
+        println!(
+            "{:<28} {:>7} {:>10} {:>10} {:>10} {:>8} {:>7}",
+            truncate(name, 28),
+            row.count,
+            human(row.input),
+            human(row.output),
+            human(row.cache_read),
+            row.aborted,
+            row.errors
+        );
+    }
+    println!("\n{} requests captured", frames.len());
+    Ok(())
+}
+
+fn print_json_or_raw(bytes: &[u8]) {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(value) => println!(
+            "{}",
+            serde_json::to_string_pretty(&value).unwrap_or_default()
+        ),
+        Err(_) => print!("{}", String::from_utf8_lossy(bytes)),
+    }
+}
+
+/// `HH:MM:SS` in UTC. Deliberately not local time: traces get compared across
+/// machines and a local-time column is a lie the moment they do.
+fn clock(millis: u64) -> String {
+    let secs = (millis / 1000) % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
+
+/// The tail of an id: enough to name a record to `router show`, short enough
+/// to sit in a column.
+fn short_id(id: &str) -> &str {
+    let start = id.len().saturating_sub(6);
+    &id[start..]
+}
+
+fn human(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max - 1).collect::<String>() + "…"
+    }
 }

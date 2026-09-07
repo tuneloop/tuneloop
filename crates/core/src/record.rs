@@ -1,0 +1,483 @@
+//! What we record about one proxied request.
+//!
+//! Everything here is derived *after* the response has finished, off the
+//! request path. The gateway's job during a request is to hold onto bytes and
+//! timings; turning those into a record is the writer's job, because parsing a
+//! multi-megabyte body is exactly the work we refuse to do while a stream is
+//! live.
+//!
+//! Structural counts are denormalised onto the record so the common questions —
+//! what is the model mix, how big are these contexts, how often do turns abort —
+//! never need to open a body.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// Where the usage numbers came from.
+///
+/// `Absent` is a real answer, not a failure: OpenAI chat-completions streams
+/// only report usage when the client asked for it, and recording that we do not
+/// know beats recording a zero that reads like a fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    Reported,
+    #[default]
+    Absent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Usage {
+    pub source: UsageSource,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_tokens: u64,
+    pub cache_read_tokens: u64,
+    /// The 5m/1h split, which prices differently and is not derivable from the
+    /// total.
+    pub cache_creation_5m: u64,
+    pub cache_creation_1h: u64,
+}
+
+impl Usage {
+    /// Merge a later observation over an earlier one.
+    ///
+    /// Anthropic reports usage twice in a stream: `message_start` carries input
+    /// and cache counts with a placeholder output, and `message_delta` carries
+    /// the final output. Neither alone is the whole picture.
+    fn absorb(&mut self, other: &Usage) {
+        if other.source == UsageSource::Absent {
+            return;
+        }
+        self.source = UsageSource::Reported;
+        if other.input_tokens > 0 {
+            self.input_tokens = other.input_tokens;
+        }
+        if other.output_tokens > 0 {
+            self.output_tokens = other.output_tokens;
+        }
+        if other.cache_creation_tokens > 0 {
+            self.cache_creation_tokens = other.cache_creation_tokens;
+        }
+        if other.cache_read_tokens > 0 {
+            self.cache_read_tokens = other.cache_read_tokens;
+        }
+        if other.cache_creation_5m > 0 {
+            self.cache_creation_5m = other.cache_creation_5m;
+        }
+        if other.cache_creation_1h > 0 {
+            self.cache_creation_1h = other.cache_creation_1h;
+        }
+    }
+
+    fn from_usage_object(value: &serde_json::Value) -> Option<Usage> {
+        let object = value.as_object()?;
+        let number = |key: &str| {
+            object
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        let creation = object.get("cache_creation").and_then(|c| c.as_object());
+        let split = |key: &str| {
+            creation
+                .and_then(|c| c.get(key))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+
+        Some(Usage {
+            source: UsageSource::Reported,
+            input_tokens: number("input_tokens"),
+            output_tokens: number("output_tokens"),
+            cache_creation_tokens: number("cache_creation_input_tokens"),
+            cache_read_tokens: number("cache_read_input_tokens"),
+            cache_creation_5m: split("ephemeral_5m_input_tokens"),
+            cache_creation_1h: split("ephemeral_1h_input_tokens"),
+        })
+    }
+
+    /// Read usage from a non-streamed Anthropic response body.
+    pub fn from_anthropic_json(body: &[u8]) -> Usage {
+        serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| Usage::from_usage_object(value.get("usage")?))
+            .unwrap_or_default()
+    }
+}
+
+/// What a streamed Anthropic response tells us, read back from the raw SSE.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamSummary {
+    pub usage: Usage,
+    pub stop_reason: Option<String>,
+    pub event_count: u32,
+    pub message_id: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Walk raw SSE bytes for the fields worth keeping.
+///
+/// This runs in the writer, never on the request path. It is tolerant by
+/// design: a frame it cannot parse is skipped rather than failing the record,
+/// because a partial trace is far more useful than none — and the raw bytes are
+/// stored alongside, so anything missed here stays recoverable.
+pub fn summarize_anthropic_sse(raw: &[u8]) -> StreamSummary {
+    let mut summary = StreamSummary::default();
+
+    for line in raw.split(|b| *b == b'\n') {
+        let line = strip_cr(line);
+        let Some(payload) = line.strip_prefix(b"data:") else {
+            continue;
+        };
+        let payload = trim_ascii(payload);
+        if payload.is_empty() || payload == b"[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            continue;
+        };
+
+        summary.event_count += 1;
+
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("message_start") => {
+                if let Some(message) = value.get("message") {
+                    summary.message_id = message
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    summary.model = message
+                        .get("model")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                    if let Some(usage) = message.get("usage").and_then(Usage::from_usage_object) {
+                        summary.usage.absorb(&usage);
+                    }
+                }
+            }
+            Some("message_delta") => {
+                if let Some(usage) = value.get("usage").and_then(Usage::from_usage_object) {
+                    summary.usage.absorb(&usage);
+                }
+                if let Some(reason) = value
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    summary.stop_reason = Some(reason.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    summary
+}
+
+fn strip_cr(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Cheap structural facts about a request, so the common queries never open a body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shape {
+    pub message_count: u32,
+    pub tool_count: u32,
+    pub system_bytes: u64,
+    pub has_images: bool,
+    pub thinking_enabled: bool,
+}
+
+impl Shape {
+    pub fn from_anthropic_request(body: &[u8]) -> Shape {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return Shape::default();
+        };
+
+        let messages = value.get("messages").and_then(|m| m.as_array());
+        let system_bytes = match value.get("system") {
+            Some(serde_json::Value::String(text)) => text.len() as u64,
+            Some(serde_json::Value::Array(blocks)) => blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+                .map(|t| t.len() as u64)
+                .sum(),
+            _ => 0,
+        };
+
+        Shape {
+            message_count: messages.map(|m| m.len() as u32).unwrap_or(0),
+            tool_count: value
+                .get("tools")
+                .and_then(|t| t.as_array())
+                .map(|t| t.len() as u32)
+                .unwrap_or(0),
+            system_bytes,
+            has_images: messages.is_some_and(|m| contains_image(m)),
+            thinking_enabled: value
+                .get("thinking")
+                .and_then(|t| t.get("type"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|kind| kind != "disabled"),
+        }
+    }
+}
+
+fn contains_image(messages: &[serde_json::Value]) -> bool {
+    messages.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    matches!(
+                        block.get("type").and_then(serde_json::Value::as_str),
+                        Some("image")
+                    )
+                })
+            })
+    })
+}
+
+/// Harness name and version, parsed from a user-agent.
+///
+/// Claude Code sends `claude-cli/2.1.233 (external, cli)`. Knowing which
+/// harness and which version produced a trace is the dimension the routing
+/// product needs and the one nothing else records.
+pub fn harness_from_user_agent(user_agent: &str) -> (Option<String>, Option<String>) {
+    let token = user_agent.split_whitespace().next().unwrap_or("");
+    match token.split_once('/') {
+        Some((name, version)) if !name.is_empty() => {
+            (Some(name.to_string()), Some(version.to_string()))
+        }
+        _ if !token.is_empty() => (Some(token.to_string()), None),
+        _ => (None, None),
+    }
+}
+
+/// A time-sortable id. Millisecond prefix plus a per-process counter, so two
+/// records from the same millisecond still order deterministically.
+pub fn new_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{millis:013}{seq:08x}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureRecord {
+    pub id: String,
+    pub received_at_ms: u64,
+    pub key_prefix: String,
+
+    pub inbound_protocol: String,
+    pub method: String,
+    pub path: String,
+    pub unmatched_route: bool,
+
+    pub provider_id: String,
+    pub upstream: String,
+    pub model_requested: Option<String>,
+    pub model_upstream: String,
+    pub upstream_url: String,
+    pub body_rewritten: bool,
+
+    pub stream: bool,
+    pub status: u16,
+    pub stop_reason: Option<String>,
+    pub error_kind: Option<String>,
+    pub client_aborted: bool,
+    pub upstream_request_id: Option<String>,
+    pub upstream_message_id: Option<String>,
+
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub request_bytes: u64,
+    pub response_bytes: u64,
+    /// The response exceeded the capture cap and was recorded short.
+    pub response_truncated: bool,
+    pub sse_event_count: u32,
+
+    pub usage: Usage,
+
+    pub harness: Option<String>,
+    pub harness_version: Option<String>,
+    pub session_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub betas: Vec<String>,
+
+    pub shape: Shape,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Captured verbatim from a real relay through this gateway.
+    const REAL_JSON: &[u8] = br#"{"model":"claude-haiku-4-5-20251001","id":"msg_011CepEvuxynUyY9CnpPRvrx","type":"message","role":"assistant","content":[{"type":"text","text":"relay works"}],"stop_reason":"end_turn","usage":{"input_tokens":13,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":5}}"#;
+
+    // Real SSE, including Anthropic's trailing-whitespace padding.
+    const REAL_SSE: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-haiku-4-5-20251001\",\"id\":\"msg_011CepEwi4Q7aNEDtJTdSMw9\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":12,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":0},\"output_tokens\":1}}         }\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}     }\n\nevent: ping\ndata: {\"type\": \"ping\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"one\"}    }\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":17}              }\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    #[test]
+    fn reads_usage_from_a_real_non_streamed_response() {
+        let usage = Usage::from_anthropic_json(REAL_JSON);
+        assert_eq!(usage.source, UsageSource::Reported);
+        assert_eq!(usage.input_tokens, 13);
+        assert_eq!(usage.output_tokens, 5);
+    }
+
+    #[test]
+    fn merges_the_two_usage_reports_a_stream_makes() {
+        // message_start says output_tokens 1; message_delta says 17. The final
+        // number is the one that must survive.
+        let summary = summarize_anthropic_sse(REAL_SSE);
+        assert_eq!(summary.usage.source, UsageSource::Reported);
+        assert_eq!(summary.usage.input_tokens, 12);
+        assert_eq!(summary.usage.output_tokens, 17);
+        assert_eq!(summary.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(
+            summary.message_id.as_deref(),
+            Some("msg_011CepEwi4Q7aNEDtJTdSMw9")
+        );
+        assert_eq!(summary.model.as_deref(), Some("claude-haiku-4-5-20251001"));
+        assert_eq!(summary.event_count, 6);
+    }
+
+    #[test]
+    fn captures_the_cache_ttl_split_which_is_not_derivable_from_the_total() {
+        let body = br#"{"usage":{"input_tokens":8,"output_tokens":3,"cache_creation_input_tokens":10802,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":10802,"ephemeral_1h_input_tokens":0}}}"#;
+        let usage = Usage::from_anthropic_json(body);
+        assert_eq!(usage.cache_creation_tokens, 10802);
+        assert_eq!(usage.cache_creation_5m, 10802);
+        assert_eq!(usage.cache_creation_1h, 0);
+    }
+
+    #[test]
+    fn a_body_with_no_usage_is_absent_rather_than_zero() {
+        let usage = Usage::from_anthropic_json(br#"{"type":"message"}"#);
+        assert_eq!(usage.source, UsageSource::Absent);
+        assert_eq!(usage.input_tokens, 0);
+    }
+
+    #[test]
+    fn an_unparseable_frame_is_skipped_not_fatal() {
+        let mut raw = REAL_SSE.to_vec();
+        raw.extend_from_slice(b"event: junk\ndata: {not json\n\n");
+        let summary = summarize_anthropic_sse(&raw);
+        assert_eq!(summary.usage.output_tokens, 17, "good frames still counted");
+    }
+
+    #[test]
+    fn a_truncated_stream_still_yields_what_arrived() {
+        // A client abort cuts the stream mid-flight. Everything before the cut
+        // must still parse, and the half-written frame at the cut is skipped.
+        let ping = REAL_SSE
+            .windows(11)
+            .position(|w| w == b"event: ping")
+            .expect("fixture has a ping");
+        let cut = &REAL_SSE[..ping + 20]; // lands inside the ping frame
+        let summary = summarize_anthropic_sse(cut);
+
+        assert_eq!(summary.usage.input_tokens, 12, "message_start survived");
+        assert_eq!(
+            summary.usage.output_tokens, 1,
+            "only the message_start placeholder; message_delta never arrived"
+        );
+        assert_eq!(summary.stop_reason, None, "it never got that far");
+    }
+
+    #[test]
+    fn a_frame_cut_in_half_is_skipped_rather_than_half_read() {
+        // Truncating mid-JSON must not produce a partially-populated usage.
+        let head = &REAL_SSE[..120];
+        let summary = summarize_anthropic_sse(head);
+        assert_eq!(summary.event_count, 0);
+        assert_eq!(summary.usage.source, UsageSource::Absent);
+    }
+
+    #[test]
+    fn handles_crlf_line_endings() {
+        let raw = b"event: message_delta\r\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":9}}\r\n\r\n";
+        let summary = summarize_anthropic_sse(raw);
+        assert_eq!(summary.stop_reason.as_deref(), Some("max_tokens"));
+        assert_eq!(summary.usage.output_tokens, 9);
+    }
+
+    #[test]
+    fn reads_request_shape_without_opening_it_twice() {
+        let body = br#"{"model":"claude-opus-5","system":[{"type":"text","text":"abcdefghij"}],"thinking":{"type":"adaptive"},"tools":[{"name":"a"},{"name":"b"}],"messages":[{"role":"user","content":[{"type":"image","source":{}},{"type":"text","text":"hi"}]},{"role":"assistant","content":"ok"}]}"#;
+        let shape = Shape::from_anthropic_request(body);
+        assert_eq!(shape.message_count, 2);
+        assert_eq!(shape.tool_count, 2);
+        assert_eq!(shape.system_bytes, 10);
+        assert!(shape.has_images);
+        assert!(shape.thinking_enabled);
+    }
+
+    #[test]
+    fn thinking_disabled_is_not_thinking_enabled() {
+        let body = br#"{"thinking":{"type":"disabled"},"messages":[]}"#;
+        assert!(!Shape::from_anthropic_request(body).thinking_enabled);
+    }
+
+    #[test]
+    fn a_plain_string_system_prompt_still_counts() {
+        let body = br#"{"system":"twelve chars","messages":[]}"#;
+        assert_eq!(Shape::from_anthropic_request(body).system_bytes, 12);
+    }
+
+    #[test]
+    fn junk_shapes_to_defaults_rather_than_failing() {
+        assert_eq!(Shape::from_anthropic_request(b"not json"), Shape::default());
+    }
+
+    #[test]
+    fn parses_the_user_agent_claude_code_actually_sends() {
+        let (name, version) = harness_from_user_agent("claude-cli/2.1.233 (external, cli)");
+        assert_eq!(name.as_deref(), Some("claude-cli"));
+        assert_eq!(version.as_deref(), Some("2.1.233"));
+    }
+
+    #[test]
+    fn a_user_agent_without_a_version_still_names_the_harness() {
+        let (name, version) = harness_from_user_agent("curl");
+        assert_eq!(name.as_deref(), Some("curl"));
+        assert_eq!(version, None);
+        assert_eq!(harness_from_user_agent(""), (None, None));
+    }
+
+    #[test]
+    fn ids_sort_by_time_and_do_not_collide_within_a_millisecond() {
+        let ids: Vec<String> = (0..1000).map(|_| new_id()).collect();
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted, "ids must be time-sortable as written");
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len(), "collision");
+    }
+}

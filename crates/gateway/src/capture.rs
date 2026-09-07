@@ -1,0 +1,505 @@
+//! Recording what went through, without ever making a request wait for it.
+//!
+//! Three rules shape this module:
+//!
+//! 1. The request path does no parsing, no compression and no I/O. It moves
+//!    `Bytes` into a channel and returns.
+//! 2. The channel is bounded and drops on overflow rather than applying
+//!    backpressure. A developer's coding session must never stall because the
+//!    recorder is behind — but a drop is counted and logged at error, because
+//!    for this product a lost trace is a real failure, not a debug detail.
+//! 3. Emission happens in `Drop`, so a client that hits ESC halfway through a
+//!    turn is recorded as an abort with whatever arrived, rather than looking
+//!    like a truncated success.
+
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use bytes::Bytes;
+use http_body::{Body, Frame};
+use hyper::body::Incoming;
+use tokio::sync::mpsc::{Receiver, Sender};
+use tuneloop_core::record::{
+    harness_from_user_agent, new_id, summarize_anthropic_sse, CaptureRecord, Shape, Usage,
+};
+use tuneloop_core::spool::Spool;
+
+/// Beyond this, a response is recorded truncated with a flag rather than held
+/// whole in memory. Generous: real Anthropic SSE responses are far smaller.
+const MAX_CAPTURED_RESPONSE: usize = 32 * 1024 * 1024;
+
+/// Enough queue depth that overflow means something is genuinely wrong.
+const CHANNEL_DEPTH: usize = 1024;
+
+/// What the gateway knows before it forwards.
+#[derive(Debug, Clone)]
+pub struct InFlight {
+    pub id: String,
+    pub received_at_ms: u64,
+    pub key_prefix: String,
+    pub method: String,
+    pub path: String,
+    pub unmatched_route: bool,
+    pub provider_id: String,
+    pub upstream: String,
+    pub model_requested: Option<String>,
+    pub model_upstream: String,
+    pub upstream_url: String,
+    pub stream: bool,
+    pub harness: Option<String>,
+    pub harness_version: Option<String>,
+    pub session_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub betas: Vec<String>,
+    pub request_body: Bytes,
+}
+
+impl InFlight {
+    pub fn begin(key_prefix: &str, method: &str, path: &str, headers: &http::HeaderMap) -> Self {
+        let (harness, harness_version) = headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(harness_from_user_agent)
+            .unwrap_or((None, None));
+
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+
+        Self {
+            id: new_id(),
+            received_at_ms: now_ms(),
+            key_prefix: key_prefix.to_string(),
+            method: method.to_string(),
+            path: path.to_string(),
+            unmatched_route: false,
+            provider_id: String::new(),
+            upstream: String::new(),
+            model_requested: None,
+            model_upstream: String::new(),
+            upstream_url: String::new(),
+            stream: false,
+            harness,
+            harness_version,
+            // Both of these are asserted from LiteLLM's source rather than
+            // observed; whichever is real will show up in the first day of
+            // captures, and the other stays null.
+            session_id: header("x-claude-code-session-id"),
+            agent_id: header("x-claude-code-agent-id"),
+            betas: headers
+                .get_all("anthropic-beta")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .collect(),
+            request_body: Bytes::new(),
+        }
+    }
+}
+
+/// A finished exchange, on its way to the spool.
+pub struct Captured {
+    pub in_flight: InFlight,
+    pub status: u16,
+    pub error_kind: Option<String>,
+    pub upstream_request_id: Option<String>,
+    pub response_body: Bytes,
+    pub response_truncated: bool,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub client_aborted: bool,
+}
+
+#[derive(Clone)]
+pub struct Capture {
+    tx: Sender<Captured>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Capture {
+    /// Hand a finished exchange to the recorder. Never blocks, never fails the
+    /// request.
+    pub fn submit(&self, captured: Captured) {
+        if self.tx.try_send(captured).is_err() {
+            let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::error!(
+                dropped_total = total,
+                "capture queue full: a trace was lost. This is a P0 signal, not a debug line."
+            );
+        }
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Start the recorder. Returns the handle the gateway holds and the task that
+/// drains it.
+pub fn start(
+    spool_dir: impl Into<std::path::PathBuf>,
+) -> std::io::Result<(Capture, tokio::task::JoinHandle<()>)> {
+    let spool = Spool::open(spool_dir)?;
+    let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_DEPTH);
+    let capture = Capture {
+        tx,
+        dropped: Arc::new(AtomicU64::new(0)),
+    };
+    let task = tokio::spawn(run(spool, rx));
+    Ok((capture, task))
+}
+
+/// Drain the channel into the spool.
+///
+/// Parsing lives here rather than on the request path: this is where a body
+/// gets read for its shape and a stream gets summarised for usage, long after
+/// the client has its answer.
+async fn run(mut spool: Spool, mut rx: Receiver<Captured>) {
+    tracing::info!(dir = %spool.dir().display(), "capture spool open");
+    while let Some(captured) = rx.recv().await {
+        let record = build_record(&captured);
+        if let Err(error) = spool.append(
+            &record,
+            &captured.in_flight.request_body,
+            &captured.response_body,
+        ) {
+            tracing::error!(id = %record.id, %error, "failed to append to the spool");
+        }
+    }
+}
+
+fn build_record(captured: &Captured) -> CaptureRecord {
+    let in_flight = &captured.in_flight;
+    let request_body = &in_flight.request_body;
+    let shape = Shape::from_anthropic_request(request_body);
+
+    let (usage, stop_reason, sse_event_count, upstream_message_id) = if in_flight.stream {
+        let summary = summarize_anthropic_sse(&captured.response_body);
+        (
+            summary.usage,
+            summary.stop_reason,
+            summary.event_count,
+            summary.message_id,
+        )
+    } else {
+        let parsed: Option<serde_json::Value> =
+            serde_json::from_slice(&captured.response_body).ok();
+        (
+            Usage::from_anthropic_json(&captured.response_body),
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("stop_reason"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            0,
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+        )
+    };
+
+    CaptureRecord {
+        id: in_flight.id.clone(),
+        received_at_ms: in_flight.received_at_ms,
+        key_prefix: in_flight.key_prefix.clone(),
+        inbound_protocol: "anthropic".to_string(),
+        method: in_flight.method.clone(),
+        path: in_flight.path.clone(),
+        unmatched_route: in_flight.unmatched_route,
+        provider_id: in_flight.provider_id.clone(),
+        upstream: in_flight.upstream.clone(),
+        model_requested: in_flight.model_requested.clone(),
+        model_upstream: in_flight.model_upstream.clone(),
+        upstream_url: in_flight.upstream_url.clone(),
+        body_rewritten: false,
+        stream: in_flight.stream,
+        status: captured.status,
+        stop_reason,
+        error_kind: captured.error_kind.clone(),
+        client_aborted: captured.client_aborted,
+        upstream_request_id: captured.upstream_request_id.clone(),
+        upstream_message_id,
+        ttft_ms: captured.ttft_ms,
+        duration_ms: captured.duration_ms,
+        request_bytes: request_body.len() as u64,
+        response_bytes: captured.response_body.len() as u64,
+        response_truncated: captured.response_truncated,
+        sse_event_count,
+        usage,
+        harness: in_flight.harness.clone(),
+        harness_version: in_flight.harness_version.clone(),
+        session_id: in_flight.session_id.clone(),
+        agent_id: in_flight.agent_id.clone(),
+        betas: in_flight.betas.clone(),
+        shape,
+    }
+}
+
+/// A response body that records itself as it is read.
+///
+/// The accumulation is the only copy anywhere in the pipeline, and it is
+/// unavoidable: the client gets the frames as they pass, and the recorder needs
+/// them again afterwards.
+///
+/// Emission is in `Drop` rather than at end-of-stream, because a client
+/// disconnect drops the body without ever reaching the end. That path is common
+/// — Claude Code cancels turns constantly — and must be recorded as an abort
+/// rather than lost.
+pub struct CaptureBody {
+    inner: Incoming,
+    capture: Capture,
+    state: Option<PendingCapture>,
+}
+
+struct PendingCapture {
+    in_flight: InFlight,
+    status: u16,
+    upstream_request_id: Option<String>,
+    accumulated: Vec<u8>,
+    truncated: bool,
+    started: Instant,
+    first_byte_at: Option<Instant>,
+    finished: bool,
+}
+
+impl CaptureBody {
+    pub fn new(
+        inner: Incoming,
+        capture: Capture,
+        in_flight: InFlight,
+        status: u16,
+        upstream_request_id: Option<String>,
+        started: Instant,
+    ) -> Self {
+        Self {
+            inner,
+            capture,
+            state: Some(PendingCapture {
+                in_flight,
+                status,
+                upstream_request_id,
+                accumulated: Vec::new(),
+                truncated: false,
+                started,
+                first_byte_at: None,
+                finished: false,
+            }),
+        }
+    }
+}
+
+impl Body for CaptureBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+
+        if let Some(state) = this.state.as_mut() {
+            match &polled {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        if state.first_byte_at.is_none() {
+                            state.first_byte_at = Some(Instant::now());
+                        }
+                        let room = MAX_CAPTURED_RESPONSE.saturating_sub(state.accumulated.len());
+                        if room >= data.len() {
+                            state.accumulated.extend_from_slice(data);
+                        } else {
+                            state.accumulated.extend_from_slice(&data[..room]);
+                            state.truncated = true;
+                        }
+                    }
+                }
+                Poll::Ready(None) => state.finished = true,
+                Poll::Ready(Some(Err(_))) => state.finished = true,
+                Poll::Pending => {}
+            }
+        }
+
+        polled
+    }
+}
+
+impl Drop for CaptureBody {
+    fn drop(&mut self) {
+        let Some(state) = self.state.take() else {
+            return;
+        };
+        let now = Instant::now();
+        self.capture.submit(Captured {
+            in_flight: state.in_flight,
+            status: state.status,
+            error_kind: None,
+            upstream_request_id: state.upstream_request_id,
+            response_body: Bytes::from(state.accumulated),
+            response_truncated: state.truncated,
+            ttft_ms: state
+                .first_byte_at
+                .map(|at| at.duration_since(state.started).as_millis() as u64),
+            duration_ms: now.duration_since(state.started).as_millis() as u64,
+            // Dropped before the stream ended: the client went away.
+            client_aborted: !state.finished,
+        });
+    }
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderMap;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                http::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn reads_the_client_fingerprint_off_the_request() {
+        let in_flight = InFlight::begin(
+            "tl_sk_abcdef",
+            "POST",
+            "/v1/messages",
+            &headers(&[
+                ("user-agent", "claude-cli/2.1.233 (external, cli)"),
+                ("x-claude-code-session-id", "sess-abc12345"),
+                ("x-claude-code-agent-id", "agent-1"),
+                (
+                    "anthropic-beta",
+                    "context-management-2025-06-27, fine-grained-tool-streaming-2025-05-14",
+                ),
+            ]),
+        );
+
+        assert_eq!(in_flight.harness.as_deref(), Some("claude-cli"));
+        assert_eq!(in_flight.harness_version.as_deref(), Some("2.1.233"));
+        assert_eq!(in_flight.session_id.as_deref(), Some("sess-abc12345"));
+        assert_eq!(in_flight.agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(
+            in_flight.betas,
+            vec![
+                "context-management-2025-06-27".to_string(),
+                "fine-grained-tool-streaming-2025-05-14".to_string()
+            ],
+            "a comma-joined beta header must split into separate values"
+        );
+    }
+
+    #[test]
+    fn a_request_without_the_session_headers_records_nulls_not_guesses() {
+        let in_flight = InFlight::begin("tl_sk_abcdef", "POST", "/v1/messages", &HeaderMap::new());
+        assert_eq!(in_flight.session_id, None);
+        assert_eq!(in_flight.agent_id, None);
+        assert_eq!(in_flight.harness, None);
+        assert!(in_flight.betas.is_empty());
+    }
+
+    fn captured(stream: bool, response: &'static [u8]) -> Captured {
+        let mut in_flight =
+            InFlight::begin("tl_sk_abcdef", "POST", "/v1/messages", &HeaderMap::new());
+        in_flight.stream = stream;
+        in_flight.provider_id = "anthropic".into();
+        in_flight.upstream = "anthropic".into();
+        in_flight.model_requested = Some("claude-haiku-4-5".into());
+        in_flight.model_upstream = "claude-haiku-4-5".into();
+        in_flight.request_body = Bytes::from_static(
+            br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        Captured {
+            in_flight,
+            status: 200,
+            error_kind: None,
+            upstream_request_id: Some("req_abc".into()),
+            response_body: Bytes::from_static(response),
+            response_truncated: false,
+            ttft_ms: Some(600),
+            duration_ms: 2110,
+            client_aborted: false,
+        }
+    }
+
+    #[test]
+    fn builds_a_record_from_a_streamed_exchange() {
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-haiku-4-5-20251001\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":17}}\n\n";
+        let record = build_record(&captured(true, sse));
+
+        assert_eq!(record.usage.input_tokens, 12);
+        assert_eq!(
+            record.usage.output_tokens, 17,
+            "the final count, not the placeholder"
+        );
+        assert_eq!(record.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(record.upstream_message_id.as_deref(), Some("msg_1"));
+        assert_eq!(record.sse_event_count, 2);
+        assert_eq!(record.shape.message_count, 1);
+        assert_eq!(record.ttft_ms, Some(600));
+        assert!(!record.client_aborted);
+    }
+
+    #[test]
+    fn builds_a_record_from_a_non_streamed_exchange() {
+        let json = br#"{"id":"msg_2","stop_reason":"end_turn","usage":{"input_tokens":13,"output_tokens":5}}"#;
+        let record = build_record(&captured(false, json));
+
+        assert_eq!(record.usage.input_tokens, 13);
+        assert_eq!(record.usage.output_tokens, 5);
+        assert_eq!(record.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(record.upstream_message_id.as_deref(), Some("msg_2"));
+        assert_eq!(record.sse_event_count, 0);
+    }
+
+    #[test]
+    fn an_aborted_stream_still_records_what_arrived() {
+        let partial = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"usage\":{\"input_tokens\":40,\"output_tokens\":1}}}\n\n";
+        let mut c = captured(true, partial);
+        c.client_aborted = true;
+        c.status = 200;
+        let record = build_record(&c);
+
+        assert!(record.client_aborted, "an ESC must not look like a success");
+        assert_eq!(record.usage.input_tokens, 40, "input was already billed");
+        assert_eq!(record.stop_reason, None, "it never finished");
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_drops_and_counts_rather_than_blocking() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let capture = Capture {
+            tx,
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        // Depth 1: the first fills the buffer, the rest must be dropped, and
+        // none of these calls may block.
+        for _ in 0..5 {
+            capture.submit(captured(false, b"{}"));
+        }
+        assert_eq!(capture.dropped(), 4);
+    }
+}

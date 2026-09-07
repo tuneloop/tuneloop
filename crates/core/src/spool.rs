@@ -1,0 +1,389 @@
+//! A durable append-only log of captured requests.
+//!
+//! This is the thing that makes capture the product rather than a nice-to-have.
+//! LiteLLM's equivalent is an in-process queue that silently drops on overflow
+//! and vanishes on crash — the correct trade when logging is secondary to
+//! serving traffic, and the wrong one when the traces *are* the deliverable.
+//!
+//! So bytes land here first, before any database or object store is involved.
+//! A Postgres outage, a slow blob upload or a process crash cannot lose a trace
+//! that reached the spool; the writer catches up afterwards.
+//!
+//! Frame layout, little-endian:
+//!
+//! ```text
+//! magic     4 bytes  "TLR1"
+//! meta_len  u32      length of the JSON record
+//! req_len   u32      length of the raw request body
+//! resp_len  u32      length of the raw response bytes
+//! meta      meta_len JSON
+//! req       req_len  raw
+//! resp      resp_len raw
+//! ```
+//!
+//! Bodies stay raw rather than being base64'd into the JSON, because they are
+//! the ground truth we most care about keeping byte-exact and they are large.
+//!
+//! We flush to the OS on every frame but do not `fsync`. A process crash — the
+//! failure that actually happens — keeps everything already written, because
+//! the page cache outlives the process. Paying an fsync per record to also
+//! survive a machine losing power is not worth the throughput.
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+
+use bytes::Bytes;
+
+use crate::record::CaptureRecord;
+
+const MAGIC: &[u8; 4] = b"TLR1";
+const HEADER_LEN: usize = 4 + 4 + 4 + 4;
+
+/// One captured exchange, as read back off disk.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub record: CaptureRecord,
+    pub request_body: Bytes,
+    pub response_body: Bytes,
+}
+
+pub struct Spool {
+    dir: PathBuf,
+    /// The day the open file belongs to, so we roll at midnight without a timer.
+    open_day: Option<String>,
+    file: Option<File>,
+}
+
+impl Spool {
+    pub fn open(dir: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let dir = dir.into();
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            open_day: None,
+            file: None,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Append one exchange. Returns the number of bytes written.
+    pub fn append(
+        &mut self,
+        record: &CaptureRecord,
+        request_body: &[u8],
+        response_body: &[u8],
+    ) -> std::io::Result<usize> {
+        let meta = serde_json::to_vec(record)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+
+        let day = day_of(record.received_at_ms);
+        let file = self.file_for(&day)?;
+
+        let mut frame =
+            Vec::with_capacity(HEADER_LEN + meta.len() + request_body.len() + response_body.len());
+        frame.extend_from_slice(MAGIC);
+        frame.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&(request_body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&(response_body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&meta);
+        frame.extend_from_slice(request_body);
+        frame.extend_from_slice(response_body);
+
+        // One write call, so a frame is never interleaved with another writer's.
+        file.write_all(&frame)?;
+        file.flush()?;
+        Ok(frame.len())
+    }
+
+    fn file_for(&mut self, day: &str) -> std::io::Result<&mut File> {
+        if self.open_day.as_deref() != Some(day) {
+            let path = self.dir.join(format!("{day}.tlr"));
+            let file = OpenOptions::new().create(true).append(true).open(path)?;
+            self.file = Some(file);
+            self.open_day = Some(day.to_string());
+        }
+        Ok(self.file.as_mut().expect("just set"))
+    }
+
+    /// Every spool file, oldest first.
+    pub fn files(&self) -> std::io::Result<Vec<PathBuf>> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&self.dir)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "tlr"))
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
+}
+
+/// Read frames back from one spool file.
+///
+/// A torn tail — the last frame of a process that died mid-append — ends
+/// iteration cleanly rather than erroring. Everything fully written is
+/// readable, and a partial frame is discarded, which is the durability
+/// semantic the writer is built around.
+pub struct SpoolReader {
+    reader: BufReader<File>,
+}
+
+impl SpoolReader {
+    pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Ok(Self {
+            reader: BufReader::new(File::open(path)?),
+        })
+    }
+
+    fn read_exact_or_eof(&mut self, buf: &mut [u8]) -> std::io::Result<bool> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.reader.read(&mut buf[filled..])? {
+                0 => return Ok(false), // clean EOF, or a torn frame
+                n => filled += n,
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Iterator for SpoolReader {
+    type Item = Frame;
+
+    fn next(&mut self) -> Option<Frame> {
+        let mut header = [0u8; HEADER_LEN];
+        if !self.read_exact_or_eof(&mut header).ok()? {
+            return None;
+        }
+        if &header[0..4] != MAGIC {
+            // Desync: refuse to guess where the next frame starts.
+            return None;
+        }
+
+        let meta_len = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+        let req_len = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+        let resp_len = u32::from_le_bytes(header[12..16].try_into().ok()?) as usize;
+
+        let mut meta = vec![0u8; meta_len];
+        if !self.read_exact_or_eof(&mut meta).ok()? {
+            return None;
+        }
+        let mut request_body = vec![0u8; req_len];
+        if !self.read_exact_or_eof(&mut request_body).ok()? {
+            return None;
+        }
+        let mut response_body = vec![0u8; resp_len];
+        if !self.read_exact_or_eof(&mut response_body).ok()? {
+            return None;
+        }
+
+        let record: CaptureRecord = serde_json::from_slice(&meta).ok()?;
+        Some(Frame {
+            record,
+            request_body: Bytes::from(request_body),
+            response_body: Bytes::from(response_body),
+        })
+    }
+}
+
+/// `YYYY-MM-DD` from a unix-millis timestamp, so retention is a file operation.
+fn day_of(millis: u64) -> String {
+    let days = (millis / 86_400_000) as i64;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Howard Hinnant's days-from-civil, inverted. Avoids a date dependency for
+/// the one thing we need a calendar for.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::{Shape, Usage};
+
+    fn record(id: &str, millis: u64) -> CaptureRecord {
+        CaptureRecord {
+            id: id.to_string(),
+            received_at_ms: millis,
+            key_prefix: "tl_sk_abcdef".into(),
+            inbound_protocol: "anthropic".into(),
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            unmatched_route: false,
+            provider_id: "anthropic".into(),
+            upstream: "anthropic".into(),
+            model_requested: Some("claude-opus-5".into()),
+            model_upstream: "claude-opus-5".into(),
+            upstream_url: "https://api.anthropic.com/v1/messages".into(),
+            body_rewritten: false,
+            stream: true,
+            status: 200,
+            stop_reason: Some("end_turn".into()),
+            error_kind: None,
+            client_aborted: false,
+            upstream_request_id: None,
+            upstream_message_id: None,
+            ttft_ms: Some(600),
+            duration_ms: 2110,
+            request_bytes: 9,
+            response_bytes: 11,
+            response_truncated: false,
+            sse_event_count: 6,
+            usage: Usage::default(),
+            harness: Some("claude-cli".into()),
+            harness_version: Some("2.1.233".into()),
+            session_id: None,
+            agent_id: None,
+            betas: vec![],
+            shape: Shape::default(),
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tlr-spool-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn round_trips_records_and_bodies_byte_for_byte() {
+        let dir = temp_dir("roundtrip");
+        let mut spool = Spool::open(&dir).unwrap();
+
+        // Anthropic's SSE padding is the detail that proves byte fidelity.
+        let req = br#"{"model":"claude-opus-5"}"#;
+        let resp = b"event: message_stop\ndata: {\"type\":\"message_stop\"}       \n\n";
+        spool
+            .append(&record("a", 1_760_000_000_000), req, resp)
+            .unwrap();
+        spool
+            .append(&record("b", 1_760_000_000_001), req, resp)
+            .unwrap();
+
+        let files = spool.files().unwrap();
+        assert_eq!(files.len(), 1);
+
+        let frames: Vec<Frame> = SpoolReader::open(&files[0]).unwrap().collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].record.id, "a");
+        assert_eq!(frames[1].record.id, "b");
+        assert_eq!(&frames[0].request_body[..], req);
+        assert_eq!(&frames[0].response_body[..], resp);
+    }
+
+    #[test]
+    fn a_torn_tail_ends_iteration_instead_of_losing_the_file() {
+        let dir = temp_dir("torn");
+        let mut spool = Spool::open(&dir).unwrap();
+        spool
+            .append(&record("good", 1_760_000_000_000), b"{}", b"ok")
+            .unwrap();
+        spool
+            .append(&record("also-good", 1_760_000_000_001), b"{}", b"ok")
+            .unwrap();
+
+        // Simulate a process dying mid-append: the tail of the second frame
+        // never reached disk.
+        let path = spool.files().unwrap()[0].clone();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 12);
+        std::fs::write(&path, bytes).unwrap();
+
+        let frames: Vec<Frame> = SpoolReader::open(&path).unwrap().collect();
+        assert_eq!(
+            frames.len(),
+            1,
+            "the whole frames before the tear must survive"
+        );
+        assert_eq!(frames[0].record.id, "good");
+    }
+
+    #[test]
+    fn an_empty_spool_reads_as_no_frames() {
+        let dir = temp_dir("empty");
+        let mut spool = Spool::open(&dir).unwrap();
+        spool
+            .append(&record("x", 1_760_000_000_000), b"", b"")
+            .unwrap();
+        let frames: Vec<Frame> = SpoolReader::open(&spool.files().unwrap()[0])
+            .unwrap()
+            .collect();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].request_body.is_empty());
+    }
+
+    #[test]
+    fn reopening_appends_rather_than_truncating() {
+        let dir = temp_dir("reopen");
+        Spool::open(&dir)
+            .unwrap()
+            .append(&record("first", 1_760_000_000_000), b"{}", b"a")
+            .unwrap();
+        let mut second = Spool::open(&dir).unwrap();
+        second
+            .append(&record("second", 1_760_000_000_001), b"{}", b"b")
+            .unwrap();
+
+        let frames: Vec<Frame> = SpoolReader::open(&second.files().unwrap()[0])
+            .unwrap()
+            .collect();
+        assert_eq!(
+            frames.len(),
+            2,
+            "a restart must not lose yesterday's traces"
+        );
+    }
+
+    #[test]
+    fn rolls_to_a_new_file_on_a_new_day() {
+        let dir = temp_dir("roll");
+        let mut spool = Spool::open(&dir).unwrap();
+        spool
+            .append(&record("day1", 1_760_000_000_000), b"{}", b"a")
+            .unwrap();
+        spool
+            .append(&record("day2", 1_760_000_000_000 + 86_400_000), b"{}", b"b")
+            .unwrap();
+        assert_eq!(spool.files().unwrap().len(), 2, "retention wants day files");
+    }
+
+    #[test]
+    fn a_multi_megabyte_body_survives_intact() {
+        let dir = temp_dir("big");
+        let mut spool = Spool::open(&dir).unwrap();
+        let big = vec![b'x'; 3 * 1024 * 1024];
+        spool
+            .append(&record("big", 1_760_000_000_000), &big, b"ok")
+            .unwrap();
+
+        let frames: Vec<Frame> = SpoolReader::open(&spool.files().unwrap()[0])
+            .unwrap()
+            .collect();
+        assert_eq!(frames[0].request_body.len(), big.len());
+        assert_eq!(&frames[0].request_body[..], &big[..]);
+    }
+
+    #[test]
+    fn day_names_are_calendar_correct() {
+        // 2025-10-09T07:33:20Z
+        assert_eq!(day_of(1_760_000_000_000), "2025-10-09");
+        assert_eq!(day_of(0), "1970-01-01");
+        // A leap day, since the civil-date maths is the risky part.
+        assert_eq!(day_of(1_709_164_800_000), "2024-02-29");
+    }
+}

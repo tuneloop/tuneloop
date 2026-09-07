@@ -2,6 +2,7 @@
 
 mod app;
 mod auth;
+mod capture;
 mod client;
 mod error;
 mod forward;
@@ -14,6 +15,7 @@ use tuneloop_core::{Config, Registry};
 
 const DEFAULT_CONFIG_PATH: &str = "router.config.yaml";
 const DEFAULT_BIND: &str = "127.0.0.1:4318";
+const DEFAULT_SPOOL_DIR: &str = "spool";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -63,11 +65,16 @@ async fn main() -> anyhow::Result<()> {
     let client = client::build();
     client::prewarm(&client, &base_urls).await;
 
+    let spool_dir =
+        std::env::var("ROUTER_SPOOL_DIR").unwrap_or_else(|_| DEFAULT_SPOOL_DIR.to_string());
+    let (capture, _writer) = capture::start(&spool_dir)
+        .with_context(|| format!("opening the capture spool at {spool_dir}"))?;
+
     let state = app::AppState {
         registry: Arc::new(registry),
         client,
         keys,
-        capture: None,
+        capture: Some(capture),
     };
 
     let bind = std::env::var("ROUTER_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());

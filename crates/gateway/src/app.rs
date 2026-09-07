@@ -1,6 +1,7 @@
 //! The axum application: state, routes, and the Anthropic surface.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, FromRef, OriginalUri, State};
 use axum::response::{IntoResponse, Response};
@@ -8,12 +9,12 @@ use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
-use tokio::sync::mpsc::UnboundedSender;
 use tuneloop_core::config::Protocol;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::{peek, Registry, Resolved};
 
 use crate::auth::{ApiKey, KeySet};
+use crate::capture::{Capture, CaptureBody, Captured, InFlight};
 use crate::client::UpstreamClient;
 use crate::error::{bad_request, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
@@ -24,9 +25,8 @@ pub struct AppState {
     pub registry: Arc<Registry>,
     pub client: UpstreamClient,
     pub keys: KeySet,
-    /// Where relayed bytes go. Wired to the spool in the capture milestone;
-    /// until then the receiver is dropped and sends are no-ops.
-    pub capture: Option<UnboundedSender<Bytes>>,
+    /// The recorder. `None` disables capture entirely.
+    pub capture: Option<Capture>,
 }
 
 impl FromRef<AppState> for KeySet {
@@ -48,8 +48,18 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn healthz() -> &'static str {
-    "ok"
+/// Health, plus the one number that must never be quietly nonzero.
+///
+/// A dropped trace is a lost eval sample, so it is surfaced where a monitor
+/// will see it rather than left in a log line someone has to go looking for.
+async fn healthz(State(state): State<AppState>) -> Response {
+    let dropped = state.capture.as_ref().map(|c| c.dropped()).unwrap_or(0);
+    axum::Json(serde_json::json!({
+        "status": if dropped == 0 { "ok" } else { "degraded" },
+        "capture": if state.capture.is_some() { "on" } else { "off" },
+        "traces_dropped": dropped,
+    }))
+    .into_response()
 }
 
 /// `GET /v1/models`, served from our own registry rather than proxied, so the
@@ -138,7 +148,10 @@ async fn catch_all(
             resolved.upstream
         ));
     }
-    relay(&state, &resolved, &key, method, &uri, headers, body).await
+
+    let mut in_flight = InFlight::begin(&key.prefix, method.as_str(), uri.path(), &headers);
+    in_flight.unmatched_route = true;
+    relay(&state, &resolved, in_flight, method, &uri, headers, body).await
 }
 
 async fn proxy(
@@ -149,9 +162,16 @@ async fn proxy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let mut in_flight = InFlight::begin(&key.prefix, method.as_str(), uri.path(), &headers);
+
     let Some(model) = requested_model(&body) else {
         return bad_request("request body is not a JSON object with a top-level `model` string");
     };
+
+    in_flight.model_requested = Some(model.clone());
+    in_flight.stream = peek::peek(&body, DEFAULT_PEEK_LIMIT_BYTES)
+        .stream
+        .unwrap_or(false);
 
     let resolved = match state.registry.resolve(&model, Protocol::Anthropic) {
         Ok(resolved) => resolved,
@@ -168,19 +188,20 @@ async fn proxy(
         ));
     }
 
-    relay(&state, &resolved, &key, method, uri, headers, body).await
+    relay(&state, &resolved, in_flight, method, uri, headers, body).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn relay(
     state: &AppState,
     resolved: &Resolved,
-    key: &ApiKey,
+    mut in_flight: InFlight,
     method: Method,
     inbound_uri: &http::Uri,
     inbound_headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let started = Instant::now();
     // The whole path *and query* the client sent, not a route constant: a
     // dropped query string is invisible until an upstream behaves oddly.
     let path_and_query = inbound_uri
@@ -192,6 +213,13 @@ async fn relay(
         Ok(uri) => uri,
         Err(error) => return upstream_unreachable(&error.to_string()),
     };
+
+    in_flight.provider_id = resolved.provider_id.clone();
+    in_flight.upstream = resolved.upstream.to_string();
+    in_flight.model_upstream = resolved.upstream_model.clone();
+    in_flight.upstream_url = uri.to_string();
+    // A refcount bump, not a copy: the recorder and the upstream share bytes.
+    in_flight.request_body = body.clone();
 
     let outbound = Outbound {
         method,
@@ -205,19 +233,33 @@ async fn relay(
         Err(error) => {
             tracing::warn!(
                 provider = %resolved.provider_id,
-                key = %key.prefix,
+                key = %in_flight.key_prefix,
                 %error,
                 "upstream call failed"
             );
+            if let Some(capture) = &state.capture {
+                capture.submit(Captured {
+                    in_flight,
+                    status: 502,
+                    error_kind: Some("upstream_unreachable".to_string()),
+                    upstream_request_id: None,
+                    response_body: Bytes::new(),
+                    response_truncated: false,
+                    ttft_ms: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    client_aborted: false,
+                });
+            }
             return upstream_unreachable(&error.to_string());
         }
     };
 
     tracing::info!(
+        id = %in_flight.id,
         provider = %resolved.provider_id,
         upstream = %resolved.upstream,
         model = %resolved.upstream_model,
-        key = %key.prefix,
+        key = %in_flight.key_prefix,
         status = relayed.status().as_u16(),
         "relayed"
     );
@@ -230,19 +272,51 @@ async fn relay(
             status,
             headers,
             body,
-        } => build_response(status, &headers, axum::body::Body::from(body)),
+        } => {
+            if let Some(capture) = &state.capture {
+                capture.submit(Captured {
+                    in_flight,
+                    status: status.as_u16(),
+                    error_kind: Some("upstream_error".to_string()),
+                    upstream_request_id: request_id(&headers),
+                    response_body: body.clone(),
+                    response_truncated: false,
+                    ttft_ms: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    client_aborted: false,
+                });
+            }
+            build_response(status, &headers, axum::body::Body::from(body))
+        }
         Relay::Stream {
             status,
             headers,
             body,
         } => {
-            let streamed = match state.capture.clone() {
-                Some(sink) => forward::tee(body, sink),
+            let out = match state.capture.clone() {
+                // The body records itself as the client reads it, and emits on
+                // drop -- which is also what catches a mid-turn disconnect.
+                Some(capture) => axum::body::Body::new(CaptureBody::new(
+                    body,
+                    capture,
+                    in_flight,
+                    status.as_u16(),
+                    request_id(&headers),
+                    started,
+                )),
                 None => axum::body::Body::new(body),
             };
-            build_response(status, &headers, streamed)
+            build_response(status, &headers, out)
         }
     }
+}
+
+fn request_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("request-id")
+        .or_else(|| headers.get("x-request-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
 }
 
 fn build_response(status: StatusCode, upstream: &HeaderMap, body: axum::body::Body) -> Response {
