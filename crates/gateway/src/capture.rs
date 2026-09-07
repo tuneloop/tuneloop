@@ -23,7 +23,8 @@ use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tuneloop_core::record::{
-    harness_from_user_agent, new_id, summarize_anthropic_sse, CaptureRecord, Shape, Usage,
+    harness_from_user_agent, new_id, redact_headers, summarize_anthropic_sse, CaptureRecord, Shape,
+    Usage,
 };
 use tuneloop_core::spool::Spool;
 
@@ -55,6 +56,10 @@ pub struct InFlight {
     pub agent_id: Option<String>,
     pub betas: Vec<String>,
     pub request_body: Bytes,
+    /// Everything the client sent, credentials redacted. Kept whole rather
+    /// than only the fields we currently parse, because the point is to find
+    /// out what a harness does that we did not think to look for.
+    pub request_headers: std::collections::BTreeMap<String, String>,
 }
 
 impl InFlight {
@@ -101,6 +106,11 @@ impl InFlight {
                 .filter(|v| !v.is_empty())
                 .collect(),
             request_body: Bytes::new(),
+            request_headers: redact_headers(
+                headers
+                    .iter()
+                    .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
+            ),
         }
     }
 }
@@ -112,6 +122,7 @@ pub struct Captured {
     pub error_kind: Option<String>,
     pub upstream_request_id: Option<String>,
     pub response_body: Bytes,
+    pub response_headers: std::collections::BTreeMap<String, String>,
     pub response_truncated: bool,
     pub ttft_ms: Option<u64>,
     pub duration_ms: u64,
@@ -242,6 +253,8 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         agent_id: in_flight.agent_id.clone(),
         betas: in_flight.betas.clone(),
         shape,
+        request_headers: in_flight.request_headers.clone(),
+        response_headers: captured.response_headers.clone(),
     }
 }
 
@@ -265,6 +278,7 @@ struct PendingCapture {
     in_flight: InFlight,
     status: u16,
     upstream_request_id: Option<String>,
+    response_headers: std::collections::BTreeMap<String, String>,
     accumulated: Vec<u8>,
     truncated: bool,
     started: Instant,
@@ -273,12 +287,14 @@ struct PendingCapture {
 }
 
 impl CaptureBody {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         inner: Incoming,
         capture: Capture,
         in_flight: InFlight,
         status: u16,
         upstream_request_id: Option<String>,
+        response_headers: std::collections::BTreeMap<String, String>,
         started: Instant,
     ) -> Self {
         Self {
@@ -288,6 +304,7 @@ impl CaptureBody {
                 in_flight,
                 status,
                 upstream_request_id,
+                response_headers,
                 accumulated: Vec::new(),
                 truncated: false,
                 started,
@@ -347,6 +364,7 @@ impl Drop for CaptureBody {
             error_kind: None,
             upstream_request_id: state.upstream_request_id,
             response_body: Bytes::from(state.accumulated),
+            response_headers: state.response_headers,
             response_truncated: state.truncated,
             ttft_ms: state
                 .first_byte_at
@@ -438,6 +456,7 @@ mod tests {
             error_kind: None,
             upstream_request_id: Some("req_abc".into()),
             response_body: Bytes::from_static(response),
+            response_headers: Default::default(),
             response_truncated: false,
             ttft_ms: Some(600),
             duration_ms: 2110,

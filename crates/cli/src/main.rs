@@ -53,6 +53,9 @@ enum Command {
         /// Print the raw response bytes, SSE framing and all.
         #[arg(long, conflicts_with_all = ["request", "response"])]
         raw: bool,
+        /// Print every header the client sent and the upstream returned.
+        #[arg(long)]
+        headers: bool,
     },
     /// Aggregate what has been captured.
     Stats {
@@ -208,7 +211,8 @@ async fn main() -> Result<()> {
             request,
             response,
             raw,
-        } => show(&frames, &id, request, response, raw)?,
+            headers,
+        } => show(&frames, &id, request, response, raw, headers)?,
         Command::Stats { by } => stats(&frames, &by)?,
         Command::Migrate { .. } | Command::Drain { .. } | Command::Keys { .. } => {
             unreachable!("handled above")
@@ -300,7 +304,14 @@ fn summary_line(r: &CaptureRecord) -> String {
     )
 }
 
-fn show(frames: &[Frame], id: &str, request: bool, response: bool, raw: bool) -> Result<()> {
+fn show(
+    frames: &[Frame],
+    id: &str,
+    request: bool,
+    response: bool,
+    raw: bool,
+    headers: bool,
+) -> Result<()> {
     let matches: Vec<&Frame> = frames.iter().filter(|f| f.record.id.contains(id)).collect();
 
     let frame = match matches.as_slice() {
@@ -308,6 +319,20 @@ fn show(frames: &[Frame], id: &str, request: bool, response: bool, raw: bool) ->
         [one] => *one,
         many => anyhow::bail!("`{id}` matches {} requests; be more specific", many.len()),
     };
+
+    if headers {
+        // Credential values were reduced to their shape at capture time, so
+        // what prints here is what is stored: never the material.
+        println!("── request headers ─────────────────────────────────");
+        for (name, value) in &frame.record.request_headers {
+            println!("  {name}: {value}");
+        }
+        println!("── response headers ────────────────────────────────");
+        for (name, value) in &frame.record.response_headers {
+            println!("  {name}: {value}");
+        }
+        return Ok(());
+    }
 
     if request {
         print_json_or_raw(&frame.request_body);
@@ -419,7 +444,7 @@ fn show(frames: &[Frame], id: &str, request: bool, response: bool, raw: bool) ->
         );
     }
     println!();
-    println!("  --request / --response / --raw for the bodies");
+    println!("  --request / --response / --raw for the bodies, --headers for headers");
     Ok(())
 }
 

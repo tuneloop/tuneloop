@@ -276,6 +276,8 @@ mod tests {
             agent_id: None,
             betas: vec![],
             shape: Shape::default(),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
         }
     }
 

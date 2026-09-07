@@ -19,6 +19,7 @@ use crate::client::UpstreamClient;
 use crate::error::{bad_request, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers};
+use tuneloop_core::record::redact_headers;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -251,6 +252,7 @@ async fn relay(
                     error_kind: Some("upstream_unreachable".to_string()),
                     upstream_request_id: None,
                     response_body: Bytes::new(),
+                    response_headers: Default::default(),
                     response_truncated: false,
                     ttft_ms: None,
                     duration_ms: started.elapsed().as_millis() as u64,
@@ -287,6 +289,7 @@ async fn relay(
                     error_kind: Some("upstream_error".to_string()),
                     upstream_request_id: request_id(&headers),
                     response_body: body.clone(),
+                    response_headers: stored_headers(&headers),
                     response_truncated: false,
                     ttft_ms: None,
                     duration_ms: started.elapsed().as_millis() as u64,
@@ -315,6 +318,7 @@ async fn relay(
                     in_flight,
                     status.as_u16(),
                     request_id(&headers),
+                    stored_headers(&headers),
                     started,
                 )),
                 None => axum::body::Body::new(body),
@@ -330,6 +334,16 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
         .get(http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"))
+}
+
+/// Response headers as we store them: everything the upstream sent, with any
+/// credential-shaped value reduced to its shape.
+fn stored_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, String> {
+    redact_headers(
+        headers
+            .iter()
+            .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
+    )
 }
 
 fn request_id(headers: &HeaderMap) -> Option<String> {

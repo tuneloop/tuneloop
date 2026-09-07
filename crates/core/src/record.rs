@@ -10,6 +10,7 @@
 //! what is the model mix, how big are these contexts, how often do turns abort —
 //! never need to open a body.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -211,6 +212,77 @@ fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Headers whose value is a credential and must never be stored.
+///
+/// The redaction keeps the *shape* — the auth scheme and the length — because
+/// that is what distinguishes an OAuth bearer from an API key when you are
+/// working out what a client actually sent, and neither fact helps an attacker
+/// who has the record.
+const SENSITIVE_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "cookie",
+    "set-cookie",
+    "x-tuneloop-key",
+];
+
+/// Longer than this and a header value is truncated. Nothing legitimate is
+/// close; a client that sends more is not owed unbounded storage.
+const MAX_HEADER_VALUE: usize = 1024;
+
+pub fn is_sensitive_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_HEADERS.contains(&lower.as_str()) || lower.starts_with("x-amz-security-token")
+}
+
+/// Redact one header value for storage.
+fn redact_value(name: &str, value: &str) -> String {
+    if !is_sensitive_header(name) {
+        return if value.len() > MAX_HEADER_VALUE {
+            format!(
+                "{}… [truncated, {} chars]",
+                &value[..MAX_HEADER_VALUE],
+                value.len()
+            )
+        } else {
+            value.to_string()
+        };
+    }
+    // Keep the scheme when there is one: `Bearer` versus `Basic` versus a bare
+    // key is exactly the distinction worth being able to see later.
+    match value.split_once(' ') {
+        Some((scheme, rest)) if !rest.is_empty() => {
+            format!("{scheme} [redacted, {} chars]", rest.len())
+        }
+        _ => format!("[redacted, {} chars]", value.len()),
+    }
+}
+
+/// Build the stored header map from whatever the transport hands us.
+///
+/// Takes name/value pairs rather than an `http::HeaderMap` so the policy stays
+/// in core, testable, with no transport dependency.
+pub fn redact_headers<'a, I>(pairs: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut out = BTreeMap::new();
+    for (name, value) in pairs {
+        let key = name.to_ascii_lowercase();
+        let redacted = redact_value(&key, value);
+        // Repeated headers join, so nothing is silently dropped.
+        out.entry(key)
+            .and_modify(|existing: &mut String| {
+                existing.push_str(", ");
+                existing.push_str(&redacted);
+            })
+            .or_insert(redacted);
+    }
+    out
+}
+
 /// Cheap structural facts about a request, so the common queries never open a body.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shape {
@@ -358,6 +430,14 @@ pub struct CaptureRecord {
     pub betas: Vec<String>,
 
     pub shape: Shape,
+
+    /// Every header the client sent, credentials redacted. This is how we find
+    /// out what a harness actually does rather than what its docs say.
+    #[serde(default)]
+    pub request_headers: BTreeMap<String, String>,
+    /// Every header the upstream returned, same treatment.
+    #[serde(default)]
+    pub response_headers: BTreeMap<String, String>,
 }
 
 #[cfg(test)]
@@ -531,5 +611,78 @@ mod tests {
             "thinking is a share of output, and most of this turn was thinking"
         );
         assert_eq!(usage.cache_read_tokens, 38358);
+    }
+
+    #[test]
+    fn an_oauth_bearer_is_redacted_but_still_recognisable() {
+        // Distinguishing an OAuth bearer from an API key is the whole point of
+        // capturing headers; the token itself never is.
+        let headers = redact_headers([(
+            "authorization",
+            "Bearer sk-ant-oat01-SECRETSECRETSECRETSECRET",
+        )]);
+        let value = &headers["authorization"];
+        assert!(value.starts_with("Bearer [redacted"), "{value}");
+        assert!(!value.contains("SECRET"), "{value}");
+        assert!(value.contains("37 chars"), "the length survives: {value}");
+    }
+
+    #[test]
+    fn every_credential_header_is_redacted() {
+        for name in [
+            "authorization",
+            "Authorization",
+            "x-api-key",
+            "X-API-Key",
+            "api-key",
+            "proxy-authorization",
+            "cookie",
+            "x-tuneloop-key",
+            "x-amz-security-token",
+        ] {
+            let headers = redact_headers([(name, "SUPERSECRETVALUE")]);
+            let stored = headers.values().next().unwrap();
+            assert!(!stored.contains("SUPERSECRET"), "{name} leaked: {stored}");
+        }
+    }
+
+    #[test]
+    fn ordinary_headers_are_kept_verbatim() {
+        let headers = redact_headers([
+            ("user-agent", "claude-cli/2.1.263 (external, cli)"),
+            ("anthropic-beta", "context-management-2025-06-27"),
+            ("x-claude-code-session-id", "eff4484a-1949-4323"),
+        ]);
+        assert_eq!(headers["user-agent"], "claude-cli/2.1.263 (external, cli)");
+        assert_eq!(headers["anthropic-beta"], "context-management-2025-06-27");
+        assert_eq!(headers["x-claude-code-session-id"], "eff4484a-1949-4323");
+    }
+
+    #[test]
+    fn names_are_normalised_so_a_query_does_not_have_to_guess_case() {
+        let headers = redact_headers([("User-Agent", "x"), ("ANTHROPIC-BETA", "y")]);
+        assert!(headers.contains_key("user-agent"));
+        assert!(headers.contains_key("anthropic-beta"));
+    }
+
+    #[test]
+    fn repeated_headers_are_joined_rather_than_lost() {
+        let headers = redact_headers([("anthropic-beta", "one"), ("anthropic-beta", "two")]);
+        assert_eq!(headers["anthropic-beta"], "one, two");
+    }
+
+    #[test]
+    fn an_absurd_header_value_is_truncated() {
+        let huge = "x".repeat(5000);
+        let headers = redact_headers([("x-something", huge.as_str())]);
+        let stored = &headers["x-something"];
+        assert!(stored.len() < 1200, "{}", stored.len());
+        assert!(stored.contains("truncated, 5000 chars"));
+    }
+
+    #[test]
+    fn a_bare_credential_with_no_scheme_is_still_redacted() {
+        let headers = redact_headers([("x-api-key", "sk-ant-api03-NOSPACESHERE")]);
+        assert_eq!(headers["x-api-key"], "[redacted, 25 chars]");
     }
 }
