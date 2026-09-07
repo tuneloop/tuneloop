@@ -11,11 +11,16 @@ mod headers;
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
+use tuneloop_core::blob::LocalFs;
+use tuneloop_core::store::Store;
+use tuneloop_core::writer::Writer;
 use tuneloop_core::{Config, Registry};
 
 const DEFAULT_CONFIG_PATH: &str = "router.config.yaml";
 const DEFAULT_BIND: &str = "127.0.0.1:4318";
 const DEFAULT_SPOOL_DIR: &str = "spool";
+const DEFAULT_BLOB_DIR: &str = "blobs";
+const DRAIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -69,6 +74,41 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("ROUTER_SPOOL_DIR").unwrap_or_else(|_| DEFAULT_SPOOL_DIR.to_string());
     let (capture, _writer) = capture::start(&spool_dir)
         .with_context(|| format!("opening the capture spool at {spool_dir}"))?;
+
+    // The writer is optional. Without a database the gateway still captures
+    // everything -- the spool is the durable store, and Postgres is the
+    // queryable projection of it.
+    match std::env::var("DATABASE_URL") {
+        Ok(url) => {
+            let store = Store::connect(&url)
+                .await
+                .context("connecting to postgres")?;
+            let blob_dir =
+                std::env::var("ROUTER_BLOB_DIR").unwrap_or_else(|_| DEFAULT_BLOB_DIR.to_string());
+            let blobs = LocalFs::open(&blob_dir)
+                .with_context(|| format!("opening the blob store at {blob_dir}"))?;
+            let mut writer = Writer::new(&spool_dir, blobs, store);
+            tracing::info!(blobs = %blob_dir, "draining the spool into postgres");
+            tokio::spawn(async move {
+                loop {
+                    match writer.drain_once().await {
+                        Ok(report) if report.read > 0 => tracing::info!(
+                            read = report.read,
+                            written = report.written,
+                            duplicates = report.duplicates,
+                            "drained"
+                        ),
+                        Ok(_) => {}
+                        // The checkpoint did not advance past the failure, so
+                        // the next pass retries it. Nothing is lost meanwhile.
+                        Err(error) => tracing::error!(%error, "drain failed; will retry"),
+                    }
+                    tokio::time::sleep(DRAIN_INTERVAL).await;
+                }
+            });
+        }
+        Err(_) => tracing::info!("DATABASE_URL unset: capturing to the spool only"),
+    }
 
     let state = app::AppState {
         registry: Arc::new(registry),

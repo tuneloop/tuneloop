@@ -30,7 +30,7 @@
 //! survive a machine losing power is not worth the throughput.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -129,13 +129,35 @@ impl Spool {
 /// semantic the writer is built around.
 pub struct SpoolReader {
     reader: BufReader<File>,
+    /// Bytes consumed by frames returned so far. A partially-read torn frame
+    /// does not advance this, so resuming from it re-reads the tear rather
+    /// than starting mid-frame.
+    offset: u64,
+    pending: u64,
 }
 
 impl SpoolReader {
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::open_at(path, 0)
+    }
+
+    /// Resume reading from a byte offset a previous run recorded.
+    pub fn open_at(path: impl AsRef<Path>, offset: u64) -> std::io::Result<Self> {
+        let mut file = File::open(path)?;
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
         Ok(Self {
-            reader: BufReader::new(File::open(path)?),
+            reader: BufReader::new(file),
+            offset,
+            pending: 0,
         })
+    }
+
+    /// The offset just past the last complete frame returned. Safe to persist:
+    /// resuming here yields exactly the frames not yet seen.
+    pub fn offset(&self) -> u64 {
+        self.offset
     }
 
     fn read_exact_or_eof(&mut self, buf: &mut [u8]) -> std::io::Result<bool> {
@@ -146,6 +168,7 @@ impl SpoolReader {
                 n => filled += n,
             }
         }
+        self.pending += buf.len() as u64;
         Ok(true)
     }
 }
@@ -154,6 +177,7 @@ impl Iterator for SpoolReader {
     type Item = Frame;
 
     fn next(&mut self) -> Option<Frame> {
+        self.pending = 0;
         let mut header = [0u8; HEADER_LEN];
         if !self.read_exact_or_eof(&mut header).ok()? {
             return None;
@@ -181,6 +205,7 @@ impl Iterator for SpoolReader {
         }
 
         let record: CaptureRecord = serde_json::from_slice(&meta).ok()?;
+        self.offset += self.pending;
         Some(Frame {
             record,
             request_body: Bytes::from(request_body),
@@ -385,5 +410,58 @@ mod tests {
         assert_eq!(day_of(0), "1970-01-01");
         // A leap day, since the civil-date maths is the risky part.
         assert_eq!(day_of(1_709_164_800_000), "2024-02-29");
+    }
+
+    #[test]
+    fn an_offset_resumes_exactly_where_reading_stopped() {
+        let dir = temp_dir("offset");
+        let mut spool = Spool::open(&dir).unwrap();
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            spool
+                .append(&record(id, 1_760_000_000_000 + i as u64), b"{}", b"ok")
+                .unwrap();
+        }
+        let path = spool.files().unwrap()[0].clone();
+
+        let mut reader = SpoolReader::open(&path).unwrap();
+        let first = reader.next().unwrap();
+        assert_eq!(first.record.id, "a");
+        let after_first = reader.offset();
+
+        let rest: Vec<Frame> = SpoolReader::open_at(&path, after_first).unwrap().collect();
+        assert_eq!(
+            rest.iter()
+                .map(|f| f.record.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "c"],
+            "resuming must not repeat or skip"
+        );
+    }
+
+    #[test]
+    fn a_torn_frame_does_not_advance_the_offset() {
+        let dir = temp_dir("torn-offset");
+        let mut spool = Spool::open(&dir).unwrap();
+        spool
+            .append(&record("whole", 1_760_000_000_000), b"{}", b"ok")
+            .unwrap();
+        spool
+            .append(&record("torn", 1_760_000_000_001), b"{}", b"ok")
+            .unwrap();
+
+        let path = spool.files().unwrap()[0].clone();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 12);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut reader = SpoolReader::open(&path).unwrap();
+        assert_eq!(reader.next().unwrap().record.id, "whole");
+        let after_whole = reader.offset();
+        assert!(reader.next().is_none());
+        assert_eq!(
+            reader.offset(),
+            after_whole,
+            "the offset must stay before the tear so a later, complete write is read"
+        );
     }
 }

@@ -60,10 +60,60 @@ enum Command {
         #[arg(long, default_value = "model")]
         by: String,
     },
+    /// Apply any database migration this database has not seen.
+    Migrate {
+        /// Postgres connection string.
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+    },
+    /// Write everything the spool holds that Postgres does not, and stop.
+    ///
+    /// The gateway does this continuously when DATABASE_URL is set. This is
+    /// for backfilling a spool captured before the database existed.
+    Drain {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        /// Where compressed bodies go.
+        #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
+        blobs: PathBuf,
+    },
 }
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    // Migrate touches no spool, so resolve it before loading one.
+    if let Command::Migrate { database_url } = &cli.command {
+        let store = tuneloop_core::store::Store::connect(database_url).await?;
+        let applied = store.migrate().await?;
+        if applied.is_empty() {
+            println!("database is already up to date");
+        } else {
+            for version in &applied {
+                println!("applied {version}");
+            }
+        }
+        println!("{} requests stored", store.count().await?);
+        return Ok(());
+    }
+
+    if let Command::Drain {
+        database_url,
+        blobs,
+    } = &cli.command
+    {
+        let store = tuneloop_core::store::Store::connect(database_url).await?;
+        let blob_store = tuneloop_core::blob::LocalFs::open(blobs)?;
+        let mut writer = tuneloop_core::writer::Writer::new(&cli.spool, blob_store, store);
+        let report = writer.drain_once().await?;
+        println!(
+            "read {} · written {} · already present {}",
+            report.read, report.written, report.duplicates
+        );
+        return Ok(());
+    }
+
     let frames = load(&cli.spool)?;
 
     match cli.command {
@@ -80,6 +130,7 @@ fn main() -> Result<()> {
             raw,
         } => show(&frames, &id, request, response, raw)?,
         Command::Stats { by } => stats(&frames, &by)?,
+        Command::Migrate { .. } | Command::Drain { .. } => unreachable!("handled above"),
     }
     Ok(())
 }
