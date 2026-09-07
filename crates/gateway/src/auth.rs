@@ -1,0 +1,204 @@
+//! Gateway key verification.
+//!
+//! Keys are high-entropy random tokens, not passwords, so a single SHA-256 is
+//! the right primitive — argon2 on every proxied request would be a non-starter
+//! and buys nothing against 256 bits of entropy. Comparison is constant-time so
+//! a timing signal cannot walk a key out of us one byte at a time.
+//!
+//! Verification is an axum **extractor** rather than middleware, so a route
+//! opts in by naming it as an argument and cannot silently forget it.
+//!
+//! V0 loads keys from the environment at boot. The `router keys` CLI and a
+//! Postgres-backed set land with the capture milestone; the shape here — hash
+//! once, hold in memory, never touch a database on the request path — is what
+//! that will keep.
+
+use std::collections::HashSet;
+
+use axum::extract::FromRequestParts;
+use axum::response::{IntoResponse, Response};
+use http::request::Parts;
+use http::StatusCode;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::error::api_error;
+
+type Digest32 = [u8; 32];
+
+pub fn hash_key(raw: &str) -> Digest32 {
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    hasher.finalize().into()
+}
+
+/// A short, non-secret label for logs and capture records.
+pub fn key_prefix(raw: &str) -> String {
+    raw.chars().take(12).collect()
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct KeySet {
+    hashes: HashSet<Digest32>,
+}
+
+impl KeySet {
+    pub fn from_raw_keys<I, S>(keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self {
+            hashes: keys
+                .into_iter()
+                .map(|key| hash_key(key.as_ref().trim()))
+                .collect(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
+    pub fn accepts(&self, presented: &str) -> bool {
+        let candidate = hash_key(presented);
+        // Iterating the whole set keeps the work independent of which key
+        // matched; `fold` rather than `any` so we do not short-circuit.
+        self.hashes.iter().fold(0u8, |seen, known| {
+            seen | known.ct_eq(&candidate).unwrap_u8()
+        }) == 1
+    }
+}
+
+/// The verified caller, carried into the handler.
+#[derive(Debug, Clone)]
+pub struct ApiKey {
+    /// First few characters of the presented key: safe to log, useless alone.
+    pub prefix: String,
+}
+
+/// Pull a key from the two headers coding agents actually use.
+fn presented_key(parts: &Parts) -> Option<String> {
+    if let Some(value) = parts.headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        return Some(value.trim().to_string());
+    }
+    parts
+        .headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(|token| token.trim().to_string())
+}
+
+impl<S> FromRequestParts<S> for ApiKey
+where
+    S: Send + Sync,
+    KeySet: axum::extract::FromRef<S>,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::extract::FromRef;
+        let keys = KeySet::from_ref(state);
+
+        let Some(presented) = presented_key(parts) else {
+            return Err(unauthorized(
+                "missing credential: send the gateway key as `x-api-key` or `Authorization: Bearer`",
+            ));
+        };
+
+        if !keys.accepts(&presented) {
+            return Err(unauthorized("invalid gateway key"));
+        }
+
+        Ok(ApiKey {
+            prefix: key_prefix(&presented),
+        })
+    }
+}
+
+fn unauthorized(message: &str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        api_error("authentication_error", message),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_a_configured_key_and_rejects_anything_else() {
+        let keys = KeySet::from_raw_keys(["tl_sk_alpha", "tl_sk_beta"]);
+        assert!(keys.accepts("tl_sk_alpha"));
+        assert!(keys.accepts("tl_sk_beta"));
+        assert!(!keys.accepts("tl_sk_gamma"));
+        assert!(!keys.accepts(""));
+    }
+
+    #[test]
+    fn surrounding_whitespace_does_not_change_a_key() {
+        let keys = KeySet::from_raw_keys(["  tl_sk_alpha  "]);
+        assert!(keys.accepts("tl_sk_alpha"));
+    }
+
+    #[test]
+    fn an_empty_set_accepts_nothing() {
+        let keys = KeySet::default();
+        assert!(keys.is_empty());
+        assert!(!keys.accepts("tl_sk_alpha"));
+        assert!(!keys.accepts(""));
+    }
+
+    #[test]
+    fn a_prefix_is_short_enough_to_be_useless_on_its_own() {
+        let prefix = key_prefix("tl_sk_abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(prefix, "tl_sk_abcdef");
+        assert!(prefix.len() < 16);
+    }
+
+    #[test]
+    fn the_hash_is_what_is_stored_never_the_key() {
+        let keys = KeySet::from_raw_keys(["tl_sk_secret"]);
+        let rendered = format!("{keys:?}");
+        assert!(!rendered.contains("tl_sk_secret"), "{rendered}");
+    }
+
+    fn parts_with(pairs: &[(&str, &str)]) -> Parts {
+        let mut builder = http::Request::builder();
+        for (name, value) in pairs {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(()).unwrap().into_parts().0
+    }
+
+    #[test]
+    fn reads_the_key_from_either_header_claude_code_might_use() {
+        assert_eq!(
+            presented_key(&parts_with(&[("x-api-key", "tl_sk_one")])).as_deref(),
+            Some("tl_sk_one")
+        );
+        assert_eq!(
+            presented_key(&parts_with(&[("authorization", "Bearer tl_sk_two")])).as_deref(),
+            Some("tl_sk_two")
+        );
+        assert_eq!(presented_key(&parts_with(&[])), None);
+    }
+
+    #[test]
+    fn x_api_key_wins_when_both_are_present() {
+        let parts = parts_with(&[
+            ("x-api-key", "tl_sk_one"),
+            ("authorization", "Bearer tl_sk_two"),
+        ]);
+        assert_eq!(presented_key(&parts).as_deref(), Some("tl_sk_one"));
+    }
+
+    #[test]
+    fn a_non_bearer_authorization_scheme_is_not_a_key() {
+        let parts = parts_with(&[("authorization", "Basic dXNlcjpwYXNz")]);
+        assert_eq!(presented_key(&parts), None);
+    }
+}

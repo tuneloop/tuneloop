@@ -46,6 +46,10 @@ pub struct Resolved {
 }
 
 struct Pattern {
+    /// The glob as written in config. Kept because `regex.as_str()` is the
+    /// compiled form, and showing `^claude\-(.*)$` to a client's model picker
+    /// is not an answer to "what can I ask for".
+    source: String,
     regex: Regex,
     provider: usize,
     upstream_template: Option<String>,
@@ -86,6 +90,7 @@ impl Registry {
                             source,
                         })?;
                     patterns.push(Pattern {
+                        source: pattern.to_string(),
                         regex,
                         provider: index,
                         upstream_template: template,
@@ -119,7 +124,7 @@ impl Registry {
     /// the body of an unknown-model error.
     pub fn model_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.exact.keys().cloned().collect();
-        names.extend(self.patterns.iter().map(|p| p.regex.as_str().to_string()));
+        names.extend(self.patterns.iter().map(|p| p.source.clone()));
         names.sort();
         names
     }
@@ -391,5 +396,19 @@ providers:
             "the forwarder must know it has to rewrite and transcode"
         );
         assert!(matches!(via_bedrock.credential, Credential::Aws { .. }));
+    }
+
+    #[test]
+    fn model_names_lists_globs_as_written_not_as_compiled_regexes() {
+        let r = registry(TWO_PROVIDERS);
+        let names = r.model_names();
+        assert!(
+            names.contains(&"claude-*".to_string()),
+            "a model picker must see the glob, not its compiled form: {names:?}"
+        );
+        assert!(
+            names.iter().all(|n| !n.contains("(.*)")),
+            "leaked a compiled regex: {names:?}"
+        );
     }
 }

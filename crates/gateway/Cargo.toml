@@ -29,3 +29,5 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tower = "0.5"
+sha2 = "0.10"
+subtle = "2"

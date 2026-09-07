@@ -1,0 +1,263 @@
+//! The axum application: state, routes, and the Anthropic surface.
+
+use std::sync::Arc;
+
+use axum::extract::{DefaultBodyLimit, FromRef, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use bytes::Bytes;
+use http::{HeaderMap, StatusCode};
+use tokio::sync::mpsc::UnboundedSender;
+use tuneloop_core::config::Protocol;
+use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
+use tuneloop_core::{peek, Registry, Resolved};
+
+use crate::auth::{ApiKey, KeySet};
+use crate::client::UpstreamClient;
+use crate::error::{bad_request, not_found, not_implemented, upstream_unreachable};
+use crate::forward::{self, Outbound, Relay};
+use crate::headers::{downstream_headers, upstream_headers};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub registry: Arc<Registry>,
+    pub client: UpstreamClient,
+    pub keys: KeySet,
+    /// Where relayed bytes go. Wired to the spool in the capture milestone;
+    /// until then the receiver is dropped and sends are no-ops.
+    pub capture: Option<UnboundedSender<Bytes>>,
+}
+
+impl FromRef<AppState> for KeySet {
+    fn from_ref(state: &AppState) -> Self {
+        state.keys.clone()
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/messages", post(messages))
+        .route("/v1/messages/count_tokens", post(count_tokens))
+        .route("/v1/models", get(models))
+        // axum defaults to a 2MB body limit. Claude Code request bodies pass
+        // that routinely, so this would fail on roughly request one.
+        .layer(DefaultBodyLimit::disable())
+        .with_state(state)
+}
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+/// `GET /v1/models`, served from our own registry rather than proxied, so the
+/// client's picker shows what this gateway actually offers.
+///
+/// Anthropic and OpenAI disagree about the shape of this response and share the
+/// path, so we emit a superset: each entry carries both vocabularies and each
+/// client reads the half it understands.
+async fn models(State(state): State<AppState>, _key: ApiKey) -> Response {
+    let entries: Vec<_> = state
+        .registry
+        .model_names()
+        .into_iter()
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "type": "model",
+                "object": "model",
+                "display_name": id,
+                "created": 0,
+                "created_at": "1970-01-01T00:00:00Z",
+                "owned_by": "tuneloop-router",
+            })
+        })
+        .collect();
+
+    axum::Json(serde_json::json!({
+        "data": entries,
+        "object": "list",
+        "has_more": false,
+    }))
+    .into_response()
+}
+
+async fn messages(
+    State(state): State<AppState>,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(state, key, headers, body, "/v1/messages").await
+}
+
+/// Claude Code calls this internally and degrades without it.
+async fn count_tokens(
+    State(state): State<AppState>,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(state, key, headers, body, "/v1/messages/count_tokens").await
+}
+
+async fn proxy(
+    state: AppState,
+    key: ApiKey,
+    headers: HeaderMap,
+    body: Bytes,
+    path: &str,
+) -> Response {
+    let Some(model) = requested_model(&body) else {
+        return bad_request("request body is not a JSON object with a top-level `model` string");
+    };
+
+    let resolved = match state.registry.resolve(&model, Protocol::Anthropic) {
+        Ok(resolved) => resolved,
+        Err(error) => return not_found(&error.to_string()),
+    };
+
+    if !resolved.upstream.relays_verbatim() {
+        // Bedrock lands in M1: SigV4, a rewritten body, and an event-stream
+        // decoder. Refusing clearly beats forwarding something it will reject.
+        return not_implemented(&format!(
+            "model `{model}` resolves to provider `{}` on the {} upstream, which needs request \
+             signing and response transcoding that this build does not have yet",
+            resolved.provider_id, resolved.upstream
+        ));
+    }
+
+    relay(&state, &resolved, &key, headers, body, path).await
+}
+
+async fn relay(
+    state: &AppState,
+    resolved: &Resolved,
+    key: &ApiKey,
+    inbound_headers: HeaderMap,
+    body: Bytes,
+    path: &str,
+) -> Response {
+    let uri = match Outbound::uri_for(&resolved.base_url, path) {
+        Ok(uri) => uri,
+        Err(error) => return upstream_unreachable(&error.to_string()),
+    };
+
+    let outbound = Outbound {
+        uri,
+        headers: upstream_headers(&inbound_headers, &resolved.credential, resolved.upstream),
+        body,
+    };
+
+    let relayed = match forward::forward(&state.client, outbound).await {
+        Ok(relayed) => relayed,
+        Err(error) => {
+            tracing::warn!(
+                provider = %resolved.provider_id,
+                key = %key.prefix,
+                %error,
+                "upstream call failed"
+            );
+            return upstream_unreachable(&error.to_string());
+        }
+    };
+
+    tracing::info!(
+        provider = %resolved.provider_id,
+        upstream = %resolved.upstream,
+        model = %resolved.upstream_model,
+        key = %key.prefix,
+        status = relayed.status().as_u16(),
+        "relayed"
+    );
+
+    match relayed {
+        // Errors pass through verbatim: Claude Code has its own backoff for
+        // 429 and 529, and reshaping those would interfere with retry logic we
+        // do not own.
+        Relay::Failed {
+            status,
+            headers,
+            body,
+        } => build_response(status, &headers, axum::body::Body::from(body)),
+        Relay::Stream {
+            status,
+            headers,
+            body,
+        } => {
+            let streamed = match state.capture.clone() {
+                Some(sink) => forward::tee(body, sink),
+                None => axum::body::Body::new(body),
+            };
+            build_response(status, &headers, streamed)
+        }
+    }
+}
+
+fn build_response(status: StatusCode, upstream: &HeaderMap, body: axum::body::Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = downstream_headers(upstream);
+    response
+}
+
+/// The model name, from the cheap scan where possible and a full parse where not.
+///
+/// The scan reads about fifty bytes; the parse reads megabytes. Falling back is
+/// correct rather than fast, which is the right trade for the rare shapes the
+/// scanner declines to guess at.
+fn requested_model(body: &Bytes) -> Option<String> {
+    let scanned = peek::peek(body, DEFAULT_PEEK_LIMIT_BYTES);
+    if let Some(model) = scanned.model {
+        return Some(model);
+    }
+    if scanned.complete {
+        // The scanner saw the whole object: there is genuinely no model.
+        return None;
+    }
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("model")?
+        .as_str()
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_the_model_from_the_cheap_scan() {
+        let body = Bytes::from_static(br#"{"model":"claude-opus-5","stream":true}"#);
+        assert_eq!(requested_model(&body).as_deref(), Some("claude-opus-5"));
+    }
+
+    #[test]
+    fn falls_back_to_a_full_parse_when_the_scan_declines() {
+        // An escaped value makes the scanner refuse rather than guess.
+        let body = Bytes::from_static(br#"{"model":"weird-name"}"#);
+        assert_eq!(requested_model(&body).as_deref(), Some("weird-name"));
+    }
+
+    #[test]
+    fn a_complete_body_with_no_model_needs_no_second_pass() {
+        let body = Bytes::from_static(br#"{"max_tokens":10}"#);
+        assert_eq!(requested_model(&body), None);
+    }
+
+    #[test]
+    fn junk_is_rejected_rather_than_forwarded() {
+        assert_eq!(requested_model(&Bytes::from_static(b"not json")), None);
+        assert_eq!(requested_model(&Bytes::from_static(b"")), None);
+        assert_eq!(requested_model(&Bytes::from_static(b"[1,2,3]")), None);
+    }
+
+    #[test]
+    fn a_nested_model_does_not_win_over_the_real_one() {
+        let body = Bytes::from_static(
+            br#"{"messages":[{"role":"user","content":"model: DECOY"}],"model":"claude-sonnet-5"}"#,
+        );
+        assert_eq!(requested_model(&body).as_deref(), Some("claude-sonnet-5"));
+    }
+}
