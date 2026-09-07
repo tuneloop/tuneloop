@@ -247,7 +247,11 @@ M0 also answers the empirical questions: what endpoints Claude Code really calls
 
 **M2 — Codex and the OpenAI shapes.** `/v1/chat/completions`, `/v1/responses`, their usage extraction, cost on every row, `router stats`, and a report of what the catch-all caught. Also the point at which the writer grows a normalization layer mapping N wire shapes onto one internal trace shape — Bedrock frames and Responses-API events both need it, so it is shared work rather than Bedrock's tax.
 
-**M3 — set up the product.** Session and turn correlation against the enterprise session store, the body-rewrite path proven end to end via a static model rename (`auto` to a fixed target, plumbed through `ANTHROPIC_DEFAULT_{SONNET,HAIKU,OPUS}_MODEL` — confirmed as the only interception point), and an export of captured traffic in the shape an eval dataset wants.
+**M3 — set up the product.** Session and turn correlation against the enterprise session store, the body-rewrite path proven end to end via a static model rename (`auto` to a fixed target), and an export of captured traffic in the shape an eval dataset wants.
+
+**`auto` arrives by being advertised, not by overriding defaults.** We control `GET /v1/models`, so the gateway offers `auto` alongside the concrete names, the developer selects it with `/model`, and Claude Code sends `model: auto`. LiteLLM instead overrides `ANTHROPIC_DEFAULT_{SONNET,HAIKU,OPUS}_MODEL`, but that is a workaround for a constraint we do not share — their router registry is keyed by literal model string with no wildcard support, so they had no way to advertise a synthetic name.
+
+The distinction is not cosmetic. Overriding the tier defaults would intercept **every** call that resolves a model through them, including Claude Code's own internal traffic. This session shows what that would catch: a security monitor on `claude-sonnet-5` accounting for 48% of requests, which named its model explicitly and was never the developer's choice to make. Advertising `auto` touches only what the developer selected, so the brief's rule — *an explicitly named model is forwarded as-is* — holds by construction rather than by our vigilance.
 
 M0 is the one that has to land fast. Every day it runs is a day of real traces.
 
@@ -256,7 +260,8 @@ M0 is the one that has to land fast. Every day it runs is a day of real traces.
 | Deferred | Where it lands |
 |---|---|
 | Anthropic-in → OpenAI-out translation | The `Protocol`/`Upstream` split already expresses it; M1's Bedrock adapter establishes the shape. A pair of adapters selected when `upstream.serves() != inbound_protocol`. |
-| Smart routing / `model: auto` | `registry.resolve(model, protocol)` is the single resolution point. Classifier plus rules replaces the lookup; M1's body-rewrite path applies it. |
+| Smart routing / `model: auto` | `registry.resolve(model, protocol)` is the single resolution point. Classifier plus rules replaces the lookup; M1's body-rewrite path applies it. `auto` is advertised by `GET /v1/models` and selected with `/model` — never plumbed by overriding tier defaults (§9). |
+| Traffic classification | Housekeeping, subagent and monitor traffic is separated for **measurement**, never for routing: excluded from eval datasets so model mix and cost-per-task are not polluted, and reported for spend attribution. A named model is always forwarded as-is. |
 | Routing config (tiers + rules) | Same YAML, new top-level keys, matching the launch post. |
 | Cache-aware routing | Needs `session_id` and the cacheable-prefix hash — both captured from M0. |
 | Eval datasets | `requests` + blobs already are the dataset; the export is a query. |

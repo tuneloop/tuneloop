@@ -36,6 +36,9 @@ enum Command {
         /// Only requests that were aborted by the client.
         #[arg(long)]
         aborted: bool,
+        /// One JSON record per line, for piping into jq.
+        #[arg(long)]
+        json: bool,
     },
     /// Everything recorded about one request.
     Show {
@@ -68,7 +71,8 @@ fn main() -> Result<()> {
             count,
             model,
             aborted,
-        } => tail(&frames, count, model.as_deref(), aborted),
+            json,
+        } => tail(&frames, count, model.as_deref(), aborted, json),
         Command::Show {
             id,
             request,
@@ -92,7 +96,7 @@ fn load(dir: &PathBuf) -> Result<Vec<Frame>> {
     Ok(frames)
 }
 
-fn tail(frames: &[Frame], count: usize, model: Option<&str>, aborted_only: bool) {
+fn tail(frames: &[Frame], count: usize, model: Option<&str>, aborted_only: bool, json: bool) {
     let selected: Vec<&Frame> = frames
         .iter()
         .filter(|f| {
@@ -112,7 +116,14 @@ fn tail(frames: &[Frame], count: usize, model: Option<&str>, aborted_only: bool)
     }
 
     for frame in selected.iter().rev().take(count).rev() {
-        println!("{}", summary_line(&frame.record));
+        if json {
+            match serde_json::to_string(&frame.record) {
+                Ok(line) => println!("{line}"),
+                Err(error) => eprintln!("skipping {}: {error}", frame.record.id),
+            }
+        } else {
+            println!("{}", summary_line(&frame.record));
+        }
     }
 }
 
