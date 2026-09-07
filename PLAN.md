@@ -178,6 +178,50 @@ Index for **dataset building**, not just for time-range queries: model, harness,
 
 **Usage extraction.** Anthropic streams report usage twice — `message_start` carries input and cache counts including the 5m/1h creation split, `message_delta` carries final `output_tokens`; merge them. OpenAI Responses reports on `response.completed`. **OpenAI chat/completions streams only report usage if the client sent `stream_options.include_usage`** — Codex may not. Record `usage_source: absent` rather than guessing; a per-provider `inject_usage` flag (which re-serializes) is the opt-in fix once we've seen whether it's a real gap.
 
+### Quota fields — observed, not yet captured
+
+Anthropic reports rate limits in two disjoint shapes, and which one arrives
+depends on `credential_mode`. Both are in `response_headers` today; neither is a
+field yet. Recorded here so the shapes do not have to be rediscovered.
+
+Under a **provider credential** (API key), token counters:
+
+```
+anthropic-ratelimit-requests-limit / -remaining / -reset
+anthropic-ratelimit-input-tokens-limit / -remaining / -reset
+anthropic-ratelimit-output-tokens-limit / -remaining / -reset
+anthropic-ratelimit-tokens-limit / -remaining / -reset
+```
+
+Under a **client credential** (claude.ai subscription), fractional utilization
+over rolling windows:
+
+```
+anthropic-ratelimit-unified-5h-utilization    0.26
+anthropic-ratelimit-unified-5h-status         allowed
+anthropic-ratelimit-unified-5h-reset          1788802200
+anthropic-ratelimit-unified-7d-utilization    0.03
+anthropic-ratelimit-unified-7d-status         allowed
+anthropic-ratelimit-unified-representative-claim   five_hour
+anthropic-ratelimit-unified-overage-status         rejected
+anthropic-ratelimit-unified-overage-disabled-reason org_level_disabled
+```
+
+Why this matters more than a metric usually would: **subscription traffic has no
+per-token price**, so `cost_usd` is meaningless for it and utilization is the
+only honest unit. "Your subscription goes further" is measurable as movement in
+5-hour utilization; it is not measurable in dollars. `representative-claim`
+names the window currently binding, which is the one a router would eventually
+want to act on — de-escalating as it fills.
+
+The two shapes are mutually exclusive, so a record should end up with either a
+dollar cost or a quota utilization, chosen by `credential_mode`, and never a
+fictional dollar figure for subscription traffic. Land it alongside pricing.
+
+Note also that the org id differs between the two paths — the personal
+claude.ai org versus the Console org — so the billing path is identifiable from
+the response alone, independently of `credential_mode`.
+
 ### Durability — the deliberate divergence
 
 LiteLLM's capture is **lossy by design**: a 50,000-item queue that silently drops on full, byte-budget eviction of oldest rows, aggregate writes that vanish after three failed retries, and `store_prompts_in_spend_logs` defaulting to *False* so their durable table doesn't hold prompts at all. That is the right trade when logging is secondary to serving traffic. It is the wrong trade when capture is the product.
@@ -275,6 +319,7 @@ M0 is the one that has to land fast. Every day it runs is a day of real traces.
 | Cache-aware routing | Needs `session_id` and the cacheable-prefix hash — both captured from M0. |
 | Eval datasets | `requests` + blobs already are the dataset; the export is a query. |
 | Full AWS credential chain | Behind `CredentialProvider`. Profile, SSO, IMDS, ECS task role and STS assume-role become an added impl. |
+| Quota fields for subscription traffic | Header shapes for both credential modes are recorded in §7. Promote to columns alongside pricing: a record gets a dollar cost or a quota utilization, never both, chosen by `credential_mode`. |
 | Vertex as an upstream | Structurally the same problem as Bedrock — OAuth instead of SigV4, and `rawPredict` instead of InvokeModel. Whatever M1 learns should generalise. |
 | Redaction, multi-tenancy, budgets, dashboard | Untouched. Capture stays local-only until redaction exists. |
 
