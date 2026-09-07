@@ -1,0 +1,6 @@
+/target
+*.swp
+.env
+/blobs
+/spool
+router.config.local.yaml

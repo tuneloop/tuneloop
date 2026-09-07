@@ -1,0 +1,625 @@
+//! Provider configuration.
+//!
+//! Two axes that used to be one. [`Protocol`] is the wire shape a *client*
+//! speaks to us. [`Upstream`] is how we reach a *provider*. They were the same
+//! enum while every upstream spoke the protocol its clients did; Bedrock is the
+//! case that separates them — Anthropic in, SigV4-signed InvokeModel out.
+//!
+//! Secrets are never written in the file, only named: `*_env` fields hold the
+//! name of an environment variable, resolved once at load time.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::path::Path;
+
+use serde::Deserialize;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("reading {path}: {source}")]
+    Read {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("parsing {path}: {source}")]
+    Parse {
+        path: String,
+        #[source]
+        source: serde_yaml::Error,
+    },
+    #[error("no providers configured")]
+    NoProviders,
+    #[error("duplicate provider id `{0}`")]
+    DuplicateProvider(String),
+    #[error("provider `{0}` needs a base_url")]
+    MissingBaseUrl(String),
+    #[error("provider `{0}` is a bedrock upstream and needs a region (or an explicit base_url)")]
+    MissingRegion(String),
+    #[error("provider `{provider}` names ${var}, which is not set")]
+    MissingEnv { provider: String, var: String },
+    #[error(
+        "provider `{provider}` is a {upstream} upstream but configures {found} credentials; expected {expected}"
+    )]
+    WrongCredentialKind {
+        provider: String,
+        upstream: Upstream,
+        found: &'static str,
+        expected: &'static str,
+    },
+    #[error("providers `{first}` and `{second}` are both marked default for protocol {protocol}")]
+    DuplicateDefault {
+        first: String,
+        second: String,
+        protocol: Protocol,
+    },
+}
+
+/// The wire shape a client speaks to the gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Anthropic,
+    Openai,
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Protocol::Anthropic => "anthropic",
+            Protocol::Openai => "openai",
+        })
+    }
+}
+
+/// How the gateway reaches a provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Upstream {
+    /// Anthropic's API, or a host that speaks it (z.ai, Moonshot, and friends).
+    Anthropic,
+    /// OpenAI's API, or a host that speaks it.
+    Openai,
+    /// Bedrock InvokeModel: SigV4, model and stream in the URL, and an
+    /// AWS event stream on the way back rather than SSE.
+    Bedrock,
+}
+
+impl Upstream {
+    /// The inbound protocol this upstream can serve.
+    pub fn serves(self) -> Protocol {
+        match self {
+            Upstream::Anthropic | Upstream::Bedrock => Protocol::Anthropic,
+            Upstream::Openai => Protocol::Openai,
+        }
+    }
+
+    /// Whether request and response bytes pass through untouched.
+    ///
+    /// False for Bedrock, and unavoidably so: SigV4 signs a hash of the body,
+    /// so the body must be final before signing, and the response arrives as
+    /// binary event-stream frames that an Anthropic client cannot read. The
+    /// latency budget is therefore stated per upstream, not once for the
+    /// gateway.
+    pub fn relays_verbatim(self) -> bool {
+        match self {
+            Upstream::Anthropic | Upstream::Openai => true,
+            Upstream::Bedrock => false,
+        }
+    }
+}
+
+impl fmt::Display for Upstream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Upstream::Anthropic => "anthropic",
+            Upstream::Openai => "openai",
+            Upstream::Bedrock => "bedrock",
+        })
+    }
+}
+
+/// A model entry: either a bare name or glob (`claude-*`), or a mapping that
+/// renames the model on its way upstream. The rename is what carries a
+/// friendly name onto a Bedrock inference-profile id.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ModelSpec {
+    Bare(String),
+    Mapped {
+        id: String,
+        #[serde(default)]
+        upstream_id: Option<String>,
+    },
+}
+
+impl ModelSpec {
+    pub fn pattern(&self) -> &str {
+        match self {
+            ModelSpec::Bare(s) => s,
+            ModelSpec::Mapped { id, .. } => id,
+        }
+    }
+
+    /// The upstream name template. `None` means "send whatever the client
+    /// asked for, unchanged".
+    pub fn upstream_template(&self) -> Option<&str> {
+        match self {
+            ModelSpec::Bare(_) => None,
+            ModelSpec::Mapped { upstream_id, .. } => upstream_id.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Provider {
+    pub id: String,
+    pub upstream: Upstream,
+    /// Optional for `bedrock`, where it is derived from `region`.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+
+    // Bearer-style credential, for anthropic and openai upstreams.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+
+    // SigV4 credential, for bedrock.
+    #[serde(default)]
+    pub access_key_env: Option<String>,
+    #[serde(default)]
+    pub secret_key_env: Option<String>,
+    #[serde(default)]
+    pub session_token_env: Option<String>,
+
+    /// Handles unknown models and unmatched routes on this upstream's protocol.
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub models: Vec<ModelSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    pub providers: Vec<Provider>,
+}
+
+/// A resolved credential. `Debug` prints placeholders, never material.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Credential {
+    None,
+    ApiKey(String),
+    Aws {
+        access_key: String,
+        secret_key: String,
+        session_token: Option<String>,
+        region: String,
+    },
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Credential::None => f.write_str("None"),
+            Credential::ApiKey(_) => f.write_str("ApiKey([REDACTED])"),
+            Credential::Aws {
+                region,
+                session_token,
+                ..
+            } => f
+                .debug_struct("Aws")
+                .field("access_key", &"[REDACTED]")
+                .field("secret_key", &"[REDACTED]")
+                .field(
+                    "session_token",
+                    &session_token.as_ref().map(|_| "[REDACTED]"),
+                )
+                .field("region", region)
+                .finish(),
+        }
+    }
+}
+
+/// A provider with its credential resolved.
+#[derive(Debug, Clone)]
+pub struct ResolvedProvider {
+    pub id: String,
+    pub upstream: Upstream,
+    /// Trailing slash removed, so joining a path is unambiguous.
+    pub base_url: String,
+    pub credential: Credential,
+    pub default: bool,
+    pub models: Vec<ModelSpec>,
+}
+
+impl ResolvedProvider {
+    pub fn protocol(&self) -> Protocol {
+        self.upstream.serves()
+    }
+}
+
+/// Bedrock's runtime endpoint is a function of the region.
+fn bedrock_base_url(region: &str) -> String {
+    format!("https://bedrock-runtime.{region}.amazonaws.com")
+}
+
+impl Config {
+    pub fn from_yaml(text: &str, origin: &str) -> Result<Self, ConfigError> {
+        serde_yaml::from_str(text).map_err(|source| ConfigError::Parse {
+            path: origin.to_string(),
+            source,
+        })
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let display = path.display().to_string();
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: display.clone(),
+            source,
+        })?;
+        Self::from_yaml(&text, &display)
+    }
+
+    /// Validate, then resolve every `*_env` through `env_lookup`.
+    ///
+    /// The lookup is injected rather than read from `std::env` directly so the
+    /// whole path is testable without touching process environment.
+    pub fn resolve(
+        self,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<ResolvedProvider>, ConfigError> {
+        if self.providers.is_empty() {
+            return Err(ConfigError::NoProviders);
+        }
+
+        let mut seen_ids = HashSet::new();
+        let mut default_for: Vec<(Protocol, String)> = Vec::new();
+        let mut resolved = Vec::with_capacity(self.providers.len());
+
+        for provider in self.providers {
+            if !seen_ids.insert(provider.id.clone()) {
+                return Err(ConfigError::DuplicateProvider(provider.id));
+            }
+
+            let protocol = provider.upstream.serves();
+            if provider.default {
+                if let Some((_, first)) = default_for.iter().find(|(p, _)| *p == protocol) {
+                    return Err(ConfigError::DuplicateDefault {
+                        first: first.clone(),
+                        second: provider.id,
+                        protocol,
+                    });
+                }
+                default_for.push((protocol, provider.id.clone()));
+            }
+
+            let base_url = resolve_base_url(&provider)?;
+            let credential = resolve_credential(&provider, env_lookup)?;
+
+            resolved.push(ResolvedProvider {
+                id: provider.id,
+                upstream: provider.upstream,
+                base_url,
+                credential,
+                default: provider.default,
+                models: provider.models,
+            });
+        }
+
+        Ok(resolved)
+    }
+}
+
+fn resolve_base_url(provider: &Provider) -> Result<String, ConfigError> {
+    let raw = match (&provider.base_url, provider.upstream, &provider.region) {
+        (Some(url), _, _) => url.clone(),
+        (None, Upstream::Bedrock, Some(region)) => bedrock_base_url(region),
+        (None, Upstream::Bedrock, None) => {
+            return Err(ConfigError::MissingRegion(provider.id.clone()))
+        }
+        (None, _, _) => return Err(ConfigError::MissingBaseUrl(provider.id.clone())),
+    };
+
+    let trimmed = raw.trim_end_matches('/').to_string();
+    if trimmed.is_empty() {
+        return Err(ConfigError::MissingBaseUrl(provider.id.clone()));
+    }
+    Ok(trimmed)
+}
+
+fn resolve_credential(
+    provider: &Provider,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Credential, ConfigError> {
+    let get = |var: &str| -> Result<String, ConfigError> {
+        env_lookup(var).ok_or_else(|| ConfigError::MissingEnv {
+            provider: provider.id.clone(),
+            var: var.to_string(),
+        })
+    };
+
+    let has_aws = provider.access_key_env.is_some() || provider.secret_key_env.is_some();
+
+    match provider.upstream {
+        Upstream::Bedrock => {
+            if provider.api_key_env.is_some() {
+                return Err(ConfigError::WrongCredentialKind {
+                    provider: provider.id.clone(),
+                    upstream: provider.upstream,
+                    found: "api_key_env",
+                    expected: "access_key_env and secret_key_env",
+                });
+            }
+            let region = provider
+                .region
+                .clone()
+                .ok_or_else(|| ConfigError::MissingRegion(provider.id.clone()))?;
+            let (Some(access_var), Some(secret_var)) =
+                (&provider.access_key_env, &provider.secret_key_env)
+            else {
+                return Err(ConfigError::WrongCredentialKind {
+                    provider: provider.id.clone(),
+                    upstream: provider.upstream,
+                    found: "an incomplete AWS credential",
+                    expected: "access_key_env and secret_key_env",
+                });
+            };
+            let session_token = match &provider.session_token_env {
+                Some(var) => Some(get(var)?),
+                None => None,
+            };
+            Ok(Credential::Aws {
+                access_key: get(access_var)?,
+                secret_key: get(secret_var)?,
+                session_token,
+                region,
+            })
+        }
+        Upstream::Anthropic | Upstream::Openai => {
+            if has_aws {
+                return Err(ConfigError::WrongCredentialKind {
+                    provider: provider.id.clone(),
+                    upstream: provider.upstream,
+                    found: "AWS credentials",
+                    expected: "api_key_env",
+                });
+            }
+            match &provider.api_key_env {
+                Some(var) => Ok(Credential::ApiKey(get(var)?)),
+                None => Ok(Credential::None),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+providers:
+  - id: anthropic
+    upstream: anthropic
+    base_url: https://api.anthropic.com/
+    api_key_env: ANTHROPIC_API_KEY
+    default: true
+    models: ["claude-*"]
+
+  - id: zai
+    upstream: anthropic
+    base_url: https://api.z.ai/api/anthropic
+    api_key_env: ZAI_API_KEY
+    models:
+      - id: glm-5.2
+        upstream_id: glm-5.2-turbo
+"#;
+
+    const BEDROCK: &str = r#"
+providers:
+  - id: bedrock
+    upstream: bedrock
+    region: us-east-1
+    access_key_env: AWS_ACCESS_KEY_ID
+    secret_key_env: AWS_SECRET_ACCESS_KEY
+    models:
+      - id: "claude-opus-*"
+        upstream_id: "us.anthropic.claude-opus-4-5-v1:0"
+"#;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    fn aws_env() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("AWS_ACCESS_KEY_ID", "AKIA-test"),
+            ("AWS_SECRET_ACCESS_KEY", "secret-test"),
+            ("AWS_SESSION_TOKEN", "token-test"),
+        ]
+    }
+
+    #[test]
+    fn parses_both_model_spec_shapes() {
+        let cfg = Config::from_yaml(SAMPLE, "test").expect("parses");
+        assert_eq!(cfg.providers.len(), 2);
+        assert_eq!(cfg.providers[0].models[0].pattern(), "claude-*");
+        assert_eq!(cfg.providers[0].models[0].upstream_template(), None);
+        assert_eq!(
+            cfg.providers[1].models[0].upstream_template(),
+            Some("glm-5.2-turbo")
+        );
+    }
+
+    #[test]
+    fn strips_trailing_slash_and_resolves_keys() {
+        let providers = Config::from_yaml(SAMPLE, "test")
+            .unwrap()
+            .resolve(&env(&[
+                ("ANTHROPIC_API_KEY", "sk-a"),
+                ("ZAI_API_KEY", "sk-z"),
+            ]))
+            .expect("resolves");
+        assert_eq!(providers[0].base_url, "https://api.anthropic.com");
+        assert_eq!(providers[0].credential, Credential::ApiKey("sk-a".into()));
+    }
+
+    #[test]
+    fn missing_env_var_names_the_provider_and_the_variable() {
+        let err = Config::from_yaml(SAMPLE, "test")
+            .unwrap()
+            .resolve(&env(&[("ANTHROPIC_API_KEY", "sk-a")]))
+            .expect_err("ZAI_API_KEY is unset");
+        assert!(matches!(
+            err,
+            ConfigError::MissingEnv { ref provider, ref var }
+                if provider == "zai" && var == "ZAI_API_KEY"
+        ));
+    }
+
+    #[test]
+    fn rejects_two_defaults_for_one_protocol() {
+        let yaml = r#"
+providers:
+  - {id: a, upstream: anthropic, base_url: https://a.test, default: true}
+  - {id: b, upstream: anthropic, base_url: https://b.test, default: true}
+"#;
+        let err = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&[]))
+            .expect_err("two anthropic defaults");
+        assert!(matches!(err, ConfigError::DuplicateDefault { .. }));
+    }
+
+    #[test]
+    fn bedrock_and_anthropic_both_serve_the_anthropic_protocol_so_only_one_can_default() {
+        let yaml = r#"
+providers:
+  - {id: a, upstream: anthropic, base_url: https://a.test, default: true}
+  - {id: b, upstream: bedrock, region: us-east-1, default: true,
+     access_key_env: AWS_ACCESS_KEY_ID, secret_key_env: AWS_SECRET_ACCESS_KEY}
+"#;
+        let err = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&aws_env()))
+            .expect_err("both serve Protocol::Anthropic");
+        assert!(matches!(err, ConfigError::DuplicateDefault { .. }));
+    }
+
+    #[test]
+    fn bedrock_derives_its_endpoint_from_the_region() {
+        let providers = Config::from_yaml(BEDROCK, "test")
+            .unwrap()
+            .resolve(&env(&aws_env()))
+            .expect("resolves");
+        assert_eq!(
+            providers[0].base_url,
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+        );
+        assert_eq!(providers[0].protocol(), Protocol::Anthropic);
+        assert!(!providers[0].upstream.relays_verbatim());
+    }
+
+    #[test]
+    fn bedrock_without_a_region_says_so() {
+        let yaml = r#"
+providers:
+  - {id: b, upstream: bedrock, access_key_env: AWS_ACCESS_KEY_ID,
+     secret_key_env: AWS_SECRET_ACCESS_KEY}
+"#;
+        let err = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&aws_env()))
+            .expect_err("no region");
+        assert!(matches!(err, ConfigError::MissingRegion(ref id) if id == "b"));
+    }
+
+    #[test]
+    fn a_bearer_key_on_a_bedrock_upstream_is_a_configuration_error() {
+        let yaml = r#"
+providers:
+  - {id: b, upstream: bedrock, region: us-east-1, api_key_env: ANTHROPIC_API_KEY}
+"#;
+        let err = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&[("ANTHROPIC_API_KEY", "sk-a")]))
+            .expect_err("wrong credential kind");
+        assert!(matches!(err, ConfigError::WrongCredentialKind { .. }));
+    }
+
+    #[test]
+    fn aws_keys_on_an_anthropic_upstream_are_a_configuration_error() {
+        let yaml = r#"
+providers:
+  - {id: a, upstream: anthropic, base_url: https://a.test,
+     access_key_env: AWS_ACCESS_KEY_ID, secret_key_env: AWS_SECRET_ACCESS_KEY}
+"#;
+        let err = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&aws_env()))
+            .expect_err("wrong credential kind");
+        assert!(matches!(err, ConfigError::WrongCredentialKind { .. }));
+    }
+
+    #[test]
+    fn session_token_is_optional_and_carried_when_present() {
+        let yaml = r#"
+providers:
+  - {id: b, upstream: bedrock, region: eu-west-1,
+     access_key_env: AWS_ACCESS_KEY_ID, secret_key_env: AWS_SECRET_ACCESS_KEY,
+     session_token_env: AWS_SESSION_TOKEN}
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&aws_env()))
+            .expect("resolves");
+        match &providers[0].credential {
+            Credential::Aws {
+                session_token,
+                region,
+                ..
+            } => {
+                assert_eq!(session_token.as_deref(), Some("token-test"));
+                assert_eq!(region, "eu-west-1");
+            }
+            other => panic!("expected AWS credential, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upstreams_declare_whether_they_can_relay_bytes_untouched() {
+        assert!(Upstream::Anthropic.relays_verbatim());
+        assert!(Upstream::Openai.relays_verbatim());
+        assert!(!Upstream::Bedrock.relays_verbatim());
+        assert_eq!(Upstream::Bedrock.serves(), Protocol::Anthropic);
+        assert_eq!(Upstream::Openai.serves(), Protocol::Openai);
+    }
+
+    #[test]
+    fn debug_never_prints_credential_material() {
+        let mut providers = Config::from_yaml(SAMPLE, "test")
+            .unwrap()
+            .resolve(&env(&[
+                ("ANTHROPIC_API_KEY", "sk-secret"),
+                ("ZAI_API_KEY", "z"),
+            ]))
+            .unwrap();
+        providers.extend(
+            Config::from_yaml(BEDROCK, "test")
+                .unwrap()
+                .resolve(&env(&aws_env()))
+                .unwrap(),
+        );
+        let rendered = format!("{providers:?}");
+        for secret in ["sk-secret", "AKIA-test", "secret-test", "token-test"] {
+            assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+        }
+        assert!(rendered.contains("REDACTED"));
+    }
+}

@@ -1,0 +1,285 @@
+# Tuneloop Router — V0 Plan
+
+Sources: `~/projects/newCo-X/docs/smart_router_brief.md`, `smart_router_launch_post_v2.md`, `~/projects/tuneloop-enterprise` (pricing table, conventions), and [docs/litellm-notes.md](docs/litellm-notes.md) — a deep read of LiteLLM as prior art. Read that second document alongside this one; most decisions below cite it.
+
+## 1. What V0 is
+
+A **protocol-preserving passthrough gateway** in Rust that a coding agent can be pointed at today. Its job is to be boring and correct on the hot path, and to capture every request/response pair in full, durably, so we can see what agent traffic actually looks like.
+
+It is the substrate for the brief: once traces flow through the gateway, comparison evals have a source of truth, and smart routing has a place to live.
+
+**In scope**
+- Configure providers and their models. Mint and revoke gateway API keys.
+- Proxy `POST /v1/messages`, `/v1/messages/count_tokens`, `/v1/chat/completions`, `/v1/responses`, `GET /v1/models`, plus a catch-all that forwards and logs anything else.
+- Capture the full request, the full response (raw SSE bytes for streams), headers, timings, usage and cost — durably, with no silent loss.
+- A CLI to look at it: `router tail`, `router show <id>`, `router stats`.
+
+**Not in scope** — cross-protocol translation, classifiers, routing rules, `model: auto`, retries/failover, budgets, rate limits, multi-tenancy, a web dashboard, redaction. Each has a named seam in §10.
+
+**Proof point:** a full day of Claude Code driven through the gateway, the §9 compatibility rows green, and `router show <id>` printing the complete request and response for any turn.
+
+## 2. Decisions
+
+**Rust, tokio + axum + hyper-util + rustls.** The data plane is byte-pumping with a stable interface — the artifact that ages best in Rust. `bytes::Bytes` makes the capture tee a refcount bump instead of a memcpy, there is no GC to put jitter in the tail, and memory per concurrent stream is exact. LiteLLM reached the same conclusion from the other direction: their `litellm-rust/` workspace is axum + reqwest + rustls, and their README puts Python on config, routing policy, logging and spend while Rust takes the call.
+
+axum rather than plain hyper or Pingora because our one unusual requirement — choosing the upstream from a field *inside the request body* — is just the order you write your code in when you own the flow, and because the control plane will grow endpoints in the same router.
+
+**Protocol and upstream are two axes, not one.** `Protocol` is the wire shape a *client* speaks to us — anthropic or openai. `Upstream` is how we reach a *provider* — anthropic, openai, or bedrock. They were the same enum while every upstream spoke the protocol its clients did. Bedrock separates them: Anthropic in, SigV4-signed InvokeModel out.
+
+The default is still passthrough — an `anthropic` or `openai` upstream relays bytes untouched, and z.ai (GLM), Moonshot (Kimi) and several OSS hosts expose Anthropic-compatible endpoints, so plenty of non-Anthropic models are reachable without translating anything. `Upstream::relays_verbatim()` is the property the forwarder branches on.
+
+**Bedrock is an upstream, never an inbound format.** Claude Code has a native Bedrock mode (`CLAUDE_CODE_USE_BEDROCK=1`) in which it builds Bedrock URLs, shapes the body, signs with SigV4 from the local credential chain, and decodes the binary event stream itself — no translation happens anywhere. We could insert ourselves into that conversation and merely re-sign, and it would be about a third of the work. We are not going to, for one structural reason: **a client already in Bedrock mode has chosen its provider before we see the request, so `model: auto` can never route it.** Supporting a Bedrock inbound format would buy a shape we would have to abandon.
+
+Note also that a transparent Bedrock relay is impossible even in principle: SigV4 signs the Host header, so changing the host invalidates the client's signature. That is exactly why `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` exists. Any gateway in front of Bedrock has to sign; there is no cheap version.
+
+**Forward request bodies as raw bytes where the upstream allows it.** We peek for `model` and `stream`; for a verbatim upstream the bytes that go out are the bytes that came in. Bedrock cannot: SigV4 signs a hash of the payload, so the body must be final before signing. Those requests set `body_rewritten` and re-serialize explicitly.
+
+**Keep the Bedrock body transform minimal, and grow it only against real failures.** Three changes are structurally required by the Bedrock contract: drop `model` and `stream` (both move into the URL) and inject `anthropic_version: "bedrock-2023-05-31"`. LiteLLM's equivalent does considerably more — rewriting tool `input_schema` types, hoisting `custom.defer_loading` before dropping `custom`, stripping unsupported `output_config` keys — but each of those is a workaround for a particular model-and-feature combination, accumulated over time, and much of it predates the models we care about. We add each one when a real request fails, not on the strength of someone else's history.
+
+**Postgres for metadata, a `BlobStore` for bodies.** ~1KB queryable row per request; bodies zstd'd behind `trait BlobStore { put(Bytes) -> Ref; get(Ref) -> Bytes }`, local filesystem now, S3 later. Multi-MB `bytea` means WAL amplification and TOAST churn; the seam costs nothing to build now.
+
+## 3. Repo shape
+
+Three crates, two binaries — following LiteLLM's own rule that a crate needs a separate artifact, a proc-macro, or a shared foundation to justify itself, and that a new provider or route is a module, not a crate.
+
+```
+Cargo.toml                  workspace
+crates/
+  core/                     config, registry, capture, pricing, storage
+    src/config.rs           YAML load, env interpolation, hot reload
+    src/registry.rs         model -> provider resolution, wildcards
+    src/record.rs           CaptureRecord (§7)
+    src/spool.rs            durable append-only local spool
+    src/writer.rs           spool -> blobstore + Postgres
+    src/blob.rs             BlobStore trait + LocalFs
+    src/pricing.rs          price table -> cost_usd
+    src/constants.rs        every tunable, DEFAULT_* consts
+  gateway/                  [bin] the data plane
+    src/app.rs              route table, AppState
+    src/auth.rs             key verification as an extractor
+    src/peek.rs             depth-aware top-level key scan
+    src/forward.rs          upstream call, header hygiene, tee, abort
+    src/routes/{messages,openai,models,passthrough,health}.rs
+  cli/                      [bin] router — keys, tail, show, stats
+migrations/001_init.sql
+router.config.yaml
+deploy/docker-compose.yml   postgres
+```
+
+Env reads happen at the config layer only, never in `core`'s logic — every function takes resolved values or an `env_lookup` closure. LiteLLM's Rust standards enforce this and their whole test suite benefits; retrofitting it later is exactly what their CLAUDE.md complains about.
+
+Pricing is **ported file-compatible** from `tuneloop-enterprise/packages/core/src/pricing/`. Two products must not disagree about what a token costs.
+
+## 4. Configuration
+
+```yaml
+providers:
+  - id: anthropic
+    upstream: anthropic
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    default: true
+    models: ["claude-*"]
+
+  - id: openai
+    upstream: openai
+    base_url: https://api.openai.com
+    api_key_env: OPENAI_API_KEY
+    default: true
+    models: ["gpt-*", "o*"]
+
+  - id: zai
+    upstream: anthropic            # Anthropic-compatible endpoint
+    base_url: https://api.z.ai/api/anthropic
+    api_key_env: ZAI_API_KEY
+    models:
+      - id: glm-5.2
+        upstream_id: glm-5.2
+
+  - id: bedrock
+    upstream: bedrock
+    region: us-east-1              # base_url derived from it
+    access_key_env: AWS_ACCESS_KEY_ID
+    secret_key_env: AWS_SECRET_ACCESS_KEY
+    session_token_env: AWS_SESSION_TOKEN     # optional
+    models:
+      - id: "claude-opus-*"
+        upstream_id: "us.anthropic.claude-opus-4-5-v1:0"
+```
+
+Required fields are `providers[].id`, `.upstream`, a way to reach it (`base_url`, or `region` for bedrock) and a model list. Everything else defaults — LiteLLM's entire config validity rests on two strings, and that minimalism is worth copying. Secrets are only ever `*_env` references.
+
+Credential shape follows the upstream and is validated as such: a bearer `api_key_env` on a bedrock provider, or AWS keys on an anthropic one, is a config error at load rather than a 403 at runtime. The model rename is what carries a friendly `claude-opus-5` onto a Bedrock inference-profile id.
+
+**AWS credentials are static keys behind a `CredentialProvider` trait.** Access key, secret and optional session token from named env vars, with `aws-sigv4` as the only dependency. The full chain — shared profile, SSO, IMDS, ECS task role, STS assume-role with caching — becomes an added impl rather than a refactor. That is a bet we may lose: the enterprises who care about Bedrock are the ones running on EKS where IMDS is the only sane path, and LiteLLM's equivalent is 930 lines across six `aws-*` crates. The trait is what makes being wrong cheap.
+
+Wildcards compile glob to regex with capture-group substitution into the upstream name — LiteLLM's `re.escape(pattern).replace(r"\*", "(.*)")` is about thirty lines and covers our whole need. Resolution order: exact model id, wildcard, protocol default provider, then `404` with a body listing configured models.
+
+Reloaded on SIGHUP and on file change.
+
+**Gateway keys.** `tl_sk_` + 32 random bytes base62, stored as `sha256` hex — high-entropy tokens don't need argon2, and argon2 per proxied request is a non-starter. Accepted from `x-api-key` or `Authorization: Bearer`, verified against an in-memory map refreshed on a timer so the hot path never touches Postgres. The raw key is printed exactly once. Auth is an axum **extractor**, not middleware, so a route cannot forget it.
+
+## 5. The hot path
+
+Rules, each of which is a bug if missed:
+
+1. **Never parse the request body.** A depth-aware scanner reads top-level `model` and `stream` out of the first few KB without building objects. Full parse happens on `spawn_blocking`, after the response is already streaming. (A naive regex false-positives on `"model"` inside message content; the depth check is what makes it correct.)
+2. **Never copy a buffer.** `Bytes` clones are refcount bumps; the capture tee is free.
+3. **Never compress or serialize on the request path.** zstd and `simd-json` go to `spawn_blocking`.
+4. **Never touch the DB per request.** Keys live in memory.
+5. **Never decompress.** Pass `content-encoding` through as received and capture the compressed bytes; the writer decompresses for analytics. reqwest/hyper don't auto-decompress unless you ask.
+6. **Check status before returning a stream.** Buffer the body only on `!status.is_success()`. Once the first byte is out you can no longer return a clean JSON 502.
+
+**Streaming** is `upstream.bytes_stream()` into `Body::from_stream()`, with a tee that clones each frame into the capture channel. That is LiteLLM's Rust design, and they have a test asserting byte-for-byte fidelity with upstream SSE. Their *Python* path — `json.loads` then a Pydantic construction then `model_dump_json` per chunk — is the largest cost in their whole trace, and they patched around it three times rather than removing it. Format-preserving relay is our default, not an opt-in bypass.
+
+**The verbatim guarantee is per upstream, and rules 1, 2 and 5 hold only where `relays_verbatim()` does.** Bedrock inherently cannot: the body is rewritten and signed, and the response arrives as binary AWS event-stream frames that an Anthropic client cannot read, so every frame is decoded and re-emitted as SSE. That is the per-chunk cost this design otherwise exists to avoid, and on that path it is unavoidable — a property of Bedrock, not a flaw here. The published latency figure is therefore stated per upstream rather than once for the gateway, which is more defensible anyway.
+
+For capture this changes what ground truth means on the Bedrock path: we store the raw event-stream frames we received *and* the SSE we emitted, because the client's experience and the provider's response are no longer the same bytes.
+
+**Client and pool.** One client keyed by upstream host, not by internal route — LiteLLM's Rust has four separate `OnceLock<reqwest::Client>` instances with independent pools to the same hosts, which fragments pooling for no benefit. Set `pool_max_idle_per_host`, `pool_idle_timeout`, HTTP/2 keepalive, a short connect timeout and effectively no total timeout, and **`SO_KEEPALIVE`** — LiteLLM wires it explicitly to survive AWS NAT Gateway's 350s idle reap on long LLM calls, which silently kills long thinking turns. Prewarm the pools at boot; their one quantified benchmark is a connection-prewarm win of p50 367ms to under 1ms.
+
+**Client aborts.** Claude Code cancels turns constantly. On client disconnect, destroy the upstream request and record `client_aborted` with whatever usage arrived, rather than letting it look like a truncated success.
+
+**Header hygiene.** Strip hop-by-hop plus `content-length`, `host` and `accept-encoding` (so upstream renegotiates rather than sending undecodable brotli). Hard blocklist that a client can never override: `authorization`, `api-key`, `x-api-key`, `host`, `content-length`, `accept-encoding`, `x-amz-*`. Everything else — `anthropic-beta` included — forwards verbatim.
+
+**Panics.** No `unwrap`/`expect` on anything derived from a request or an upstream response. One malformed body must not take down the process.
+
+## 6. Inbound surface
+
+| Route | Protocol | Behaviour |
+|---|---|---|
+| `POST /v1/messages` | anthropic | proxy, stream-aware |
+| `POST /v1/messages/count_tokens` | anthropic | proxy — Claude Code calls this internally |
+| `POST /v1/chat/completions` | openai-chat | proxy, stream-aware |
+| `POST /v1/responses` | openai-responses | proxy, stream-aware (Codex) |
+| `GET /v1/models` | both | served from the registry |
+| `GET /healthz` | — | unauthenticated |
+| `ALL /*` | passthrough | forward to the protocol's default provider, record `unmatched_route` |
+
+`GET /v1/models` is the one path both protocols share with incompatible shapes, so we emit a superset: each entry carries `id`, `type`, `object`, `display_name`, `created`, `created_at`, `owned_by`; the envelope carries `data`, `object: "list"`, `has_more: false`.
+
+The catch-all is a discovery tool. We already know from LiteLLM that Claude Code posts telemetry to `/api/event_logging/batch` — they ship a stub endpoint solely to stop the 404s. After a day of real use, `router stats --by path` tells us the rest instead of us guessing.
+
+## 7. Capture
+
+**One row per request**, with structural counts denormalised so the common questions never open a body.
+
+- identity — `id` (ulid), `received_at`, `key_id`, `client_ip`
+- routing — `inbound_protocol`, `method`, `path`, `provider_id`, `model_requested`, `model_upstream`, `upstream_url`, `unmatched_route`, `body_rewritten`
+- outcome — `stream`, `status`, `stop_reason`, `error_type`, `error_message`, `client_aborted`, `upstream_request_id`
+- timing/size — `ttft_ms`, `duration_ms`, `request_bytes`, `response_bytes`, `sse_event_count`
+- usage — `input_tokens`, `output_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `cache_creation_5m`, `cache_creation_1h`, `reasoning_tokens`, `usage_source` (`reported` | `absent`)
+- money — `cost_usd`, `price_table_version`
+- client fingerprint — `harness`, `harness_version` (from user-agent), `session_id`, `agent_id`, `betas`
+- shape — `message_count`, `tool_count`, `system_bytes`, `has_images`, `thinking_enabled`
+- blob refs — `req_blob`, `resp_blob`, `sse_blob`, `req_headers`, `resp_headers` (jsonb, auth redacted)
+
+Index for **dataset building**, not just for time-range queries: model, harness, session, task-relevant fields in combination. LiteLLM's `SpendLogs` indexes only `startTime`, `(startTime, request_id)`, `end_user` and `session_id`, which is enough for budget checks and useless for "give me every review turn on the payments repo."
+
+**Usage extraction.** Anthropic streams report usage twice — `message_start` carries input and cache counts including the 5m/1h creation split, `message_delta` carries final `output_tokens`; merge them. OpenAI Responses reports on `response.completed`. **OpenAI chat/completions streams only report usage if the client sent `stream_options.include_usage`** — Codex may not. Record `usage_source: absent` rather than guessing; a per-provider `inject_usage` flag (which re-serializes) is the opt-in fix once we've seen whether it's a real gap.
+
+### Durability — the deliberate divergence
+
+LiteLLM's capture is **lossy by design**: a 50,000-item queue that silently drops on full, byte-budget eviction of oldest rows, aggregate writes that vanish after three failed retries, and `store_prompts_in_spend_logs` defaulting to *False* so their durable table doesn't hold prompts at all. That is the right trade when logging is secondary to serving traffic. It is the wrong trade when capture is the product.
+
+So:
+
+1. The request path hands `Bytes` plus metadata to a bounded channel and returns. It never blocks on capture.
+2. A spool task appends length-prefixed frames to a **local append-only file**. This is the durability point: a Postgres outage, a slow blob store, or a process crash cannot lose a trace that reached the spool.
+3. A writer task drains the spool — zstd the bodies, `put` blobs content-addressed by sha256, insert the row, advance a checkpoint offset.
+4. Channel overflow increments `capture_dropped_total`, logged at error and surfaced by `router stats`. Treated as a P0 signal, not a debug line.
+
+Budget by **bytes, not item count** — LiteLLM chose exactly this because including prompts makes row size vary by orders of magnitude, and for us full bodies are the normal case rather than the exception. Cap any single write statement independently of queue size; they measured a driver's resident memory high-water at 151MB with 1000-row statements versus 25MB at 100, never shrinking.
+
+**Store raw wire bytes as ground truth.** Every LiteLLM sink but one stores a *reconstructed* response object rather than the literal bytes. For eval datasets that means inheriting every reconstruction bug as silent corruption. We store the raw SSE stream; the assembled message is a derived view, computed in the writer, and a reassembly failure is loud rather than a silent downgrade to token counts. Their own `stream_chunk_builder` fails on what their comments call "large agentic streams" — precisely our traffic.
+
+A `capture: full | metadata_only | sampled(rate)` dial and a retention job exist from day one, defaulting to full.
+
+## 8. Inspection
+
+```
+router keys create --name laptop | list | revoke <id>
+router tail [--follow] [--model] [--key]
+router show <id> [--request | --response | --sse | --raw] [--out file.json]
+router stats --since 24h --by model|harness|path|session
+router migrate
+```
+
+`tail` prints one line per request — model, stream, in/cache-read/cache-write, out, TTFT, duration, cost, abort flag. `show` prints the request, the reassembled response, the SSE event sequence, headers and usage. This is the deliverable for "what does the data actually look like."
+
+## 9. Milestones
+
+**M0 — Anthropic, end to end.** Config, registry, key auth, `/v1/messages` + `count_tokens` + `/v1/models`, streaming tee, spool and writer, blob store, Postgres, `router keys` / `tail` / `show`.
+
+*Exit criteria* — the Anthropic column of LiteLLM's Claude Code compatibility matrix (`tests/e2e/claude_code/manifest.yaml`), which is a ready-made acceptance suite someone else already paid to discover:
+
+| Row | Also assert |
+|---|---|
+| basic messaging, non-streaming | capture complete |
+| basic messaging, streaming | byte-identical SSE, TTFT recorded |
+| tool use | tool blocks intact |
+| tool use, streaming / fine-grained | frame boundaries preserved |
+| prompt caching, 5m TTL | `cache_creation_5m` captured |
+| prompt caching, 1h TTL | `cache_creation_1h` captured |
+| vision | large body, no truncation |
+| thinking (adaptive *and* `budget_tokens`) | thinking blocks round-trip |
+| thinking + tool use | |
+| PDF input | multi-MB body |
+| web search (server tool) | |
+| structured outputs | `claude --json-schema` round-trips |
+| `count_tokens` endpoint | returns `{"input_tokens": N}` |
+| tool search / MCP discovery | `anthropic-beta` forwarded intact |
+
+Plus: **set `ENABLE_TOOL_SEARCH=true` and `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`** — Claude Code disables tool search when `ANTHROPIC_BASE_URL` is not a first-party Anthropic host, and the degradation is silent.
+
+M0 also answers the empirical questions: what endpoints Claude Code really calls, whether session identity arrives as `x-claude-code-session-id` headers or inside `metadata.user_id` or both, how big bodies get, how often turns abort.
+
+**M1 — Bedrock as an upstream.** The first real exercise of the adapter seam, and ahead of Codex because it is what unblocks enterprise dogfooding: the Bedrock-only shops are the ones who cannot use M0 at all.
+
+- `CredentialProvider` trait with the static-env impl; SigV4 signing over **a subset of headers** (§11).
+- URL construction: model id and streaming mode move into the path — `/model/{id}/invoke` versus `/model/{id}/invoke-with-response-stream`.
+- The minimal body transform: drop `model`, drop `stream`, inject `anthropic_version`. Nothing else until a real request fails.
+- AWS event stream decoder, re-emitting Anthropic SSE. The largest single piece, and exacting: frame prelude, headers, base64 payloads, CRC32s, then mapping Bedrock's chunk shapes onto Anthropic event names.
+- `count_tokens` against Bedrock's separate CountTokens API. Claude Code calls this internally, and LiteLLM's matrix cites a real Claude Code bug in exactly this area for Vertex — treat it as load-bearing, not a nicety.
+- `anthropic-beta` capability mapping, now live: some betas are renamed per backend (`advanced-tool-use-2025-11-20` becomes `tool-search-tool-2025-10-19`), and an unsupported one must be dropped rather than forwarded.
+
+*Exit criteria*: the same compatibility table as M0, run against a Bedrock provider, plus a capture assertion that both the raw frames and the emitted SSE are stored.
+
+**M2 — Codex and the OpenAI shapes.** `/v1/chat/completions`, `/v1/responses`, their usage extraction, cost on every row, `router stats`, and a report of what the catch-all caught. Also the point at which the writer grows a normalization layer mapping N wire shapes onto one internal trace shape — Bedrock frames and Responses-API events both need it, so it is shared work rather than Bedrock's tax.
+
+**M3 — set up the product.** Session and turn correlation against the enterprise session store, the body-rewrite path proven end to end via a static model rename (`auto` to a fixed target, plumbed through `ANTHROPIC_DEFAULT_{SONNET,HAIKU,OPUS}_MODEL` — confirmed as the only interception point), and an export of captured traffic in the shape an eval dataset wants.
+
+M0 is the one that has to land fast. Every day it runs is a day of real traces.
+
+## 10. Seams held open
+
+| Deferred | Where it lands |
+|---|---|
+| Anthropic-in → OpenAI-out translation | The `Protocol`/`Upstream` split already expresses it; M1's Bedrock adapter establishes the shape. A pair of adapters selected when `upstream.serves() != inbound_protocol`. |
+| Smart routing / `model: auto` | `registry.resolve(model, protocol)` is the single resolution point. Classifier plus rules replaces the lookup; M1's body-rewrite path applies it. |
+| Routing config (tiers + rules) | Same YAML, new top-level keys, matching the launch post. |
+| Cache-aware routing | Needs `session_id` and the cacheable-prefix hash — both captured from M0. |
+| Eval datasets | `requests` + blobs already are the dataset; the export is a query. |
+| Full AWS credential chain | Behind `CredentialProvider`. Profile, SSO, IMDS, ECS task role and STS assume-role become an added impl. |
+| Vertex as an upstream | Structurally the same problem as Bedrock — OAuth instead of SigV4, and `rawPredict` instead of InvokeModel. Whatever M1 learns should generalise. |
+| Redaction, multi-tenancy, budgets, dashboard | Untouched. Capture stays local-only until redaction exists. |
+
+## 11. Risks
+
+- **Billing.** Pointing Claude Code at `ANTHROPIC_BASE_URL` authenticates with an API key, so usage bills at API rates rather than against a Max/Team subscription. Dogfooding moves personal spend onto the API bill.
+- **Captures contain everything** — source code, whatever the agent read, potentially secrets. Local Postgres and local blobs only, no export, until redaction exists.
+- **Claude Code replays malformed history.** LiteLLM sanitises because "Claude Code routinely loops assistant responses that contain [empty text/thinking blocks] back as conversation history." Don't assume well-formed input.
+- **`serde_yaml` is archived.** Pick a maintained fork or TOML before committing to the config format the launch post advertises as YAML.
+- **Timeout, keepalive and buffering defaults** each fail confusingly. First place to look when a stream stalls.
+- **SigV4 must sign a subset of headers, not all of them.** From LiteLLM's `aws_base.rs`: *"Python signs only these and reattaches the rest afterwards, so a forwarded [header breaks the] signature. Signing everything instead makes the request 403..."* This collides head-on with our forward-headers-verbatim rule, and the failure mode is a 403 that looks like a credential problem rather than a header problem. Decide the signed set explicitly and test a request carrying unexpected client headers.
+- **AWS event-stream decoding is exacting and fails opaquely.** Frame prelude, header block, base64 payload, two CRC32s. A desync produces garbage rather than a clean error. Keep the raw frames in capture so a decode bug is diagnosable after the fact rather than only reproducible live.
+
+## 12. Pointing Claude Code at it
+
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:4318
+export ANTHROPIC_AUTH_TOKEN=tl_sk_...
+export ENABLE_TOOL_SEARCH=true
+export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+claude
+```
