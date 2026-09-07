@@ -88,24 +88,65 @@ pub fn key_prefix(raw: &str) -> String {
     prefix_of(raw)
 }
 
+/// The gateway's own credential header.
+///
+/// Its whole purpose is to leave `Authorization` alone. A developer on a
+/// claude.ai subscription has their OAuth token in `Authorization`, and the
+/// gateway must be able to authenticate them without consuming, or being
+/// confused by, that token.
+pub const GATEWAY_KEY_HEADER: &str = "x-tuneloop-key";
+
 /// The verified caller, carried into the handler.
 #[derive(Debug, Clone)]
 pub struct ApiKey {
     /// First few characters of the presented key: safe to log, useless alone.
     pub prefix: String,
+    /// True when the gateway key arrived in its own header, which means
+    /// `Authorization` belongs to the caller and is theirs to have forwarded.
+    /// False when the gateway key *was* `Authorization` or `x-api-key`, in
+    /// which case there is nothing of the caller's to forward.
+    pub client_credential_available: bool,
 }
 
-/// Pull a key from the two headers coding agents actually use.
-fn presented_key(parts: &Parts) -> Option<String> {
+/// Where the gateway key was found, and therefore what else is ours to read.
+struct Presented {
+    key: String,
+    /// The key came from our own header, so the caller's credential headers
+    /// are untouched and available.
+    dedicated_header: bool,
+}
+
+/// Look for the gateway key, ours-first.
+///
+/// Order matters. `x-tuneloop-key` is checked before anything else so that a
+/// subscription caller -- whose `Authorization` holds an OAuth token we must
+/// neither validate nor consume -- authenticates cleanly.
+fn presented_key(parts: &Parts) -> Option<Presented> {
+    if let Some(value) = parts
+        .headers
+        .get(GATEWAY_KEY_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        return Some(Presented {
+            key: value.trim().to_string(),
+            dedicated_header: true,
+        });
+    }
     if let Some(value) = parts.headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-        return Some(value.trim().to_string());
+        return Some(Presented {
+            key: value.trim().to_string(),
+            dedicated_header: false,
+        });
     }
     parts
         .headers
         .get(http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .map(|token| token.trim().to_string())
+        .map(|token| Presented {
+            key: token.trim().to_string(),
+            dedicated_header: false,
+        })
 }
 
 impl<S> FromRequestParts<S> for ApiKey
@@ -121,16 +162,18 @@ where
 
         let Some(presented) = presented_key(parts) else {
             return Err(unauthorized(
-                "missing credential: send the gateway key as `x-api-key` or `Authorization: Bearer`",
+                "missing credential: send the gateway key as `x-tuneloop-key`, `x-api-key`, \
+                 or `Authorization: Bearer`",
             ));
         };
 
-        if !keys.accepts(&presented) {
+        if !keys.accepts(&presented.key) {
             return Err(unauthorized("invalid gateway key"));
         }
 
         Ok(ApiKey {
-            prefix: key_prefix(&presented),
+            prefix: key_prefix(&presented.key),
+            client_credential_available: presented.dedicated_header,
         })
     }
 }
@@ -216,30 +259,56 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_key_from_either_header_claude_code_might_use() {
-        assert_eq!(
-            presented_key(&parts_with(&[("x-api-key", "tl_sk_one")])).as_deref(),
-            Some("tl_sk_one")
-        );
-        assert_eq!(
-            presented_key(&parts_with(&[("authorization", "Bearer tl_sk_two")])).as_deref(),
-            Some("tl_sk_two")
-        );
-        assert_eq!(presented_key(&parts_with(&[])), None);
+    fn reads_the_key_from_any_header_a_harness_might_use() {
+        for (name, value) in [
+            ("x-tuneloop-key", "tl_sk_one"),
+            ("x-api-key", "tl_sk_one"),
+            ("authorization", "Bearer tl_sk_one"),
+        ] {
+            let found = presented_key(&parts_with(&[(name, value)])).expect(name);
+            assert_eq!(found.key, "tl_sk_one", "{name}");
+        }
+        assert!(presented_key(&parts_with(&[])).is_none());
     }
 
     #[test]
-    fn x_api_key_wins_when_both_are_present() {
+    fn our_own_header_wins_and_leaves_authorization_to_the_caller() {
+        // The subscription shape: an OAuth token in Authorization that we must
+        // neither validate nor consume, and our key in a header of our own.
+        let parts = parts_with(&[
+            ("x-tuneloop-key", "tl_sk_gateway"),
+            ("authorization", "Bearer sk-ant-oat01-USERS-OWN-TOKEN"),
+        ]);
+        let found = presented_key(&parts).unwrap();
+        assert_eq!(found.key, "tl_sk_gateway");
+        assert!(
+            found.dedicated_header,
+            "the caller's Authorization must be recognised as theirs to forward"
+        );
+    }
+
+    #[test]
+    fn a_key_in_authorization_is_ours_so_there_is_nothing_to_forward() {
+        let parts = parts_with(&[("authorization", "Bearer tl_sk_gateway")]);
+        let found = presented_key(&parts).unwrap();
+        assert!(!found.dedicated_header);
+
+        let parts = parts_with(&[("x-api-key", "tl_sk_gateway")]);
+        assert!(!presented_key(&parts).unwrap().dedicated_header);
+    }
+
+    #[test]
+    fn x_api_key_still_wins_over_authorization_when_ours_is_absent() {
         let parts = parts_with(&[
             ("x-api-key", "tl_sk_one"),
             ("authorization", "Bearer tl_sk_two"),
         ]);
-        assert_eq!(presented_key(&parts).as_deref(), Some("tl_sk_one"));
+        assert_eq!(presented_key(&parts).unwrap().key, "tl_sk_one");
     }
 
     #[test]
     fn a_non_bearer_authorization_scheme_is_not_a_key() {
         let parts = parts_with(&[("authorization", "Basic dXNlcjpwYXNz")]);
-        assert_eq!(presented_key(&parts), None);
+        assert!(presented_key(&parts).is_none());
     }
 }

@@ -438,6 +438,17 @@ pub struct CaptureRecord {
     /// Every header the upstream returned, same treatment.
     #[serde(default)]
     pub response_headers: BTreeMap<String, String>,
+
+    /// Whose credential paid for this request: `provider` when the gateway
+    /// substituted its own, `client` when the caller's was forwarded. The two
+    /// bill to different accounts, and a subscription has no per-token price
+    /// at all, so cost cannot be interpreted without it.
+    #[serde(default = "default_credential_mode")]
+    pub credential_mode: String,
+}
+
+fn default_credential_mode() -> String {
+    "provider".to_string()
 }
 
 #[cfg(test)]

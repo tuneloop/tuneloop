@@ -56,6 +56,8 @@ pub struct InFlight {
     pub agent_id: Option<String>,
     pub betas: Vec<String>,
     pub request_body: Bytes,
+    /// Whose credential paid: `provider` or `client`.
+    pub credential_mode: &'static str,
     /// Everything the client sent, credentials redacted. Kept whole rather
     /// than only the fields we currently parse, because the point is to find
     /// out what a harness does that we did not think to look for.
@@ -106,6 +108,7 @@ impl InFlight {
                 .filter(|v| !v.is_empty())
                 .collect(),
             request_body: Bytes::new(),
+            credential_mode: "provider",
             request_headers: redact_headers(
                 headers
                     .iter()
@@ -255,6 +258,7 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         shape,
         request_headers: in_flight.request_headers.clone(),
         response_headers: captured.response_headers.clone(),
+        credential_mode: in_flight.credential_mode.to_string(),
     }
 }
 

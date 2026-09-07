@@ -37,6 +37,9 @@ pub struct Resolved {
     pub upstream: Upstream,
     pub base_url: String,
     pub credential: Credential,
+    /// Whether this provider accepts the caller's own credential in place of
+    /// ours. See `ResolvedProvider::allow_client_credential`.
+    pub allow_client_credential: bool,
     /// The model name to send upstream. Equal to the requested name unless a
     /// mapping renamed it — which is how `claude-opus-5` becomes a Bedrock
     /// inference-profile id.
@@ -191,6 +194,7 @@ impl Registry {
             upstream: provider.upstream,
             base_url: provider.base_url.clone(),
             credential: provider.credential.clone(),
+            allow_client_credential: provider.allow_client_credential,
             upstream_model,
             via_default,
         }

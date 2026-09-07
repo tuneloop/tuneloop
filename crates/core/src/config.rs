@@ -173,6 +173,17 @@ pub struct Provider {
     #[serde(default)]
     pub session_token_env: Option<String>,
 
+    /// Forward the caller's own credential instead of substituting ours, when
+    /// the caller supplied one.
+    ///
+    /// This is what lets a developer keep their claude.ai subscription: Claude
+    /// Code sends its OAuth token in `Authorization` and our gateway key in a
+    /// header of its own, so the subscription pays rather than the org's API
+    /// account. Off by default, because turning it on silently moves who is
+    /// billed.
+    #[serde(default)]
+    pub allow_client_credential: bool,
+
     /// Handles unknown models and unmatched routes on this upstream's protocol.
     #[serde(default)]
     pub default: bool,
@@ -229,6 +240,7 @@ pub struct ResolvedProvider {
     /// Trailing slash removed, so joining a path is unambiguous.
     pub base_url: String,
     pub credential: Credential,
+    pub allow_client_credential: bool,
     pub default: bool,
     pub models: Vec<ModelSpec>,
 }
@@ -303,6 +315,7 @@ impl Config {
                 upstream: provider.upstream,
                 base_url,
                 credential,
+                allow_client_credential: provider.allow_client_credential,
                 default: provider.default,
                 models: provider.models,
             });
@@ -621,5 +634,37 @@ providers:
             assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
         }
         assert!(rendered.contains("REDACTED"));
+    }
+
+    #[test]
+    fn forwarding_a_client_credential_is_off_unless_asked_for() {
+        let providers = Config::from_yaml(SAMPLE, "test")
+            .unwrap()
+            .resolve(&env(&[("ANTHROPIC_API_KEY", "k"), ("ZAI_API_KEY", "z")]))
+            .unwrap();
+        assert!(
+            providers.iter().all(|p| !p.allow_client_credential),
+            "turning this on silently moves who is billed, so it must be explicit"
+        );
+    }
+
+    #[test]
+    fn a_provider_can_opt_into_forwarding_and_needs_no_key_of_its_own() {
+        // The subscription case: the caller brings the credential, so the
+        // gateway holds none for this provider at all.
+        let yaml = r#"
+providers:
+  - id: anthropic-subscription
+    upstream: anthropic
+    base_url: https://api.anthropic.com
+    allow_client_credential: true
+    models: ["claude-*"]
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&[]))
+            .expect("no credential of our own is fine when the caller brings one");
+        assert!(providers[0].allow_client_credential);
+        assert_eq!(providers[0].credential, Credential::None);
     }
 }

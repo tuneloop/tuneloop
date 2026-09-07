@@ -278,6 +278,7 @@ mod tests {
             shape: Shape::default(),
             request_headers: Default::default(),
             response_headers: Default::default(),
+            credential_mode: "provider".into(),
         }
     }
 

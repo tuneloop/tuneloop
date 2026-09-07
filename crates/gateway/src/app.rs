@@ -18,7 +18,7 @@ use crate::capture::{Capture, CaptureBody, Captured, InFlight};
 use crate::client::UpstreamClient;
 use crate::error::{bad_request, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
-use crate::headers::{downstream_headers, upstream_headers};
+use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use tuneloop_core::record::redact_headers;
 
 #[derive(Clone)]
@@ -152,7 +152,17 @@ async fn catch_all(
 
     let mut in_flight = InFlight::begin(&key.prefix, method.as_str(), uri.path(), &headers);
     in_flight.unmatched_route = true;
-    relay(&state, &resolved, in_flight, method, &uri, headers, body).await
+    relay(
+        &state,
+        &resolved,
+        in_flight,
+        key.client_credential_available,
+        method,
+        &uri,
+        headers,
+        body,
+    )
+    .await
 }
 
 async fn proxy(
@@ -196,7 +206,17 @@ async fn proxy(
         ));
     }
 
-    relay(&state, &resolved, in_flight, method, uri, headers, body).await
+    relay(
+        &state,
+        &resolved,
+        in_flight,
+        key.client_credential_available,
+        method,
+        uri,
+        headers,
+        body,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -204,6 +224,7 @@ async fn relay(
     state: &AppState,
     resolved: &Resolved,
     mut in_flight: InFlight,
+    client_credential_available: bool,
     method: Method,
     inbound_uri: &http::Uri,
     inbound_headers: HeaderMap,
@@ -222,6 +243,26 @@ async fn relay(
         Err(error) => return upstream_unreachable(&error.to_string()),
     };
 
+    // Three things must all hold to forward the caller's credential: the
+    // provider allows it, the gateway key arrived in its own header (so
+    // `Authorization` is the caller's rather than ours), and the caller
+    // actually sent an `Authorization` to forward.
+    //
+    // That last one is not redundant. A developer can use our header without
+    // being on a subscription, and forwarding nothing would send an
+    // unauthenticated request rather than falling back to our credential.
+    // Requiring all three is what lets one provider serve a mixed fleet with
+    // no per-developer configuration.
+    let plan = if resolved.allow_client_credential
+        && client_credential_available
+        && inbound_headers.contains_key(http::header::AUTHORIZATION)
+    {
+        in_flight.credential_mode = "client";
+        CredentialPlan::ForwardClient
+    } else {
+        CredentialPlan::Provider(&resolved.credential)
+    };
+
     in_flight.provider_id = resolved.provider_id.clone();
     in_flight.upstream = resolved.upstream.to_string();
     in_flight.model_upstream = resolved.upstream_model.clone();
@@ -232,7 +273,7 @@ async fn relay(
     let outbound = Outbound {
         method,
         uri,
-        headers: upstream_headers(&inbound_headers, &resolved.credential, resolved.upstream),
+        headers: upstream_headers(&inbound_headers, plan, resolved.upstream),
         body,
     };
 

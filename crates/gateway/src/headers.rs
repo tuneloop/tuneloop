@@ -25,6 +25,19 @@ const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 
+/// How the upstream request gets its credential.
+pub enum CredentialPlan<'a> {
+    /// Substitute the provider's credential, dropping whatever the caller sent.
+    Provider(&'a Credential),
+    /// Forward the caller's own `Authorization` untouched and attach nothing.
+    ///
+    /// Only `Authorization` is forwarded. `x-api-key` deliberately is not: a
+    /// developer may be carrying the gateway key there, and forwarding a
+    /// gateway key to a provider would be a credential leak rather than a
+    /// feature.
+    ForwardClient,
+}
+
 /// Headers a client can never place on the upstream request.
 ///
 /// `accept-encoding` is dropped so the upstream answers in identity encoding.
@@ -39,6 +52,8 @@ const NEVER_FORWARD: &[&str] = &[
     "authorization",
     "x-api-key",
     "api-key",
+    // Ours, and meaningless upstream.
+    "x-tuneloop-key",
 ];
 
 /// Prefixes a client can never set: these are computed by the SigV4 signer.
@@ -62,21 +77,29 @@ fn is_never_forward(name: &str) -> bool {
 /// forwarding one is a request-smuggling foothold.
 pub fn upstream_headers(
     inbound: &HeaderMap,
-    credential: &Credential,
+    plan: CredentialPlan<'_>,
     upstream: Upstream,
 ) -> HeaderMap {
     let connection_scoped = connection_scoped_names(inbound);
+    let forwarding = matches!(plan, CredentialPlan::ForwardClient);
 
     let mut out = HeaderMap::with_capacity(inbound.len() + 2);
     for (name, value) in inbound {
         let lower = name.as_str().to_ascii_lowercase();
+        // The one header whose treatment the plan changes.
+        if forwarding && lower == "authorization" {
+            out.append(name.clone(), value.clone());
+            continue;
+        }
         if is_hop_by_hop(&lower) || is_never_forward(&lower) || connection_scoped.contains(&lower) {
             continue;
         }
         out.append(name.clone(), value.clone());
     }
 
-    apply_credential(&mut out, credential, upstream);
+    if let CredentialPlan::Provider(credential) = plan {
+        apply_credential(&mut out, credential, upstream);
+    }
     out
 }
 
@@ -167,7 +190,11 @@ mod tests {
             ("x-claude-code-session-id", "abc12345"),
             ("content-type", "application/json"),
         ]);
-        let out = upstream_headers(&inbound, &Credential::None, Upstream::Anthropic);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::Provider(&Credential::None),
+            Upstream::Anthropic,
+        );
 
         for name in [
             "anthropic-version",
@@ -190,7 +217,11 @@ mod tests {
             ("te", "trailers"),
             ("content-type", "application/json"),
         ]);
-        let out = upstream_headers(&inbound, &Credential::None, Upstream::Anthropic);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::Provider(&Credential::None),
+            Upstream::Anthropic,
+        );
         assert_eq!(names(&out), vec!["content-type"]);
     }
 
@@ -203,7 +234,11 @@ mod tests {
             ("x-custom", "secret-ish"),
             ("content-type", "application/json"),
         ]);
-        let out = upstream_headers(&inbound, &Credential::None, Upstream::Anthropic);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::Provider(&Credential::None),
+            Upstream::Anthropic,
+        );
         assert_eq!(names(&out), vec!["content-type"]);
     }
 
@@ -214,15 +249,63 @@ mod tests {
             ("content-length", "9999"),
             ("content-type", "application/json"),
         ]);
-        let out = upstream_headers(&inbound, &Credential::None, Upstream::Anthropic);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::Provider(&Credential::None),
+            Upstream::Anthropic,
+        );
         assert_eq!(names(&out), vec!["content-type"]);
     }
 
     #[test]
     fn strips_accept_encoding_so_the_bytes_we_relay_are_the_bytes_we_capture() {
         let inbound = headers(&[("accept-encoding", "gzip, deflate, br")]);
-        let out = upstream_headers(&inbound, &Credential::None, Upstream::Anthropic);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::Provider(&Credential::None),
+            Upstream::Anthropic,
+        );
         assert!(out.is_empty(), "{:?}", names(&out));
+    }
+
+    #[test]
+    fn forwarding_keeps_the_callers_authorization_and_attaches_nothing() {
+        // The subscription shape: an OAuth token that must reach Anthropic
+        // exactly as sent, and a gateway key that must not.
+        let inbound = headers(&[
+            ("authorization", "Bearer sk-ant-oat01-USERS-OWN-TOKEN"),
+            ("x-tuneloop-key", "tl_sk_gateway"),
+            ("anthropic-beta", "oauth-2025-04-20"),
+        ]);
+        let out = upstream_headers(&inbound, CredentialPlan::ForwardClient, Upstream::Anthropic);
+
+        assert_eq!(
+            out.get("authorization").unwrap(),
+            "Bearer sk-ant-oat01-USERS-OWN-TOKEN"
+        );
+        assert!(out.get("x-api-key").is_none(), "nothing of ours attached");
+        assert!(
+            out.get("x-tuneloop-key").is_none(),
+            "our key must not travel"
+        );
+        assert_eq!(
+            out.get("anthropic-beta").unwrap(),
+            "oauth-2025-04-20",
+            "the OAuth capability must survive or the token is refused"
+        );
+    }
+
+    #[test]
+    fn forwarding_still_refuses_to_carry_an_x_api_key() {
+        // A developer may have the gateway key in x-api-key. Forwarding that
+        // upstream would be a credential leak dressed as a feature.
+        let inbound = headers(&[
+            ("authorization", "Bearer users-own"),
+            ("x-api-key", "tl_sk_gateway"),
+        ]);
+        let out = upstream_headers(&inbound, CredentialPlan::ForwardClient, Upstream::Anthropic);
+        assert_eq!(out.get("authorization").unwrap(), "Bearer users-own");
+        assert!(out.get("x-api-key").is_none());
     }
 
     #[test]
@@ -233,7 +316,7 @@ mod tests {
         ]);
         let out = upstream_headers(
             &inbound,
-            &Credential::ApiKey("sk-ant-real".into()),
+            CredentialPlan::Provider(&Credential::ApiKey("sk-ant-real".into())),
             Upstream::Anthropic,
         );
         let sent = out.get("x-api-key").unwrap().to_str().unwrap();
@@ -248,11 +331,19 @@ mod tests {
     fn anthropic_gets_x_api_key_and_openai_gets_a_bearer() {
         let credential = Credential::ApiKey("k".into());
 
-        let anthropic = upstream_headers(&HeaderMap::new(), &credential, Upstream::Anthropic);
+        let anthropic = upstream_headers(
+            &HeaderMap::new(),
+            CredentialPlan::Provider(&credential),
+            Upstream::Anthropic,
+        );
         assert_eq!(anthropic.get("x-api-key").unwrap(), "k");
         assert!(anthropic.get("authorization").is_none());
 
-        let openai = upstream_headers(&HeaderMap::new(), &credential, Upstream::Openai);
+        let openai = upstream_headers(
+            &HeaderMap::new(),
+            CredentialPlan::Provider(&credential),
+            Upstream::Openai,
+        );
         assert_eq!(openai.get("authorization").unwrap(), "Bearer k");
         assert!(openai.get("x-api-key").is_none());
     }
@@ -265,7 +356,11 @@ mod tests {
             session_token: None,
             region: "us-east-1".into(),
         };
-        let out = upstream_headers(&HeaderMap::new(), &credential, Upstream::Bedrock);
+        let out = upstream_headers(
+            &HeaderMap::new(),
+            CredentialPlan::Provider(&credential),
+            Upstream::Bedrock,
+        );
         assert!(out.is_empty(), "{:?}", names(&out));
     }
 
@@ -277,7 +372,11 @@ mod tests {
             ("x-amz-content-sha256", "deadbeef"),
             ("content-type", "application/json"),
         ]);
-        let out = upstream_headers(&inbound, &Credential::None, Upstream::Bedrock);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::Provider(&Credential::None),
+            Upstream::Bedrock,
+        );
         assert_eq!(names(&out), vec!["content-type"]);
     }
 
@@ -285,7 +384,7 @@ mod tests {
     fn credential_values_are_marked_sensitive_so_they_stay_out_of_logs() {
         let out = upstream_headers(
             &HeaderMap::new(),
-            &Credential::ApiKey("sk-ant-real".into()),
+            CredentialPlan::Provider(&Credential::ApiKey("sk-ant-real".into())),
             Upstream::Anthropic,
         );
         assert!(out.get("x-api-key").unwrap().is_sensitive());
@@ -298,7 +397,11 @@ mod tests {
             ("Transfer-Encoding", "chunked"),
             ("X-Amz-Date", "y"),
         ]);
-        let out = upstream_headers(&inbound, &Credential::None, Upstream::Anthropic);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::Provider(&Credential::None),
+            Upstream::Anthropic,
+        );
         assert!(out.is_empty(), "{:?}", names(&out));
     }
 
@@ -308,7 +411,11 @@ mod tests {
             ("anthropic-beta", "one-2025-01-01"),
             ("anthropic-beta", "two-2025-01-01"),
         ]);
-        let out = upstream_headers(&inbound, &Credential::None, Upstream::Anthropic);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::Provider(&Credential::None),
+            Upstream::Anthropic,
+        );
         assert_eq!(out.get_all("anthropic-beta").iter().count(), 2);
     }
 }
