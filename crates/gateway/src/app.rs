@@ -19,7 +19,9 @@ use crate::client::UpstreamClient;
 use crate::error::{bad_request, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
+use tuneloop_core::config::{Credential, Upstream};
 use tuneloop_core::record::redact_headers;
+use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -196,16 +198,6 @@ async fn proxy(
         Err(error) => return not_found(&error.to_string()),
     };
 
-    if !resolved.upstream.relays_verbatim() {
-        // Bedrock lands in M1: SigV4, a rewritten body, and an event-stream
-        // decoder. Refusing clearly beats forwarding something it will reject.
-        return not_implemented(&format!(
-            "model `{model}` resolves to provider `{}` on the {} upstream, which needs request \
-             signing and response transcoding that this build does not have yet",
-            resolved.provider_id, resolved.upstream
-        ));
-    }
-
     relay(
         &state,
         &resolved,
@@ -238,7 +230,23 @@ async fn relay(
         .map(|pq| pq.as_str())
         .unwrap_or(inbound_uri.path());
 
-    let uri = match Outbound::uri_for(&resolved.base_url, path_and_query) {
+    // Bedrock is the one upstream that cannot relay bytes: the body is
+    // rewritten and signed, and the response arrives as binary frames.
+    let bedrock = resolved.upstream == Upstream::Bedrock;
+
+    let (path_and_query, body, wants_stream) = if bedrock {
+        match bedrock_req::transform_request(&body) {
+            Ok((rewritten, stream)) => {
+                let path = bedrock_req::upstream_path(&resolved.upstream_model, stream);
+                (path, Bytes::from(rewritten), stream)
+            }
+            Err(error) => return bad_request(&error.to_string()),
+        }
+    } else {
+        (path_and_query.to_string(), body, false)
+    };
+
+    let uri = match Outbound::uri_for(&resolved.base_url, &path_and_query) {
         Ok(uri) => uri,
         Err(error) => return upstream_unreachable(&error.to_string()),
     };
@@ -263,6 +271,7 @@ async fn relay(
         CredentialPlan::Provider(&resolved.credential)
     };
 
+    in_flight.event_stream = bedrock && wants_stream;
     in_flight.provider_id = resolved.provider_id.clone();
     in_flight.upstream = resolved.upstream.to_string();
     in_flight.model_upstream = resolved.upstream_model.clone();
@@ -270,10 +279,17 @@ async fn relay(
     // A refcount bump, not a copy: the recorder and the upstream share bytes.
     in_flight.request_body = body.clone();
 
+    let mut headers = upstream_headers(&inbound_headers, plan, resolved.upstream);
+    if bedrock {
+        if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, &path_and_query, &body) {
+            return response;
+        }
+    }
+
     let outbound = Outbound {
         method,
         uri,
-        headers: upstream_headers(&inbound_headers, plan, resolved.upstream),
+        headers,
         body,
     };
 
@@ -350,19 +366,32 @@ async fn relay(
             // content-type is authoritative and costs nothing.
             in_flight.stream = is_event_stream(&headers);
 
-            let out = match state.capture.clone() {
-                // The body records itself as the client reads it, and emits on
-                // drop -- which is also what catches a mid-turn disconnect.
-                Some(capture) => axum::body::Body::new(CaptureBody::new(
+            let out = if bedrock && wants_stream {
+                // Frames in, SSE out. The client cannot read what Bedrock sent.
+                axum::body::Body::new(crate::bedrock::BedrockBody::new(
                     body,
-                    capture,
+                    state.capture.clone(),
                     in_flight,
                     status.as_u16(),
                     request_id(&headers),
                     stored_headers(&headers),
                     started,
-                )),
-                None => axum::body::Body::new(body),
+                ))
+            } else {
+                match state.capture.clone() {
+                    // The body records itself as the client reads it, and emits
+                    // on drop -- which is also what catches a disconnect.
+                    Some(capture) => axum::body::Body::new(CaptureBody::new(
+                        body,
+                        capture,
+                        in_flight,
+                        status.as_u16(),
+                        request_id(&headers),
+                        stored_headers(&headers),
+                        started,
+                    )),
+                    None => axum::body::Body::new(body),
+                }
             };
             build_response(status, &headers, out)
         }
@@ -385,6 +414,82 @@ fn stored_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, Str
             .iter()
             .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
     )
+}
+
+/// Attach the SigV4 headers.
+///
+/// `content-type` is forced rather than forwarded so the value we sign and the
+/// value we send cannot diverge -- a mismatch there is a 403 that reads like a
+/// credential problem.
+fn sign_bedrock(
+    headers: &mut HeaderMap,
+    resolved: &Resolved,
+    uri: &http::Uri,
+    path: &str,
+    body: &Bytes,
+) -> Option<Response> {
+    let Credential::Aws {
+        access_key,
+        secret_key,
+        session_token,
+        region,
+    } = &resolved.credential
+    else {
+        return Some(upstream_unreachable(&format!(
+            "provider `{}` is a bedrock upstream without AWS credentials",
+            resolved.provider_id
+        )));
+    };
+
+    let Some(host) = uri.host() else {
+        return Some(upstream_unreachable("bedrock endpoint has no host"));
+    };
+
+    const JSON: &str = "application/json";
+    let signed = sigv4::sign_post(
+        &sigv4::AwsCredentials {
+            access_key,
+            secret_key,
+            session_token: session_token.as_deref(),
+            region,
+        },
+        bedrock_req::SERVICE,
+        host,
+        path,
+        uri.query().unwrap_or(""),
+        JSON,
+        body,
+        now_secs(),
+    );
+
+    let set = |headers: &mut HeaderMap, name: &'static str, value: &str| {
+        if let Ok(value) = http::HeaderValue::from_str(value) {
+            headers.insert(http::HeaderName::from_static(name), value);
+        }
+    };
+    set(headers, "content-type", JSON);
+    set(headers, "x-amz-date", &signed.amz_date);
+    set(headers, "x-amz-content-sha256", &signed.content_sha256);
+    if let Some(token) = &signed.session_token {
+        set(headers, "x-amz-security-token", token);
+    }
+    match http::HeaderValue::from_str(&signed.authorization) {
+        Ok(mut value) => {
+            value.set_sensitive(true);
+            headers.insert(http::header::AUTHORIZATION, value);
+            None
+        }
+        Err(_) => Some(upstream_unreachable(
+            "could not build the AWS authorization header",
+        )),
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn request_id(headers: &HeaderMap) -> Option<String> {

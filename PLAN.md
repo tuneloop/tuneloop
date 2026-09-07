@@ -289,6 +289,10 @@ Two findings from that session that were not on the list. Roughly **48% of reque
 
 **M1 — Bedrock as an upstream.** The first real exercise of the adapter seam, and ahead of Codex because it is what unblocks enterprise dogfooding: the Bedrock-only shops are the ones who cannot use M0 at all.
 
+*Streaming path green as of 2026-09-07*, via `scripts/bedrock-check.py` — a mock `bedrock-runtime` speaking real event-stream framing, so the decoder is tested against bytes built independently rather than against itself. It asserts what the gateway sent (rewritten body, endpoint chosen, signature over only our headers), what the client received (SSE decoded from binary frames, across a deliberately split write), and what was captured (usage decoded back out of the stored raw frames, 1h cache split intact).
+
+Still open: `count_tokens` against Bedrock's separate API, the `anthropic-beta` capability mapping, and the non-streaming path, which is implemented but only exercised by unit tests. None has been run against real AWS credentials.
+
 - `CredentialProvider` trait with the static-env impl; SigV4 signing over **a subset of headers** (§11).
 - URL construction: model id and streaming mode move into the path — `/model/{id}/invoke` versus `/model/{id}/invoke-with-response-stream`.
 - The minimal body transform: drop `model`, drop `stream`, inject `anthropic_version`. Nothing else until a real request fails.

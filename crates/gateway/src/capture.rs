@@ -50,6 +50,9 @@ pub struct InFlight {
     pub model_upstream: String,
     pub upstream_url: String,
     pub stream: bool,
+    /// The response arrived as AWS event-stream frames rather than SSE, so
+    /// usage is read by decoding rather than by parsing SSE.
+    pub event_stream: bool,
     pub harness: Option<String>,
     pub harness_version: Option<String>,
     pub session_id: Option<String>,
@@ -92,6 +95,7 @@ impl InFlight {
             model_upstream: String::new(),
             upstream_url: String::new(),
             stream: false,
+            event_stream: false,
             harness,
             harness_version,
             // Both of these are asserted from LiteLLM's source rather than
@@ -194,6 +198,10 @@ fn build_record(captured: &Captured) -> CaptureRecord {
     let in_flight = &captured.in_flight;
     let request_body = &in_flight.request_body;
     let shape = Shape::from_anthropic_request(request_body);
+
+    if in_flight.event_stream {
+        return build_from_event_stream(captured, shape);
+    }
 
     let (usage, stop_reason, sse_event_count, upstream_message_id) = if in_flight.stream {
         let summary = summarize_anthropic_sse(&captured.response_body);
@@ -385,6 +393,73 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Build a record from raw AWS event-stream frames.
+///
+/// The stored body is the provider's own bytes rather than the SSE we emitted,
+/// so usage has to be decoded here. Keeping the frames is what makes a
+/// transcoder bug diagnosable after the fact; re-deriving the SSE is cheap and
+/// deterministic, so nothing is lost by not storing it twice.
+fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
+    use tuneloop_core::eventstream::{anthropic_event_from, sse_frame, EventStreamDecoder};
+
+    let mut decoder = EventStreamDecoder::new();
+    decoder.push(&captured.response_body);
+
+    let mut sse = Vec::new();
+    let mut events = 0u32;
+    while let Some(Ok(message)) = decoder.next_message() {
+        if let Some(event) = anthropic_event_from(&message.payload) {
+            if let Some(frame) = sse_frame(&event) {
+                sse.extend_from_slice(&frame);
+                events += 1;
+            }
+        }
+    }
+
+    let summary = summarize_anthropic_sse(&sse);
+    let in_flight = &captured.in_flight;
+
+    CaptureRecord {
+        id: in_flight.id.clone(),
+        received_at_ms: in_flight.received_at_ms,
+        key_prefix: in_flight.key_prefix.clone(),
+        inbound_protocol: "anthropic".to_string(),
+        method: in_flight.method.clone(),
+        path: in_flight.path.clone(),
+        unmatched_route: in_flight.unmatched_route,
+        provider_id: in_flight.provider_id.clone(),
+        upstream: in_flight.upstream.clone(),
+        model_requested: in_flight.model_requested.clone(),
+        model_upstream: in_flight.model_upstream.clone(),
+        upstream_url: in_flight.upstream_url.clone(),
+        // Bedrock always rewrites: SigV4 signs a hash of the body.
+        body_rewritten: true,
+        stream: true,
+        status: captured.status,
+        stop_reason: summary.stop_reason,
+        error_kind: captured.error_kind.clone(),
+        client_aborted: captured.client_aborted,
+        upstream_request_id: captured.upstream_request_id.clone(),
+        upstream_message_id: summary.message_id,
+        ttft_ms: captured.ttft_ms,
+        duration_ms: captured.duration_ms,
+        request_bytes: in_flight.request_body.len() as u64,
+        response_bytes: captured.response_body.len() as u64,
+        response_truncated: captured.response_truncated,
+        sse_event_count: events,
+        usage: summary.usage,
+        harness: in_flight.harness.clone(),
+        harness_version: in_flight.harness_version.clone(),
+        session_id: in_flight.session_id.clone(),
+        agent_id: in_flight.agent_id.clone(),
+        betas: in_flight.betas.clone(),
+        shape,
+        request_headers: in_flight.request_headers.clone(),
+        response_headers: captured.response_headers.clone(),
+        credential_mode: in_flight.credential_mode.to_string(),
+    }
 }
 
 #[cfg(test)]

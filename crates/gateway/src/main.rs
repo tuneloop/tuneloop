@@ -2,6 +2,7 @@
 
 mod app;
 mod auth;
+mod bedrock;
 mod capture;
 mod client;
 mod error;

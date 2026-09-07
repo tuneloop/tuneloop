@@ -1,12 +1,16 @@
+pub mod bedrock;
 pub mod blob;
 pub mod config;
 pub mod constants;
+pub mod eventstream;
 pub mod keys;
 pub mod peek;
 pub mod record;
 pub mod registry;
+pub mod sigv4;
 pub mod spool;
 pub mod store;
+pub mod time;
 pub mod writer;
 
 pub use config::{Config, Credential, ModelSpec, Protocol, Provider, Upstream};
