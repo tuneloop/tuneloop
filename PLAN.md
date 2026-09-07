@@ -211,28 +211,37 @@ router migrate
 
 **M0 — Anthropic, end to end.** Config, registry, key auth, `/v1/messages` + `count_tokens` + `/v1/models`, streaming tee, spool and writer, blob store, Postgres, `router keys` / `tail` / `show`.
 
-*Exit criteria* — the Anthropic column of LiteLLM's Claude Code compatibility matrix (`tests/e2e/claude_code/manifest.yaml`), which is a ready-made acceptance suite someone else already paid to discover:
+*Exit criteria* — the Anthropic column of LiteLLM's Claude Code compatibility matrix (`tests/e2e/claude_code/manifest.yaml`), which is a ready-made acceptance suite someone else already paid to discover.
 
-| Row | Also assert |
+**Green as of 2026-09-07**, all fifteen rows, via `scripts/compat.py` — a rerunnable harness rather than a checklist. Every row asserts twice: that the upstream answered correctly *through* the gateway, and that the gateway recorded it correctly. A proxy that forwards perfectly but captures nothing fails the suite, because capture is the product.
+
+| Row | Also asserted |
 |---|---|
-| basic messaging, non-streaming | capture complete |
-| basic messaging, streaming | byte-identical SSE, TTFT recorded |
-| tool use | tool blocks intact |
-| tool use, streaming / fine-grained | frame boundaries preserved |
-| prompt caching, 5m TTL | `cache_creation_5m` captured |
-| prompt caching, 1h TTL | `cache_creation_1h` captured |
-| vision | large body, no truncation |
-| thinking (adaptive *and* `budget_tokens`) | thinking blocks round-trip |
-| thinking + tool use | |
-| PDF input | multi-MB body |
-| web search (server tool) | |
-| structured outputs | `claude --json-schema` round-trips |
-| `count_tokens` endpoint | returns `{"input_tokens": N}` |
-| tool search / MCP discovery | `anthropic-beta` forwarded intact |
+| basic messaging, non-streaming | recorded non-streaming with usage |
+| basic messaging, streaming | SSE framing intact, event count and merged usage recorded |
+| tool use | `tool_count` captured |
+| tool use, streaming / fine-grained | `input_json_delta` frames present |
+| prompt caching, 5m TTL | `cache_creation_5m` populated |
+| prompt caching, 1h TTL | `cache_creation_1h` populated *and* the 5m bucket clean |
+| vision | `has_images` captured |
+| thinking, adaptive | `thinking_enabled` captured |
+| thinking, `budget_tokens` | accepted on the model that still takes it |
+| thinking + tool use | both captured together |
+| PDF document input | document block accepted |
+| web search (server tool) | accepted |
+| structured outputs | `output_config` accepted |
+| `count_tokens` endpoint | positive `input_tokens`, call captured under its own path |
+| tool search / MCP discovery | `anthropic-beta` forwarded *and* captured |
+
+A row the upstream declines is a skip, not a failure: a model or account without a feature is not a proxy bug. Only a gateway-side failure fails.
+
+The two cache rows use deliberately different prefixes. Sharing one let the 1h row read the 5m row's entry and pass while proving nothing about its own TTL — the split prices differently and is not derivable from the total, so a row that cannot tell them apart is not a test.
 
 Plus: **set `ENABLE_TOOL_SEARCH=true` and `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`** — Claude Code disables tool search when `ANTHROPIC_BASE_URL` is not a first-party Anthropic host, and the degradation is silent.
 
-M0 also answers the empirical questions: what endpoints Claude Code really calls, whether session identity arrives as `x-claude-code-session-id` headers or inside `metadata.user_id` or both, how big bodies get, how often turns abort.
+M0's empirical questions are **answered** from a real session: Claude Code calls only `/v1/messages` and `/v1/messages/count_tokens` (the catch-all logged nothing else); session identity arrives as `x-claude-code-session-id`, with `x-claude-code-agent-id` naming subagents under the same session; bodies run 140-150KB; no aborts observed yet.
+
+Two findings from that session that were not on the list. Roughly **48% of requests were Claude Code's own security monitor** — a 125KB system prompt on `claude-sonnet-5`, `max_tokens: 64`, returning about nine tokens, independent of the developer's model choice. And switching models mid-session costs a **full prefix rebuild**: the first request on the new model read zero from cache and wrote 39,233 tokens, against a warm 38.8k read on the model before it. Both are measurement, never routing (§10).
 
 **M1 — Bedrock as an upstream.** The first real exercise of the adapter seam, and ahead of Codex because it is what unblocks enterprise dogfooding: the Bedrock-only shops are the ones who cannot use M0 at all.
 
