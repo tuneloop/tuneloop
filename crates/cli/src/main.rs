@@ -146,7 +146,7 @@ fn summary_line(r: &CaptureRecord) -> String {
     };
 
     format!(
-        "{}  {:<8}  {:<18} {mode}  {:<34} {ttft}  {:.1}s  {}{flag}",
+        "{}  {:<10}  {:<18} {mode}  {:<34} {ttft}  {:.1}s  {}{flag}",
         clock(r.received_at_ms),
         short_id(&r.id),
         model,
@@ -373,7 +373,9 @@ fn clock(millis: u64) -> String {
 /// The tail of an id: enough to name a record to `router show`, short enough
 /// to sit in a column.
 fn short_id(id: &str) -> &str {
-    let start = id.len().saturating_sub(6);
+    // Eight characters: the process salt plus the counter. Six showed only the
+    // counter, which is identical across runs.
+    let start = id.len().saturating_sub(8);
     &id[start..]
 }
 

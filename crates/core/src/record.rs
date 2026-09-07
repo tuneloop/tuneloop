@@ -288,16 +288,31 @@ pub fn harness_from_user_agent(user_agent: &str) -> (Option<String>, Option<Stri
     }
 }
 
-/// A time-sortable id. Millisecond prefix plus a per-process counter, so two
-/// records from the same millisecond still order deterministically.
+/// A time-sortable id: millisecond prefix, per-process salt, per-process counter.
+///
+/// The salt is what makes the tail worth showing. Without it every process
+/// starts counting at zero, so the first request of every run shares an id
+/// suffix with the first request of every other run -- which collides both in
+/// the CLI's short form and, for two gateways running at once, in the ids
+/// themselves.
 pub fn new_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static SALT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+    let salt = *SALT.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(0);
+        (u64::from(std::process::id()) ^ nanos) & 0xffff
+    });
+
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{millis:013}{seq:08x}")
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed) & 0xffff;
+    format!("{millis:013}{salt:04x}{seq:04x}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,6 +506,18 @@ mod tests {
         assert_eq!(ids, sorted, "ids must be time-sortable as written");
         let unique: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len(), "collision");
+    }
+
+    #[test]
+    fn the_short_tail_is_distinguishing_not_just_a_counter() {
+        // The CLI shows the last six characters. A run-local counter alone
+        // makes the first record of every run look identical.
+        let tail = |id: &String| id[id.len() - 6..].to_string();
+        let ids: Vec<String> = (0..4).map(|_| new_id()).collect();
+        let salt_part: String = tail(&ids[0]).chars().take(2).collect();
+        assert_ne!(salt_part, "00", "the tail must carry process entropy");
+        let tails: std::collections::HashSet<String> = ids.iter().map(tail).collect();
+        assert_eq!(tails.len(), ids.len(), "short ids collided within a run");
     }
 
     #[test]
