@@ -46,13 +46,16 @@ providers:
     default: true
     models:
       # Codex has no gateway model discovery: `model` comes from
-      # ~/.codex/config.toml or --model, so these names are what you type
-      # there rather than what a picker offers.
-      - gpt-5.3-codex
-      - gpt-5.2-codex
-      - gpt-5.1-codex-max
+      # ~/.codex/config.toml or `codex -m`, so these names are what you type
+      # there rather than what a picker offers. Listed to match what the Codex
+      # picker actually shows, in its order.
+      - gpt-6-astra
+      - gpt-5.6-sol
       - gpt-5.6-terra
       - gpt-5.6-luna
-      # Catch-all for anything not named above. Never advertised.
+      - gpt-5.5
+      - gpt-5.2
+      # Catch-all. Never advertised, and it is what makes the legacy models
+      # (`gpt-5.3-codex` and friends, reachable with `codex -m`) still route.
       - "gpt-*"
       - "o*"
