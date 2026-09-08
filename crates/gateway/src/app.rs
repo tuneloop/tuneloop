@@ -20,7 +20,7 @@ use crate::error::{bad_request, not_found, not_implemented, upstream_unreachable
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use tuneloop_core::config::{Credential, Upstream};
-use tuneloop_core::record::redact_headers;
+use tuneloop_core::record::{redact_headers, Wire};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
@@ -43,6 +43,10 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
+        // Codex speaks this one. Its `base_url` already ends in `/v1`, so it
+        // arrives here exactly as written.
+        .route("/v1/responses", post(responses))
+        .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         .fallback(catch_all)
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
@@ -104,7 +108,16 @@ async fn messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(state, key, Method::POST, &uri, headers, body).await
+    proxy(
+        state,
+        key,
+        Method::POST,
+        &uri,
+        headers,
+        body,
+        Wire::Anthropic,
+    )
+    .await
 }
 
 /// Claude Code calls this internally and degrades without it.
@@ -115,7 +128,56 @@ async fn count_tokens(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(state, key, Method::POST, &uri, headers, body).await
+    proxy(
+        state,
+        key,
+        Method::POST,
+        &uri,
+        headers,
+        body,
+        Wire::Anthropic,
+    )
+    .await
+}
+
+/// The Responses API, which is what Codex sends by default (`wire_api =
+/// "responses"`).
+async fn responses(
+    State(state): State<AppState>,
+    key: ApiKey,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(
+        state,
+        key,
+        Method::POST,
+        &uri,
+        headers,
+        body,
+        Wire::OpenaiResponses,
+    )
+    .await
+}
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    key: ApiKey,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy(
+        state,
+        key,
+        Method::POST,
+        &uri,
+        headers,
+        body,
+        Wire::OpenaiChat,
+    )
+    .await
 }
 
 /// Anything we did not name explicitly.
@@ -167,6 +229,7 @@ async fn catch_all(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy(
     state: AppState,
     key: ApiKey,
@@ -174,8 +237,14 @@ async fn proxy(
     uri: &http::Uri,
     headers: HeaderMap,
     body: Bytes,
+    wire: Wire,
 ) -> Response {
+    let protocol = match wire {
+        Wire::Anthropic => Protocol::Anthropic,
+        Wire::OpenaiResponses | Wire::OpenaiChat => Protocol::Openai,
+    };
     let mut in_flight = InFlight::begin(&key.prefix, method.as_str(), uri.path(), &headers);
+    in_flight.wire = wire;
 
     let Some(model) = requested_model(&body) else {
         return bad_request("request body is not a JSON object with a top-level `model` string");
@@ -193,7 +262,7 @@ async fn proxy(
 
     in_flight.model_requested = Some(model.clone());
 
-    let resolved = match state.registry.resolve(&model, Protocol::Anthropic) {
+    let resolved = match state.registry.resolve(&model, protocol) {
         Ok(resolved) => resolved,
         Err(error) => return not_found(&error.to_string()),
     };

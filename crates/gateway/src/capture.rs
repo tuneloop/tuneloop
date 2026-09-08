@@ -22,10 +22,11 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tuneloop_core::openai;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::record::{
     anthropic_limits_from, harness_from_user_agent, new_id, redact_headers,
-    summarize_anthropic_sse, CaptureRecord, Shape, Usage, UsageSource,
+    summarize_anthropic_sse, CaptureRecord, Shape, StreamSummary, Usage, UsageSource, Wire,
 };
 use tuneloop_core::spool::Spool;
 
@@ -51,6 +52,10 @@ pub struct InFlight {
     pub model_upstream: String,
     pub upstream_url: String,
     pub stream: bool,
+    /// Which wire shape arrived. Decides how the request body is measured and
+    /// how the response is read back; the two OpenAI shapes share a protocol
+    /// and spell every usage field differently.
+    pub wire: Wire,
     /// The response arrived as AWS event-stream frames rather than SSE, so
     /// usage is read by decoding rather than by parsing SSE.
     pub event_stream: bool,
@@ -96,6 +101,7 @@ impl InFlight {
             model_upstream: String::new(),
             upstream_url: String::new(),
             stream: false,
+            wire: Wire::Anthropic,
             event_stream: false,
             harness,
             harness_version,
@@ -224,41 +230,68 @@ fn cost_and_limits(
     (cost, anthropic_limits_from(response_headers))
 }
 
+/// Measure the request body according to the shape it arrived in.
+fn shape_of(in_flight: &InFlight) -> Shape {
+    let body = &in_flight.request_body;
+    match in_flight.wire {
+        Wire::Anthropic => Shape::from_anthropic_request(body),
+        Wire::OpenaiResponses => openai::shape_from_request(body, openai::Wire::Responses),
+        Wire::OpenaiChat => openai::shape_from_request(body, openai::Wire::Chat),
+    }
+}
+
+/// Read the response back in whichever vocabulary it was written.
+fn summarize(in_flight: &InFlight, body: &[u8]) -> StreamSummary {
+    match (in_flight.wire, in_flight.stream) {
+        (Wire::Anthropic, true) => summarize_anthropic_sse(body),
+        (Wire::OpenaiResponses, true) => openai::summarize_responses_sse(body),
+        (Wire::OpenaiChat, true) => openai::summarize_chat_sse(body),
+        (Wire::OpenaiResponses, false) => openai::summarize_responses_json(body),
+        (Wire::OpenaiChat, false) => openai::summarize_chat_json(body),
+        (Wire::Anthropic, false) => {
+            let parsed: Option<serde_json::Value> = serde_json::from_slice(body).ok();
+            StreamSummary {
+                usage: Usage::from_anthropic_json(body),
+                stop_reason: parsed
+                    .as_ref()
+                    .and_then(|v| v.get("stop_reason"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                event_count: 0,
+                message_id: parsed
+                    .as_ref()
+                    .and_then(|v| v.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                model: None,
+            }
+        }
+    }
+}
+
 fn build_record(captured: &Captured) -> CaptureRecord {
     let in_flight = &captured.in_flight;
     let request_body = &in_flight.request_body;
-    let shape = Shape::from_anthropic_request(request_body);
+    let shape = shape_of(in_flight);
 
     if in_flight.event_stream {
         return build_from_event_stream(captured, shape);
     }
 
-    let (usage, stop_reason, sse_event_count, upstream_message_id) = if in_flight.stream {
-        let summary = summarize_anthropic_sse(&captured.response_body);
-        (
-            summary.usage,
-            summary.stop_reason,
-            summary.event_count,
-            summary.message_id,
-        )
-    } else {
-        let parsed: Option<serde_json::Value> =
-            serde_json::from_slice(&captured.response_body).ok();
-        (
-            Usage::from_anthropic_json(&captured.response_body),
-            parsed
-                .as_ref()
-                .and_then(|v| v.get("stop_reason"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-            0,
-            parsed
-                .as_ref()
-                .and_then(|v| v.get("id"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-        )
+    // Where this turn's conversation lives. Only the Responses shape can keep
+    // it anywhere but the request body.
+    let conversation = match in_flight.wire {
+        Wire::OpenaiResponses => openai::conversation_state(request_body),
+        _ => openai::ConversationState::default(),
     };
+
+    let summary = summarize(in_flight, &captured.response_body);
+    let (usage, stop_reason, sse_event_count, upstream_message_id) = (
+        summary.usage,
+        summary.stop_reason,
+        summary.event_count,
+        summary.message_id,
+    );
 
     let (cost, anthropic_limits) = cost_and_limits(in_flight, &usage, &captured.response_headers);
 
@@ -266,7 +299,7 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         id: in_flight.id.clone(),
         received_at_ms: in_flight.received_at_ms,
         key_prefix: in_flight.key_prefix.clone(),
-        inbound_protocol: "anthropic".to_string(),
+        inbound_protocol: in_flight.wire.protocol().to_string(),
         method: in_flight.method.clone(),
         path: in_flight.path.clone(),
         unmatched_route: in_flight.unmatched_route,
@@ -283,6 +316,8 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         client_aborted: captured.client_aborted,
         upstream_request_id: captured.upstream_request_id.clone(),
         upstream_message_id,
+        previous_response_id: conversation.previous_response_id,
+        store: conversation.store,
         ttft_ms: captured.ttft_ms,
         duration_ms: captured.duration_ms,
         request_bytes: request_body.len() as u64,
@@ -479,6 +514,10 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         client_aborted: captured.client_aborted,
         upstream_request_id: captured.upstream_request_id.clone(),
         upstream_message_id: summary.message_id,
+        // Bedrock serves the Anthropic shape, which has no server-side
+        // conversation state to point at.
+        previous_response_id: None,
+        store: None,
         ttft_ms: captured.ttft_ms,
         duration_ms: captured.duration_ms,
         request_bytes: in_flight.request_body.len() as u64,
@@ -622,6 +661,59 @@ mod tests {
         assert!(record.client_aborted, "an ESC must not look like a success");
         assert_eq!(record.usage.input_tokens, 40, "input was already billed");
         assert_eq!(record.stop_reason, None, "it never finished");
+    }
+
+    fn openai_captured(wire: Wire, request: &'static [u8], response: &'static [u8]) -> Captured {
+        let mut in_flight =
+            InFlight::begin("tl_sk_abcdef", "POST", "/v1/responses", &HeaderMap::new());
+        in_flight.stream = true;
+        in_flight.wire = wire;
+        in_flight.provider_id = "openai".into();
+        in_flight.upstream = "openai".into();
+        in_flight.model_requested = Some("gpt-5.3-codex".into());
+        in_flight.model_upstream = "gpt-5.3-codex".into();
+        in_flight.request_body = Bytes::from_static(request);
+        Captured {
+            in_flight,
+            status: 200,
+            error_kind: None,
+            upstream_request_id: Some("req_openai".into()),
+            response_body: Bytes::from_static(response),
+            response_headers: Default::default(),
+            response_truncated: false,
+            ttft_ms: Some(300),
+            duration_ms: 1200,
+            client_aborted: false,
+        }
+    }
+
+    #[test]
+    fn a_responses_turn_records_where_its_conversation_lives() {
+        let request = br#"{"model":"gpt-5.3-codex","previous_response_id":"resp_prev","store":false,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],"instructions":"be terse","reasoning":{"effort":"high"}}"#;
+        let response = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":400},\"output_tokens\":8}}}\n\n";
+        let record = build_record(&openai_captured(Wire::OpenaiResponses, request, response));
+
+        assert_eq!(record.inbound_protocol, "openai");
+        assert_eq!(record.previous_response_id.as_deref(), Some("resp_prev"));
+        assert_eq!(record.store, Some(false));
+        assert_eq!(record.upstream_message_id.as_deref(), Some("resp_2"));
+        assert_eq!(
+            record.usage.input_tokens, 100,
+            "the cached prefix must not also be billed as input"
+        );
+        assert_eq!(record.usage.cache_read_tokens, 400);
+        assert_eq!(record.shape.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(record.shape.system_bytes, 8, "`instructions`, not `system`");
+    }
+
+    #[test]
+    fn an_anthropic_turn_is_unaffected_by_the_openai_path() {
+        let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n";
+        let record = build_record(&captured(true, sse));
+        assert_eq!(record.inbound_protocol, "anthropic");
+        assert_eq!(record.previous_response_id, None);
+        assert_eq!(record.store, None);
+        assert_eq!(record.usage.input_tokens, 12);
     }
 
     #[tokio::test]

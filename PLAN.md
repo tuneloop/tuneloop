@@ -18,6 +18,42 @@ It is the substrate for the brief: once traces flow through the gateway, compari
 
 **Proof point:** a full day of Claude Code driven through the gateway, the §9 compatibility rows green, and `router show <id>` printing the complete request and response for any turn.
 
+## 1a. Status — 2026-09-08
+
+M0 and M1's streaming path are **done and dogfooded**; 187 unit tests pass, the
+fifteen-row compatibility matrix is green, and ~900 real Claude Code requests
+have been captured through the gateway across the Anthropic API key,
+claude.ai subscription and Bedrock credential paths.
+
+| Area | State |
+|---|---|
+| Config, registry, wildcards, model rename | done |
+| Gateway keys — mint / list / revoke, SHA-256 at rest, in-memory hot path | done |
+| `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/healthz`, catch-all | done |
+| `/v1/chat/completions`, `/v1/responses` | done — routed as `Protocol::Openai`, verified by `scripts/codex-check.py` |
+| Byte-relay streaming, tee, status-before-stream, abort handling | done |
+| Header hygiene, hop-by-hop and blocklist | done |
+| Spool → blob store → Postgres, checkpoint after durable write | done |
+| Pricing, `cost_usd`, `CostAbsent` reasons | done |
+| Anthropic quota capture (`anthropic_limits` jsonb, both credential shapes) | done |
+| Bedrock: SigV4 subset signing, URL construction, body transform, event-stream decode → SSE, streaming | done, confirmed against real AWS |
+| Bedrock: `count_tokens`, non-streaming end-to-end coverage | **pending** |
+| `anthropic-beta` capability mapping | **blocked** — renames cannot be verified (§9) |
+| `router tail` / `show` / `stats` / `keys` / `migrate` / `drain` | done |
+| Config hot reload on SIGHUP and file change (§4) | **pending** |
+| `capture: full \| metadata_only \| sampled(rate)` dial and retention job (§7) | **pending** |
+| `client_ip`, `error_message` on the record (§7) | **pending** — everything else in §7 is captured |
+| `CredentialProvider` trait (§4) | **pending** — the `Credential` enum serves the static-env case; the trait is the seam for SSO/IMDS/assume-role |
+| `serde_yaml` is archived (§11) | **unaddressed** — still on 0.9 |
+| M2 — Codex and the OpenAI shapes | passthrough + capture done; awaiting a real Codex session |
+| M3 — session correlation, `auto` rename, eval export | not started |
+
+Two §7 fields were dropped on purpose rather than left pending: `sse_blob`
+collapsed into `response_blob`, because for a stream the response bytes *are*
+the raw SSE, and a second blob would store the same content twice. `req_headers`
+and `resp_headers` are columns on the record rather than blob refs, for the same
+reason LiteLLM's indexes are too thin — they are queried, not just read back.
+
 ## 2. Decisions
 
 **Rust, tokio + axum + hyper-util + rustls.** The data plane is byte-pumping with a stable interface — the artifact that ages best in Rust. `bytes::Bytes` makes the capture tee a refcount bump instead of a memcpy, there is no GC to put jitter in the tail, and memory per concurrent stream is exact. LiteLLM reached the same conclusion from the other direction: their `litellm-rust/` workspace is axum + reqwest + rustls, and their README puts Python on config, routing policy, logging and spend while Rust takes the call.
@@ -178,7 +214,7 @@ Index for **dataset building**, not just for time-range queries: model, harness,
 
 **Usage extraction.** Anthropic streams report usage twice — `message_start` carries input and cache counts including the 5m/1h creation split, `message_delta` carries final `output_tokens`; merge them. OpenAI Responses reports on `response.completed`. **OpenAI chat/completions streams only report usage if the client sent `stream_options.include_usage`** — Codex may not. Record `usage_source: absent` rather than guessing; a per-provider `inject_usage` flag (which re-serializes) is the opt-in fix once we've seen whether it's a real gap.
 
-### Quota fields — observed, not yet captured
+### Quota fields — captured as `anthropic_limits`, not yet columns
 
 Anthropic reports rate limits in two disjoint shapes, and which one arrives
 depends on `credential_mode`. Both are in `response_headers` today; neither is a
@@ -253,7 +289,7 @@ router migrate
 
 ## 9. Milestones
 
-**M0 — Anthropic, end to end.** Config, registry, key auth, `/v1/messages` + `count_tokens` + `/v1/models`, streaming tee, spool and writer, blob store, Postgres, `router keys` / `tail` / `show`.
+**M0 — Anthropic, end to end. — DONE.** Config, registry, key auth, `/v1/messages` + `count_tokens` + `/v1/models`, streaming tee, spool and writer, blob store, Postgres, `router keys` / `tail` / `show`.
 
 *Exit criteria* — the Anthropic column of LiteLLM's Claude Code compatibility matrix (`tests/e2e/claude_code/manifest.yaml`), which is a ready-made acceptance suite someone else already paid to discover.
 
@@ -287,7 +323,7 @@ M0's empirical questions are **answered** from a real session: Claude Code calls
 
 Two findings from that session that were not on the list. Roughly **48% of requests were Claude Code's own security monitor** — a 125KB system prompt on `claude-sonnet-5`, `max_tokens: 64`, returning about nine tokens, independent of the developer's model choice. And switching models mid-session costs a **full prefix rebuild**: the first request on the new model read zero from cache and wrote 39,233 tokens, against a warm 38.8k read on the model before it. Both are measurement, never routing (§10).
 
-**M1 — Bedrock as an upstream.** The first real exercise of the adapter seam, and ahead of Codex because it is what unblocks enterprise dogfooding: the Bedrock-only shops are the ones who cannot use M0 at all.
+**M1 — Bedrock as an upstream. — streaming DONE, three items open.** The first real exercise of the adapter seam, and ahead of Codex because it is what unblocks enterprise dogfooding: the Bedrock-only shops are the ones who cannot use M0 at all.
 
 *Streaming path green as of 2026-09-07*, via `scripts/bedrock-check.py` — a mock `bedrock-runtime` speaking real event-stream framing, so the decoder is tested against bytes built independently rather than against itself. It asserts what the gateway sent (rewritten body, endpoint chosen, signature over only our headers), what the client received (SSE decoded from binary frames, across a deliberately split write), and what was captured (usage decoded back out of the stored raw frames, 1h cache split intact).
 
@@ -322,9 +358,29 @@ Why it is not built yet: **the renames cannot currently be verified.** Unknown b
 
 *Exit criteria*: the same compatibility table as M0, run against a Bedrock provider, plus a capture assertion that both the raw frames and the emitted SSE are stored.
 
-**M2 — Codex and the OpenAI shapes.** `/v1/chat/completions`, `/v1/responses`, their usage extraction, cost on every row, `router stats`, and a report of what the catch-all caught. Also the point at which the writer grows a normalization layer mapping N wire shapes onto one internal trace shape — Bedrock frames and Responses-API events both need it, so it is shared work rather than Bedrock's tax.
+**M2 — Codex and the OpenAI shapes. — PASSTHROUGH DONE, awaiting real traffic.**
 
-**M3 — set up the product.** Session and turn correlation against the enterprise session store, the body-rewrite path proven end to end via a static model rename (`auto` to a fixed target), and an export of captured traffic in the shape an eval dataset wants.
+*Green as of 2026-09-08*, via `scripts/codex-check.py` — a mock OpenAI speaking
+both shapes, asserting that the request reached the upstream byte-for-byte, that
+the SSE survived a deliberately split write, and that the exchange was captured
+correctly. Twenty-four checks.
+
+Two capture decisions are worth stating because they are silent failures
+otherwise. **OpenAI reports `input_tokens` inclusive of the cached prefix**
+where Anthropic reports the two disjoint, so every count is made disjoint on the
+way in; storing it as sent would bill the cached tokens twice, once at the input
+rate and again at the cache-read rate. And **there is no cache write on this
+path at all** — OpenAI's caching is automatic, with no opt-in and no write
+premium — so `cache_creation_*` is structurally zero here rather than merely
+unobserved, and the 5m/1h split stays Anthropic's.
+
+`previous_response_id` and `store` are captured on every Responses turn. They are
+the fields that decide whether the gateway can see a conversation at all, and
+the first real session is what settles which way Codex actually behaves.
+
+Still to come: `/v1/chat/completions`, `/v1/responses`, their usage extraction, cost on every row, `router stats`, and a report of what the catch-all caught. Also the point at which the writer grows a normalization layer mapping N wire shapes onto one internal trace shape — Bedrock frames and Responses-API events both need it, so it is shared work rather than Bedrock's tax.
+
+**M3 — set up the product. — NOT STARTED.** Session and turn correlation against the enterprise session store, the body-rewrite path proven end to end via a static model rename (`auto` to a fixed target), and an export of captured traffic in the shape an eval dataset wants.
 
 **`auto` arrives by being advertised, not by overriding defaults.** We control `GET /v1/models`, so the gateway offers `auto` alongside the concrete names, the developer selects it with `/model`, and Claude Code sends `model: auto`. LiteLLM instead overrides `ANTHROPIC_DEFAULT_{SONNET,HAIKU,OPUS}_MODEL`, but that is a workaround for a constraint we do not share — their router registry is keyed by literal model string with no wildcard support, so they had no way to advertise a synthetic name.
 
@@ -341,6 +397,9 @@ M0 is the one that has to land fast. Every day it runs is a day of real traces.
 | Traffic classification | Housekeeping, subagent and monitor traffic is separated for **measurement**, never for routing: excluded from eval datasets so model mix and cost-per-task are not polluted, and reported for spend attribution. A named model is always forwarded as-is. |
 | Routing config (tiers + rules) | Same YAML, new top-level keys, matching the launch post. |
 | Cache-aware routing | Needs `session_id` and the cacheable-prefix hash — both captured from M0. |
+| Reasoning-state affinity | A conversation carrying reasoning state is pinned to a **model family**, not just a provider. Anthropic thinking blocks carry a `signature` verified on replay; OpenAI reasoning items are encrypted and provider-decodable only. Neither survives a move to another family, so `auto` needs affinity rules and a notion of a safe switch point. Derivable retroactively from stored bodies, so it does not have to be captured now. |
+| Responses-API conversation state | `previous_response_id` is relayed verbatim and resolved through an `upstream_response_id -> record` map, so the hot path keeps its byte relay. The map is read on **every routed turn**, not only when a conversation moves: the brief's classifier needs the user message plus N previous ones, and on this path they are not in the request body. Moving a conversation additionally requires expanding the id into a full `input` array. |
+| Client-side retries | Codex ships `stream_max_retries = 5` and `request_max_retries = 4`, so one logical turn can arrive as several requests. Until they can be told apart, record counts, cost totals and eval datasets all over-count. Measure before choosing a signal. |
 | Eval datasets | `requests` + blobs already are the dataset; the export is a query. |
 | Full AWS credential chain | Behind `CredentialProvider`. Profile, SSO, IMDS, ECS task role and STS assume-role become an added impl. |
 | Quota fields for subscription traffic | Header shapes for both credential modes are recorded in §7. Promote to columns alongside pricing: a record gets a dollar cost or a quota utilization, never both, chosen by `credential_mode`. |

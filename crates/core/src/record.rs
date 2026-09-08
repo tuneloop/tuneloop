@@ -52,7 +52,7 @@ impl Usage {
     /// Anthropic reports usage twice in a stream: `message_start` carries input
     /// and cache counts with a placeholder output, and `message_delta` carries
     /// the final output. Neither alone is the whole picture.
-    fn absorb(&mut self, other: &Usage) {
+    pub(crate) fn absorb(&mut self, other: &Usage) {
         if other.source == UsageSource::Absent {
             return;
         }
@@ -192,6 +192,11 @@ pub fn summarize_anthropic_sse(raw: &[u8]) -> StreamSummary {
 
 fn strip_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// Shared with the OpenAI reader, which walks the same SSE framing.
+pub fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
+    trim_ascii(bytes)
 }
 
 fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
@@ -370,6 +375,29 @@ pub fn anthropic_limits_from(headers: &BTreeMap<String, String>) -> Option<Anthr
     None
 }
 
+/// The wire shape a request arrived in.
+///
+/// Protocol and shape are not the same axis: both OpenAI shapes share a
+/// protocol and spell every usage field differently, so the reader is chosen
+/// by this rather than by `Protocol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Wire {
+    #[default]
+    Anthropic,
+    OpenaiResponses,
+    OpenaiChat,
+}
+
+impl Wire {
+    /// The inbound protocol name recorded for this shape.
+    pub fn protocol(self) -> &'static str {
+        match self {
+            Wire::Anthropic => "anthropic",
+            Wire::OpenaiResponses | Wire::OpenaiChat => "openai",
+        }
+    }
+}
+
 /// Cheap structural facts about a request, so the common queries never open a body.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shape {
@@ -378,6 +406,12 @@ pub struct Shape {
     pub system_bytes: u64,
     pub has_images: bool,
     pub thinking_enabled: bool,
+    /// OpenAI's `reasoning.effort`. A routing input and a cost driver, and the
+    /// brief's tier ladder moves along it as well as along model, so a tier
+    /// change is not always a model change. Null on the Anthropic path, where
+    /// the equivalent is a token budget rather than a named level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 impl Shape {
@@ -411,6 +445,7 @@ impl Shape {
                 .and_then(|t| t.get("type"))
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|kind| kind != "disabled"),
+            reasoning_effort: None,
         }
     }
 }
@@ -499,6 +534,21 @@ pub struct CaptureRecord {
     pub client_aborted: bool,
     pub upstream_request_id: Option<String>,
     pub upstream_message_id: Option<String>,
+
+    /// The Responses-API turn this one continues, when the client chained it
+    /// server-side instead of resending the conversation.
+    ///
+    /// When this is set the request body holds only the newest turn, so this
+    /// field is the entire link back to the rest of the conversation: a
+    /// dataset export joins on it, and a classifier that needs prior context
+    /// has to resolve it against our own capture rather than read the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_response_id: Option<String>,
+    /// Whether the client asked the provider to persist this turn. `false`
+    /// means the client replays full context and we see everything; `true`
+    /// means the provider is holding state we did not send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<bool>,
 
     pub ttft_ms: Option<u64>,
     pub duration_ms: u64,

@@ -37,3 +37,22 @@ providers:
         upstream_id: us.anthropic.claude-opus-5
       - id: bedrock-claude-opus-4-8
         upstream_id: us.anthropic.claude-opus-4-8
+  - id: openai
+    upstream: openai
+    base_url: https://api.openai.com
+    api_key_env: OPENAI_API_KEY
+    # The default provider for the OpenAI protocol. `default` is per protocol,
+    # so this does not compete with the anthropic entry above.
+    default: true
+    models:
+      # Codex has no gateway model discovery: `model` comes from
+      # ~/.codex/config.toml or --model, so these names are what you type
+      # there rather than what a picker offers.
+      - gpt-5.3-codex
+      - gpt-5.2-codex
+      - gpt-5.1-codex-max
+      - gpt-5.6-terra
+      - gpt-5.6-luna
+      # Catch-all for anything not named above. Never advertised.
+      - "gpt-*"
+      - "o*"

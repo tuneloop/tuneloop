@@ -4,6 +4,7 @@ pub mod config;
 pub mod constants;
 pub mod eventstream;
 pub mod keys;
+pub mod openai;
 pub mod peek;
 pub mod pricing;
 pub mod record;

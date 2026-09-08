@@ -246,6 +246,8 @@ mod tests {
             client_aborted: false,
             upstream_request_id: None,
             upstream_message_id: None,
+            previous_response_id: None,
+            store: None,
             ttft_ms: Some(600),
             duration_ms: 2110,
             request_bytes: 9,
