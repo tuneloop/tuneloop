@@ -8,6 +8,7 @@ mod client;
 mod error;
 mod forward;
 mod headers;
+mod translate;
 
 use std::sync::Arc;
 

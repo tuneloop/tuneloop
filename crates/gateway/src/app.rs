@@ -21,6 +21,7 @@ use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use tuneloop_core::config::{Credential, Upstream};
 use tuneloop_core::record::{redact_headers, Wire};
+use tuneloop_core::translate::{self, ResponsesEncoder};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
@@ -299,11 +300,42 @@ async fn relay(
         .map(|pq| pq.as_str())
         .unwrap_or(inbound_uri.path());
 
-    // Bedrock is the one upstream that cannot relay bytes: the body is
-    // rewritten and signed, and the response arrives as binary frames.
+    // Two paths cannot relay bytes. Bedrock, because the body is signed and
+    // the response arrives as binary frames; and a translated request, because
+    // the upstream does not speak the protocol the client used.
     let bedrock = resolved.upstream == Upstream::Bedrock;
+    let translating = resolved.translate.is_some();
 
-    let (path_and_query, body, wants_stream) = if bedrock {
+    let (path_and_query, body, wants_stream) = if translating {
+        match translate::responses_to_anthropic(&body, &resolved.upstream_model) {
+            Ok(translated) => {
+                if !translated.dropped.is_empty() {
+                    // A capability the upstream is not being told about. Visible
+                    // here rather than inferred from a behaviour difference.
+                    tracing::debug!(
+                        dropped = ?translated.dropped,
+                        "fields with no equivalent in the target protocol"
+                    );
+                }
+                // Only the streaming shape is converted on the way back.
+                // Codex always streams, so refusing plainly beats handing a
+                // client an Anthropic JSON body it cannot read.
+                if !translated.stream {
+                    return not_implemented(
+                        "this gateway can only translate streaming requests between protocols; \
+                         send `stream: true`",
+                    );
+                }
+                in_flight.response_wire = Some(Wire::Anthropic);
+                (
+                    "/v1/messages".to_string(),
+                    Bytes::from(translated.body),
+                    translated.stream,
+                )
+            }
+            Err(error) => return bad_request(&error.to_string()),
+        }
+    } else if bedrock {
         match bedrock_req::transform_request(&body) {
             Ok(transformed) => {
                 if !transformed.dropped.is_empty() {
@@ -443,7 +475,24 @@ async fn relay(
             // content-type is authoritative and costs nothing.
             in_flight.stream = is_event_stream(&headers);
 
-            let out = if bedrock && wants_stream {
+            let out = if translating {
+                // Anthropic SSE in, Responses SSE out. The client cannot read
+                // what the provider sent.
+                axum::body::Body::new(crate::translate::TranslatedBody::new(
+                    body,
+                    ResponsesEncoder::new(
+                        &in_flight.model_requested.clone().unwrap_or_default(),
+                        format!("resp_{}", in_flight.id),
+                        in_flight.received_at_ms / 1000,
+                    ),
+                    state.capture.clone(),
+                    in_flight,
+                    status.as_u16(),
+                    request_id(&headers),
+                    stored_headers(&headers),
+                    started,
+                ))
+            } else if bedrock && wants_stream {
                 // Frames in, SSE out. The client cannot read what Bedrock sent.
                 axum::body::Body::new(crate::bedrock::BedrockBody::new(
                     body,

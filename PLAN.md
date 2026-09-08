@@ -483,8 +483,30 @@ The known limit to declare up front: Codex's primary tool `exec` is
 `type: "custom"` carrying a **Lark grammar** that constrains freeform output, and
 the model emits JavaScript rather than JSON arguments. Anthropic has no
 grammar-constrained tool, so `exec` maps to an ordinary schema tool taking a
-code string and **the grammar guarantee is lost**. `wait` and
-`request_user_input` are ordinary functions and map cleanly.
+code string and **the grammar guarantee is lost**. Its 13KB description survives
+whole, which is where all ten nested tools are documented, so only the syntactic
+constraint goes. `wait` and `request_user_input` are ordinary functions and map
+cleanly.
+
+*Green as of 2026-09-08*, via `scripts/codex-anthropic-check.py` — 29 checks
+across all three hops: a valid Anthropic Messages body reaching the upstream,
+Responses SSE reaching the client with the tool call unwrapped, and the
+provider's own bytes read back for usage and priced.
+
+Two further limits, both deliberate:
+
+* **Streaming only.** A non-streaming translated request is refused with a clear
+  message rather than handed an Anthropic JSON body it cannot read. Codex always
+  streams, so this costs nothing today.
+* **Tool input cannot stream.** Anthropic sends a tool call's arguments as
+  partial JSON and the string Codex wants is a field inside it, not valid until
+  the block closes. So it is buffered and emitted whole. Codex renders a command
+  once complete anyway; what is lost is the typewriter effect.
+
+And one gap worth reading up on before designing for it: **server-side built-in
+tools**. Codex's nested `list_mcp_resources` / `read_mcp_resource` calls and
+anything like web search have no equivalent on the Anthropic side of this
+adapter.
 
 Still to come: `/v1/chat/completions`, `/v1/responses`, their usage extraction, cost on every row, `router stats`, and a report of what the catch-all caught. Also the point at which the writer grows a normalization layer mapping N wire shapes onto one internal trace shape — Bedrock frames and Responses-API events both need it, so it is shared work rather than Bedrock's tax.
 

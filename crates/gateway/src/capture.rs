@@ -56,6 +56,18 @@ pub struct InFlight {
     /// how the response is read back; the two OpenAI shapes share a protocol
     /// and spell every usage field differently.
     pub wire: Wire,
+    /// Which shape the *response* is in, when it differs from the request's.
+    ///
+    /// `None` means the answer came back in the shape it was asked in, which is
+    /// every passthrough path. Only translation sets it: a Codex request
+    /// answered by Anthropic goes out as `OpenaiResponses` and comes back as
+    /// `Anthropic`, and capture stores the provider's own bytes rather than
+    /// what we emitted.
+    ///
+    /// An `Option` rather than a second `Wire` because the two are only ever
+    /// unequal in that one case, and a plain field would have to be set
+    /// correctly at every site that sets `wire`.
+    pub response_wire: Option<Wire>,
     /// The response arrived as AWS event-stream frames rather than SSE, so
     /// usage is read by decoding rather than by parsing SSE.
     pub event_stream: bool,
@@ -74,6 +86,11 @@ pub struct InFlight {
 }
 
 impl InFlight {
+    /// The shape to read the response back in.
+    pub fn response_shape(&self) -> Wire {
+        self.response_wire.unwrap_or(self.wire)
+    }
+
     pub fn begin(key_prefix: &str, method: &str, path: &str, headers: &http::HeaderMap) -> Self {
         let (harness, harness_version) = headers
             .get(http::header::USER_AGENT)
@@ -102,6 +119,7 @@ impl InFlight {
             upstream_url: String::new(),
             stream: false,
             wire: Wire::Anthropic,
+            response_wire: None,
             event_stream: false,
             harness,
             harness_version,
@@ -249,7 +267,7 @@ fn shape_of(in_flight: &InFlight) -> Shape {
 
 /// Read the response back in whichever vocabulary it was written.
 fn summarize(in_flight: &InFlight, body: &[u8]) -> StreamSummary {
-    match (in_flight.wire, in_flight.stream) {
+    match (in_flight.response_shape(), in_flight.stream) {
         (Wire::Anthropic, true) => summarize_anthropic_sse(body),
         (Wire::OpenaiResponses, true) => openai::summarize_responses_sse(body),
         (Wire::OpenaiChat, true) => openai::summarize_chat_sse(body),
@@ -332,7 +350,9 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         model_requested: in_flight.model_requested.clone(),
         model_upstream: in_flight.model_upstream.clone(),
         upstream_url: in_flight.upstream_url.clone(),
-        body_rewritten: false,
+        // True when a conversion rebuilt the body, which is the one case where
+        // the request shape and the response shape disagree.
+        body_rewritten: in_flight.response_wire.is_some(),
         stream: in_flight.stream,
         status: captured.status,
         stop_reason,

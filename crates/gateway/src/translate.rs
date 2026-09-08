@@ -1,0 +1,252 @@
+//! The translated response body: Anthropic SSE in, Responses SSE out.
+//!
+//! Structurally the same job as `bedrock.rs` — decode one wire format, emit
+//! another, and keep the provider's own bytes as the ground truth for capture,
+//! because what the client saw is derived from them and a transcoder bug has to
+//! stay diagnosable after the fact.
+//!
+//! The one difference worth noting: SSE events do not align to socket reads, so
+//! bytes are buffered until a blank line closes an event. A partial event at
+//! end-of-stream is discarded rather than guessed at.
+
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use bytes::Bytes;
+use http_body::{Body, Frame};
+use hyper::body::Incoming;
+use tuneloop_core::translate::ResponsesEncoder;
+
+use crate::capture::{Capture, Captured, InFlight};
+
+/// Beyond this, the raw bytes are recorded truncated rather than held whole.
+const MAX_CAPTURED_RESPONSE: usize = 32 * 1024 * 1024;
+
+pub struct TranslatedBody {
+    inner: Incoming,
+    encoder: ResponsesEncoder,
+    /// Upstream bytes not yet forming a complete SSE event.
+    partial: Vec<u8>,
+    /// Frames encoded but not yet handed to the client.
+    ready: VecDeque<Bytes>,
+    capture: Option<Capture>,
+    state: Option<Pending>,
+}
+
+struct Pending {
+    in_flight: InFlight,
+    status: u16,
+    upstream_request_id: Option<String>,
+    response_headers: std::collections::BTreeMap<String, String>,
+    /// Anthropic's own SSE, not the Responses SSE we emitted.
+    raw: Vec<u8>,
+    truncated: bool,
+    started: Instant,
+    first_byte_at: Option<Instant>,
+    finished: bool,
+}
+
+impl TranslatedBody {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        inner: Incoming,
+        encoder: ResponsesEncoder,
+        capture: Option<Capture>,
+        in_flight: InFlight,
+        status: u16,
+        upstream_request_id: Option<String>,
+        response_headers: std::collections::BTreeMap<String, String>,
+        started: Instant,
+    ) -> Self {
+        Self {
+            inner,
+            encoder,
+            partial: Vec::new(),
+            ready: VecDeque::new(),
+            capture,
+            state: Some(Pending {
+                in_flight,
+                status,
+                upstream_request_id,
+                response_headers,
+                raw: Vec::new(),
+                truncated: false,
+                started,
+                first_byte_at: None,
+                finished: false,
+            }),
+        }
+    }
+
+    /// Push upstream bytes through the encoder, queueing whatever comes out.
+    fn absorb(&mut self, chunk: &[u8]) {
+        self.partial.extend_from_slice(chunk);
+
+        // An SSE event ends at a blank line. Anything after the last one is a
+        // partial event and stays buffered.
+        while let Some(end) = find_event_end(&self.partial) {
+            let event: Vec<u8> = self.partial.drain(..end).collect();
+            for line in event.split(|b| *b == b'\n') {
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                let Some(payload) = line.strip_prefix(b"data:") else {
+                    continue;
+                };
+                let payload = trim(payload);
+                if payload.is_empty() || payload == b"[DONE]" {
+                    continue;
+                }
+                // An event we cannot parse is skipped, not fatal: the raw bytes
+                // are captured, so it stays recoverable.
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) {
+                    let out = self.encoder.push(&value);
+                    if !out.is_empty() {
+                        self.ready.push_back(Bytes::from(out));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Emit the terminal event if the upstream never did. Idempotent.
+    fn close(&mut self) {
+        let out = self.encoder.finish();
+        if !out.is_empty() {
+            self.ready.push_back(Bytes::from(out));
+        }
+    }
+}
+
+/// Index just past the blank line ending the first complete event, if any.
+fn find_event_end(buffer: &[u8]) -> Option<usize> {
+    let lf = buffer.windows(2).position(|w| w == b"\n\n").map(|i| i + 2);
+    let crlf = buffer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4);
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn trim(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+impl Body for TranslatedBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+
+        loop {
+            if let Some(frame) = this.ready.pop_front() {
+                return Poll::Ready(Some(Ok(Frame::data(frame))));
+            }
+
+            match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        if let Some(state) = this.state.as_mut() {
+                            if state.first_byte_at.is_none() {
+                                state.first_byte_at = Some(Instant::now());
+                            }
+                            let room = MAX_CAPTURED_RESPONSE.saturating_sub(state.raw.len());
+                            if room >= data.len() {
+                                state.raw.extend_from_slice(data);
+                            } else {
+                                state.raw.extend_from_slice(&data[..room]);
+                                state.truncated = true;
+                            }
+                        }
+                        let owned = data.clone();
+                        this.absorb(&owned);
+                    }
+                    // Loop: the chunk may have completed events, or none yet.
+                }
+                Poll::Ready(None) => {
+                    // An upstream that ends without `message_stop` still owes
+                    // the client a terminal event, or Codex waits forever.
+                    this.close();
+                    if let Some(state) = this.state.as_mut() {
+                        state.finished = true;
+                    }
+                    if let Some(frame) = this.ready.pop_front() {
+                        return Poll::Ready(Some(Ok(Frame::data(frame))));
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    if let Some(state) = this.state.as_mut() {
+                        state.finished = true;
+                    }
+                    return Poll::Ready(Some(Err(error)));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl Drop for TranslatedBody {
+    fn drop(&mut self) {
+        let (Some(state), Some(capture)) = (self.state.take(), self.capture.as_ref()) else {
+            return;
+        };
+        let now = Instant::now();
+        capture.submit(Captured {
+            in_flight: state.in_flight,
+            status: state.status,
+            error_kind: None,
+            upstream_request_id: state.upstream_request_id,
+            response_body: Bytes::from(state.raw),
+            response_headers: state.response_headers,
+            response_truncated: state.truncated,
+            ttft_ms: state
+                .first_byte_at
+                .map(|at| at.duration_since(state.started).as_millis() as u64),
+            duration_ms: now.duration_since(state.started).as_millis() as u64,
+            client_aborted: !state.finished,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_event_is_only_complete_at_a_blank_line() {
+        assert_eq!(find_event_end(b"data: {}\n\n"), Some(10));
+        assert_eq!(find_event_end(b"data: {}\r\n\r\n"), Some(12));
+        assert_eq!(find_event_end(b"data: {}\n"), None, "not yet closed");
+        assert_eq!(find_event_end(b"data: {"), None);
+    }
+
+    #[test]
+    fn the_first_complete_event_wins_when_several_arrive_together() {
+        let buffer = b"event: a\ndata: 1\n\nevent: b\ndata: 2\n\n";
+        let end = find_event_end(buffer).unwrap();
+        assert_eq!(&buffer[..end], b"event: a\ndata: 1\n\n");
+    }
+}
