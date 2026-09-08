@@ -451,6 +451,41 @@ the other coding agents that still speak that shape, and needs one of them to
 test it. And the cross-protocol work below only ever needs **Responses in**, not
 both OpenAI shapes, which removes an adapter before it was written.
 
+**Codex labels subagents too, and they dominate.** A second session ran one
+subagent: 29 of 32 requests carried `thread_source: subagent` with
+`agent_name: /root/audit_codex_support` — a path, under `/root`, sharing the
+parent's `session_id`. The remaining three were two `user` turns and one
+`system`. So Codex distinguishes user / system / subagent traffic outright,
+where the Anthropic side had to be inferred from prompt size and an opaque
+agent-id header, and 91% of that session's spend belonged to a subagent.
+
+`agent_name` is deliberately not promoted to `agent_id`: it would mean parsing a
+JSON header on the request path, and traffic classification has no consumer yet.
+It is in `request_headers` and queryable from jsonb until then.
+
+### M2b — Codex onto non-OpenAI models
+
+Two decisions, taken 2026-09-08:
+
+**A direct Responses → Anthropic adapter, not an intermediate representation.**
+LiteLLM routes Responses → chat-completions → Anthropic, which is what lets one
+bridge serve every provider they support. We are coding-agents-only, so that
+generality is not ours to want, and each hop is somewhere fidelity leaks.
+
+**The resolver knows an adapter exists.** `registry.rs` currently refuses to hand
+a `Protocol::Openai` request an Anthropic-protocol provider, and that refusal is
+the seam. It opens by the resolver consulting the set of available adapters
+rather than by a provider declaring itself translatable — a provider should not
+have to know what conversions exist, and config that lists them would drift from
+the code that implements them.
+
+The known limit to declare up front: Codex's primary tool `exec` is
+`type: "custom"` carrying a **Lark grammar** that constrains freeform output, and
+the model emits JavaScript rather than JSON arguments. Anthropic has no
+grammar-constrained tool, so `exec` maps to an ordinary schema tool taking a
+code string and **the grammar guarantee is lost**. `wait` and
+`request_user_input` are ordinary functions and map cleanly.
+
 Still to come: `/v1/chat/completions`, `/v1/responses`, their usage extraction, cost on every row, `router stats`, and a report of what the catch-all caught. Also the point at which the writer grows a normalization layer mapping N wire shapes onto one internal trace shape — Bedrock frames and Responses-API events both need it, so it is shared work rather than Bedrock's tax.
 
 **M3 — set up the product. — NOT STARTED.** Session and turn correlation against the enterprise session store, the body-rewrite path proven end to end via a static model rename (`auto` to a fixed target), and an export of captured traffic in the shape an eval dataset wants.
