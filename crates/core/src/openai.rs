@@ -96,17 +96,18 @@ pub fn shape_from_request(body: &[u8], wire: Wire) -> Shape {
     let message_count = match items {
         // A bare string is one turn, not zero.
         Some(Value::String(_)) => 1,
-        Some(Value::Array(list)) => list.len() as u32,
+        Some(Value::Array(list)) => list
+            .iter()
+            .filter(|item| {
+                !NON_TURN_ITEMS.contains(&item.get("type").and_then(Value::as_str).unwrap_or(""))
+            })
+            .count() as u32,
         _ => 0,
     };
 
     Shape {
         message_count,
-        tool_count: value
-            .get("tools")
-            .and_then(Value::as_array)
-            .map(|t| t.len() as u32)
-            .unwrap_or(0),
+        tool_count: tool_count(&value, items),
         system_bytes,
         has_images: items.is_some_and(contains_image),
         // `reasoning.effort` on Responses, `reasoning_effort` on chat. Absent
@@ -120,6 +121,53 @@ pub fn shape_from_request(body: &[u8], wire: Wire) -> Shape {
             .or_else(|| value.get("reasoning_effort").and_then(Value::as_str))
             .map(str::to_string),
     }
+}
+
+/// Input items that are not conversation turns.
+///
+/// `reasoning` is model state being replayed, and `additional_tools` is a
+/// declaration block. Counting them would make a Codex turn look several
+/// messages longer than the equivalent Anthropic one, and the whole point of
+/// the field is to compare across harnesses.
+const NON_TURN_ITEMS: &[&str] = &["reasoning", "additional_tools"];
+
+/// How many tools the request declares.
+///
+/// The documented place is a top-level `tools` array, which chat completions
+/// uses. Codex does not send one at all: it ships an `additional_tools` input
+/// item holding named groups of tools. Reading only the top level reported zero
+/// tools for a session that had nine, across `functions` and `collaboration`
+/// groups — the latter being how Codex spawns subagents.
+fn tool_count(value: &Value, items: Option<&Value>) -> u32 {
+    if let Some(tools) = value.get("tools").and_then(Value::as_array) {
+        return tools.len() as u32;
+    }
+    items
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+                .map(|item| group_tool_count(item.get("tools")))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Tools inside an `additional_tools` item, which nests them one level under
+/// named groups. A group that names no nested tools is itself the tool.
+fn group_tool_count(tools: Option<&Value>) -> u32 {
+    tools
+        .and_then(Value::as_array)
+        .map(|groups| {
+            groups
+                .iter()
+                .map(|group| match group.get("tools").and_then(Value::as_array) {
+                    Some(nested) => nested.len() as u32,
+                    None => 1,
+                })
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 /// Bytes carried by `system`- and `developer`-role items in an input array.
@@ -594,6 +642,46 @@ data: [DONE]\n\n";
         assert!(shape.has_images);
         assert!(shape.thinking_enabled);
         assert_eq!(shape.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn codex_declares_its_tools_as_an_input_item_not_a_top_level_array() {
+        // Codex sends no `tools` key at all. Reading only the top level
+        // reported zero tools for a session that visibly ran nine.
+        let body = br#"{"model":"gpt-5.6-sol","input":[
+            {"type":"additional_tools","role":"developer","tools":[
+                {"name":"functions","tools":[{"name":"exec"},{"name":"wait"},
+                                             {"name":"request_user_input"}]},
+                {"name":"collaboration","tools":[{"name":"spawn_agent"},
+                                                 {"name":"list_agents"}]}]},
+            {"role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
+        let shape = shape_from_request(body, Wire::Responses);
+        assert_eq!(shape.tool_count, 5, "leaf tools across both groups");
+        assert_eq!(
+            shape.message_count, 1,
+            "the declaration block is not a conversation turn"
+        );
+    }
+
+    #[test]
+    fn replayed_reasoning_is_not_counted_as_a_turn() {
+        // Codex replays encrypted reasoning items alongside the conversation.
+        // Counting them makes its turns look longer than equivalent Anthropic
+        // ones, which is the comparison the field exists for.
+        let body = br#"{"input":[
+            {"role":"user","content":[{"type":"input_text","text":"hi"}]},
+            {"type":"reasoning","encrypted_content":"...","summary":[]},
+            {"type":"custom_tool_call","call_id":"c1","input":"..."},
+            {"type":"custom_tool_call_output","call_id":"c1","output":"..."},
+            {"type":"message","role":"assistant","content":[]}]}"#;
+        assert_eq!(shape_from_request(body, Wire::Responses).message_count, 4);
+    }
+
+    #[test]
+    fn a_top_level_tools_array_still_wins_where_one_is_sent() {
+        let body = br#"{"tools":[{"type":"function"},{"type":"function"}],
+                        "input":[{"type":"additional_tools","tools":[{"name":"x"}]}]}"#;
+        assert_eq!(shape_from_request(body, Wire::Responses).tool_count, 2);
     }
 
     #[test]

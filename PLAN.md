@@ -417,11 +417,21 @@ already in `request_headers`:
   encrypted reasoning and replays it. The reasoning-affinity constraint above is
   therefore live on this path, not hypothetical.
 
-Two things left unexplained: Codex sent **no `tools` array at all** on any turn
-(alongside `x-openai-internal-codex-responses-lite: true`), so `tool_count` is
-zero throughout; and the session opened with two requests 53ms apart carrying
-different bodies and different response ids, which is not a retry but is not yet
-identified either.
+**Codex declares tools as an input item, not a top-level array.** There is no
+`tools` key on the request at all; instead an `additional_tools` item carries
+named groups — `functions` (exec, wait, request_user_input) and
+`collaboration` (spawn_agent, list_agents, send_message and friends, which is
+how Codex runs subagents). Nine tools on a turn that first recorded zero. The
+reader now falls back to that item, and skips `reasoning` and `additional_tools`
+when counting messages, since neither is a conversation turn and counting them
+made Codex turns look longer than equivalent Anthropic ones.
+
+The three shape fields were all wrong on the same real turn, and are now
+19 messages / 9 tools / 33,993 system bytes against 24 / 0 / 0.
+
+One thing left unexplained: the session opened with two requests 53ms apart
+carrying different bodies (60KB and 34KB) and different response ids. Not a
+retry, but not yet identified.
 
 Still to come: `/v1/chat/completions`, `/v1/responses`, their usage extraction, cost on every row, `router stats`, and a report of what the catch-all caught. Also the point at which the writer grows a normalization layer mapping N wire shapes onto one internal trace shape — Bedrock frames and Responses-API events both need it, so it is shared work rather than Bedrock's tax.
 
