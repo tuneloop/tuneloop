@@ -15,3 +15,15 @@ providers:
       # A routing catch-all for anything not listed above. Never advertised:
       # a client would send the pattern back verbatim.
       - "claude-*"
+  - id: bedrock
+    upstream: bedrock
+    region: us-east-1
+    bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
+    default: false
+    models:
+      - id: bedrock-haiku
+        upstream_id: anthropic.claude-haiku-4-5-20251001-v1:0
+      - id: bedrock-sonnet
+        upstream_id: anthropic.claude-sonnet-5
+      - id: bedrock-opus-4-8
+        upstream_id: anthropic.claude-opus-4-8
