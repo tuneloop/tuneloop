@@ -173,6 +173,12 @@ pub struct Provider {
     #[serde(default)]
     pub session_token_env: Option<String>,
 
+    /// A Bedrock API key, which is a bearer token rather than a SigV4
+    /// credential. Simpler and preferred when available: no signing, no
+    /// canonical request, nothing to get subtly wrong.
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+
     /// Forward the caller's own credential instead of substituting ours, when
     /// the caller supplied one.
     ///
@@ -201,6 +207,8 @@ pub struct Config {
 pub enum Credential {
     None,
     ApiKey(String),
+    /// A Bedrock API key. Sent as `Authorization: Bearer`, no signing.
+    BedrockBearer(String),
     Aws {
         access_key: String,
         secret_key: String,
@@ -214,6 +222,7 @@ impl fmt::Debug for Credential {
         match self {
             Credential::None => f.write_str("None"),
             Credential::ApiKey(_) => f.write_str("ApiKey([REDACTED])"),
+            Credential::BedrockBearer(_) => f.write_str("BedrockBearer([REDACTED])"),
             Credential::Aws {
                 region,
                 session_token,
@@ -362,9 +371,16 @@ fn resolve_credential(
                     provider: provider.id.clone(),
                     upstream: provider.upstream,
                     found: "api_key_env",
-                    expected: "access_key_env and secret_key_env",
+                    expected: "bearer_token_env, or access_key_env and secret_key_env",
                 });
             }
+
+            // A Bedrock API key wins when present: it needs no signing, so
+            // there is nothing to get wrong.
+            if let Some(var) = &provider.bearer_token_env {
+                return Ok(Credential::BedrockBearer(get(var)?));
+            }
+
             let region = provider
                 .region
                 .clone()
@@ -376,7 +392,7 @@ fn resolve_credential(
                     provider: provider.id.clone(),
                     upstream: provider.upstream,
                     found: "an incomplete AWS credential",
-                    expected: "access_key_env and secret_key_env",
+                    expected: "bearer_token_env, or access_key_env and secret_key_env",
                 });
             };
             let session_token = match &provider.session_token_env {
@@ -391,6 +407,14 @@ fn resolve_credential(
             })
         }
         Upstream::Anthropic | Upstream::Openai => {
+            if provider.bearer_token_env.is_some() {
+                return Err(ConfigError::WrongCredentialKind {
+                    provider: provider.id.clone(),
+                    upstream: provider.upstream,
+                    found: "bearer_token_env",
+                    expected: "api_key_env",
+                });
+            }
             if has_aws {
                 return Err(ConfigError::WrongCredentialKind {
                     provider: provider.id.clone(),
@@ -666,5 +690,84 @@ providers:
             .expect("no credential of our own is fine when the caller brings one");
         assert!(providers[0].allow_client_credential);
         assert_eq!(providers[0].credential, Credential::None);
+    }
+
+    #[test]
+    fn a_bedrock_api_key_is_accepted_and_needs_no_signing_credential() {
+        let yaml = r#"
+providers:
+  - id: bedrock
+    upstream: bedrock
+    region: us-east-1
+    bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
+    models: ["claude-*"]
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&[("AWS_BEARER_TOKEN_BEDROCK", "bedrock-api-key")]))
+            .expect("a bearer token is a complete bedrock credential");
+        assert_eq!(
+            providers[0].credential,
+            Credential::BedrockBearer("bedrock-api-key".into())
+        );
+        assert_eq!(
+            providers[0].base_url, "https://bedrock-runtime.us-east-1.amazonaws.com",
+            "the region still picks the endpoint"
+        );
+    }
+
+    #[test]
+    fn a_bearer_token_wins_over_signing_credentials() {
+        let yaml = r#"
+providers:
+  - id: bedrock
+    upstream: bedrock
+    region: us-east-1
+    bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
+    access_key_env: AWS_ACCESS_KEY_ID
+    secret_key_env: AWS_SECRET_ACCESS_KEY
+"#;
+        let mut pairs = aws_env();
+        pairs.push(("AWS_BEARER_TOKEN_BEDROCK", "bedrock-api-key"));
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&pairs))
+            .unwrap();
+        assert!(matches!(
+            providers[0].credential,
+            Credential::BedrockBearer(_)
+        ));
+    }
+
+    #[test]
+    fn a_bearer_token_on_a_non_bedrock_upstream_is_a_configuration_error() {
+        let yaml = r#"
+providers:
+  - {id: a, upstream: anthropic, base_url: https://a.test,
+     bearer_token_env: AWS_BEARER_TOKEN_BEDROCK}
+"#;
+        let err = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&[("AWS_BEARER_TOKEN_BEDROCK", "x")]))
+            .expect_err("wrong credential kind");
+        assert!(matches!(err, ConfigError::WrongCredentialKind { .. }));
+    }
+
+    #[test]
+    fn a_bedrock_bearer_token_never_appears_in_debug() {
+        let yaml = r#"
+providers:
+  - {id: b, upstream: bedrock, region: us-east-1,
+     bearer_token_env: AWS_BEARER_TOKEN_BEDROCK}
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&[(
+                "AWS_BEARER_TOKEN_BEDROCK",
+                "super-secret-bedrock-key",
+            )]))
+            .unwrap();
+        let rendered = format!("{providers:?}");
+        assert!(!rendered.contains("super-secret-bedrock-key"), "{rendered}");
     }
 }

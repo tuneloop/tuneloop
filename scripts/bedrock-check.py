@@ -101,22 +101,25 @@ def check(name, ok, detail=""):
     return ok
 
 
-def main():
+def run(credential_mode):
+    """Exercise the whole path once, with the given Bedrock credential style."""
+    print(f"\n══ credential: {credential_mode} ══")
     mock = HTTPServer(("127.0.0.1", 0), MockBedrock)
     port = mock.server_address[1]
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-bedrock-")
     config = os.path.join(spool, "config.yaml")
+    credential = ("    bearer_token_env: MOCK_BEDROCK_TOKEN\n" if credential_mode == "api key"
+                  else "    access_key_env: MOCK_AWS_ACCESS_KEY\n"
+                       "    secret_key_env: MOCK_AWS_SECRET_KEY\n")
     with open(config, "w") as f:
         f.write(f"""providers:
   - id: bedrock
     upstream: bedrock
     base_url: http://127.0.0.1:{port}
     region: us-east-1
-    access_key_env: MOCK_AWS_ACCESS_KEY
-    secret_key_env: MOCK_AWS_SECRET_KEY
-    default: true
+{credential}    default: true
     models:
       - id: "claude-opus-*"
         upstream_id: "{MODEL_ID}"
@@ -130,6 +133,7 @@ def main():
         "ROUTER_API_KEYS": "tl_sk_bedrockcheck",
         "MOCK_AWS_ACCESS_KEY": "AKIDEXAMPLE",
         "MOCK_AWS_SECRET_KEY": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "MOCK_BEDROCK_TOKEN": "bedrock-api-key-value",
         "RUST_LOG": "warn",
     })
     env.pop("DATABASE_URL", None)
@@ -172,15 +176,23 @@ def main():
                                body.get("max_tokens") == 64 and len(body.get("messages", [])) == 1)]
 
         auth = headers.get("authorization", "")
-        failures += [not check("SigV4 authorization present",
-                               auth.startswith("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"))]
-        failures += [not check("x-amz-date and content hash set",
-                               "x-amz-date" in headers and "x-amz-content-sha256" in headers)]
-        signed = auth.split("SignedHeaders=")[1].split(",")[0] if "SignedHeaders=" in auth else ""
-        failures += [not check("signs only headers we control", signed ==
-                               "content-type;host;x-amz-content-sha256;x-amz-date", signed)]
-        failures += [not check("forwarded headers are NOT signed",
-                               "anthropic-beta" not in signed and "user-agent" not in signed)]
+        if credential_mode == "api key":
+            # A Bedrock API key is a bearer token: no signing at all.
+            failures += [not check("bearer token sent, unsigned",
+                                   auth == "Bearer bedrock-api-key-value")]
+            failures += [not check("no SigV4 headers when none are needed",
+                                   "x-amz-date" not in headers
+                                   and "x-amz-content-sha256" not in headers)]
+        else:
+            failures += [not check("SigV4 authorization present",
+                                   auth.startswith("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"))]
+            failures += [not check("x-amz-date and content hash set",
+                                   "x-amz-date" in headers and "x-amz-content-sha256" in headers)]
+            signed = auth.split("SignedHeaders=")[1].split(",")[0] if "SignedHeaders=" in auth else ""
+            failures += [not check("signs only headers we control", signed ==
+                                   "content-type;host;x-amz-content-sha256;x-amz-date", signed)]
+            failures += [not check("forwarded headers are NOT signed",
+                                   "anthropic-beta" not in signed and "user-agent" not in signed)]
         failures += [not check("forwarded headers still sent",
                                headers.get("anthropic-beta") == "context-management-2025-06-27")]
         failures += [not check("gateway key did not travel upstream",
@@ -217,8 +229,14 @@ def main():
         shutil.rmtree(spool, ignore_errors=True)
 
     bad = sum(1 for f in failures if f)
-    print(f"\n{len(failures) - bad} passed, {bad} failed")
-    return 1 if bad else 0
+    print(f"  {len(failures) - bad} passed, {bad} failed")
+    return bad
+
+
+def main():
+    total = sum(run(mode) for mode in ("api key", "sigv4"))
+    print(f"\n{'all green' if total == 0 else f'{total} failed'}")
+    return 1 if total else 0
 
 
 if __name__ == "__main__":

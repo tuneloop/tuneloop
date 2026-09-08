@@ -428,6 +428,25 @@ fn sign_bedrock(
     path: &str,
     body: &Bytes,
 ) -> Option<Response> {
+    // A Bedrock API key is a bearer token: no canonical request, no signing,
+    // nothing to get subtly wrong. Prefer it whenever one is configured.
+    if let Credential::BedrockBearer(token) = &resolved.credential {
+        return match http::HeaderValue::from_str(&format!("Bearer {token}")) {
+            Ok(mut value) => {
+                value.set_sensitive(true);
+                headers.insert(http::header::AUTHORIZATION, value);
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                None
+            }
+            Err(_) => Some(upstream_unreachable(
+                "the configured Bedrock API key is not a valid header value",
+            )),
+        };
+    }
+
     let Credential::Aws {
         access_key,
         secret_key,
@@ -436,7 +455,7 @@ fn sign_bedrock(
     } = &resolved.credential
     else {
         return Some(upstream_unreachable(&format!(
-            "provider `{}` is a bedrock upstream without AWS credentials",
+            "provider `{}` is a bedrock upstream without a Bedrock API key or AWS credentials",
             resolved.provider_id
         )));
     };
