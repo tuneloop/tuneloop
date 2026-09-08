@@ -105,10 +105,17 @@ impl InFlight {
             event_stream: false,
             harness,
             harness_version,
-            // Both of these are asserted from LiteLLM's source rather than
-            // observed; whichever is real will show up in the first day of
-            // captures, and the other stays null.
-            session_id: header("x-claude-code-session-id"),
+            // Claude Code's names first, then Codex's. Codex sends a plain
+            // `session-id` header (and a `thread-id` that equals it on a fresh
+            // thread), so correlation costs a lookup rather than a parse.
+            //
+            // It also sends `x-codex-turn-metadata`, a JSON blob carrying the
+            // turn id, the agent name, and the workspace path with its git
+            // commit -- the brief's `repo` routing dimension, deterministically
+            // and for free. Deliberately not parsed here: this runs on the
+            // request path, and the whole header is already captured in
+            // `request_headers`, so it stays recoverable in the writer.
+            session_id: header("x-claude-code-session-id").or_else(|| header("session-id")),
             agent_id: header("x-claude-code-agent-id"),
             betas: headers
                 .get_all("anthropic-beta")
@@ -269,6 +276,22 @@ fn summarize(in_flight: &InFlight, body: &[u8]) -> StreamSummary {
     }
 }
 
+/// Whether the client really went away, or merely stopped reading.
+///
+/// `Captured::client_aborted` says only that the response body was dropped
+/// before hyper delivered end-of-body. That is not the same as a cancelled
+/// turn: Codex reads until `[DONE]` and closes the connection without
+/// consuming the trailing frame, so every one of its turns arrives here
+/// looking cancelled.
+///
+/// A terminal event is the authority. If the upstream said why it stopped, the
+/// turn finished, whatever the socket did afterwards — and the distinction
+/// matters because "was this turn cancelled" is a signal an eval dataset reads
+/// directly.
+fn really_aborted(captured: &Captured, stop_reason: &Option<String>) -> bool {
+    captured.client_aborted && stop_reason.is_none()
+}
+
 fn build_record(captured: &Captured) -> CaptureRecord {
     let in_flight = &captured.in_flight;
     let request_body = &in_flight.request_body;
@@ -293,6 +316,7 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         summary.message_id,
     );
 
+    let aborted = really_aborted(captured, &stop_reason);
     let (cost, anthropic_limits) = cost_and_limits(in_flight, &usage, &captured.response_headers);
 
     CaptureRecord {
@@ -313,7 +337,7 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         status: captured.status,
         stop_reason,
         error_kind: captured.error_kind.clone(),
-        client_aborted: captured.client_aborted,
+        client_aborted: aborted,
         upstream_request_id: captured.upstream_request_id.clone(),
         upstream_message_id,
         previous_response_id: conversation.previous_response_id,
@@ -488,6 +512,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
     }
 
     let summary = summarize_anthropic_sse(&sse);
+    let aborted = really_aborted(captured, &summary.stop_reason);
     let in_flight = &captured.in_flight;
     let (cost, anthropic_limits) =
         cost_and_limits(in_flight, &summary.usage, &captured.response_headers);
@@ -511,7 +536,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         status: captured.status,
         stop_reason: summary.stop_reason,
         error_kind: captured.error_kind.clone(),
-        client_aborted: captured.client_aborted,
+        client_aborted: aborted,
         upstream_request_id: captured.upstream_request_id.clone(),
         upstream_message_id: summary.message_id,
         // Bedrock serves the Anthropic shape, which has no server-side
@@ -584,6 +609,40 @@ mod tests {
             ],
             "a comma-joined beta header must split into separate values"
         );
+    }
+
+    #[test]
+    fn codex_session_identity_is_read_from_its_own_header() {
+        let in_flight = InFlight::begin(
+            "tl_sk_abcdef",
+            "POST",
+            "/v1/responses",
+            &headers(&[
+                ("user-agent", "codex-tui/0.153.4 (Mac OS 14.7.3; arm64)"),
+                ("originator", "codex-tui"),
+                ("session-id", "01a08239-be14-7503-97ab-20cbccce2460"),
+            ]),
+        );
+        assert_eq!(in_flight.harness.as_deref(), Some("codex-tui"));
+        assert_eq!(in_flight.harness_version.as_deref(), Some("0.153.4"));
+        assert_eq!(
+            in_flight.session_id.as_deref(),
+            Some("01a08239-be14-7503-97ab-20cbccce2460")
+        );
+    }
+
+    #[test]
+    fn claude_codes_session_header_still_wins_where_both_appear() {
+        let in_flight = InFlight::begin(
+            "tl_sk_abcdef",
+            "POST",
+            "/v1/messages",
+            &headers(&[
+                ("x-claude-code-session-id", "sess-claude"),
+                ("session-id", "sess-generic"),
+            ]),
+        );
+        assert_eq!(in_flight.session_id.as_deref(), Some("sess-claude"));
     }
 
     #[test]
@@ -714,6 +773,38 @@ mod tests {
         assert_eq!(record.previous_response_id, None);
         assert_eq!(record.store, None);
         assert_eq!(record.usage.input_tokens, 12);
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_after_the_last_event_is_not_an_abort() {
+        // Codex closes the socket on `[DONE]` without consuming the trailing
+        // frame, so hyper never reports end-of-body. Every one of its turns
+        // would otherwise record as cancelled, which is a signal an eval
+        // dataset reads directly.
+        let response = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n";
+        let request = br#"{"model":"gpt-5.6-sol","input":"hi"}"#;
+        let mut c = openai_captured(Wire::OpenaiResponses, request, response);
+        c.client_aborted = true;
+        let record = build_record(&c);
+        assert!(
+            !record.client_aborted,
+            "a turn that reached response.completed finished"
+        );
+        assert_eq!(record.stop_reason.as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn a_stream_cut_before_any_terminal_event_is_still_an_abort() {
+        let response =
+            b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_4\"}}\n\n";
+        let request = br#"{"model":"gpt-5.6-sol","input":"hi"}"#;
+        let mut c = openai_captured(Wire::OpenaiResponses, request, response);
+        c.client_aborted = true;
+        let record = build_record(&c);
+        assert!(
+            record.client_aborted,
+            "no terminal event: a real cancellation"
+        );
     }
 
     #[tokio::test]

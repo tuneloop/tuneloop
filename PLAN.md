@@ -378,6 +378,51 @@ unobserved, and the 5m/1h split stays Anthropic's.
 the fields that decide whether the gateway can see a conversation at all, and
 the first real session is what settles which way Codex actually behaves.
 
+#### What the first real Codex session settled (2026-09-08)
+
+Eight turns from `codex-tui/0.153.4` on `gpt-5.6-sol`, ending with an image.
+
+**The stateful-conversation hazard does not apply to Codex.** Every turn sent
+`store: false` and *no* `previous_response_id`, replaying the whole
+conversation each time — the input array grew 7, 9, 12, 15, 18, 21, 24 items.
+So the classifier can read prior context straight from the request body, and
+the `upstream_response_id -> record` map is not needed for this client. It stays
+a seam for a client that does chain server-side, not work to do now.
+
+**`cache_write_tokens` is the field name**, under `input_tokens_details`, and
+both counts are subsets of `input_tokens` exactly as inferred: one real turn
+reported 23,231 cached + 16,271 written + 3 new = 39,505 total. Pricing is
+correct; `CACHE_WRITE_KEYS` can be narrowed to the one confirmed spelling
+whenever it is next touched.
+
+**Two capture bugs, both found only because the traffic was real.** Every turn
+reached `response.completed` and yet seven of eight recorded as client aborts:
+Codex closes the socket on `[DONE]` without consuming the trailing frame, so
+end-of-body never arrives. A terminal event now settles it — see
+`really_aborted`. And `system_bytes` read zero on every turn, because Codex
+sends no `instructions` at all and puts tens of kilobytes of prompt in
+`developer`-role input items instead.
+
+**Codex reports far more about itself than Claude Code does**, and most of it is
+already in `request_headers`:
+
+* `session-id` / `thread-id` as plain headers — now captured, no parsing.
+* `x-codex-turn-metadata`, a JSON blob carrying `turn_id`, `root_turn_id`,
+  `agent_name`, `request_kind`, `sandbox_mode`, and `workspaces` with the repo
+  path, its **latest git commit hash**, and whether it is dirty. That is the
+  brief's `repo` routing dimension arriving deterministically, which Claude Code
+  never gave us, plus a traffic class (`request_kind`) we had to infer from
+  system-prompt size on the Anthropic side.
+* `include: ["reasoning.encrypted_content"]` in the body — Codex asks for
+  encrypted reasoning and replays it. The reasoning-affinity constraint above is
+  therefore live on this path, not hypothetical.
+
+Two things left unexplained: Codex sent **no `tools` array at all** on any turn
+(alongside `x-openai-internal-codex-responses-lite: true`), so `tool_count` is
+zero throughout; and the session opened with two requests 53ms apart carrying
+different bodies and different response ids, which is not a retry but is not yet
+identified either.
+
 Still to come: `/v1/chat/completions`, `/v1/responses`, their usage extraction, cost on every row, `router stats`, and a report of what the catch-all caught. Also the point at which the writer grows a normalization layer mapping N wire shapes onto one internal trace shape — Bedrock frames and Responses-API events both need it, so it is shared work rather than Bedrock's tax.
 
 **M3 — set up the product. — NOT STARTED.** Session and turn correlation against the enterprise session store, the body-rewrite path proven end to end via a static model rename (`auto` to a fixed target), and an export of captured traffic in the shape an eval dataset wants.

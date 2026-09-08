@@ -71,36 +71,25 @@ pub fn shape_from_request(body: &[u8], wire: Wire) -> Shape {
 
     let (items, system_bytes) = match wire {
         Wire::Responses => {
-            // `input` is either a bare string (one user turn) or an array of
-            // items. `instructions` is this shape's system prompt.
+            // `instructions` is this shape's dedicated system field, but it is
+            // not the only place a system prompt lands: Codex sends none at all
+            // and puts everything in `developer`-role input items instead.
+            // Counting only `instructions` reported zero system bytes for every
+            // Codex turn, on requests whose prompt runs to tens of kilobytes.
             let items = value.get("input");
             let system = value
                 .get("instructions")
                 .and_then(Value::as_str)
                 .map(|s| s.len() as u64)
-                .unwrap_or(0);
+                .unwrap_or(0)
+                + role_bytes(items);
             (items, system)
         }
         Wire::Chat => {
-            // Chat has no separate system field: it is a message with a role,
-            // so it counts toward `system_bytes` from inside the array.
+            // Chat has no dedicated system field at all: it is a message with a
+            // role, so it counts from inside the array.
             let items = value.get("messages");
-            let system = items
-                .and_then(Value::as_array)
-                .map(|messages| {
-                    messages
-                        .iter()
-                        .filter(|m| {
-                            matches!(
-                                m.get("role").and_then(Value::as_str),
-                                Some("system") | Some("developer")
-                            )
-                        })
-                        .map(|m| content_bytes(m.get("content")))
-                        .sum()
-                })
-                .unwrap_or(0);
-            (items, system)
+            (items, role_bytes(items))
         }
     };
 
@@ -131,6 +120,27 @@ pub fn shape_from_request(body: &[u8], wire: Wire) -> Shape {
             .or_else(|| value.get("reasoning_effort").and_then(Value::as_str))
             .map(str::to_string),
     }
+}
+
+/// Bytes carried by `system`- and `developer`-role items in an input array.
+///
+/// Both shapes put a system prompt here; only the Responses shape *also* has a
+/// dedicated field for it.
+fn role_bytes(items: Option<&Value>) -> u64 {
+    items
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter(|item| {
+                    matches!(
+                        item.get("role").and_then(Value::as_str),
+                        Some("system") | Some("developer")
+                    )
+                })
+                .map(|item| content_bytes(item.get("content")))
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 /// Total bytes of a message `content`, which is a string or a block array.
@@ -590,6 +600,26 @@ data: [DONE]\n\n";
     fn a_bare_string_input_is_one_message() {
         let shape = shape_from_request(br#"{"input":"just a string"}"#, Wire::Responses);
         assert_eq!(shape.message_count, 1);
+    }
+
+    #[test]
+    fn a_developer_role_item_counts_as_system_on_the_responses_shape() {
+        // Codex sends no `instructions` at all and puts its whole prompt in
+        // developer-role input items. Counting only `instructions` reported
+        // zero system bytes for every real Codex turn.
+        let body = br#"{"model":"gpt-5.6-sol","input":[
+            {"role":"developer","content":[{"type":"input_text","text":"be a coding agent"}]},
+            {"role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
+        let shape = shape_from_request(body, Wire::Responses);
+        assert_eq!(shape.system_bytes, 17, "`be a coding agent`");
+        assert_eq!(shape.message_count, 2);
+    }
+
+    #[test]
+    fn instructions_and_developer_items_are_added_not_chosen_between() {
+        let body = br#"{"instructions":"abc","input":[
+            {"role":"developer","content":[{"type":"input_text","text":"de"}]}]}"#;
+        assert_eq!(shape_from_request(body, Wire::Responses).system_bytes, 5);
     }
 
     #[test]
