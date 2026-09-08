@@ -236,9 +236,17 @@ async fn relay(
 
     let (path_and_query, body, wants_stream) = if bedrock {
         match bedrock_req::transform_request(&body) {
-            Ok((rewritten, stream)) => {
-                let path = bedrock_req::upstream_path(&resolved.upstream_model, stream);
-                (path, Bytes::from(rewritten), stream)
+            Ok(transformed) => {
+                if !transformed.dropped.is_empty() {
+                    // The client asked for something it is not getting. Visible
+                    // here rather than inferred from a behaviour difference.
+                    tracing::debug!(
+                        dropped = ?transformed.dropped,
+                        "removed fields bedrock does not accept"
+                    );
+                }
+                let path = bedrock_req::upstream_path(&resolved.upstream_model, transformed.stream);
+                (path, Bytes::from(transformed.body), transformed.stream)
             }
             Err(error) => return bad_request(&error.to_string()),
         }

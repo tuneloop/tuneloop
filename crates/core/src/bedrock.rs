@@ -16,6 +16,20 @@
 //! one when a real request fails, not on the strength of someone else's
 //! history.
 
+/// Top-level fields Bedrock's InvokeModel refuses.
+///
+/// Each entry earns its place by a real 400, quoted here, because Bedrock
+/// validates strictly and answers "Extra inputs are not permitted" for
+/// anything outside its schema. Adding a field on suspicion is how a transform
+/// grows into the thousand-line accretion this one is deliberately not.
+const UNSUPPORTED_FIELDS: &[&str] = &[
+    // 400 `context_management: Extra inputs are not permitted`, observed on a
+    // live Claude Code turn. It sends
+    // {"edits":[{"keep":"all","type":"clear_thinking_20251015"}]} under the
+    // context-management-2025-06-27 beta, which Bedrock does not implement.
+    "context_management",
+];
+
 pub const ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
 pub const SERVICE: &str = "bedrock";
 
@@ -40,13 +54,25 @@ pub fn upstream_path(model_id: &str, stream: bool) -> String {
     format!("/model/{model_id}/{verb}")
 }
 
-/// Rewrite the body for Bedrock, and report whether the client asked to stream.
+/// The outcome of rewriting a request for Bedrock.
+pub struct Transformed {
+    pub body: Vec<u8>,
+    /// Whether the client asked to stream, which picks the endpoint.
+    pub stream: bool,
+    /// Fields removed because Bedrock refuses them. Surfaced rather than
+    /// silently dropped: a client asked for something it is not getting, and
+    /// that should be visible in a log rather than inferred from a behaviour
+    /// difference later.
+    pub dropped: Vec<&'static str>,
+}
+
+/// Rewrite the body for Bedrock.
 ///
 /// The stream flag is read here rather than peeked from the raw bytes because
 /// this path has already paid for a full parse — SigV4 signs a hash of the
 /// body, so the body must be final before signing and there is no verbatim
 /// relay to protect.
-pub fn transform_request(body: &[u8]) -> Result<(Vec<u8>, bool), BedrockError> {
+pub fn transform_request(body: &[u8]) -> Result<Transformed, BedrockError> {
     let mut value: serde_json::Value =
         serde_json::from_slice(body).map_err(BedrockError::Serialise)?;
     let object = value.as_object_mut().ok_or(BedrockError::NotAnObject)?;
@@ -57,11 +83,21 @@ pub fn transform_request(body: &[u8]) -> Result<(Vec<u8>, bool), BedrockError> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let dropped: Vec<&'static str> = UNSUPPORTED_FIELDS
+        .iter()
+        .filter(|field| object.remove(**field).is_some())
+        .copied()
+        .collect();
+
     object
         .entry("anthropic_version")
         .or_insert_with(|| serde_json::Value::String(ANTHROPIC_VERSION.to_string()));
 
-    Ok((serde_json::to_vec(&value)?, stream))
+    Ok(Transformed {
+        body: serde_json::to_vec(&value)?,
+        stream,
+        dropped,
+    })
 }
 
 #[cfg(test)]
@@ -69,8 +105,8 @@ mod tests {
     use super::*;
 
     fn transformed(body: &[u8]) -> (serde_json::Value, bool) {
-        let (bytes, stream) = transform_request(body).unwrap();
-        (serde_json::from_slice(&bytes).unwrap(), stream)
+        let out = transform_request(body).unwrap();
+        (serde_json::from_slice(&out.body).unwrap(), out.stream)
     }
 
     #[test]
@@ -143,5 +179,27 @@ mod tests {
             Err(BedrockError::NotAnObject)
         ));
         assert!(transform_request(b"not json").is_err());
+    }
+
+    #[test]
+    fn context_management_is_dropped_because_bedrock_refuses_it() {
+        // Observed on a live turn: Bedrock answers 400 `context_management:
+        // Extra inputs are not permitted`. Claude Code sends it under the
+        // context-management-2025-06-27 beta.
+        let body = br#"{"model":"m","context_management":{"edits":[{"keep":"all","type":"clear_thinking_20251015"}]},"messages":[]}"#;
+        let out = transform_request(body).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+
+        assert!(value.get("context_management").is_none());
+        assert_eq!(out.dropped, vec!["context_management"]);
+    }
+
+    #[test]
+    fn a_request_without_an_unsupported_field_drops_nothing() {
+        let out = transform_request(br#"{"model":"m","messages":[]}"#).unwrap();
+        assert!(
+            out.dropped.is_empty(),
+            "nothing to report is the normal case"
+        );
     }
 }
