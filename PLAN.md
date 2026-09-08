@@ -46,7 +46,9 @@ and Claude Code onto a gpt model.
 | `anthropic-beta` capability mapping | **blocked** — renames cannot be verified (§9) |
 | Server-side built-in tools (web search, MCP resources) across a conversion | **parked** — no equivalent exists on the other side |
 | Config hot reload on SIGHUP and file change (§4) | **pending** |
-| `capture: full \| metadata_only \| sampled(rate)` dial and retention job (§7) | **pending** |
+| Drained-spool reclamation (`router prune`) | done |
+| `capture: full \| metadata_only \| sampled(rate)` dial (§7) | **pending** — criteria drafted below |
+| Body retention: 6 months, then sweep or tier to S3 | **pending** |
 | `client_ip`, `error_message` on the record (§7) | **pending** — everything else in §7 is captured |
 | `CredentialProvider` trait (§4) | **pending** — the `Credential` enum serves the static-env case |
 | Per-provider price list (`Wire::price_list` is a stand-in) | **pending** — wrong for third-party hosts, right for everything configured |
@@ -280,6 +282,65 @@ fictional dollar figure for subscription traffic. Land it alongside pricing.
 Note also that the org id differs between the two paths — the personal
 claude.ai org versus the Console org — so the billing path is identifiable from
 the response alone, independently of `credential_mode`.
+
+### Retention
+
+Three stores, three answers, and only one of them is a policy question.
+
+**The spool is a write-ahead log, not an archive.** A day-file whose checkpoint
+offset equals its size is a redundant copy: the bodies are in the blob store and
+the metadata in Postgres, both written before the checkpoint advanced. It is
+worth reclaiming because the spool holds bodies *uncompressed* while the blob
+store zstds them — 173MB of spool backing 63MB of blobs. `router prune` reports
+and, with `--apply`, deletes; today's file and the newest `--keep` drained files
+are never offered. A checkpoint claiming more than a file holds reclaims nothing,
+because something is wrong and deleting the evidence is the worst response to it.
+
+**Rows are free.** About 4KB each — 942 of them are 3.9MB. Keep them
+indefinitely: they carry usage, cost and shape, so spend and model-mix queries
+survive whatever happens to the bodies.
+
+**Bodies are the retention question**, at ~94% of durable bytes and the thing
+that makes an eval dataset possible. **Six months**, then swept or tiered to S3
+behind the existing `BlobStore` trait. Worth knowing they barely dedup — 1,862
+blobs across 942 requests — because a request body grows monotonically within a
+session, so every one is unique and no two rows share a blob.
+
+#### Not capturing beats deleting
+
+Bytes by traffic class over the first 942 requests:
+
+| class | requests | bytes | share |
+|---|---:|---:|---:|
+| subagent | 387 | 81 MB | 47.0% |
+| security monitor | 391 | 53 MB | 30.6% |
+| main thread | 164 | 38 MB | 22.4% |
+
+Nearly a third of everything stored is Claude Code's own security monitor, which
+§10 already excludes from datasets. The `capture:` dial and retention are the
+same lever from opposite ends.
+
+The criteria matter more than the saving, because a broad rule silently eats
+traffic we have not seen yet. `system_bytes > 100KB` alone looks arbitrary but
+sits in a genuinely empty band — real traffic tops out under 50KB, the monitor
+starts at 126KB, and *nothing* falls between. Even so the rule should be a
+conjunction that cannot plausibly describe a developer's turn: **no tools, not
+streaming, at most two messages, and a system prompt over 100KB.** All 391
+observed monitor turns also returned exactly nine output tokens.
+
+Four properties matter more than the predicate:
+
+1. **The row is never dropped**, only the bodies. A misclassification costs one
+   turn's bodies, not its existence.
+2. **The classification is recorded on the row**, so it is auditable and drift
+   shows up in a query rather than nowhere.
+3. **It lives in config, not code** — inspectable, changeable without a build,
+   and off by default.
+4. **Fail open.** Anything ambiguous is captured whole.
+
+This is a Claude Code heuristic only. Codex labels its own housekeeping
+(`thread_source: system`), so there the rule reads a field instead of inferring
+one.
 
 ### Durability — the deliberate divergence
 

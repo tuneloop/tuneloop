@@ -428,7 +428,10 @@ mod tests {
         frame.extend_from_slice(b"resp");
         {
             use std::io::Write;
-            let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             file.write_all(&frame).unwrap();
         }
 

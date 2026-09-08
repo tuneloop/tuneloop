@@ -87,6 +87,22 @@ enum Command {
         #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
         blobs: PathBuf,
     },
+    /// Delete spool day-files already written durably to Postgres and blobs.
+    ///
+    /// Not retention: a drained spool file is a redundant copy, and the spool
+    /// holds bodies uncompressed while the blob store compresses them, so the
+    /// write-ahead log runs several times the size of what it backs up.
+    ///
+    /// Prints what it would remove and changes nothing unless `--apply`.
+    Prune {
+        /// Drained day-files to keep anyway, newest first, as insurance for
+        /// rebuilding Postgres.
+        #[arg(long, default_value_t = 1)]
+        keep: usize,
+        /// Actually delete. Without this the command only reports.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -181,6 +197,38 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Command::Prune { keep, apply } = &cli.command {
+        let today = format!("{}.tlr", tuneloop_core::time::date_of(now_ms()));
+        let report = tuneloop_core::writer::reclaimable(&cli.spool, &today, *keep)?;
+
+        if report.files.is_empty() {
+            println!(
+                "nothing to reclaim · {} drained file(s) kept as insurance · {} not yet durable",
+                report.retained, report.undrained
+            );
+            return Ok(());
+        }
+
+        for path in &report.files {
+            println!("  {}", path.display());
+        }
+        println!(
+            "{} file(s), {} · {} kept as insurance · {} not yet durable",
+            report.files.len(),
+            human_bytes(report.bytes),
+            report.retained,
+            report.undrained
+        );
+
+        if *apply {
+            let freed = tuneloop_core::writer::reclaim(&report)?;
+            println!("removed · {} freed", human_bytes(freed));
+        } else {
+            println!("(dry run — pass --apply to delete)");
+        }
+        return Ok(());
+    }
+
     if let Command::Drain {
         database_url,
         blobs,
@@ -214,7 +262,10 @@ async fn main() -> Result<()> {
             headers,
         } => show(&frames, &id, request, response, raw, headers)?,
         Command::Stats { by } => stats(&frames, &by)?,
-        Command::Migrate { .. } | Command::Drain { .. } | Command::Keys { .. } => {
+        Command::Migrate { .. }
+        | Command::Drain { .. }
+        | Command::Prune { .. }
+        | Command::Keys { .. } => {
             unreachable!("handled above")
         }
     }
@@ -669,6 +720,29 @@ fn human(n: u64) -> String {
     } else {
         n.to_string()
     }
+}
+
+/// Bytes at the granularity a human reads them at.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn truncate(s: &str, max: usize) -> String {
