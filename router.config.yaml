@@ -21,15 +21,19 @@ providers:
     bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
     default: false
     models:
+      # Names carry `claude` because the Claude Code picker only surfaces
+      # models it recognises as Claude ones. The `bedrock-` prefix keeps them
+      # clear of the `claude-*` wildcard above, which anchors at the start.
+      #
       # Inference-profile ids, not bare model ids: Bedrock refuses on-demand
       # invocation of a bare id. The `us.` prefix is the cross-region profile;
       # a `global.` variant also exists. Note the newer models carry no date
       # suffix -- `aws bedrock list-inference-profiles` is the source of truth.
-      - id: bedrock-haiku
+      - id: bedrock-claude-haiku-4-5
         upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
-      - id: bedrock-sonnet
+      - id: bedrock-claude-sonnet-5
         upstream_id: us.anthropic.claude-sonnet-5
-      - id: bedrock-opus
+      - id: bedrock-claude-opus-5
         upstream_id: us.anthropic.claude-opus-5
-      - id: bedrock-opus-4-8
+      - id: bedrock-claude-opus-4-8
         upstream_id: us.anthropic.claude-opus-4-8
