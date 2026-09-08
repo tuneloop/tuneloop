@@ -170,3 +170,57 @@ None of their three taxonomies is (task_type x domain x complexity) jointly, and
 - Verify empirically whether Claude Code session identity arrives as `x-claude-code-session-id` headers, inside `metadata.user_id`, or both. Our capture schema should carry both, nullable, until observed.
 - Read their housekeeping and plan-mode sentinel strings directly and decide whether to detect the same signals.
 - Decide whether to adopt `anthropic-beta` capability mapping at v0 (probably not — single Anthropic upstream) or defer to when Bedrock/Vertex Claude arrives.
+
+## Responses ⇄ Anthropic: how they carry reasoning across the boundary
+
+Relevant to Codex → Claude routing, and mostly confirming the design we'd
+arrived at independently — with three details we would have got wrong.
+
+**They write `encrypted_content` themselves, as plain JSON.**
+`_encode_thinking_blocks` / `_decode_thinking_blocks_from_input_item` in
+`responses/litellm_completion_transformation/transformation.py`. Their own
+comment: *"LiteLLM writes this field itself for providers whose reasoning is
+signed (Anthropic, Bedrock converse): it is a JSON array of the provider's own
+`thinking` / `redacted_thinking` blocks, not an opaque OpenAI blob."* So the
+client round-trips a container the gateway owns, and nothing is actually
+encrypted. They live with the field name too.
+
+**Only verifiable blocks are preserved.** `_is_replayable_thinking_block`: a
+`thinking` block needs its `signature`, a `redacted_thinking` block needs its
+`data`. Unsigned reasoning is dropped, because the provider cannot verify it
+anyway and replaying it buys nothing.
+
+**Block order is load-bearing.** *"Anthropic and Bedrock verify signatures
+against the original block order."* Decoded blocks are placed ahead of any the
+target message already carries. A wrapper that round-trips faithfully but
+reorders still fails signature verification.
+
+**A foreign blob is skipped, not forwarded.** The decoder returns `None` for
+anything this deployment did not write, so real OpenAI ciphertext fails
+`json.loads` and is dropped rather than sent upstream as garbage. That is the
+cross-provider case handled deliberately rather than by accident.
+
+**The shapes disagree about where reasoning lives, structurally.** The Responses
+API emits prior-turn reasoning as its *own standalone input item*; Anthropic
+wants thinking blocks *inside* the assistant message that carries the text and
+tool calls. So a pass has to merge the standalone reasoning message into the
+following assistant message — and keep it standalone when there is no following
+assistant message, as in a stateless `reasoning` + `user` replay.
+
+**OpenAI's encrypted reasoning is bound to the originating org's API key.** From
+`router_utils/pre_call_checks/encrypted_content_affinity_check.py`: a follow-up
+carrying those items routed to a different deployment is rejected with
+`invalid_encrypted_content`, because the organization_id does not match. This is
+stronger than "another provider cannot decrypt it" — affinity is required even
+between two OpenAI deployments in different orgs. Their fix is the same wrapper
+trick applied to routing rather than translation: encode the originating
+`model_id` into the item (`litellm_enc:{base64};{original}` for items without
+ids, which they note is the Codex case), decode it next turn to pin the
+deployment, and restore the original before forwarding upstream.
+
+**Architecture to diverge from deliberately.** They route Responses →
+chat-completions → Anthropic, through an intermediate representation. That is
+what lets one bridge serve N providers, and it is why the comments cite DeepSeek
+and Kimi. For coding agents only, a direct Responses → Anthropic adapter avoids
+a lossy middle hop at the cost of a per-provider adapter. Worth choosing on
+purpose rather than inheriting.
