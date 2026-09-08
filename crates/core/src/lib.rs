@@ -5,6 +5,7 @@ pub mod constants;
 pub mod eventstream;
 pub mod keys;
 pub mod peek;
+pub mod pricing;
 pub mod record;
 pub mod registry;
 pub mod sigv4;

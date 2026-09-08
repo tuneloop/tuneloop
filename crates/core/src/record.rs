@@ -283,6 +283,93 @@ where
     out
 }
 
+/// Rate-limit state, as **Anthropic** reports it.
+///
+/// Named for the provider on purpose. Both shapes below are Anthropic's own,
+/// and a subscription elsewhere will almost certainly report something else —
+/// OpenAI and DeepSeek plans have their own windows and reset semantics. A
+/// generic `quota` field would be a guess about providers we have not seen, and
+/// the first one that disagreed would either corrupt the column or force a
+/// migration. A second provider gets a second variant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AnthropicLimits {
+    /// What an API key sees: token and request counters against a quota.
+    ApiKey {
+        requests_limit: Option<u64>,
+        requests_remaining: Option<u64>,
+        input_tokens_limit: Option<u64>,
+        input_tokens_remaining: Option<u64>,
+        output_tokens_limit: Option<u64>,
+        output_tokens_remaining: Option<u64>,
+        tokens_limit: Option<u64>,
+        tokens_remaining: Option<u64>,
+        reset: Option<String>,
+    },
+    /// What a claude.ai subscription sees: fractional utilization over rolling
+    /// windows, with no token counters and no per-token price. This is the
+    /// unit that replaces cost for that traffic.
+    Subscription {
+        five_hour_utilization: Option<f64>,
+        five_hour_status: Option<String>,
+        five_hour_reset: Option<u64>,
+        seven_day_utilization: Option<f64>,
+        seven_day_status: Option<String>,
+        seven_day_reset: Option<u64>,
+        /// Which window is currently binding — the one about to bite.
+        binding_window: Option<String>,
+        status: Option<String>,
+        overage_status: Option<String>,
+    },
+}
+
+/// Read Anthropic's rate-limit headers, whichever shape arrived.
+///
+/// The two are disjoint: a subscription returns `-unified-` headers and no
+/// counters, an API key returns counters and no `-unified-`. Presence of either
+/// therefore identifies the billing path independently of `credential_mode`.
+pub fn anthropic_limits_from(headers: &BTreeMap<String, String>) -> Option<AnthropicLimits> {
+    let get = |name: &str| headers.get(name).map(String::as_str);
+    let num = |name: &str| get(name).and_then(|v| v.parse::<u64>().ok());
+    let float = |name: &str| get(name).and_then(|v| v.parse::<f64>().ok());
+    let text = |name: &str| get(name).map(str::to_string);
+
+    if headers
+        .keys()
+        .any(|k| k.starts_with("anthropic-ratelimit-unified-"))
+    {
+        return Some(AnthropicLimits::Subscription {
+            five_hour_utilization: float("anthropic-ratelimit-unified-5h-utilization"),
+            five_hour_status: text("anthropic-ratelimit-unified-5h-status"),
+            five_hour_reset: num("anthropic-ratelimit-unified-5h-reset"),
+            seven_day_utilization: float("anthropic-ratelimit-unified-7d-utilization"),
+            seven_day_status: text("anthropic-ratelimit-unified-7d-status"),
+            seven_day_reset: num("anthropic-ratelimit-unified-7d-reset"),
+            binding_window: text("anthropic-ratelimit-unified-representative-claim"),
+            status: text("anthropic-ratelimit-unified-status"),
+            overage_status: text("anthropic-ratelimit-unified-overage-status"),
+        });
+    }
+
+    if headers.contains_key("anthropic-ratelimit-requests-limit")
+        || headers.contains_key("anthropic-ratelimit-tokens-limit")
+    {
+        return Some(AnthropicLimits::ApiKey {
+            requests_limit: num("anthropic-ratelimit-requests-limit"),
+            requests_remaining: num("anthropic-ratelimit-requests-remaining"),
+            input_tokens_limit: num("anthropic-ratelimit-input-tokens-limit"),
+            input_tokens_remaining: num("anthropic-ratelimit-input-tokens-remaining"),
+            output_tokens_limit: num("anthropic-ratelimit-output-tokens-limit"),
+            output_tokens_remaining: num("anthropic-ratelimit-output-tokens-remaining"),
+            tokens_limit: num("anthropic-ratelimit-tokens-limit"),
+            tokens_remaining: num("anthropic-ratelimit-tokens-remaining"),
+            reset: text("anthropic-ratelimit-tokens-reset"),
+        });
+    }
+
+    None
+}
+
 /// Cheap structural facts about a request, so the common queries never open a body.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shape {
@@ -445,6 +532,15 @@ pub struct CaptureRecord {
     /// at all, so cost cannot be interpreted without it.
     #[serde(default = "default_credential_mode")]
     pub credential_mode: String,
+
+    /// What the request cost, or why that cannot be said.
+    #[serde(default)]
+    pub cost: crate::pricing::Cost,
+
+    /// Anthropic's rate-limit state, in whichever of its two shapes arrived.
+    /// Absent for any upstream that is not Anthropic's own API.
+    #[serde(default)]
+    pub anthropic_limits: Option<AnthropicLimits>,
 }
 
 fn default_credential_mode() -> String {
@@ -695,5 +791,89 @@ mod tests {
     fn a_bare_credential_with_no_scheme_is_still_redacted() {
         let headers = redact_headers([("x-api-key", "sk-ant-api03-NOSPACESHERE")]);
         assert_eq!(headers["x-api-key"], "[redacted, 25 chars]");
+    }
+
+    fn headers_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn reads_the_subscription_shape_captured_from_a_live_session() {
+        let limits = anthropic_limits_from(&headers_of(&[
+            ("anthropic-ratelimit-unified-5h-utilization", "0.26"),
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-5h-reset", "1788802200"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.03"),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "five_hour",
+            ),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+        ]))
+        .expect("a subscription response");
+
+        match limits {
+            AnthropicLimits::Subscription {
+                five_hour_utilization,
+                seven_day_utilization,
+                binding_window,
+                overage_status,
+                ..
+            } => {
+                assert_eq!(five_hour_utilization, Some(0.26));
+                assert_eq!(seven_day_utilization, Some(0.03));
+                assert_eq!(binding_window.as_deref(), Some("five_hour"));
+                assert_eq!(overage_status.as_deref(), Some("rejected"));
+            }
+            other => panic!("expected the subscription shape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reads_the_api_key_shape_captured_from_a_live_session() {
+        let limits = anthropic_limits_from(&headers_of(&[
+            ("anthropic-ratelimit-requests-limit", "20000"),
+            ("anthropic-ratelimit-requests-remaining", "19999"),
+            ("anthropic-ratelimit-input-tokens-limit", "10000000"),
+            ("anthropic-ratelimit-input-tokens-remaining", "9965000"),
+            ("anthropic-ratelimit-tokens-limit", "12000000"),
+        ]))
+        .expect("an api-key response");
+
+        match limits {
+            AnthropicLimits::ApiKey {
+                requests_limit,
+                input_tokens_remaining,
+                ..
+            } => {
+                assert_eq!(requests_limit, Some(20000));
+                assert_eq!(input_tokens_remaining, Some(9_965_000));
+            }
+            other => panic!("expected the api-key shape, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_two_shapes_are_disjoint_so_either_identifies_the_billing_path() {
+        let sub = anthropic_limits_from(&headers_of(&[(
+            "anthropic-ratelimit-unified-5h-utilization",
+            "0.5",
+        )]));
+        assert!(matches!(sub, Some(AnthropicLimits::Subscription { .. })));
+
+        let key =
+            anthropic_limits_from(&headers_of(&[("anthropic-ratelimit-requests-limit", "1")]));
+        assert!(matches!(key, Some(AnthropicLimits::ApiKey { .. })));
+    }
+
+    #[test]
+    fn a_response_without_rate_limit_headers_records_nothing() {
+        // Bedrock, for one, reports none of this.
+        assert!(
+            anthropic_limits_from(&headers_of(&[("content-type", "application/json")])).is_none()
+        );
     }
 }

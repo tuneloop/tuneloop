@@ -262,6 +262,8 @@ mod tests {
             request_headers: Default::default(),
             response_headers: Default::default(),
             credential_mode: "provider".into(),
+            cost: Default::default(),
+            anthropic_limits: None,
         }
     }
 

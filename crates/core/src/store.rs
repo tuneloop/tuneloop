@@ -21,6 +21,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "002_api_keys",
         include_str!("../../../migrations/002_api_keys.sql"),
     ),
+    ("003_cost", include_str!("../../../migrations/003_cost.sql")),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -144,6 +145,16 @@ impl Store {
         let response_blob = response_blob.map(BlobRef::as_str);
 
         let ttft = record.ttft_ms.map(|v| v as i64);
+        let cost_absent = record.cost.absent.map(|reason| {
+            serde_json::to_value(reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default()
+        });
+        let limits = record
+            .anthropic_limits
+            .as_ref()
+            .and_then(|l| serde_json::to_value(l).ok());
         let params: [&(dyn ToSql + Sync); 34] = [
             &record.id,
             &received_at,
@@ -183,6 +194,11 @@ impl Store {
 
         let mut all: Vec<&(dyn ToSql + Sync)> = params.to_vec();
         all.push(&document);
+        all.push(&record.cost.usd);
+        all.push(&cost_absent);
+        all.push(&record.cost.table_version);
+        all.push(&record.credential_mode);
+        all.push(&limits);
 
         let written =
             self.client
@@ -297,7 +313,8 @@ insert into requests (
     cache_creation_tokens, cache_creation_5m, cache_creation_1h, thinking_tokens,
     harness, session_id, agent_id,
     request_bytes, response_bytes, message_count, tool_count, system_bytes,
-    request_blob, response_blob, record
+    request_blob, response_blob, record,
+    cost_usd, cost_absent, price_table_version, credential_mode, anthropic_limits
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -307,7 +324,8 @@ insert into requests (
     $21, $22, $23, $24,
     $25, $26, $27,
     $28, $29, $30, $31, $32,
-    $33, $34, $35
+    $33, $34, $35,
+    $36, $37, $38, $39, $40
 )
 on conflict (id) do nothing
 ";

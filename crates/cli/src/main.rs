@@ -293,6 +293,13 @@ fn summary_line(r: &CaptureRecord) -> String {
         .map(|ms| format!("ttft {:.1}s", ms as f64 / 1000.0))
         .unwrap_or_else(|| "         ".to_string());
 
+    let money = match (&r.cost.usd, &r.cost.absent) {
+        (Some(usd), _) => format!("${usd:.4}"),
+        // Never a zero: an absent price is a different fact from a free one.
+        (None, Some(reason)) => format!("{:>8}", short_absent(reason)),
+        (None, None) => "        ".to_string(),
+    };
+
     let flag = if r.client_aborted {
         "  ABORTED"
     } else if r.status >= 400 {
@@ -302,7 +309,7 @@ fn summary_line(r: &CaptureRecord) -> String {
     };
 
     format!(
-        "{}  {:<10}  {:<18} {mode}  {:<34} {ttft}  {:.1}s  {}{flag}",
+        "{}  {:<10}  {:<18} {mode}  {:<34} {ttft}  {:.1}s  {money:>9}  {}{flag}",
         clock(r.received_at_ms),
         short_id(&r.id),
         model,
@@ -432,6 +439,16 @@ fn show(
         }
     );
 
+    println!("── cost ────────────────────────────────────────────");
+    match (&r.cost.usd, &r.cost.absent) {
+        (Some(usd), _) => println!("  ${usd:.6}   (rates {})", r.cost.table_version),
+        (None, Some(reason)) => println!("  no figure: {}", explain_absent(reason)),
+        (None, None) => println!("  no figure"),
+    }
+    if let Some(limits) = &r.anthropic_limits {
+        print_limits(limits);
+    }
+
     println!("── usage ───────────────────────────────────────────");
     if matches!(r.usage.source, tuneloop_core::UsageSource::Absent) {
         println!("  not reported by the upstream");
@@ -454,6 +471,71 @@ fn show(
     println!();
     println!("  --request / --response / --raw for the bodies, --headers for headers");
     Ok(())
+}
+
+fn explain_absent(reason: &tuneloop_core::pricing::CostAbsent) -> &'static str {
+    use tuneloop_core::pricing::CostAbsent::*;
+    match reason {
+        ClientCredential => {
+            "the caller's own credential paid. A subscription bills against \
+                             rolling quota, so there is no per-token price"
+        }
+        UnknownModel => {
+            "no entry in the price table for this model. Add it rather than \
+                         reading this as free"
+        }
+        UsageAbsent => "the upstream reported no usage, so there is nothing to price",
+    }
+}
+
+/// Anthropic's rate-limit state. For a subscription this is the unit that
+/// replaces cost, so it is printed where a dollar figure would be.
+fn print_limits(limits: &tuneloop_core::record::AnthropicLimits) {
+    use tuneloop_core::record::AnthropicLimits::*;
+    match limits {
+        Subscription {
+            five_hour_utilization,
+            seven_day_utilization,
+            binding_window,
+            overage_status,
+            ..
+        } => {
+            let pct = |v: &Option<f64>| {
+                v.map(|v| format!("{:.0}%", v * 100.0))
+                    .unwrap_or_else(|| "-".into())
+            };
+            println!(
+                "  quota       5h {} · 7d {}{}{}",
+                pct(five_hour_utilization),
+                pct(seven_day_utilization),
+                binding_window
+                    .as_deref()
+                    .map(|w| format!(" · binding {w}"))
+                    .unwrap_or_default(),
+                overage_status
+                    .as_deref()
+                    .map(|s| format!(" · overage {s}"))
+                    .unwrap_or_default(),
+            );
+        }
+        ApiKey {
+            requests_remaining,
+            requests_limit,
+            tokens_remaining,
+            tokens_limit,
+            ..
+        } => {
+            let of = |r: &Option<u64>, l: &Option<u64>| match (r, l) {
+                (Some(r), Some(l)) => format!("{r}/{l}"),
+                _ => "-".into(),
+            };
+            println!(
+                "  limits      requests {} · tokens {}",
+                of(requests_remaining, requests_limit),
+                of(tokens_remaining, tokens_limit)
+            );
+        }
+    }
 }
 
 fn stats(frames: &[Frame], by: &str) -> Result<()> {
@@ -483,6 +565,8 @@ fn stats(frames: &[Frame], by: &str) -> Result<()> {
         input: u64,
         output: u64,
         cache_read: u64,
+        cost: f64,
+        unpriced: u64,
         aborted: u64,
         errors: u64,
     }
@@ -495,29 +579,36 @@ fn stats(frames: &[Frame], by: &str) -> Result<()> {
         row.input += r.usage.input_tokens;
         row.output += r.usage.output_tokens;
         row.cache_read += r.usage.cache_read_tokens;
+        match r.cost.usd {
+            Some(usd) => row.cost += usd,
+            // Counted, not silently folded into the total as zero.
+            None => row.unpriced += 1,
+        }
         row.aborted += u64::from(r.client_aborted);
         row.errors += u64::from(r.status >= 400);
     }
 
     println!(
-        "{:<28} {:>7} {:>10} {:>10} {:>10} {:>8} {:>7}",
+        "{:<26} {:>6} {:>9} {:>9} {:>9} {:>10} {:>9} {:>7}",
         by.to_uppercase(),
         "COUNT",
         "IN",
         "OUT",
         "CACHE-R",
-        "ABORTED",
+        "COST",
+        "UNPRICED",
         "ERRORS"
     );
     for (name, row) in &rows {
         println!(
-            "{:<28} {:>7} {:>10} {:>10} {:>10} {:>8} {:>7}",
-            truncate(name, 28),
+            "{:<26} {:>6} {:>9} {:>9} {:>9} {:>10} {:>9} {:>7}",
+            truncate(name, 26),
             row.count,
             human(row.input),
             human(row.output),
             human(row.cache_read),
-            row.aborted,
+            format!("${:.2}", row.cost),
+            row.unpriced,
             row.errors
         );
     }
@@ -549,6 +640,17 @@ fn clock(millis: u64) -> String {
 
 /// The tail of an id: enough to name a record to `router show`, short enough
 /// to sit in a column.
+/// A short label for why there is no price. Never blank and never zero: the
+/// reader must be able to tell "no charge" from "we cannot say".
+fn short_absent(reason: &tuneloop_core::pricing::CostAbsent) -> &'static str {
+    use tuneloop_core::pricing::CostAbsent::*;
+    match reason {
+        ClientCredential => "quota",
+        UnknownModel => "no-price",
+        UsageAbsent => "no-usage",
+    }
+}
+
 fn short_id(id: &str) -> &str {
     // Eight characters: the process salt plus the counter. Six showed only the
     // counter, which is identical across runs.

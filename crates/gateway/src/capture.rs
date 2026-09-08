@@ -22,9 +22,10 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::record::{
-    harness_from_user_agent, new_id, redact_headers, summarize_anthropic_sse, CaptureRecord, Shape,
-    Usage,
+    anthropic_limits_from, harness_from_user_agent, new_id, redact_headers,
+    summarize_anthropic_sse, CaptureRecord, Shape, Usage, UsageSource,
 };
 use tuneloop_core::spool::Spool;
 
@@ -194,6 +195,35 @@ async fn run(mut spool: Spool, mut rx: Receiver<Captured>) {
     }
 }
 
+/// Price a finished exchange, and read whatever rate-limit state came back.
+///
+/// Both live here rather than on the request path: this runs in the writer,
+/// long after the client has its answer.
+fn cost_and_limits(
+    in_flight: &InFlight,
+    usage: &Usage,
+    response_headers: &std::collections::BTreeMap<String, String>,
+) -> (
+    tuneloop_core::pricing::Cost,
+    Option<tuneloop_core::record::AnthropicLimits>,
+) {
+    let cost = cost_of(
+        &in_flight.upstream,
+        &in_flight.model_upstream,
+        Tokens {
+            input: usage.input_tokens,
+            output: usage.output_tokens,
+            cache_read: usage.cache_read_tokens,
+            cache_creation_total: usage.cache_creation_tokens,
+            cache_creation_5m: usage.cache_creation_5m,
+            cache_creation_1h: usage.cache_creation_1h,
+        },
+        usage.source == UsageSource::Reported,
+        in_flight.credential_mode == "client",
+    );
+    (cost, anthropic_limits_from(response_headers))
+}
+
 fn build_record(captured: &Captured) -> CaptureRecord {
     let in_flight = &captured.in_flight;
     let request_body = &in_flight.request_body;
@@ -229,6 +259,8 @@ fn build_record(captured: &Captured) -> CaptureRecord {
                 .map(str::to_string),
         )
     };
+
+    let (cost, anthropic_limits) = cost_and_limits(in_flight, &usage, &captured.response_headers);
 
     CaptureRecord {
         id: in_flight.id.clone(),
@@ -267,6 +299,8 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         request_headers: in_flight.request_headers.clone(),
         response_headers: captured.response_headers.clone(),
         credential_mode: in_flight.credential_mode.to_string(),
+        cost,
+        anthropic_limits,
     }
 }
 
@@ -420,6 +454,8 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
 
     let summary = summarize_anthropic_sse(&sse);
     let in_flight = &captured.in_flight;
+    let (cost, anthropic_limits) =
+        cost_and_limits(in_flight, &summary.usage, &captured.response_headers);
 
     CaptureRecord {
         id: in_flight.id.clone(),
@@ -459,6 +495,8 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         request_headers: in_flight.request_headers.clone(),
         response_headers: captured.response_headers.clone(),
         credential_mode: in_flight.credential_mode.to_string(),
+        cost,
+        anthropic_limits,
     }
 }
 
