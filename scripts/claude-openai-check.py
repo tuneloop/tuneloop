@@ -289,6 +289,13 @@ def main():
                                record["inbound_protocol"] == "anthropic_messages",
                                record["inbound_protocol"])]
         failures += [not check("marked as rewritten", record["body_rewritten"] is True)]
+        shape = record["shape"]
+        failures += [not check("shape measured from the client's body, not ours",
+                               shape["message_count"] == 3 and shape["has_images"] is True,
+                               f"msgs {shape['message_count']} images {shape['has_images']}")]
+        failures += [not check("stored request is what the client sent",
+                               record["request_bytes"] == len(json.dumps(CLAUDE_REQUEST)),
+                               f"{record['request_bytes']} bytes")]
         failures += [not check("provider recorded", record["provider_id"] == "openai",
                                record["provider_id"])]
         u = record["usage"]

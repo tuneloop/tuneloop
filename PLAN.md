@@ -507,6 +507,32 @@ The two directions are not symmetric, and the asymmetries are the design:
   would be a guess, so it is dropped. The models this reaches reason by default,
   so nothing is lost but control.
 
+#### What the first reverse session showed (2026-09-08)
+
+Four turns of Claude Code on `gpt-5.6-sol`: 11 translated turns to OpenAI, 21
+subagent turns that Claude Code sent to `claude-haiku-4-5` and 3 security-monitor
+turns on `claude-sonnet-5`, both of which passed straight through to Anthropic.
+**Zero non-200s** — the conversion holds against the real API, and the mixed
+session is the interesting part: one client, two providers, chosen per request
+by the model name with no configuration in between.
+
+It also found two bugs a mock could not.
+
+**The stored request was ours, not the client's.** `in_flight.request_body` was
+set after the conversion, so a translated turn stored the body *we* generated and
+then measured it with the inbound reader — reporting zero messages and no images
+for every one, including a turn that carried an image. The rule now stated in
+`relay()`: **capture whatever we did not generate.** On the way back that is the
+provider's bytes, because the client's view is derived from them; on the way out
+it is the client's, because the provider's view is derived from those.
+
+**One unreadable record hid every record after it.** `SpoolReader::next` returned
+`None` when a record's metadata would not deserialize, which in an iterator means
+end-of-log — so a build reading a log written by an earlier one saw nothing at
+all. The framing is self-describing, so an unparseable record is now skipped and
+counted (`SpoolReader::skipped`), and only a magic desync still stops the read,
+where we genuinely cannot know where the next frame begins.
+
 ### M2b notes — Codex onto non-OpenAI models
 
 Two decisions, taken 2026-09-08:

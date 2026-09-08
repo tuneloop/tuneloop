@@ -134,9 +134,19 @@ pub struct SpoolReader {
     /// than starting mid-frame.
     offset: u64,
     pending: u64,
+    skipped: u64,
 }
 
 impl SpoolReader {
+    /// Records skipped because their metadata did not deserialize.
+    ///
+    /// Non-zero means this build is reading a log written by a different one.
+    /// Surfaced rather than swallowed: silently returning fewer records than
+    /// the file holds is how a capture bug hides.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         Self::open_at(path, 0)
     }
@@ -151,6 +161,7 @@ impl SpoolReader {
             reader: BufReader::new(file),
             offset,
             pending: 0,
+            skipped: 0,
         })
     }
 
@@ -204,13 +215,30 @@ impl Iterator for SpoolReader {
             return None;
         }
 
-        let record: CaptureRecord = serde_json::from_slice(&meta).ok()?;
-        self.offset += self.pending;
-        Some(Frame {
-            record,
-            request_body: Bytes::from(request_body),
-            response_body: Bytes::from(response_body),
-        })
+        // A record whose metadata will not deserialize is skipped, not fatal.
+        //
+        // The framing is self-describing -- magic plus three lengths -- so we
+        // know exactly where the next record starts even when this one's JSON
+        // is a shape this build no longer understands. Stopping here would
+        // conflate "this record is unreadable" with "the log ends here", and
+        // hide every record after it. That is the opposite of what a durable
+        // append-only log is for. A magic desync is different and still stops
+        // the read: there, we genuinely do not know where the next frame is.
+        match serde_json::from_slice::<CaptureRecord>(&meta) {
+            Ok(record) => {
+                self.offset += self.pending;
+                Some(Frame {
+                    record,
+                    request_body: Bytes::from(request_body),
+                    response_body: Bytes::from(response_body),
+                })
+            }
+            Err(_) => {
+                self.offset += self.pending;
+                self.skipped += 1;
+                self.next()
+            }
+        }
     }
 }
 
@@ -376,6 +404,45 @@ mod tests {
             .append(&record("day2", 1_760_000_000_000 + 86_400_000), b"{}", b"b")
             .unwrap();
         assert_eq!(spool.files().unwrap().len(), 2, "retention wants day files");
+    }
+
+    #[test]
+    fn an_unreadable_record_does_not_hide_the_ones_after_it() {
+        // A log written by a build with a different record shape. One record
+        // this build cannot deserialize must cost that record, not the rest of
+        // the file -- the framing says exactly where the next one starts.
+        let dir = temp_dir("skip-unreadable");
+        let mut spool = Spool::open(&dir).unwrap();
+        spool.append(&record("a", 1), b"req-a", b"resp-a").unwrap();
+
+        // Hand-write a frame whose metadata is valid JSON but not a record.
+        let path = spool.files().unwrap()[0].clone();
+        let meta = br#"{"id":"legacy","upstream":"anthropic"}"#;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(MAGIC);
+        frame.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&3u32.to_le_bytes());
+        frame.extend_from_slice(&4u32.to_le_bytes());
+        frame.extend_from_slice(meta);
+        frame.extend_from_slice(b"req");
+        frame.extend_from_slice(b"resp");
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(&frame).unwrap();
+        }
+
+        let mut spool = Spool::open(&dir).unwrap();
+        spool.append(&record("c", 3), b"req-c", b"resp-c").unwrap();
+
+        let mut reader = SpoolReader::open(&path).unwrap();
+        let ids: Vec<String> = reader.by_ref().map(|f| f.record.id).collect();
+        assert_eq!(
+            ids,
+            vec!["a".to_string(), "c".to_string()],
+            "the record after the unreadable one must still arrive"
+        );
+        assert_eq!(reader.skipped(), 1, "and the skip must be visible");
     }
 
     #[test]

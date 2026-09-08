@@ -293,6 +293,17 @@ async fn relay(
     body: Bytes,
 ) -> Response {
     let started = Instant::now();
+    // The client's own bytes, before any conversion. What we store, and what
+    // `Shape` is measured from.
+    //
+    // The rule is: capture whatever we did not generate. On the way back that
+    // means the provider's bytes, because the client's view is derived from
+    // them; on the way out it means the client's, because the provider's view
+    // is derived from *these*. Storing a body we wrote would record our own
+    // output as if it were evidence -- and measuring it with the inbound
+    // reader, as this did, silently reported zero messages and no images for
+    // every translated turn.
+    let client_body = body.clone();
     // The whole path *and query* the client sent, not a route constant: a
     // dropped query string is invisible until an upstream behaves oddly.
     let path_and_query = inbound_uri
@@ -386,7 +397,7 @@ async fn relay(
     in_flight.model_upstream = resolved.upstream_model.clone();
     in_flight.upstream_url = uri.to_string();
     // A refcount bump, not a copy: the recorder and the upstream share bytes.
-    in_flight.request_body = body.clone();
+    in_flight.request_body = client_body;
 
     let mut headers = upstream_headers(&inbound_headers, plan, resolved.wire);
     if bedrock {
