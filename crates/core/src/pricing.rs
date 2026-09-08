@@ -256,9 +256,11 @@ mod tests {
 
     #[test]
     fn a_longer_key_wins_so_a_variant_is_not_priced_as_its_prefix() {
-        let codex = price_for("openai", "gpt-5.2-codex-something").unwrap();
-        assert_eq!(codex, price_for("openai", "gpt-5.2-codex").unwrap());
-        assert_ne!(codex, price_for("openai", "gpt-5.2").unwrap());
+        // `gpt-5.2-pro` costs twelve times what `gpt-5.2` does, so falling back
+        // to the shorter prefix would understate a pro turn by that much.
+        let pro = price_for("openai", "gpt-5.2-pro-something").unwrap();
+        assert_eq!(pro, price_for("openai", "gpt-5.2-pro").unwrap());
+        assert_ne!(pro, price_for("openai", "gpt-5.2").unwrap());
     }
 
     #[test]

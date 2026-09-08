@@ -10,10 +10,13 @@
 //! * **Token counts overlap.** OpenAI reports `input_tokens` *inclusive* of the
 //!   cached prefix and names the cached subset separately; Anthropic reports the
 //!   two disjoint. Every count here is made disjoint on the way in, because our
-//!   price table charges input and cache-read as separate line items.
-//! * **There is no cache write.** OpenAI's prompt caching is automatic, with no
-//!   opt-in and no write premium, so `cache_creation_*` is structurally zero on
-//!   this path rather than merely unobserved. The 5m/1h split is Anthropic's.
+//!   price table charges input, cache-read and cache-write as separate line
+//!   items, and leaving them overlapping bills the same token twice.
+//! * **Cache writes exist, but carry no TTL.** OpenAI's current flagship models
+//!   price a cache write at 1.25x input; older ones publish no write price at
+//!   all, so a write there costs the ordinary input rate. Either way there is
+//!   one rate and nothing to split it by — the 5m/1h split is Anthropic's, and
+//!   the whole count sits in the 5m bucket here.
 
 use serde_json::Value;
 
@@ -319,19 +322,50 @@ pub fn usage_from_chat_json(body: &[u8]) -> Usage {
         .unwrap_or_default()
 }
 
+/// Candidate spellings for the cache-write count.
+///
+/// OpenAI prices cache writes on its current flagship models, so a count must
+/// be reported somewhere, but the field name is **not verified against a real
+/// response** — these are the plausible mirrors of `cached_tokens`. The raw
+/// response bytes are stored, so the first turn that actually writes to cache
+/// settles this; until then a name we do not recognise reads as zero, which
+/// under-bills rather than inventing a number.
+const CACHE_WRITE_KEYS: &[&str] = &["cache_write_tokens", "cache_creation_tokens"];
+
+/// Cache-write tokens from a `*_tokens_details` object, if it reports any.
+fn cache_write_from(usage: &Value, details: &str) -> u64 {
+    CACHE_WRITE_KEYS
+        .iter()
+        .map(|key| counter(usage, &[details, key]))
+        .find(|count| *count > 0)
+        .unwrap_or(0)
+}
+
 /// `{input_tokens, output_tokens, input_tokens_details{cached_tokens},
 /// output_tokens_details{reasoning_tokens}}` -> our disjoint `Usage`.
+///
+/// `input_tokens` is the total: `cached_tokens` is documented as a subset of
+/// it, so both it and any cache-write count are subtracted to leave the
+/// genuinely-new tokens. Our price table charges the three as separate line
+/// items, so leaving them overlapping would bill the same token twice.
+///
+/// That a cache write is likewise a subset is an inference from the documented
+/// treatment of `cached_tokens`, not something observed. See CACHE_WRITE_KEYS.
 fn usage_from_responses_object(usage: &Value) -> Option<Usage> {
     let cached = counter(usage, &["input_tokens_details", "cached_tokens"]);
+    let written = cache_write_from(usage, "input_tokens_details");
     Some(Usage {
         source: UsageSource::Reported,
-        input_tokens: number(usage, "input_tokens").saturating_sub(cached),
+        input_tokens: number(usage, "input_tokens")
+            .saturating_sub(cached)
+            .saturating_sub(written),
         output_tokens: number(usage, "output_tokens"),
         cache_read_tokens: cached,
-        // Automatic caching: nothing is ever written on purpose, so there is no
-        // creation count and no TTL to split it by.
-        cache_creation_tokens: 0,
-        cache_creation_5m: 0,
+        // One published cache-write rate and no TTL to split it by, so the
+        // whole count sits in the total and the 5m bucket the price table reads
+        // for an unattributed remainder. The 5m/1h split is Anthropic's.
+        cache_creation_tokens: written,
+        cache_creation_5m: written,
         cache_creation_1h: 0,
         thinking_tokens: counter(usage, &["output_tokens_details", "reasoning_tokens"]),
     })
@@ -340,13 +374,16 @@ fn usage_from_responses_object(usage: &Value) -> Option<Usage> {
 /// The chat-completions spelling of the same thing.
 fn usage_from_chat_object(usage: &Value) -> Option<Usage> {
     let cached = counter(usage, &["prompt_tokens_details", "cached_tokens"]);
+    let written = cache_write_from(usage, "prompt_tokens_details");
     Some(Usage {
         source: UsageSource::Reported,
-        input_tokens: number(usage, "prompt_tokens").saturating_sub(cached),
+        input_tokens: number(usage, "prompt_tokens")
+            .saturating_sub(cached)
+            .saturating_sub(written),
         output_tokens: number(usage, "completion_tokens"),
         cache_read_tokens: cached,
-        cache_creation_tokens: 0,
-        cache_creation_5m: 0,
+        cache_creation_tokens: written,
+        cache_creation_5m: written,
         cache_creation_1h: 0,
         thinking_tokens: counter(usage, &["completion_tokens_details", "reasoning_tokens"]),
     })
@@ -399,7 +436,7 @@ mod tests {
         assert_eq!(usage.thinking_tokens, 30);
         assert_eq!(
             usage.cache_creation_tokens, 0,
-            "openai has no cache write to charge for"
+            "this response reported no cache write"
         );
         assert_eq!(usage.source, UsageSource::Reported);
     }
@@ -414,6 +451,41 @@ mod tests {
         assert_eq!(usage.cache_read_tokens, 384);
         assert_eq!(usage.output_tokens, 20);
         assert_eq!(usage.thinking_tokens, 12);
+    }
+
+    #[test]
+    fn a_reported_cache_write_is_carved_out_of_input() {
+        // The flagship models price a write at 1.25x input, so it cannot be
+        // left folded into `input_tokens`: 2000 total, 1200 read from cache,
+        // 300 written, leaves 500 genuinely-new tokens.
+        let usage = usage_from_responses_json(
+            br#"{"usage":{"input_tokens":2000,
+                 "input_tokens_details":{"cached_tokens":1200,"cache_write_tokens":300},
+                 "output_tokens":10}}"#,
+        );
+        assert_eq!(usage.input_tokens, 500);
+        assert_eq!(usage.cache_read_tokens, 1200);
+        assert_eq!(usage.cache_creation_tokens, 300);
+        assert_eq!(
+            usage.cache_creation_5m, 300,
+            "one rate, no TTL: the whole count sits in the bucket the price \
+             table reads"
+        );
+        assert_eq!(usage.cache_creation_1h, 0, "the 1h bucket is Anthropic's");
+    }
+
+    #[test]
+    fn an_unrecognised_cache_write_name_reads_as_zero() {
+        // The field name is not verified against a real response. A name we do
+        // not know must under-bill rather than invent a number, and the raw
+        // bytes are stored so it stays recoverable.
+        let usage = usage_from_responses_json(
+            br#"{"usage":{"input_tokens":100,
+                 "input_tokens_details":{"cached_tokens":0,"some_future_name":40},
+                 "output_tokens":1}}"#,
+        );
+        assert_eq!(usage.cache_creation_tokens, 0);
+        assert_eq!(usage.input_tokens, 100);
     }
 
     #[test]

@@ -751,8 +751,17 @@ mod tests {
         // makes the first record of every run look identical.
         let tail = |id: &String| id[id.len() - 6..].to_string();
         let ids: Vec<String> = (0..4).map(|_| new_id()).collect();
-        let salt_part: String = tail(&ids[0]).chars().take(2).collect();
-        assert_ne!(salt_part, "00", "the tail must carry process entropy");
+
+        // The salt is per process, so it is the same in every id of a run and
+        // is what separates two gateways started at the same millisecond.
+        //
+        // Its *value* is not assertable here: it is `(pid ^ nanos) & 0xffff`,
+        // so any given byte is legitimately zero about once in 256 runs, and a
+        // test that rejected that would be flaky rather than stronger.
+        let salt_part = |id: &String| tail(id).chars().take(2).collect::<String>();
+        let salts: std::collections::HashSet<String> = ids.iter().map(salt_part).collect();
+        assert_eq!(salts.len(), 1, "the salt must be stable within a run");
+
         let tails: std::collections::HashSet<String> = ids.iter().map(tail).collect();
         assert_eq!(tails.len(), ids.len(), "short ids collided within a run");
     }
