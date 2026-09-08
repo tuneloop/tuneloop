@@ -1,0 +1,1114 @@
+//! Converting between an inbound protocol and one an upstream speaks.
+//!
+//! One conversion exists: OpenAI's Responses API in, Anthropic Messages out —
+//! which is Codex talking to a Claude model. It is written as a direct adapter
+//! rather than through a neutral intermediate representation. LiteLLM routes
+//! Responses through chat-completions on the way to Anthropic, which is what
+//! lets one bridge serve every provider they support; we serve coding agents
+//! only, so that generality is not ours to want, and each hop is somewhere
+//! fidelity leaks.
+//!
+//! **This path is not passthrough**, and the guarantees in `app.rs` about byte
+//! relay do not hold here. The body is rebuilt, so it is parsed on the request
+//! path — the one place in the gateway that happens, and unavoidable, since we
+//! cannot emit Anthropic Messages without reading what came in.
+//!
+//! What does not survive the conversion, stated rather than discovered:
+//!
+//! * **Codex's `exec` grammar.** Its primary tool is `type: "custom"` carrying
+//!   a Lark grammar that constrains the model's freeform output to parseable
+//!   JavaScript. Anthropic has no grammar-constrained tool, so `exec` becomes an
+//!   ordinary schema tool taking a code string. The 13KB of semantics in its
+//!   description survives verbatim — including the prose documentation of every
+//!   nested tool — and only the 249-character syntactic constraint is lost. A
+//!   model that emits unparseable JavaScript gets a tool error and retries,
+//!   which is a cost the agent already knows how to absorb.
+//! * **Foreign reasoning.** OpenAI's `encrypted_content` is decryptable only by
+//!   OpenAI, and is in fact bound to the originating organization's key. It is
+//!   dropped rather than forwarded as bytes Anthropic would reject.
+
+use serde_json::{json, Map, Value};
+
+use crate::config::Protocol;
+
+/// A conversion between the protocol a client speaks and the one an upstream
+/// serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Translation {
+    pub from: Protocol,
+    pub to: Protocol,
+}
+
+impl Translation {
+    pub fn new(from: Protocol, to: Protocol) -> Self {
+        Self { from, to }
+    }
+}
+
+/// Whether this build can convert `from` into `to`.
+///
+/// Deliberately a function rather than configuration. A provider should not
+/// have to declare itself translatable — it does not know what conversions
+/// exist — and a config list would drift from the code that implements them.
+pub fn adapter_exists(from: Protocol, to: Protocol) -> bool {
+    matches!((from, to), (Protocol::Openai, Protocol::Anthropic))
+}
+
+/// Anthropic requires `max_tokens`; the Responses API has no equivalent field
+/// and Codex sends none. Generous enough not to truncate a real coding turn.
+const DEFAULT_MAX_TOKENS: u64 = 32000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TranslateError {
+    #[error("request body is not a JSON object")]
+    NotAnObject,
+    #[error("no conversion from {from} to {to}")]
+    Unsupported { from: Protocol, to: Protocol },
+}
+
+/// What a conversion changed, for the record rather than for the client.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Translated {
+    pub body: Vec<u8>,
+    /// Whether the client asked for a stream.
+    pub stream: bool,
+    /// Things the upstream will not be told about, named so a capability going
+    /// missing shows up in a query rather than nowhere.
+    pub dropped: Vec<String>,
+}
+
+/// Convert a Responses request into an Anthropic Messages request.
+pub fn responses_to_anthropic(
+    body: &[u8],
+    upstream_model: &str,
+) -> Result<Translated, TranslateError> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| TranslateError::NotAnObject)?;
+    let Some(request) = value.as_object() else {
+        return Err(TranslateError::NotAnObject);
+    };
+
+    let mut dropped = Vec::new();
+    let mut system: Vec<Value> = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
+    let mut tools: Vec<Value> = Vec::new();
+
+    // `instructions` is the shape's dedicated system field. Codex sends none
+    // and uses developer-role items instead, so both feed the same place.
+    if let Some(text) = request.get("instructions").and_then(Value::as_str) {
+        system.push(json!({"type": "text", "text": text}));
+    }
+
+    let items = match request.get("input") {
+        // A bare string is a single user turn.
+        Some(Value::String(text)) => vec![json!({"role": "user", "content": text})],
+        Some(Value::Array(list)) => list.clone(),
+        _ => Vec::new(),
+    };
+
+    let mut pending: Vec<Value> = Vec::new();
+    let mut pending_role = "user";
+
+    for item in &items {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("message");
+        let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+
+        match kind {
+            "additional_tools" => {
+                collect_tools(item.get("tools"), &mut tools, &mut dropped);
+            }
+            // Reasoning we did not write. See the module docs.
+            "reasoning" => {
+                if !dropped.iter().any(|d| d == "reasoning.encrypted_content") {
+                    dropped.push("reasoning.encrypted_content".to_string());
+                }
+            }
+            "custom_tool_call" | "function_call" => {
+                flush(&mut messages, &mut pending, &mut pending_role, "assistant");
+                pending.push(tool_use_block(item, kind));
+            }
+            "custom_tool_call_output" | "function_call_output" => {
+                flush(&mut messages, &mut pending, &mut pending_role, "user");
+                pending.push(tool_result_block(item));
+            }
+            _ if role == "system" || role == "developer" => {
+                for block in text_blocks(item.get("content")) {
+                    system.push(block);
+                }
+            }
+            _ => {
+                let target = if role == "assistant" {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                flush(&mut messages, &mut pending, &mut pending_role, target);
+                for block in content_blocks(item.get("content")) {
+                    pending.push(block);
+                }
+            }
+        }
+    }
+    flush(&mut messages, &mut pending, &mut pending_role, "");
+
+    let mut out = Map::new();
+    out.insert("model".into(), json!(upstream_model));
+    out.insert(
+        "max_tokens".into(),
+        request
+            .get("max_output_tokens")
+            .and_then(Value::as_u64)
+            .map(Value::from)
+            .unwrap_or_else(|| json!(DEFAULT_MAX_TOKENS)),
+    );
+    if !system.is_empty() {
+        out.insert("system".into(), Value::Array(system));
+    }
+    out.insert("messages".into(), Value::Array(messages));
+    if !tools.is_empty() {
+        out.insert("tools".into(), Value::Array(tools));
+    }
+
+    let stream = request
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.insert("stream".into(), json!(stream));
+
+    if let Some(temp) = request.get("temperature") {
+        out.insert("temperature".into(), temp.clone());
+    }
+
+    // Fields with no Anthropic equivalent. Named so a capability going missing
+    // is queryable rather than invisible.
+    for field in [
+        "store",
+        "previous_response_id",
+        "include",
+        "prompt_cache_key",
+        "parallel_tool_calls",
+        "text",
+        "reasoning",
+        "tool_choice",
+        "client_metadata",
+    ] {
+        if request.contains_key(field) {
+            dropped.push(field.to_string());
+        }
+    }
+
+    Ok(Translated {
+        body: serde_json::to_vec(&Value::Object(out)).unwrap_or_default(),
+        stream,
+        dropped,
+    })
+}
+
+/// Close the run of blocks accumulated for one role and start the next.
+///
+/// Anthropic wants one message per role turn with its blocks inside, where the
+/// Responses shape emits a flat item stream. Consecutive items of the same role
+/// therefore merge rather than becoming separate messages.
+fn flush<'a>(
+    messages: &mut Vec<Value>,
+    pending: &mut Vec<Value>,
+    current: &mut &'a str,
+    next: &'a str,
+) {
+    if *current != next && !pending.is_empty() {
+        messages.push(json!({"role": *current, "content": std::mem::take(pending)}));
+    }
+    if !next.is_empty() {
+        *current = next;
+    }
+}
+
+/// A tool call, as an Anthropic `tool_use` block.
+///
+/// A custom tool's input is freeform text rather than JSON arguments, so it is
+/// wrapped in the one-field object the translated tool schema declares.
+fn tool_use_block(item: &Value, kind: &str) -> Value {
+    let id = item
+        .get("call_id")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+    let raw = item
+        .get("input")
+        .or_else(|| item.get("arguments"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let input = if kind == "function_call" {
+        // Function arguments are a JSON string; a body we cannot parse becomes
+        // an empty object rather than failing the whole turn.
+        serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+    } else {
+        json!({ "code": raw })
+    };
+
+    json!({"type": "tool_use", "id": id, "name": name, "input": input})
+}
+
+/// A tool result, as an Anthropic `tool_result` block.
+fn tool_result_block(item: &Value) -> Value {
+    let id = item
+        .get("call_id")
+        .or_else(|| item.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let output = match item.get("output") {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    json!({"type": "tool_result", "tool_use_id": id, "content": output})
+}
+
+/// Content blocks in Anthropic's vocabulary, from a Responses item's content.
+fn content_blocks(content: Option<&Value>) -> Vec<Value> {
+    match content {
+        Some(Value::String(text)) => vec![json!({"type": "text", "text": text})],
+        Some(Value::Array(blocks)) => blocks.iter().filter_map(convert_block).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Text-only blocks, for the system prompt, which takes no other kind.
+fn text_blocks(content: Option<&Value>) -> Vec<Value> {
+    content_blocks(content)
+        .into_iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .collect()
+}
+
+fn convert_block(block: &Value) -> Option<Value> {
+    match block.get("type").and_then(Value::as_str) {
+        Some("input_text") | Some("output_text") | Some("text") => Some(json!({
+            "type": "text",
+            "text": block.get("text").and_then(Value::as_str).unwrap_or(""),
+        })),
+        Some("input_image") | Some("image_url") => image_block(block),
+        _ => None,
+    }
+}
+
+/// An image, which both shapes carry as a data URL but describe differently.
+fn image_block(block: &Value) -> Option<Value> {
+    let url = block.get("image_url").and_then(|v| {
+        v.as_str()
+            .map(str::to_string)
+            .or_else(|| v.get("url").and_then(Value::as_str).map(str::to_string))
+    })?;
+    let rest = url.strip_prefix("data:")?;
+    let (media_type, data) = rest.split_once(";base64,")?;
+    Some(json!({
+        "type": "image",
+        "source": {"type": "base64", "media_type": media_type, "data": data},
+    }))
+}
+
+/// Flatten Codex's grouped tool declarations into Anthropic's flat array.
+fn collect_tools(tools: Option<&Value>, out: &mut Vec<Value>, dropped: &mut Vec<String>) {
+    let Some(groups) = tools.and_then(Value::as_array) else {
+        return;
+    };
+    for group in groups {
+        match group.get("tools").and_then(Value::as_array) {
+            Some(nested) => {
+                for tool in nested {
+                    if let Some(converted) = convert_tool(tool, dropped) {
+                        out.push(converted);
+                    }
+                }
+            }
+            // A group naming no nested tools is itself the tool.
+            None => {
+                if let Some(converted) = convert_tool(group, dropped) {
+                    out.push(converted);
+                }
+            }
+        }
+    }
+}
+
+fn convert_tool(tool: &Value, dropped: &mut Vec<String>) -> Option<Value> {
+    let name = tool.get("name").and_then(Value::as_str)?;
+    let description = tool
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let schema = match tool.get("type").and_then(Value::as_str) {
+        // A custom tool takes freeform text under a grammar Anthropic cannot
+        // express. The grammar is what is lost; the description, which carries
+        // every nested tool's documentation, is not.
+        Some("custom") => {
+            if tool.get("format").is_some() {
+                dropped.push(format!("tools.{name}.format"));
+            }
+            json!({
+                "type": "object",
+                "properties": {"code": {"type": "string", "description":
+                    "The tool input, exactly as this tool's description specifies."}},
+                "required": ["code"],
+            })
+        }
+        _ => tool
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+    };
+
+    Some(json!({
+        "name": name,
+        "description": description,
+        "input_schema": schema,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// The response direction: Anthropic SSE back into Responses SSE.
+// ---------------------------------------------------------------------------
+
+/// Rebuilds a Responses event stream from an Anthropic one, statefully.
+///
+/// Two things are worth knowing about the conversion:
+///
+/// * **Tool input cannot stream.** Anthropic sends a tool call's arguments as
+///   partial JSON (`input_json_delta`), and the string Codex wants is one field
+///   inside it — which cannot be unwrapped until the JSON closes. So the input
+///   is buffered and emitted whole at the end of the block. Codex renders a
+///   command once it is complete anyway; what is lost is the typewriter effect,
+///   not the content.
+/// * **Extended thinking is not requested on this path**, because the
+///   `reasoning` field is dropped on the way out. Anthropic therefore returns no
+///   thinking blocks, and there is nothing to carry back. If that changes, the
+///   blocks would need wrapping so Codex can replay them — see the notes on
+///   `encrypted_content` in `docs/litellm-notes.md`.
+pub struct ResponsesEncoder {
+    response_id: String,
+    model: String,
+    created_at: u64,
+    sequence: u64,
+    output_index: u32,
+    open: Option<OpenItem>,
+    usage: Value,
+    stop_reason: Option<String>,
+    started: bool,
+    finished: bool,
+}
+
+enum OpenItem {
+    Text {
+        item_id: String,
+        text: String,
+    },
+    Tool {
+        item_id: String,
+        call_id: String,
+        name: String,
+        json: String,
+    },
+    /// A block shape we do not emit — thinking, or anything added later.
+    Ignored,
+}
+
+impl ResponsesEncoder {
+    pub fn new(model: &str, response_id: String, created_at: u64) -> Self {
+        Self {
+            response_id,
+            model: model.to_string(),
+            created_at,
+            sequence: 0,
+            output_index: 0,
+            open: None,
+            usage: json!({}),
+            stop_reason: None,
+            started: false,
+            finished: false,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    /// The `response` object every lifecycle event carries.
+    fn envelope(&self, status: &str) -> Value {
+        let mut response = json!({
+            "id": self.response_id,
+            "object": "response",
+            "created_at": self.created_at,
+            "status": status,
+            "model": self.model,
+            "output": [],
+            "error": null,
+            "incomplete_details": null,
+        });
+        if status == "completed" || status == "incomplete" {
+            response["usage"] = self.usage.clone();
+        }
+        response
+    }
+
+    fn frame(&mut self, kind: &str, mut body: Value) -> Vec<u8> {
+        let seq = self.next_seq();
+        body["type"] = json!(kind);
+        body["sequence_number"] = json!(seq);
+        format!(
+            "event: {kind}\ndata: {}\n\n",
+            serde_json::to_string(&body).unwrap_or_else(|_| "{}".into())
+        )
+        .into_bytes()
+    }
+
+    /// Feed one decoded Anthropic SSE event; get the Responses frames it
+    /// produces. An event we do not map produces nothing rather than an error —
+    /// the raw Anthropic bytes are what capture stores, so nothing is lost.
+    pub fn push(&mut self, event: &Value) -> Vec<u8> {
+        let mut out = Vec::new();
+        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+            "message_start" => {
+                if !self.started {
+                    self.started = true;
+                    if let Some(usage) = event.pointer("/message/usage") {
+                        self.absorb_usage(usage);
+                    }
+                    let created = self.envelope("in_progress");
+                    out.extend(
+                        self.frame("response.created", json!({"response": created.clone()})),
+                    );
+                    out.extend(self.frame("response.in_progress", json!({"response": created})));
+                }
+            }
+            "content_block_start" => out.extend(self.open_block(event)),
+            "content_block_delta" => out.extend(self.delta(event)),
+            "content_block_stop" => out.extend(self.close_block()),
+            "message_delta" => {
+                if let Some(usage) = event.get("usage") {
+                    self.absorb_usage(usage);
+                }
+                if let Some(reason) = event.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.stop_reason = Some(reason.to_string());
+                }
+            }
+            "message_stop" => out.extend(self.finish()),
+            _ => {}
+        }
+        out
+    }
+
+    fn open_block(&mut self, event: &Value) -> Vec<u8> {
+        let block = event.get("content_block").cloned().unwrap_or_default();
+        let index = self.output_index;
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let item_id = format!("msg_{}_{index}", self.response_id);
+                self.open = Some(OpenItem::Text {
+                    item_id: item_id.clone(),
+                    text: String::new(),
+                });
+                let mut out = self.frame(
+                    "response.output_item.added",
+                    json!({"output_index": index, "item": {
+                        "id": item_id, "type": "message", "status": "in_progress",
+                        "role": "assistant", "content": []}}),
+                );
+                out.extend(self.frame(
+                    "response.content_part.added",
+                    json!({"output_index": index, "item_id": item_id, "content_index": 0,
+                           "part": {"type": "output_text", "text": "", "annotations": []}}),
+                ));
+                out
+            }
+            Some("tool_use") => {
+                let call_id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let item_id = format!("ctc_{call_id}");
+                self.open = Some(OpenItem::Tool {
+                    item_id: item_id.clone(),
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    json: String::new(),
+                });
+                self.frame(
+                    "response.output_item.added",
+                    json!({"output_index": index, "item": {
+                        "id": item_id, "type": "custom_tool_call", "status": "in_progress",
+                        "call_id": call_id, "name": name, "input": ""}}),
+                )
+            }
+            _ => {
+                self.open = Some(OpenItem::Ignored);
+                Vec::new()
+            }
+        }
+    }
+
+    fn delta(&mut self, event: &Value) -> Vec<u8> {
+        let index = self.output_index;
+        let delta = event.get("delta").cloned().unwrap_or_default();
+        match self.open.as_mut() {
+            Some(OpenItem::Text { item_id, text }) => {
+                let Some(chunk) = delta.get("text").and_then(Value::as_str) else {
+                    return Vec::new();
+                };
+                text.push_str(chunk);
+                let item_id = item_id.clone();
+                let chunk = chunk.to_string();
+                self.frame(
+                    "response.output_text.delta",
+                    json!({"output_index": index, "item_id": item_id,
+                           "content_index": 0, "delta": chunk}),
+                )
+            }
+            Some(OpenItem::Tool { json: buffer, .. }) => {
+                // Buffered, not forwarded: the string Codex wants is a field
+                // inside JSON that is not valid until the block closes.
+                if let Some(chunk) = delta.get("partial_json").and_then(Value::as_str) {
+                    buffer.push_str(chunk);
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn close_block(&mut self) -> Vec<u8> {
+        let index = self.output_index;
+        let Some(open) = self.open.take() else {
+            return Vec::new();
+        };
+        self.output_index += 1;
+
+        match open {
+            OpenItem::Text { item_id, text } => {
+                let mut out = self.frame(
+                    "response.output_text.done",
+                    json!({"output_index": index, "item_id": item_id, "content_index": 0,
+                           "text": text}),
+                );
+                out.extend(self.frame(
+                    "response.content_part.done",
+                    json!({"output_index": index, "item_id": item_id, "content_index": 0,
+                           "part": {"type": "output_text", "text": text, "annotations": []}}),
+                ));
+                out.extend(self.frame(
+                    "response.output_item.done",
+                    json!({"output_index": index, "item": {
+                        "id": item_id, "type": "message", "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": text, "annotations": []}]}}),
+                ));
+                out
+            }
+            OpenItem::Tool {
+                item_id,
+                call_id,
+                name,
+                json: buffer,
+            } => {
+                // Unwrap the one-field object the request-side conversion
+                // declared. A model that ignored the schema still gets its
+                // output through, as the raw JSON, rather than an empty call.
+                let input = serde_json::from_str::<Value>(&buffer)
+                    .ok()
+                    .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or(buffer);
+
+                let mut out = self.frame(
+                    "response.custom_tool_call_input.delta",
+                    json!({"output_index": index, "item_id": item_id, "delta": input}),
+                );
+                out.extend(self.frame(
+                    "response.custom_tool_call_input.done",
+                    json!({"output_index": index, "item_id": item_id, "input": input}),
+                ));
+                out.extend(self.frame(
+                    "response.output_item.done",
+                    json!({"output_index": index, "item": {
+                        "id": item_id, "type": "custom_tool_call", "status": "completed",
+                        "call_id": call_id, "name": name, "input": input}}),
+                ));
+                out
+            }
+            OpenItem::Ignored => Vec::new(),
+        }
+    }
+
+    /// Emit the terminal event. Idempotent, so a stream that ends twice — or
+    /// one flushed at end-of-body after `message_stop` already arrived — does
+    /// not tell the client the turn finished twice.
+    pub fn finish(&mut self) -> Vec<u8> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        // Anthropic's `max_tokens` stop is the Responses `incomplete` status;
+        // everything else that reached a stop reason completed.
+        let status = match self.stop_reason.as_deref() {
+            Some("max_tokens") => "incomplete",
+            _ => "completed",
+        };
+        let response = self.envelope(status);
+        let kind = if status == "incomplete" {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        let mut out = self.frame(kind, json!({"response": response}));
+        out.extend_from_slice(b"data: [DONE]\n\n");
+        out
+    }
+
+    /// Anthropic reports its token counts disjoint; the Responses shape reports
+    /// `input_tokens` inclusive of what was cached and written. This is the
+    /// inverse of what `openai::usage_from_responses_object` undoes on capture,
+    /// and getting it backwards would show a Codex user a number that does not
+    /// match their bill.
+    fn absorb_usage(&mut self, usage: &Value) {
+        let n = |key: &str| usage.get(key).and_then(Value::as_u64);
+        let read = n("cache_read_input_tokens").unwrap_or(0);
+        let written = n("cache_creation_input_tokens").unwrap_or(0);
+
+        if let Some(input) = n("input_tokens") {
+            self.usage["input_tokens"] = json!(input + read + written);
+            self.usage["input_tokens_details"] =
+                json!({"cached_tokens": read, "cache_write_tokens": written});
+        }
+        if let Some(output) = n("output_tokens") {
+            self.usage["output_tokens"] = json!(output);
+            self.usage["output_tokens_details"] = json!({"reasoning_tokens": 0});
+        }
+        let total = self
+            .usage
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            + self
+                .usage
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+        self.usage["total_tokens"] = json!(total);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn translate(body: &str) -> Translated {
+        responses_to_anthropic(body.as_bytes(), "claude-haiku-4-5").unwrap()
+    }
+
+    fn parse(t: &Translated) -> Value {
+        serde_json::from_slice(&t.body).unwrap()
+    }
+
+    #[test]
+    fn only_the_one_conversion_exists() {
+        assert!(adapter_exists(Protocol::Openai, Protocol::Anthropic));
+        assert!(!adapter_exists(Protocol::Anthropic, Protocol::Openai));
+        assert!(!adapter_exists(Protocol::Openai, Protocol::Openai));
+    }
+
+    #[test]
+    fn developer_items_become_the_system_prompt() {
+        // Codex sends no `instructions` at all, so this is where its whole
+        // system prompt lives.
+        let out = parse(&translate(
+            r#"{"input":[
+                {"role":"developer","content":[{"type":"input_text","text":"be terse"}]},
+                {"role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#,
+        ));
+        assert_eq!(out["system"][0]["text"], "be terse");
+        assert_eq!(out["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(out["messages"][0]["role"], "user");
+        assert_eq!(out["messages"][0]["content"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn instructions_and_developer_items_both_reach_the_system_prompt() {
+        let out = parse(&translate(
+            r#"{"instructions":"first","input":[
+                {"role":"developer","content":[{"type":"input_text","text":"second"}]}]}"#,
+        ));
+        assert_eq!(out["system"][0]["text"], "first");
+        assert_eq!(out["system"][1]["text"], "second");
+    }
+
+    #[test]
+    fn a_custom_tool_call_round_trips_as_tool_use() {
+        let out = parse(&translate(
+            r#"{"input":[
+                {"type":"custom_tool_call","call_id":"call_1","name":"exec",
+                 "input":"await tools.exec_command({\"cmd\":\"ls\"})"},
+                {"type":"custom_tool_call_output","call_id":"call_1","output":"a.txt"}]}"#,
+        ));
+        let assistant = &out["messages"][0];
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(assistant["content"][0]["type"], "tool_use");
+        assert_eq!(assistant["content"][0]["id"], "call_1");
+        assert_eq!(assistant["content"][0]["name"], "exec");
+        assert_eq!(
+            assistant["content"][0]["input"]["code"], "await tools.exec_command({\"cmd\":\"ls\"})",
+            "a custom tool's freeform input is wrapped, not parsed"
+        );
+
+        let user = &out["messages"][1];
+        assert_eq!(user["role"], "user");
+        assert_eq!(user["content"][0]["type"], "tool_result");
+        assert_eq!(user["content"][0]["tool_use_id"], "call_1");
+        assert_eq!(user["content"][0]["content"], "a.txt");
+    }
+
+    #[test]
+    fn a_function_call_has_its_json_arguments_parsed() {
+        let out = parse(&translate(
+            r#"{"input":[{"type":"function_call","call_id":"c2","name":"wait",
+                 "arguments":"{\"cell_id\":\"x\"}"}]}"#,
+        ));
+        assert_eq!(out["messages"][0]["content"][0]["input"]["cell_id"], "x");
+    }
+
+    #[test]
+    fn unparseable_arguments_do_not_fail_the_turn() {
+        let out = parse(&translate(
+            r#"{"input":[{"type":"function_call","call_id":"c3","name":"wait","arguments":"{oops"}]}"#,
+        ));
+        assert_eq!(out["messages"][0]["content"][0]["input"], json!({}));
+    }
+
+    #[test]
+    fn consecutive_items_of_one_role_merge_into_one_message() {
+        // Anthropic wants blocks inside a message; the Responses shape emits a
+        // flat item stream. Two tool calls in a row are one assistant turn.
+        let out = parse(&translate(
+            r#"{"input":[
+                {"type":"custom_tool_call","call_id":"a","name":"exec","input":"1"},
+                {"type":"custom_tool_call","call_id":"b","name":"exec","input":"2"}]}"#,
+        ));
+        assert_eq!(out["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(out["messages"][0]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn codex_tool_groups_flatten_and_custom_tools_get_a_code_schema() {
+        let out = parse(&translate(
+            r#"{"input":[{"type":"additional_tools","tools":[
+                {"name":"functions","tools":[
+                    {"name":"exec","type":"custom","description":"run js",
+                     "format":{"type":"grammar","definition":"start: x"}},
+                    {"name":"wait","type":"function","description":"wait",
+                     "parameters":{"type":"object","properties":{"cell_id":{"type":"string"}}}}]}]}]}"#,
+        ));
+        let tools = out["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "exec");
+        assert_eq!(
+            tools[0]["description"], "run js",
+            "the description carries the nested tool documentation and must survive whole"
+        );
+        assert_eq!(
+            tools[0]["input_schema"]["properties"]["code"]["type"],
+            "string"
+        );
+        assert_eq!(
+            tools[1]["input_schema"]["properties"]["cell_id"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn a_lost_grammar_is_named_rather_than_silently_gone() {
+        let t = translate(
+            r#"{"input":[{"type":"additional_tools","tools":[{"name":"g","tools":[
+                {"name":"exec","type":"custom","format":{"definition":"start: x"}}]}]}]}"#,
+        );
+        assert!(
+            t.dropped.iter().any(|d| d == "tools.exec.format"),
+            "a capability we cannot express must show up in a query: {:?}",
+            t.dropped
+        );
+    }
+
+    #[test]
+    fn foreign_reasoning_is_dropped_and_recorded() {
+        // OpenAI's ciphertext is bound to the originating org's key. Anthropic
+        // could not read it even if it accepted the item type.
+        let t = translate(
+            r#"{"input":[
+                {"type":"reasoning","encrypted_content":"gAAAAAB...","summary":[]},
+                {"role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#,
+        );
+        let out = parse(&t);
+        assert_eq!(out["messages"].as_array().unwrap().len(), 1);
+        assert!(t.dropped.iter().any(|d| d == "reasoning.encrypted_content"));
+    }
+
+    #[test]
+    fn an_image_becomes_an_anthropic_source_block() {
+        let out = parse(&translate(
+            r#"{"input":[{"role":"user","content":[
+                {"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}"#,
+        ));
+        let block = &out["messages"][0]["content"][0];
+        assert_eq!(block["type"], "image");
+        assert_eq!(block["source"]["media_type"], "image/png");
+        assert_eq!(block["source"]["data"], "AAAA");
+    }
+
+    #[test]
+    fn max_tokens_is_supplied_because_anthropic_requires_one() {
+        let out = parse(&translate(r#"{"input":"hi"}"#));
+        assert_eq!(out["max_tokens"], DEFAULT_MAX_TOKENS);
+        let out = parse(&translate(r#"{"input":"hi","max_output_tokens":128}"#));
+        assert_eq!(out["max_tokens"], 128);
+    }
+
+    #[test]
+    fn the_model_is_the_resolved_upstream_name_not_the_clients() {
+        let out = parse(&translate(r#"{"model":"gpt-5.6-sol","input":"hi"}"#));
+        assert_eq!(out["model"], "claude-haiku-4-5");
+    }
+
+    #[test]
+    fn fields_with_no_equivalent_are_named() {
+        let t = translate(
+            r#"{"input":"hi","store":false,"previous_response_id":"r",
+                "include":["reasoning.encrypted_content"],"prompt_cache_key":"k",
+                "reasoning":{"effort":"high"},"text":{"verbosity":"low"}}"#,
+        );
+        for field in [
+            "store",
+            "previous_response_id",
+            "include",
+            "reasoning",
+            "text",
+        ] {
+            assert!(t.dropped.iter().any(|d| d == field), "missing {field}");
+        }
+    }
+
+    #[test]
+    fn junk_is_refused_rather_than_forwarded_as_an_empty_turn() {
+        assert!(responses_to_anthropic(b"not json", "m").is_err());
+        assert!(responses_to_anthropic(b"[1,2]", "m").is_err());
+    }
+
+    // ---- the response direction ----
+
+    fn encode(events: &[&str]) -> String {
+        let mut enc = ResponsesEncoder::new("claude-haiku-4-5", "resp_test".into(), 1700000000);
+        let mut out = Vec::new();
+        for raw in events {
+            let event: Value = serde_json::from_str(raw).unwrap();
+            out.extend(enc.push(&event));
+        }
+        out.extend(enc.finish());
+        String::from_utf8(out).unwrap()
+    }
+
+    fn events_in(sse: &str) -> Vec<String> {
+        sse.lines()
+            .filter_map(|l| l.strip_prefix("event: "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn payloads(sse: &str) -> Vec<Value> {
+        sse.lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|s| *s != "[DONE]")
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_text_turn_becomes_the_frames_codex_expects() {
+        let sse = encode(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hel"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+
+        assert_eq!(
+            events_in(&sse),
+            vec![
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        assert!(sse.ends_with("data: [DONE]\n\n"));
+
+        let done = payloads(&sse)
+            .into_iter()
+            .find(|v| v["type"] == "response.output_text.done")
+            .unwrap();
+        assert_eq!(done["text"], "hello", "deltas must reassemble");
+    }
+
+    #[test]
+    fn a_tool_call_is_unwrapped_from_the_schema_we_declared() {
+        // The request direction wraps a custom tool's freeform input as
+        // `{"code": ...}`; this is the other half of that.
+        let sse = encode(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"exec","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"await too"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ls.exec_command()\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+
+        assert_eq!(
+            events_in(&sse),
+            vec![
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.custom_tool_call_input.delta",
+                "response.custom_tool_call_input.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+
+        let done = payloads(&sse)
+            .into_iter()
+            .find(|v| v["type"] == "response.custom_tool_call_input.done")
+            .unwrap();
+        assert_eq!(done["input"], "await tools.exec_command()");
+
+        let item = payloads(&sse)
+            .into_iter()
+            .find(|v| v["type"] == "response.output_item.done")
+            .unwrap();
+        assert_eq!(item["item"]["call_id"], "toolu_1");
+        assert_eq!(item["item"]["name"], "exec");
+        assert_eq!(item["item"]["type"], "custom_tool_call");
+    }
+
+    #[test]
+    fn a_model_that_ignored_the_schema_still_gets_its_output_through() {
+        // Better a tool call the agent can fail on than an empty one it
+        // cannot see at all.
+        let sse = encode(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"exec"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"not json at all"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+        ]);
+        let done = payloads(&sse)
+            .into_iter()
+            .find(|v| v["type"] == "response.custom_tool_call_input.done")
+            .unwrap();
+        assert_eq!(done["input"], "not json at all");
+    }
+
+    #[test]
+    fn usage_is_made_inclusive_again_on_the_way_back() {
+        // Anthropic reports the three disjoint; the Responses shape reports
+        // input_tokens inclusive. Getting this backwards would show a Codex
+        // user a number that does not match their bill.
+        let sse = encode(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":100,
+                 "cache_read_input_tokens":900,"cache_creation_input_tokens":50,"output_tokens":1}}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        let completed = payloads(&sse)
+            .into_iter()
+            .find(|v| v["type"] == "response.completed")
+            .unwrap();
+        let usage = &completed["response"]["usage"];
+        assert_eq!(usage["input_tokens"], 1050, "100 + 900 read + 50 written");
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 900);
+        assert_eq!(usage["input_tokens_details"]["cache_write_tokens"], 50);
+        assert_eq!(
+            usage["output_tokens"], 7,
+            "the final count, not the placeholder"
+        );
+        assert_eq!(usage["total_tokens"], 1057);
+    }
+
+    #[test]
+    fn hitting_the_token_ceiling_reports_incomplete_not_completed() {
+        let sse = encode(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        assert!(events_in(&sse).contains(&"response.incomplete".to_string()));
+        let v = payloads(&sse).pop().unwrap();
+        assert_eq!(v["response"]["status"], "incomplete");
+    }
+
+    #[test]
+    fn a_stream_cannot_finish_twice() {
+        // `finish` is called both on message_stop and at end-of-body, because
+        // an upstream that dies mid-turn sends no message_stop at all.
+        let mut enc = ResponsesEncoder::new("m", "resp_x".into(), 0);
+        let stop: Value = serde_json::from_str(r#"{"type":"message_stop"}"#).unwrap();
+        assert!(!enc.push(&stop).is_empty());
+        assert!(enc.finish().is_empty(), "the client must not be told twice");
+    }
+
+    #[test]
+    fn sequence_numbers_are_strictly_increasing() {
+        let sse = encode(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        let seqs: Vec<u64> = payloads(&sse)
+            .iter()
+            .map(|v| v["sequence_number"].as_u64().unwrap())
+            .collect();
+        assert!(seqs.windows(2).all(|w| w[1] > w[0]), "{seqs:?}");
+    }
+
+    #[test]
+    fn two_output_items_get_distinct_indices() {
+        let sse = encode(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t2","name":"exec"}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+        ]);
+        let indices: Vec<u64> = payloads(&sse)
+            .iter()
+            .filter(|v| v["type"] == "response.output_item.done")
+            .map(|v| v["output_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(indices, vec![0, 1]);
+    }
+}

@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use regex::Regex;
 
 use crate::config::{Credential, Protocol, ResolvedProvider, Upstream};
+use crate::translate::{adapter_exists, Translation};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
@@ -46,6 +47,10 @@ pub struct Resolved {
     pub upstream_model: String,
     /// True when the model was not matched and the protocol default answered.
     pub via_default: bool,
+    /// Set when the upstream does not speak the caller's protocol and an
+    /// adapter stands between them. `None` is the passthrough case, where the
+    /// bytes the client sent are the bytes the upstream receives.
+    pub translate: Option<Translation>,
 }
 
 struct Pattern {
@@ -145,27 +150,16 @@ impl Registry {
 
     /// Resolve a requested model name. Order: exact, then wildcard by
     /// specificity, then the protocol's default provider.
+    ///
+    /// Each of those is tried first against providers that speak the caller's
+    /// protocol natively, and only then against providers an adapter can reach.
+    /// Native always wins, so adding a translation can never quietly redirect
+    /// traffic that already worked — a Codex request for `gpt-5.6-sol` keeps
+    /// going to OpenAI even once Anthropic is reachable by translation.
     pub fn resolve(&self, model: &str, protocol: Protocol) -> Result<Resolved, ResolveError> {
-        if let Some((index, template)) = self.exact.get(model) {
-            if self.providers[*index].protocol() == protocol {
-                return Ok(self.build_resolved(
-                    *index,
-                    template.clone().unwrap_or_else(|| model.to_string()),
-                    false,
-                ));
-            }
-        }
-
-        for pattern in &self.patterns {
-            if self.providers[pattern.provider].protocol() != protocol {
-                continue;
-            }
-            if let Some(captures) = pattern.regex.captures(model) {
-                let upstream = match &pattern.upstream_template {
-                    Some(template) => substitute(template, &captures),
-                    None => model.to_string(),
-                };
-                return Ok(self.build_resolved(pattern.provider, upstream, false));
+        for translated in [false, true] {
+            if let Some(resolved) = self.match_model(model, protocol, translated) {
+                return Ok(resolved);
             }
         }
 
@@ -178,6 +172,46 @@ impl Registry {
         }
     }
 
+    /// One resolution pass. `translated` selects which providers are eligible:
+    /// those speaking `protocol` natively, or those an adapter can reach.
+    fn match_model(&self, model: &str, protocol: Protocol, translated: bool) -> Option<Resolved> {
+        let eligible = |index: usize| {
+            let upstream = self.providers[index].protocol();
+            if translated {
+                (upstream != protocol && adapter_exists(protocol, upstream))
+                    .then_some(Some(Translation::new(protocol, upstream)))
+            } else {
+                (upstream == protocol).then_some(None)
+            }
+        };
+
+        if let Some((index, template)) = self.exact.get(model) {
+            if let Some(translate) = eligible(*index) {
+                return Some(self.build_with(
+                    *index,
+                    template.clone().unwrap_or_else(|| model.to_string()),
+                    false,
+                    translate,
+                ));
+            }
+        }
+
+        for pattern in &self.patterns {
+            let Some(translate) = eligible(pattern.provider) else {
+                continue;
+            };
+            if let Some(captures) = pattern.regex.captures(model) {
+                let upstream = match &pattern.upstream_template {
+                    Some(template) => substitute(template, &captures),
+                    None => model.to_string(),
+                };
+                return Some(self.build_with(pattern.provider, upstream, false, translate));
+            }
+        }
+
+        None
+    }
+
     /// The provider that answers unmatched routes on a protocol, used by the
     /// catch-all where there is no model name to route on.
     pub fn default_for(&self, protocol: Protocol) -> Result<Resolved, ResolveError> {
@@ -188,6 +222,16 @@ impl Registry {
     }
 
     fn build_resolved(&self, index: usize, upstream_model: String, via_default: bool) -> Resolved {
+        self.build_with(index, upstream_model, via_default, None)
+    }
+
+    fn build_with(
+        &self,
+        index: usize,
+        upstream_model: String,
+        via_default: bool,
+        translate: Option<Translation>,
+    ) -> Resolved {
         let provider = &self.providers[index];
         Resolved {
             provider_id: provider.id.clone(),
@@ -197,6 +241,7 @@ impl Registry {
             allow_client_credential: provider.allow_client_credential,
             upstream_model,
             via_default,
+            translate,
         }
     }
 }
@@ -327,9 +372,107 @@ providers:
     }
 
     #[test]
-    fn protocol_mismatch_does_not_match_an_openai_model_to_an_anthropic_provider() {
+    fn an_openai_client_reaches_an_anthropic_provider_through_the_adapter() {
+        // This used to be a refusal, and the refusal was the seam: Codex asking
+        // for a model an Anthropic-protocol provider serves is the whole point
+        // of the conversion.
         let r = registry(TWO_PROVIDERS);
-        let err = r.resolve("glm-5.2", Protocol::Openai).unwrap_err();
+        let got = r.resolve("glm-5.2", Protocol::Openai).unwrap();
+        assert_eq!(got.provider_id, "zai");
+        assert_eq!(got.upstream_model, "glm-5.2-turbo");
+        assert_eq!(
+            got.translate,
+            Some(Translation::new(Protocol::Openai, Protocol::Anthropic)),
+            "the caller must be told the bytes will not pass through untouched"
+        );
+    }
+
+    /// The shape of the real deployment: one provider per protocol, each with
+    /// its own family of model names.
+    const BOTH_PROTOCOLS: &str = r#"
+providers:
+  - id: anthropic
+    upstream: anthropic
+    base_url: https://api.anthropic.com
+    api_key_env: K
+    models: ["claude-haiku-4-5", "claude-*"]
+  - id: openai
+    upstream: openai
+    base_url: https://api.openai.com
+    api_key_env: K
+    models: ["gpt-5.6-sol", "gpt-*"]
+"#;
+
+    #[test]
+    fn a_native_provider_wins_over_a_translated_one() {
+        // Adding a conversion must not quietly redirect traffic that already
+        // worked: an exact name on an Anthropic provider is reachable by
+        // translation, but the OpenAI wildcard serves this natively and the
+        // native pass runs first.
+        let r = registry(
+            r#"
+providers:
+  - id: anthropic
+    upstream: anthropic
+    base_url: https://api.anthropic.com
+    api_key_env: K
+    models: ["gpt-5.6-sol"]
+  - id: openai
+    upstream: openai
+    base_url: https://api.openai.com
+    api_key_env: K
+    models: ["gpt-*"]
+"#,
+        );
+        let got = r.resolve("gpt-5.6-sol", Protocol::Openai).unwrap();
+        assert_eq!(got.provider_id, "openai");
+        assert_eq!(got.translate, None, "no adapter should stand in the way");
+    }
+
+    #[test]
+    fn codex_reaches_both_families_from_one_protocol() {
+        // What a Codex client actually sees: its own models untouched, and
+        // Claude models reachable through the adapter, chosen by the name in
+        // ~/.codex/config.toml alone.
+        let r = registry(BOTH_PROTOCOLS);
+
+        let native = r.resolve("gpt-5.6-sol", Protocol::Openai).unwrap();
+        assert_eq!(native.provider_id, "openai");
+        assert_eq!(native.translate, None);
+
+        let translated = r.resolve("claude-haiku-4-5", Protocol::Openai).unwrap();
+        assert_eq!(translated.provider_id, "anthropic");
+        assert_eq!(translated.upstream_model, "claude-haiku-4-5");
+        assert_eq!(
+            translated.translate,
+            Some(Translation::new(Protocol::Openai, Protocol::Anthropic))
+        );
+    }
+
+    #[test]
+    fn an_anthropic_client_is_unaffected_by_the_adapter() {
+        let r = registry(BOTH_PROTOCOLS);
+        let got = r.resolve("claude-haiku-4-5", Protocol::Anthropic).unwrap();
+        assert_eq!(got.provider_id, "anthropic");
+        assert_eq!(got.translate, None);
+    }
+
+    #[test]
+    fn a_conversion_that_does_not_exist_is_still_refused() {
+        // Only Responses -> Anthropic is implemented. An Anthropic client must
+        // not be handed an OpenAI provider on the strength of a conversion
+        // nobody wrote.
+        let r = registry(
+            r#"
+providers:
+  - id: openai
+    upstream: openai
+    base_url: https://api.openai.com
+    api_key_env: K
+    models: ["gpt-5.6-sol"]
+"#,
+        );
+        let err = r.resolve("gpt-5.6-sol", Protocol::Anthropic).unwrap_err();
         assert!(matches!(err, ResolveError::UnknownModel { .. }));
     }
 

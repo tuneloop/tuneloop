@@ -13,6 +13,7 @@ pub mod sigv4;
 pub mod spool;
 pub mod store;
 pub mod time;
+pub mod translate;
 pub mod writer;
 
 pub use config::{Config, Credential, ModelSpec, Protocol, Provider, Upstream};
