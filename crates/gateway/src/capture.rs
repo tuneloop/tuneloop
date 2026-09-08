@@ -22,11 +22,12 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tuneloop_core::config::Wire;
 use tuneloop_core::openai;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::record::{
     anthropic_limits_from, harness_from_user_agent, new_id, redact_headers,
-    summarize_anthropic_sse, CaptureRecord, Shape, StreamSummary, Usage, UsageSource, Wire,
+    summarize_anthropic_sse, CaptureRecord, Shape, StreamSummary, Usage, UsageSource,
 };
 use tuneloop_core::spool::Spool;
 
@@ -47,7 +48,8 @@ pub struct InFlight {
     pub path: String,
     pub unmatched_route: bool,
     pub provider_id: String,
-    pub upstream: String,
+    pub upstream_wire: String,
+    pub transport: String,
     pub model_requested: Option<String>,
     pub model_upstream: String,
     pub upstream_url: String,
@@ -86,6 +88,17 @@ pub struct InFlight {
 }
 
 impl InFlight {
+    /// Which price list this turn bills against.
+    ///
+    /// `bedrock` is its own key because the price table unwraps an inference
+    /// profile id back to the vendor model before looking it up.
+    pub fn price_key(&self) -> String {
+        if self.transport == "bedrock" {
+            return "bedrock".to_string();
+        }
+        self.upstream_wire.clone()
+    }
+
     /// The shape to read the response back in.
     pub fn response_shape(&self) -> Wire {
         self.response_wire.unwrap_or(self.wire)
@@ -113,12 +126,13 @@ impl InFlight {
             path: path.to_string(),
             unmatched_route: false,
             provider_id: String::new(),
-            upstream: String::new(),
+            upstream_wire: String::new(),
+            transport: String::new(),
             model_requested: None,
             model_upstream: String::new(),
             upstream_url: String::new(),
             stream: false,
-            wire: Wire::Anthropic,
+            wire: Wire::AnthropicMessages,
             response_wire: None,
             event_stream: false,
             harness,
@@ -239,7 +253,7 @@ fn cost_and_limits(
     Option<tuneloop_core::record::AnthropicLimits>,
 ) {
     let cost = cost_of(
-        &in_flight.upstream,
+        &in_flight.price_key(),
         &in_flight.model_upstream,
         Tokens {
             input: usage.input_tokens,
@@ -255,25 +269,15 @@ fn cost_and_limits(
     (cost, anthropic_limits_from(response_headers))
 }
 
-/// Measure the request body according to the shape it arrived in.
-fn shape_of(in_flight: &InFlight) -> Shape {
-    let body = &in_flight.request_body;
-    match in_flight.wire {
-        Wire::Anthropic => Shape::from_anthropic_request(body),
-        Wire::OpenaiResponses => openai::shape_from_request(body, openai::Wire::Responses),
-        Wire::OpenaiChat => openai::shape_from_request(body, openai::Wire::Chat),
-    }
-}
-
 /// Read the response back in whichever vocabulary it was written.
 fn summarize(in_flight: &InFlight, body: &[u8]) -> StreamSummary {
     match (in_flight.response_shape(), in_flight.stream) {
-        (Wire::Anthropic, true) => summarize_anthropic_sse(body),
+        (Wire::AnthropicMessages, true) => summarize_anthropic_sse(body),
         (Wire::OpenaiResponses, true) => openai::summarize_responses_sse(body),
-        (Wire::OpenaiChat, true) => openai::summarize_chat_sse(body),
+        (Wire::OpenaiChatCompletions, true) => openai::summarize_chat_sse(body),
         (Wire::OpenaiResponses, false) => openai::summarize_responses_json(body),
-        (Wire::OpenaiChat, false) => openai::summarize_chat_json(body),
-        (Wire::Anthropic, false) => {
+        (Wire::OpenaiChatCompletions, false) => openai::summarize_chat_json(body),
+        (Wire::AnthropicMessages, false) => {
             let parsed: Option<serde_json::Value> = serde_json::from_slice(body).ok();
             StreamSummary {
                 usage: Usage::from_anthropic_json(body),
@@ -313,7 +317,7 @@ fn really_aborted(captured: &Captured, stop_reason: &Option<String>) -> bool {
 fn build_record(captured: &Captured) -> CaptureRecord {
     let in_flight = &captured.in_flight;
     let request_body = &in_flight.request_body;
-    let shape = shape_of(in_flight);
+    let shape = Shape::from_request(request_body, in_flight.wire);
 
     if in_flight.event_stream {
         return build_from_event_stream(captured, shape);
@@ -341,12 +345,13 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         id: in_flight.id.clone(),
         received_at_ms: in_flight.received_at_ms,
         key_prefix: in_flight.key_prefix.clone(),
-        inbound_protocol: in_flight.wire.protocol().to_string(),
+        inbound_protocol: in_flight.wire.to_string(),
         method: in_flight.method.clone(),
         path: in_flight.path.clone(),
         unmatched_route: in_flight.unmatched_route,
         provider_id: in_flight.provider_id.clone(),
-        upstream: in_flight.upstream.clone(),
+        wire: in_flight.upstream_wire.clone(),
+        transport: in_flight.transport.clone(),
         model_requested: in_flight.model_requested.clone(),
         model_upstream: in_flight.model_upstream.clone(),
         upstream_url: in_flight.upstream_url.clone(),
@@ -546,7 +551,8 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         path: in_flight.path.clone(),
         unmatched_route: in_flight.unmatched_route,
         provider_id: in_flight.provider_id.clone(),
-        upstream: in_flight.upstream.clone(),
+        wire: in_flight.upstream_wire.clone(),
+        transport: in_flight.transport.clone(),
         model_requested: in_flight.model_requested.clone(),
         model_upstream: in_flight.model_upstream.clone(),
         upstream_url: in_flight.upstream_url.clone(),
@@ -679,7 +685,8 @@ mod tests {
             InFlight::begin("tl_sk_abcdef", "POST", "/v1/messages", &HeaderMap::new());
         in_flight.stream = stream;
         in_flight.provider_id = "anthropic".into();
-        in_flight.upstream = "anthropic".into();
+        in_flight.upstream_wire = "anthropic_messages".into();
+        in_flight.transport = "http".into();
         in_flight.model_requested = Some("claude-haiku-4-5".into());
         in_flight.model_upstream = "claude-haiku-4-5".into();
         in_flight.request_body = Bytes::from_static(
@@ -748,7 +755,8 @@ mod tests {
         in_flight.stream = true;
         in_flight.wire = wire;
         in_flight.provider_id = "openai".into();
-        in_flight.upstream = "openai".into();
+        in_flight.upstream_wire = "openai_responses".into();
+        in_flight.transport = "http".into();
         in_flight.model_requested = Some("gpt-5.3-codex".into());
         in_flight.model_upstream = "gpt-5.3-codex".into();
         in_flight.request_body = Bytes::from_static(request);
@@ -772,7 +780,7 @@ mod tests {
         let response = b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":400},\"output_tokens\":8}}}\n\n";
         let record = build_record(&openai_captured(Wire::OpenaiResponses, request, response));
 
-        assert_eq!(record.inbound_protocol, "openai");
+        assert_eq!(record.inbound_protocol, "openai_responses");
         assert_eq!(record.previous_response_id.as_deref(), Some("resp_prev"));
         assert_eq!(record.store, Some(false));
         assert_eq!(record.upstream_message_id.as_deref(), Some("resp_2"));
@@ -789,7 +797,7 @@ mod tests {
     fn an_anthropic_turn_is_unaffected_by_the_openai_path() {
         let sse = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n";
         let record = build_record(&captured(true, sse));
-        assert_eq!(record.inbound_protocol, "anthropic");
+        assert_eq!(record.inbound_protocol, "anthropic_messages");
         assert_eq!(record.previous_response_id, None);
         assert_eq!(record.store, None);
         assert_eq!(record.usage.input_tokens, 12);

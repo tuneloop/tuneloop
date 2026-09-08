@@ -375,29 +375,6 @@ pub fn anthropic_limits_from(headers: &BTreeMap<String, String>) -> Option<Anthr
     None
 }
 
-/// The wire shape a request arrived in.
-///
-/// Protocol and shape are not the same axis: both OpenAI shapes share a
-/// protocol and spell every usage field differently, so the reader is chosen
-/// by this rather than by `Protocol`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Wire {
-    #[default]
-    Anthropic,
-    OpenaiResponses,
-    OpenaiChat,
-}
-
-impl Wire {
-    /// The inbound protocol name recorded for this shape.
-    pub fn protocol(self) -> &'static str {
-        match self {
-            Wire::Anthropic => "anthropic",
-            Wire::OpenaiResponses | Wire::OpenaiChat => "openai",
-        }
-    }
-}
-
 /// Cheap structural facts about a request, so the common queries never open a body.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shape {
@@ -415,6 +392,16 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// Measure a request body according to the format it arrived in.
+    pub fn from_request(body: &[u8], wire: crate::config::Wire) -> Shape {
+        use crate::config::Wire;
+        match wire {
+            Wire::AnthropicMessages => Shape::from_anthropic_request(body),
+            Wire::OpenaiResponses => crate::openai::shape_from_responses(body),
+            Wire::OpenaiChatCompletions => crate::openai::shape_from_chat(body),
+        }
+    }
+
     pub fn from_anthropic_request(body: &[u8]) -> Shape {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
             return Shape::default();
@@ -521,7 +508,11 @@ pub struct CaptureRecord {
     pub unmatched_route: bool,
 
     pub provider_id: String,
-    pub upstream: String,
+    /// The message format this provider serves.
+    pub wire: String,
+    /// How it was reached. `http` for almost everything; `bedrock` is the one
+    /// envelope that rewrites bytes.
+    pub transport: String,
     pub model_requested: Option<String>,
     pub model_upstream: String,
     pub upstream_url: String,

@@ -11,7 +11,7 @@ use http::{HeaderMap, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 
-use crate::client::UpstreamClient;
+use crate::client::TransportClient;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ForwardError {
@@ -76,7 +76,7 @@ impl Relay {
     }
 }
 
-pub async fn forward(client: &UpstreamClient, outbound: Outbound) -> Result<Relay, ForwardError> {
+pub async fn forward(client: &TransportClient, outbound: Outbound) -> Result<Relay, ForwardError> {
     let mut builder = http::Request::builder()
         .method(outbound.method)
         .uri(outbound.uri);

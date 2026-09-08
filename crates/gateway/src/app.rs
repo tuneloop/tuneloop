@@ -9,25 +9,25 @@ use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
-use tuneloop_core::config::Protocol;
+use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::{peek, Registry, Resolved};
 
 use crate::auth::{ApiKey, KeySet};
 use crate::capture::{Capture, CaptureBody, Captured, InFlight};
-use crate::client::UpstreamClient;
+use crate::client::TransportClient;
 use crate::error::{bad_request, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
-use tuneloop_core::config::{Credential, Upstream};
-use tuneloop_core::record::{redact_headers, Wire};
+use tuneloop_core::config::{Credential, Transport};
+use tuneloop_core::record::redact_headers;
 use tuneloop_core::translate::{self, ResponsesEncoder};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
 pub struct AppState {
     pub registry: Arc<Registry>,
-    pub client: UpstreamClient,
+    pub client: TransportClient,
     pub keys: KeySet,
     /// The recorder. `None` disables capture entirely.
     pub capture: Option<Capture>,
@@ -116,7 +116,7 @@ async fn messages(
         &uri,
         headers,
         body,
-        Wire::Anthropic,
+        Wire::AnthropicMessages,
     )
     .await
 }
@@ -136,7 +136,7 @@ async fn count_tokens(
         &uri,
         headers,
         body,
-        Wire::Anthropic,
+        Wire::AnthropicMessages,
     )
     .await
 }
@@ -176,7 +176,7 @@ async fn chat_completions(
         &uri,
         headers,
         body,
-        Wire::OpenaiChat,
+        Wire::OpenaiChatCompletions,
     )
     .await
 }
@@ -203,15 +203,15 @@ async fn catch_all(
         "unmatched route"
     );
 
-    let resolved = match state.registry.default_for(Protocol::Anthropic) {
+    let resolved = match state.registry.default_for(Wire::AnthropicMessages) {
         Ok(resolved) => resolved,
         Err(error) => return not_found(&error.to_string()),
     };
-    if !resolved.upstream.relays_verbatim() {
+    if !resolved.transport.relays_verbatim() {
         return not_implemented(&format!(
             "unmatched route `{}` resolves to the {} upstream, which this build cannot forward",
             uri.path(),
-            resolved.upstream
+            resolved.transport
         ));
     }
 
@@ -241,8 +241,8 @@ async fn proxy(
     wire: Wire,
 ) -> Response {
     let protocol = match wire {
-        Wire::Anthropic => Protocol::Anthropic,
-        Wire::OpenaiResponses | Wire::OpenaiChat => Protocol::Openai,
+        Wire::AnthropicMessages => Wire::AnthropicMessages,
+        Wire::OpenaiResponses | Wire::OpenaiChatCompletions => Wire::OpenaiResponses,
     };
     let mut in_flight = InFlight::begin(&key.prefix, method.as_str(), uri.path(), &headers);
     in_flight.wire = wire;
@@ -303,7 +303,7 @@ async fn relay(
     // Two paths cannot relay bytes. Bedrock, because the body is signed and
     // the response arrives as binary frames; and a translated request, because
     // the upstream does not speak the protocol the client used.
-    let bedrock = resolved.upstream == Upstream::Bedrock;
+    let bedrock = resolved.transport == Transport::Bedrock;
     let translating = resolved.translate.is_some();
 
     let (path_and_query, body, wants_stream) = if translating {
@@ -326,7 +326,7 @@ async fn relay(
                          send `stream: true`",
                     );
                 }
-                in_flight.response_wire = Some(Wire::Anthropic);
+                in_flight.response_wire = Some(Wire::AnthropicMessages);
                 (
                     "/v1/messages".to_string(),
                     Bytes::from(translated.body),
@@ -382,13 +382,14 @@ async fn relay(
 
     in_flight.event_stream = bedrock && wants_stream;
     in_flight.provider_id = resolved.provider_id.clone();
-    in_flight.upstream = resolved.upstream.to_string();
+    in_flight.upstream_wire = resolved.wire.price_list().to_string();
+    in_flight.transport = resolved.transport.to_string();
     in_flight.model_upstream = resolved.upstream_model.clone();
     in_flight.upstream_url = uri.to_string();
     // A refcount bump, not a copy: the recorder and the upstream share bytes.
     in_flight.request_body = body.clone();
 
-    let mut headers = upstream_headers(&inbound_headers, plan, resolved.upstream);
+    let mut headers = upstream_headers(&inbound_headers, plan, resolved.wire);
     if bedrock {
         if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, &path_and_query, &body) {
             return response;
@@ -432,7 +433,7 @@ async fn relay(
     tracing::info!(
         id = %in_flight.id,
         provider = %resolved.provider_id,
-        upstream = %resolved.upstream,
+        upstream = %resolved.transport,
         model = %resolved.upstream_model,
         key = %in_flight.key_prefix,
         status = relayed.status().as_u16(),

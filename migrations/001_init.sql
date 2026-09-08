@@ -23,9 +23,9 @@ create table if not exists requests (
 
     -- routing
     provider_id             text        not null,
-    upstream                text        not null,
+    transport                text        not null,
     model_requested         text,
-    model_upstream          text        not null,
+    model_transport          text        not null,
     path                    text        not null,
     unmatched_route         boolean     not null default false,
 

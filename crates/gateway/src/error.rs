@@ -1,7 +1,7 @@
 //! Error responses in the shape the inbound protocol expects.
 //!
 //! Claude Code parses error bodies, so an error we invent must look like one
-//! Anthropic would have sent. Upstream errors are passed through verbatim
+//! Anthropic would have sent. Transport errors are passed through verbatim
 //! instead — the client already knows how to back off on a 429 or 529, and a
 //! gateway that reshapes those interferes with retry logic it does not own.
 

@@ -132,13 +132,13 @@ def main():
     with open(config, "w") as f:
         f.write(f"""providers:
   - id: anthropic
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: http://127.0.0.1:{upstream_port}
     api_key_env: MOCK_ANTHROPIC_KEY
     models:
       - claude-haiku-4-5
   - id: openai
-    upstream: openai
+    wire: openai_responses
     base_url: http://127.0.0.1:{upstream_port}
     api_key_env: MOCK_OPENAI_KEY
     default: true
@@ -264,7 +264,7 @@ def main():
                              capture_output=True, text=True, check=True)
         record = json.loads(out.stdout.strip().splitlines()[-1])
         failures += [not check("recorded under the inbound protocol",
-                               record["inbound_protocol"] == "openai", record["inbound_protocol"])]
+                               record["inbound_protocol"] == "openai_responses", record["inbound_protocol"])]
         failures += [not check("marked as rewritten, not passthrough",
                                record["body_rewritten"] is True)]
         failures += [not check("provider and upstream model recorded",

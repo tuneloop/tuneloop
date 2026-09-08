@@ -72,6 +72,19 @@ Note also that a transparent Bedrock relay is impossible even in principle: SigV
 
 **Keep the Bedrock body transform minimal, and grow it only against real failures.** Three changes are structurally required by the Bedrock contract: drop `model` and `stream` (both move into the URL) and inject `anthropic_version: "bedrock-2023-05-31"`. LiteLLM's equivalent does considerably more — rewriting tool `input_schema` types, hoisting `custom.defer_loading` before dropping `custom`, stripping unsupported `output_config` keys — but each of those is a workaround for a particular model-and-feature combination, accumulated over time, and much of it predates the models we care about. We add each one when a real request fails, not on the strength of someone else's history.
 
+**Three axes, not one.** `wire` is a message format — `anthropic_messages`,
+`openai_responses`, `openai_chat_completions` — and the *same type* describes
+what a client speaks and what a provider serves, so the translation rule reads
+as "convert when they differ". `transport` is how a provider is reached, `http`
+by default and `bedrock` for the one envelope that rewrites bytes. Naming
+formats by API rather than by vendor is what makes z.ai serving
+`anthropic_messages` expressible without calling it Anthropic, and what keeps
+room for a second OpenAI format that is genuinely a different shape.
+
+The split earns itself immediately in one place: the credential *header* is a
+wire concern (`x-api-key` versus `Authorization: Bearer`), while SigV4 is a
+transport concern. Fused, those two were the same switch.
+
 **Postgres for metadata, a `BlobStore` for bodies.** ~1KB queryable row per request; bodies zstd'd behind `trait BlobStore { put(Bytes) -> Ref; get(Ref) -> Bytes }`, local filesystem now, S3 later. Multi-MB `bytea` means WAL amplification and TOAST churn; the seam costs nothing to build now.
 
 ## 3. Repo shape
@@ -111,21 +124,21 @@ Pricing is **ported file-compatible** from `tuneloop-enterprise/packages/core/sr
 ```yaml
 providers:
   - id: anthropic
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.anthropic.com
     api_key_env: ANTHROPIC_API_KEY
     default: true
     models: ["claude-*"]
 
   - id: openai
-    upstream: openai
+    wire: openai_responses
     base_url: https://api.openai.com
     api_key_env: OPENAI_API_KEY
     default: true
     models: ["gpt-*", "o*"]
 
   - id: zai
-    upstream: anthropic            # Anthropic-compatible endpoint
+    wire: anthropic_messages            # Anthropic-compatible endpoint
     base_url: https://api.z.ai/api/anthropic
     api_key_env: ZAI_API_KEY
     models:
@@ -133,7 +146,8 @@ providers:
         upstream_id: glm-5.2
 
   - id: bedrock
-    upstream: bedrock
+    wire: anthropic_messages
+    transport: bedrock
     region: us-east-1              # base_url derived from it
     access_key_env: AWS_ACCESS_KEY_ID
     secret_key_env: AWS_SECRET_ACCESS_KEY

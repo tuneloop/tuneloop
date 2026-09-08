@@ -29,7 +29,7 @@ use tuneloop_core::constants::{
     DEFAULT_TCP_KEEPALIVE,
 };
 
-pub type UpstreamClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+pub type TransportClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// Install the rustls crypto provider. Must run once before any TLS use;
 /// a second call is a no-op rather than an error.
@@ -37,7 +37,7 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-pub fn build() -> UpstreamClient {
+pub fn build() -> TransportClient {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
@@ -62,7 +62,7 @@ pub fn build() -> UpstreamClient {
 /// A cold handshake to a provider is 60-150ms, which dwarfs every other
 /// overhead in this gateway. LiteLLM's only quantified benchmark is this exact
 /// effect on their WebSocket pool: p50 session establishment 367ms to under 1ms.
-pub async fn prewarm(client: &UpstreamClient, base_urls: &[String]) {
+pub async fn prewarm(client: &TransportClient, base_urls: &[String]) {
     for base in base_urls {
         let Ok(uri) = base.parse::<http::Uri>() else {
             continue;

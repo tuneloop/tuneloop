@@ -22,17 +22,6 @@ use serde_json::Value;
 
 use crate::record::{trim_ascii_bytes, Shape, StreamSummary, Usage, UsageSource};
 
-/// Which OpenAI request shape a body is in.
-///
-/// They share a protocol and almost nothing else: the Responses API carries
-/// `input` and `instructions`, chat completions carries `messages`, and the two
-/// spell every usage field differently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wire {
-    Responses,
-    Chat,
-}
-
 /// Where a Responses request keeps its conversation.
 ///
 /// This is the field group that decides whether the gateway can see a
@@ -63,14 +52,23 @@ pub fn conversation_state(body: &[u8]) -> ConversationState {
     }
 }
 
-/// Structural counts for an OpenAI request, in either shape.
-pub fn shape_from_request(body: &[u8], wire: Wire) -> Shape {
+/// Structural counts for a Responses request.
+pub fn shape_from_responses(body: &[u8]) -> Shape {
+    shape_of(body, true)
+}
+
+/// Structural counts for a chat-completions request.
+pub fn shape_from_chat(body: &[u8]) -> Shape {
+    shape_of(body, false)
+}
+
+fn shape_of(body: &[u8], responses: bool) -> Shape {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return Shape::default();
     };
 
-    let (items, system_bytes) = match wire {
-        Wire::Responses => {
+    let (items, system_bytes) = if responses {
+        {
             // `instructions` is this shape's dedicated system field, but it is
             // not the only place a system prompt lands: Codex sends none at all
             // and puts everything in `developer`-role input items instead.
@@ -85,12 +83,11 @@ pub fn shape_from_request(body: &[u8], wire: Wire) -> Shape {
                 + role_bytes(items);
             (items, system)
         }
-        Wire::Chat => {
-            // Chat has no dedicated system field at all: it is a message with a
-            // role, so it counts from inside the array.
-            let items = value.get("messages");
-            (items, role_bytes(items))
-        }
+    } else {
+        // Chat has no dedicated system field at all: it is a message with a
+        // role, so it counts from inside the array.
+        let items = value.get("messages");
+        (items, role_bytes(items))
     };
 
     let message_count = match items {
@@ -600,7 +597,7 @@ data: [DONE]\n\n";
                                                {"type":"input_image","image_url":"data:..."}]}],
             "tools":[{"type":"function"},{"type":"function"}],
             "reasoning":{"effort":"high"}}"#;
-        let shape = shape_from_request(body, Wire::Responses);
+        let shape = shape_from_responses(body);
         assert_eq!(shape.message_count, 1);
         assert_eq!(shape.tool_count, 2);
         assert_eq!(shape.system_bytes, 15, "the instructions field");
@@ -620,12 +617,12 @@ data: [DONE]\n\n";
             {"type":"custom_tool_call","call_id":"c1","input":"..."},
             {"type":"custom_tool_call_output","call_id":"c1","output":"..."},
             {"type":"message","role":"assistant","content":[]}]}"#;
-        assert_eq!(shape_from_request(body, Wire::Responses).message_count, 4);
+        assert_eq!(shape_from_responses(body).message_count, 4);
     }
 
     #[test]
     fn a_bare_string_input_is_one_message() {
-        let shape = shape_from_request(br#"{"input":"just a string"}"#, Wire::Responses);
+        let shape = shape_from_responses(br#"{"input":"just a string"}"#);
         assert_eq!(shape.message_count, 1);
     }
 
@@ -637,7 +634,7 @@ data: [DONE]\n\n";
         let body = br#"{"model":"gpt-5.6-sol","input":[
             {"role":"developer","content":[{"type":"input_text","text":"be a coding agent"}]},
             {"role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
-        let shape = shape_from_request(body, Wire::Responses);
+        let shape = shape_from_responses(body);
         assert_eq!(shape.system_bytes, 17, "`be a coding agent`");
         assert_eq!(shape.message_count, 2);
     }
@@ -646,7 +643,7 @@ data: [DONE]\n\n";
     fn instructions_and_developer_items_are_added_not_chosen_between() {
         let body = br#"{"instructions":"abc","input":[
             {"role":"developer","content":[{"type":"input_text","text":"de"}]}]}"#;
-        assert_eq!(shape_from_request(body, Wire::Responses).system_bytes, 5);
+        assert_eq!(shape_from_responses(body).system_bytes, 5);
     }
 
     #[test]
@@ -654,7 +651,7 @@ data: [DONE]\n\n";
         let body = br#"{"model":"gpt-5.4","messages":[
             {"role":"system","content":"be terse"},
             {"role":"user","content":"hi"}],"reasoning_effort":"low"}"#;
-        let shape = shape_from_request(body, Wire::Chat);
+        let shape = shape_from_chat(body);
         assert_eq!(shape.message_count, 2);
         assert_eq!(shape.system_bytes, 8, "`be terse`, from the system message");
         assert_eq!(shape.reasoning_effort.as_deref(), Some("low"));
@@ -684,10 +681,7 @@ data: [DONE]\n\n";
 
     #[test]
     fn junk_shapes_to_defaults_rather_than_panicking() {
-        assert_eq!(
-            shape_from_request(b"not json", Wire::Responses),
-            Shape::default()
-        );
+        assert_eq!(shape_from_responses(b"not json"), Shape::default());
         assert_eq!(conversation_state(b""), ConversationState::default());
         assert_eq!(
             summarize_responses_sse(b"garbage"),

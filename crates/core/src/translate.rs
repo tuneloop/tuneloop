@@ -29,18 +29,18 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::config::Protocol;
+use crate::config::Wire;
 
 /// A conversion between the protocol a client speaks and the one an upstream
 /// serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Translation {
-    pub from: Protocol,
-    pub to: Protocol,
+    pub from: Wire,
+    pub to: Wire,
 }
 
 impl Translation {
-    pub fn new(from: Protocol, to: Protocol) -> Self {
+    pub fn new(from: Wire, to: Wire) -> Self {
         Self { from, to }
     }
 }
@@ -50,8 +50,8 @@ impl Translation {
 /// Deliberately a function rather than configuration. A provider should not
 /// have to declare itself translatable — it does not know what conversions
 /// exist — and a config list would drift from the code that implements them.
-pub fn adapter_exists(from: Protocol, to: Protocol) -> bool {
-    matches!((from, to), (Protocol::Openai, Protocol::Anthropic))
+pub fn adapter_exists(from: Wire, to: Wire) -> bool {
+    matches!((from, to), (Wire::OpenaiResponses, Wire::AnthropicMessages))
 }
 
 /// Anthropic requires `max_tokens`; the Responses API has no equivalent field
@@ -63,7 +63,7 @@ pub enum TranslateError {
     #[error("request body is not a JSON object")]
     NotAnObject,
     #[error("no conversion from {from} to {to}")]
-    Unsupported { from: Protocol, to: Protocol },
+    Unsupported { from: Wire, to: Wire },
 }
 
 /// What a conversion changed, for the record rather than for the client.
@@ -721,9 +721,18 @@ mod tests {
 
     #[test]
     fn only_the_one_conversion_exists() {
-        assert!(adapter_exists(Protocol::Openai, Protocol::Anthropic));
-        assert!(!adapter_exists(Protocol::Anthropic, Protocol::Openai));
-        assert!(!adapter_exists(Protocol::Openai, Protocol::Openai));
+        assert!(adapter_exists(
+            Wire::OpenaiResponses,
+            Wire::AnthropicMessages
+        ));
+        assert!(!adapter_exists(
+            Wire::AnthropicMessages,
+            Wire::OpenaiResponses
+        ));
+        assert!(!adapter_exists(
+            Wire::OpenaiResponses,
+            Wire::OpenaiResponses
+        ));
     }
 
     #[test]

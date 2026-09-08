@@ -5,7 +5,7 @@
 //! upstream *should* serve this request" from the same seat, which is why
 //! callers get a [`Resolved`] rather than reaching into the provider list.
 //!
-//! Matching is by inbound [`Protocol`], not by [`Upstream`]: an Anthropic-
+//! Matching is by inbound [`Wire`], not by [`Transport`]: an Anthropic-
 //! speaking client can be served by an `anthropic` upstream or a `bedrock` one,
 //! and the difference is the forwarder's problem, not the caller's.
 
@@ -13,15 +13,15 @@ use std::collections::HashMap;
 
 use regex::Regex;
 
-use crate::config::{Credential, Protocol, ResolvedProvider, Upstream};
+use crate::config::{Credential, ResolvedProvider, Transport, Wire};
 use crate::translate::{adapter_exists, Translation};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
     #[error("no provider configured for model `{model}`; configured: {configured}")]
     UnknownModel { model: String, configured: String },
-    #[error("no default provider configured for protocol {0}")]
-    NoDefault(Protocol),
+    #[error("no default provider configured for wire {0}")]
+    NoDefault(Wire),
     #[error("invalid model pattern `{pattern}` on provider `{provider}`: {source}")]
     BadPattern {
         provider: String,
@@ -35,7 +35,8 @@ pub enum ResolveError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub provider_id: String,
-    pub upstream: Upstream,
+    pub wire: Wire,
+    pub transport: Transport,
     pub base_url: String,
     pub credential: Credential,
     /// Whether this provider accepts the caller's own credential in place of
@@ -45,9 +46,9 @@ pub struct Resolved {
     /// mapping renamed it — which is how `claude-opus-5` becomes a Bedrock
     /// inference-profile id.
     pub upstream_model: String,
-    /// True when the model was not matched and the protocol default answered.
+    /// True when the model was not matched and the wire default answered.
     pub via_default: bool,
-    /// Set when the upstream does not speak the caller's protocol and an
+    /// Set when the upstream does not speak the caller's wire and an
     /// adapter stands between them. `None` is the passthrough case, where the
     /// bytes the client sent are the bytes the upstream receives.
     pub translate: Option<Translation>,
@@ -72,7 +73,7 @@ pub struct Registry {
     exact: HashMap<String, (usize, Option<String>)>,
     /// Wildcard patterns, most specific first.
     patterns: Vec<Pattern>,
-    defaults: HashMap<Protocol, usize>,
+    defaults: HashMap<Wire, usize>,
 }
 
 impl Registry {
@@ -83,7 +84,7 @@ impl Registry {
 
         for (index, provider) in providers.iter().enumerate() {
             if provider.default {
-                defaults.insert(provider.protocol(), index);
+                defaults.insert(provider.wire, index);
             }
 
             for spec in &provider.models {
@@ -149,21 +150,21 @@ impl Registry {
     }
 
     /// Resolve a requested model name. Order: exact, then wildcard by
-    /// specificity, then the protocol's default provider.
+    /// specificity, then the wire's default provider.
     ///
     /// Each of those is tried first against providers that speak the caller's
-    /// protocol natively, and only then against providers an adapter can reach.
+    /// wire natively, and only then against providers an adapter can reach.
     /// Native always wins, so adding a translation can never quietly redirect
     /// traffic that already worked — a Codex request for `gpt-5.6-sol` keeps
     /// going to OpenAI even once Anthropic is reachable by translation.
-    pub fn resolve(&self, model: &str, protocol: Protocol) -> Result<Resolved, ResolveError> {
+    pub fn resolve(&self, model: &str, wire: Wire) -> Result<Resolved, ResolveError> {
         for translated in [false, true] {
-            if let Some(resolved) = self.match_model(model, protocol, translated) {
+            if let Some(resolved) = self.match_model(model, wire, translated) {
                 return Ok(resolved);
             }
         }
 
-        match self.defaults.get(&protocol) {
+        match self.defaults.get(&wire) {
             Some(index) => Ok(self.build_resolved(*index, model.to_string(), true)),
             None => Err(ResolveError::UnknownModel {
                 model: model.to_string(),
@@ -173,15 +174,15 @@ impl Registry {
     }
 
     /// One resolution pass. `translated` selects which providers are eligible:
-    /// those speaking `protocol` natively, or those an adapter can reach.
-    fn match_model(&self, model: &str, protocol: Protocol, translated: bool) -> Option<Resolved> {
+    /// those speaking `wire` natively, or those an adapter can reach.
+    fn match_model(&self, model: &str, wire: Wire, translated: bool) -> Option<Resolved> {
         let eligible = |index: usize| {
-            let upstream = self.providers[index].protocol();
+            let provider_wire = self.providers[index].wire;
             if translated {
-                (upstream != protocol && adapter_exists(protocol, upstream))
-                    .then_some(Some(Translation::new(protocol, upstream)))
+                (provider_wire != wire && adapter_exists(wire, provider_wire))
+                    .then_some(Some(Translation::new(wire, provider_wire)))
             } else {
-                (upstream == protocol).then_some(None)
+                (provider_wire == wire).then_some(None)
             }
         };
 
@@ -212,12 +213,12 @@ impl Registry {
         None
     }
 
-    /// The provider that answers unmatched routes on a protocol, used by the
+    /// The provider that answers unmatched routes on a wire, used by the
     /// catch-all where there is no model name to route on.
-    pub fn default_for(&self, protocol: Protocol) -> Result<Resolved, ResolveError> {
-        match self.defaults.get(&protocol) {
+    pub fn default_for(&self, wire: Wire) -> Result<Resolved, ResolveError> {
+        match self.defaults.get(&wire) {
             Some(index) => Ok(self.build_resolved(*index, String::new(), true)),
-            None => Err(ResolveError::NoDefault(protocol)),
+            None => Err(ResolveError::NoDefault(wire)),
         }
     }
 
@@ -235,7 +236,8 @@ impl Registry {
         let provider = &self.providers[index];
         Resolved {
             provider_id: provider.id.clone(),
-            upstream: provider.upstream,
+            wire: provider.wire,
+            transport: provider.transport,
             base_url: provider.base_url.clone(),
             credential: provider.credential.clone(),
             allow_client_credential: provider.allow_client_credential,
@@ -294,13 +296,13 @@ mod tests {
     const TWO_PROVIDERS: &str = r#"
 providers:
   - id: anthropic
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.anthropic.com
     api_key_env: K
     default: true
     models: ["claude-*"]
   - id: zai
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.z.ai/api/anthropic
     api_key_env: K
     models:
@@ -311,7 +313,7 @@ providers:
     #[test]
     fn exact_match_wins_and_can_rename() {
         let r = registry(TWO_PROVIDERS);
-        let got = r.resolve("glm-5.2", Protocol::Anthropic).unwrap();
+        let got = r.resolve("glm-5.2", Wire::AnthropicMessages).unwrap();
         assert_eq!(got.provider_id, "zai");
         assert_eq!(got.upstream_model, "glm-5.2-turbo");
         assert!(!got.via_default);
@@ -320,7 +322,7 @@ providers:
     #[test]
     fn wildcard_passes_the_requested_name_through_unchanged() {
         let r = registry(TWO_PROVIDERS);
-        let got = r.resolve("claude-opus-5", Protocol::Anthropic).unwrap();
+        let got = r.resolve("claude-opus-5", Wire::AnthropicMessages).unwrap();
         assert_eq!(got.provider_id, "anthropic");
         assert_eq!(got.upstream_model, "claude-opus-5");
     }
@@ -331,23 +333,23 @@ providers:
             r#"
 providers:
   - id: broad
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://broad.test
     models: ["claude-*"]
   - id: narrow
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://narrow.test
     models: ["claude-opus-*"]
 "#,
         );
         assert_eq!(
-            r.resolve("claude-opus-5", Protocol::Anthropic)
+            r.resolve("claude-opus-5", Wire::AnthropicMessages)
                 .unwrap()
                 .provider_id,
             "narrow"
         );
         assert_eq!(
-            r.resolve("claude-haiku-4-5", Protocol::Anthropic)
+            r.resolve("claude-haiku-4-5", Wire::AnthropicMessages)
                 .unwrap()
                 .provider_id,
             "broad"
@@ -360,44 +362,47 @@ providers:
             r#"
 providers:
   - id: proxy
-    upstream: openai
+    wire: openai_responses
     base_url: https://proxy.test
     models:
       - id: "fast-*"
         upstream_id: "accounts/tuneloop/models/*-turbo"
 "#,
         );
-        let got = r.resolve("fast-glm", Protocol::Openai).unwrap();
+        let got = r.resolve("fast-glm", Wire::OpenaiResponses).unwrap();
         assert_eq!(got.upstream_model, "accounts/tuneloop/models/glm-turbo");
     }
 
     #[test]
     fn an_openai_client_reaches_an_anthropic_provider_through_the_adapter() {
         // This used to be a refusal, and the refusal was the seam: Codex asking
-        // for a model an Anthropic-protocol provider serves is the whole point
+        // for a model an Anthropic-wire provider serves is the whole point
         // of the conversion.
         let r = registry(TWO_PROVIDERS);
-        let got = r.resolve("glm-5.2", Protocol::Openai).unwrap();
+        let got = r.resolve("glm-5.2", Wire::OpenaiResponses).unwrap();
         assert_eq!(got.provider_id, "zai");
         assert_eq!(got.upstream_model, "glm-5.2-turbo");
         assert_eq!(
             got.translate,
-            Some(Translation::new(Protocol::Openai, Protocol::Anthropic)),
+            Some(Translation::new(
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages
+            )),
             "the caller must be told the bytes will not pass through untouched"
         );
     }
 
-    /// The shape of the real deployment: one provider per protocol, each with
+    /// The shape of the real deployment: one provider per wire, each with
     /// its own family of model names.
     const BOTH_PROTOCOLS: &str = r#"
 providers:
   - id: anthropic
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.anthropic.com
     api_key_env: K
     models: ["claude-haiku-4-5", "claude-*"]
   - id: openai
-    upstream: openai
+    wire: openai_responses
     base_url: https://api.openai.com
     api_key_env: K
     models: ["gpt-5.6-sol", "gpt-*"]
@@ -413,46 +418,53 @@ providers:
             r#"
 providers:
   - id: anthropic
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.anthropic.com
     api_key_env: K
     models: ["gpt-5.6-sol"]
   - id: openai
-    upstream: openai
+    wire: openai_responses
     base_url: https://api.openai.com
     api_key_env: K
     models: ["gpt-*"]
 "#,
         );
-        let got = r.resolve("gpt-5.6-sol", Protocol::Openai).unwrap();
+        let got = r.resolve("gpt-5.6-sol", Wire::OpenaiResponses).unwrap();
         assert_eq!(got.provider_id, "openai");
         assert_eq!(got.translate, None, "no adapter should stand in the way");
     }
 
     #[test]
-    fn codex_reaches_both_families_from_one_protocol() {
+    fn codex_reaches_both_families_from_one_wire() {
         // What a Codex client actually sees: its own models untouched, and
         // Claude models reachable through the adapter, chosen by the name in
         // ~/.codex/config.toml alone.
         let r = registry(BOTH_PROTOCOLS);
 
-        let native = r.resolve("gpt-5.6-sol", Protocol::Openai).unwrap();
+        let native = r.resolve("gpt-5.6-sol", Wire::OpenaiResponses).unwrap();
         assert_eq!(native.provider_id, "openai");
         assert_eq!(native.translate, None);
 
-        let translated = r.resolve("claude-haiku-4-5", Protocol::Openai).unwrap();
+        let translated = r
+            .resolve("claude-haiku-4-5", Wire::OpenaiResponses)
+            .unwrap();
         assert_eq!(translated.provider_id, "anthropic");
         assert_eq!(translated.upstream_model, "claude-haiku-4-5");
         assert_eq!(
             translated.translate,
-            Some(Translation::new(Protocol::Openai, Protocol::Anthropic))
+            Some(Translation::new(
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages
+            ))
         );
     }
 
     #[test]
     fn an_anthropic_client_is_unaffected_by_the_adapter() {
         let r = registry(BOTH_PROTOCOLS);
-        let got = r.resolve("claude-haiku-4-5", Protocol::Anthropic).unwrap();
+        let got = r
+            .resolve("claude-haiku-4-5", Wire::AnthropicMessages)
+            .unwrap();
         assert_eq!(got.provider_id, "anthropic");
         assert_eq!(got.translate, None);
     }
@@ -466,20 +478,22 @@ providers:
             r#"
 providers:
   - id: openai
-    upstream: openai
+    wire: openai_responses
     base_url: https://api.openai.com
     api_key_env: K
     models: ["gpt-5.6-sol"]
 "#,
         );
-        let err = r.resolve("gpt-5.6-sol", Protocol::Anthropic).unwrap_err();
+        let err = r
+            .resolve("gpt-5.6-sol", Wire::AnthropicMessages)
+            .unwrap_err();
         assert!(matches!(err, ResolveError::UnknownModel { .. }));
     }
 
     #[test]
-    fn unknown_model_falls_through_to_the_protocol_default() {
+    fn unknown_model_falls_through_to_the_wire_default() {
         let r = registry(TWO_PROVIDERS);
-        let got = r.resolve("something-new", Protocol::Anthropic).unwrap();
+        let got = r.resolve("something-new", Wire::AnthropicMessages).unwrap();
         assert_eq!(got.provider_id, "anthropic");
         assert!(got.via_default);
     }
@@ -490,12 +504,14 @@ providers:
             r#"
 providers:
   - id: zai
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.z.ai
     models: ["glm-5.2"]
 "#,
         );
-        let err = r.resolve("claude-opus-5", Protocol::Anthropic).unwrap_err();
+        let err = r
+            .resolve("claude-opus-5", Wire::AnthropicMessages)
+            .unwrap_err();
         assert!(err.to_string().contains("glm-5.2"), "{err}");
     }
 
@@ -505,31 +521,34 @@ providers:
             r#"
 providers:
   - id: p
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://p.test
     models: ["claude-4.5-*"]
 "#,
         );
         // The '.' is a literal, so 'claude-4x5-foo' must not match it.
-        assert!(r.resolve("claude-4x5-foo", Protocol::Anthropic).is_err());
-        assert!(r.resolve("claude-4.5-foo", Protocol::Anthropic).is_ok());
+        assert!(r
+            .resolve("claude-4x5-foo", Wire::AnthropicMessages)
+            .is_err());
+        assert!(r.resolve("claude-4.5-foo", Wire::AnthropicMessages).is_ok());
     }
 
     #[test]
     fn an_anthropic_client_can_be_routed_to_a_bedrock_upstream() {
-        // The whole point of splitting Protocol from Upstream: one inbound
+        // The whole point of splitting Wire from Transport: one inbound
         // shape, two ways of reaching a provider, chosen per model.
         let r = registry(
             r#"
 providers:
   - id: anthropic
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.anthropic.com
     api_key_env: K
     default: true
     models: ["claude-haiku-*"]
   - id: bedrock
-    upstream: bedrock
+    wire: anthropic_messages
+    transport: bedrock
     region: us-east-1
     access_key_env: A
     secret_key_env: S
@@ -539,18 +558,20 @@ providers:
 "#,
         );
 
-        let direct = r.resolve("claude-haiku-4-5", Protocol::Anthropic).unwrap();
-        assert_eq!(direct.upstream, Upstream::Anthropic);
-        assert!(direct.upstream.relays_verbatim());
+        let direct = r
+            .resolve("claude-haiku-4-5", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(direct.transport, Transport::Http);
+        assert!(direct.transport.relays_verbatim());
 
-        let via_bedrock = r.resolve("claude-opus-5", Protocol::Anthropic).unwrap();
-        assert_eq!(via_bedrock.upstream, Upstream::Bedrock);
+        let via_bedrock = r.resolve("claude-opus-5", Wire::AnthropicMessages).unwrap();
+        assert_eq!(via_bedrock.transport, Transport::Bedrock);
         assert_eq!(
             via_bedrock.upstream_model,
             "us.anthropic.claude-opus-4-5-v1:0"
         );
         assert!(
-            !via_bedrock.upstream.relays_verbatim(),
+            !via_bedrock.transport.relays_verbatim(),
             "the forwarder must know it has to rewrite and transcode"
         );
         assert!(matches!(via_bedrock.credential, Credential::Aws { .. }));
@@ -576,7 +597,7 @@ providers:
             r#"
 providers:
   - id: anthropic
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.anthropic.com
     api_key_env: K
     default: true
@@ -596,6 +617,8 @@ providers:
             "diagnostics still show the pattern"
         );
         // The glob keeps routing names nobody enumerated.
-        assert!(r.resolve("claude-sonnet-5", Protocol::Anthropic).is_ok());
+        assert!(r
+            .resolve("claude-sonnet-5", Wire::AnthropicMessages)
+            .is_ok());
     }
 }

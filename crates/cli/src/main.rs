@@ -376,7 +376,10 @@ fn show(
         r.model_requested.as_deref().unwrap_or("-"),
         r.model_upstream
     );
-    println!("  provider    {} ({} upstream)", r.provider_id, r.upstream);
+    println!(
+        "  provider    {} ({} over {})",
+        r.provider_id, r.wire, r.transport
+    );
     println!("  upstream    {}", r.upstream_url);
     if let Some(harness) = &r.harness {
         println!(

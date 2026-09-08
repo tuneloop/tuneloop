@@ -116,7 +116,8 @@ def run(credential_mode):
     with open(config, "w") as f:
         f.write(f"""providers:
   - id: bedrock
-    upstream: bedrock
+    wire: anthropic_messages
+    transport: bedrock
     base_url: http://127.0.0.1:{port}
     region: us-east-1
 {credential}    default: true

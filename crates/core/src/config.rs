@@ -1,7 +1,8 @@
 //! Provider configuration.
 //!
-//! Two axes that used to be one. [`Protocol`] is the wire shape a *client*
-//! speaks to us. [`Upstream`] is how we reach a *provider*. They were the same
+//! Three axes that used to be one. [`Wire`] is a message format — the same type
+//! describes what a client speaks and what a provider serves, so translation is
+//! simply "they differ". [`Transport`] is how we reach a provider. They were one
 //! enum while every upstream spoke the protocol its clients did; Bedrock is the
 //! case that separates them — Anthropic in, SigV4-signed InvokeModel out.
 //!
@@ -34,87 +35,117 @@ pub enum ConfigError {
     DuplicateProvider(String),
     #[error("provider `{0}` needs a base_url")]
     MissingBaseUrl(String),
-    #[error("provider `{0}` is a bedrock upstream and needs a region (or an explicit base_url)")]
+    #[error(
+        "provider `{0}` uses the bedrock transport and needs a region (or an explicit base_url)"
+    )]
     MissingRegion(String),
     #[error("provider `{provider}` names ${var}, which is not set")]
     MissingEnv { provider: String, var: String },
     #[error(
-        "provider `{provider}` is a {upstream} upstream but configures {found} credentials; expected {expected}"
+        "provider `{provider}` uses the {transport} transport but configures {found} credentials; expected {expected}"
     )]
     WrongCredentialKind {
         provider: String,
-        upstream: Upstream,
+        transport: Transport,
         found: &'static str,
         expected: &'static str,
     },
-    #[error("providers `{first}` and `{second}` are both marked default for protocol {protocol}")]
+    #[error("providers `{first}` and `{second}` are both serve wire format {wire}")]
     DuplicateDefault {
         first: String,
         second: String,
-        protocol: Protocol,
+        wire: Wire,
     },
 }
 
-/// The wire shape a client speaks to the gateway.
+/// A message-API wire format.
+///
+/// The same type describes what a client speaks and what a provider serves,
+/// which is what makes the translation rule readable: convert when the two
+/// differ. Named by API rather than by vendor, because a vendor is not a format
+/// — z.ai and Moonshot both expose `anthropic_messages` endpoints, and OpenAI
+/// serves two different formats of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Protocol {
-    Anthropic,
-    Openai,
+#[serde(rename_all = "snake_case")]
+pub enum Wire {
+    /// Anthropic's Messages API: `/v1/messages`, and the hosts that speak it.
+    AnthropicMessages,
+    /// OpenAI's Responses API: `/v1/responses`. What Codex sends.
+    OpenaiResponses,
+    /// OpenAI's older chat-completions API. Recorded and relayed, but no
+    /// conversion to or from it exists — Codex dropped support for it in
+    /// v0.153.4, so nothing we serve needs one yet.
+    OpenaiChatCompletions,
 }
 
-impl fmt::Display for Protocol {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Protocol::Anthropic => "anthropic",
-            Protocol::Openai => "openai",
-        })
+impl Wire {
+    /// Which vendor's price list a provider serving this format bills against.
+    ///
+    /// A stand-in, and known to be wrong for third-party hosts: z.ai serving
+    /// `anthropic_messages` is not billed at Anthropic's rates. It holds for
+    /// every provider configured today, and the honest fix is a per-provider
+    /// override, which waits until one of those is actually priced.
+    pub fn price_list(self) -> &'static str {
+        match self {
+            Wire::AnthropicMessages => "anthropic",
+            Wire::OpenaiResponses | Wire::OpenaiChatCompletions => "openai",
+        }
+    }
+
+    /// The name recorded on a capture and shown in errors.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Wire::AnthropicMessages => "anthropic_messages",
+            Wire::OpenaiResponses => "openai_responses",
+            Wire::OpenaiChatCompletions => "openai_chat_completions",
+        }
     }
 }
 
-/// How the gateway reaches a provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Upstream {
-    /// Anthropic's API, or a host that speaks it (z.ai, Moonshot, and friends).
-    Anthropic,
-    /// OpenAI's API, or a host that speaks it.
-    Openai,
+impl fmt::Display for Wire {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How the gateway reaches a provider, independent of what format it speaks.
+///
+/// Split from [`Wire`] because the two are genuinely independent: Bedrock is an
+/// envelope — SigV4, model and stream in the URL, binary frames back — around a
+/// body that is otherwise ordinary Anthropic Messages. Fusing them would make
+/// "OpenAI format over Bedrock" inexpressible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    /// Plain HTTPS with a bearer credential. Almost everything.
+    #[default]
+    Http,
     /// Bedrock InvokeModel: SigV4, model and stream in the URL, and an
     /// AWS event stream on the way back rather than SSE.
     Bedrock,
 }
 
-impl Upstream {
-    /// The inbound protocol this upstream can serve.
-    pub fn serves(self) -> Protocol {
-        match self {
-            Upstream::Anthropic | Upstream::Bedrock => Protocol::Anthropic,
-            Upstream::Openai => Protocol::Openai,
-        }
-    }
-
+impl Transport {
     /// Whether request and response bytes pass through untouched.
     ///
     /// False for Bedrock, and unavoidably so: SigV4 signs a hash of the body,
     /// so the body must be final before signing, and the response arrives as
     /// binary event-stream frames that an Anthropic client cannot read. The
-    /// latency budget is therefore stated per upstream, not once for the
+    /// latency budget is therefore stated per transport, not once for the
     /// gateway.
     pub fn relays_verbatim(self) -> bool {
         match self {
-            Upstream::Anthropic | Upstream::Openai => true,
-            Upstream::Bedrock => false,
+            Transport::Http => true,
+            Transport::Bedrock => false,
         }
     }
 }
 
-impl fmt::Display for Upstream {
+impl fmt::Display for Transport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Upstream::Anthropic => "anthropic",
-            Upstream::Openai => "openai",
-            Upstream::Bedrock => "bedrock",
+            Transport::Http => "http",
+            Transport::Bedrock => "bedrock",
         })
     }
 }
@@ -154,8 +185,12 @@ impl ModelSpec {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Provider {
     pub id: String,
-    pub upstream: Upstream,
-    /// Optional for `bedrock`, where it is derived from `region`.
+    /// The message format this provider's endpoint speaks.
+    pub wire: Wire,
+    /// How to reach it. Defaults to plain HTTPS with a bearer credential.
+    #[serde(default)]
+    pub transport: Transport,
+    /// Optional for the `bedrock` transport, where it is derived from `region`.
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
@@ -245,19 +280,14 @@ impl fmt::Debug for Credential {
 #[derive(Debug, Clone)]
 pub struct ResolvedProvider {
     pub id: String,
-    pub upstream: Upstream,
+    pub wire: Wire,
+    pub transport: Transport,
     /// Trailing slash removed, so joining a path is unambiguous.
     pub base_url: String,
     pub credential: Credential,
     pub allow_client_credential: bool,
     pub default: bool,
     pub models: Vec<ModelSpec>,
-}
-
-impl ResolvedProvider {
-    pub fn protocol(&self) -> Protocol {
-        self.upstream.serves()
-    }
 }
 
 /// Bedrock's runtime endpoint is a function of the region.
@@ -296,7 +326,7 @@ impl Config {
         }
 
         let mut seen_ids = HashSet::new();
-        let mut default_for: Vec<(Protocol, String)> = Vec::new();
+        let mut default_for: Vec<(Wire, String)> = Vec::new();
         let mut resolved = Vec::with_capacity(self.providers.len());
 
         for provider in self.providers {
@@ -304,16 +334,16 @@ impl Config {
                 return Err(ConfigError::DuplicateProvider(provider.id));
             }
 
-            let protocol = provider.upstream.serves();
+            let wire = provider.wire;
             if provider.default {
-                if let Some((_, first)) = default_for.iter().find(|(p, _)| *p == protocol) {
+                if let Some((_, first)) = default_for.iter().find(|(w, _)| *w == wire) {
                     return Err(ConfigError::DuplicateDefault {
                         first: first.clone(),
                         second: provider.id,
-                        protocol,
+                        wire,
                     });
                 }
-                default_for.push((protocol, provider.id.clone()));
+                default_for.push((wire, provider.id.clone()));
             }
 
             let base_url = resolve_base_url(&provider)?;
@@ -321,7 +351,8 @@ impl Config {
 
             resolved.push(ResolvedProvider {
                 id: provider.id,
-                upstream: provider.upstream,
+                wire: provider.wire,
+                transport: provider.transport,
                 base_url,
                 credential,
                 allow_client_credential: provider.allow_client_credential,
@@ -335,10 +366,10 @@ impl Config {
 }
 
 fn resolve_base_url(provider: &Provider) -> Result<String, ConfigError> {
-    let raw = match (&provider.base_url, provider.upstream, &provider.region) {
+    let raw = match (&provider.base_url, provider.transport, &provider.region) {
         (Some(url), _, _) => url.clone(),
-        (None, Upstream::Bedrock, Some(region)) => bedrock_base_url(region),
-        (None, Upstream::Bedrock, None) => {
+        (None, Transport::Bedrock, Some(region)) => bedrock_base_url(region),
+        (None, Transport::Bedrock, None) => {
             return Err(ConfigError::MissingRegion(provider.id.clone()))
         }
         (None, _, _) => return Err(ConfigError::MissingBaseUrl(provider.id.clone())),
@@ -364,12 +395,12 @@ fn resolve_credential(
 
     let has_aws = provider.access_key_env.is_some() || provider.secret_key_env.is_some();
 
-    match provider.upstream {
-        Upstream::Bedrock => {
+    match provider.transport {
+        Transport::Bedrock => {
             if provider.api_key_env.is_some() {
                 return Err(ConfigError::WrongCredentialKind {
                     provider: provider.id.clone(),
-                    upstream: provider.upstream,
+                    transport: provider.transport,
                     found: "api_key_env",
                     expected: "bearer_token_env, or access_key_env and secret_key_env",
                 });
@@ -390,7 +421,7 @@ fn resolve_credential(
             else {
                 return Err(ConfigError::WrongCredentialKind {
                     provider: provider.id.clone(),
-                    upstream: provider.upstream,
+                    transport: provider.transport,
                     found: "an incomplete AWS credential",
                     expected: "bearer_token_env, or access_key_env and secret_key_env",
                 });
@@ -406,11 +437,11 @@ fn resolve_credential(
                 region,
             })
         }
-        Upstream::Anthropic | Upstream::Openai => {
+        Transport::Http => {
             if provider.bearer_token_env.is_some() {
                 return Err(ConfigError::WrongCredentialKind {
                     provider: provider.id.clone(),
-                    upstream: provider.upstream,
+                    transport: provider.transport,
                     found: "bearer_token_env",
                     expected: "api_key_env",
                 });
@@ -418,7 +449,7 @@ fn resolve_credential(
             if has_aws {
                 return Err(ConfigError::WrongCredentialKind {
                     provider: provider.id.clone(),
-                    upstream: provider.upstream,
+                    transport: provider.transport,
                     found: "AWS credentials",
                     expected: "api_key_env",
                 });
@@ -438,14 +469,14 @@ mod tests {
     const SAMPLE: &str = r#"
 providers:
   - id: anthropic
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.anthropic.com/
     api_key_env: ANTHROPIC_API_KEY
     default: true
     models: ["claude-*"]
 
   - id: zai
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.z.ai/api/anthropic
     api_key_env: ZAI_API_KEY
     models:
@@ -456,7 +487,8 @@ providers:
     const BEDROCK: &str = r#"
 providers:
   - id: bedrock
-    upstream: bedrock
+    wire: anthropic_messages
+    transport: bedrock
     region: us-east-1
     access_key_env: AWS_ACCESS_KEY_ID
     secret_key_env: AWS_SECRET_ACCESS_KEY
@@ -524,8 +556,8 @@ providers:
     fn rejects_two_defaults_for_one_protocol() {
         let yaml = r#"
 providers:
-  - {id: a, upstream: anthropic, base_url: https://a.test, default: true}
-  - {id: b, upstream: anthropic, base_url: https://b.test, default: true}
+  - {id: a, wire: anthropic_messages, base_url: https://a.test, default: true}
+  - {id: b, wire: anthropic_messages, base_url: https://b.test, default: true}
 "#;
         let err = Config::from_yaml(yaml, "test")
             .unwrap()
@@ -538,14 +570,14 @@ providers:
     fn bedrock_and_anthropic_both_serve_the_anthropic_protocol_so_only_one_can_default() {
         let yaml = r#"
 providers:
-  - {id: a, upstream: anthropic, base_url: https://a.test, default: true}
-  - {id: b, upstream: bedrock, region: us-east-1, default: true,
+  - {id: a, wire: anthropic_messages, base_url: https://a.test, default: true}
+  - {id: b, wire: anthropic_messages, transport: bedrock, region: us-east-1, default: true,
      access_key_env: AWS_ACCESS_KEY_ID, secret_key_env: AWS_SECRET_ACCESS_KEY}
 "#;
         let err = Config::from_yaml(yaml, "test")
             .unwrap()
             .resolve(&env(&aws_env()))
-            .expect_err("both serve Protocol::Anthropic");
+            .expect_err("both serve anthropic_messages");
         assert!(matches!(err, ConfigError::DuplicateDefault { .. }));
     }
 
@@ -559,15 +591,15 @@ providers:
             providers[0].base_url,
             "https://bedrock-runtime.us-east-1.amazonaws.com"
         );
-        assert_eq!(providers[0].protocol(), Protocol::Anthropic);
-        assert!(!providers[0].upstream.relays_verbatim());
+        assert_eq!(providers[0].wire, Wire::AnthropicMessages);
+        assert!(!providers[0].transport.relays_verbatim());
     }
 
     #[test]
     fn bedrock_without_a_region_says_so() {
         let yaml = r#"
 providers:
-  - {id: b, upstream: bedrock, access_key_env: AWS_ACCESS_KEY_ID,
+  - {id: b, wire: anthropic_messages, transport: bedrock, access_key_env: AWS_ACCESS_KEY_ID,
      secret_key_env: AWS_SECRET_ACCESS_KEY}
 "#;
         let err = Config::from_yaml(yaml, "test")
@@ -581,7 +613,7 @@ providers:
     fn a_bearer_key_on_a_bedrock_upstream_is_a_configuration_error() {
         let yaml = r#"
 providers:
-  - {id: b, upstream: bedrock, region: us-east-1, api_key_env: ANTHROPIC_API_KEY}
+  - {id: b, wire: anthropic_messages, transport: bedrock, region: us-east-1, api_key_env: ANTHROPIC_API_KEY}
 "#;
         let err = Config::from_yaml(yaml, "test")
             .unwrap()
@@ -594,7 +626,7 @@ providers:
     fn aws_keys_on_an_anthropic_upstream_are_a_configuration_error() {
         let yaml = r#"
 providers:
-  - {id: a, upstream: anthropic, base_url: https://a.test,
+  - {id: a, wire: anthropic_messages, base_url: https://a.test,
      access_key_env: AWS_ACCESS_KEY_ID, secret_key_env: AWS_SECRET_ACCESS_KEY}
 "#;
         let err = Config::from_yaml(yaml, "test")
@@ -608,7 +640,7 @@ providers:
     fn session_token_is_optional_and_carried_when_present() {
         let yaml = r#"
 providers:
-  - {id: b, upstream: bedrock, region: eu-west-1,
+  - {id: b, wire: anthropic_messages, transport: bedrock, region: eu-west-1,
      access_key_env: AWS_ACCESS_KEY_ID, secret_key_env: AWS_SECRET_ACCESS_KEY,
      session_token_env: AWS_SESSION_TOKEN}
 "#;
@@ -630,12 +662,41 @@ providers:
     }
 
     #[test]
-    fn upstreams_declare_whether_they_can_relay_bytes_untouched() {
-        assert!(Upstream::Anthropic.relays_verbatim());
-        assert!(Upstream::Openai.relays_verbatim());
-        assert!(!Upstream::Bedrock.relays_verbatim());
-        assert_eq!(Upstream::Bedrock.serves(), Protocol::Anthropic);
-        assert_eq!(Upstream::Openai.serves(), Protocol::Openai);
+    fn only_the_bedrock_transport_rewrites_bytes() {
+        assert!(Transport::Http.relays_verbatim());
+        assert!(!Transport::Bedrock.relays_verbatim());
+    }
+
+    #[test]
+    fn a_transport_does_not_imply_a_wire_format() {
+        // The point of the split: Bedrock is an envelope around a body that is
+        // otherwise ordinary Anthropic Messages, and saying so is what leaves
+        // room for the OpenAI format over the same transport.
+        let providers = Config::from_yaml(
+            r#"
+providers:
+  - {id: b, wire: anthropic_messages, transport: bedrock, region: us-east-1,
+     bearer_token_env: T}
+"#,
+            "test",
+        )
+        .unwrap()
+        .resolve(&|_: &str| Some("token".to_string()))
+        .unwrap();
+        assert_eq!(providers[0].wire, Wire::AnthropicMessages);
+        assert_eq!(providers[0].transport, Transport::Bedrock);
+    }
+
+    #[test]
+    fn transport_defaults_to_plain_http() {
+        let providers = Config::from_yaml(
+            "providers:\n  - {id: a, wire: openai_responses, base_url: https://a.test, api_key_env: K}",
+            "test",
+        )
+        .unwrap()
+        .resolve(&|_: &str| Some("k".to_string()))
+        .unwrap();
+        assert_eq!(providers[0].transport, Transport::Http);
     }
 
     #[test]
@@ -679,7 +740,7 @@ providers:
         let yaml = r#"
 providers:
   - id: anthropic-subscription
-    upstream: anthropic
+    wire: anthropic_messages
     base_url: https://api.anthropic.com
     allow_client_credential: true
     models: ["claude-*"]
@@ -697,7 +758,8 @@ providers:
         let yaml = r#"
 providers:
   - id: bedrock
-    upstream: bedrock
+    wire: anthropic_messages
+    transport: bedrock
     region: us-east-1
     bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
     models: ["claude-*"]
@@ -721,7 +783,8 @@ providers:
         let yaml = r#"
 providers:
   - id: bedrock
-    upstream: bedrock
+    wire: anthropic_messages
+    transport: bedrock
     region: us-east-1
     bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
     access_key_env: AWS_ACCESS_KEY_ID
@@ -743,7 +806,7 @@ providers:
     fn a_bearer_token_on_a_non_bedrock_upstream_is_a_configuration_error() {
         let yaml = r#"
 providers:
-  - {id: a, upstream: anthropic, base_url: https://a.test,
+  - {id: a, wire: anthropic_messages, base_url: https://a.test,
      bearer_token_env: AWS_BEARER_TOKEN_BEDROCK}
 "#;
         let err = Config::from_yaml(yaml, "test")
@@ -757,7 +820,7 @@ providers:
     fn a_bedrock_bearer_token_never_appears_in_debug() {
         let yaml = r#"
 providers:
-  - {id: b, upstream: bedrock, region: us-east-1,
+  - {id: b, wire: anthropic_messages, transport: bedrock, region: us-east-1,
      bearer_token_env: AWS_BEARER_TOKEN_BEDROCK}
 "#;
         let providers = Config::from_yaml(yaml, "test")

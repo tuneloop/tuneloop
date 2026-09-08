@@ -16,7 +16,7 @@ pub mod time;
 pub mod translate;
 pub mod writer;
 
-pub use config::{Config, Credential, ModelSpec, Protocol, Provider, Upstream};
+pub use config::{Config, Credential, ModelSpec, Provider, Transport, Wire};
 pub use peek::{peek, Peek};
 pub use record::{CaptureRecord, Shape, Usage, UsageSource};
 pub use registry::{Registry, ResolveError, Resolved};

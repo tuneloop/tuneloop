@@ -160,7 +160,7 @@ impl Store {
             &received_at,
             &record.key_prefix,
             &record.provider_id,
-            &record.upstream,
+            &record.transport,
             &record.model_requested,
             &record.model_upstream,
             &record.path,

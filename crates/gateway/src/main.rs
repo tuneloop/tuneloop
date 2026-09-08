@@ -46,7 +46,8 @@ async fn main() -> anyhow::Result<()> {
     for provider in &providers {
         tracing::info!(
             id = %provider.id,
-            upstream = %provider.upstream,
+            wire = %provider.wire,
+            transport = %provider.transport,
             base_url = %provider.base_url,
             "provider configured"
         );

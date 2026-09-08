@@ -1,6 +1,6 @@
 providers:
   - id: anthropic
-    upstream: anthropic
+    wire: anthropic_messages
     allow_client_credential: true
     base_url: https://api.anthropic.com
     api_key_env: ANTHROPIC_API_KEY
@@ -16,7 +16,8 @@ providers:
       # a client would send the pattern back verbatim.
       - "claude-*"
   - id: bedrock
-    upstream: bedrock
+    wire: anthropic_messages
+    transport: bedrock
     region: us-east-1
     bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
     default: false
@@ -38,11 +39,11 @@ providers:
       - id: bedrock-claude-opus-4-8
         upstream_id: us.anthropic.claude-opus-4-8
   - id: openai
-    upstream: openai
+    wire: openai_responses
     base_url: https://api.openai.com
     api_key_env: OPENAI_API_KEY
-    # The default provider for the OpenAI protocol. `default` is per protocol,
-    # so this does not compete with the anthropic entry above.
+    # The default provider for this wire format. `default` is per wire, so it
+    # does not compete with the anthropic_messages entry above.
     default: true
     models:
       # Codex has no gateway model discovery: `model` comes from

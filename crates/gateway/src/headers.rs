@@ -11,7 +11,7 @@
 //! a client must not be able to override those by sending its own.
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
-use tuneloop_core::config::{Credential, Upstream};
+use tuneloop_core::config::{Credential, Transport, Wire};
 
 /// Headers scoped to a single connection (RFC 9110 §7.6.1).
 const HOP_BY_HOP: &[&str] = &[
@@ -75,11 +75,7 @@ fn is_never_forward(name: &str) -> bool {
 /// Note that headers named in the client's own `Connection:` value are dropped
 /// too — that field lists further headers scoped to that connection, and
 /// forwarding one is a request-smuggling foothold.
-pub fn upstream_headers(
-    inbound: &HeaderMap,
-    plan: CredentialPlan<'_>,
-    upstream: Upstream,
-) -> HeaderMap {
+pub fn upstream_headers(inbound: &HeaderMap, plan: CredentialPlan<'_>, wire: Wire) -> HeaderMap {
     let connection_scoped = connection_scoped_names(inbound);
     let forwarding = matches!(plan, CredentialPlan::ForwardClient);
 
@@ -98,7 +94,7 @@ pub fn upstream_headers(
     }
 
     if let CredentialPlan::Provider(credential) = plan {
-        apply_credential(&mut out, credential, upstream);
+        apply_credential(&mut out, credential, wire);
     }
     out
 }
@@ -117,17 +113,28 @@ fn connection_scoped_names(inbound: &HeaderMap) -> Vec<String> {
 
 /// Attach the provider's credential in the shape that provider expects.
 ///
+/// Keyed on the *wire format*, not the transport: `x-api-key` versus
+/// `Authorization: Bearer` is a property of the API being spoken, which is why
+/// a z.ai endpoint speaking `anthropic_messages` wants the Anthropic header
+/// even though z.ai is not Anthropic.
+///
 /// AWS is deliberately absent: SigV4 derives `authorization` and the
 /// `x-amz-*` set from the finished request, so signing happens after the body
 /// is final rather than here.
-fn apply_credential(headers: &mut HeaderMap, credential: &Credential, upstream: Upstream) {
-    match (credential, upstream) {
-        (Credential::ApiKey(key), Upstream::Anthropic) => {
+fn apply_credential(headers: &mut HeaderMap, credential: &Credential, wire: Wire) {
+    match (credential, wire) {
+        (Credential::ApiKey(key), Wire::AnthropicMessages) => {
             if let Ok(value) = HeaderValue::from_str(key) {
                 insert_secret(headers, "x-api-key", value);
             }
         }
-        (Credential::ApiKey(key), Upstream::Openai) => {
+        (Credential::ApiKey(key), Wire::OpenaiResponses) => {
+            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
+                insert_secret(headers, "authorization", value);
+            }
+        }
+        // Chat completions uses the same bearer header as Responses.
+        (Credential::ApiKey(key), Wire::OpenaiChatCompletions) => {
             if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
                 insert_secret(headers, "authorization", value);
             }
@@ -193,7 +200,7 @@ mod tests {
         let out = upstream_headers(
             &inbound,
             CredentialPlan::Provider(&Credential::None),
-            Upstream::Anthropic,
+            Wire::AnthropicMessages,
         );
 
         for name in [
@@ -220,7 +227,7 @@ mod tests {
         let out = upstream_headers(
             &inbound,
             CredentialPlan::Provider(&Credential::None),
-            Upstream::Anthropic,
+            Wire::AnthropicMessages,
         );
         assert_eq!(names(&out), vec!["content-type"]);
     }
@@ -237,7 +244,7 @@ mod tests {
         let out = upstream_headers(
             &inbound,
             CredentialPlan::Provider(&Credential::None),
-            Upstream::Anthropic,
+            Wire::AnthropicMessages,
         );
         assert_eq!(names(&out), vec!["content-type"]);
     }
@@ -252,7 +259,7 @@ mod tests {
         let out = upstream_headers(
             &inbound,
             CredentialPlan::Provider(&Credential::None),
-            Upstream::Anthropic,
+            Wire::AnthropicMessages,
         );
         assert_eq!(names(&out), vec!["content-type"]);
     }
@@ -263,7 +270,7 @@ mod tests {
         let out = upstream_headers(
             &inbound,
             CredentialPlan::Provider(&Credential::None),
-            Upstream::Anthropic,
+            Wire::AnthropicMessages,
         );
         assert!(out.is_empty(), "{:?}", names(&out));
     }
@@ -277,7 +284,11 @@ mod tests {
             ("x-tuneloop-key", "tl_sk_gateway"),
             ("anthropic-beta", "oauth-2025-04-20"),
         ]);
-        let out = upstream_headers(&inbound, CredentialPlan::ForwardClient, Upstream::Anthropic);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::ForwardClient,
+            Wire::AnthropicMessages,
+        );
 
         assert_eq!(
             out.get("authorization").unwrap(),
@@ -303,7 +314,11 @@ mod tests {
             ("authorization", "Bearer users-own"),
             ("x-api-key", "tl_sk_gateway"),
         ]);
-        let out = upstream_headers(&inbound, CredentialPlan::ForwardClient, Upstream::Anthropic);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::ForwardClient,
+            Wire::AnthropicMessages,
+        );
         assert_eq!(out.get("authorization").unwrap(), "Bearer users-own");
         assert!(out.get("x-api-key").is_none());
     }
@@ -317,7 +332,7 @@ mod tests {
         let out = upstream_headers(
             &inbound,
             CredentialPlan::Provider(&Credential::ApiKey("sk-ant-real".into())),
-            Upstream::Anthropic,
+            Wire::AnthropicMessages,
         );
         let sent = out.get("x-api-key").unwrap().to_str().unwrap();
         assert_eq!(sent, "sk-ant-real");
@@ -334,7 +349,7 @@ mod tests {
         let anthropic = upstream_headers(
             &HeaderMap::new(),
             CredentialPlan::Provider(&credential),
-            Upstream::Anthropic,
+            Wire::AnthropicMessages,
         );
         assert_eq!(anthropic.get("x-api-key").unwrap(), "k");
         assert!(anthropic.get("authorization").is_none());
@@ -342,7 +357,7 @@ mod tests {
         let openai = upstream_headers(
             &HeaderMap::new(),
             CredentialPlan::Provider(&credential),
-            Upstream::Openai,
+            Wire::OpenaiResponses,
         );
         assert_eq!(openai.get("authorization").unwrap(), "Bearer k");
         assert!(openai.get("x-api-key").is_none());
@@ -359,7 +374,7 @@ mod tests {
         let out = upstream_headers(
             &HeaderMap::new(),
             CredentialPlan::Provider(&credential),
-            Upstream::Bedrock,
+            Wire::AnthropicMessages,
         );
         assert!(out.is_empty(), "{:?}", names(&out));
     }
@@ -375,7 +390,7 @@ mod tests {
         let out = upstream_headers(
             &inbound,
             CredentialPlan::Provider(&Credential::None),
-            Upstream::Bedrock,
+            Wire::AnthropicMessages,
         );
         assert_eq!(names(&out), vec!["content-type"]);
     }
@@ -385,7 +400,7 @@ mod tests {
         let out = upstream_headers(
             &HeaderMap::new(),
             CredentialPlan::Provider(&Credential::ApiKey("sk-ant-real".into())),
-            Upstream::Anthropic,
+            Wire::AnthropicMessages,
         );
         assert!(out.get("x-api-key").unwrap().is_sensitive());
     }
@@ -400,7 +415,7 @@ mod tests {
         let out = upstream_headers(
             &inbound,
             CredentialPlan::Provider(&Credential::None),
-            Upstream::Anthropic,
+            Wire::AnthropicMessages,
         );
         assert!(out.is_empty(), "{:?}", names(&out));
     }
@@ -414,7 +429,7 @@ mod tests {
         let out = upstream_headers(
             &inbound,
             CredentialPlan::Provider(&Credential::None),
-            Upstream::Anthropic,
+            Wire::AnthropicMessages,
         );
         assert_eq!(out.get_all("anthropic-beta").iter().count(), 2);
     }

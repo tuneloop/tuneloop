@@ -123,7 +123,7 @@ def main():
     with open(config, "w") as f:
         f.write(f"""providers:
   - id: openai
-    upstream: openai
+    wire: openai_responses
     base_url: http://127.0.0.1:{upstream_port}
     api_key_env: MOCK_OPENAI_KEY
     default: true
@@ -196,8 +196,8 @@ def main():
         time.sleep(1.0)
         record = tail(spool)[-1]
         usage = record["usage"]
-        failures += [not check("recorded as the openai protocol",
-                               record["inbound_protocol"] == "openai", record["inbound_protocol"])]
+        failures += [not check("recorded as the openai_responses format",
+                               record["inbound_protocol"] == "openai_responses", record["inbound_protocol"])]
         failures += [not check("stream recognised", record["stream"] is True)]
         failures += [not check(
             "input made disjoint from the cached prefix",
