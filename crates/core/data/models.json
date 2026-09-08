@@ -108,6 +108,20 @@
       "cache_write_1h": 0.25,
       "cache_read": 0.02
     },
+    "gpt-5.5": {
+      "input": 5.0,
+      "output": 30.0,
+      "cache_write_5m": 5.0,
+      "cache_write_1h": 5.0,
+      "cache_read": 0.5
+    },
+    "gpt-5.4": {
+      "input": 2.5,
+      "output": 15.0,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 2.5,
+      "cache_read": 0.25
+    },
     "gpt-5.4-mini": {
       "input": 0.75,
       "output": 4.5,
