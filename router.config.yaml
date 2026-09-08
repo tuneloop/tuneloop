@@ -21,9 +21,15 @@ providers:
     bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
     default: false
     models:
+      # Inference-profile ids, not bare model ids: Bedrock refuses on-demand
+      # invocation of a bare id. The `us.` prefix is the cross-region profile;
+      # a `global.` variant also exists. Note the newer models carry no date
+      # suffix -- `aws bedrock list-inference-profiles` is the source of truth.
       - id: bedrock-haiku
-        upstream_id: anthropic.claude-haiku-4-5-20251001-v1:0
+        upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
       - id: bedrock-sonnet
-        upstream_id: anthropic.claude-sonnet-5
+        upstream_id: us.anthropic.claude-sonnet-5
+      - id: bedrock-opus
+        upstream_id: us.anthropic.claude-opus-5
       - id: bedrock-opus-4-8
-        upstream_id: anthropic.claude-opus-4-8
+        upstream_id: us.anthropic.claude-opus-4-8
