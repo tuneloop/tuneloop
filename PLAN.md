@@ -417,17 +417,19 @@ already in `request_headers`:
   encrypted reasoning and replays it. The reasoning-affinity constraint above is
   therefore live on this path, not hypothetical.
 
-**Codex declares tools as an input item, not a top-level array.** There is no
-`tools` key on the request at all; instead an `additional_tools` item carries
-named groups — `functions` (exec, wait, request_user_input) and
-`collaboration` (spawn_agent, list_agents, send_message and friends, which is
-how Codex runs subagents). Nine tools on a turn that first recorded zero. The
-reader now falls back to that item, and skips `reasoning` and `additional_tools`
-when counting messages, since neither is a conversation turn and counting them
-made Codex turns look longer than equivalent Anthropic ones.
+**`tool_count` reads zero for Codex, deliberately.** There is no `tools` key on
+a Codex request; an `additional_tools` input item carries named groups instead.
+Digging them out was built and then removed: the count is tools *offered*, which
+is a client fingerprint rather than a routing input — the brief's criteria are
+repo, task type, domain and complexity, none of which a menu size speaks to — and
+it is not worth parsing a shape nothing else reads. What the model actually
+*called* is in the response, and is not captured either, for the same reason.
 
-The three shape fields were all wrong on the same real turn, and are now
-19 messages / 9 tools / 33,993 system bytes against 24 / 0 / 0.
+`message_count` does skip `reasoning` and `additional_tools` items, because
+neither is a conversation turn and counting them made Codex turns look longer
+than equivalent Anthropic ones, which defeats a field that exists to compare
+across harnesses. On one real turn: 19 messages and 33,993 system bytes, against
+24 and 0 before.
 
 One thing left unexplained: the session opened with two requests 53ms apart
 carrying different bodies (60KB and 34KB) and different response ids. Not a

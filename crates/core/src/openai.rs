@@ -107,7 +107,11 @@ pub fn shape_from_request(body: &[u8], wire: Wire) -> Shape {
 
     Shape {
         message_count,
-        tool_count: tool_count(&value, items),
+        tool_count: value
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|t| t.len() as u32)
+            .unwrap_or(0),
         system_bytes,
         has_images: items.is_some_and(contains_image),
         // `reasoning.effort` on Responses, `reasoning_effort` on chat. Absent
@@ -125,50 +129,18 @@ pub fn shape_from_request(body: &[u8], wire: Wire) -> Shape {
 
 /// Input items that are not conversation turns.
 ///
-/// `reasoning` is model state being replayed, and `additional_tools` is a
+/// `reasoning` is model state being replayed, and `additional_tools` is a tool
 /// declaration block. Counting them would make a Codex turn look several
 /// messages longer than the equivalent Anthropic one, and the whole point of
 /// the field is to compare across harnesses.
-const NON_TURN_ITEMS: &[&str] = &["reasoning", "additional_tools"];
-
-/// How many tools the request declares.
 ///
-/// The documented place is a top-level `tools` array, which chat completions
-/// uses. Codex does not send one at all: it ships an `additional_tools` input
-/// item holding named groups of tools. Reading only the top level reported zero
-/// tools for a session that had nine, across `functions` and `collaboration`
-/// groups — the latter being how Codex spawns subagents.
-fn tool_count(value: &Value, items: Option<&Value>) -> u32 {
-    if let Some(tools) = value.get("tools").and_then(Value::as_array) {
-        return tools.len() as u32;
-    }
-    items
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
-                .map(|item| group_tool_count(item.get("tools")))
-                .sum()
-        })
-        .unwrap_or(0)
-}
-
-/// Tools inside an `additional_tools` item, which nests them one level under
-/// named groups. A group that names no nested tools is itself the tool.
-fn group_tool_count(tools: Option<&Value>) -> u32 {
-    tools
-        .and_then(Value::as_array)
-        .map(|groups| {
-            groups
-                .iter()
-                .map(|group| match group.get("tools").and_then(Value::as_array) {
-                    Some(nested) => nested.len() as u32,
-                    None => 1,
-                })
-                .sum()
-        })
-        .unwrap_or(0)
-}
+/// Note that `tool_count` therefore reads zero for every Codex turn: Codex
+/// declares its tools inside that `additional_tools` item rather than in the
+/// top-level `tools` array, and digging them out is deliberately not done. The
+/// count is tools *offered*, which is a client fingerprint rather than anything
+/// the router acts on, and is not worth a second parse of a shape we would
+/// otherwise never read.
+const NON_TURN_ITEMS: &[&str] = &["reasoning", "additional_tools"];
 
 /// Bytes carried by `system`- and `developer`-role items in an input array.
 ///
@@ -380,23 +352,13 @@ pub fn usage_from_chat_json(body: &[u8]) -> Usage {
         .unwrap_or_default()
 }
 
-/// Candidate spellings for the cache-write count.
+/// Cache-write tokens from a `*_tokens_details` object.
 ///
-/// OpenAI prices cache writes on its current flagship models, so a count must
-/// be reported somewhere, but the field name is **not verified against a real
-/// response** — these are the plausible mirrors of `cached_tokens`. The raw
-/// response bytes are stored, so the first turn that actually writes to cache
-/// settles this; until then a name we do not recognise reads as zero, which
-/// under-bills rather than inventing a number.
-const CACHE_WRITE_KEYS: &[&str] = &["cache_write_tokens", "cache_creation_tokens"];
-
-/// Cache-write tokens from a `*_tokens_details` object, if it reports any.
+/// `cache_write_tokens`, confirmed against a real turn: 23,231 cached + 16,271
+/// written + 3 new summed exactly to the reported 39,505 `input_tokens`, which
+/// is also what settled that both counts are subsets rather than additions.
 fn cache_write_from(usage: &Value, details: &str) -> u64 {
-    CACHE_WRITE_KEYS
-        .iter()
-        .map(|key| counter(usage, &[details, key]))
-        .find(|count| *count > 0)
-        .unwrap_or(0)
+    counter(usage, &[details, "cache_write_tokens"])
 }
 
 /// `{input_tokens, output_tokens, input_tokens_details{cached_tokens},
@@ -533,17 +495,20 @@ mod tests {
     }
 
     #[test]
-    fn an_unrecognised_cache_write_name_reads_as_zero() {
-        // The field name is not verified against a real response. A name we do
-        // not know must under-bill rather than invent a number, and the raw
-        // bytes are stored so it stays recoverable.
+    fn a_real_turns_counts_reconcile_exactly() {
+        // Captured from a live Codex turn. The three parts summing to the
+        // reported total is what proves cached and written are subsets of
+        // `input_tokens` rather than additions to it.
         let usage = usage_from_responses_json(
-            br#"{"usage":{"input_tokens":100,
-                 "input_tokens_details":{"cached_tokens":0,"some_future_name":40},
-                 "output_tokens":1}}"#,
+            br#"{"usage":{"input_tokens":39505,
+                 "input_tokens_details":{"cache_write_tokens":16271,"cached_tokens":23231},
+                 "output_tokens":164,"output_tokens_details":{"reasoning_tokens":53},
+                 "total_tokens":39669}}"#,
         );
-        assert_eq!(usage.cache_creation_tokens, 0);
-        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.cache_read_tokens, 23231);
+        assert_eq!(usage.cache_creation_tokens, 16271);
+        assert_eq!(usage.input_tokens, 3, "39505 - 23231 - 16271");
+        assert_eq!(usage.thinking_tokens, 53);
     }
 
     #[test]
@@ -645,25 +610,6 @@ data: [DONE]\n\n";
     }
 
     #[test]
-    fn codex_declares_its_tools_as_an_input_item_not_a_top_level_array() {
-        // Codex sends no `tools` key at all. Reading only the top level
-        // reported zero tools for a session that visibly ran nine.
-        let body = br#"{"model":"gpt-5.6-sol","input":[
-            {"type":"additional_tools","role":"developer","tools":[
-                {"name":"functions","tools":[{"name":"exec"},{"name":"wait"},
-                                             {"name":"request_user_input"}]},
-                {"name":"collaboration","tools":[{"name":"spawn_agent"},
-                                                 {"name":"list_agents"}]}]},
-            {"role":"user","content":[{"type":"input_text","text":"hi"}]}]}"#;
-        let shape = shape_from_request(body, Wire::Responses);
-        assert_eq!(shape.tool_count, 5, "leaf tools across both groups");
-        assert_eq!(
-            shape.message_count, 1,
-            "the declaration block is not a conversation turn"
-        );
-    }
-
-    #[test]
     fn replayed_reasoning_is_not_counted_as_a_turn() {
         // Codex replays encrypted reasoning items alongside the conversation.
         // Counting them makes its turns look longer than equivalent Anthropic
@@ -675,13 +621,6 @@ data: [DONE]\n\n";
             {"type":"custom_tool_call_output","call_id":"c1","output":"..."},
             {"type":"message","role":"assistant","content":[]}]}"#;
         assert_eq!(shape_from_request(body, Wire::Responses).message_count, 4);
-    }
-
-    #[test]
-    fn a_top_level_tools_array_still_wins_where_one_is_sent() {
-        let body = br#"{"tools":[{"type":"function"},{"type":"function"}],
-                        "input":[{"type":"additional_tools","tools":[{"name":"x"}]}]}"#;
-        assert_eq!(shape_from_request(body, Wire::Responses).tool_count, 2);
     }
 
     #[test]
