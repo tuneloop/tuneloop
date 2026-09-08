@@ -471,23 +471,37 @@ providers:
 
     #[test]
     fn a_conversion_that_does_not_exist_is_still_refused() {
-        // Only Responses -> Anthropic is implemented. An Anthropic client must
-        // not be handed an OpenAI provider on the strength of a conversion
-        // nobody wrote.
+        // Responses and Messages convert both ways; chat completions converts
+        // to neither. A client must not be handed a provider on the strength of
+        // a conversion nobody wrote.
         let r = registry(
             r#"
 providers:
-  - id: openai
-    wire: openai_responses
-    base_url: https://api.openai.com
+  - id: legacy
+    wire: openai_chat_completions
+    base_url: https://legacy.test
     api_key_env: K
-    models: ["gpt-5.6-sol"]
+    models: ["some-model"]
 "#,
         );
         let err = r
-            .resolve("gpt-5.6-sol", Wire::AnthropicMessages)
+            .resolve("some-model", Wire::AnthropicMessages)
             .unwrap_err();
         assert!(matches!(err, ResolveError::UnknownModel { .. }));
+    }
+
+    #[test]
+    fn claude_code_reaches_an_openai_provider_through_the_reverse_adapter() {
+        let r = registry(BOTH_PROTOCOLS);
+        let got = r.resolve("gpt-5.6-sol", Wire::AnthropicMessages).unwrap();
+        assert_eq!(got.provider_id, "openai");
+        assert_eq!(
+            got.translate,
+            Some(Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiResponses
+            ))
+        );
     }
 
     #[test]

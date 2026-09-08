@@ -477,7 +477,37 @@ agent-id header, and 91% of that session's spend belonged to a subagent.
 JSON header on the request path, and traffic classification has no consumer yet.
 It is in `request_headers` and queryable from jsonb until then.
 
-### M2b — Codex onto non-OpenAI models
+### M2b — routing across wire formats
+
+Both conversions exist: `openai_responses` ↔ `anthropic_messages`. So Codex
+reaches Claude models and Claude Code reaches gpt models, chosen by the model
+name in the client's own config and nothing else. `openai_chat_completions`
+converts to neither, deliberately — Codex dropped it in v0.153.4 and nothing we
+serve needs it.
+
+*Green as of 2026-09-08*: `scripts/codex-anthropic-check.py` (29 checks) and
+`scripts/claude-openai-check.py` (31), each asserting all three hops against a
+mock of the target provider and the request shape a real client sends.
+
+The two directions are not symmetric, and the asymmetries are the design:
+
+* **Structure.** Anthropic nests tool calls and results as blocks *inside* a
+  message; the Responses shape lifts them out as top-level items. One direction
+  collapses, the other expands.
+* **Reasoning.** Neither direction can carry it, for different reasons.
+  Anthropic thinking blocks hold a signature only Anthropic verifies; OpenAI
+  reasoning is ciphertext bound to the issuing organization. Both are dropped
+  and named in `dropped`, and the checks assert that neither ever reaches a
+  client that could not read it.
+* **Usage.** Responses reports `input_tokens` inclusive of cached and written;
+  Anthropic reports the three disjoint. Each direction converts, and getting it
+  backwards would show a developer a number that does not match their bill.
+* **The thinking budget has no equivalent.** `thinking.budget_tokens` is a token
+  count and `reasoning.effort` is a named level; deriving one from the other
+  would be a guess, so it is dropped. The models this reaches reason by default,
+  so nothing is lost but control.
+
+### M2b notes — Codex onto non-OpenAI models
 
 Two decisions, taken 2026-09-08:
 

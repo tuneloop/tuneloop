@@ -21,7 +21,7 @@ use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use tuneloop_core::config::{Credential, Transport};
 use tuneloop_core::record::redact_headers;
-use tuneloop_core::translate::{self, ResponsesEncoder};
+use tuneloop_core::translate::{self, Encoder};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
@@ -304,10 +304,9 @@ async fn relay(
     // the response arrives as binary frames; and a translated request, because
     // the upstream does not speak the protocol the client used.
     let bedrock = resolved.transport == Transport::Bedrock;
-    let translating = resolved.translate.is_some();
 
-    let (path_and_query, body, wants_stream) = if translating {
-        match translate::responses_to_anthropic(&body, &resolved.upstream_model) {
+    let (path_and_query, body, wants_stream) = if let Some(conversion) = resolved.translate {
+        match translate::request(&body, conversion.to, &resolved.upstream_model) {
             Ok(translated) => {
                 if !translated.dropped.is_empty() {
                     // A capability the upstream is not being told about. Visible
@@ -326,9 +325,9 @@ async fn relay(
                          send `stream: true`",
                     );
                 }
-                in_flight.response_wire = Some(Wire::AnthropicMessages);
+                in_flight.response_wire = Some(conversion.to);
                 (
-                    "/v1/messages".to_string(),
+                    translate::upstream_path(conversion.to).to_string(),
                     Bytes::from(translated.body),
                     translated.stream,
                 )
@@ -476,16 +475,19 @@ async fn relay(
             // content-type is authoritative and costs nothing.
             in_flight.stream = is_event_stream(&headers);
 
-            let out = if translating {
-                // Anthropic SSE in, Responses SSE out. The client cannot read
-                // what the provider sent.
+            let out = if let Some(encoder) = resolved.translate.and_then(|c| {
+                Encoder::for_target(
+                    c.to,
+                    &in_flight.model_requested.clone().unwrap_or_default(),
+                    in_flight.id.clone(),
+                    in_flight.received_at_ms / 1000,
+                )
+            }) {
+                // One format in, another out. The client cannot read what the
+                // provider sent.
                 axum::body::Body::new(crate::translate::TranslatedBody::new(
                     body,
-                    ResponsesEncoder::new(
-                        &in_flight.model_requested.clone().unwrap_or_default(),
-                        format!("resp_{}", in_flight.id),
-                        in_flight.received_at_ms / 1000,
-                    ),
+                    encoder,
                     state.capture.clone(),
                     in_flight,
                     status.as_u16(),

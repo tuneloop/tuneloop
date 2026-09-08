@@ -1,4 +1,4 @@
-//! The translated response body: Anthropic SSE in, Responses SSE out.
+//! The translated response body: one SSE format in, another out.
 //!
 //! Structurally the same job as `bedrock.rs` — decode one wire format, emit
 //! another, and keep the provider's own bytes as the ground truth for capture,
@@ -17,7 +17,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
-use tuneloop_core::translate::ResponsesEncoder;
+use tuneloop_core::translate::Encoder;
 
 use crate::capture::{Capture, Captured, InFlight};
 
@@ -26,7 +26,7 @@ const MAX_CAPTURED_RESPONSE: usize = 32 * 1024 * 1024;
 
 pub struct TranslatedBody {
     inner: Incoming,
-    encoder: ResponsesEncoder,
+    encoder: Encoder,
     /// Upstream bytes not yet forming a complete SSE event.
     partial: Vec<u8>,
     /// Frames encoded but not yet handed to the client.
@@ -52,7 +52,7 @@ impl TranslatedBody {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         inner: Incoming,
-        encoder: ResponsesEncoder,
+        encoder: Encoder,
         capture: Option<Capture>,
         in_flight: InFlight,
         status: u16,

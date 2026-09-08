@@ -11,7 +11,7 @@
 //! a client must not be able to override those by sending its own.
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
-use tuneloop_core::config::{Credential, Transport, Wire};
+use tuneloop_core::config::{Credential, Wire};
 
 /// Headers scoped to a single connection (RFC 9110 §7.6.1).
 const HOP_BY_HOP: &[&str] = &[

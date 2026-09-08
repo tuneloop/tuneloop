@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""End-to-end check of Claude Code talking to a gpt model through the adapter.
+
+The mirror of `codex-anthropic-check.py`. Sends the request shape a real Claude
+Code turn has — a system prompt, tool_use and tool_result nested as blocks
+inside messages, an image, and a signed thinking block that cannot travel — and
+asserts all three hops.
+
+The interesting asymmetries this covers:
+
+* Anthropic nests tool calls inside a message; the Responses shape lifts them
+  out as top-level items, so this direction expands where the other collapsed.
+* Anthropic thinking blocks carry a signature only Anthropic verifies, and
+  OpenAI reasoning comes back as ciphertext bound to the issuing org. Neither
+  can cross, so both are dropped — and the ciphertext must not reach the client.
+* Usage runs the other way: Responses reports `input_tokens` inclusive, and an
+  Anthropic client expects the three counts disjoint.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(ROOT, "target/release")
+PORT = 4336
+
+received = {}
+
+# What a gpt model streams back for a turn that reasons, speaks, then calls a tool.
+RESPONSES_EVENTS = [
+    ("response.created", {"type": "response.created", "sequence_number": 1,
+                          "response": {"id": "resp_x1", "model": "gpt-5.6-sol",
+                                       "status": "in_progress"}}),
+    ("response.output_item.added", {"type": "response.output_item.added", "output_index": 0,
+                                    "item": {"id": "rs_1", "type": "reasoning",
+                                             "encrypted_content": "gAAAAABopaque", "summary": []}}),
+    ("response.output_item.done", {"type": "response.output_item.done", "output_index": 0,
+                                   "item": {"id": "rs_1", "type": "reasoning",
+                                            "encrypted_content": "gAAAAABopaque"}}),
+    ("response.output_item.added", {"type": "response.output_item.added", "output_index": 1,
+                                    "item": {"id": "msg_1", "type": "message",
+                                             "role": "assistant", "content": []}}),
+    ("response.output_text.delta", {"type": "response.output_text.delta", "output_index": 1,
+                                    "delta": "Checking the "}),
+    ("response.output_text.delta", {"type": "response.output_text.delta", "output_index": 1,
+                                    "delta": "directory."}),
+    ("response.output_item.done", {"type": "response.output_item.done", "output_index": 1,
+                                   "item": {"id": "msg_1", "type": "message"}}),
+    ("response.output_item.added", {"type": "response.output_item.added", "output_index": 2,
+                                    "item": {"id": "fc_1", "type": "function_call",
+                                             "call_id": "call_77", "name": "list_dir"}}),
+    ("response.function_call_arguments.delta",
+     {"type": "response.function_call_arguments.delta", "output_index": 2,
+      "delta": '{"path":'}),
+    ("response.function_call_arguments.delta",
+     {"type": "response.function_call_arguments.delta", "output_index": 2,
+      "delta": '"/repo"}'}),
+    ("response.output_item.done", {"type": "response.output_item.done", "output_index": 2,
+                                   "item": {"id": "fc_1", "type": "function_call"}}),
+    ("response.completed", {"type": "response.completed",
+                            "response": {"id": "resp_x1", "status": "completed",
+                                         "usage": {"input_tokens": 5000,
+                                                   "input_tokens_details": {
+                                                       "cached_tokens": 4200,
+                                                       "cache_write_tokens": 300},
+                                                   "output_tokens": 88}}}),
+]
+
+
+class MockOpenAI(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("content-length", 0)) or 0)
+        received["path"] = self.path
+        received["headers"] = {k.lower(): v for k, v in self.headers.items()}
+        received["body"] = json.loads(raw or b"{}")
+
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("x-request-id", "req_mock_openai")
+        self.end_headers()
+        blob = b"".join(
+            f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+            for name, payload in RESPONSES_EVENTS)
+        blob += b"data: [DONE]\n\n"
+        cut = len(blob) // 2
+        self.wfile.write(blob[:cut])
+        self.wfile.flush()
+        time.sleep(0.05)
+        self.wfile.write(blob[cut:])
+        self.wfile.flush()
+
+
+def check(name, ok, detail=""):
+    print(f"[{'  ok  ' if ok else ' FAIL '}] {name:<52} {detail}")
+    return ok
+
+
+# The shape a real Claude Code turn has, trimmed to what matters here.
+CLAUDE_REQUEST = {
+    "model": "gpt-5.6-sol",
+    "max_tokens": 4096,
+    "stream": True,
+    "system": [{"type": "text", "text": "You are Claude Code."}],
+    "thinking": {"type": "enabled", "budget_tokens": 10000},
+    "tools": [{"name": "list_dir", "description": "List a directory.",
+               "input_schema": {"type": "object",
+                                "properties": {"path": {"type": "string"}}}}],
+    "messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "what is in this repo?"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                         "data": "AAAA"}}]},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "I should look.", "signature": "EqQBCgIYAhIM"},
+            {"type": "text", "text": "Let me look."},
+            {"type": "tool_use", "id": "toolu_prev", "name": "list_dir",
+             "input": {"path": "."}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_prev", "content": "src/ Cargo.toml"}]},
+    ],
+}
+
+
+def main():
+    mock = HTTPServer(("127.0.0.1", 0), MockOpenAI)
+    upstream_port = mock.server_address[1]
+    threading.Thread(target=mock.serve_forever, daemon=True).start()
+
+    spool = tempfile.mkdtemp(prefix="tlr-revproto-")
+    config = os.path.join(spool, "config.yaml")
+    with open(config, "w") as f:
+        f.write(f"""providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: http://127.0.0.1:{upstream_port}
+    api_key_env: MOCK_ANTHROPIC_KEY
+    default: true
+    models:
+      - "claude-*"
+  - id: openai
+    wire: openai_responses
+    base_url: http://127.0.0.1:{upstream_port}
+    api_key_env: MOCK_OPENAI_KEY
+    models:
+      - gpt-5.6-sol
+""")
+
+    env = dict(os.environ)
+    env.update({
+        "ROUTER_BIND": f"127.0.0.1:{PORT}",
+        "ROUTER_CONFIG": config,
+        "ROUTER_SPOOL_DIR": spool,
+        "ROUTER_API_KEYS": "tl_sk_revcheck",
+        "MOCK_ANTHROPIC_KEY": "sk-ant-mock",
+        "MOCK_OPENAI_KEY": "sk-openai-mock",
+        "RUST_LOG": "warn",
+    })
+    env.pop("DATABASE_URL", None)
+
+    proc = subprocess.Popen([os.path.join(BIN, "tuneloop-gateway")],
+                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE)
+    failures = []
+    try:
+        for _ in range(200):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{PORT}/healthz", timeout=1)
+                break
+            except Exception:
+                if proc.poll() is not None:
+                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
+                time.sleep(0.1)
+
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/v1/messages",
+            data=json.dumps(CLAUDE_REQUEST).encode(), method="POST")
+        request.add_header("content-type", "application/json")
+        request.add_header("x-api-key", "tl_sk_revcheck")
+        request.add_header("anthropic-version", "2023-06-01")
+        request.add_header("x-claude-code-session-id", "sess-reverse")
+        request.add_header("user-agent", "claude-cli/2.1.263 (external, cli)")
+        with urllib.request.urlopen(request, timeout=30) as response:
+            sse = response.read().decode()
+
+        print("── what the OpenAI upstream received ──────────────")
+        body, path = received["body"], received["path"]
+        failures += [not check("routed to the Responses endpoint", path == "/v1/responses", path)]
+        failures += [not check("model is the resolved OpenAI name",
+                               body.get("model") == "gpt-5.6-sol", str(body.get("model")))]
+        failures += [not check("system became instructions",
+                               body.get("instructions") == "You are Claude Code.",
+                               str(body.get("instructions")))]
+        failures += [not check("max_tokens became max_output_tokens",
+                               body.get("max_output_tokens") == 4096)]
+        failures += [not check("nothing persisted at the provider",
+                               body.get("store") is False)]
+
+        items = body.get("input", [])
+        kinds = [i.get("type", "message:" + i.get("role", "?")) for i in items]
+        failures += [not check("tool call lifted out of its message",
+                               "function_call" in kinds and "function_call_output" in kinds,
+                               str(kinds))]
+        call = next(i for i in items if i.get("type") == "function_call")
+        failures += [not check("tool arguments serialised as a JSON string",
+                               call["arguments"] == '{"path":"."}', repr(call["arguments"]))]
+        failures += [not check("tool call keeps its id", call["call_id"] == "toolu_prev")]
+        out = next(i for i in items if i.get("type") == "function_call_output")
+        failures += [not check("tool result carried across",
+                               out["output"] == "src/ Cargo.toml", repr(out["output"]))]
+        first = items[0]
+        failures += [not check("image re-spelled as a data URL",
+                               any(c.get("type") == "input_image"
+                                   and c["image_url"].startswith("data:image/png;base64,")
+                                   for c in first["content"]))]
+        failures += [not check("assistant text marked as output_text",
+                               any(c.get("type") == "output_text"
+                                   for i in items if i.get("role") == "assistant"
+                                   for c in i.get("content", [])))]
+        failures += [not check("signed thinking did not travel",
+                               "EqQBCgIYAhIM" not in json.dumps(body))]
+        failures += [not check("a token budget was not guessed into an effort level",
+                               "reasoning" not in body)]
+        failures += [not check("tools carried their schema",
+                               body["tools"][0]["type"] == "function"
+                               and body["tools"][0]["parameters"]["properties"]["path"]["type"]
+                               == "string")]
+
+        print("── what the Claude Code client received ───────────")
+        kinds = [l[len("event: "):] for l in sse.splitlines() if l.startswith("event: ")]
+        failures += [not check("stream opens with message_start",
+                               kinds[0] == "message_start", kinds[0] if kinds else "none")]
+        failures += [not check("ends with message_delta then message_stop",
+                               kinds[-2:] == ["message_delta", "message_stop"], str(kinds[-2:]))]
+        failures += [not check("openai ciphertext never reached the client",
+                               "gAAAAAB" not in sse)]
+
+        payloads = [json.loads(l[len("data: "):]) for l in sse.splitlines()
+                    if l.startswith("data: ") and l[len("data: "):].strip() != "[DONE]"]
+        starts = [p for p in payloads if p["type"] == "content_block_start"]
+        failures += [not check("skipped reasoning left no gap in block indices",
+                               [s["index"] for s in starts] == [0, 1],
+                               str([s["index"] for s in starts]))]
+        failures += [not check("text block then tool_use block",
+                               [s["content_block"]["type"] for s in starts] == ["text", "tool_use"],
+                               str([s["content_block"]["type"] for s in starts]))]
+        tool_start = starts[1]
+        failures += [not check("tool_use keeps id and name",
+                               tool_start["content_block"]["id"] == "call_77"
+                               and tool_start["content_block"]["name"] == "list_dir")]
+        json_deltas = "".join(p["delta"]["partial_json"] for p in payloads
+                              if p["type"] == "content_block_delta"
+                              and p["delta"]["type"] == "input_json_delta")
+        failures += [not check("tool arguments reassemble as partial JSON",
+                               json_deltas == '{"path":"/repo"}', repr(json_deltas))]
+        text = "".join(p["delta"]["text"] for p in payloads
+                       if p["type"] == "content_block_delta"
+                       and p["delta"]["type"] == "text_delta")
+        failures += [not check("text deltas reassemble",
+                               text == "Checking the directory.", repr(text))]
+
+        delta = next(p for p in payloads if p["type"] == "message_delta")
+        failures += [not check("a tool call reports tool_use as the stop reason",
+                               delta["delta"]["stop_reason"] == "tool_use",
+                               str(delta["delta"]["stop_reason"]))]
+        usage = delta["usage"]
+        failures += [not check("usage made disjoint for an Anthropic client",
+                               usage["input_tokens"] == 500
+                               and usage["cache_read_input_tokens"] == 4200
+                               and usage["cache_creation_input_tokens"] == 300,
+                               f"5000 - 4200 cached - 300 written = {usage['input_tokens']}")]
+
+        print("── what was captured ──────────────────────────────")
+        time.sleep(1.0)
+        out = subprocess.run([os.path.join(BIN, "router"), "--spool", spool,
+                              "tail", "-n", "1", "--json"],
+                             capture_output=True, text=True, check=True)
+        record = json.loads(out.stdout.strip().splitlines()[-1])
+        failures += [not check("recorded under the inbound format",
+                               record["inbound_protocol"] == "anthropic_messages",
+                               record["inbound_protocol"])]
+        failures += [not check("marked as rewritten", record["body_rewritten"] is True)]
+        failures += [not check("provider recorded", record["provider_id"] == "openai",
+                               record["provider_id"])]
+        u = record["usage"]
+        failures += [not check("usage read from the provider's own bytes",
+                               u["input_tokens"] == 500 and u["cache_read_tokens"] == 4200
+                               and u["cache_creation_tokens"] == 300 and u["output_tokens"] == 88,
+                               f"in {u['input_tokens']} read {u['cache_read_tokens']} "
+                               f"write {u['cache_creation_tokens']} out {u['output_tokens']}")]
+        failures += [not check("turn priced at OpenAI rates",
+                               record["cost"].get("usd") is not None,
+                               f"${record['cost'].get('usd'):.6f}" if record["cost"].get("usd")
+                               else str(record["cost"]))]
+        failures += [not check("not misread as a client abort",
+                               record["client_aborted"] is False)]
+        failures += [not check("session correlated",
+                               record.get("session_id") == "sess-reverse",
+                               str(record.get("session_id")))]
+
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    total = len(failures)
+    bad = sum(1 for f in failures if f)
+    print(f"\n{total - bad}/{total} checks passed")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

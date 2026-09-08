@@ -51,7 +51,32 @@ impl Translation {
 /// have to declare itself translatable — it does not know what conversions
 /// exist — and a config list would drift from the code that implements them.
 pub fn adapter_exists(from: Wire, to: Wire) -> bool {
-    matches!((from, to), (Wire::OpenaiResponses, Wire::AnthropicMessages))
+    matches!(
+        (from, to),
+        (Wire::OpenaiResponses, Wire::AnthropicMessages)
+            | (Wire::AnthropicMessages, Wire::OpenaiResponses)
+    )
+}
+
+/// Convert a request from one format into another.
+pub fn request(body: &[u8], to: Wire, upstream_model: &str) -> Result<Translated, TranslateError> {
+    match to {
+        Wire::AnthropicMessages => responses_to_anthropic(body, upstream_model),
+        Wire::OpenaiResponses => anthropic_to_responses(body, upstream_model),
+        Wire::OpenaiChatCompletions => Err(TranslateError::Unsupported {
+            from: Wire::AnthropicMessages,
+            to,
+        }),
+    }
+}
+
+/// The path a converted request goes to on the target provider.
+pub fn upstream_path(to: Wire) -> &'static str {
+    match to {
+        Wire::AnthropicMessages => "/v1/messages",
+        Wire::OpenaiResponses => "/v1/responses",
+        Wire::OpenaiChatCompletions => "/v1/chat/completions",
+    }
 }
 
 /// Anthropic requires `max_tokens`; the Responses API has no equivalent field
@@ -368,6 +393,48 @@ fn convert_tool(tool: &Value, dropped: &mut Vec<String>) -> Option<Value> {
         "description": description,
         "input_schema": schema,
     }))
+}
+
+/// Whichever response encoder a conversion needs.
+///
+/// The body that drives these does not care which direction it is running in —
+/// it splits SSE events and feeds them one at a time either way.
+pub enum Encoder {
+    ToResponses(Box<ResponsesEncoder>),
+    ToAnthropic(Box<AnthropicEncoder>),
+}
+
+impl Encoder {
+    /// Build the encoder for a conversion into `to`.
+    pub fn for_target(to: Wire, model: &str, id: String, created_at: u64) -> Option<Self> {
+        match to {
+            // Converting *to* Anthropic means the client wanted Responses.
+            Wire::AnthropicMessages => Some(Encoder::ToResponses(Box::new(ResponsesEncoder::new(
+                model,
+                format!("resp_{id}"),
+                created_at,
+            )))),
+            Wire::OpenaiResponses => Some(Encoder::ToAnthropic(Box::new(AnthropicEncoder::new(
+                model,
+                format!("msg_{id}"),
+            )))),
+            Wire::OpenaiChatCompletions => None,
+        }
+    }
+
+    pub fn push(&mut self, event: &Value) -> Vec<u8> {
+        match self {
+            Encoder::ToResponses(e) => e.push(event),
+            Encoder::ToAnthropic(e) => e.push(event),
+        }
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        match self {
+            Encoder::ToResponses(e) => e.finish(),
+            Encoder::ToAnthropic(e) => e.finish(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -720,22 +787,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_one_conversion_exists() {
-        assert!(adapter_exists(
-            Wire::OpenaiResponses,
-            Wire::AnthropicMessages
-        ));
-        assert!(!adapter_exists(
-            Wire::AnthropicMessages,
-            Wire::OpenaiResponses
-        ));
-        assert!(!adapter_exists(
-            Wire::OpenaiResponses,
-            Wire::OpenaiResponses
-        ));
-    }
-
-    #[test]
     fn developer_items_become_the_system_prompt() {
         // Codex sends no `instructions` at all, so this is where its whole
         // system prompt lives.
@@ -917,6 +968,289 @@ mod tests {
     fn junk_is_refused_rather_than_forwarded_as_an_empty_turn() {
         assert!(responses_to_anthropic(b"not json", "m").is_err());
         assert!(responses_to_anthropic(b"[1,2]", "m").is_err());
+    }
+
+    // ---- Anthropic in, Responses out ----
+
+    fn to_responses(body: &str) -> Value {
+        let t = anthropic_to_responses(body.as_bytes(), "gpt-5.6-sol").unwrap();
+        serde_json::from_slice(&t.body).unwrap()
+    }
+
+    #[test]
+    fn a_system_prompt_becomes_instructions() {
+        let out = to_responses(
+            r#"{"system":"be terse","max_tokens":100,
+                "messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(out["instructions"], "be terse");
+        assert_eq!(out["max_output_tokens"], 100);
+        assert_eq!(out["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(out["input"][0]["content"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn system_blocks_are_joined_rather_than_dropped() {
+        let out = to_responses(
+            r#"{"system":[{"type":"text","text":"one"},{"type":"text","text":"two"}],
+                "messages":[]}"#,
+        );
+        assert_eq!(out["instructions"], "one\n\ntwo");
+    }
+
+    #[test]
+    fn tool_calls_are_lifted_out_of_the_message_that_held_them() {
+        // The exact inverse of the other direction: Anthropic nests these as
+        // blocks, the Responses shape wants them as top-level items.
+        let out = to_responses(
+            r#"{"messages":[
+                {"role":"assistant","content":[
+                    {"type":"text","text":"checking"},
+                    {"type":"tool_use","id":"toolu_1","name":"ls","input":{"path":"/"}}]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"toolu_1","content":"a.txt"}]}]}"#,
+        );
+        let items = out["input"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "message, call, result");
+        assert_eq!(items[0]["role"], "assistant");
+        assert_eq!(items[0]["content"][0]["type"], "output_text");
+        assert_eq!(items[1]["type"], "function_call");
+        assert_eq!(items[1]["call_id"], "toolu_1");
+        assert_eq!(
+            items[1]["arguments"], r#"{"path":"/"}"#,
+            "Responses carries arguments as a JSON string"
+        );
+        assert_eq!(items[2]["type"], "function_call_output");
+        assert_eq!(items[2]["output"], "a.txt");
+    }
+
+    #[test]
+    fn a_tool_only_assistant_turn_emits_no_empty_message() {
+        let out = to_responses(
+            r#"{"messages":[{"role":"assistant","content":[
+                {"type":"tool_use","id":"t","name":"ls","input":{}}]}]}"#,
+        );
+        let items = out["input"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["type"], "function_call");
+    }
+
+    #[test]
+    fn thinking_blocks_are_dropped_and_named() {
+        // Their signature is verified by Anthropic and by nobody else, and the
+        // Responses shape has nowhere to put one.
+        let t = anthropic_to_responses(
+            br#"{"messages":[{"role":"assistant","content":[
+                {"type":"thinking","thinking":"hmm","signature":"EqQBCg"},
+                {"type":"text","text":"done"}]}]}"#,
+            "gpt-5.6-sol",
+        )
+        .unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        assert!(!serde_json::to_string(&out).unwrap().contains("EqQBCg"));
+        assert!(t.dropped.iter().any(|d| d == "thinking_blocks"));
+    }
+
+    #[test]
+    fn a_thinking_budget_is_not_guessed_into_an_effort_level() {
+        let t = anthropic_to_responses(
+            br#"{"messages":[],"thinking":{"type":"enabled","budget_tokens":10000}}"#,
+            "gpt-5.6-sol",
+        )
+        .unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        assert!(
+            out.get("reasoning").is_none(),
+            "a token budget is not an effort level"
+        );
+        assert!(t.dropped.iter().any(|d| d == "thinking"));
+    }
+
+    #[test]
+    fn tools_carry_their_schema_across() {
+        let out = to_responses(
+            r#"{"messages":[],"tools":[{"name":"ls","description":"list",
+                "input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]}"#,
+        );
+        assert_eq!(out["tools"][0]["type"], "function");
+        assert_eq!(out["tools"][0]["name"], "ls");
+        assert_eq!(
+            out["tools"][0]["parameters"]["properties"]["path"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn an_image_survives_the_change_of_spelling() {
+        let out = to_responses(
+            r#"{"messages":[{"role":"user","content":[
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}"#,
+        );
+        assert_eq!(out["input"][0]["content"][0]["type"], "input_image");
+        assert_eq!(
+            out["input"][0]["content"][0]["image_url"],
+            "data:image/png;base64,AAAA"
+        );
+    }
+
+    #[test]
+    fn nothing_is_persisted_at_the_provider() {
+        let out = to_responses(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
+        assert_eq!(
+            out["store"], false,
+            "the gateway is what holds the conversation"
+        );
+    }
+
+    fn encode_anthropic(events: &[&str]) -> String {
+        let mut enc = AnthropicEncoder::new("gpt-5.6-sol", "msg_test".into());
+        let mut out = Vec::new();
+        for raw in events {
+            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+        }
+        out.extend(enc.finish());
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_responses_stream_becomes_anthropic_events() {
+        let sse = encode_anthropic(&[
+            r#"{"type":"response.created","response":{"id":"resp_1","model":"gpt-5.6-sol"}}"#,
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"hel"}"#,
+            r#"{"type":"response.output_text.delta","delta":"lo"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{
+                "input_tokens":1000,"input_tokens_details":{"cached_tokens":900,"cache_write_tokens":40},
+                "output_tokens":12}}}"#,
+        ]);
+        assert_eq!(
+            events_in(&sse),
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        let delta = payloads(&sse)
+            .into_iter()
+            .find(|v| v["type"] == "message_delta")
+            .unwrap();
+        assert_eq!(delta["delta"]["stop_reason"], "end_turn");
+        assert_eq!(
+            delta["usage"]["input_tokens"], 60,
+            "1000 total less 900 cached and 40 written"
+        );
+        assert_eq!(delta["usage"]["cache_read_input_tokens"], 900);
+        assert_eq!(delta["usage"]["cache_creation_input_tokens"], 40);
+        assert_eq!(delta["usage"]["output_tokens"], 12);
+    }
+
+    #[test]
+    fn a_tool_call_reports_tool_use_as_the_stop_reason() {
+        let sse = encode_anthropic(&[
+            r#"{"type":"response.created","response":{"id":"r","model":"m"}}"#,
+            r#"{"type":"response.output_item.added","output_index":0,
+                "item":{"type":"function_call","call_id":"call_1","name":"ls"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","delta":"{\"path\":"}"#,
+            r#"{"type":"response.function_call_arguments.delta","delta":"\"/\"}"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}"#,
+        ]);
+        let start = payloads(&sse)
+            .into_iter()
+            .find(|v| v["type"] == "content_block_start")
+            .unwrap();
+        assert_eq!(start["content_block"]["type"], "tool_use");
+        assert_eq!(start["content_block"]["id"], "call_1");
+        assert_eq!(start["content_block"]["name"], "ls");
+
+        let deltas: Vec<String> = payloads(&sse)
+            .iter()
+            .filter(|v| v["type"] == "content_block_delta")
+            .map(|v| v["delta"]["partial_json"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(deltas.concat(), r#"{"path":"/"}"#);
+
+        let delta = payloads(&sse)
+            .into_iter()
+            .find(|v| v["type"] == "message_delta")
+            .unwrap();
+        assert_eq!(delta["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn reasoning_items_leave_no_gap_in_the_block_indices() {
+        // OpenAI ciphertext cannot become an Anthropic thinking block, so the
+        // item is skipped -- and skipping must not consume an index, or the
+        // client sees content_block_start at 0 then 2.
+        let sse = encode_anthropic(&[
+            r#"{"type":"response.created","response":{"id":"r","model":"m"}}"#,
+            r#"{"type":"response.output_item.added","output_index":0,
+                "item":{"type":"reasoning","encrypted_content":"gAAAAAB"}}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning"}}"#,
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"hi"}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message"}}"#,
+        ]);
+        assert!(
+            !sse.contains("gAAAAAB"),
+            "ciphertext must not reach an Anthropic client"
+        );
+        let indices: Vec<u64> = payloads(&sse)
+            .iter()
+            .filter(|v| v["type"] == "content_block_start")
+            .map(|v| v["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(indices, vec![0], "the skipped item consumed no index");
+    }
+
+    #[test]
+    fn hitting_the_ceiling_maps_to_the_anthropic_stop_reason() {
+        let sse = encode_anthropic(&[
+            r#"{"type":"response.created","response":{"id":"r","model":"m"}}"#,
+            r#"{"type":"response.incomplete","response":{"status":"incomplete",
+                "incomplete_details":{"reason":"max_output_tokens"},
+                "usage":{"input_tokens":9,"output_tokens":3}}}"#,
+        ]);
+        let delta = payloads(&sse)
+            .into_iter()
+            .find(|v| v["type"] == "message_delta")
+            .unwrap();
+        assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
+    }
+
+    #[test]
+    fn the_anthropic_stream_cannot_finish_twice() {
+        let mut enc = AnthropicEncoder::new("m", "msg_x".into());
+        let done: Value = serde_json::from_str(
+            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+        )
+        .unwrap();
+        assert!(!enc.push(&done).is_empty());
+        assert!(enc.finish().is_empty());
+    }
+
+    #[test]
+    fn both_conversions_are_registered_and_no_others() {
+        assert!(adapter_exists(
+            Wire::OpenaiResponses,
+            Wire::AnthropicMessages
+        ));
+        assert!(adapter_exists(
+            Wire::AnthropicMessages,
+            Wire::OpenaiResponses
+        ));
+        assert!(!adapter_exists(
+            Wire::AnthropicMessages,
+            Wire::OpenaiChatCompletions
+        ));
+        assert_eq!(upstream_path(Wire::AnthropicMessages), "/v1/messages");
+        assert_eq!(upstream_path(Wire::OpenaiResponses), "/v1/responses");
     }
 
     // ---- the response direction ----
@@ -1119,5 +1453,464 @@ mod tests {
             .map(|v| v["output_index"].as_u64().unwrap())
             .collect();
         assert_eq!(indices, vec![0, 1]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The other direction: Anthropic Messages in, OpenAI Responses out.
+// ---------------------------------------------------------------------------
+
+/// Convert an Anthropic Messages request into a Responses one.
+///
+/// The mirror of `responses_to_anthropic`, and structurally its inverse:
+/// Anthropic nests tool calls and results as *blocks inside* a message, while
+/// the Responses shape lifts them out as top-level items. So this pass expands
+/// where the other collapsed.
+///
+/// What does not survive:
+///
+/// * **Thinking blocks.** Anthropic's carry a signature only Anthropic
+///   verifies, and there is nowhere in the Responses shape to put one. Dropped
+///   rather than mangled.
+/// * **The thinking budget.** `thinking.budget_tokens` is a token count;
+///   `reasoning.effort` is a named level. Deriving one from the other would be a
+///   guess, and the models this reaches reason by default anyway, so the request
+///   is sent without it and the field is named in `dropped`.
+pub fn anthropic_to_responses(
+    body: &[u8],
+    upstream_model: &str,
+) -> Result<Translated, TranslateError> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| TranslateError::NotAnObject)?;
+    let Some(request) = value.as_object() else {
+        return Err(TranslateError::NotAnObject);
+    };
+
+    let mut dropped = Vec::new();
+    let mut input: Vec<Value> = Vec::new();
+
+    // Anthropic's system is a string or an array of text blocks; Responses
+    // takes one string, so blocks are joined rather than lost.
+    let instructions = match request.get("system") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
+    };
+
+    for message in request
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user");
+        let assistant = role == "assistant";
+
+        // Content that stays in a message, versus items that must be lifted
+        // out of it. Anthropic puts both in one array.
+        let mut content: Vec<Value> = Vec::new();
+        let mut lifted: Vec<Value> = Vec::new();
+
+        match message.get("content") {
+            Some(Value::String(text)) => content.push(json!({
+                "type": if assistant { "output_text" } else { "input_text" },
+                "text": text,
+            })),
+            Some(Value::Array(blocks)) => {
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => content.push(json!({
+                            "type": if assistant { "output_text" } else { "input_text" },
+                            "text": block.get("text").and_then(Value::as_str).unwrap_or(""),
+                        })),
+                        Some("image") => {
+                            if let Some(image) = responses_image(block) {
+                                content.push(image);
+                            }
+                        }
+                        Some("tool_use") => lifted.push(json!({
+                            "type": "function_call",
+                            "call_id": block.get("id").and_then(Value::as_str).unwrap_or(""),
+                            "name": block.get("name").and_then(Value::as_str).unwrap_or(""),
+                            // Responses carries arguments as a JSON *string*.
+                            "arguments": block
+                                .get("input")
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "{}".into()),
+                        })),
+                        Some("tool_result") => lifted.push(json!({
+                            "type": "function_call_output",
+                            "call_id": block
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            "output": tool_result_text(block.get("content")),
+                        })),
+                        Some("thinking") | Some("redacted_thinking") => {
+                            if !dropped.iter().any(|d| d == "thinking_blocks") {
+                                dropped.push("thinking_blocks".to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if !content.is_empty() {
+            input.push(json!({"role": role, "content": content}));
+        }
+        input.extend(lifted);
+    }
+
+    let mut out = Map::new();
+    out.insert("model".into(), json!(upstream_model));
+    if !instructions.is_empty() {
+        out.insert("instructions".into(), json!(instructions));
+    }
+    out.insert("input".into(), Value::Array(input));
+
+    if let Some(tools) = request.get("tools").and_then(Value::as_array) {
+        let converted: Vec<Value> = tools
+            .iter()
+            .filter_map(|tool| {
+                let name = tool.get("name").and_then(Value::as_str)?;
+                Some(json!({
+                    "type": "function",
+                    "name": name,
+                    "description": tool.get("description").and_then(Value::as_str).unwrap_or(""),
+                    "parameters": tool
+                        .get("input_schema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                }))
+            })
+            .collect();
+        if !converted.is_empty() {
+            out.insert("tools".into(), Value::Array(converted));
+        }
+    }
+
+    if let Some(max) = request.get("max_tokens").and_then(Value::as_u64) {
+        out.insert("max_output_tokens".into(), json!(max));
+    }
+    if let Some(temp) = request.get("temperature") {
+        out.insert("temperature".into(), temp.clone());
+    }
+
+    let stream = request
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.insert("stream".into(), json!(stream));
+    // Nothing here should be persisted at the provider: the gateway is the only
+    // thing that needs to see a conversation whole, and it already does.
+    out.insert("store".into(), json!(false));
+
+    for field in [
+        "thinking",
+        "top_k",
+        "metadata",
+        "tool_choice",
+        "stop_sequences",
+    ] {
+        if request.contains_key(field) {
+            dropped.push(field.to_string());
+        }
+    }
+
+    Ok(Translated {
+        body: serde_json::to_vec(&Value::Object(out)).unwrap_or_default(),
+        stream,
+        dropped,
+    })
+}
+
+/// An Anthropic image block as a Responses one. Both carry base64; only the
+/// spelling differs.
+fn responses_image(block: &Value) -> Option<Value> {
+    let source = block.get("source")?;
+    let media = source.get("media_type").and_then(Value::as_str)?;
+    let data = source.get("data").and_then(Value::as_str)?;
+    Some(json!({
+        "type": "input_image",
+        "image_url": format!("data:{media};base64,{data}"),
+    }))
+}
+
+/// A tool result's content, which Anthropic allows as a string or blocks.
+fn tool_result_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Rebuilds an Anthropic event stream from a Responses one.
+///
+/// The mirror of [`ResponsesEncoder`], and easier in one respect: OpenAI's
+/// reasoning items are ciphertext bound to the issuing organization, and
+/// Anthropic has nowhere legitimate to put them — a `thinking` block needs a
+/// signature Anthropic would verify and reject. So they are dropped, and the
+/// client simply sees no thinking. Degraded, not broken, and no wrapper needed.
+pub struct AnthropicEncoder {
+    model: String,
+    message_id: String,
+    /// Anthropic numbers content blocks; the Responses shape numbers output
+    /// items, and skipped reasoning items would leave gaps in the sequence.
+    index: u32,
+    open: Option<AnthropicBlock>,
+    usage: Usage,
+    saw_tool_call: bool,
+    started: bool,
+    finished: bool,
+    incomplete_reason: Option<String>,
+}
+
+enum AnthropicBlock {
+    Text,
+    Tool,
+    /// A reasoning item, or anything else we do not carry.
+    Ignored,
+}
+
+/// The token counts an Anthropic client expects, made disjoint.
+#[derive(Default, Clone, Copy)]
+struct Usage {
+    input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    reported: bool,
+}
+
+impl AnthropicEncoder {
+    pub fn new(model: &str, message_id: String) -> Self {
+        Self {
+            model: model.to_string(),
+            message_id,
+            index: 0,
+            open: None,
+            usage: Usage::default(),
+            saw_tool_call: false,
+            started: false,
+            finished: false,
+            incomplete_reason: None,
+        }
+    }
+
+    fn frame(kind: &str, body: Value) -> Vec<u8> {
+        format!(
+            "event: {kind}\ndata: {}\n\n",
+            serde_json::to_string(&body).unwrap_or_else(|_| "{}".into())
+        )
+        .into_bytes()
+    }
+
+    /// Feed one decoded Responses event; get the Anthropic frames it produces.
+    pub fn push(&mut self, event: &Value) -> Vec<u8> {
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "response.created" | "response.in_progress" => self.start(event),
+            "response.output_item.added" => self.open_block(event),
+            "response.output_text.delta" => self.text_delta(event),
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                self.tool_delta(event)
+            }
+            "response.output_item.done" => self.close_block(),
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                if let Some(usage) = event.pointer("/response/usage") {
+                    self.absorb_usage(usage);
+                }
+                self.incomplete_reason = event
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.finish()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn start(&mut self, event: &Value) -> Vec<u8> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        if let Some(usage) = event.pointer("/response/usage") {
+            self.absorb_usage(usage);
+        }
+        Self::frame(
+            "message_start",
+            json!({"type": "message_start", "message": {
+                "id": self.message_id,
+                "type": "message",
+                "role": "assistant",
+                "model": self.model,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": self.anthropic_usage(),
+            }}),
+        )
+    }
+
+    fn open_block(&mut self, event: &Value) -> Vec<u8> {
+        let item = event.get("item").cloned().unwrap_or_default();
+        match item.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                self.open = Some(AnthropicBlock::Text);
+                Self::frame(
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": self.index,
+                           "content_block": {"type": "text", "text": ""}}),
+                )
+            }
+            Some("function_call") | Some("custom_tool_call") => {
+                self.open = Some(AnthropicBlock::Tool);
+                self.saw_tool_call = true;
+                Self::frame(
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": self.index,
+                           "content_block": {
+                               "type": "tool_use",
+                               "id": item.get("call_id").and_then(Value::as_str).unwrap_or(""),
+                               "name": item.get("name").and_then(Value::as_str).unwrap_or(""),
+                               "input": {}}}),
+                )
+            }
+            // Reasoning, and anything added to the shape later. Opening no
+            // block is what keeps Anthropic's indices contiguous.
+            _ => {
+                self.open = Some(AnthropicBlock::Ignored);
+                Vec::new()
+            }
+        }
+    }
+
+    fn text_delta(&mut self, event: &Value) -> Vec<u8> {
+        if !matches!(self.open, Some(AnthropicBlock::Text)) {
+            return Vec::new();
+        }
+        let Some(text) = event.get("delta").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        Self::frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": self.index,
+                   "delta": {"type": "text_delta", "text": text}}),
+        )
+    }
+
+    fn tool_delta(&mut self, event: &Value) -> Vec<u8> {
+        if !matches!(self.open, Some(AnthropicBlock::Tool)) {
+            return Vec::new();
+        }
+        let Some(chunk) = event.get("delta").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        Self::frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": self.index,
+                   "delta": {"type": "input_json_delta", "partial_json": chunk}}),
+        )
+    }
+
+    fn close_block(&mut self) -> Vec<u8> {
+        match self.open.take() {
+            Some(AnthropicBlock::Ignored) | None => Vec::new(),
+            Some(_) => {
+                let out = Self::frame(
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": self.index}),
+                );
+                self.index += 1;
+                out
+            }
+        }
+    }
+
+    /// Emit the terminal events. Idempotent.
+    pub fn finish(&mut self) -> Vec<u8> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+
+        // Anthropic's stop reasons, from what the Responses stream reported.
+        let stop_reason = match self.incomplete_reason.as_deref() {
+            Some("max_output_tokens") => "max_tokens",
+            Some(_) => "end_turn",
+            None if self.saw_tool_call => "tool_use",
+            None => "end_turn",
+        };
+
+        // The full counts ride on `message_delta`, not just `output_tokens` as
+        // Anthropic sends. A Responses stream does not report usage until it
+        // ends, so `message_start` went out with zeros; a client that merges
+        // both events — which ours does, and Claude Code does — still totals
+        // correctly, and one that reads only `message_start` would have shown
+        // zero input either way.
+        let mut out = Self::frame(
+            "message_delta",
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+                   "usage": self.anthropic_usage()}),
+        );
+        out.extend(Self::frame("message_stop", json!({"type": "message_stop"})));
+        out
+    }
+
+    /// The Responses shape reports `input_tokens` inclusive of what was cached
+    /// and written; Anthropic reports the three disjoint. Subtracting here is
+    /// what makes a Claude Code client's own token display add up.
+    fn absorb_usage(&mut self, usage: &Value) {
+        let n = |path: &[&str]| -> u64 {
+            let mut cursor = usage;
+            for key in path {
+                match cursor.get(key) {
+                    Some(next) => cursor = next,
+                    None => return 0,
+                }
+            }
+            cursor.as_u64().unwrap_or(0)
+        };
+        let cached = n(&["input_tokens_details", "cached_tokens"]);
+        let written = n(&["input_tokens_details", "cache_write_tokens"]);
+        let total = n(&["input_tokens"]);
+        if total > 0 || n(&["output_tokens"]) > 0 {
+            self.usage = Usage {
+                input: total.saturating_sub(cached).saturating_sub(written),
+                cache_read: cached,
+                cache_write: written,
+                output: n(&["output_tokens"]),
+                reported: true,
+            };
+        }
+    }
+
+    fn anthropic_usage(&self) -> Value {
+        if !self.usage.reported {
+            return json!({"input_tokens": 0, "output_tokens": 0});
+        }
+        json!({
+            "input_tokens": self.usage.input,
+            "cache_read_input_tokens": self.usage.cache_read,
+            "cache_creation_input_tokens": self.usage.cache_write,
+            "output_tokens": self.usage.output,
+        })
     }
 }
