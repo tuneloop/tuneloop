@@ -291,7 +291,27 @@ Two findings from that session that were not on the list. Roughly **48% of reque
 
 *Streaming path green as of 2026-09-07*, via `scripts/bedrock-check.py` — a mock `bedrock-runtime` speaking real event-stream framing, so the decoder is tested against bytes built independently rather than against itself. It asserts what the gateway sent (rewritten body, endpoint chosen, signature over only our headers), what the client received (SSE decoded from binary frames, across a deliberately split write), and what was captured (usage decoded back out of the stored raw frames, 1h cache split intact).
 
-Still open: `count_tokens` against Bedrock's separate API, the `anthropic-beta` capability mapping, and the non-streaming path, which is implemented but only exercised by unit tests. None has been run against real AWS credentials.
+*Confirmed against real AWS as of 2026-09-08*: bearer-token auth, URL construction, body transform, and the event-stream decoder, on live traffic. Basic messaging, streaming, tool use and a 469KB multimodal request with an image and 15 tools all return 200, the last decoding 126 frames with usage recovered from the stored bytes.
+
+One normalization has earned its place. Bedrock returned `400 context_management: Extra inputs are not permitted` on a real Claude Code turn, so that field is now dropped, with the observed error quoted beside the entry in `UNSUPPORTED_FIELDS`. Expect more: Claude Code sends thirteen betas and Bedrock implements a subset. The pattern is cheap — the error names the field, it goes in the list with its quote.
+
+That failure also taught the shape of Bedrock's validation, which the two open items below turn on: **Bedrock validates the body strictly and ignores unknown betas in the header.** A body field it does not know is a hard 400; thirteen header betas it mostly does not implement returned 200.
+
+#### Still open
+
+**`count_tokens` against Bedrock's separate API.** Claude Code calls `/v1/messages/count_tokens` internally, and on a Bedrock provider we currently forward it to InvokeModel, which is not that endpoint. Bedrock exposes a distinct CountTokens API. LiteLLM's compatibility matrix cites a real Claude Code bug in exactly this area for Vertex (release notes 2.1.121, "count_tokens returning 400 errors for proxy gateways"), so treat it as load-bearing rather than a nicety. Their handler is ~544 lines; ours should be far less, since we need one model family and one request shape.
+
+**The non-streaming Bedrock path** is implemented and covered by unit tests, but never exercised end to end by `scripts/bedrock-check.py`, which only drives the streaming endpoint.
+
+**`anthropic-beta` capability mapping — a silent-failure risk, not a crash.** We forward the client's `anthropic-beta` verbatim to every upstream. Bedrock ignores what it does not recognise, so the *drop* case costs nothing today, which is why this has not bitten.
+
+The *rename* case is the hazard. The same feature carries different flags on different backends — LiteLLM's example is `advanced-tool-use-2025-11-20` on Anthropic and Azure becoming `tool-search-tool-2025-10-19` on Bedrock and Vertex. Forward the name the backend does not know and it ignores the header: **the capability silently does not activate**. No error, no log, just a session that behaves subtly worse, which a developer will attribute to the model rather than to the gateway.
+
+That is strictly worse than a 400, and it matters more for this product than for a general gateway. A comparison claiming "Bedrock Sonnet matches Anthropic Sonnet on your code" is invalid if one arm had tool search on and the other did not because we mangled a header. Silent capability drift corrupts exactly the measurement the routing thesis rests on.
+
+What to build when it is time: a static table keyed by upstream, plus a `betas_dropped` field on the record so a drop shows up in a query rather than nowhere. Same discipline as `UNSUPPORTED_FIELDS` — an entry needs evidence.
+
+Why it is not built yet: **the renames cannot currently be verified.** Unknown betas are silently ignored, so probing cannot distinguish "accepted" from "ignored", and copying LiteLLM's table would be inheriting their guess, which is what the standing rule exists to prevent. Wait for either a capability difference that shows up in a real comparison, or AWS documentation naming the accepted set.
 
 - `CredentialProvider` trait with the static-env impl; SigV4 signing over **a subset of headers** (§11).
 - URL construction: model id and streaming mode move into the path — `/model/{id}/invoke` versus `/model/{id}/invoke-with-response-stream`.
@@ -335,6 +355,7 @@ M0 is the one that has to land fast. Every day it runs is a day of real traces.
 - **`serde_yaml` is archived.** Pick a maintained fork or TOML before committing to the config format the launch post advertises as YAML.
 - **Timeout, keepalive and buffering defaults** each fail confusingly. First place to look when a stream stalls.
 - **SigV4 must sign a subset of headers, not all of them.** From LiteLLM's `aws_base.rs`: *"Python signs only these and reattaches the rest afterwards, so a forwarded [header breaks the] signature. Signing everything instead makes the request 403..."* This collides head-on with our forward-headers-verbatim rule, and the failure mode is a 403 that looks like a credential problem rather than a header problem. Decide the signed set explicitly and test a request carrying unexpected client headers.
+- **A silently dropped capability corrupts a comparison.** Betas we forward that an upstream does not recognise are ignored rather than refused, so a feature can be off on one arm of a model comparison and on in the other with nothing in the logs to say so. See §9 for why the `anthropic-beta` mapping is not built yet and what would make it buildable. Until it exists, treat cross-upstream comparisons as suspect whenever a beta-gated feature is in play.
 - **AWS event-stream decoding is exacting and fails opaquely.** Frame prelude, header block, base64 payload, two CRC32s. A desync produces garbage rather than a clean error. Keep the raw frames in capture so a decode bug is diagnosable after the fact rather than only reproducible live.
 
 ## 12. Pointing Claude Code at it
