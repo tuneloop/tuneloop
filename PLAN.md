@@ -443,6 +443,14 @@ the whole header is already in `request_headers`, so it is queryable from jsonb
 today. Promote it to a column when classification is actually built, not
 before.
 
+**Codex dropped `wire_api = "chat"` entirely.** As of v0.153.4 it refuses to
+start with one configured (`"no longer supported"`, pointing at
+openai/codex#7782). Two consequences. Our `/v1/chat/completions` route is no
+longer part of Codex support at all and cannot be exercised by it — it stays for
+the other coding agents that still speak that shape, and needs one of them to
+test it. And the cross-protocol work below only ever needs **Responses in**, not
+both OpenAI shapes, which removes an adapter before it was written.
+
 Still to come: `/v1/chat/completions`, `/v1/responses`, their usage extraction, cost on every row, `router stats`, and a report of what the catch-all caught. Also the point at which the writer grows a normalization layer mapping N wire shapes onto one internal trace shape — Bedrock frames and Responses-API events both need it, so it is shared work rather than Bedrock's tax.
 
 **M3 — set up the product. — NOT STARTED.** Session and turn correlation against the enterprise session store, the body-rewrite path proven end to end via a static model rename (`auto` to a fixed target), and an export of captured traffic in the shape an eval dataset wants.
