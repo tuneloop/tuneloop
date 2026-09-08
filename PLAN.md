@@ -20,33 +20,42 @@ It is the substrate for the brief: once traces flow through the gateway, compari
 
 ## 1a. Status — 2026-09-08
 
-M0 and M1's streaming path are **done and dogfooded**; 187 unit tests pass, the
-fifteen-row compatibility matrix is green, and ~900 real Claude Code requests
-have been captured through the gateway across the Anthropic API key,
-claude.ai subscription and Bedrock credential paths.
+M0, M1's streaming path and M2 are **done and dogfooded**. 261 unit tests pass,
+four end-to-end check scripts are green, and real sessions have run through the
+gateway on every path it serves: Claude Code direct, Claude Code on a claude.ai
+subscription, Claude Code via Bedrock, Codex direct, Codex onto a Claude model,
+and Claude Code onto a gpt model.
 
 | Area | State |
 |---|---|
 | Config, registry, wildcards, model rename | done |
+| `wire` / `transport` split; one `Wire` type for client and provider | done |
 | Gateway keys — mint / list / revoke, SHA-256 at rest, in-memory hot path | done |
 | `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/healthz`, catch-all | done |
-| `/v1/chat/completions`, `/v1/responses` | done — routed as `Protocol::Openai`, verified by `scripts/codex-check.py` |
+| `/v1/responses`, `/v1/chat/completions` | done — `scripts/codex-check.py` |
 | Byte-relay streaming, tee, status-before-stream, abort handling | done |
 | Header hygiene, hop-by-hop and blocklist | done |
 | Spool → blob store → Postgres, checkpoint after durable write | done |
 | Pricing, `cost_usd`, `CostAbsent` reasons | done |
 | Anthropic quota capture (`anthropic_limits` jsonb, both credential shapes) | done |
-| Bedrock: SigV4 subset signing, URL construction, body transform, event-stream decode → SSE, streaming | done, confirmed against real AWS |
-| Bedrock: `count_tokens`, non-streaming end-to-end coverage | **pending** |
-| `anthropic-beta` capability mapping | **blocked** — renames cannot be verified (§9) |
+| Bedrock: SigV4, URL construction, body transform, event-stream → SSE | done, against real AWS |
+| **Responses → Anthropic Messages** | done — `scripts/codex-anthropic-check.py`, and a real Codex session |
+| **Anthropic Messages → Responses** | done — `scripts/claude-openai-check.py`, and a real Claude Code session |
 | `router tail` / `show` / `stats` / `keys` / `migrate` / `drain` | done |
+| Bedrock `count_tokens`; non-streaming Bedrock end-to-end | **pending** |
+| `anthropic-beta` capability mapping | **blocked** — renames cannot be verified (§9) |
+| Server-side built-in tools (web search, MCP resources) across a conversion | **parked** — no equivalent exists on the other side |
 | Config hot reload on SIGHUP and file change (§4) | **pending** |
 | `capture: full \| metadata_only \| sampled(rate)` dial and retention job (§7) | **pending** |
 | `client_ip`, `error_message` on the record (§7) | **pending** — everything else in §7 is captured |
-| `CredentialProvider` trait (§4) | **pending** — the `Credential` enum serves the static-env case; the trait is the seam for SSO/IMDS/assume-role |
+| `CredentialProvider` trait (§4) | **pending** — the `Credential` enum serves the static-env case |
+| Per-provider price list (`Wire::price_list` is a stand-in) | **pending** — wrong for third-party hosts, right for everything configured |
 | `serde_yaml` is archived (§11) | **unaddressed** — still on 0.9 |
-| M2 — Codex and the OpenAI shapes | passthrough + capture done; awaiting a real Codex session |
-| M3 — session correlation, `auto` rename, eval export | not started |
+| M3 — `auto`, session correlation with the enterprise store, eval export | not started |
+
+Non-streaming is refused rather than mistranslated on a converted request, and
+chat completions converts to neither format — Codex dropped it in v0.153.4 and
+nothing we serve needs one.
 
 Two §7 fields were dropped on purpose rather than left pending: `sse_blob`
 collapsed into `response_blob`, because for a stream the response bytes *are*
