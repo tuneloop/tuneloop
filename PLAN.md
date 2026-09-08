@@ -431,9 +431,17 @@ than equivalent Anthropic ones, which defeats a field that exists to compare
 across harnesses. On one real turn: 19 messages and 33,993 system bytes, against
 24 and 0 before.
 
-One thing left unexplained: the session opened with two requests 53ms apart
-carrying different bodies (60KB and 34KB) and different response ids. Not a
-retry, but not yet identified.
+**Codex labels its own housekeeping.** The two requests that opened the session
+53ms apart were not a retry: one carries `thread_source: user` and the other
+`thread_source: system`, each with its own session id. That is the analogue of
+Claude Code's security monitor, which we had to infer from a 125KB system
+prompt — Codex says so outright, in `x-codex-turn-metadata` alongside
+`agent_name` and `request_kind`.
+
+This is what §10's traffic classification needs, and it costs no new parsing:
+the whole header is already in `request_headers`, so it is queryable from jsonb
+today. Promote it to a column when classification is actually built, not
+before.
 
 Still to come: `/v1/chat/completions`, `/v1/responses`, their usage extraction, cost on every row, `router stats`, and a report of what the catch-all caught. Also the point at which the writer grows a normalization layer mapping N wire shapes onto one internal trace shape — Bedrock frames and Responses-API events both need it, so it is shared work rather than Bedrock's tax.
 
