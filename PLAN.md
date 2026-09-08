@@ -45,14 +45,14 @@ and Claude Code onto a gpt model.
 | Bedrock `count_tokens`; non-streaming Bedrock end-to-end | **pending** |
 | `anthropic-beta` capability mapping | **blocked** — renames cannot be verified (§9) |
 | Server-side built-in tools (web search, MCP resources) across a conversion | **parked** — no equivalent exists on the other side |
-| Config hot reload on SIGHUP and file change (§4) | **pending** |
+| Config in Postgres, edited through a UI, picked up live (§4) | **not started** — replaces file hot-reload, which is deliberately not built |
 | Drained-spool reclamation (`router prune`) | done |
-| `capture: full \| metadata_only \| sampled(rate)` dial (§7) | **pending** — criteria drafted below |
+| `capture:` dial (§7) | **parked** — no non-arbitrary criteria for what to drop |
 | Body retention: 6 months, then sweep or tier to S3 | **pending** |
 | `client_ip`, `error_message` on the record (§7) | **pending** — everything else in §7 is captured |
 | `CredentialProvider` trait (§4) | **pending** — the `Credential` enum serves the static-env case |
 | Per-provider price list (`Wire::price_list` is a stand-in) | **pending** — wrong for third-party hosts, right for everything configured |
-| `serde_yaml` is archived (§11) | **unaddressed** — still on 0.9 |
+| `serde_yaml` is archived (§11) | **unaddressed** — still on 0.9, and downgraded: config is moving to the database (§4) |
 | M3 — `auto`, session correlation with the enterprise store, eval export | not started |
 
 Non-streaming is refused rather than mistranslated on a converted request, and
@@ -176,7 +176,16 @@ Credential shape follows the upstream and is validated as such: a bearer `api_ke
 
 Wildcards compile glob to regex with capture-group substitution into the upstream name — LiteLLM's `re.escape(pattern).replace(r"\*", "(.*)")` is about thirty lines and covers our whole need. Resolution order: exact model id, wildcard, protocol default provider, then `404` with a body listing configured models.
 
-Reloaded on SIGHUP and on file change.
+**The file is the bootstrap, not the destination.** Configuration belongs in
+Postgres, edited through a UI, with the router picking up changes as they
+happen — that is how a platform team actually operates a gateway, and it is the
+same shape the key set already has: an in-memory copy refreshed on a timer, so
+the hot path never touches the database. The YAML file stays for local
+development and first boot.
+
+So file hot-reload is deliberately *not* built. Watching a file the product does
+not intend anyone to edit would be work thrown away, and would set an
+expectation the UI then has to contradict.
 
 **Gateway keys.** `tl_sk_` + 32 random bytes base62, stored as `sha256` hex — high-entropy tokens don't need argon2, and argon2 per proxied request is a non-starter. Accepted from `x-api-key` or `Authorization: Bearer`, verified against an in-memory map refreshed on a timer so the hot path never touches Postgres. The raw key is printed exactly once. Auth is an axum **extractor**, not middleware, so a route cannot forget it.
 
@@ -306,7 +315,7 @@ behind the existing `BlobStore` trait. Worth knowing they barely dedup — 1,862
 blobs across 942 requests — because a request body grows monotonically within a
 session, so every one is unique and no two rows share a blob.
 
-#### Not capturing beats deleting
+#### Not capturing, considered and parked
 
 Bytes by traffic class over the first 942 requests:
 
@@ -317,30 +326,20 @@ Bytes by traffic class over the first 942 requests:
 | main thread | 164 | 38 MB | 22.4% |
 
 Nearly a third of everything stored is Claude Code's own security monitor, which
-§10 already excludes from datasets. The `capture:` dial and retention are the
-same lever from opposite ends.
+§10 already excludes from datasets — so the cheapest retention would be not
+capturing it, and the `capture:` dial and retention are the same lever from
+opposite ends.
 
-The criteria matter more than the saving, because a broad rule silently eats
-traffic we have not seen yet. `system_bytes > 100KB` alone looks arbitrary but
-sits in a genuinely empty band — real traffic tops out under 50KB, the monitor
-starts at 126KB, and *nothing* falls between. Even so the rule should be a
-conjunction that cannot plausibly describe a developer's turn: **no tools, not
-streaming, at most two messages, and a system prompt over 100KB.** All 391
-observed monitor turns also returned exactly nine output tokens.
-
-Four properties matter more than the predicate:
-
-1. **The row is never dropped**, only the bodies. A misclassification costs one
-   turn's bodies, not its existence.
-2. **The classification is recorded on the row**, so it is auditable and drift
-   shows up in a query rather than nowhere.
-3. **It lives in config, not code** — inspectable, changeable without a build,
-   and off by default.
-4. **Fail open.** Anything ambiguous is captured whole.
-
-This is a Claude Code heuristic only. Codex labels its own housekeeping
-(`thread_source: system`), so there the rule reads a field instead of inferring
-one.
+**Parked anyway, because there is no non-arbitrary rule.** The observed monitor
+is uniform to the point of caricature — `claude-sonnet-5`, non-streaming, no
+tools, one or two messages, exactly nine output tokens, a system prompt in a
+600-byte band around 126KB — and real traffic tops out under 50KB with nothing
+in between. But that is one developer's 942 requests. Any predicate drawn from
+it is a description of what we happened to see, and would silently eat traffic
+we have not seen yet. Revisit when there is traffic from more than one shape of
+user, or when Claude Code labels this traffic the way Codex labels its own
+(`thread_source: system`), at which point the rule reads a field instead of
+inferring one.
 
 ### Durability — the deliberate divergence
 
@@ -683,7 +682,10 @@ M0 is the one that has to land fast. Every day it runs is a day of real traces.
 - **Billing.** Pointing Claude Code at `ANTHROPIC_BASE_URL` authenticates with an API key, so usage bills at API rates rather than against a Max/Team subscription. Dogfooding moves personal spend onto the API bill.
 - **Captures contain everything** — source code, whatever the agent read, potentially secrets. Local Postgres and local blobs only, no export, until redaction exists.
 - **Claude Code replays malformed history.** LiteLLM sanitises because "Claude Code routinely loops assistant responses that contain [empty text/thinking blocks] back as conversation history." Don't assume well-formed input.
-- **`serde_yaml` is archived.** Pick a maintained fork or TOML before committing to the config format the launch post advertises as YAML.
+- **`serde_yaml` is archived.** Less pressing than it was: once configuration
+  lives in Postgres and is edited through a UI (§4), YAML is a local-development
+  convenience rather than the interface the launch post advertises. Still worth
+  replacing, no longer worth blocking on.
 - **Timeout, keepalive and buffering defaults** each fail confusingly. First place to look when a stream stalls.
 - **SigV4 must sign a subset of headers, not all of them.** From LiteLLM's `aws_base.rs`: *"Python signs only these and reattaches the rest afterwards, so a forwarded [header breaks the] signature. Signing everything instead makes the request 403..."* This collides head-on with our forward-headers-verbatim rule, and the failure mode is a 403 that looks like a credential problem rather than a header problem. Decide the signed set explicitly and test a request carrying unexpected client headers.
 - **A silently dropped capability corrupts a comparison.** Betas we forward that an upstream does not recognise are ignored rather than refused, so a feature can be off on one arm of a model comparison and on in the other with nothing in the logs to say so. See §9 for why the `anthropic-beta` mapping is not built yet and what would make it buildable. Until it exists, treat cross-upstream comparisons as suspect whenever a beta-gated feature is in play.
