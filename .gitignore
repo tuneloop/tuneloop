@@ -5,3 +5,6 @@
 /spool
 router.config.local.yaml
 deploy/k8s/secrets.yaml
+.claude.env
+.codex.env
+.DS_Store
