@@ -29,10 +29,13 @@ data:
             upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
           - id: bedrock-claude-sonnet-5
             upstream_id: us.anthropic.claude-sonnet-5
+            context_1m: true
           - id: bedrock-claude-opus-5
             upstream_id: us.anthropic.claude-opus-5
+            context_1m: true
           - id: bedrock-claude-opus-4-8
             upstream_id: us.anthropic.claude-opus-4-8
+            context_1m: true
       - id: openai
         wire: openai_responses
         base_url: https://api.openai.com
