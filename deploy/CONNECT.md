@@ -10,6 +10,7 @@ If you have your own Claude subscription, the gateway forwards your
 credential to Anthropic — you keep your existing billing relationship.
 
 ```bash
+unset CLAUDE_CODE_USE_BEDROCK
 export ANTHROPIC_BASE_URL=https://gateway-int.tuneloop.io
 export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>"
 export ENABLE_TOOL_SEARCH=true
@@ -27,6 +28,7 @@ No Anthropic subscription or AWS credentials needed — the gateway handles
 Bedrock authentication.
 
 ```bash
+unset CLAUDE_CODE_USE_BEDROCK
 export ANTHROPIC_BASE_URL=https://gateway-int.tuneloop.io
 export ANTHROPIC_AUTH_TOKEN=<your-gateway-key>
 export ENABLE_TOOL_SEARCH=true
