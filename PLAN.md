@@ -47,13 +47,16 @@ and Claude Code onto a gpt model.
 | Server-side built-in tools (web search, MCP resources) across a conversion | **parked** — no equivalent exists on the other side |
 | Config in Postgres, edited through a UI, picked up live (§4) | **not started** — replaces file hot-reload, which is deliberately not built |
 | Drained-spool reclamation (`router prune`) | done |
+| Fresh-database migrations | **fixed in 004** — `001_init.sql` named `transport`/`model_transport` while the writer inserted `upstream`/`model_upstream`, so a database built from the migration files rejected every write. Invisible because the dogfooding database predated the rename and was never recreated |
 | `capture:` dial (§7) | **parked** — no non-arbitrary criteria for what to drop |
 | Body retention: 6 months, then sweep or tier to S3 | **pending** |
 | `client_ip`, `error_message` on the record (§7) | **pending** — everything else in §7 is captured |
+| `dispatch_ms`, `upstream_ttft_ms`, `classifier_ms` (§9 M3) | done — `scripts/latency-check.py`, `router latency`. Gateway overhead measures **<1ms** on a verbatim relay |
 | `CredentialProvider` trait (§4) | **pending** — the `Credential` enum serves the static-env case |
 | Per-provider price list (`Wire::price_list` is a stand-in) | **pending** — wrong for third-party hosts, right for everything configured |
 | `serde_yaml` is archived (§11) | **unaddressed** — still on 0.9, and downgraded: config is moving to the database (§4) |
-| M3 — `auto`, session correlation with the enterprise store, eval export | not started |
+| M3 — `auto` routing decision (§9) | **designed against captured traffic, not built** — EV replayed at 33% saved on real sequences |
+| M3 — session correlation with the enterprise store, eval export | not started |
 
 Non-streaming is refused rather than mistranslated on a converted request, and
 chat completions converts to neither format — Codex dropped it in v0.153.4 and
@@ -653,7 +656,304 @@ Still to come: `/v1/chat/completions`, `/v1/responses`, their usage extraction, 
 
 **`auto` arrives by being advertised, not by overriding defaults.** We control `GET /v1/models`, so the gateway offers `auto` alongside the concrete names, the developer selects it with `/model`, and Claude Code sends `model: auto`. LiteLLM instead overrides `ANTHROPIC_DEFAULT_{SONNET,HAIKU,OPUS}_MODEL`, but that is a workaround for a constraint we do not share — their router registry is keyed by literal model string with no wildcard support, so they had no way to advertise a synthetic name.
 
-The distinction is not cosmetic. Overriding the tier defaults would intercept **every** call that resolves a model through them, including Claude Code's own internal traffic. This session shows what that would catch: a security monitor on `claude-sonnet-5` accounting for 48% of requests, which named its model explicitly and was never the developer's choice to make. Advertising `auto` touches only what the developer selected, so the brief's rule — *an explicitly named model is forwarded as-is* — holds by construction rather than by our vigilance.
+The distinction is not cosmetic. Overriding the tier defaults would intercept **every** call that resolves a model through them, including Claude Code's own internal traffic. This session shows what that would catch: a security monitor on `claude-sonnet-5` accounting for 48% of requests, which named its model explicitly and was never the developer's choice to make. Advertising `auto` touches only what the developer selected, so the brief's rule — *an explicitly named model is forwarded as-is* — holds for that traffic by construction rather than by our vigilance.
+
+**But it does not hold for all of Claude Code's housekeeping**, and the earlier
+claim that it did was wrong. The security monitor names its model, so `auto`
+never reaches it. Next-prompt suggestions and slash-command echoes *follow the
+developer's selection* — observed on `claude-haiku-4-5-20251001`,
+`us.anthropic.claude-opus-4-8` and `claude-opus-5` as the selection changed — so
+selecting `auto` sends them to the router too, at roughly a quarter of what
+arrives there. They have to be excluded by inspection, which is what §9's M3
+turn detection is for.
+
+### M3 — the routing decision
+
+Measured against the 942 captured requests unless stated. Numbers from one
+developer over two days on Claude Code 2.1.263/265, so treat the *mechanisms* as
+established and the *proportions* as indicative.
+
+Per request, in order:
+
+1. **Is this a turn a router may decide?** Only a request the developer's own
+   turn produced. Everything else forwards on the session's current model.
+2. **Is the cache warm, and how much is at stake?** A prefix lookup, not a clock.
+3. **Classify and pick** — task type, complexity, domain, then the config's most
+   specific matching rule gives `predicted_model`.
+4. **Stay or move**, on cache economics.
+
+#### 1. Which requests carry a decision
+
+Codex states it outright: `x-codex-turn-metadata` carries `turn_id` (identity, so
+continuations inherit for free), `thread_source` (`user` / `system` / `subagent`)
+and `parent_turn_id`. Read the header; infer nothing.
+
+Claude Code offers no equivalent, so it takes two tests. **Structural:** walk
+back from the end of `messages`, *skip `system`-role entries*, and ask whether
+the last one is a `user` message carrying no `tool_result` block. The skip is not
+optional — 39.7% of captured requests end in a trailing `system`-role message
+(the `mid-conversation-system` beta), and reading the raw last element instead
+misclassifies **336 of 414 continuations as fresh asks**.
+
+That rule yields turn *starts*, which is a superset of user turns. The remainder
+is harness housekeeping, separated by a named exclusion list:
+
+| class | n | signal | own cache lineage |
+|---|---:|---|---|
+| security monitor | 391 | 125KB system prompt, `max_tokens: 64` | yes — 0/391 share the user anchor |
+| next-prompt suggestion | 10 | ask opens `[SUGGESTION MODE` | **no** — 10/10 share it |
+| conversation title | 4 | `output_config` schema requesting `{title: string}` | yes |
+| slash-command echo | 3 | ask opens `<command-name>` | no |
+| quota probe | 5 | `max_tokens <= 4` | n/a — reads nothing |
+| **user turn** | **30** | none of the above | — |
+
+So the classifier runs on **3.5%** of requests, which settles any worry about an
+LLM call per turn.
+
+Where a structural signal exists it wins — the title schema and the probe's
+`max_tokens` are properties, not wording. Suggestions and slash echoes have none:
+they carry the full conversation, the same tools and system prompt, the same
+model, and stream. Only the ask's opening text separates them. Those entries are
+matched verbatim from captures and recorded as `harness_prompt_kind` on the
+record, so drift shows up in a query rather than as quietly worse routing — the
+same discipline as `UNSUPPORTED_FIELDS`, and the same reason: these are
+client-owned strings that change with client releases.
+
+**Housekeeping routes but never pins.** Whether it should also be forced to the
+cheapest tier depends on whether it has its own cache lineage. The monitor does,
+so one rebuild buys 391 cheap calls. A suggestion call reads a median **57,128**
+tokens off the *main thread's* prefix, so sending it elsewhere forks a second
+copy of the conversation. LiteLLM and Weave both recommend cheapest-tier
+unconditionally; on this traffic that is right for one class and wrong for the
+other.
+
+#### 2. Cache warmth is a lookup, not a timer
+
+The gateway creates the cache, so it can keep a shadow copy rather than guess.
+On the way in, hash the request's cacheable prefixes; on the way back, record
+what the response says they were worth.
+
+- **Segments** in the order the provider builds its prefix: tools, system,
+  messages. Hash each running prefix, with the `cache_control` object stripped —
+  the marker moves between turns, the content it covers does not.
+- **Probe** at every segment boundary, longest first, for a live
+  `(model, prefix_hash)`. **Store** only where this request declared a
+  breakpoint. The asymmetry is the point: the client walks its breakpoints
+  forward, so the entry being looked for usually sits where this request has no
+  marker.
+- **Update** from `message_start`, which carries the cache counts at TTFT rather
+  than end-of-stream. The value is `cache_read + cache_creation` — the live
+  prefix size — with an expiry from the marker's own TTL.
+
+Only the anchors matter. Claude Code declares four breakpoints, two fixed at the
+end of `system` and two sliding along the conversation tail; restricting the hash
+to the fixed pair gives **identical** warm/cold accuracy over a median 8 segments
+instead of 53. The entry is ~48 bytes, in memory, TTL-expired, so §5's rule 4
+holds.
+
+Replayed over every stored body against the usage the provider actually
+reported:
+
+| | accuracy | misses caught | **false "warm"** |
+|---|---:|---:|---:|
+| LiteLLM affinity key | 4.8% | 41/41 | 0 |
+| session timer, 1h TTL (Weave's) | 97.0% | 19/41 | 22 |
+| session timer, 5m TTL | 97.2% | 21/41 | 20 |
+| **prefix shadow table** | **99.4%** | **41/41** | **0** |
+
+LiteLLM's row is a constant, not a classifier: their key runs to the *last*
+marker, which on agent traffic is the conversation tail, so it never repeats —
+837 distinct keys across 866 requests.
+
+The timer's errors are the expensive direction. Believing a cold cache warm makes
+the router price staying as cheap and switching as costly on exactly the turns
+where switching was free. And the fix is not a better TTL: dropping 1h to 5m
+removed 2 of 22 errors. The residual is content — the system text *inside* the
+cached prefix changes on 14.7% of consecutive turn pairs (and 0% after it), which
+a clock cannot see. `session_id` is not the key either; one Claude Code session
+fans out to four or more prompt families with independent lineages.
+
+Two properties fall out. The model is part of the key, so routing away leaves the
+old model's entry live and a switch-back within its TTL is free — something a
+session timer cannot represent. And a request with no markers is skipped
+outright: it can neither hit nor write, which is a different state from a cold
+miss.
+
+**The OpenAI path needs none of this.** There are no markers, and the cache
+absorbs the whole turn: `cache_read(N) = cache_read(N−1) + cache_write(N−1)` held
+on 35 of 37 turns keyed on `prompt_cache_key`. Warmth and size both come from the
+previous turn's recorded usage. Note also that retention there is **24h** against
+Anthropic's 5m, so cold seams — the moments a switch is free — barely exist on
+that wire.
+
+#### 3. Stay or move
+
+Cold: route to `predicted_model`. Warm, and it is an escalation: route anyway,
+per the brief. Warm, and it is a downgrade across `plan → implement`: route.
+Otherwise the arithmetic.
+
+**The horizon is API calls, not user turns**, and getting that wrong once
+inverted this entire section's conclusion. A decision taken at a user turn
+governs every request until the next decision — the tool-loop continuations
+included, and those are the bulk of agent traffic. Each one reads the cache, so
+each one carries the saving.
+
+| horizon, in API calls | median | mean | p90 | max |
+|---|---:|---:|---:|---:|
+| until the next user turn | 6 | 16.2 | 58 | 63 |
+| until end of thread | 11 | 20.1 | 59 | 63 |
+
+Counted in *user turns* the same horizon reads median 0, mean 0.8 — which is why
+an earlier draft of this section concluded the branch would never fire.
+
+Nor is `N · prefix` the right volume, because the prefix grows as the turn runs.
+Sum the real per-call reads instead:
+
+```
+stay   = Σᵢ readᵢ · pin$   · cache_read_rate            + Σᵢ outᵢ · pin$   · output_rate
+switch = (read₀ + write₀) · fresh$ · cache_write_rate
+                + Σᵢ₌₁ readᵢ · fresh$ · cache_read_rate + Σᵢ outᵢ · fresh$ · output_rate
+move when stay − switch > threshold
+```
+
+Over the horizon that sum is a median **244,900** and a mean **1.13M** cache-read
+tokens — two orders of magnitude above the single-turn prefix, and `read₀ +
+write₀` is known to a median 0% error from the last turn on that hash.
+
+Replayed over the real sequences, Opus 5 → Sonnet 5 at every warm decision point:
+
+| | warm decisions | EV-positive | always-stay | EV policy |
+|---|---:|---:|---:|---:|
+| input only | 17 | 6 (35%) | $11.62 | **$7.70 — 33.7% saved** |
+| input + output | 17 | 7 (41%) | $14.86 | **$9.90 — 33.4% saved** |
+
+So the branch fires on roughly a third of warm decisions and saves about a third
+of the input-side bill, which lands squarely inside the brief's 30–50% claim and
+is the first version of that number computed from real traffic rather than
+quoted. Including output moves one more decision over the line, as expected: it
+adds savings without adding rebuild cost.
+
+Two caveats that matter more than the numbers. `n = 17` decisions from one
+developer, so this is a demonstration that the branch is live, not a forecast.
+And **the EV math is cost only** — it assumes Sonnet does the job. Whether it
+does is the benchmark half of the brief, and no amount of cache arithmetic
+substitutes for it.
+
+`ExpectedRemainingTurns` as a static constant is therefore the wrong shape: the
+horizon varies from 1 to 63 calls, and it is observable per session rather than
+guessable. Track it from capture; fall back to the measured median of 6 for a
+thread with no history.
+
+Escalation has the same price and is not free either: $0.28 median, up to $1.55.
+It is a deliberate quality-over-cost choice, and the savings figure the product
+reports should net it out.
+
+Two corrections to the prior art, both worth keeping because both fail silently.
+Weave prices a cold turn at `1.0 × input` when it is a cache *write* — 1.25× at
+5m, 2× at 1h — which under-prices switching; they have the write multiplier and
+use it only in shadow. And their `<transcript>` test reads the security monitor
+as a sub-agent dispatch, putting 387 of 391 monitor calls on the scored path.
+Neither is sloppiness; both are calibration against an older client, which is the
+argument for recording what matched rather than only branching on it.
+
+#### 4. The classifier
+
+Prior art is `tuneloop-enterprise`'s `processors/classify-turns.ts`, and more of
+it transfers than expected. The **system prompt goes over nearly verbatim**,
+because it was already written for this: its first rule is *"CAUSAL: classify
+each turn using only information from that turn and earlier turns"*, which is the
+constraint an inline classifier lives under and the hard part to get right.
+`stripReminders` transfers directly.
+
+The router also has *more* context than the offline processor, not less. That one
+reconstructs `[Tools used]`, `[Assistant]` and `[Cumulative tools]` from the
+session store; we are holding the request body that contains all of it, already
+walked for turn detection.
+
+**Classify all three fields, route on one.** `task_type`,
+`predicted_complexity` and `steering` come from one call, one schema, one prompt
+— restricting the classifier to `task_type` saves nothing at runtime and only
+narrows what the config can express. Emitting all three from day one accumulates
+the evidence for whether complexity earns a place in the rules, instead of
+requiring a re-run to find out. `steering` is the one the brief's rules do not
+yet use and probably should: a turn that corrects the agent is a direct
+escalation signal.
+
+Note that **§3's algorithm needs only `task_type`** — escalate, downgrade, and
+the `plan → implement` exception are all defined on it. Complexity widens the
+config, not the decision.
+
+What does *not* transfer is `buildRoutableBlocks` — `MIN_BLOCK_TURNS`,
+absorption, coalescing. That is retrospective smoothing over a finished session
+and cannot run forward. Its routing analogue already exists in a different form:
+always-escalate plus downgrade-only-on-EV *is* the hysteresis. Worth saying so in
+the code, because the block logic looks portable and is not.
+
+The two exclusion lists are complements rather than duplicates.
+`SYNTHETIC_USER_RE` filters injected turns *inside a transcript* — caveats, skill
+preambles, interrupts, tool rejections. §1's list filters whole *API calls that
+are not turns* — monitor, suggestion, title. They overlap only on
+`<command-name>`, and both are needed.
+
+**Latency is the part not yet designed, and it is a published number.** The
+launch post commits to "latency overhead is ~X ms without smart routing, ~X ms
+with", so this is a claim to measure, not an internal curiosity. Observed TTFT
+through the gateway today:
+
+| model | p50 TTFT | p90 |
+|---|---:|---:|
+| `claude-opus-5` | 1,563 ms | 2,903 ms |
+| `claude-haiku-4-5` | 693 ms | 1,195 ms |
+
+A classifier call returns a *complete* structured object rather than a first
+token, so budget ~700–1,200 ms on Haiku. In front of an Opus turn that already
+takes 1.5s to first token, that is a ~60% increase in perceived latency at the
+single most visible moment — right after the developer hits enter. It lands on
+only 3.5% of requests and amortises over the following median 6 calls, but the
+amortisation is invisible to the person waiting. Cost is not the constraint:
+30 classifications across the whole captured corpus is roughly $0.12.
+
+Options, none chosen yet: a heuristic pre-filter so the LLM runs only on
+plausible switch candidates; a hard timeout falling through to the current model;
+or accept it and measure whether anyone notices. **Measure first** — the
+instrumentation below is what makes that possible, and it now exists.
+
+##### Timing instrumentation — done
+
+`started` was taken at the top of the handler, so `ttft_ms` and `duration_ms`
+were client-observed wall time *including* the upstream, and nothing isolated our
+own overhead. Three fields now split it, on every path:
+
+- `dispatch_ms` — handler entry to the upstream request going on the wire. This
+  is the passthrough overhead, and it is the "without smart routing" number.
+- `upstream_ttft_ms` — dispatch to first upstream byte. `ttft_ms` minus this is
+  the gateway's contribution, reportable per transport as §5 requires.
+- `classifier_ms` — null on a named model, the blocking classifier call on
+  `auto`. The gap between the two published numbers, by construction.
+
+The mark lives inside `forward()` on the same line as the send rather than at
+the call site, because a caller that has to remember will eventually forget and
+the result would be a quietly flattering number rather than a missing one.
+
+**First measurement: gateway overhead is under 1ms on a verbatim relay** — the
+p50 and p90 of `dispatch_ms` both round to zero against a mock that stalls
+400ms, with the stall landing entirely in `upstream_ttft_ms`. Read it with
+`router latency [--by transport|model|provider|harness]`.
+
+`scripts/latency-check.py` is the guard, and it earns its place by being
+mutation-tested: moving `timings.dispatched()` one line, to after the upstream
+call returns, turns 9/9 green into 7/9 with the gateway reporting 411ms of its
+own. A timing bug does not crash, so the only thing standing between us and
+publishing a wrong number is a test that can tell the two apart.
+
+#### Shipping order
+
+Shadow mode first: detect the turn, look up warmth, classify, compute the
+decision, **record it, and keep serving the model the client asked for.** That
+yields a real distribution of `task_type` and of EV outcomes before a single
+request is re-routed, and it is the same discipline Weave uses for `shadowCosts`.
+It is also the only honest way to fill in the launch post's `[X]% cost savings`,
+since the counterfactual is exactly what shadow mode records.
 
 M0 is the one that has to land fast. Every day it runs is a day of real traces.
 
@@ -663,13 +963,13 @@ M0 is the one that has to land fast. Every day it runs is a day of real traces.
 |---|---|
 | Anthropic-in → OpenAI-out translation | The `Protocol`/`Upstream` split already expresses it; M1's Bedrock adapter establishes the shape. A pair of adapters selected when `upstream.serves() != inbound_protocol`. |
 | Smart routing / `model: auto` | `registry.resolve(model, protocol)` is the single resolution point. Classifier plus rules replaces the lookup; M1's body-rewrite path applies it. `auto` is advertised by `GET /v1/models` and selected with `/model` — never plumbed by overriding tier defaults (§9). |
-| Traffic classification | Housekeeping, subagent and monitor traffic is separated for **measurement**, never for routing: excluded from eval datasets so model mix and cost-per-task are not polluted, and reported for spend attribution. A named model is always forwarded as-is. |
+| Traffic classification | Now load-bearing for routing as well as measurement, which is a reversal: `auto` reaches the harness's own suggestion and slash-command calls because those follow the developer's selection, so deciding *whether a request carries a decision at all* requires it (§9 M3). Still excluded from eval datasets, and a named model is still forwarded as-is. |
 | Routing config (tiers + rules) | Same YAML, new top-level keys, matching the launch post. |
-| Cache-aware routing | Needs `session_id` and the cacheable-prefix hash — both captured from M0. |
+| Cache-aware routing | Designed in §9 M3 as a prefix shadow table. Explicitly **not** keyed on `session_id`: one Claude Code session carries four or more independent prefix lineages, and a session-scoped timer produced 22 false "warm" calls against the table's zero. |
 | Reasoning-state affinity | A conversation carrying reasoning state is pinned to a **model family**, not just a provider. Anthropic thinking blocks carry a `signature` verified on replay; OpenAI reasoning items are encrypted and provider-decodable only. Neither survives a move to another family, so `auto` needs affinity rules and a notion of a safe switch point. Derivable retroactively from stored bodies, so it does not have to be captured now. |
 | Responses-API conversation state | `previous_response_id` is relayed verbatim and resolved through an `upstream_response_id -> record` map, so the hot path keeps its byte relay. The map is read on **every routed turn**, not only when a conversation moves: the brief's classifier needs the user message plus N previous ones, and on this path they are not in the request body. Moving a conversation additionally requires expanding the id into a full `input` array. |
 | OpenAI long-context pricing | These models price on two context tiers: long context costs 2x on input, cached input and cache writes, and 1.5x on output. Our table has one rate per model and carries the **short**-context tier, so a long-context turn is under-priced. The threshold is not recorded here because it is not verified. Adding the dimension changes a schema shared with `tuneloop-enterprise`, which is why it is a decision rather than a fix. |
-| OpenAI cache-write field name | Writes are priced, so a count must be reported, but the field name is **not verified against a real response** — `openai::CACHE_WRITE_KEYS` holds the plausible mirrors of `cached_tokens` and an unrecognised name reads as zero. Under-bills rather than inventing a number, and the raw bytes are stored, so the first turn that actually writes to cache settles it. |
+| ~~OpenAI cache-write field name~~ | **Resolved.** `usage.input_tokens_details.cache_write_tokens`, confirmed on 52 real responses alongside `cached_tokens`; `prompt_cache_retention` reports `24h`. `CACHE_WRITE_KEYS` can narrow to the one spelling. |
 | Client-side retries | Codex ships `stream_max_retries = 5` and `request_max_retries = 4`, so one logical turn can arrive as several requests. Until they can be told apart, record counts, cost totals and eval datasets all over-count. Measure before choosing a signal. |
 | Eval datasets | `requests` + blobs already are the dataset; the export is a query. |
 | Full AWS credential chain | Behind `CredentialProvider`. Profile, SSO, IMDS, ECS task role and STS assume-role become an added impl. |

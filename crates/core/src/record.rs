@@ -543,6 +543,27 @@ pub struct CaptureRecord {
 
     pub ttft_ms: Option<u64>,
     pub duration_ms: u64,
+    /// Handler entry to the upstream request leaving for the wire: everything
+    /// the gateway did before anyone else could be blamed for the wait.
+    ///
+    /// `ttft_ms` and `duration_ms` are what the *client* experienced, upstream
+    /// included, so neither can answer "what does this gateway cost". These
+    /// three can, and the product publishes that number, so it is a column
+    /// rather than a log line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_ms: Option<u64>,
+    /// Dispatch to the upstream's first byte — the part of `ttft_ms` that is
+    /// not ours. `ttft_ms - upstream_ttft_ms` is the gateway's contribution,
+    /// and §5 requires it stated per transport rather than once overall,
+    /// because a Bedrock frame decode is not a verbatim relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_ttft_ms: Option<u64>,
+    /// The blocking routing-classifier call, absent on a named model. This is
+    /// exactly the gap between the two latency figures the launch post
+    /// quotes — with smart routing and without — which is why it is measured
+    /// rather than estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_ms: Option<u64>,
     pub request_bytes: u64,
     pub response_bytes: u64,
     /// The response exceeded the capture cap and was recorded short.

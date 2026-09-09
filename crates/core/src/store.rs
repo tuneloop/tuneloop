@@ -22,6 +22,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../../migrations/002_api_keys.sql"),
     ),
     ("003_cost", include_str!("../../../migrations/003_cost.sql")),
+    (
+        "004_timings",
+        include_str!("../../../migrations/004_timings.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -145,6 +149,9 @@ impl Store {
         let response_blob = response_blob.map(BlobRef::as_str);
 
         let ttft = record.ttft_ms.map(|v| v as i64);
+        let dispatch = record.dispatch_ms.map(|v| v as i64);
+        let upstream_ttft = record.upstream_ttft_ms.map(|v| v as i64);
+        let classifier = record.classifier_ms.map(|v| v as i64);
         let cost_absent = record.cost.absent.map(|reason| {
             serde_json::to_value(reason)
                 .ok()
@@ -199,6 +206,9 @@ impl Store {
         all.push(&record.cost.table_version);
         all.push(&record.credential_mode);
         all.push(&limits);
+        all.push(&dispatch);
+        all.push(&upstream_ttft);
+        all.push(&classifier);
 
         let written =
             self.client
@@ -314,7 +324,8 @@ insert into requests (
     harness, session_id, agent_id,
     request_bytes, response_bytes, message_count, tool_count, system_bytes,
     request_blob, response_blob, record,
-    cost_usd, cost_absent, price_table_version, credential_mode, anthropic_limits
+    cost_usd, cost_absent, price_table_version, credential_mode, anthropic_limits,
+    dispatch_ms, upstream_ttft_ms, classifier_ms
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -325,7 +336,8 @@ insert into requests (
     $25, $26, $27,
     $28, $29, $30, $31, $32,
     $33, $34, $35,
-    $36, $37, $38, $39, $40
+    $36, $37, $38, $39, $40,
+    $41, $42, $43
 )
 on conflict (id) do nothing
 ";

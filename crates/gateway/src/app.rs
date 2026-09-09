@@ -14,7 +14,7 @@ use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::{peek, Registry, Resolved};
 
 use crate::auth::{ApiKey, KeySet};
-use crate::capture::{Capture, CaptureBody, Captured, InFlight};
+use crate::capture::{Capture, CaptureBody, Captured, InFlight, Timings};
 use crate::client::TransportClient;
 use crate::error::{bad_request, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
@@ -292,7 +292,7 @@ async fn relay(
     inbound_headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let started = Instant::now();
+    let mut timings = Timings::start();
     // The client's own bytes, before any conversion. What we store, and what
     // `Shape` is measured from.
     //
@@ -413,7 +413,7 @@ async fn relay(
         body,
     };
 
-    let relayed = match forward::forward(&state.client, outbound).await {
+    let relayed = match forward::forward(&state.client, outbound, &mut timings).await {
         Ok(relayed) => relayed,
         Err(error) => {
             tracing::warn!(
@@ -432,7 +432,10 @@ async fn relay(
                     response_headers: Default::default(),
                     response_truncated: false,
                     ttft_ms: None,
-                    duration_ms: started.elapsed().as_millis() as u64,
+                    duration_ms: timings.duration_ms(Instant::now()),
+                    dispatch_ms: timings.dispatch_ms(),
+                    upstream_ttft_ms: None,
+                    classifier_ms: timings.classifier_ms(),
                     client_aborted: false,
                 });
             }
@@ -469,7 +472,10 @@ async fn relay(
                     response_headers: stored_headers(&headers),
                     response_truncated: false,
                     ttft_ms: None,
-                    duration_ms: started.elapsed().as_millis() as u64,
+                    duration_ms: timings.duration_ms(Instant::now()),
+                    dispatch_ms: timings.dispatch_ms(),
+                    upstream_ttft_ms: None,
+                    classifier_ms: timings.classifier_ms(),
                     client_aborted: false,
                 });
             }
@@ -504,7 +510,7 @@ async fn relay(
                     status.as_u16(),
                     request_id(&headers),
                     stored_headers(&headers),
-                    started,
+                    timings,
                 ))
             } else if bedrock && wants_stream {
                 // Frames in, SSE out. The client cannot read what Bedrock sent.
@@ -515,7 +521,7 @@ async fn relay(
                     status.as_u16(),
                     request_id(&headers),
                     stored_headers(&headers),
-                    started,
+                    timings,
                 ))
             } else {
                 match state.capture.clone() {
@@ -528,7 +534,7 @@ async fn relay(
                         status.as_u16(),
                         request_id(&headers),
                         stored_headers(&headers),
-                        started,
+                        timings,
                     )),
                     None => axum::body::Body::new(body),
                 }

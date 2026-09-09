@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body::{Body, Frame};
@@ -168,6 +168,78 @@ impl InFlight {
     }
 }
 
+/// Where a request's wall time went, marked as it happens.
+///
+/// The two timings we already had — `ttft_ms` and `duration_ms` — are what the
+/// client experienced, and both are dominated by the upstream. Neither can
+/// answer the one question anyone asks of a gateway, which is what *it* costs.
+/// So this marks the boundary: everything before `dispatched` is ours,
+/// everything between dispatch and the first upstream byte is theirs.
+///
+/// Carried by value rather than shared. It is three `Copy` fields, the marks
+/// happen on one task, and a request that never dispatches still has to record
+/// how long it spent not dispatching.
+#[derive(Clone, Copy)]
+pub struct Timings {
+    started: Instant,
+    dispatched_at: Option<Instant>,
+    classifier: Option<Duration>,
+}
+
+impl Timings {
+    pub fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            dispatched_at: None,
+            classifier: None,
+        }
+    }
+
+    /// The upstream request is on the wire. Marked inside `forward`, at the
+    /// single line that hands the request to the client, so no caller can
+    /// forget it and no retry can double-count: the first mark wins.
+    pub fn dispatched(&mut self) {
+        self.dispatched_at.get_or_insert_with(Instant::now);
+    }
+
+    /// How long the routing classifier blocked for. Absent on a named model.
+    ///
+    /// Written by `model: auto` handling, which does not exist yet. The column
+    /// lands now anyway, because the number it feeds -- the gap between the two
+    /// latency figures the product publishes -- is unrecoverable after the
+    /// fact: unlike a wire field, a duration we did not measure is simply gone.
+    #[allow(dead_code)]
+    pub fn classified(&mut self, took: Duration) {
+        self.classifier = Some(took);
+    }
+
+    /// Everything before the upstream saw the request. `None` only when we
+    /// never got that far, which is itself the answer.
+    pub fn dispatch_ms(&self) -> Option<u64> {
+        self.dispatched_at
+            .map(|at| at.duration_since(self.started).as_millis() as u64)
+    }
+
+    /// The wait on the upstream: dispatch to its first byte.
+    pub fn upstream_ttft_ms(&self, first_byte_at: Option<Instant>) -> Option<u64> {
+        let (dispatched, first) = (self.dispatched_at?, first_byte_at?);
+        Some(first.saturating_duration_since(dispatched).as_millis() as u64)
+    }
+
+    /// Client-observed time to first byte, upstream included. Unchanged.
+    pub fn ttft_ms(&self, first_byte_at: Option<Instant>) -> Option<u64> {
+        first_byte_at.map(|at| at.duration_since(self.started).as_millis() as u64)
+    }
+
+    pub fn duration_ms(&self, now: Instant) -> u64 {
+        now.duration_since(self.started).as_millis() as u64
+    }
+
+    pub fn classifier_ms(&self) -> Option<u64> {
+        self.classifier.map(|d| d.as_millis() as u64)
+    }
+}
+
 /// A finished exchange, on its way to the spool.
 pub struct Captured {
     pub in_flight: InFlight,
@@ -179,6 +251,9 @@ pub struct Captured {
     pub response_truncated: bool,
     pub ttft_ms: Option<u64>,
     pub duration_ms: u64,
+    pub dispatch_ms: Option<u64>,
+    pub upstream_ttft_ms: Option<u64>,
+    pub classifier_ms: Option<u64>,
     pub client_aborted: bool,
 }
 
@@ -369,6 +444,9 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         store: conversation.store,
         ttft_ms: captured.ttft_ms,
         duration_ms: captured.duration_ms,
+        dispatch_ms: captured.dispatch_ms,
+        upstream_ttft_ms: captured.upstream_ttft_ms,
+        classifier_ms: captured.classifier_ms,
         request_bytes: request_body.len() as u64,
         response_bytes: captured.response_body.len() as u64,
         response_truncated: captured.response_truncated,
@@ -411,7 +489,7 @@ struct PendingCapture {
     response_headers: std::collections::BTreeMap<String, String>,
     accumulated: Vec<u8>,
     truncated: bool,
-    started: Instant,
+    timings: Timings,
     first_byte_at: Option<Instant>,
     finished: bool,
 }
@@ -425,7 +503,7 @@ impl CaptureBody {
         status: u16,
         upstream_request_id: Option<String>,
         response_headers: std::collections::BTreeMap<String, String>,
-        started: Instant,
+        timings: Timings,
     ) -> Self {
         Self {
             inner,
@@ -437,7 +515,7 @@ impl CaptureBody {
                 response_headers,
                 accumulated: Vec::new(),
                 truncated: false,
-                started,
+                timings,
                 first_byte_at: None,
                 finished: false,
             }),
@@ -496,10 +574,11 @@ impl Drop for CaptureBody {
             response_body: Bytes::from(state.accumulated),
             response_headers: state.response_headers,
             response_truncated: state.truncated,
-            ttft_ms: state
-                .first_byte_at
-                .map(|at| at.duration_since(state.started).as_millis() as u64),
-            duration_ms: now.duration_since(state.started).as_millis() as u64,
+            ttft_ms: state.timings.ttft_ms(state.first_byte_at),
+            duration_ms: state.timings.duration_ms(now),
+            dispatch_ms: state.timings.dispatch_ms(),
+            upstream_ttft_ms: state.timings.upstream_ttft_ms(state.first_byte_at),
+            classifier_ms: state.timings.classifier_ms(),
             // Dropped before the stream ended: the client went away.
             client_aborted: !state.finished,
         });
@@ -571,6 +650,9 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         store: None,
         ttft_ms: captured.ttft_ms,
         duration_ms: captured.duration_ms,
+        dispatch_ms: captured.dispatch_ms,
+        upstream_ttft_ms: captured.upstream_ttft_ms,
+        classifier_ms: captured.classifier_ms,
         request_bytes: in_flight.request_body.len() as u64,
         response_bytes: captured.response_body.len() as u64,
         response_truncated: captured.response_truncated,
@@ -604,6 +686,83 @@ mod tests {
             );
         }
         map
+    }
+
+    /// A synthetic timeline, so the arithmetic is tested rather than the clock.
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn the_two_halves_of_ttft_add_up_to_ttft() {
+        let t0 = Instant::now();
+        let timings = Timings {
+            started: t0,
+            dispatched_at: Some(at(t0, 4)),
+            classifier: None,
+        };
+        let first_byte = Some(at(t0, 600));
+
+        // This identity is the whole point: the gateway's own cost is a
+        // subtraction from two measured numbers, never an estimate.
+        assert_eq!(timings.dispatch_ms(), Some(4));
+        assert_eq!(timings.upstream_ttft_ms(first_byte), Some(596));
+        assert_eq!(timings.ttft_ms(first_byte), Some(600));
+        assert_eq!(
+            timings.dispatch_ms().unwrap() + timings.upstream_ttft_ms(first_byte).unwrap(),
+            timings.ttft_ms(first_byte).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_request_that_never_reached_an_upstream_says_so() {
+        let t0 = Instant::now();
+        let timings = Timings {
+            started: t0,
+            dispatched_at: None,
+            classifier: None,
+        };
+        // Null rather than zero: we did not dispatch in 0ms, we never
+        // dispatched, and a percentile that averaged in a zero would understate
+        // the very overhead this column exists to report.
+        assert_eq!(timings.dispatch_ms(), None);
+        assert_eq!(timings.upstream_ttft_ms(Some(at(t0, 600))), None);
+        // Duration still counts: time spent failing is time the client waited.
+        assert_eq!(timings.duration_ms(at(t0, 30)), 30);
+    }
+
+    #[test]
+    fn the_first_dispatch_wins() {
+        let mut timings = Timings::start();
+        timings.dispatched();
+        let first = timings.dispatch_ms();
+        std::thread::sleep(Duration::from_millis(15));
+        timings.dispatched();
+        // A retry inside `forward` must not restart the clock, or the overhead
+        // of the attempt that failed would vanish from the number.
+        assert_eq!(timings.dispatch_ms(), first);
+    }
+
+    #[test]
+    fn a_first_byte_before_dispatch_reads_zero_rather_than_panicking() {
+        let t0 = Instant::now();
+        let timings = Timings {
+            started: t0,
+            dispatched_at: Some(at(t0, 10)),
+            classifier: None,
+        };
+        // Not reachable through the normal path, but `Instant` subtraction
+        // panics on underflow in debug and one malformed timing must not take
+        // down a request that already succeeded.
+        assert_eq!(timings.upstream_ttft_ms(Some(at(t0, 5))), Some(0));
+    }
+
+    #[test]
+    fn the_classifier_is_absent_until_one_runs() {
+        let mut timings = Timings::start();
+        assert_eq!(timings.classifier_ms(), None);
+        timings.classified(Duration::from_millis(820));
+        assert_eq!(timings.classifier_ms(), Some(820));
     }
 
     #[test]
@@ -702,6 +861,9 @@ mod tests {
             response_truncated: false,
             ttft_ms: Some(600),
             duration_ms: 2110,
+            dispatch_ms: Some(4),
+            upstream_ttft_ms: Some(596),
+            classifier_ms: None,
             client_aborted: false,
         }
     }
@@ -770,6 +932,9 @@ mod tests {
             response_truncated: false,
             ttft_ms: Some(300),
             duration_ms: 1200,
+            dispatch_ms: Some(3),
+            upstream_ttft_ms: Some(297),
+            classifier_ms: None,
             client_aborted: false,
         }
     }

@@ -11,6 +11,7 @@ use http::{HeaderMap, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 
+use crate::capture::Timings;
 use crate::client::TransportClient;
 
 #[derive(Debug, thiserror::Error)]
@@ -76,7 +77,17 @@ impl Relay {
     }
 }
 
-pub async fn forward(client: &TransportClient, outbound: Outbound) -> Result<Relay, ForwardError> {
+/// Make the upstream call, marking the dispatch instant as it goes.
+///
+/// `timings` is threaded through rather than marked by the caller so the mark
+/// sits on the same line as the send. A caller that had to remember would
+/// eventually forget, and the resulting number would be quietly wrong rather
+/// than obviously missing — which is the failure mode this field exists to end.
+pub async fn forward(
+    client: &TransportClient,
+    outbound: Outbound,
+    timings: &mut Timings,
+) -> Result<Relay, ForwardError> {
     let mut builder = http::Request::builder()
         .method(outbound.method)
         .uri(outbound.uri);
@@ -86,6 +97,7 @@ pub async fn forward(client: &TransportClient, outbound: Outbound) -> Result<Rel
     }
 
     let request = builder.body(Full::new(outbound.body))?;
+    timings.dispatched();
     let response = client.request(request).await?;
 
     let (parts, body) = response.into_parts();

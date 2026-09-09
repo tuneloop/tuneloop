@@ -19,7 +19,7 @@ use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tuneloop_core::eventstream::{transcode, EventStreamDecoder};
 
-use crate::capture::{Capture, Captured, InFlight};
+use crate::capture::{Capture, Captured, InFlight, Timings};
 
 /// Beyond this, the raw frames are recorded truncated rather than held whole.
 const MAX_CAPTURED_RESPONSE: usize = 32 * 1024 * 1024;
@@ -43,7 +43,7 @@ struct Pending {
     /// rather than only reproducible live.
     raw: Vec<u8>,
     truncated: bool,
-    started: Instant,
+    timings: Timings,
     first_byte_at: Option<Instant>,
     finished: bool,
     decode_error: Option<String>,
@@ -58,7 +58,7 @@ impl BedrockBody {
         status: u16,
         upstream_request_id: Option<String>,
         response_headers: std::collections::BTreeMap<String, String>,
-        started: Instant,
+        timings: Timings,
     ) -> Self {
         Self {
             inner,
@@ -72,7 +72,7 @@ impl BedrockBody {
                 response_headers,
                 raw: Vec::new(),
                 truncated: false,
-                started,
+                timings,
                 first_byte_at: None,
                 finished: false,
                 decode_error: None,
@@ -173,10 +173,11 @@ impl Drop for BedrockBody {
             response_body: Bytes::from(state.raw),
             response_headers: state.response_headers,
             response_truncated: state.truncated,
-            ttft_ms: state
-                .first_byte_at
-                .map(|at| at.duration_since(state.started).as_millis() as u64),
-            duration_ms: now.duration_since(state.started).as_millis() as u64,
+            ttft_ms: state.timings.ttft_ms(state.first_byte_at),
+            duration_ms: state.timings.duration_ms(now),
+            dispatch_ms: state.timings.dispatch_ms(),
+            upstream_ttft_ms: state.timings.upstream_ttft_ms(state.first_byte_at),
+            classifier_ms: state.timings.classifier_ms(),
             client_aborted: !state.finished,
         });
     }

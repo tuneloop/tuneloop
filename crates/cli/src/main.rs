@@ -63,6 +63,16 @@ enum Command {
         #[arg(long, default_value = "model")]
         by: String,
     },
+    /// What the gateway itself cost, split from what the upstream cost.
+    ///
+    /// `ttft` is what the client felt and is mostly the provider. This is the
+    /// other number -- the one a team evaluating a proxy asks for, and the one
+    /// the product publishes.
+    Latency {
+        /// Dimension to group by.
+        #[arg(long, default_value = "transport")]
+        by: String,
+    },
     /// Mint, list and revoke gateway keys.
     Keys {
         #[arg(long, env = "DATABASE_URL")]
@@ -262,6 +272,7 @@ async fn main() -> Result<()> {
             headers,
         } => show(&frames, &id, request, response, raw, headers)?,
         Command::Stats { by } => stats(&frames, &by)?,
+        Command::Latency { by } => latency(&frames, &by)?,
         Command::Migrate { .. }
         | Command::Drain { .. }
         | Command::Prune { .. }
@@ -483,6 +494,25 @@ fn show(
             .unwrap_or_default(),
         r.duration_ms as f64 / 1000.0
     );
+    // The line above is what the client felt, and it is mostly the upstream.
+    // This one is what we cost, which is the number anyone evaluating a gateway
+    // actually asks for. Absent on rows captured before the split existed.
+    if let Some(dispatch) = r.dispatch_ms {
+        let ours = match (r.ttft_ms, r.upstream_ttft_ms) {
+            (Some(ttft), Some(upstream)) => format!("{}ms gateway", ttft.saturating_sub(upstream)),
+            _ => format!("{dispatch}ms gateway"),
+        };
+        println!(
+            "  overhead    {ours}  ({}ms to dispatch{}{})",
+            dispatch,
+            r.upstream_ttft_ms
+                .map(|ms| format!(", {ms}ms upstream"))
+                .unwrap_or_default(),
+            r.classifier_ms
+                .map(|ms| format!(", {ms}ms classifier"))
+                .unwrap_or_default()
+        );
+    }
     println!(
         "  body        {} bytes{}",
         human(r.response_bytes),
@@ -590,6 +620,110 @@ fn print_limits(limits: &tuneloop_core::record::AnthropicLimits) {
             );
         }
     }
+}
+
+/// Percentile by nearest rank. Small samples are the normal case here, and an
+/// interpolated percentile over nine requests would invent precision the data
+/// does not have.
+fn pct(sorted: &[u64], p: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() as f64 * p).ceil() as usize).saturating_sub(1);
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// The gateway's own contribution, split out from the upstream's.
+///
+/// Grouped by transport by default because §5 requires it: a verbatim byte
+/// relay and a Bedrock frame decode are different proxies, and one averaged
+/// figure covering both would be true of neither.
+fn latency(frames: &[Frame], by: &str) -> Result<()> {
+    let key = |r: &CaptureRecord| -> String {
+        match by {
+            "transport" => r.transport.clone(),
+            "model" => r.model_requested.clone().unwrap_or_else(|| "-".into()),
+            "provider" => r.provider_id.clone(),
+            "harness" => r.harness.clone().unwrap_or_else(|| "-".into()),
+            _ => "-".into(),
+        }
+    };
+    if !matches!(by, "transport" | "model" | "provider" | "harness") {
+        anyhow::bail!("unknown dimension `{by}`: try transport, model, provider, harness");
+    }
+
+    #[derive(Default)]
+    struct Row {
+        gateway: Vec<u64>,
+        dispatch: Vec<u64>,
+        upstream: Vec<u64>,
+        classifier: Vec<u64>,
+        unmeasured: u64,
+    }
+
+    let mut rows: BTreeMap<String, Row> = BTreeMap::new();
+    for frame in frames {
+        let r = &frame.record;
+        let row = rows.entry(key(r)).or_default();
+        let Some(dispatch) = r.dispatch_ms else {
+            // Captured before the split existed. Counted rather than dropped:
+            // a percentile over a filtered sample should say what it filtered.
+            row.unmeasured += 1;
+            continue;
+        };
+        row.dispatch.push(dispatch);
+        if let (Some(ttft), Some(upstream)) = (r.ttft_ms, r.upstream_ttft_ms) {
+            row.gateway.push(ttft.saturating_sub(upstream));
+            row.upstream.push(upstream);
+        }
+        if let Some(ms) = r.classifier_ms {
+            row.classifier.push(ms);
+        }
+    }
+    for row in rows.values_mut() {
+        row.gateway.sort_unstable();
+        row.dispatch.sort_unstable();
+        row.upstream.sort_unstable();
+        row.classifier.sort_unstable();
+    }
+
+    println!(
+        "{:<20} {:>6} {:>15} {:>15} {:>17} {:>15}",
+        by.to_uppercase(),
+        "N",
+        "GATEWAY p50/p90",
+        "DISPATCH p50/p90",
+        "UPSTREAM p50/p90",
+        "CLASSIFIER p50/p90",
+    );
+    let span = |v: &[u64]| -> String {
+        if v.is_empty() {
+            "-".to_string()
+        } else {
+            format!("{}/{}ms", pct(v, 0.5), pct(v, 0.9))
+        }
+    };
+    let mut unmeasured = 0;
+    for (name, row) in &rows {
+        unmeasured += row.unmeasured;
+        if row.dispatch.is_empty() {
+            continue;
+        }
+        println!(
+            "{:<20} {:>6} {:>15} {:>15} {:>17} {:>15}",
+            truncate(name, 20),
+            row.dispatch.len(),
+            span(&row.gateway),
+            span(&row.dispatch),
+            span(&row.upstream),
+            span(&row.classifier),
+        );
+    }
+    if unmeasured > 0 {
+        println!("\n{unmeasured} requests captured before timings were split, and excluded.");
+    }
+    println!("\nGATEWAY is ttft minus upstream: what this proxy added.");
+    Ok(())
 }
 
 fn stats(frames: &[Frame], by: &str) -> Result<()> {
