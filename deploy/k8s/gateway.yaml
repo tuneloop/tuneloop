@@ -1,0 +1,197 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: router-config
+  namespace: tuneloop
+data:
+  router.config.yaml: |
+    providers:
+      - id: anthropic
+        wire: anthropic_messages
+        allow_client_credential: true
+        base_url: https://api.anthropic.com
+        api_key_env: ANTHROPIC_API_KEY
+        default: true
+        models:
+          - claude-opus-5
+          - claude-sonnet-5
+          - claude-haiku-4-5
+          - claude-fable-5-1
+          - "claude-*"
+      - id: bedrock
+        wire: anthropic_messages
+        transport: bedrock
+        region: us-east-1
+        bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
+        default: false
+        models:
+          - id: bedrock-claude-haiku-4-5
+            upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
+          - id: bedrock-claude-sonnet-5
+            upstream_id: us.anthropic.claude-sonnet-5
+          - id: bedrock-claude-opus-5
+            upstream_id: us.anthropic.claude-opus-5
+          - id: bedrock-claude-opus-4-8
+            upstream_id: us.anthropic.claude-opus-4-8
+      - id: openai
+        wire: openai_responses
+        base_url: https://api.openai.com
+        api_key_env: OPENAI_API_KEY
+        default: true
+        models:
+          - gpt-6-astra
+          - gpt-5.6-sol
+          - gpt-5.6-terra
+          - gpt-5.6-luna
+          - gpt-5.5
+          - gpt-5.2
+          - "gpt-*"
+          - "o*"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: tuneloop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+    spec:
+      serviceAccountName: gateway
+      initContainers:
+        - name: migrate
+          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
+          command: ["router", "migrate"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: DATABASE_URL
+      containers:
+        - name: gateway
+          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
+          ports:
+            - containerPort: 4318
+          env:
+            - name: ROUTER_BIND
+              value: "0.0.0.0:4318"
+            - name: ROUTER_CONFIG
+              value: /config/router.config.yaml
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: DATABASE_URL
+            - name: ROUTER_API_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: ROUTER_API_KEYS
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: ANTHROPIC_API_KEY
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: OPENAI_API_KEY
+            - name: AWS_BEARER_TOKEN_BEDROCK
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: AWS_BEARER_TOKEN_BEDROCK
+            - name: BLOB_S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: BLOB_S3_BUCKET
+                  optional: true
+            - name: BLOB_S3_PREFIX
+              value: blobs
+            - name: ROUTER_SPOOL_DIR
+              value: /data/spool
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: spool
+              mountPath: /data/spool
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 4318
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 4318
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+      volumes:
+        - name: config
+          configMap:
+            name: router-config
+        - name: spool
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: tuneloop
+spec:
+  type: ClusterIP
+  selector:
+    app: gateway
+  ports:
+    - port: 4318
+      targetPort: 4318
+---
+# Replace CERTIFICATE_ARN with the ACM ARN from step 1.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gateway
+  namespace: tuneloop
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:762233744949:certificate/41b8a902-3b44-4682-8655-4a70684ee9f2
+    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+spec:
+  ingressClassName: alb
+  rules:
+    - host: gateway-int.tuneloop.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 4318
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gateway
+  namespace: tuneloop
+  # For IRSA: annotate with the IAM role ARN that grants S3 access.
+  # annotations:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/tuneloop-gateway

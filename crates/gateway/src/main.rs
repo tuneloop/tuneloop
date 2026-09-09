@@ -13,7 +13,7 @@ mod translate;
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
-use tuneloop_core::blob::LocalFs;
+use tuneloop_core::blob::{AnyBlobStore, LocalFs, S3BlobStore};
 use tuneloop_core::store::Store;
 use tuneloop_core::writer::Writer;
 use tuneloop_core::{Config, Registry};
@@ -108,12 +108,8 @@ async fn main() -> anyhow::Result<()> {
                 }
             });
 
-            let blob_dir =
-                std::env::var("ROUTER_BLOB_DIR").unwrap_or_else(|_| DEFAULT_BLOB_DIR.to_string());
-            let blobs = LocalFs::open(&blob_dir)
-                .with_context(|| format!("opening the blob store at {blob_dir}"))?;
+            let blobs = open_blob_store().await?;
             let mut writer = Writer::new(&spool_dir, blobs, store);
-            tracing::info!(blobs = %blob_dir, "draining the spool into postgres");
             tokio::spawn(async move {
                 loop {
                     match writer.drain_once().await {
@@ -159,6 +155,27 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("serving")?;
     Ok(())
+}
+
+/// `BLOB_S3_BUCKET` selects S3; otherwise the local filesystem.
+async fn open_blob_store() -> anyhow::Result<AnyBlobStore> {
+    match std::env::var("BLOB_S3_BUCKET") {
+        Ok(bucket) => {
+            let prefix =
+                std::env::var("BLOB_S3_PREFIX").unwrap_or_else(|_| "blobs".to_string());
+            tracing::info!(%bucket, %prefix, "blob store: s3");
+            Ok(AnyBlobStore::S3(S3BlobStore::new(bucket, prefix).await))
+        }
+        Err(_) => {
+            let dir = std::env::var("ROUTER_BLOB_DIR")
+                .unwrap_or_else(|_| DEFAULT_BLOB_DIR.to_string());
+            tracing::info!(path = %dir, "blob store: local filesystem");
+            Ok(AnyBlobStore::Local(
+                LocalFs::open(&dir)
+                    .with_context(|| format!("opening the blob store at {dir}"))?,
+            ))
+        }
+    }
 }
 
 /// Pull the active key hashes from the database, keeping any supplied by the

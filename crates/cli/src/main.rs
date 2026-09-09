@@ -245,7 +245,18 @@ async fn main() -> Result<()> {
     } = &cli.command
     {
         let store = tuneloop_core::store::Store::connect(database_url).await?;
-        let blob_store = tuneloop_core::blob::LocalFs::open(blobs)?;
+        let blob_store = match std::env::var("BLOB_S3_BUCKET") {
+            Ok(bucket) => {
+                let prefix =
+                    std::env::var("BLOB_S3_PREFIX").unwrap_or_else(|_| "blobs".to_string());
+                tuneloop_core::blob::AnyBlobStore::S3(
+                    tuneloop_core::blob::S3BlobStore::new(bucket, prefix).await,
+                )
+            }
+            Err(_) => tuneloop_core::blob::AnyBlobStore::Local(
+                tuneloop_core::blob::LocalFs::open(blobs)?,
+            ),
+        };
         let mut writer = tuneloop_core::writer::Writer::new(&cli.spool, blob_store, store);
         let report = writer.drain_once().await?;
         println!(

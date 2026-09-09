@@ -199,8 +199,8 @@ impl<B: BlobStore> Writer<B> {
                 let Some(frame) = reader.next() else { break };
                 report.read += 1;
 
-                let request_blob = self.put(&frame.request_body)?;
-                let response_blob = self.put(&frame.response_body)?;
+                let request_blob = self.put(&frame.request_body).await?;
+                let response_blob = self.put(&frame.response_body).await?;
 
                 match self
                     .store
@@ -229,11 +229,11 @@ impl<B: BlobStore> Writer<B> {
         Ok(report)
     }
 
-    fn put(&self, body: &[u8]) -> Result<Option<BlobRef>, WriterError> {
+    async fn put(&self, body: &[u8]) -> Result<Option<BlobRef>, WriterError> {
         if body.is_empty() {
             return Ok(None);
         }
-        self.blobs.put(body).map(Some).map_err(WriterError::Blob)
+        self.blobs.put(body).await.map(Some).map_err(WriterError::Blob)
     }
 }
 

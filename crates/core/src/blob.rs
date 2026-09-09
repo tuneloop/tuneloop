@@ -9,8 +9,8 @@
 //! deduplicating for free: a coding agent resends nearly the same body every
 //! turn, and identical bytes are stored once.
 //!
-//! The trait is the seam. `LocalFs` is what we run today; S3 is the same
-//! interface with a different `put`.
+//! The trait is the seam. `LocalFs` is what we run today; `S3BlobStore` is
+//! the same interface against an S3 bucket. `AnyBlobStore` picks at runtime.
 
 use std::path::{Path, PathBuf};
 
@@ -41,12 +41,16 @@ impl std::fmt::Display for BlobRef {
 pub trait BlobStore: Send + Sync {
     /// Store bytes and return their reference. Storing the same bytes twice is
     /// a no-op that returns the same reference.
-    fn put(&self, bytes: &[u8]) -> std::io::Result<BlobRef>;
+    fn put(
+        &self,
+        bytes: &[u8],
+    ) -> impl std::future::Future<Output = std::io::Result<BlobRef>> + Send;
 
     /// Retrieve bytes previously stored.
-    fn get(&self, reference: &BlobRef) -> std::io::Result<Bytes>;
-
-    fn exists(&self, reference: &BlobRef) -> bool;
+    fn get(
+        &self,
+        reference: &BlobRef,
+    ) -> impl std::future::Future<Output = std::io::Result<Bytes>> + Send;
 }
 
 pub fn digest_of(bytes: &[u8]) -> BlobRef {
@@ -54,6 +58,10 @@ pub fn digest_of(bytes: &[u8]) -> BlobRef {
     hasher.update(bytes);
     BlobRef(format!("{:x}", hasher.finalize()))
 }
+
+// ---------------------------------------------------------------------------
+// Local filesystem
+// ---------------------------------------------------------------------------
 
 /// Blobs on the local filesystem, zstd-compressed, fanned out by digest prefix
 /// so no single directory collects every object.
@@ -80,6 +88,10 @@ impl LocalFs {
         &self.root
     }
 
+    pub fn exists(&self, reference: &BlobRef) -> bool {
+        self.path_for(reference).exists()
+    }
+
     fn path_for(&self, reference: &BlobRef) -> PathBuf {
         let digest = reference.as_str();
         let (prefix, rest) = digest.split_at(2.min(digest.len()));
@@ -88,7 +100,7 @@ impl LocalFs {
 }
 
 impl BlobStore for LocalFs {
-    fn put(&self, bytes: &[u8]) -> std::io::Result<BlobRef> {
+    async fn put(&self, bytes: &[u8]) -> std::io::Result<BlobRef> {
         let reference = digest_of(bytes);
         let path = self.path_for(&reference);
         if path.exists() {
@@ -100,21 +112,127 @@ impl BlobStore for LocalFs {
 
         let compressed = zstd::encode_all(bytes, self.level)?;
 
-        // Write to a temporary name and rename into place, so a crash mid-write
-        // cannot leave a truncated blob at a digest that claims to be complete.
         let temp = path.with_extension(format!("zst.tmp{}", std::process::id()));
         std::fs::write(&temp, &compressed)?;
         std::fs::rename(&temp, &path)?;
         Ok(reference)
     }
 
-    fn get(&self, reference: &BlobRef) -> std::io::Result<Bytes> {
+    async fn get(&self, reference: &BlobRef) -> std::io::Result<Bytes> {
         let compressed = std::fs::read(self.path_for(reference))?;
         Ok(Bytes::from(zstd::decode_all(&compressed[..])?))
     }
+}
 
-    fn exists(&self, reference: &BlobRef) -> bool {
-        self.path_for(reference).exists()
+// ---------------------------------------------------------------------------
+// S3
+// ---------------------------------------------------------------------------
+
+/// Blobs in an S3 bucket, zstd-compressed, keyed by digest prefix like the
+/// local store. Uses the AWS default credential chain, which on EKS picks up
+/// IRSA automatically.
+pub struct S3BlobStore {
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    prefix: String,
+    level: i32,
+}
+
+impl S3BlobStore {
+    pub async fn new(bucket: String, prefix: String) -> Self {
+        let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        let client = aws_sdk_s3::Client::new(&config);
+        Self {
+            client,
+            bucket,
+            prefix,
+            level: LocalFs::DEFAULT_LEVEL,
+        }
+    }
+
+    fn key_for(&self, reference: &BlobRef) -> String {
+        let digest = reference.as_str();
+        let (fan, rest) = digest.split_at(2.min(digest.len()));
+        format!("{}/{fan}/{rest}.zst", self.prefix)
+    }
+}
+
+impl BlobStore for S3BlobStore {
+    async fn put(&self, bytes: &[u8]) -> std::io::Result<BlobRef> {
+        let reference = digest_of(bytes);
+        let key = self.key_for(&reference);
+
+        let exists = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await;
+        if exists.is_ok() {
+            return Ok(reference);
+        }
+
+        let compressed = zstd::encode_all(bytes, self.level)?;
+
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .body(compressed.into())
+            .send()
+            .await
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+
+        Ok(reference)
+    }
+
+    async fn get(&self, reference: &BlobRef) -> std::io::Result<Bytes> {
+        let key = self.key_for(reference);
+        let resp = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+
+        let compressed = resp
+            .body
+            .collect()
+            .await
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
+            .into_bytes();
+
+        Ok(Bytes::from(zstd::decode_all(&compressed[..])?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime selection
+// ---------------------------------------------------------------------------
+
+/// Picks the blob backend at startup based on configuration, so the writer
+/// and CLI don't duplicate the branch.
+pub enum AnyBlobStore {
+    Local(LocalFs),
+    S3(S3BlobStore),
+}
+
+impl BlobStore for AnyBlobStore {
+    async fn put(&self, bytes: &[u8]) -> std::io::Result<BlobRef> {
+        match self {
+            Self::Local(fs) => fs.put(bytes).await,
+            Self::S3(s3) => s3.put(bytes).await,
+        }
+    }
+
+    async fn get(&self, reference: &BlobRef) -> std::io::Result<Bytes> {
+        match self {
+            Self::Local(fs) => fs.get(reference).await,
+            Self::S3(s3) => s3.get(reference).await,
+        }
     }
 }
 
@@ -128,51 +246,50 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn round_trips_bytes_exactly() {
+    #[tokio::test]
+    async fn round_trips_bytes_exactly() {
         let store = LocalFs::open(temp_root("roundtrip")).unwrap();
-        // SSE padding is the detail that must survive compression.
         let body = b"event: message_stop\ndata: {\"type\":\"message_stop\"}       \n\n";
-        let reference = store.put(body).unwrap();
-        assert_eq!(&store.get(&reference).unwrap()[..], body);
+        let reference = store.put(body).await.unwrap();
+        assert_eq!(&store.get(&reference).await.unwrap()[..], body);
     }
 
-    #[test]
-    fn identical_bodies_are_stored_once() {
+    #[tokio::test]
+    async fn identical_bodies_are_stored_once() {
         let store = LocalFs::open(temp_root("dedupe")).unwrap();
-        // A coding agent resends nearly the same body every turn; identical
-        // ones should cost storage once.
         let body = vec![b'x'; 4096];
-        let first = store.put(&body).unwrap();
-        let second = store.put(&body).unwrap();
+        let first = store.put(&body).await.unwrap();
+        let second = store.put(&body).await.unwrap();
         assert_eq!(first, second);
 
         let files: Vec<_> = walk(store.root());
         assert_eq!(files.len(), 1, "{files:?}");
     }
 
-    #[test]
-    fn different_bodies_get_different_references() {
+    #[tokio::test]
+    async fn different_bodies_get_different_references() {
         let store = LocalFs::open(temp_root("distinct")).unwrap();
-        assert_ne!(store.put(b"a").unwrap(), store.put(b"b").unwrap());
+        assert_ne!(
+            store.put(b"a").await.unwrap(),
+            store.put(b"b").await.unwrap()
+        );
     }
 
-    #[test]
-    fn a_large_body_survives_intact() {
+    #[tokio::test]
+    async fn a_large_body_survives_intact() {
         let store = LocalFs::open(temp_root("large")).unwrap();
-        // 150KB is an ordinary Claude Code request.
         let body: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
-        let reference = store.put(&body).unwrap();
-        assert_eq!(&store.get(&reference).unwrap()[..], &body[..]);
+        let reference = store.put(&body).await.unwrap();
+        assert_eq!(&store.get(&reference).await.unwrap()[..], &body[..]);
     }
 
-    #[test]
-    fn compression_actually_helps_on_this_data() {
+    #[tokio::test]
+    async fn compression_actually_helps_on_this_data() {
         let store = LocalFs::open(temp_root("ratio")).unwrap();
         let body = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n"
             .repeat(500)
             .into_bytes();
-        let reference = store.put(&body).unwrap();
+        let reference = store.put(&body).await.unwrap();
         let stored = std::fs::metadata(store.path_for(&reference)).unwrap().len();
         assert!(
             stored < body.len() as u64 / 4,
@@ -181,26 +298,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_empty_body_is_storable() {
+    #[tokio::test]
+    async fn an_empty_body_is_storable() {
         let store = LocalFs::open(temp_root("empty")).unwrap();
-        let reference = store.put(b"").unwrap();
+        let reference = store.put(b"").await.unwrap();
         assert!(store.exists(&reference));
-        assert!(store.get(&reference).unwrap().is_empty());
+        assert!(store.get(&reference).await.unwrap().is_empty());
     }
 
-    #[test]
-    fn a_missing_blob_is_an_error_not_a_panic() {
+    #[tokio::test]
+    async fn a_missing_blob_is_an_error_not_a_panic() {
         let store = LocalFs::open(temp_root("missing")).unwrap();
         let absent = BlobRef::from_digest("0".repeat(64));
         assert!(!store.exists(&absent));
-        assert!(store.get(&absent).is_err());
+        assert!(store.get(&absent).await.is_err());
     }
 
-    #[test]
-    fn no_temporary_files_are_left_behind() {
+    #[tokio::test]
+    async fn no_temporary_files_are_left_behind() {
         let store = LocalFs::open(temp_root("clean")).unwrap();
-        store.put(b"something").unwrap();
+        store.put(b"something").await.unwrap();
         assert!(
             walk(store.root()).iter().all(|p| p.ends_with(".zst")),
             "a crash-safe rename must not leave .tmp files: {:?}",

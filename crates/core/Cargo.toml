@@ -22,3 +22,5 @@ hmac = "0.12"
 base64 = "0.22"
 crc32fast = "1"
 getrandom = { version = "0.2", features = ["std"] }
+aws-sdk-s3 = "1"
+aws-config = { version = "1", features = ["behavior-version-latest"] }

@@ -1,0 +1,6 @@
+target
+.git
+spool
+blobs
+*.md
+scripts
