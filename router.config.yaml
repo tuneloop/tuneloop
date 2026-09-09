@@ -30,14 +30,25 @@ providers:
       # invocation of a bare id. The `us.` prefix is the cross-region profile;
       # a `global.` variant also exists. Note the newer models carry no date
       # suffix -- `aws bedrock list-inference-profiles` is the source of truth.
+      #
+      # `context_1m: true` on Sonnet 5, Opus 5, and Opus 4.8: those run with a
+      # 1M-token context window by default on the real API, but Claude Code
+      # can't verify that behind a gateway and sizes an id it doesn't
+      # recognize at 200K unless the id carries `[1m]` -- see "Sonnet 5
+      # context window" and "Correct the window for a gateway or custom model
+      # ID" in the model-config docs. Haiku 4.5 has no 1M variant, so it's
+      # left off.
       - id: bedrock-claude-haiku-4-5
         upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
       - id: bedrock-claude-sonnet-5
         upstream_id: us.anthropic.claude-sonnet-5
+        context_1m: true
       - id: bedrock-claude-opus-5
         upstream_id: us.anthropic.claude-opus-5
+        context_1m: true
       - id: bedrock-claude-opus-4-8
         upstream_id: us.anthropic.claude-opus-4-8
+        context_1m: true
   - id: openai
     wire: openai_responses
     base_url: https://api.openai.com

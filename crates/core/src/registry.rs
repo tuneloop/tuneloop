@@ -69,8 +69,8 @@ struct Pattern {
 
 pub struct Registry {
     providers: Vec<ResolvedProvider>,
-    /// Exact model name -> (provider index, upstream template).
-    exact: HashMap<String, (usize, Option<String>)>,
+    /// Exact model name -> (provider index, upstream template, advertise as `[1m]`).
+    exact: HashMap<String, (usize, Option<String>, bool)>,
     /// Wildcard patterns, most specific first.
     patterns: Vec<Pattern>,
     defaults: HashMap<Wire, usize>,
@@ -110,7 +110,7 @@ impl Registry {
                     // takes precedence for a name two providers both claim.
                     exact
                         .entry(pattern.to_string())
-                        .or_insert((index, template));
+                        .or_insert((index, template, spec.context_1m()));
                 }
             }
         }
@@ -143,8 +143,23 @@ impl Registry {
     /// A glob is a routing rule, not a model. A client reads this list as
     /// "things I may ask for" and will happily send one back verbatim, so
     /// advertising `claude-*` produces a request for a model no provider has.
+    ///
+    /// An id configured with `context_1m` carries a `[1m]` suffix here so
+    /// Claude Code, which can't otherwise verify 1M support behind a gateway,
+    /// sizes its context-window accounting correctly; `resolve` strips the
+    /// suffix again before matching, so routing is unaffected either way.
     pub fn advertised_models(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.exact.keys().cloned().collect();
+        let mut names: Vec<String> = self
+            .exact
+            .iter()
+            .map(|(name, (_, _, context_1m))| {
+                if *context_1m {
+                    format!("{name}[1m]")
+                } else {
+                    name.clone()
+                }
+            })
+            .collect();
         names.sort();
         names
     }
@@ -175,7 +190,15 @@ impl Registry {
 
     /// One resolution pass. `translated` selects which providers are eligible:
     /// those speaking `wire` natively, or those an adapter can reach.
+    ///
+    /// A trailing `[1m]` is stripped before matching. Claude Code documents
+    /// stripping it itself before the model id reaches a provider, but a
+    /// client sending it anyway must still land on the same provider as the
+    /// bare id -- an unstripped suffix silently missing the exact match and
+    /// falling through to the wire's default provider would route a
+    /// Bedrock-picked model straight past Bedrock.
     fn match_model(&self, model: &str, wire: Wire, translated: bool) -> Option<Resolved> {
+        let model = strip_1m_suffix(model);
         let eligible = |index: usize| {
             let provider_wire = self.providers[index].wire;
             if translated {
@@ -186,7 +209,7 @@ impl Registry {
             }
         };
 
-        if let Some((index, template)) = self.exact.get(model) {
+        if let Some((index, template, _)) = self.exact.get(model) {
             if let Some(translate) = eligible(*index) {
                 return Some(self.build_with(
                     *index,
@@ -246,6 +269,18 @@ impl Registry {
             translate,
         }
     }
+}
+
+/// Strip a trailing `[1m]` (any casing), the marker Claude Code appends to a
+/// model id to select its 1M-context variant. It is a client-side hint, not
+/// part of any provider's real model name.
+fn strip_1m_suffix(model: &str) -> &str {
+    model
+        .len()
+        .checked_sub(4)
+        .filter(|&i| model[i..].eq_ignore_ascii_case("[1m]"))
+        .map(|i| &model[..i])
+        .unwrap_or(model)
 }
 
 /// `claude-*` becomes `^claude-(.*)$`. Everything outside the wildcards is

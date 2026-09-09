@@ -161,6 +161,17 @@ pub enum ModelSpec {
         id: String,
         #[serde(default)]
         upstream_id: Option<String>,
+        /// Advertise this model to `GET /v1/models` with a `[1m]` suffix.
+        ///
+        /// Claude Code sizes its local context-window accounting from the
+        /// model id alone. Behind a gateway it can't verify 1M support even
+        /// for a model that runs with a 1M window by default -- see
+        /// "Sonnet 5 context window" in the model-config docs -- so an id it
+        /// doesn't otherwise recognize (any `bedrock-*` alias here) is held
+        /// to 200K unless the id itself carries `[1m]`. Only set this on a
+        /// model that actually has a native 1M context window upstream.
+        #[serde(default)]
+        context_1m: bool,
     },
 }
 
@@ -178,6 +189,14 @@ impl ModelSpec {
         match self {
             ModelSpec::Bare(_) => None,
             ModelSpec::Mapped { upstream_id, .. } => upstream_id.as_deref(),
+        }
+    }
+
+    /// Whether `GET /v1/models` should advertise this id with a `[1m]` suffix.
+    pub fn context_1m(&self) -> bool {
+        match self {
+            ModelSpec::Bare(_) => false,
+            ModelSpec::Mapped { context_1m, .. } => *context_1m,
         }
     }
 }
