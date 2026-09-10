@@ -9,6 +9,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
+use http_body_util::BodyExt;
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::{peek, Registry, Resolved};
@@ -122,6 +123,12 @@ async fn messages(
 }
 
 /// Claude Code calls this internally and degrades without it.
+///
+/// When the resolved provider is Bedrock, this hits the separate CountTokens
+/// API (`/model/{id}/count-tokens`) rather than InvokeModel — the two are
+/// different endpoints with different body and response shapes. When the
+/// provider is not Bedrock it falls through to the existing `proxy` path,
+/// which forwards verbatim to the upstream's own `count_tokens` endpoint.
 async fn count_tokens(
     State(state): State<AppState>,
     key: ApiKey,
@@ -129,16 +136,262 @@ async fn count_tokens(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy(
-        state,
-        key,
-        Method::POST,
-        &uri,
+    let Some(model) = requested_model(&body) else {
+        return bad_request("request body is not a JSON object with a top-level `model` string");
+    };
+
+    if model.contains('*') {
+        return bad_request(&format!(
+            "`{model}` is a routing pattern, not a model. Pick a concrete model \
+             (see GET /v1/models); if this was saved as your default, run /model and choose again."
+        ));
+    }
+
+    let resolved = match state.registry.resolve(&model, Wire::AnthropicMessages) {
+        Ok(resolved) => resolved,
+        Err(error) => return not_found(&error.to_string()),
+    };
+
+    if resolved.transport != Transport::Bedrock {
+        return proxy(state, key, Method::POST, &uri, headers, body, Wire::AnthropicMessages).await;
+    }
+
+    bedrock_count_tokens(state, key, resolved, model, uri, headers, body).await
+}
+
+/// Proxy a count_tokens call through to Bedrock's CountTokens API.
+///
+/// The Bedrock CountTokens endpoint is completely different from InvokeModel:
+///
+///   POST /model/{modelId}/count-tokens
+///   {"input": {"invokeModel": {"body": "<stringified anthropic messages json>"}}}
+///   → {"inputTokens": N}
+///
+/// We take care of the body transform, the separate URL path, SigV4 signing,
+/// and then normalise the response back to Anthropic's `{"input_tokens": N}`
+/// shape so the client does not know anything changed.
+async fn bedrock_count_tokens(
+    state: AppState,
+    key: ApiKey,
+    resolved: Resolved,
+    // Already parsed and validated by `count_tokens`; re-scanning a 150KB
+    // body to learn it again is work for nothing.
+    model: String,
+    inbound_uri: http::Uri,
+    inbound_headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut in_flight = InFlight::begin(
+        &key.prefix,
+        http::Method::POST.as_str(),
+        inbound_uri.path(),
+        &inbound_headers,
+    );
+    in_flight.wire = Wire::AnthropicMessages;
+    in_flight.transport = resolved.transport.to_string();
+    in_flight.provider_id = resolved.provider_id.clone();
+    in_flight.upstream_wire = resolved.wire.price_list().to_string();
+    in_flight.model_upstream = resolved.upstream_model.clone();
+
+    let mut timings = Timings::start();
+    in_flight.model_requested = Some(model);
+
+    // Transform the body: strip model/stream, inject anthropic_version, wrap
+    // in the CountTokens envelope.
+    let transformed = match bedrock_req::transform_count_tokens_request(&body) {
+        Ok(t) => {
+            if !t.dropped.is_empty() {
+                tracing::debug!(
+                    dropped = ?t.dropped,
+                    "removed fields bedrock count_tokens does not accept"
+                );
+            }
+            t
+        }
+        Err(error) => return bad_request(&error.to_string()),
+    };
+
+    // Bound before the transform shadows `body`. Capture stores whatever we
+    // did not generate, so the request side is the client's bytes -- the
+    // CountTokens envelope below is our own output, and recording it would put
+    // a body we wrote on the trace as if it were evidence. See the same rule,
+    // and the same mistake, in `relay`.
+    let client_body = body.clone();
+
+    let path = bedrock_req::count_tokens_path(&resolved.upstream_model);
+    let body = Bytes::from(transformed.body);
+
+    let uri = match Outbound::uri_for(&resolved.base_url, &path) {
+        Ok(uri) => uri,
+        Err(error) => return upstream_unreachable(&error.to_string()),
+    };
+
+    in_flight.upstream_url = uri.to_string();
+    in_flight.request_body = client_body;
+
+    let plan = match credential_plan(
+        &resolved,
+        key.client_credential_available,
+        &inbound_headers,
+    ) {
+        Ok(plan) => plan,
+        Err(response) => return response,
+    };
+    if matches!(plan, CredentialPlan::ForwardClient) {
+        in_flight.credential_mode = "client";
+    }
+
+    let mut headers = upstream_headers(&inbound_headers, plan, resolved.wire);
+    if let Some(response) = sign_bedrock(&mut headers, &resolved, &uri, &path, &body) {
+        return response;
+    }
+
+    let outbound = Outbound {
+        method: http::Method::POST,
+        uri,
         headers,
         body,
-        Wire::AnthropicMessages,
-    )
-    .await
+    };
+
+    match forward::forward(&state.client, outbound, &mut timings).await {
+        Ok(relayed) => match relayed {
+            Relay::Failed {
+                status,
+                headers,
+                body,
+            } => {
+                if let Some(capture) = &state.capture {
+                    capture.submit(Captured {
+                        in_flight,
+                        status: status.as_u16(),
+                        error_kind: Some("upstream_error".to_string()),
+                        upstream_request_id: request_id(&headers),
+                        response_body: body.clone(),
+                        response_headers: stored_headers(&headers),
+                        response_truncated: false,
+                        ttft_ms: None,
+                        duration_ms: timings.duration_ms(Instant::now()),
+                        dispatch_ms: timings.dispatch_ms(),
+                        upstream_ttft_ms: None,
+                        classifier_ms: timings.classifier_ms(),
+                        client_aborted: false,
+                    });
+                }
+                build_response(status, &headers, axum::body::Body::from(body))
+            }
+            Relay::Stream {
+                status,
+                headers,
+                body,
+            } => {
+                // Drain the full body — CountTokens responses are small JSON
+                // (~20 bytes), not a stream.
+                let collected = match body.collect().await {
+                    Ok(c) => c.to_bytes(),
+                    Err(_) => {
+                        return upstream_unreachable("reading the count_tokens response");
+                    }
+                };
+
+                // Normalise: Bedrock returns {"inputTokens": N} but the client
+                // expects Anthropic's {"input_tokens": N}. A response we cannot
+                // read is an error, not a zero.
+                let Some(normalized) = normalize_count_tokens(&collected) else {
+                    tracing::warn!(
+                        provider = %resolved.provider_id,
+                        key = %in_flight.key_prefix,
+                        "bedrock count_tokens returned no usable inputTokens"
+                    );
+                    if let Some(capture) = &state.capture {
+                        capture.submit(Captured {
+                            in_flight,
+                            status: 502,
+                            error_kind: Some("upstream_error".to_string()),
+                            upstream_request_id: request_id(&headers),
+                            // The upstream's own bytes, which is what makes
+                            // this diagnosable after the fact.
+                            response_body: collected,
+                            response_headers: stored_headers(&headers),
+                            response_truncated: false,
+                            ttft_ms: None,
+                            duration_ms: timings.duration_ms(Instant::now()),
+                            dispatch_ms: timings.dispatch_ms(),
+                            upstream_ttft_ms: None,
+                            classifier_ms: timings.classifier_ms(),
+                            client_aborted: false,
+                        });
+                    }
+                    return upstream_unreachable(
+                        "bedrock count_tokens returned no `inputTokens` we could read",
+                    );
+                };
+                // Drop the reference so capture gets the owned Bytes.
+                let response_body = normalized.clone();
+
+                if let Some(capture) = &state.capture {
+                    capture.submit(Captured {
+                        in_flight,
+                        status: status.as_u16(),
+                        error_kind: None,
+                        upstream_request_id: request_id(&headers),
+                        response_body,
+                        response_headers: stored_headers(&headers),
+                        response_truncated: false,
+                        ttft_ms: None,
+                        duration_ms: timings.duration_ms(Instant::now()),
+                        dispatch_ms: timings.dispatch_ms(),
+                        upstream_ttft_ms: None,
+                        classifier_ms: timings.classifier_ms(),
+                        client_aborted: false,
+                    });
+                }
+
+                build_response(status, &headers, axum::body::Body::from(normalized))
+            }
+        },
+        Err(error) => {
+            tracing::warn!(
+                provider = %resolved.provider_id,
+                key = %in_flight.key_prefix,
+                %error,
+                "bedrock count_tokens call failed"
+            );
+            if let Some(capture) = &state.capture {
+                capture.submit(Captured {
+                    in_flight,
+                    status: 502,
+                    error_kind: Some("upstream_unreachable".to_string()),
+                    upstream_request_id: None,
+                    response_body: Bytes::new(),
+                    response_headers: Default::default(),
+                    response_truncated: false,
+                    ttft_ms: None,
+                    duration_ms: timings.duration_ms(Instant::now()),
+                    dispatch_ms: timings.dispatch_ms(),
+                    upstream_ttft_ms: None,
+                    classifier_ms: timings.classifier_ms(),
+                    client_aborted: false,
+                });
+            }
+            upstream_unreachable(&error.to_string())
+        }
+    }
+}
+
+/// Bedrock's CountTokens API returns `{"inputTokens": N}`. The client expects
+/// `{"input_tokens": N}` (Anthropic's shape). Map the key.
+///
+/// `None` means the response was not a token count we recognise. That is
+/// deliberately not a zero: Claude Code sizes its context from this number and
+/// decides when to compact on it, so a fabricated zero reads as "nothing used"
+/// and is acted on. A wrong answer under a 200 is worse than a failure, so the
+/// caller turns this into an error instead.
+fn normalize_count_tokens(bedrock_response: &[u8]) -> Option<Bytes> {
+    let value: serde_json::Value = serde_json::from_slice(bedrock_response).ok()?;
+    let tokens = value.get("inputTokens")?.as_u64()?;
+    serde_json::to_vec(&serde_json::json!({ "input_tokens": tokens }))
+        .ok()
+        .map(Bytes::from)
 }
 
 /// The Responses API, which is what Codex sends by default (`wire_api =
@@ -862,6 +1115,42 @@ mod tests {
             plan,
             CredentialPlan::Provider(Credential::ApiKey(_))
         ));
+    }
+
+    #[test]
+    fn a_bedrock_token_count_is_rewritten_into_anthropics_shape() {
+        let out = normalize_count_tokens(br#"{"inputTokens":137}"#).expect("a usable count");
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["input_tokens"], 137);
+        assert!(
+            parsed.get("inputTokens").is_none(),
+            "the client reads Anthropic's spelling"
+        );
+    }
+
+    #[test]
+    fn a_response_carrying_no_count_is_refused_rather_than_called_zero() {
+        // Claude Code sizes its context from this number and compacts on it.
+        // Reporting zero for a response we did not understand is a wrong
+        // answer delivered with a 200, which is worse than failing.
+        for body in [
+            &br#"{"message":"throttled"}"#[..],
+            &br#"{"inputTokens":"137"}"#[..],
+            &br#"{"inputTokens":-1}"#[..],
+            &br#"{}"#[..],
+        ] {
+            assert!(
+                normalize_count_tokens(body).is_none(),
+                "{} became a token count",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn a_response_that_is_not_json_is_refused() {
+        assert!(normalize_count_tokens(b"not json").is_none());
+        assert!(normalize_count_tokens(b"").is_none());
     }
 
     #[test]

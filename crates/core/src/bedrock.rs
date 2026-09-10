@@ -1,4 +1,5 @@
-//! Turning an Anthropic Messages request into a Bedrock InvokeModel one.
+//! Turning an Anthropic Messages request into a Bedrock InvokeModel one, and
+//! handling the separate CountTokens API.
 //!
 //! Three changes, all structurally required by the Bedrock contract:
 //!
@@ -15,6 +16,11 @@
 //! over years, and much of it predates the models we care about. We add each
 //! one when a real request fails, not on the strength of someone else's
 //! history.
+//!
+//! CountTokens is a completely different API from InvokeModel. The URL path is
+//! different, the body wraps the inner Anthropic Messages JSON inside
+//! `{"input": {"invokeModel": {"body": "<string>"}}}`, and the response is
+//! `{"inputTokens": N}` rather than an Anthropic-shaped reply.
 
 /// Top-level fields Bedrock's InvokeModel refuses.
 ///
@@ -39,6 +45,8 @@ pub enum BedrockError {
     NotAnObject,
     #[error("re-serialising the transformed body: {0}")]
     Serialise(#[from] serde_json::Error),
+    #[error("request body has no top-level `model` string")]
+    MissingModel,
 }
 
 /// The path for a model, chosen by whether the client wants a stream.
@@ -52,6 +60,72 @@ pub fn upstream_path(model_id: &str, stream: bool) -> String {
         "invoke"
     };
     format!("/model/{model_id}/{verb}")
+}
+
+/// The path for Bedrock's CountTokens API.
+///
+/// Separate from `upstream_path` because CountTokens is a different endpoint
+/// entirely — not invoke or invoke-with-response-stream.
+pub fn count_tokens_path(model_id: &str) -> String {
+    format!("/model/{model_id}/count-tokens")
+}
+
+/// The outcome of rewriting a CountTokens request for Bedrock.
+pub struct CountTokensRequest {
+    /// The full body to send to Bedrock's CountTokens API:
+    /// `{"input": {"invokeModel": {"body": "..."}}}`.
+    pub body: Vec<u8>,
+    /// Fields removed because Bedrock refuses them. Surfaced rather than
+    /// silently dropped.
+    pub dropped: Vec<&'static str>,
+}
+
+/// Rewrite the body for Bedrock's CountTokens API.
+///
+/// Unlike `transform_request`, this wraps the inner Anthropic Messages JSON
+/// inside `{"input": {"invokeModel": {"body": "<string>"}}}` rather than
+/// emitting it directly. The response is `{"inputTokens": N}`, which the caller
+/// must normalise to Anthropic's `{"input_tokens": N}`.
+pub fn transform_count_tokens_request(body: &[u8]) -> Result<CountTokensRequest, BedrockError> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(body).map_err(BedrockError::Serialise)?;
+    let object = value.as_object_mut().ok_or(BedrockError::NotAnObject)?;
+
+    // Removed, not returned. The model belongs in the URL, and the id that
+    // goes there is the *upstream* one the registry resolved -- this is the
+    // client's name for it, which would build a path Bedrock rejects. Handing
+    // it back would be an invitation to use the wrong one.
+    if !object.remove("model").is_some_and(|v| v.is_string()) {
+        return Err(BedrockError::MissingModel);
+    }
+
+    object.remove("stream");
+
+    let dropped: Vec<&'static str> = UNSUPPORTED_FIELDS
+        .iter()
+        .filter(|field| object.remove(**field).is_some())
+        .copied()
+        .collect();
+
+    object
+        .entry("anthropic_version")
+        .or_insert_with(|| serde_json::Value::String(ANTHROPIC_VERSION.to_string()));
+
+    // The inner body is stringified JSON (a JSON *string*, not nested JSON).
+    let inner_body = serde_json::to_string(&value)?;
+
+    let wrapped = serde_json::json!({
+        "input": {
+            "invokeModel": {
+                "body": inner_body
+            }
+        }
+    });
+
+    Ok(CountTokensRequest {
+        body: serde_json::to_vec(&wrapped)?,
+        dropped,
+    })
 }
 
 /// The outcome of rewriting a request for Bedrock.
@@ -201,5 +275,123 @@ mod tests {
             out.dropped.is_empty(),
             "nothing to report is the normal case"
         );
+    }
+
+    // ── CountTokens transforms ──────────────────────────────────────
+
+    fn count_tokens_out(body: &[u8]) -> (serde_json::Value, bool) {
+        let out = transform_count_tokens_request(body).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+        let inner: serde_json::Value = serde_json::from_str(
+            parsed["input"]["invokeModel"]["body"].as_str().unwrap(),
+        )
+        .unwrap();
+        (inner, out.dropped.is_empty())
+    }
+
+    #[test]
+    fn count_tokens_wraps_body_in_the_correct_envelope() {
+        let body = br#"{"model":"claude-opus-5","messages":[{"role":"user","content":"hi"}]}"#;
+        let out = transform_count_tokens_request(body).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+
+        // The outer envelope.
+        assert!(
+            parsed.get("input").is_some(),
+            "must nest inside `input`"
+        );
+        let invoke_model = &parsed["input"]["invokeModel"];
+        assert!(
+            invoke_model.get("body").is_some(),
+            "must have an invokeModel body"
+        );
+        assert!(
+            invoke_model["body"].is_string(),
+            "the invokeModel body must be a JSON string"
+        );
+
+        // The inner body is a parseable Anthropic Messages shape.
+        let inner: serde_json::Value =
+            serde_json::from_str(invoke_model["body"].as_str().unwrap()).unwrap();
+        assert!(inner.get("messages").is_some(), "messages survive inside");
+
+    }
+
+    #[test]
+    fn count_tokens_strips_model_from_inner_body() {
+        let body = br#"{"model":"us.example:0","messages":[]}"#;
+        let (inner, _) = count_tokens_out(body);
+        assert!(inner.get("model").is_none(), "model belongs in the URL");
+    }
+
+    #[test]
+    fn count_tokens_strips_stream_from_inner_body() {
+        let body = br#"{"model":"m","stream":true,"messages":[]}"#;
+        let (inner, _) = count_tokens_out(body);
+        assert!(inner.get("stream").is_none(), "stream is not meaningful here");
+    }
+
+    #[test]
+    fn count_tokens_injects_anthropic_version() {
+        let (inner, _) = count_tokens_out(br#"{"model":"m","messages":[]}"#);
+        assert_eq!(inner["anthropic_version"], ANTHROPIC_VERSION);
+    }
+
+    #[test]
+    fn count_tokens_preserves_client_anthropic_version() {
+        let body = br#"{"model":"m","anthropic_version":"custom","messages":[]}"#;
+        let (inner, _) = count_tokens_out(body);
+        assert_eq!(inner["anthropic_version"], "custom");
+    }
+
+    #[test]
+    fn count_tokens_strips_unsupported_fields_from_inner_body() {
+        let body = br#"{"model":"m","context_management":{"edits":[]},"messages":[]}"#;
+        let (inner, _) = count_tokens_out(body);
+        assert!(
+            inner.get("context_management").is_none(),
+            "context_management is refused by bedrock"
+        );
+    }
+
+    #[test]
+    fn count_tokens_path_is_correct() {
+        assert_eq!(
+            count_tokens_path("m"),
+            "/model/m/count-tokens"
+        );
+        assert_eq!(
+            count_tokens_path("us.anthropic.claude-opus-4-5-v1:0"),
+            "/model/us.anthropic.claude-opus-4-5-v1:0/count-tokens"
+        );
+    }
+
+    #[test]
+    fn count_tokens_rejects_body_without_model() {
+        let body = br#"{"messages":[]}"#;
+        assert!(
+            transform_count_tokens_request(body).is_err(),
+            "missing model should be an error"
+        );
+    }
+
+    #[test]
+    fn count_tokens_rejects_non_object_body() {
+        assert!(
+            transform_count_tokens_request(b"[1,2,3]").is_err()
+        );
+        assert!(
+            transform_count_tokens_request(b"not json").is_err()
+        );
+    }
+
+    #[test]
+    fn count_tokens_preserves_unknown_fields_in_inner_body() {
+        let body = br#"{"model":"m","max_tokens":100,"system":[{"type":"text","text":"hello"}],"tools":[{"name":"t","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]}"#;
+        let (inner, _) = count_tokens_out(body);
+        assert_eq!(inner["max_tokens"], 100);
+        assert_eq!(inner["system"][0]["text"], "hello");
+        assert_eq!(inner["tools"][0]["name"], "t");
+        assert_eq!(inner["messages"][0]["content"], "hi");
     }
 }
