@@ -3,7 +3,7 @@
 Client setup lives in [CONNECT.md](CONNECT.md). This is the other half: getting
 a new build into the cluster.
 
-## One-time setup
+## Builder — once per machine
 
 Registry cache export needs the `docker-container` driver. Docker Desktop's
 default builder uses the `docker` driver, which rejects `--cache-to` with
@@ -13,13 +13,20 @@ default builder uses the `docker` driver, which rejects `--cache-to` with
 docker buildx create --name tuneloop --driver docker-container --bootstrap --use
 ```
 
-Log in to ECR (the token lasts 12 hours):
+## Log in to ECR — every 12 hours
+
+Not one-time setup. The token expires after 12 hours, and an expired one fails
+at the *push*, after the entire build has run:
 
 ```bash
 aws ecr get-login-password --region us-east-1 \
   | docker login --username AWS --password-stdin \
       762233744949.dkr.ecr.us-east-1.amazonaws.com
 ```
+
+Run it whenever a build ends in `denied: Your authorization token has expired`
+or `no basic auth credentials`, then re-run the build command below — the
+build is cached, so the retry goes straight to pushing.
 
 ## Build and push
 
@@ -37,6 +44,23 @@ docker buildx build \
 `image-manifest=true,oci-mediatypes=true` is not optional on ECR — it rejects
 BuildKit's default cache manifest type, and the export fails after the build
 has already succeeded.
+
+### If the push fails, re-run the build — do not `docker push`
+
+The `docker-container` builder does not put its result in the local image
+store, so a failed `--push` leaves nothing new there. `docker images` may
+still list an image under the ECR tag, but that is an *older* build from
+whenever the `docker` driver last ran, and pushing it ships stale code under
+`:latest` — silently, since the tag looks right.
+
+Re-running the build command is the correct retry. Every layer is a cache hit
+and it goes straight to the push. To confirm what you are about to ship,
+compare the tagged image's timestamp against the commit you meant to deploy:
+
+```bash
+docker images --format '{{.Repository}}:{{.Tag}} {{.CreatedAt}}' | grep tuneloop
+git log -1 --format='%h %ad %s' --date=iso
+```
 
 ## Why builds are slow, and what each fix buys
 
