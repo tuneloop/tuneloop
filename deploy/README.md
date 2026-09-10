@@ -128,12 +128,34 @@ forwarded and takes priority over the org key whenever both exist.
 
 Deleting the key from the Secret works only because the env reference in
 `gateway.yaml` is marked `optional: true`; without that the pod fails with
-`CreateContainerConfigError` instead of applying the policy. Verify the key is
-actually gone after applying — `kubectl apply` only prunes a field it
-previously managed, so a Secret ever edited by hand can keep it:
+`CreateContainerConfigError` instead of applying the policy.
+
+**Deleting the line from `secrets.yaml` and re-applying does not remove it.**
+`kubectl apply` reports `secret/tuneloop-secrets configured` and leaves the key
+exactly where it was. The file writes `stringData:`, the API server
+materialises that into `data:` and drops `stringData` from the stored object,
+and the `last-applied-configuration` annotation records the `stringData` form.
+So the three-way merge resolves to "remove `ANTHROPIC_API_KEY` from
+`stringData`" — a field the live object does not have — and `.data` is never
+touched. Apply can never prune a `stringData` key, and it says nothing about
+having skipped it.
+
+Remove it explicitly, then restart so the change reaches a container:
+
+```bash
+kubectl patch secret tuneloop-secrets -n tuneloop --type=json \
+  -p='[{"op":"remove","path":"/data/ANTHROPIC_API_KEY"}]'
+
+kubectl rollout restart deployment/gateway -n tuneloop
+kubectl rollout status deployment/gateway -n tuneloop --timeout=5m
+```
+
+Verify, rather than trusting the apply output:
 
 ```bash
 kubectl get secret tuneloop-secrets -n tuneloop -o jsonpath='{.data.ANTHROPIC_API_KEY}'
 ```
 
-Empty output means it is gone.
+Empty output means it is gone. To put the key back, add it to `secrets.yaml`
+and apply — that direction works, because adding a `stringData` key does
+overwrite `data`. Only removal is one-way.
