@@ -35,15 +35,21 @@ ECR=762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router
 
 docker buildx build \
   --platform linux/amd64 \
-  --cache-from type=registry,ref=$ECR:buildcache \
-  --cache-to   type=registry,ref=$ECR:buildcache,mode=max,image-manifest=true,oci-mediatypes=true \
-  -t $ECR:latest \
+  --cache-from type=registry,ref=${ECR}:buildcache \
+  --cache-to   type=registry,ref=${ECR}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true \
+  -t ${ECR}:latest \
   --push .
 ```
 
 `image-manifest=true,oci-mediatypes=true` is not optional on ECR — it rejects
 BuildKit's default cache manifest type, and the export fails after the build
 has already succeeded.
+
+The braces around `${ECR}` are not style. In zsh, `$ECR:latest` applies the
+`:l` parameter modifier — lowercase — and leaves `atest` behind, so the tag
+silently becomes `tuneloop-routeratest` and the push fails on a repository
+that does not exist. `:buildcache` escapes it only because `:b` is not a
+modifier. `${ECR}` ends the name before the colon and is safe in both shells.
 
 ### If the push fails, re-run the build — do not `docker push`
 
