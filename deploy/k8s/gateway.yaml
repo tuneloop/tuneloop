@@ -10,6 +10,7 @@ data:
         wire: anthropic_messages
         allow_client_credential: true
         base_url: https://api.anthropic.com
+        # Optional: empty the secret to make this subscription-only.
         api_key_env: ANTHROPIC_API_KEY
         default: true
         models:
@@ -97,11 +98,16 @@ spec:
                 secretKeyRef:
                   name: tuneloop-secrets
                   key: ROUTER_API_KEYS
+            # `optional` on purpose: deleting this key from the secret is one
+            # of the two ways to make anthropic subscription-only (emptying it
+            # is the other). Without it, deleting the key fails the pod with
+            # CreateContainerConfigError instead of applying the policy.
             - name: ANTHROPIC_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: tuneloop-secrets
                   key: ANTHROPIC_API_KEY
+                  optional: true
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:

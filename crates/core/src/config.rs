@@ -473,8 +473,22 @@ fn resolve_credential(
                     expected: "api_key_env",
                 });
             }
+            // A named var that is unset or blank is not automatically an
+            // error. A provider that accepts client credentials has somewhere
+            // to fall back to, so an absent key is how the org account gets
+            // switched off — by emptying a secret, not by editing this file —
+            // and the gateway then refuses callers who bring nothing of their
+            // own. A provider without that fallback has nothing to degrade to,
+            // so a missing key stays the loud boot failure it has always been.
             match &provider.api_key_env {
-                Some(var) => Ok(Credential::ApiKey(get(var)?)),
+                Some(var) => match env_lookup(var).filter(|key| !key.trim().is_empty()) {
+                    Some(key) => Ok(Credential::ApiKey(key)),
+                    None if provider.allow_client_credential => Ok(Credential::None),
+                    None => Err(ConfigError::MissingEnv {
+                        provider: provider.id.clone(),
+                        var: var.to_string(),
+                    }),
+                },
                 None => Ok(Credential::None),
             }
         }
@@ -772,6 +786,80 @@ providers:
         assert_eq!(providers[0].credential, Credential::None);
     }
 
+    /// A provider that names a key var *and* accepts client credentials.
+    /// Whether the org key is in play is then a property of the environment,
+    /// so the switch is the secret rather than an edit to this file.
+    const OPTIONAL_KEY: &str = r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    allow_client_credential: true
+    models: ["claude-*"]
+"#;
+
+    #[test]
+    fn a_key_that_is_present_is_the_fallback_for_callers_who_bring_none() {
+        let providers = Config::from_yaml(OPTIONAL_KEY, "test")
+            .unwrap()
+            .resolve(&env(&[("ANTHROPIC_API_KEY", "sk-org")]))
+            .unwrap();
+        assert_eq!(
+            providers[0].credential,
+            Credential::ApiKey("sk-org".to_string())
+        );
+    }
+
+    #[test]
+    fn taking_the_key_away_turns_the_provider_subscription_only() {
+        // Not a boot failure: an absent key is how the org account is
+        // switched off, and the gateway has the caller's own credential to
+        // fall back on.
+        let providers = Config::from_yaml(OPTIONAL_KEY, "test")
+            .unwrap()
+            .resolve(&env(&[]))
+            .expect("an absent key is a policy, not a broken config");
+        assert_eq!(providers[0].credential, Credential::None);
+    }
+
+    #[test]
+    fn a_blank_key_counts_as_taking_it_away() {
+        // Emptying a secret is the obvious way to do this, and it must not
+        // resolve to an empty `x-api-key` that only fails at the upstream.
+        for blank in ["", "   "] {
+            let providers = Config::from_yaml(OPTIONAL_KEY, "test")
+                .unwrap()
+                .resolve(&env(&[("ANTHROPIC_API_KEY", blank)]))
+                .expect("a blank key is an absent key");
+            assert_eq!(
+                providers[0].credential,
+                Credential::None,
+                "blank value {blank:?} became a credential"
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_with_no_subscription_fallback_still_demands_its_key() {
+        // The loud failure has to survive for everyone else: with no client
+        // credential to fall back on, a missing key would mean unauthenticated
+        // requests going upstream.
+        let yaml = r#"
+providers:
+  - id: openai
+    wire: openai_responses
+    base_url: https://api.openai.com
+    api_key_env: OPENAI_API_KEY
+    models: ["gpt-*"]
+"#;
+        let err = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&[]))
+            .expect_err("nothing to degrade to, so this must still refuse to boot");
+        assert!(matches!(err, ConfigError::MissingEnv { .. }), "{err:?}");
+    }
+
     #[test]
     fn a_bedrock_api_key_is_accepted_and_needs_no_signing_credential() {
         let yaml = r#"
@@ -851,5 +939,48 @@ providers:
             .unwrap();
         let rendered = format!("{providers:?}");
         assert!(!rendered.contains("super-secret-bedrock-key"), "{rendered}");
+    }
+
+    /// The config we actually ship, resolved the way the gateway resolves it.
+    ///
+    /// The switch is `ANTHROPIC_API_KEY` rather than an edit to the YAML, so
+    /// what this pins is that the shipped file is wired to respond to it in
+    /// both directions. Nothing else in the suite opens the real config.
+    #[test]
+    fn the_shipped_config_makes_the_anthropic_key_a_switch() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../router.config.yaml");
+        let rest = [
+            ("AWS_BEARER_TOKEN_BEDROCK", "bedrock-token"),
+            ("OPENAI_API_KEY", "sk-openai"),
+        ];
+        let anthropic = |pairs: &[(&str, &str)]| {
+            Config::load(path)
+                .expect("the shipped config must parse")
+                .resolve(&env(pairs))
+                .expect("the shipped config must resolve")
+                .into_iter()
+                .find(|p| p.id == "anthropic")
+                .expect("the anthropic provider")
+        };
+
+        let with_key = anthropic(&[rest[0], rest[1], ("ANTHROPIC_API_KEY", "sk-org")]);
+        assert_eq!(
+            with_key.credential,
+            Credential::ApiKey("sk-org".to_string()),
+            "a key that is set must still be the fallback"
+        );
+
+        // Absent, not empty-string: resolving has to succeed rather than fail
+        // to boot, which is what makes clearing the secret a usable switch.
+        let without_key = anthropic(&rest);
+        assert_eq!(
+            without_key.credential,
+            Credential::None,
+            "clearing the key must leave nothing that could bill the org account"
+        );
+        assert!(
+            without_key.allow_client_credential,
+            "without this the gateway has no way to accept a subscription caller"
+        );
     }
 }

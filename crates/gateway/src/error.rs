@@ -26,6 +26,14 @@ pub fn bad_request(message: &str) -> Response {
         .into_response()
 }
 
+/// The caller authenticated fine but may not have what they asked for.
+///
+/// Distinct from the 401 in `auth`: that one means "we do not know you", this
+/// one means "we know you, and this is not yours".
+pub fn forbidden(message: &str) -> Response {
+    (StatusCode::FORBIDDEN, api_error("permission_error", message)).into_response()
+}
+
 pub fn not_found(message: &str) -> Response {
     (StatusCode::NOT_FOUND, api_error("not_found_error", message)).into_response()
 }

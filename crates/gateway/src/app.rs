@@ -13,10 +13,10 @@ use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::{peek, Registry, Resolved};
 
-use crate::auth::{ApiKey, KeySet};
+use crate::auth::{ApiKey, KeySet, GATEWAY_KEY_HEADER};
 use crate::capture::{Capture, CaptureBody, Captured, InFlight, Timings};
 use crate::client::TransportClient;
-use crate::error::{bad_request, not_found, not_implemented, upstream_unreachable};
+use crate::error::{bad_request, forbidden, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use tuneloop_core::config::{Credential, Transport};
@@ -281,6 +281,53 @@ async fn proxy(
     .await
 }
 
+/// Decide how the upstream request gets its credential, or refuse to send it.
+///
+/// Three things must all hold to forward the caller's credential: the provider
+/// allows it, the gateway key arrived in its own header (so `Authorization` is
+/// the caller's rather than ours), and the caller actually sent an
+/// `Authorization` to forward.
+///
+/// That last one is not redundant. A developer can use our header without
+/// being on a subscription, and forwarding nothing would send an
+/// unauthenticated request rather than falling back to our credential.
+/// Requiring all three is what lets one provider serve a mixed fleet with no
+/// per-developer configuration.
+///
+/// A provider that opts into client credentials and holds none of its own is
+/// subscription-only, and a caller who brought nothing stops here. The
+/// alternative is an unauthenticated request upstream for a 401 the caller
+/// cannot act on, a round trip spent learning what config already knew. Note
+/// the condition is the *pair*: a provider holding no credential and not
+/// opting in is an upstream that wants no credential — a local model server —
+/// and attaching nothing is the right answer there.
+// A `Response` is a chunky `Err`, but this is the request path: both callers
+// return it immediately, so there is nothing to gain by boxing it first.
+#[allow(clippy::result_large_err)]
+fn credential_plan<'a>(
+    resolved: &'a Resolved,
+    client_credential_available: bool,
+    inbound_headers: &HeaderMap,
+) -> Result<CredentialPlan<'a>, Response> {
+    if resolved.allow_client_credential
+        && client_credential_available
+        && inbound_headers.contains_key(http::header::AUTHORIZATION)
+    {
+        return Ok(CredentialPlan::ForwardClient);
+    }
+
+    if resolved.allow_client_credential && resolved.credential == Credential::None {
+        return Err(forbidden(&format!(
+            "provider `{}` serves subscription callers only: this gateway holds no \
+             credential of its own for it. Send yours in `Authorization`, with the \
+             gateway key in `{GATEWAY_KEY_HEADER}`.",
+            resolved.provider_id,
+        )));
+    }
+
+    Ok(CredentialPlan::Provider(&resolved.credential))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn relay(
     state: &AppState,
@@ -370,25 +417,13 @@ async fn relay(
         Err(error) => return upstream_unreachable(&error.to_string()),
     };
 
-    // Three things must all hold to forward the caller's credential: the
-    // provider allows it, the gateway key arrived in its own header (so
-    // `Authorization` is the caller's rather than ours), and the caller
-    // actually sent an `Authorization` to forward.
-    //
-    // That last one is not redundant. A developer can use our header without
-    // being on a subscription, and forwarding nothing would send an
-    // unauthenticated request rather than falling back to our credential.
-    // Requiring all three is what lets one provider serve a mixed fleet with
-    // no per-developer configuration.
-    let plan = if resolved.allow_client_credential
-        && client_credential_available
-        && inbound_headers.contains_key(http::header::AUTHORIZATION)
-    {
-        in_flight.credential_mode = "client";
-        CredentialPlan::ForwardClient
-    } else {
-        CredentialPlan::Provider(&resolved.credential)
+    let plan = match credential_plan(resolved, client_credential_available, &inbound_headers) {
+        Ok(plan) => plan,
+        Err(response) => return response,
     };
+    if matches!(plan, CredentialPlan::ForwardClient) {
+        in_flight.credential_mode = "client";
+    }
 
     in_flight.event_stream = bedrock && wants_stream;
     in_flight.provider_id = resolved.provider_id.clone();
@@ -770,5 +805,72 @@ mod tests {
     fn a_json_response_is_not_a_stream() {
         assert!(!is_event_stream(&content_type("application/json")));
         assert!(!is_event_stream(&HeaderMap::new()));
+    }
+
+    fn provider(allow_client_credential: bool, credential: Credential) -> Resolved {
+        Resolved {
+            provider_id: "anthropic".to_string(),
+            wire: Wire::AnthropicMessages,
+            transport: Transport::Http,
+            base_url: "https://api.anthropic.com".to_string(),
+            credential,
+            allow_client_credential,
+            upstream_model: "claude-opus-5".to_string(),
+            via_default: false,
+            translate: None,
+        }
+    }
+
+    fn with_authorization() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(http::header::AUTHORIZATION, "Bearer oauth".parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn a_subscription_caller_forwards_their_own_credential() {
+        let resolved = provider(true, Credential::None);
+        let plan = credential_plan(&resolved, true, &with_authorization())
+            .expect("the caller brought a credential, which is the whole point");
+        assert!(matches!(plan, CredentialPlan::ForwardClient));
+    }
+
+    #[test]
+    fn a_subscription_only_provider_refuses_a_caller_with_no_credential() {
+        let resolved = provider(true, Credential::None);
+
+        // Our header, but nothing in `Authorization` to forward.
+        let response = credential_plan(&resolved, true, &HeaderMap::new())
+            .err()
+            .expect("nothing to forward and nothing of ours to substitute");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // A credential is present, but it is the gateway key itself: it
+        // authenticated the caller and is not theirs to send upstream.
+        let response = credential_plan(&resolved, false, &with_authorization())
+            .err()
+            .expect("that `Authorization` is ours, not the caller's");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn a_provider_holding_a_key_still_serves_everyone() {
+        let resolved = provider(true, Credential::ApiKey("sk-test".to_string()));
+        let plan = credential_plan(&resolved, true, &HeaderMap::new())
+            .expect("our own key is the fallback a mixed fleet runs on");
+        assert!(matches!(
+            plan,
+            CredentialPlan::Provider(Credential::ApiKey(_))
+        ));
+    }
+
+    #[test]
+    fn an_upstream_that_wants_no_credential_is_not_mistaken_for_a_gated_one() {
+        // A local model server: no credential because none is needed, which is
+        // not the same as no credential because the caller must bring one.
+        let resolved = provider(false, Credential::None);
+        let plan = credential_plan(&resolved, true, &HeaderMap::new())
+            .expect("attaching nothing is the right answer here");
+        assert!(matches!(plan, CredentialPlan::Provider(Credential::None)));
     }
 }
