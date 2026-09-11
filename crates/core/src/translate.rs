@@ -117,6 +117,164 @@ pub struct Translated {
     pub dropped: Vec<String>,
 }
 
+/// The reasoning intent a request carries, normalised across vocabularies.
+///
+/// Anthropic states it as `output_config.effort`, with `thinking` saying
+/// whether to think at all. OpenAI states it as one `reasoning_effort` (or
+/// `reasoning.effort` on Responses) where `none` means don't. Normalising to a
+/// single ladder is what lets a conversion carry the intent rather than drop
+/// it -- and a dropped effort is not a neutral loss: it silently hands the
+/// upstream its own default, which is a different request than the client made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Effort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+impl Effort {
+    fn from_label(label: &str) -> Option<Self> {
+        Some(match label {
+            "none" => Effort::None,
+            "minimal" => Effort::Minimal,
+            "low" => Effort::Low,
+            "medium" => Effort::Medium,
+            "high" => Effort::High,
+            "xhigh" => Effort::XHigh,
+            "max" => Effort::Max,
+            _ => return None,
+        })
+    }
+
+    /// Bucketed on the thresholds LiteLLM publishes, so a gateway chained in
+    /// front of or behind one lands on the same label for the same budget.
+    fn from_thinking_budget(budget: u64) -> Self {
+        match budget {
+            b if b >= 16384 => Effort::Max,
+            b if b >= 8192 => Effort::XHigh,
+            b if b >= 4096 => Effort::High,
+            b if b >= 2048 => Effort::Medium,
+            b if b >= 1024 => Effort::Low,
+            _ => Effort::Minimal,
+        }
+    }
+
+    /// OpenAI's vocabulary. It has no `max`, so that clamps to the level below.
+    fn openai_label(self) -> &'static str {
+        match self {
+            Effort::None => "none",
+            Effort::Minimal => "minimal",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::XHigh | Effort::Max => "xhigh",
+        }
+    }
+
+    /// Anthropic's vocabulary. It has no `minimal`, and not thinking at all is
+    /// said with `thinking: {type: "disabled"}` rather than an effort label --
+    /// which is why this returns `None` for `Effort::None`.
+    fn anthropic_label(self) -> Option<&'static str> {
+        Some(match self {
+            Effort::None => return None,
+            Effort::Minimal | Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::XHigh => "xhigh",
+            Effort::Max => "max",
+        })
+    }
+}
+
+/// Anthropic's tool choice in OpenAI's vocabulary.
+///
+/// The two agree on the idea and disagree on every spelling: `any` means
+/// `required`, a named tool is nested under `function` on chat-completions but
+/// flat on Responses, and "at most one call" is stated as
+/// `disable_parallel_tool_use` on one side and `parallel_tool_calls: false` on
+/// the other. Dropping it is not the safe default it looks like -- a *forced*
+/// call silently becomes an optional one.
+fn tool_choice_to_openai(choice: &Value, nest_function: bool) -> Option<Value> {
+    match choice.get("type").and_then(Value::as_str)? {
+        "auto" => Some(json!("auto")),
+        "any" => Some(json!("required")),
+        "none" => Some(json!("none")),
+        "tool" => {
+            let name = choice.get("name").and_then(Value::as_str)?;
+            Some(if nest_function {
+                json!({"type": "function", "function": {"name": name}})
+            } else {
+                json!({"type": "function", "name": name})
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The same journey back. OpenAI states the bare cases as strings.
+fn tool_choice_to_anthropic(choice: &Value) -> Option<Value> {
+    if let Some(label) = choice.as_str() {
+        return match label {
+            "auto" => Some(json!({"type": "auto"})),
+            "required" => Some(json!({"type": "any"})),
+            "none" => Some(json!({"type": "none"})),
+            _ => None,
+        };
+    }
+    // Named, in either spelling: flat on Responses, nested on chat-completions.
+    let name = choice
+        .get("name")
+        .or_else(|| choice.pointer("/function/name"))
+        .and_then(Value::as_str)?;
+    Some(json!({"type": "tool", "name": name}))
+}
+
+/// Read the reasoning intent out of an Anthropic request.
+fn effort_from_anthropic(request: &Map<String, Value>) -> Option<Effort> {
+    let kind = request
+        .get("thinking")
+        .and_then(|thinking| thinking.get("type"))
+        .and_then(Value::as_str);
+    if kind == Some("disabled") {
+        return Some(Effort::None);
+    }
+    if let Some(effort) = request
+        .get("output_config")
+        .and_then(|config| config.get("effort"))
+        .and_then(Value::as_str)
+        .and_then(Effort::from_label)
+    {
+        return Some(effort);
+    }
+    // Older clients state depth as a token budget. Current Anthropic models
+    // reject it outright, but a client built against an older one still sends
+    // it, and it is the same intent in a different unit.
+    if kind == Some("enabled") {
+        if let Some(budget) = request
+            .get("thinking")
+            .and_then(|thinking| thinking.get("budget_tokens"))
+            .and_then(Value::as_u64)
+        {
+            return Some(Effort::from_thinking_budget(budget));
+        }
+    }
+    None
+}
+
+/// Read it out of an OpenAI-shaped request, in either spelling.
+fn effort_from_openai(request: &Map<String, Value>) -> Option<Effort> {
+    request
+        .get("reasoning")
+        .and_then(|reasoning| reasoning.get("effort"))
+        .or_else(|| request.get("reasoning_effort"))
+        .and_then(Value::as_str)
+        .and_then(Effort::from_label)
+}
+
 /// Convert a Responses request into an Anthropic Messages request.
 pub fn responses_to_anthropic(
     body: &[u8],
@@ -223,6 +381,25 @@ pub fn responses_to_anthropic(
 
     // Fields with no Anthropic equivalent. Named so a capability going missing
     // is queryable rather than invisible.
+    // Codex states depth in `reasoning.effort`; an Anthropic upstream reads it
+    // from `output_config`, or from `thinking` when the answer is "don't".
+    if let Some(effort) = effort_from_openai(request) {
+        match effort.anthropic_label() {
+            Some(label) => {
+                out.insert("output_config".into(), json!({"effort": label}));
+            }
+            None => {
+                out.insert("thinking".into(), json!({"type": "disabled"}));
+            }
+        }
+    }
+
+    if let Some(choice) = request.get("tool_choice") {
+        if let Some(converted) = tool_choice_to_anthropic(choice) {
+            out.insert("tool_choice".into(), converted);
+        }
+    }
+
     for field in [
         "store",
         "previous_response_id",
@@ -230,8 +407,6 @@ pub fn responses_to_anthropic(
         "prompt_cache_key",
         "parallel_tool_calls",
         "text",
-        "reasoning",
-        "tool_choice",
         "client_metadata",
     ] {
         if request.contains_key(field) {
@@ -1297,15 +1472,13 @@ mod tests {
                 "include":["reasoning.encrypted_content"],"prompt_cache_key":"k",
                 "reasoning":{"effort":"high"},"text":{"verbosity":"low"}}"#,
         );
-        for field in [
-            "store",
-            "previous_response_id",
-            "include",
-            "reasoning",
-            "text",
-        ] {
+        for field in ["store", "previous_response_id", "include", "text"] {
             assert!(t.dropped.iter().any(|d| d == field), "missing {field}");
         }
+        assert!(
+            !t.dropped.iter().any(|d| d == "reasoning"),
+            "reasoning is carried onto output_config now, not dropped"
+        );
     }
 
     #[test]
@@ -1395,19 +1568,21 @@ mod tests {
         assert!(t.dropped.iter().any(|d| d == "thinking_blocks"));
     }
 
+    /// This previously asserted the opposite -- that a budget is not an effort
+    /// level and must not be guessed at. Dropping it turned out not to be the
+    /// neutral choice it looked like: the upstream then reasons at its own
+    /// default, which is a different request than the client made, and says so
+    /// nowhere. Bucketing is an approximation; silence was a misstatement.
     #[test]
-    fn a_thinking_budget_is_not_guessed_into_an_effort_level() {
+    fn a_thinking_budget_becomes_the_nearest_effort_level() {
         let t = anthropic_to_responses(
             br#"{"messages":[],"thinking":{"type":"enabled","budget_tokens":10000}}"#,
             "gpt-5.6-sol",
         )
         .unwrap();
         let out: Value = serde_json::from_slice(&t.body).unwrap();
-        assert!(
-            out.get("reasoning").is_none(),
-            "a token budget is not an effort level"
-        );
-        assert!(t.dropped.iter().any(|d| d == "thinking"));
+        assert_eq!(out["reasoning"]["effort"], "xhigh");
+        assert!(!t.dropped.iter().any(|d| d == "thinking"));
     }
 
     #[test]
@@ -1758,6 +1933,167 @@ mod tests {
     fn cache_control_is_dropped_and_said_so() {
         let (_, dropped) = to_chat(CC_TURN);
         assert!(dropped.iter().any(|d| d == "cache_control"), "{dropped:?}");
+    }
+
+    // ---- reasoning effort, carried rather than dropped ----
+
+    /// What Claude Code actually sends, from a real capture:
+    /// `{"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}}`.
+    #[test]
+    fn anthropic_effort_reaches_a_chat_completions_upstream() {
+        let (out, dropped) = to_chat(
+            r#"{"model":"m","max_tokens":8,"thinking":{"type":"adaptive"},
+                "output_config":{"effort":"xhigh"},"messages":[]}"#,
+        );
+        assert_eq!(out["reasoning_effort"], "xhigh");
+        assert!(!dropped.iter().any(|d| d == "thinking"), "{dropped:?}");
+        assert!(!dropped.iter().any(|d| d == "output_config"), "{dropped:?}");
+    }
+
+    /// Thinking off has to survive, or the upstream reasons anyway: tokens
+    /// spent against a subscription and blocks the client never asked for.
+    #[test]
+    fn thinking_disabled_becomes_effort_none() {
+        let (out, _) =
+            to_chat(r#"{"model":"m","max_tokens":8,"thinking":{"type":"disabled"},"messages":[]}"#);
+        assert_eq!(out["reasoning_effort"], "none");
+    }
+
+    /// Older clients still send a budget. Bucketed on the thresholds LiteLLM
+    /// publishes so two gateways in a chain agree on the label.
+    #[test]
+    fn a_thinking_budget_buckets_into_an_effort() {
+        for (budget, expected) in [
+            (512u64, "minimal"),
+            (1024, "low"),
+            (2048, "medium"),
+            (4096, "high"),
+            (8192, "xhigh"),
+            // OpenAI's ladder stops at xhigh, so `max` clamps to it. The
+            // distinction survives in the other direction, where Anthropic
+            // does have `max`.
+            (32000, "xhigh"),
+        ] {
+            let (out, _) = to_chat(&format!(
+                r#"{{"model":"m","max_tokens":40000,
+                     "thinking":{{"type":"enabled","budget_tokens":{budget}}},"messages":[]}}"#
+            ));
+            assert_eq!(out["reasoning_effort"], expected, "budget {budget}");
+        }
+    }
+
+    #[test]
+    fn anthropic_effort_reaches_a_responses_upstream() {
+        let out = anthropic_to_responses(
+            br#"{"model":"m","max_tokens":8,"thinking":{"type":"adaptive"},
+                 "output_config":{"effort":"high"},"messages":[]}"#,
+            "gpt-5.6-luna",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(value["reasoning"]["effort"], "high");
+        assert!(
+            !out.dropped.iter().any(|d| d == "thinking"),
+            "{:?}",
+            out.dropped
+        );
+    }
+
+    /// The other direction: Codex states effort, and a Claude upstream reads it
+    /// from `output_config` rather than from `reasoning`.
+    #[test]
+    fn codex_effort_reaches_an_anthropic_upstream() {
+        let out = responses_to_anthropic(
+            br#"{"model":"m","input":[],"reasoning":{"effort":"high"}}"#,
+            "claude-opus-5",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(value["output_config"]["effort"], "high");
+        assert!(
+            !out.dropped.iter().any(|d| d == "reasoning"),
+            "reasoning is carried now: {:?}",
+            out.dropped
+        );
+    }
+
+    #[test]
+    fn effort_none_from_codex_disables_thinking_on_anthropic() {
+        let out = responses_to_anthropic(
+            br#"{"model":"m","input":[],"reasoning":{"effort":"none"}}"#,
+            "claude-opus-5",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(value["thinking"]["type"], "disabled");
+    }
+
+    // ---- tool choice, carried rather than dropped ----
+
+    /// Dropping this is not neutral either: a *forced* call becomes an
+    /// optional one, and the model is free to answer in prose instead.
+    #[test]
+    fn tool_choice_reaches_a_chat_completions_upstream() {
+        let choice = |json_text: &str| {
+            let (out, dropped) = to_chat(&format!(
+                r#"{{"model":"m","max_tokens":8,"messages":[],"tool_choice":{json_text}}}"#
+            ));
+            assert!(!dropped.iter().any(|d| d == "tool_choice"), "{dropped:?}");
+            out["tool_choice"].clone()
+        };
+        assert_eq!(choice(r#"{"type":"auto"}"#), "auto");
+        assert_eq!(choice(r#"{"type":"any"}"#), "required");
+        assert_eq!(choice(r#"{"type":"none"}"#), "none");
+        assert_eq!(
+            choice(r#"{"type":"tool","name":"Bash"}"#),
+            serde_json::json!({"type": "function", "function": {"name": "Bash"}})
+        );
+    }
+
+    /// The Responses API spells a named tool differently from chat-completions:
+    /// the name sits on the choice, not inside a nested `function`.
+    #[test]
+    fn tool_choice_reaches_a_responses_upstream() {
+        let out = anthropic_to_responses(
+            br#"{"messages":[],"tool_choice":{"type":"tool","name":"Bash"}}"#,
+            "gpt-5.6-luna",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(
+            value["tool_choice"],
+            serde_json::json!({"type": "function", "name": "Bash"})
+        );
+        assert!(!out.dropped.iter().any(|d| d == "tool_choice"));
+    }
+
+    #[test]
+    fn tool_choice_reaches_an_anthropic_upstream() {
+        let choice = |json_text: &str| {
+            let out = responses_to_anthropic(
+                format!(r#"{{"input":[],"tool_choice":{json_text}}}"#).as_bytes(),
+                "claude-opus-5",
+            )
+            .unwrap();
+            let value: Value = serde_json::from_slice(&out.body).unwrap();
+            value["tool_choice"].clone()
+        };
+        assert_eq!(choice(r#""required""#), serde_json::json!({"type": "any"}));
+        assert_eq!(choice(r#""auto""#), serde_json::json!({"type": "auto"}));
+        assert_eq!(
+            choice(r#"{"type":"function","name":"Bash"}"#),
+            serde_json::json!({"type": "tool", "name": "Bash"})
+        );
+    }
+
+    /// Anthropic and OpenAI disagree about the polarity of this one.
+    #[test]
+    fn one_call_at_a_time_survives_the_conversion() {
+        let (out, _) = to_chat(
+            r#"{"model":"m","max_tokens":8,"messages":[],
+                "tool_choice":{"type":"auto","disable_parallel_tool_use":true}}"#,
+        );
+        assert_eq!(out["parallel_tool_calls"], false);
     }
 
     // ---- chat completions -> Anthropic (response direction) ----
@@ -2246,13 +2582,24 @@ pub fn anthropic_to_responses(
     // thing that needs to see a conversation whole, and it already does.
     out.insert("store".into(), json!(false));
 
-    for field in [
-        "thinking",
-        "top_k",
-        "metadata",
-        "tool_choice",
-        "stop_sequences",
-    ] {
+    if let Some(effort) = effort_from_anthropic(request) {
+        out.insert("reasoning".into(), json!({"effort": effort.openai_label()}));
+    }
+
+    if let Some(choice) = request.get("tool_choice") {
+        if let Some(converted) = tool_choice_to_openai(choice, false) {
+            out.insert("tool_choice".into(), converted);
+        }
+        if choice
+            .get("disable_parallel_tool_use")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            out.insert("parallel_tool_calls".into(), json!(false));
+        }
+    }
+
+    for field in ["top_k", "metadata", "stop_sequences"] {
         if request.contains_key(field) {
             dropped.push(field.to_string());
         }
@@ -2489,7 +2836,27 @@ pub fn anthropic_to_chat_completions(
         out.insert("stream_options".into(), json!({"include_usage": true}));
     }
 
-    for field in ["thinking", "top_k", "metadata", "tool_choice"] {
+    if let Some(effort) = effort_from_anthropic(request) {
+        out.insert("reasoning_effort".into(), json!(effort.openai_label()));
+    }
+
+    if let Some(choice) = request.get("tool_choice") {
+        match tool_choice_to_openai(choice, true) {
+            Some(converted) => {
+                out.insert("tool_choice".into(), converted);
+            }
+            None => note("tool_choice", &mut dropped),
+        }
+        if choice
+            .get("disable_parallel_tool_use")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            out.insert("parallel_tool_calls".into(), json!(false));
+        }
+    }
+
+    for field in ["top_k", "metadata"] {
         if request.contains_key(field) {
             note(field, &mut dropped);
         }
