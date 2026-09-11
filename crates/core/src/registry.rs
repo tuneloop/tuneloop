@@ -518,11 +518,10 @@ providers:
         assert_eq!(got.translate, None);
     }
 
+    /// The adapter that unlocked the chat-completions-only models: an
+    /// Anthropic client now reaches a provider serving that format.
     #[test]
-    fn a_conversion_that_does_not_exist_is_still_refused() {
-        // Responses and Messages convert both ways; chat completions converts
-        // to neither. A client must not be handed a provider on the strength of
-        // a conversion nobody wrote.
+    fn claude_code_reaches_a_chat_completions_provider_through_the_new_adapter() {
         let r = registry(
             r#"
 providers:
@@ -533,8 +532,34 @@ providers:
     models: ["some-model"]
 "#,
         );
+        let got = r.resolve("some-model", Wire::AnthropicMessages).unwrap();
+        assert_eq!(got.provider_id, "legacy");
+        assert_eq!(
+            got.translate,
+            Some(Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiChatCompletions
+            ))
+        );
+    }
+
+    #[test]
+    fn a_conversion_that_does_not_exist_is_still_refused() {
+        // The reverse direction has no adapter, because no client we serve
+        // speaks chat-completions. A client must not be handed a provider on
+        // the strength of a conversion nobody wrote.
+        let r = registry(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    api_key_env: K
+    models: ["claude-opus-5"]
+"#,
+        );
         let err = r
-            .resolve("some-model", Wire::AnthropicMessages)
+            .resolve("claude-opus-5", Wire::OpenaiChatCompletions)
             .unwrap_err();
         assert!(matches!(err, ResolveError::UnknownModel { .. }));
     }

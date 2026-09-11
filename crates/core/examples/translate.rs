@@ -2,6 +2,11 @@
 //!
 //! `router show <id> --request | cargo run -p tuneloop-core --example translate`
 //!
+//! `--to chat` runs the Anthropic -> chat-completions conversion instead of the
+//! default Responses -> Anthropic one, and `--emit` prints the converted body
+//! on stdout rather than the summary, so a real captured request can be piped
+//! straight at a provider to see whether it is accepted.
+//!
 //! Exists because the interesting failures in a conversion only appear against
 //! real client bodies — a hand-written fixture has whatever shape the author
 //! imagined, which is how three capture bugs got past a mock built from the
@@ -9,22 +14,42 @@
 
 use std::io::Read;
 
-use tuneloop_core::translate::responses_to_anthropic;
+use tuneloop_core::translate::{anthropic_to_chat_completions, responses_to_anthropic};
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let to_chat = args.iter().any(|a| a == "--to-chat" || a == "chat");
+    let emit = args.iter().any(|a| a == "--emit");
+    let model = args
+        .iter()
+        .position(|a| a == "--model")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+
     let mut body = Vec::new();
     if let Err(error) = std::io::stdin().read_to_end(&mut body) {
         eprintln!("reading stdin: {error}");
         std::process::exit(1);
     }
 
-    let translated = match responses_to_anthropic(&body, "claude-haiku-4-5") {
+    let result = if to_chat {
+        anthropic_to_chat_completions(&body, model.as_deref().unwrap_or("glm-5.3"))
+    } else {
+        responses_to_anthropic(&body, model.as_deref().unwrap_or("claude-haiku-4-5"))
+    };
+    let translated = match result {
         Ok(translated) => translated,
         Err(error) => {
             eprintln!("translating: {error}");
             std::process::exit(1);
         }
     };
+
+    if emit {
+        use std::io::Write;
+        std::io::stdout().write_all(&translated.body).ok();
+        return;
+    }
 
     let value: serde_json::Value = match serde_json::from_slice(&translated.body) {
         Ok(value) => value,
@@ -65,6 +90,31 @@ fn main() {
     );
     println!("  messages    {}", count("messages"));
     println!("  tools       {}", count("tools"));
+    if to_chat {
+        let empty = Vec::new();
+        let messages = value
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .unwrap_or(&empty);
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap_or("?"))
+            .collect();
+        let with_tool_calls = messages
+            .iter()
+            .filter(|m| m.get("tool_calls").is_some())
+            .count();
+        let with_reasoning = messages
+            .iter()
+            .filter(|m| m.get("reasoning_content").is_some())
+            .count();
+        println!("  roles       {roles:?}");
+        println!("  tool_calls  {with_tool_calls} messages carry them");
+        println!("  reasoning   {with_reasoning} messages carry reasoning_content");
+        println!("  stream_opts {}", value["stream_options"]);
+        println!("  dropped     {:?}", translated.dropped);
+        return;
+    }
 
     let empty = Vec::new();
     for tool in value

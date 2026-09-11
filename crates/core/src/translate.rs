@@ -55,6 +55,7 @@ pub fn adapter_exists(from: Wire, to: Wire) -> bool {
         (from, to),
         (Wire::OpenaiResponses, Wire::AnthropicMessages)
             | (Wire::AnthropicMessages, Wire::OpenaiResponses)
+            | (Wire::AnthropicMessages, Wire::OpenaiChatCompletions)
     )
 }
 
@@ -76,6 +77,9 @@ pub fn request(
         }
         (Wire::AnthropicMessages, Wire::OpenaiResponses) => {
             anthropic_to_responses(body, upstream_model)
+        }
+        (Wire::AnthropicMessages, Wire::OpenaiChatCompletions) => {
+            anthropic_to_chat_completions(body, upstream_model)
         }
         (from, to) => Err(TranslateError::Unsupported { from, to }),
     }
@@ -1301,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn both_conversions_are_registered_and_no_others() {
+    fn every_conversion_is_registered_and_no_others() {
         assert!(adapter_exists(
             Wire::OpenaiResponses,
             Wire::AnthropicMessages
@@ -1310,12 +1314,133 @@ mod tests {
             Wire::AnthropicMessages,
             Wire::OpenaiResponses
         ));
-        assert!(!adapter_exists(
+        assert!(adapter_exists(
             Wire::AnthropicMessages,
+            Wire::OpenaiChatCompletions
+        ));
+        // The reverse has no caller: no client we serve speaks
+        // chat-completions, since Codex dropped it in v0.153.4.
+        assert!(!adapter_exists(
+            Wire::OpenaiChatCompletions,
+            Wire::AnthropicMessages
+        ));
+        assert!(!adapter_exists(
+            Wire::OpenaiResponses,
             Wire::OpenaiChatCompletions
         ));
         assert_eq!(upstream_path(Wire::AnthropicMessages), "/v1/messages");
         assert_eq!(upstream_path(Wire::OpenaiResponses), "/v1/responses");
+        assert_eq!(
+            upstream_path(Wire::OpenaiChatCompletions),
+            "/v1/chat/completions"
+        );
+    }
+
+    // ---- Anthropic -> chat completions ----
+
+    const CC_TURN: &str = r#"{
+        "model": "ours", "max_tokens": 100, "stream": true,
+        "system": [{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],
+        "tools": [{"name":"Bash","description":"Run a command","input_schema":{"type":"object"}}],
+        "messages": [
+          {"role":"user","content":[{"type":"text","text":"List files."}]},
+          {"role":"assistant","content":[
+            {"type":"thinking","thinking":"I should run ls.","signature":"sig"},
+            {"type":"text","text":"Running it."},
+            {"type":"tool_use","id":"toolu_01","name":"Bash","input":{"command":"ls"}}]},
+          {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":"a.txt"}]}
+        ]}"#;
+
+    fn to_chat(body: &str) -> (Value, Vec<String>) {
+        let out = anthropic_to_chat_completions(body.as_bytes(), "glm-5.3")
+            .expect("a well-formed Anthropic request must convert");
+        (serde_json::from_slice(&out.body).unwrap(), out.dropped)
+    }
+
+    #[test]
+    fn the_system_prompt_becomes_a_leading_message() {
+        let (out, _) = to_chat(CC_TURN);
+        let messages = out["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "You are Claude Code.");
+        assert_eq!(out["model"], "glm-5.3", "the upstream's own name, not ours");
+    }
+
+    #[test]
+    fn a_tool_use_block_becomes_a_tool_call_carrying_arguments_as_a_string() {
+        let (out, _) = to_chat(CC_TURN);
+        let assistant = out["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("an assistant message");
+        let call = &assistant["tool_calls"][0];
+        assert_eq!(call["id"], "toolu_01");
+        assert_eq!(call["type"], "function");
+        assert_eq!(call["function"]["name"], "Bash");
+        assert_eq!(
+            call["function"]["arguments"], "{\"command\":\"ls\"}",
+            "chat-completions carries arguments as a JSON string, not an object"
+        );
+        assert_eq!(assistant["content"], "Running it.");
+    }
+
+    /// Anthropic puts tool results in a *user* message; chat-completions wants
+    /// them as their own `role: "tool"` messages, following the assistant turn
+    /// that called them.
+    #[test]
+    fn a_tool_result_becomes_its_own_tool_message() {
+        let (out, _) = to_chat(CC_TURN);
+        let messages = out["messages"].as_array().unwrap();
+        let last = messages.last().unwrap();
+        assert_eq!(last["role"], "tool");
+        assert_eq!(last["tool_call_id"], "toolu_01");
+        assert_eq!(last["content"], "a.txt");
+
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        let assistant = roles.iter().position(|r| *r == "assistant").unwrap();
+        let tool = roles.iter().position(|r| *r == "tool").unwrap();
+        assert!(tool > assistant, "a tool result cannot precede its call");
+    }
+
+    /// Not fidelity -- correctness. DeepSeek V4 in thinking mode answers 400 on
+    /// the next tool-calling turn when an assistant message is replayed without
+    /// the reasoning it produced, and Claude Code enables thinking.
+    #[test]
+    fn thinking_blocks_are_replayed_as_reasoning_content() {
+        let (out, dropped) = to_chat(CC_TURN);
+        let assistant = out["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap()
+            .clone();
+        assert_eq!(assistant["reasoning_content"], "I should run ls.");
+        assert!(
+            !dropped.iter().any(|d| d == "thinking_blocks"),
+            "thinking is carried here, not dropped"
+        );
+    }
+
+    /// Without `stream_options`, an OpenAI-compatible stream carries no usage
+    /// at all, and every turn on this path would record `UsageAbsent`.
+    #[test]
+    fn a_streamed_request_asks_for_usage() {
+        let (out, _) = to_chat(CC_TURN);
+        assert_eq!(out["stream"], true);
+        assert_eq!(out["stream_options"]["include_usage"], true);
+        assert_eq!(out["max_tokens"], 100);
+    }
+
+    #[test]
+    fn cache_control_is_dropped_and_said_so() {
+        let (_, dropped) = to_chat(CC_TURN);
+        assert!(dropped.iter().any(|d| d == "cache_control"), "{dropped:?}");
     }
 
     // ---- the response direction ----
@@ -1699,6 +1824,253 @@ pub fn anthropic_to_responses(
 }
 
 /// An Anthropic image block as a Responses one. Both carry base64; only the
+/// Convert an Anthropic Messages request into a chat-completions one.
+///
+/// The two shapes disagree about *where* things live rather than what they
+/// mean. Anthropic puts every block in one content array; chat-completions
+/// spreads them across message roles. A tool result is the clearest case: it
+/// arrives inside a **user** message and has to leave as a `role: "tool"`
+/// message of its own, positioned after the assistant turn that called it.
+pub fn anthropic_to_chat_completions(
+    body: &[u8],
+    upstream_model: &str,
+) -> Result<Translated, TranslateError> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| TranslateError::NotAnObject)?;
+    let Some(request) = value.as_object() else {
+        return Err(TranslateError::NotAnObject);
+    };
+
+    let mut dropped = Vec::new();
+    let mut note = |field: &str, dropped: &mut Vec<String>| {
+        if !dropped.iter().any(|d| d == field) {
+            dropped.push(field.to_string());
+        }
+    };
+
+    let mut messages: Vec<Value> = Vec::new();
+
+    // Anthropic's system is a string or an array of text blocks. Here it is an
+    // ordinary message that happens to come first.
+    let system = match request.get("system") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => {
+            if blocks.iter().any(|b| b.get("cache_control").is_some()) {
+                note("cache_control", &mut dropped);
+            }
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+        _ => String::new(),
+    };
+    if !system.is_empty() {
+        messages.push(json!({"role": "system", "content": system}));
+    }
+
+    for message in request
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user");
+
+        let mut text_parts: Vec<String> = Vec::new();
+        let mut reasoning: Vec<String> = Vec::new();
+        let mut tool_calls: Vec<Value> = Vec::new();
+        let mut tool_messages: Vec<Value> = Vec::new();
+        let mut image_parts: Vec<Value> = Vec::new();
+
+        match message.get("content") {
+            Some(Value::String(text)) => text_parts.push(text.clone()),
+            Some(Value::Array(blocks)) => {
+                for block in blocks {
+                    if block.get("cache_control").is_some() {
+                        note("cache_control", &mut dropped);
+                    }
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => text_parts.push(
+                            block
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        ),
+                        Some("image") => {
+                            if let Some(part) = chat_image(block) {
+                                image_parts.push(part);
+                            }
+                        }
+                        // Carried, not dropped: a provider in thinking mode can
+                        // refuse a turn whose history omits the reasoning it
+                        // produced. See docs/chat-completions-adapter.md.
+                        Some("thinking") => {
+                            if let Some(text) = block.get("thinking").and_then(Value::as_str) {
+                                if !text.is_empty() {
+                                    reasoning.push(text.to_string());
+                                }
+                            }
+                        }
+                        // Ciphertext issued by another provider, and meaningless
+                        // to this one.
+                        Some("redacted_thinking") => note("redacted_thinking", &mut dropped),
+                        Some("tool_use") => tool_calls.push(json!({
+                            "id": block.get("id").and_then(Value::as_str).unwrap_or(""),
+                            "type": "function",
+                            "function": {
+                                "name": block.get("name").and_then(Value::as_str).unwrap_or(""),
+                                // A JSON *string*, not an object.
+                                "arguments": block
+                                    .get("input")
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "{}".into()),
+                            }
+                        })),
+                        Some("tool_result") => {
+                            tool_messages.push(json!({
+                                "role": "tool",
+                                "tool_call_id": block
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                                "content": tool_result_text(block.get("content")),
+                            }));
+                            // `role: "tool"` content is text only, so an image
+                            // inside a result would vanish. It rides along in
+                            // the message this block came from instead.
+                            if let Some(Value::Array(inner)) = block.get("content") {
+                                for nested in inner {
+                                    if nested.get("type").and_then(Value::as_str) == Some("image") {
+                                        if let Some(part) = chat_image(nested) {
+                                            image_parts.push(part);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Results answer the previous assistant turn, so they precede whatever
+        // else this message carries.
+        messages.extend(tool_messages);
+
+        let has_text = !text_parts.is_empty();
+        if has_text || !image_parts.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
+            let mut out = Map::new();
+            out.insert("role".into(), json!(role));
+            if image_parts.is_empty() {
+                // A plain string is what every OpenAI-compatible server takes;
+                // the array form exists only to carry an image.
+                out.insert(
+                    "content".into(),
+                    if has_text {
+                        json!(text_parts.join("\n"))
+                    } else {
+                        Value::Null
+                    },
+                );
+            } else {
+                let mut parts: Vec<Value> = text_parts
+                    .iter()
+                    .map(|text| json!({"type": "text", "text": text}))
+                    .collect();
+                parts.extend(image_parts);
+                out.insert("content".into(), Value::Array(parts));
+            }
+            if !reasoning.is_empty() {
+                out.insert("reasoning_content".into(), json!(reasoning.join("\n\n")));
+            }
+            if !tool_calls.is_empty() {
+                out.insert("tool_calls".into(), Value::Array(tool_calls));
+            }
+            messages.push(Value::Object(out));
+        }
+    }
+
+    let mut out = Map::new();
+    out.insert("model".into(), json!(upstream_model));
+    out.insert("messages".into(), Value::Array(messages));
+
+    if let Some(tools) = request.get("tools").and_then(Value::as_array) {
+        let converted: Vec<Value> = tools
+            .iter()
+            .filter_map(|tool| {
+                let name = tool.get("name").and_then(Value::as_str)?;
+                Some(json!({
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": tool.get("description").and_then(Value::as_str).unwrap_or(""),
+                        "parameters": tool
+                            .get("input_schema")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    }
+                }))
+            })
+            .collect();
+        if !converted.is_empty() {
+            out.insert("tools".into(), Value::Array(converted));
+        }
+    }
+
+    if let Some(max) = request.get("max_tokens").and_then(Value::as_u64) {
+        out.insert("max_tokens".into(), json!(max));
+    }
+    for (from, to) in [("temperature", "temperature"), ("top_p", "top_p")] {
+        if let Some(value) = request.get(from) {
+            out.insert(to.into(), value.clone());
+        }
+    }
+    if let Some(stop) = request.get("stop_sequences") {
+        out.insert("stop".into(), stop.clone());
+    }
+
+    let stream = request
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.insert("stream".into(), json!(stream));
+    if stream {
+        // Without this an OpenAI-compatible stream carries no usage at all, and
+        // every turn on this path would price as `UsageAbsent`.
+        out.insert("stream_options".into(), json!({"include_usage": true}));
+    }
+
+    for field in ["thinking", "top_k", "metadata", "tool_choice"] {
+        if request.contains_key(field) {
+            note(field, &mut dropped);
+        }
+    }
+
+    Ok(Translated {
+        body: serde_json::to_vec(&Value::Object(out)).unwrap_or_default(),
+        stream,
+        dropped,
+    })
+}
+
+/// An image as chat-completions carries it: a data URL inside an `image_url`.
+fn chat_image(block: &Value) -> Option<Value> {
+    let source = block.get("source")?;
+    let media = source.get("media_type").and_then(Value::as_str)?;
+    let data = source.get("data").and_then(Value::as_str)?;
+    Some(json!({
+        "type": "image_url",
+        "image_url": {"url": format!("data:{media};base64,{data}")},
+    }))
+}
+
 /// spelling differs.
 fn responses_image(block: &Value) -> Option<Value> {
     let source = block.get("source")?;
