@@ -56,6 +56,7 @@ pub fn adapter_exists(from: Wire, to: Wire) -> bool {
         (Wire::OpenaiResponses, Wire::AnthropicMessages)
             | (Wire::AnthropicMessages, Wire::OpenaiResponses)
             | (Wire::AnthropicMessages, Wire::OpenaiChatCompletions)
+            | (Wire::OpenaiResponses, Wire::OpenaiChatCompletions)
     )
 }
 
@@ -80,6 +81,9 @@ pub fn request(
         }
         (Wire::AnthropicMessages, Wire::OpenaiChatCompletions) => {
             anthropic_to_chat_completions(body, upstream_model)
+        }
+        (Wire::OpenaiResponses, Wire::OpenaiChatCompletions) => {
+            responses_to_chat_completions(body, upstream_model)
         }
         (from, to) => Err(TranslateError::Unsupported { from, to }),
     }
@@ -192,6 +196,98 @@ impl Effort {
             Effort::XHigh => "xhigh",
             Effort::Max => "max",
         })
+    }
+}
+
+/// Convert a Responses request into a chat-completions one.
+///
+/// Composed from the two adapters that already exist rather than written as a
+/// fourth. `docs/chat-completions-adapter.md` names the fourth wire as the
+/// point where pairwise adapters stop paying for themselves, and this is the
+/// pair that reached it: both halves are built and tested, and hand-writing a
+/// third path between two OpenAI shapes would be new surface to keep in step
+/// with them for no gain.
+///
+/// The middle hop costs something and it is worth naming: anything Anthropic
+/// cannot express is lost here even though both ends could carry it. Effort
+/// survives (`reasoning.effort` -> `output_config.effort` -> `reasoning_effort`)
+/// and so do tools and tool choice; a Responses-only field that Anthropic has
+/// no word for does not.
+pub fn responses_to_chat_completions(
+    body: &[u8],
+    upstream_model: &str,
+) -> Result<Translated, TranslateError> {
+    let middle = responses_to_anthropic(body, upstream_model)?;
+    let mut out = anthropic_to_chat_completions(&middle.body, upstream_model)?;
+
+    // Both hops report what they could not carry, and the caller wants one list.
+    for field in middle.dropped {
+        if !out.dropped.contains(&field) {
+            out.dropped.push(field);
+        }
+    }
+    // Which tools were declared freeform is a fact about the *original*
+    // request; the middle hop is where it would otherwise be forgotten.
+    out.custom_tools = middle.custom_tools;
+    Ok(out)
+}
+
+/// Rebuilds a Responses event stream from a chat-completions one.
+///
+/// The mirror of [`responses_to_chat_completions`], and composed the same way:
+/// chat chunks become Anthropic events, which the Responses encoder already
+/// knows how to write. The two halves are separately tested, which is the whole
+/// argument for the arrangement.
+///
+/// The events are serialised and reparsed between the halves. That is real work
+/// on a streaming path and it buys not maintaining a fourth state machine; the
+/// chunks are small and this path is already not a byte relay.
+pub struct ChatToResponses {
+    to_anthropic: ChatEncoder,
+    to_responses: ResponsesEncoder,
+}
+
+impl ChatToResponses {
+    pub fn new(model: &str, id: String, created_at: u64, custom_tools: &[String]) -> Self {
+        Self {
+            to_anthropic: ChatEncoder::new(model, format!("msg_{id}")),
+            to_responses: ResponsesEncoder::new(
+                model,
+                format!("resp_{id}"),
+                created_at,
+                custom_tools,
+            ),
+        }
+    }
+
+    pub fn push(&mut self, chunk: &Value) -> Vec<u8> {
+        let anthropic = self.to_anthropic.push(chunk);
+        self.relay(&anthropic)
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        let tail = self.to_anthropic.finish();
+        let mut out = self.relay(&tail);
+        out.extend(self.to_responses.finish());
+        out
+    }
+
+    /// Feed Anthropic SSE bytes through the Responses encoder.
+    fn relay(&mut self, sse: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for line in sse.split(|byte| *byte == b'\n') {
+            let Some(payload) = line.strip_prefix(b"data:") else {
+                continue;
+            };
+            let payload = payload.strip_prefix(b" ").unwrap_or(payload);
+            if payload.is_empty() {
+                continue;
+            }
+            if let Ok(event) = serde_json::from_slice::<Value>(payload) {
+                out.extend(self.to_responses.push(&event));
+            }
+        }
+        out
     }
 }
 
@@ -701,6 +797,7 @@ pub enum Encoder {
     ToResponses(Box<ResponsesEncoder>),
     ToAnthropic(Box<AnthropicEncoder>),
     ChatToAnthropic(Box<ChatEncoder>),
+    ChatToResponses(Box<ChatToResponses>),
 }
 
 impl Encoder {
@@ -735,6 +832,10 @@ impl Encoder {
             (Wire::AnthropicMessages, Wire::OpenaiChatCompletions) => Some(
                 Encoder::ChatToAnthropic(Box::new(ChatEncoder::new(model, format!("msg_{id}")))),
             ),
+            // A Responses client reading a chat-completions upstream.
+            (Wire::OpenaiResponses, Wire::OpenaiChatCompletions) => Some(Encoder::ChatToResponses(
+                Box::new(ChatToResponses::new(model, id, created_at, custom_tools)),
+            )),
             _ => None,
         }
     }
@@ -744,6 +845,7 @@ impl Encoder {
             Encoder::ToResponses(e) => e.push(event),
             Encoder::ToAnthropic(e) => e.push(event),
             Encoder::ChatToAnthropic(e) => e.push(event),
+            Encoder::ChatToResponses(e) => e.push(event),
         }
     }
 
@@ -752,6 +854,7 @@ impl Encoder {
             Encoder::ToResponses(e) => e.finish(),
             Encoder::ToAnthropic(e) => e.finish(),
             Encoder::ChatToAnthropic(e) => e.finish(),
+            Encoder::ChatToResponses(e) => e.finish(),
         }
     }
 }
@@ -1990,7 +2093,7 @@ mod tests {
             Wire::OpenaiChatCompletions,
             Wire::AnthropicMessages
         ));
-        assert!(!adapter_exists(
+        assert!(adapter_exists(
             Wire::OpenaiResponses,
             Wire::OpenaiChatCompletions
         ));
@@ -2290,6 +2393,92 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.custom_tools, vec!["freeform".to_string()]);
+    }
+
+    // ---- Responses <-> chat completions, composed from the other two ----
+
+    /// opencode speaks Responses, and eleven OpenCode Go models speak only
+    /// chat-completions. Without this pair they resolve, fall through to the
+    /// wire's default provider, and reach an upstream that has never heard of
+    /// them.
+    #[test]
+    fn a_responses_request_converts_to_chat_completions() {
+        let out = responses_to_chat_completions(
+            br#"{"instructions":"Be brief.",
+                 "input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],
+                 "tools":[{"type":"function","name":"exec_command","description":"Run",
+                           "parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}],
+                 "reasoning":{"effort":"high"},"stream":true}"#,
+            "glm-5.3",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+
+        assert_eq!(value["model"], "glm-5.3");
+        assert_eq!(value["messages"][0]["role"], "system");
+        assert_eq!(value["messages"][1]["role"], "user");
+        assert_eq!(value["tools"][0]["function"]["name"], "exec_command");
+        assert_eq!(
+            value["reasoning_effort"], "high",
+            "effort survives both hops: reasoning.effort -> output_config -> reasoning_effort"
+        );
+        assert_eq!(value["stream_options"]["include_usage"], true);
+    }
+
+    /// The response half, composed the same way.
+    #[test]
+    fn a_chat_completions_stream_comes_back_as_responses_events() {
+        let mut enc = ChatToResponses::new("glm-5.3", "x".into(), 0, &[]);
+        let mut out = Vec::new();
+        for raw in [
+            r#"{"choices":[{"delta":{"content":"Hello"}}]}"#,
+            r#"{"choices":[{"finish_reason":"stop","delta":{}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
+        ] {
+            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+        }
+        out.extend(enc.finish());
+        let sse = String::from_utf8(out).unwrap();
+
+        for expected in [
+            "event: response.created",
+            "event: response.output_item.added",
+            "event: response.output_text.delta",
+            "event: response.completed",
+        ] {
+            assert!(sse.contains(expected), "missing {expected}: {sse}");
+        }
+        assert!(sse.contains("Hello"), "{sse}");
+    }
+
+    /// A tool call has to survive both hops and land as a function_call.
+    #[test]
+    fn a_tool_call_survives_the_composed_response_path() {
+        let mut enc = ChatToResponses::new("glm-5.3", "x".into(), 0, &[]);
+        let mut out = Vec::new();
+        for raw in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"exec_command","arguments":"{\"cmd\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]}}]}"#,
+            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
+        ] {
+            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+        }
+        out.extend(enc.finish());
+        let sse = String::from_utf8(out).unwrap();
+        assert!(sse.contains(r#""type":"function_call""#), "{sse}");
+        assert!(sse.contains("exec_command"), "{sse}");
+        assert!(
+            sse.contains(r#"{\"cmd\":\"ls\"}"#),
+            "arguments accumulate: {sse}"
+        );
+    }
+
+    #[test]
+    fn the_fourth_pair_is_registered() {
+        assert!(adapter_exists(
+            Wire::OpenaiResponses,
+            Wire::OpenaiChatCompletions
+        ));
     }
 
     // ---- reasoning effort, carried rather than dropped ----

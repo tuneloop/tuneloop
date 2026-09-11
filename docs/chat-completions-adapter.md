@@ -185,10 +185,30 @@ front-end feeding the same emission state machine. `AnthropicBlock` gains a
 LiteLLM's Responses → chat-completions → Anthropic hub and take direct pairwise
 adapters, accepting a per-pair cost to avoid a lossy middle hop.
 
-That still holds at three wires: this is one new adapter, not three. The
-threshold worth naming is the *fourth* wire — Gemini would make twelve
-directions, and the intermediate-representation argument becomes real. Not now,
-but it is the trigger to re-open the decision rather than absorbing it again.
+That held at three wires: the adapter above was one new pair, not three.
+
+**The fourth pair reached the threshold, and it was composed rather than
+written.** opencode speaks Responses, and the eleven chat-completions-only
+models were unreachable from it — `(OpenaiResponses, OpenaiChatCompletions)` had
+no adapter, so those requests fell through to the wire's default provider and
+reached an upstream that had never heard of them. Rather than hand-write a third
+path between two OpenAI shapes, `responses_to_chat_completions` runs the two
+existing converters back to back, and `ChatToResponses` does the same for the
+stream: chat chunks become Anthropic events, which the Responses encoder already
+knows how to write.
+
+Both halves are separately tested, which is the argument for the arrangement.
+The cost is the middle hop, and it is worth naming rather than hiding: anything
+Anthropic cannot express is lost even though both ends could carry it. Effort
+survives (`reasoning.effort` → `output_config.effort` → `reasoning_effort`), as
+do tools and tool choice; reasoning *content* does not, because the
+Anthropic → Responses encoder already drops thinking blocks. There is also a
+serialise-and-reparse between the halves, which is real work on a streaming path
+and buys not maintaining a fourth state machine.
+
+So the rule that emerged: write an adapter when a pair reaches a format nothing
+else does; compose when both halves already exist. A fifth wire (Gemini) is
+still the point to re-open the decision properly rather than absorb it again.
 
 ---
 
