@@ -62,23 +62,15 @@ data:
         price_list: opencode-go
         default: false
         models:
-          # The models OpenCode Go documents, from the Endpoints table in
-          # `packages/web/src/content/docs/go.mdx` -- the same 28 the pricing table
-          # lists, and every one of them priced in crates/core/data/models.json.
-          #
-          # `GET /zen/go/v1/models` serves nine more: deepseek-flash, glm-5,
-          # kimi-k2.5, mimo-v2-pro, mimo-v2-omni, qwen3.5-plus, hy3-preview,
-          # grok-4.5 and omen-alpha. They are deliberately absent. None appears in
-          # the docs or the pricing table, so they read as internal or legacy
-          # aliases rather than part of the plan -- and configuring a model with no
-          # published rate buys a route we cannot price.
+          # Verified one by one against the live endpoint: these 13 are the models
+          # OpenCode Go actually serves over the Anthropic Messages API. The other
+          # 15 it documents are NOT here, and that is not an oversight -- see the
+          # `opencode-go-responses` provider below and the note at the end.
           #
           # Ids carry the provider so the same model from another host prices
-          # separately (`price_list` + upstream id is the lookup key). None of them
-          # appear in Claude Code's `/model` picker, which keeps only ids
-          # containing `claude` or `anthropic` -- set one explicitly instead. We do
-          # not bend the names to satisfy the picker the way `bedrock-claude-*`
-          # does: those are Claude models, and these are not.
+          # separately (`price_list` + upstream id is the lookup key). None appear
+          # in Claude Code's `/model` picker, which keeps only ids containing
+          # `claude` or `anthropic` -- set one explicitly instead.
           # DeepSeek
           - id: opencode-go-deepseek-v4.1-flash
             upstream_id: deepseek-v4.1-flash
@@ -86,25 +78,11 @@ data:
             upstream_id: deepseek-v4-pro
           - id: opencode-go-deepseek-v4-flash
             upstream_id: deepseek-v4-flash
-            # latest revision is China-hosted: 403s with RegionError until the workspace opts in on the console
           - id: opencode-go-deepseek-v4-flash-vision-exp
             upstream_id: deepseek-v4-flash-vision-exp
-          # GLM
-          - id: opencode-go-glm-5.3
-            upstream_id: glm-5.3
-          - id: opencode-go-glm-5.3-flash
-            upstream_id: glm-5.3-flash
-          - id: opencode-go-glm-5.2
-            upstream_id: glm-5.2
-          - id: opencode-go-glm-5.1
-            upstream_id: glm-5.1
           # Kimi
           - id: opencode-go-kimi-k3
             upstream_id: kimi-k3
-          - id: opencode-go-kimi-k2.7-code
-            upstream_id: kimi-k2.7-code
-          - id: opencode-go-kimi-k2.6
-            upstream_id: kimi-k2.6
           # MiniMax
           - id: opencode-go-minimax-m3
             upstream_id: minimax-m3
@@ -112,11 +90,6 @@ data:
             upstream_id: minimax-m2.7
           - id: opencode-go-minimax-m2.5
             upstream_id: minimax-m2.5
-          # MiMo
-          - id: opencode-go-mimo-v2.5-pro
-            upstream_id: mimo-v2.5-pro
-          - id: opencode-go-mimo-v2.5
-            upstream_id: mimo-v2.5
           # Qwen
           - id: opencode-go-qwen3.8-max
             upstream_id: qwen3.8-max
@@ -128,23 +101,44 @@ data:
             upstream_id: qwen3.7-plus
           - id: opencode-go-qwen3.6-plus
             upstream_id: qwen3.6-plus
-          # Hunyuan
-          - id: opencode-go-hy4-preview
-            upstream_id: hy4-preview
-          - id: opencode-go-hy3
-            upstream_id: hy3
-          # Other hosts
-          - id: opencode-go-grok-4.6
-            upstream_id: grok-4.6
+          # Not served over this wire, and each fails differently:
+          #
+          #   grok-4.6                    ModelError, "not supported for format
+          #                               anthropic" -- OpenCode gates it by format
+          #                               explicitly, which is the honest failure.
+          #   glm-5.3, glm-5.3-flash,     500 Internal server error. All of these
+          #   glm-5.2, glm-5.1,           work on /v1/chat/completions with the
+          #   kimi-k2.7-code, kimi-k2.6,  same key; the Anthropic endpoint simply
+          #   mimo-v2.5, mimo-v2.5-pro,   falls over for them rather than refusing
+          #   hy3, hy4-preview,           cleanly.
+          #   longcat-2.0,
+          #   muse-spark-1.2/1.3
+          #
+          # Reaching those needs an Anthropic <-> chat-completions adapter, which
+          # this gateway does not have (`Wire::OpenaiChatCompletions` is relayed
+          # but never converted). Configuring them anyway would advertise routes
+          # that resolve and then 500, so they stay out until the adapter exists.
+          # gpt-5.6-luna is the exception: it speaks the Responses API, which we
+          # *can* translate to, so it lives in its own provider below.
+      - id: opencode-go-responses
+        # The same subscription and the same key, reached over the Responses API.
+        #
+        # gpt-5.6-luna is documented as an `@ai-sdk/openai` model and 500s on the
+        # Anthropic endpoint, but answers cleanly here. A Claude Code request
+        # reaches it through the Anthropic -> Responses adapter (M2b), which is why
+        # this is worth a second provider entry rather than a dropped model.
+        wire: openai_responses
+        base_url: https://opencode.ai/zen/go
+        api_key_env: OPENCODE_GO_API_KEY
+        optional: true
+        billing: subscription
+        price_list: opencode-go
+        # `default` is per wire, and the openai provider already holds that slot
+        # for openai_responses. This one only answers for the ids it names.
+        default: false
+        models:
           - id: opencode-go-gpt-5.6-luna
             upstream_id: gpt-5.6-luna
-          - id: opencode-go-longcat-2.0
-            upstream_id: longcat-2.0
-          # Contributor plans
-          - id: opencode-go-muse-spark-1.3-contributor
-            upstream_id: muse-spark-1.3-contributor
-          - id: opencode-go-muse-spark-1.2-contributor
-            upstream_id: muse-spark-1.2-contributor
 ---
 apiVersion: apps/v1
 kind: Deployment

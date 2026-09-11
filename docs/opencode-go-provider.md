@@ -208,44 +208,49 @@ Wildcard-routed models stay unpriced: a pattern routes names the matrix has neve
 seen, and `CostAbsent::UnknownModel` is the honest answer. That is also why the
 shipped config lists concrete OpenCode models and no glob.
 
-### Which models are configured, and where the list came from
+### Which models are configured, and why it is not all of them
 
-All 28 that OpenCode Go documents, and every one of them priced.
+**One model, one format.** OpenCode serves each model over exactly one API
+shape and returns a generic 500 on the others. That is the single fact this
+section exists to record, and it was learned the hard way: `glm-5.3` answers on
+`/v1/chat/completions` and 500s on both `/v1/messages` and `/v1/responses`;
+`gpt-5.6-luna` answers on `/v1/responses` and 500s on `/v1/messages`. The
+`AI SDK Package` column in their Endpoints table is therefore not decoration --
+it says which wire the model actually speaks.
 
-Two sources disagree, which is worth knowing before refreshing the list. The
-repo's own `packages/web/src/content/docs/go.mdx` carries the Endpoints and
-pricing tables — 28 ids, and the two agree exactly. The live
-`GET /zen/go/v1/models` serves **37**: the same 28 plus `deepseek-flash`,
-`glm-5`, `kimi-k2.5`, `mimo-v2-pro`, `mimo-v2-omni`, `qwen3.5-plus`,
-`hy3-preview`, `grok-4.5` and `omen-alpha`.
+An earlier draft of this document got that wrong. DeepSeek is documented as an
+`openai-compatible` model and *does* answer on `/v1/messages`, which looked like
+evidence that the table was stale and the gateway translated internally for
+everyone. It is not: cross-format access happens to work for a few models and
+fails with a 500 for most. Only `grok-4.6` refuses honestly, with
+`not supported for format anthropic` -- OpenCode gates that one explicitly, and
+the rest simply fall over.
 
-Those nine appear in neither table. They read as internal, legacy or
-experimental aliases that happen to be in the serving data rather than part of
-the plan, so they are not configured — a route we cannot price is not worth
-having. The docs file is the better source to refresh from for that reason;
-the endpoint is the one to check when something 404s as an unknown model.
+So the split is verified per model against the live endpoint rather than read
+off the docs, and it lands as two providers:
+
+| Wire | Count | Models |
+| --- | --- | --- |
+| `anthropic_messages` | 13 | DeepSeek x4, `kimi-k3`, MiniMax x3, Qwen x5 |
+| `openai_responses` | 1 | `gpt-5.6-luna`, reached through the M2b adapter |
+| *(unreachable)* | 14 | GLM x4, `kimi-k2.7-code`, `kimi-k2.6`, MiMo x2, `hy3`, `hy4-preview`, `longcat-2.0`, Muse Spark x2, `grok-4.6` |
+
+The unreachable 14 all speak chat-completions, and `Wire::OpenaiChatCompletions`
+is relayed but never converted -- §2 of PLAN.md notes no client we serve needed
+one. These models are the first thing that does. Until that adapter exists they
+stay out of the config, because a configured model that resolves and then 500s
+is worse than one that is absent: the router reports success at every layer it
+owns and the failure looks like ours.
+
+Their prices stay in `data/models.json`. The rates are correct whether or not we
+can currently route to them, and removing them would mean rediscovering them
+when the adapter lands.
 
 Note that the routing data itself is *not* in the repo: `ZenData.list` reads it
 from SST secrets (`Resource.ZEN_MODELS1..30`), so the docs table is a
-hand-maintained mirror of it and can lag.
-
-### DeepSeek is priced Peak/Off-Peak, and we carry Off-Peak
-
-DeepSeek rates double during Peak hours — 01:00–04:00 and 06:00–10:00 UTC on
-weekdays — and the price table has one rate per model and no time dimension.
-
-**Decision: carry the Off-Peak rate and accept the under-report.** Adding a time
-dimension would change a pricing schema shared with `tuneloop-enterprise`, which
-PLAN.md §10 already classifies as a decision rather than a fix. The error is
-bounded and small in practice: Peak is 21% of the week by the clock, so uniform
-round-the-clock traffic would under-report by ~17% — but those hours are
-late-night Pacific, so US-hours coding traffic lands almost entirely off-peak.
-Recorded in the `_comment` of `data/models.json` beside the equivalent Sonnet and
-Codex notes, and revisit it if captured traffic says the assumption is wrong.
-
-The same table also carries the **short**-context tier for `qwen3.7-plus`,
-`qwen3.6-plus`, `grok-4.6` and `gpt-5.6-luna`, matching the existing OpenAI
-long-context decision.
+hand-maintained mirror and can lag. The live `GET /zen/go/v1/models` lists 37
+ids -- the 28 documented plus nine undocumented, unpriced aliases that are also
+not configured.
 
 ---
 

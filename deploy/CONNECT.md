@@ -89,25 +89,29 @@ These ids do not appear in `/model`, which only lists ids containing `claude` or
 claude --model opencode-go-deepseek-v4.1-flash
 ```
 
-All 28 models on the plan are configured. The id is always `opencode-go-` plus
-OpenCode's own model id, and `GET /v1/models` on the gateway lists them:
+Fourteen of the plan's models are reachable. The id is always `opencode-go-`
+plus OpenCode's own model id, and `GET /v1/models` on the gateway lists them:
 
 | Family | Ids (`opencode-go-` + …) |
 | --- | --- |
 | DeepSeek | `deepseek-v4.1-flash`, `deepseek-v4-pro`, `deepseek-v4-flash`, `deepseek-v4-flash-vision-exp` |
-| GLM | `glm-5.3`, `glm-5.3-flash`, `glm-5.2`, `glm-5.1` |
-| Kimi | `kimi-k3`, `kimi-k2.7-code`, `kimi-k2.6` |
+| Kimi | `kimi-k3` |
 | MiniMax | `minimax-m3`, `minimax-m2.7`, `minimax-m2.5` |
-| MiMo | `mimo-v2.5-pro`, `mimo-v2.5` |
 | Qwen | `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-max`, `qwen3.7-plus`, `qwen3.6-plus` |
-| Hunyuan | `hy4-preview`, `hy3` |
-| Other | `grok-4.6`, `gpt-5.6-luna`, `longcat-2.0` |
-| Contributor | `muse-spark-1.3-contributor`, `muse-spark-1.2-contributor` |
+| GPT | `gpt-5.6-luna` |
 
-`opencode-go-deepseek-v4-flash` is the one that needs something of you: its
-latest revision is China-hosted and returns `RegionError` until you enable
-"models hosted in China" on your workspace's Go page. `deepseek-v4.1-flash`
-needs no opt-in.
+**The other 14 the plan advertises are deliberately not configured.** OpenCode
+serves each model over one API format and returns a 500 on the others, and
+these speak chat-completions, which this gateway cannot yet translate to or
+from: the GLM family, `kimi-k2.7-code`, `kimi-k2.6`, the MiMo pair, `hy3`,
+`hy4-preview`, `longcat-2.0`, both Muse Spark models, and `grok-4.6` (which at
+least refuses honestly rather than 500ing). Configuring them would advertise
+models that resolve and then fail.
+
+`opencode-go-deepseek-v4-flash` needs the "models hosted in China" opt-in on
+your workspace's Go page. `opencode-go-gpt-5.6-luna` is translated from
+Anthropic to the Responses API on the way out, so it is the one id here that is
+not a byte relay.
 
 Two known rough edges:
 
