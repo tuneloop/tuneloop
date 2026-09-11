@@ -26,6 +26,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "004_timings",
         include_str!("../../../migrations/004_timings.sql"),
     ),
+    (
+        "005_cost_basis",
+        include_str!("../../../migrations/005_cost_basis.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -350,3 +354,40 @@ insert into requests (
 )
 on conflict (id) do nothing
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::MIGRATIONS;
+
+    /// A migration file that is not in `MIGRATIONS` never runs, and nothing
+    /// says so: `router migrate` reads the versions it knows about, finds them
+    /// all applied, and reports the database up to date. The gateway then
+    /// writes against a column that does not exist and every insert fails.
+    ///
+    /// This is the 004 failure again in a different disguise -- a schema the
+    /// writer assumes and the migrations do not produce, invisible on a
+    /// database that predates the change.
+    #[test]
+    fn every_migration_file_is_registered() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../migrations");
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+            .expect("migrations directory")
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".sql"))
+            .map(|name| name.trim_end_matches(".sql").to_string())
+            .collect();
+        on_disk.sort();
+
+        let mut registered: Vec<String> = MIGRATIONS
+            .iter()
+            .map(|(version, _)| version.to_string())
+            .collect();
+        registered.sort();
+
+        assert_eq!(
+            on_disk, registered,
+            "every .sql file in migrations/ must be listed in MIGRATIONS, or it silently never runs"
+        );
+    }
+}
