@@ -22,6 +22,16 @@ pub enum ResolveError {
     UnknownModel { model: String, configured: String },
     #[error("no default provider configured for wire {0}")]
     NoDefault(Wire),
+    #[error(
+        "model `{model}` is served by provider `{provider}` over {to}, and nothing converts \
+         from {from}"
+    )]
+    NoAdapter {
+        model: String,
+        provider: String,
+        from: Wire,
+        to: Wire,
+    },
     #[error("invalid model pattern `{pattern}` on provider `{provider}`: {source}")]
     BadPattern {
         provider: String,
@@ -119,9 +129,11 @@ impl Registry {
                 } else {
                     // First writer wins, so an earlier provider in the file
                     // takes precedence for a name two providers both claim.
-                    exact
-                        .entry(pattern.to_string())
-                        .or_insert((index, template, spec.context_1m()));
+                    exact.entry(pattern.to_string()).or_insert((
+                        index,
+                        template,
+                        spec.context_1m(),
+                    ));
                 }
             }
         }
@@ -175,28 +187,67 @@ impl Registry {
         names
     }
 
-    /// Resolve a requested model name. Order: exact, then wildcard by
-    /// specificity, then the wire's default provider.
+    /// Resolve a requested model name: exact, then the most specific glob.
     ///
-    /// Each of those is tried first against providers that speak the caller's
-    /// wire natively, and only then against providers an adapter can reach.
-    /// Native always wins, so adding a translation can never quietly redirect
-    /// traffic that already worked — a Codex request for `gpt-5.6-sol` keeps
-    /// going to OpenAI even once Anthropic is reachable by translation.
+    /// The caller's wire plays no part in *which* provider serves a name. It
+    /// decides only what happens afterwards — relay if the provider speaks the
+    /// same wire, convert if an adapter exists, refuse if neither.
+    ///
+    /// Matching used to filter on wire-nativeness first and specificity second,
+    /// to keep a translation from redirecting traffic that already worked. It
+    /// could not: `exact` is one map with first-writer-wins, so a name has
+    /// exactly one provider and there was never a second candidate to prefer.
+    /// What the filter did instead was let a *glob* on a natively-speaking
+    /// provider beat an *exact* id needing a conversion.
+    ///
+    /// Nothing matching is an answer too. Falling back to the wire's default
+    /// turned "no provider configures this" into a 404 from whichever upstream
+    /// received it, which reads as the provider's fault rather than the
+    /// config's.
     pub fn resolve(&self, model: &str, wire: Wire) -> Result<Resolved, ResolveError> {
-        for translated in [false, true] {
-            if let Some(resolved) = self.match_model(model, wire, translated) {
-                return Ok(resolved);
-            }
-        }
-
-        match self.defaults.get(&wire) {
-            Some(index) => Ok(self.build_resolved(*index, model.to_string(), true)),
-            None => Err(ResolveError::UnknownModel {
+        let model = strip_1m_suffix(model);
+        let Some((index, upstream_model)) = self.provider_for(model) else {
+            return Err(ResolveError::UnknownModel {
                 model: model.to_string(),
                 configured: self.model_names().join(", "),
-            }),
+            });
+        };
+
+        let provider_wire = self.providers[index].wire;
+        let translate = if provider_wire == wire {
+            None
+        } else if adapter_exists(wire, provider_wire) {
+            Some(Translation::new(wire, provider_wire))
+        } else {
+            return Err(ResolveError::NoAdapter {
+                model: model.to_string(),
+                provider: self.providers[index].id.clone(),
+                from: wire,
+                to: provider_wire,
+            });
+        };
+
+        Ok(self.build_with(index, upstream_model, false, translate))
+    }
+
+    /// Which provider serves this name, and under what name upstream.
+    fn provider_for(&self, model: &str) -> Option<(usize, String)> {
+        if let Some((index, template, _)) = self.exact.get(model) {
+            return Some((
+                *index,
+                template.clone().unwrap_or_else(|| model.to_string()),
+            ));
         }
+        for pattern in &self.patterns {
+            if let Some(captures) = pattern.regex.captures(model) {
+                let upstream = match &pattern.upstream_template {
+                    Some(template) => substitute(template, &captures),
+                    None => model.to_string(),
+                };
+                return Some((pattern.provider, upstream));
+            }
+        }
+        None
     }
 
     /// One resolution pass. `translated` selects which providers are eligible:
@@ -208,44 +259,6 @@ impl Registry {
     /// bare id -- an unstripped suffix silently missing the exact match and
     /// falling through to the wire's default provider would route a
     /// Bedrock-picked model straight past Bedrock.
-    fn match_model(&self, model: &str, wire: Wire, translated: bool) -> Option<Resolved> {
-        let model = strip_1m_suffix(model);
-        let eligible = |index: usize| {
-            let provider_wire = self.providers[index].wire;
-            if translated {
-                (provider_wire != wire && adapter_exists(wire, provider_wire))
-                    .then_some(Some(Translation::new(wire, provider_wire)))
-            } else {
-                (provider_wire == wire).then_some(None)
-            }
-        };
-
-        if let Some((index, template, _)) = self.exact.get(model) {
-            if let Some(translate) = eligible(*index) {
-                return Some(self.build_with(
-                    *index,
-                    template.clone().unwrap_or_else(|| model.to_string()),
-                    false,
-                    translate,
-                ));
-            }
-        }
-
-        for pattern in &self.patterns {
-            let Some(translate) = eligible(pattern.provider) else {
-                continue;
-            };
-            if let Some(captures) = pattern.regex.captures(model) {
-                let upstream = match &pattern.upstream_template {
-                    Some(template) => substitute(template, &captures),
-                    None => model.to_string(),
-                };
-                return Some(self.build_with(pattern.provider, upstream, false, translate));
-            }
-        }
-
-        None
-    }
 
     /// The provider that answers unmatched routes on a wire, used by the
     /// catch-all where there is no model name to route on.
@@ -458,11 +471,12 @@ providers:
 "#;
 
     #[test]
-    fn a_native_provider_wins_over_a_translated_one() {
-        // Adding a conversion must not quietly redirect traffic that already
-        // worked: an exact name on an Anthropic provider is reachable by
-        // translation, but the OpenAI wildcard serves this natively and the
-        // native pass runs first.
+    fn an_exact_name_beats_a_wildcard_that_serves_it_natively() {
+        // This asserted the opposite -- that the OpenAI wildcard won because it
+        // needs no conversion -- justified as keeping a new adapter from
+        // redirecting traffic that already worked. But configuring an exact id
+        // on a provider *is* a statement about where that model goes, and
+        // honouring a glob over it is the surprise, not the safeguard.
         let r = registry(
             r#"
 providers:
@@ -479,8 +493,14 @@ providers:
 "#,
         );
         let got = r.resolve("gpt-5.6-sol", Wire::OpenaiResponses).unwrap();
-        assert_eq!(got.provider_id, "openai");
-        assert_eq!(got.translate, None, "no adapter should stand in the way");
+        assert_eq!(got.provider_id, "anthropic", "the exact id wins");
+        assert_eq!(
+            got.translate,
+            Some(Translation::new(
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages
+            ))
+        );
     }
 
     #[test]
@@ -520,6 +540,163 @@ providers:
 
     /// The adapter that unlocked the chat-completions-only models: an
     /// Anthropic client now reaches a provider serving that format.
+    /// A glob is a fallback; an exact id is a statement. The OpenAI provider
+    /// carries `o*` for legacy model names, and that catches every
+    /// `opencode-go-*` id. Because OpenAI speaks the caller's wire natively
+    /// while the exact match needs a conversion, the native pass reached the
+    /// glob first and every OpenCode Go model from a Responses client was sent
+    /// to api.openai.com, which 404s a name it has never heard of.
+    #[test]
+    fn an_exact_id_beats_another_providers_glob_even_when_it_needs_translating() {
+        let r = registry(
+            r#"
+providers:
+  - id: openai
+    wire: openai_responses
+    base_url: https://api.openai.com
+    api_key_env: K
+    default: true
+    models: ["gpt-*", "o*"]
+  - id: opencode-go
+    wire: anthropic_messages
+    base_url: https://opencode.ai/zen/go
+    api_key_env: K
+    models:
+      - id: opencode-go-deepseek-v4.1-flash
+        upstream_id: deepseek-v4.1-flash
+"#,
+        );
+        let got = r
+            .resolve("opencode-go-deepseek-v4.1-flash", Wire::OpenaiResponses)
+            .unwrap();
+        assert_eq!(got.provider_id, "opencode-go", "the glob must not win");
+        assert_eq!(got.upstream_model, "deepseek-v4.1-flash");
+        assert_eq!(
+            got.translate,
+            Some(Translation::new(
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages
+            ))
+        );
+    }
+
+    /// The native-first rule still holds where it was meant to: between two
+    /// providers that both name a model exactly, the one needing no conversion
+    /// wins.
+    #[test]
+    fn native_still_beats_translated_between_two_exact_matches() {
+        let r = registry(
+            r#"
+providers:
+  - id: native
+    wire: openai_responses
+    base_url: https://a.test
+    api_key_env: K
+    default: true
+    models: ["shared-model"]
+  - id: translated
+    wire: anthropic_messages
+    base_url: https://b.test
+    api_key_env: K
+    models: ["shared-model"]
+"#,
+        );
+        let got = r.resolve("shared-model", Wire::OpenaiResponses).unwrap();
+        assert_eq!(got.provider_id, "native");
+        assert_eq!(got.translate, None);
+    }
+
+    const GLOB_AND_EXACT: &str = r#"
+providers:
+  - id: openai
+    wire: openai_responses
+    base_url: https://api.openai.com
+    api_key_env: K
+    default: true
+    models: ["gpt-*", "o*"]
+  - id: opencode-go
+    wire: anthropic_messages
+    base_url: https://opencode.ai/zen/go
+    api_key_env: K
+    models:
+      - id: opencode-go-deepseek-v4.1-flash
+        upstream_id: deepseek-v4.1-flash
+"#;
+
+    /// A glob is a fallback; an exact id is a statement. `o*` on the OpenAI
+    /// provider catches every `opencode-go-*` id, and matching used to consider
+    /// wire-nativeness before specificity -- so the glob won and every OpenCode
+    /// Go model asked for by a Responses client was sent to api.openai.com,
+    /// which 404s a name it has never heard of.
+    #[test]
+    fn an_exact_id_beats_another_providers_glob() {
+        let r = registry(GLOB_AND_EXACT);
+        let got = r
+            .resolve("opencode-go-deepseek-v4.1-flash", Wire::OpenaiResponses)
+            .unwrap();
+        assert_eq!(got.provider_id, "opencode-go");
+        assert_eq!(got.upstream_model, "deepseek-v4.1-flash");
+        assert_eq!(
+            got.translate,
+            Some(Translation::new(
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages
+            ))
+        );
+    }
+
+    /// Nothing matched is an answer, not a reason to pick a provider. Sending
+    /// it to the wire's default meant an upstream that had never heard of the
+    /// model replied 404, and the fault read as the provider's.
+    #[test]
+    fn an_unmatched_model_is_refused_rather_than_sent_to_a_default() {
+        let r = registry(GLOB_AND_EXACT);
+        let error = r
+            .resolve("nothing-configures-this", Wire::OpenaiResponses)
+            .unwrap_err();
+        assert!(
+            matches!(error, ResolveError::UnknownModel { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// A model that resolves to a provider we cannot reach from this wire is
+    /// its own answer, and naming the gap is the whole point.
+    #[test]
+    fn a_model_on_an_unreachable_wire_names_the_gap() {
+        let r = registry(
+            r#"
+providers:
+  - id: legacy
+    wire: openai_chat_completions
+    base_url: https://legacy.test
+    api_key_env: K
+    models: ["some-model"]
+"#,
+        );
+        let error = r
+            .resolve("some-model", Wire::OpenaiChatCompletions)
+            .expect("a native match needs no adapter");
+        assert_eq!(error.translate, None);
+
+        // Nothing converts *into* chat completions from Anthropic's side here;
+        // the adapter runs the other way.
+        let r2 = registry(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    api_key_env: K
+    models: ["claude-opus-5"]
+"#,
+        );
+        let error = r2
+            .resolve("claude-opus-5", Wire::OpenaiChatCompletions)
+            .unwrap_err();
+        assert!(matches!(error, ResolveError::NoAdapter { .. }), "{error:?}");
+    }
+
     #[test]
     fn claude_code_reaches_a_chat_completions_provider_through_the_new_adapter() {
         let r = registry(
@@ -561,7 +738,9 @@ providers:
         let err = r
             .resolve("claude-opus-5", Wire::OpenaiChatCompletions)
             .unwrap_err();
-        assert!(matches!(err, ResolveError::UnknownModel { .. }));
+        // Named, not merely unknown: the model is configured, and what is
+        // missing is a conversion into the wire its provider speaks.
+        assert!(matches!(err, ResolveError::NoAdapter { .. }), "{err:?}");
     }
 
     #[test]
@@ -579,11 +758,18 @@ providers:
     }
 
     #[test]
-    fn unknown_model_falls_through_to_the_wire_default() {
+    fn an_unknown_model_is_refused_rather_than_defaulted() {
+        // This used to hand the request to the wire's default provider, which
+        // turned "nothing configures this" into a 404 from whichever upstream
+        // received it -- the config's fault, reported as the provider's.
         let r = registry(TWO_PROVIDERS);
-        let got = r.resolve("something-new", Wire::AnthropicMessages).unwrap();
-        assert_eq!(got.provider_id, "anthropic");
-        assert!(got.via_default);
+        let error = r
+            .resolve("something-new", Wire::AnthropicMessages)
+            .unwrap_err();
+        assert!(
+            matches!(error, ResolveError::UnknownModel { .. }),
+            "{error:?}"
+        );
     }
 
     #[test]
