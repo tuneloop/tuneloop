@@ -100,6 +100,41 @@ The split earns itself immediately in one place: the credential *header* is a
 wire concern (`x-api-key` versus `Authorization: Bearer`), while SigV4 is a
 transport concern. Fused, those two were the same switch.
 
+**The client's parameters are used as given, and the provider's error is the
+answer.** When a client names a model and an effort level, both are sent as
+written and a rejection comes back unedited. A capability mismatch -- `effort`
+on a model that has none, an unsupported level -- is a fact about the request
+that was made, so it surfaces immediately rather than being quietly reconciled
+into a third value nobody chose.
+
+Both reference gateways do reconcile. LiteLLM carries per-model booleans
+(`supports_adaptive_thinking`, `supports_xhigh_reasoning_effort`); the Go router
+clamps an unsupported level to the nearest supported one and promotes a
+`disabled` request to a model's lowest always-on level. That is coherent for
+*them*: their gateways choose the model, so refusing would punish a client for a
+choice it did not make. Ours does not choose yet, so the same code would be
+wrong here. Worth noting that the Go router records each adjustment in
+`NormalizationNotes` -- and that nothing reads the field, so the correction is
+silent in practice.
+
+The reason to care is §11's: a silently reconciled capability corrupts a
+comparison. An eval that reads two models at efforts the client never set is
+measuring something nobody asked about, and the row does not say so.
+
+This changes when `model: auto` lands (§9 M3). There the client states a
+*desired* effort and the gateway picks the model, which makes reconciling the
+gateway honouring its own contract rather than overriding the client. The
+mechanism to copy then is the Go router's -- a canonical intent checked against
+declared capabilities -- with the adjustment recorded somewhere that is actually
+read.
+
+*One exception exists today and is not a policy violation.* Translating between
+wire formats forces a vocabulary decision: OpenAI has no `max`, Anthropic has no
+`minimal`, so `Effort::openai_label` and `anthropic_label` clamp at the edges.
+That is a property of the target protocol having no word for what the client
+said, not a judgement about what the model should do -- and it cannot arise on a
+passthrough, where the bytes are never examined.
+
 **Postgres for metadata, a `BlobStore` for bodies.** ~1KB queryable row per request; bodies zstd'd behind `trait BlobStore { put(Bytes) -> Ref; get(Ref) -> Bytes }`, local filesystem now, S3 later. Multi-MB `bytea` means WAL amplification and TOAST churn; the seam costs nothing to build now.
 
 ## 3. Repo shape
