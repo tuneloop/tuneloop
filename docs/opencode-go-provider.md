@@ -232,15 +232,20 @@ off the docs, and it lands as two providers:
 | Wire | Count | Models |
 | --- | --- | --- |
 | `anthropic_messages` | 13 | DeepSeek x4, `kimi-k3`, MiniMax x3, Qwen x5 |
-| `openai_responses` | 1 | `gpt-5.6-luna`, reached through the M2b adapter |
-| *(unreachable)* | 14 | GLM x4, `kimi-k2.7-code`, `kimi-k2.6`, MiMo x2, `hy3`, `hy4-preview`, `longcat-2.0`, Muse Spark x2, `grok-4.6` |
+| `openai_responses` | 2 | `gpt-5.6-luna`, `grok-4.6` — through the M2b adapter |
+| `openai_chat_completions` | 11 | GLM x4, `kimi-k2.7-code`, `kimi-k2.6`, MiMo x2, `hy3`, `hy4-preview`, `longcat-2.0` — through the adapter in [chat-completions-adapter.md](chat-completions-adapter.md) |
+| *(unreachable)* | 2 | Muse Spark x2 |
 
-The unreachable 14 all speak chat-completions, and `Wire::OpenaiChatCompletions`
-is relayed but never converted -- §2 of PLAN.md notes no client we serve needed
-one. These models are the first thing that does. Until that adapter exists they
-stay out of the config, because a configured model that resolves and then 500s
-is worse than one that is absent: the router reports success at every layer it
-owns and the failure looks like ours.
+`grok-4.6` is the only model OpenCode gates by format explicitly, and it is
+gated to `openai` alone: it refuses `anthropic` *and* `oa-compat` by name, which
+is how it ended up misfiled under chat-completions until a real session said
+otherwise. Muse Spark is the opposite — it passes the format check on all three
+endpoints and 500s on each, so no wire reaches it.
+
+The chat-completions eleven were unreachable until the adapter in
+[chat-completions-adapter.md](chat-completions-adapter.md) existed, since
+`Wire::OpenaiChatCompletions` was relayed but never converted. They are the
+thing that motivated it.
 
 Their prices stay in `data/models.json`. The rates are correct whether or not we
 can currently route to them, and removing them would mean rediscovering them

@@ -89,8 +89,9 @@ These ids do not appear in `/model`, which only lists ids containing `claude` or
 claude --model opencode-go-deepseek-v4.1-flash
 ```
 
-All 28 models on the plan are reachable. The id is always `opencode-go-` plus
-OpenCode's own model id, and `GET /v1/models` on the gateway lists them:
+Twenty-six of the plan's 28 models are reachable, all confirmed working. The id
+is always `opencode-go-` plus OpenCode's own model id, and `GET /v1/models` on
+the gateway lists them:
 
 | Family | Ids (`opencode-go-` + …) |
 | --- | --- |
@@ -102,15 +103,20 @@ OpenCode's own model id, and `GET /v1/models` on the gateway lists them:
 | Qwen | `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-max`, `qwen3.7-plus`, `qwen3.6-plus` |
 | Hunyuan | `hy4-preview`, `hy3` |
 | Other | `grok-4.6`, `gpt-5.6-luna`, `longcat-2.0` |
-| Contributor | `muse-spark-1.3-contributor`, `muse-spark-1.2-contributor` |
 
-OpenCode serves each model over exactly one API format, so the gateway routes
+OpenCode serves each model over exactly one API format, so the gateway spreads
 them across three providers and translates where it has to. That is invisible
 from the client: every id above is asked for the same way.
 
+**Not configured:** `muse-spark-1.3-contributor` and
+`muse-spark-1.2-contributor`. They pass OpenCode's format check on all three
+endpoints and then 500 on every one, so there is no wire that reaches them —
+plausibly a contributor entitlement this account does not have, surfaced as a
+500.
+
 Two ids want a word of warning. `opencode-go-deepseek-v4-flash` needs the
-"models hosted in China" opt-in on your workspace's Go page. The two MiMo
-models stream their reasoning as inline `<think>` tags rather than in the field
+"models hosted in China" opt-in on your workspace's Go page. The two MiMo models
+stream their reasoning as inline `<think>` tags rather than in the field
 everything else uses, so their chain-of-thought currently shows up as visible
 text — tracked in [docs/chat-completions-adapter.md](../docs/chat-completions-adapter.md) §4.
 

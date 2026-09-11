@@ -179,6 +179,8 @@ providers:
     models:
       - id: opencode-go-gpt-5.6-luna
         upstream_id: gpt-5.6-luna
+      - id: opencode-go-grok-4.6
+        upstream_id: grok-4.6
   - id: opencode-go-oai
     # The same subscription and key again, over chat-completions.
     #
@@ -223,10 +225,8 @@ providers:
       # Other hosts
       - id: opencode-go-longcat-2.0
         upstream_id: longcat-2.0
-      - id: opencode-go-grok-4.6
-        upstream_id: grok-4.6
-      # Contributor plans
-      - id: opencode-go-muse-spark-1.3-contributor
-        upstream_id: muse-spark-1.3-contributor
-      - id: opencode-go-muse-spark-1.2-contributor
-        upstream_id: muse-spark-1.2-contributor
+      # Not configured: muse-spark-1.3-contributor and
+      # muse-spark-1.2-contributor. They pass OpenCode's format check on all
+      # three endpoints and then 500 on every one of them, so the fault is
+      # upstream rather than a wire we picked wrong -- plausibly a contributor
+      # entitlement this account does not have, reported as a 500.
