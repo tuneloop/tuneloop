@@ -201,93 +201,306 @@ impl Effort {
 
 /// Convert a Responses request into a chat-completions one.
 ///
-/// Composed from the two adapters that already exist rather than written as a
-/// fourth. `docs/chat-completions-adapter.md` names the fourth wire as the
-/// point where pairwise adapters stop paying for themselves, and this is the
-/// pair that reached it: both halves are built and tested, and hand-writing a
-/// third path between two OpenAI shapes would be new surface to keep in step
-/// with them for no gain.
+/// Direct, not composed. Routing a Responses body through the Anthropic shape
+/// to get here would lose whatever Anthropic has no word for even when both
+/// ends can carry it, and would make a change to either neighbouring adapter
+/// able to alter this pair without touching it.
 ///
-/// The middle hop costs something and it is worth naming: anything Anthropic
-/// cannot express is lost here even though both ends could carry it. Effort
-/// survives (`reasoning.effort` -> `output_config.effort` -> `reasoning_effort`)
-/// and so do tools and tool choice; a Responses-only field that Anthropic has
-/// no word for does not.
+/// The two are closer to each other than either is to Anthropic: both put the
+/// system prompt in the message list, both carry tool arguments as a JSON
+/// string, both name a tool call by id. What differs is the shape around them.
+/// Responses emits a flat item stream where chat-completions wants messages
+/// with roles, and a tool result is its own item here and its own message
+/// there.
 pub fn responses_to_chat_completions(
     body: &[u8],
     upstream_model: &str,
 ) -> Result<Translated, TranslateError> {
-    let middle = responses_to_anthropic(body, upstream_model)?;
-    let mut out = anthropic_to_chat_completions(&middle.body, upstream_model)?;
+    let value: Value = serde_json::from_slice(body).map_err(|_| TranslateError::NotAnObject)?;
+    let Some(request) = value.as_object() else {
+        return Err(TranslateError::NotAnObject);
+    };
 
-    // Both hops report what they could not carry, and the caller wants one list.
-    for field in middle.dropped {
-        if !out.dropped.contains(&field) {
-            out.dropped.push(field);
+    let mut dropped = Vec::new();
+    let mut custom_tools: Vec<String> = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
+
+    if let Some(text) = request
+        .get("instructions")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        messages.push(json!({"role": "system", "content": text}));
+    }
+
+    let items = match request.get("input") {
+        Some(Value::String(text)) => vec![json!({"role": "user", "content": text})],
+        Some(Value::Array(list)) => list.clone(),
+        _ => Vec::new(),
+    };
+
+    // Consecutive tool calls belong to one assistant message, the way a model
+    // emitted them; splitting them teaches it not to call tools in parallel.
+    let mut pending_calls: Vec<Value> = Vec::new();
+    let flush_calls = |messages: &mut Vec<Value>, calls: &mut Vec<Value>| {
+        if !calls.is_empty() {
+            messages.push(json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": Value::Array(std::mem::take(calls)),
+            }));
+        }
+    };
+
+    for item in &items {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("message");
+        match kind {
+            "additional_tools" => {
+                collect_chat_tools(item.get("tools"), &mut Vec::new(), &mut dropped);
+            }
+            // Reasoning we did not write, and cannot re-issue: OpenAI's items
+            // are ciphertext bound to the issuing organisation.
+            "reasoning" => note_once("reasoning.encrypted_content", &mut dropped),
+            "function_call" | "custom_tool_call" => {
+                let arguments = if kind == "function_call" {
+                    item.get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}")
+                        .to_string()
+                } else {
+                    // A freeform call has no arguments object. Wrap it in the
+                    // one-field schema the tool conversion declared for it.
+                    let raw = item.get("input").and_then(Value::as_str).unwrap_or("");
+                    json!({ CUSTOM_TOOL_FIELD: raw }).to_string()
+                };
+                pending_calls.push(json!({
+                    "id": item.get("call_id").or_else(|| item.get("id"))
+                        .and_then(Value::as_str).unwrap_or(""),
+                    "type": "function",
+                    "function": {
+                        "name": item.get("name").and_then(Value::as_str).unwrap_or(""),
+                        "arguments": arguments,
+                    }
+                }));
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                flush_calls(&mut messages, &mut pending_calls);
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": item.get("call_id").or_else(|| item.get("id"))
+                        .and_then(Value::as_str).unwrap_or(""),
+                    "content": match item.get("output") {
+                        Some(Value::String(text)) => text.clone(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    },
+                }));
+            }
+            _ => {
+                flush_calls(&mut messages, &mut pending_calls);
+                let role = match item.get("role").and_then(Value::as_str).unwrap_or("user") {
+                    // Responses calls it developer; chat-completions calls the
+                    // same thing system.
+                    "developer" => "system",
+                    other => other,
+                };
+                let mut text_parts: Vec<String> = Vec::new();
+                let mut image_parts: Vec<Value> = Vec::new();
+                match item.get("content") {
+                    Some(Value::String(text)) => text_parts.push(text.clone()),
+                    Some(Value::Array(parts)) => {
+                        for part in parts {
+                            match part.get("type").and_then(Value::as_str) {
+                                Some("input_text") | Some("output_text") | Some("text") => {
+                                    text_parts.push(
+                                        part.get("text")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string(),
+                                    );
+                                }
+                                Some("input_image") => {
+                                    if let Some(url) = part.get("image_url").and_then(Value::as_str)
+                                    {
+                                        image_parts.push(json!({
+                                            "type": "image_url",
+                                            "image_url": {"url": url},
+                                        }));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if text_parts.is_empty() && image_parts.is_empty() {
+                    continue;
+                }
+                let content = if image_parts.is_empty() {
+                    json!(text_parts.join("\n"))
+                } else {
+                    let mut parts: Vec<Value> = text_parts
+                        .iter()
+                        .map(|text| json!({"type": "text", "text": text}))
+                        .collect();
+                    parts.extend(image_parts);
+                    Value::Array(parts)
+                };
+                messages.push(json!({"role": role, "content": content}));
+            }
         }
     }
-    // Which tools were declared freeform is a fact about the *original*
-    // request; the middle hop is where it would otherwise be forgotten.
-    out.custom_tools = middle.custom_tools;
-    Ok(out)
-}
+    flush_calls(&mut messages, &mut pending_calls);
 
-/// Rebuilds a Responses event stream from a chat-completions one.
-///
-/// The mirror of [`responses_to_chat_completions`], and composed the same way:
-/// chat chunks become Anthropic events, which the Responses encoder already
-/// knows how to write. The two halves are separately tested, which is the whole
-/// argument for the arrangement.
-///
-/// The events are serialised and reparsed between the halves. That is real work
-/// on a streaming path and it buys not maintaining a fourth state machine; the
-/// chunks are small and this path is already not a byte relay.
-pub struct ChatToResponses {
-    to_anthropic: ChatEncoder,
-    to_responses: ResponsesEncoder,
-}
+    let mut out = Map::new();
+    out.insert("model".into(), json!(upstream_model));
+    out.insert("messages".into(), Value::Array(messages));
 
-impl ChatToResponses {
-    pub fn new(model: &str, id: String, created_at: u64, custom_tools: &[String]) -> Self {
-        Self {
-            to_anthropic: ChatEncoder::new(model, format!("msg_{id}")),
-            to_responses: ResponsesEncoder::new(
-                model,
-                format!("resp_{id}"),
-                created_at,
-                custom_tools,
-            ),
+    let mut tools: Vec<Value> = Vec::new();
+    collect_chat_tools(request.get("tools"), &mut tools, &mut dropped);
+    for item in &items {
+        if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+            collect_chat_tools(item.get("tools"), &mut tools, &mut dropped);
+        }
+    }
+    for tool in &tools {
+        if tool
+            .get("__freeform")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            if let Some(name) = tool.pointer("/function/name").and_then(Value::as_str) {
+                custom_tools.push(name.to_string());
+            }
+        }
+    }
+    let tools: Vec<Value> = tools
+        .into_iter()
+        .map(|mut tool| {
+            if let Some(object) = tool.as_object_mut() {
+                object.remove("__freeform");
+            }
+            tool
+        })
+        .collect();
+    if !tools.is_empty() {
+        out.insert("tools".into(), Value::Array(tools));
+    }
+
+    if let Some(effort) = effort_from_openai(request) {
+        out.insert("reasoning_effort".into(), json!(effort.openai_label()));
+    }
+    if let Some(choice) = request.get("tool_choice") {
+        match tool_choice_to_anthropic(choice)
+            .as_ref()
+            .and_then(|anthropic| tool_choice_to_openai(anthropic, true))
+        {
+            Some(converted) => {
+                out.insert("tool_choice".into(), converted);
+            }
+            None => note_once("tool_choice", &mut dropped),
+        }
+    }
+    if let Some(max) = request.get("max_output_tokens").and_then(Value::as_u64) {
+        out.insert("max_tokens".into(), json!(max));
+    }
+    for field in ["temperature", "top_p"] {
+        if let Some(value) = request.get(field) {
+            out.insert(field.into(), value.clone());
         }
     }
 
-    pub fn push(&mut self, chunk: &Value) -> Vec<u8> {
-        let anthropic = self.to_anthropic.push(chunk);
-        self.relay(&anthropic)
+    let stream = request
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    out.insert("stream".into(), json!(stream));
+    if stream {
+        out.insert("stream_options".into(), json!({"include_usage": true}));
     }
 
-    pub fn finish(&mut self) -> Vec<u8> {
-        let tail = self.to_anthropic.finish();
-        let mut out = self.relay(&tail);
-        out.extend(self.to_responses.finish());
-        out
+    for field in [
+        "store",
+        "previous_response_id",
+        "include",
+        "text",
+        "client_metadata",
+    ] {
+        if request.contains_key(field) {
+            note_once(field, &mut dropped);
+        }
     }
 
-    /// Feed Anthropic SSE bytes through the Responses encoder.
-    fn relay(&mut self, sse: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for line in sse.split(|byte| *byte == b'\n') {
-            let Some(payload) = line.strip_prefix(b"data:") else {
+    Ok(Translated {
+        body: serde_json::to_vec(&Value::Object(out)).unwrap_or_default(),
+        stream,
+        dropped,
+        custom_tools,
+    })
+}
+
+/// The single field a freeform tool's text is carried in once it has been
+/// projected onto a function schema. Named once so the wrap and the unwrap
+/// cannot drift apart.
+pub(crate) const CUSTOM_TOOL_FIELD: &str = "input";
+
+fn note_once(field: &str, dropped: &mut Vec<String>) {
+    if !dropped.iter().any(|seen| seen == field) {
+        dropped.push(field.to_string());
+    }
+}
+
+/// Responses tool declarations as chat-completions functions.
+///
+/// A freeform tool has no parameter schema, so it becomes a function with one
+/// string field and is flagged; the caller strips the flag and keeps the name.
+fn collect_chat_tools(tools: Option<&Value>, out: &mut Vec<Value>, dropped: &mut Vec<String>) {
+    let Some(groups) = tools.and_then(Value::as_array) else {
+        return;
+    };
+    for group in groups {
+        let candidates = match group.get("tools").and_then(Value::as_array) {
+            Some(nested) => nested.clone(),
+            None => vec![group.clone()],
+        };
+        for tool in candidates {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            let payload = payload.strip_prefix(b" ").unwrap_or(payload);
-            if payload.is_empty() {
-                continue;
+            let description = tool
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let freeform = tool.get("type").and_then(Value::as_str) == Some("custom");
+            if freeform && tool.get("format").is_some() {
+                dropped.push(format!("tools.{name}.format"));
             }
-            if let Ok(event) = serde_json::from_slice::<Value>(payload) {
-                out.extend(self.to_responses.push(&event));
-            }
+            let parameters = if freeform {
+                json!({
+                    "type": "object",
+                    "properties": {CUSTOM_TOOL_FIELD: {"type": "string", "description":
+                        "The tool input, exactly as this tool's description specifies."}},
+                    "required": [CUSTOM_TOOL_FIELD],
+                })
+            } else {
+                tool.get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}))
+            };
+            out.push(json!({
+                "type": "function",
+                "__freeform": freeform,
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": parameters,
+                }
+            }));
         }
-        out
     }
 }
 
@@ -797,7 +1010,7 @@ pub enum Encoder {
     ToResponses(Box<ResponsesEncoder>),
     ToAnthropic(Box<AnthropicEncoder>),
     ChatToAnthropic(Box<ChatEncoder>),
-    ChatToResponses(Box<ChatToResponses>),
+    ChatToResponses(Box<ResponsesEncoder>),
 }
 
 impl Encoder {
@@ -833,9 +1046,14 @@ impl Encoder {
                 Encoder::ChatToAnthropic(Box::new(ChatEncoder::new(model, format!("msg_{id}")))),
             ),
             // A Responses client reading a chat-completions upstream.
-            (Wire::OpenaiResponses, Wire::OpenaiChatCompletions) => Some(Encoder::ChatToResponses(
-                Box::new(ChatToResponses::new(model, id, created_at, custom_tools)),
-            )),
+            (Wire::OpenaiResponses, Wire::OpenaiChatCompletions) => {
+                Some(Encoder::ChatToResponses(Box::new(ResponsesEncoder::new(
+                    model,
+                    format!("resp_{id}"),
+                    created_at,
+                    custom_tools,
+                ))))
+            }
             _ => None,
         }
     }
@@ -845,7 +1063,7 @@ impl Encoder {
             Encoder::ToResponses(e) => e.push(event),
             Encoder::ToAnthropic(e) => e.push(event),
             Encoder::ChatToAnthropic(e) => e.push(event),
-            Encoder::ChatToResponses(e) => e.push(event),
+            Encoder::ChatToResponses(e) => e.push_chat(event),
         }
     }
 
@@ -1223,6 +1441,11 @@ pub struct ResponsesEncoder {
     stop_reason: Option<String>,
     started: bool,
     finished: bool,
+    /// Only the chat reader uses these: whitespace held back until real text
+    /// follows, and tool identity keyed by the chunk's index rather than its
+    /// id, because providers omit the id on later deltas.
+    pending_text: String,
+    chat_tools: std::collections::BTreeMap<u64, ToolIdentity>,
 }
 
 enum OpenItem {
@@ -1247,6 +1470,8 @@ impl ResponsesEncoder {
     pub fn new(model: &str, response_id: String, created_at: u64, custom_tools: &[String]) -> Self {
         Self {
             custom_tools: custom_tools.to_vec(),
+            pending_text: String::new(),
+            chat_tools: std::collections::BTreeMap::new(),
             response_id,
             model: model.to_string(),
             created_at,
@@ -1332,27 +1557,8 @@ impl ResponsesEncoder {
 
     fn open_block(&mut self, event: &Value) -> Vec<u8> {
         let block = event.get("content_block").cloned().unwrap_or_default();
-        let index = self.output_index;
         match block.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                let item_id = format!("msg_{}_{index}", self.response_id);
-                self.open = Some(OpenItem::Text {
-                    item_id: item_id.clone(),
-                    text: String::new(),
-                });
-                let mut out = self.frame(
-                    "response.output_item.added",
-                    json!({"output_index": index, "item": {
-                        "id": item_id, "type": "message", "status": "in_progress",
-                        "role": "assistant", "content": []}}),
-                );
-                out.extend(self.frame(
-                    "response.content_part.added",
-                    json!({"output_index": index, "item_id": item_id, "content_index": 0,
-                           "part": {"type": "output_text", "text": "", "annotations": []}}),
-                ));
-                out
-            }
+            Some("text") => self.open_text(),
             Some("tool_use") => {
                 let call_id = block
                     .get("id")
@@ -1364,35 +1570,236 @@ impl ResponsesEncoder {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let freeform = self.custom_tools.iter().any(|tool| *tool == name);
-                let item_id = if freeform {
-                    format!("ctc_{call_id}")
-                } else {
-                    format!("fc_{call_id}")
-                };
-                self.open = Some(OpenItem::Tool {
-                    item_id: item_id.clone(),
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    json: String::new(),
-                    freeform,
-                });
-                let item = if freeform {
-                    json!({"id": item_id, "type": "custom_tool_call", "status": "in_progress",
-                           "call_id": call_id, "name": name, "input": ""})
-                } else {
-                    json!({"id": item_id, "type": "function_call", "status": "in_progress",
-                           "call_id": call_id, "name": name, "arguments": ""})
-                };
-                self.frame(
-                    "response.output_item.added",
-                    json!({"output_index": index, "item": item}),
-                )
+                self.open_tool(&call_id, &name)
             }
             _ => {
                 self.open = Some(OpenItem::Ignored);
                 Vec::new()
             }
+        }
+    }
+
+    /// Open an assistant message item. The reader's vocabulary stops here --
+    /// everything below is the Responses shape, shared by both readers.
+    fn open_text(&mut self) -> Vec<u8> {
+        let index = self.output_index;
+        let item_id = format!("msg_{}_{index}", self.response_id);
+        self.open = Some(OpenItem::Text {
+            item_id: item_id.clone(),
+            text: String::new(),
+        });
+        let mut out = self.frame(
+            "response.output_item.added",
+            json!({"output_index": index, "item": {
+                "id": item_id, "type": "message", "status": "in_progress",
+                "role": "assistant", "content": []}}),
+        );
+        out.extend(self.frame(
+            "response.content_part.added",
+            json!({"output_index": index, "item_id": item_id, "content_index": 0,
+                   "part": {"type": "output_text", "text": "", "annotations": []}}),
+        ));
+        out
+    }
+
+    fn open_tool(&mut self, call_id: &str, name: &str) -> Vec<u8> {
+        let index = self.output_index;
+        {
+            let call_id = call_id.to_string();
+            let name = name.to_string();
+            let freeform = self.custom_tools.iter().any(|tool| *tool == name);
+            let item_id = if freeform {
+                format!("ctc_{call_id}")
+            } else {
+                format!("fc_{call_id}")
+            };
+            self.open = Some(OpenItem::Tool {
+                item_id: item_id.clone(),
+                call_id: call_id.clone(),
+                name: name.clone(),
+                json: String::new(),
+                freeform,
+            });
+            let item = if freeform {
+                json!({"id": item_id, "type": "custom_tool_call", "status": "in_progress",
+                           "call_id": call_id, "name": name, "input": ""})
+            } else {
+                json!({"id": item_id, "type": "function_call", "status": "in_progress",
+                           "call_id": call_id, "name": name, "arguments": ""})
+            };
+            self.frame(
+                "response.output_item.added",
+                json!({"output_index": index, "item": item}),
+            )
+        }
+    }
+
+    /// Feed one chat-completions chunk. The other reader for the same writer.
+    ///
+    /// Direct rather than routed through the Anthropic shape: the two OpenAI
+    /// formats agree about more than either agrees with Anthropic, and a middle
+    /// hop would drop whatever Anthropic has no word for while making this pair
+    /// answerable to a neighbouring adapter's edits.
+    pub fn push_chat(&mut self, chunk: &Value) -> Vec<u8> {
+        let mut out = self.start_chat();
+
+        if let Some(usage) = chunk.get("usage") {
+            self.absorb_chat_usage(usage);
+        }
+
+        let Some(choice) = chunk.pointer("/choices/0") else {
+            return out;
+        };
+
+        if let Some(delta) = choice.get("delta") {
+            if let Some(text) = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                out.extend(self.chat_text(text));
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    out.extend(self.chat_tool_call(call));
+                }
+            }
+        }
+
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            // Stated in Anthropic's vocabulary because `finish()` reads it
+            // there; the envelope turns it back into an OpenAI status.
+            self.stop_reason = Some(
+                match reason {
+                    "tool_calls" => "tool_use",
+                    "length" => "max_tokens",
+                    _ => "end_turn",
+                }
+                .to_string(),
+            );
+        }
+        out
+    }
+
+    fn start_chat(&mut self) -> Vec<u8> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        let created = self.envelope("in_progress");
+        let mut out = self.frame("response.created", json!({"response": created.clone()}));
+        out.extend(self.frame("response.in_progress", json!({"response": created})));
+        out
+    }
+
+    fn chat_text(&mut self, text: &str) -> Vec<u8> {
+        // A whitespace-only delta before any real text is not a message yet:
+        // some providers emit a bare newline between reasoning and tool calls,
+        // and opening an item for it renders an empty one.
+        if !matches!(self.open, Some(OpenItem::Text { .. })) && text.trim().is_empty() {
+            self.pending_text.push_str(text);
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if !matches!(self.open, Some(OpenItem::Text { .. })) {
+            out.extend(self.close_block());
+            out.extend(self.open_text());
+        }
+        let held = std::mem::take(&mut self.pending_text);
+        let body = if held.is_empty() {
+            text.to_string()
+        } else {
+            format!("{held}{text}")
+        };
+        let index = self.output_index;
+        if let Some(OpenItem::Text { item_id, text: acc }) = self.open.as_mut() {
+            acc.push_str(&body);
+            let item_id = item_id.clone();
+            out.extend(self.frame(
+                "response.output_text.delta",
+                json!({"output_index": index, "item_id": item_id,
+                       "content_index": 0, "delta": body}),
+            ));
+        }
+        out
+    }
+
+    fn chat_tool_call(&mut self, call: &Value) -> Vec<u8> {
+        let slot = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let entry = self.chat_tools.entry(slot).or_insert_with(|| ToolIdentity {
+            id: String::new(),
+            name: String::new(),
+            held: String::new(),
+        });
+        if entry.id.is_empty() {
+            if let Some(id) = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                entry.id = id.to_string();
+            }
+        }
+        if entry.name.is_empty() {
+            if let Some(name) = call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+            {
+                entry.name = name.to_string();
+            }
+        }
+        let arguments = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        // No name, no usable call: an item naming nothing leaves the client
+        // waiting for a result for a tool it was never told about.
+        if entry.name.is_empty() {
+            entry.held.push_str(arguments);
+            return Vec::new();
+        }
+        let name = entry.name.clone();
+        let id = if entry.id.is_empty() {
+            format!("call_{}_{slot}", self.response_id)
+        } else {
+            entry.id.clone()
+        };
+        let held = std::mem::take(&mut entry.held);
+
+        let mut out = Vec::new();
+        let already_open = matches!(
+            self.open.as_ref(),
+            Some(OpenItem::Tool { call_id, .. }) if *call_id == id
+        );
+        if !already_open {
+            out.extend(self.close_block());
+            out.extend(self.open_tool(&id, &name));
+        }
+        if let Some(OpenItem::Tool { json: buffer, .. }) = self.open.as_mut() {
+            buffer.push_str(&held);
+            buffer.push_str(arguments);
+        }
+        out
+    }
+
+    /// chat-completions reports prompt tokens inclusive of the cached ones.
+    fn absorb_chat_usage(&mut self, usage: &Value) {
+        let n = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let cached = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let prompt = n("prompt_tokens");
+        let completion = n("completion_tokens");
+        if prompt > 0 || completion > 0 {
+            self.usage = json!({
+                "input_tokens": prompt,
+                "input_tokens_details": {"cached_tokens": cached},
+                "output_tokens": completion,
+                "total_tokens": prompt + completion,
+            });
         }
     }
 
@@ -1520,6 +1927,15 @@ impl ResponsesEncoder {
             return Vec::new();
         }
         self.finished = true;
+
+        // The Anthropic reader closes an item on `content_block_stop`; the chat
+        // reader has no such event, so a tool call's buffered arguments would
+        // still be held here. A no-op when nothing is open.
+        let mut out = self.close_block();
+        // Whitespace that never became text is dropped rather than opening an
+        // item of its own.
+        self.pending_text.clear();
+
         // Anthropic's `max_tokens` stop is the Responses `incomplete` status;
         // everything else that reached a stop reason completed.
         let status = match self.stop_reason.as_deref() {
@@ -1532,7 +1948,7 @@ impl ResponsesEncoder {
         } else {
             "response.completed"
         };
-        let mut out = self.frame(kind, json!({"response": response}));
+        out.extend(self.frame(kind, json!({"response": response})));
         out.extend_from_slice(b"data: [DONE]\n\n");
         out
     }
@@ -2428,14 +2844,14 @@ mod tests {
     /// The response half, composed the same way.
     #[test]
     fn a_chat_completions_stream_comes_back_as_responses_events() {
-        let mut enc = ChatToResponses::new("glm-5.3", "x".into(), 0, &[]);
+        let mut enc = ResponsesEncoder::new("glm-5.3", "resp_x".into(), 0, &[]);
         let mut out = Vec::new();
         for raw in [
             r#"{"choices":[{"delta":{"content":"Hello"}}]}"#,
             r#"{"choices":[{"finish_reason":"stop","delta":{}}]}"#,
             r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
         ] {
-            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+            out.extend(enc.push_chat(&serde_json::from_str::<Value>(raw).unwrap()));
         }
         out.extend(enc.finish());
         let sse = String::from_utf8(out).unwrap();
@@ -2453,15 +2869,15 @@ mod tests {
 
     /// A tool call has to survive both hops and land as a function_call.
     #[test]
-    fn a_tool_call_survives_the_composed_response_path() {
-        let mut enc = ChatToResponses::new("glm-5.3", "x".into(), 0, &[]);
+    fn a_tool_call_survives_the_chat_to_responses_path() {
+        let mut enc = ResponsesEncoder::new("glm-5.3", "resp_x".into(), 0, &[]);
         let mut out = Vec::new();
         for raw in [
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"exec_command","arguments":"{\"cmd\":"}}]}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]}}]}"#,
             r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
         ] {
-            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+            out.extend(enc.push_chat(&serde_json::from_str::<Value>(raw).unwrap()));
         }
         out.extend(enc.finish());
         let sse = String::from_utf8(out).unwrap();

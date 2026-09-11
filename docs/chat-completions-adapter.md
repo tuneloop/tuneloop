@@ -185,30 +185,42 @@ front-end feeding the same emission state machine. `AnthropicBlock` gains a
 LiteLLM's Responses → chat-completions → Anthropic hub and take direct pairwise
 adapters, accepting a per-pair cost to avoid a lossy middle hop.
 
-That held at three wires: the adapter above was one new pair, not three.
+That still holds, and it is now a standing rule rather than a threshold:
+**adapters are written directly, not composed.** A fourth pair —
+`(OpenaiResponses, OpenaiChatCompletions)` — was briefly built by running the
+two neighbouring converters back to back, and that was reverted. The reasons are
+worth keeping, because composing is the tempting option every time:
 
-**The fourth pair reached the threshold, and it was composed rather than
-written.** opencode speaks Responses, and the eleven chat-completions-only
-models were unreachable from it — `(OpenaiResponses, OpenaiChatCompletions)` had
-no adapter, so those requests fell through to the wire's default provider and
-reached an upstream that had never heard of them. Rather than hand-write a third
-path between two OpenAI shapes, `responses_to_chat_completions` runs the two
-existing converters back to back, and `ChatToResponses` does the same for the
-stream: chat chunks become Anthropic events, which the Responses encoder already
-knows how to write.
+- **A middle hop loses what the middle cannot say.** Routing Responses through
+  Anthropic to reach chat-completions drops anything Anthropic has no word for,
+  even where both ends could carry it. The two OpenAI formats agree about more
+  with each other than either does with Anthropic; going via Anthropic discards
+  that agreement on purpose.
+- **It makes a pair answerable to its neighbours.** A change to the
+  Anthropic → chat-completions converter would silently alter Responses →
+  chat-completions, in ways no test of either names.
+- **The cost it saves is smaller than it looks.** The writer is the expensive
+  half, and a writer is already shared: `ResponsesEncoder` now has two readers —
+  one for Anthropic events, one for chat-completions chunks — sharing the item
+  ids, sequence numbering and envelope. What a direct adapter actually adds is
+  the reading, which is the part that has to be specific anyway.
 
-Both halves are separately tested, which is the argument for the arrangement.
-The cost is the middle hop, and it is worth naming rather than hiding: anything
-Anthropic cannot express is lost even though both ends could carry it. Effort
-survives (`reasoning.effort` → `output_config.effort` → `reasoning_effort`), as
-do tools and tool choice; reasoning *content* does not, because the
-Anthropic → Responses encoder already drops thinking blocks. There is also a
-serialise-and-reparse between the halves, which is real work on a streaming path
-and buys not maintaining a fourth state machine.
+So the shape to copy is "new reader, shared writer", not "new pipeline". That is
+how `ChatEncoder` and `ResponsesEncoder` are both arranged, and it keeps every
+pair's behaviour written down in one place.
 
-So the rule that emerged: write an adapter when a pair reaches a format nothing
-else does; compose when both halves already exist. A fifth wire (Gemini) is
-still the point to re-open the decision properly rather than absorb it again.
+Four pairs exist now:
+
+| From | To | Reader | Writer |
+| --- | --- | --- | --- |
+| `openai_responses` | `anthropic_messages` | Responses items | Anthropic body |
+| `anthropic_messages` | `openai_responses` | Anthropic SSE | `ResponsesEncoder` |
+| `anthropic_messages` | `openai_chat_completions` | Anthropic SSE → `ChatEncoder` | Anthropic SSE |
+| `openai_responses` | `openai_chat_completions` | chat chunks → `push_chat` | `ResponsesEncoder` |
+
+A fifth wire (Gemini) is the point to re-open the question properly — twelve
+directions is a different argument from six — but the answer for now is to write
+each one.
 
 ---
 
