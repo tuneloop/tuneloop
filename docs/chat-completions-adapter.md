@@ -68,8 +68,20 @@ Mechanical, with one exception (§5).
 | `tool_result` block | a separate `{role: "tool", tool_call_id, content}` message |
 | `thinking` block | `reasoning_content` — see §5, this is not optional |
 | `tools` | `{type: "function", function: {name, description, parameters}}` |
-| `thinking: {budget_tokens}` | `reasoning_effort` (LiteLLM's mapping) |
+| `output_config.effort`, `thinking.type` | `reasoning_effort` — see below |
+| `tool_choice` | `auto` / `required` / `{type:"function",function:{name}}` |
 | `cache_control` | dropped, recorded in `Translated.dropped` |
+
+**Effort and tool choice are carried, not dropped**, and that applies to all
+three converters rather than this one. Claude Code sends
+`{"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"}}` on every
+turn; Codex says the same thing as `reasoning.effort`. Dropping either is not
+the conservative choice it looks like — the upstream answers at its own default,
+which is a different request than the client made, and nothing records that it
+happened. `tool_choice` is worse: dropping it turns a *forced* call into an
+optional one. One internal ladder normalises the three vocabularies; they are
+not congruent (OpenAI has no `max`, Anthropic has no `minimal` and says "none"
+with `thinking: {type: "disabled"}`), so the conversions clamp explicitly.
 
 `role: "tool"` content is text-only, so an image inside a `tool_result` has to
 be hoisted into a trailing user message or it is silently lost. The Go router

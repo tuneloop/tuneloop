@@ -190,6 +190,78 @@ impl Effort {
     }
 }
 
+/// Anthropic caches only what a request marks, at no more than four points.
+const ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
+
+/// Mark a converted Anthropic request for prompt caching.
+///
+/// This exists because the omission is invisible. A Responses client has no
+/// `cache_control` to carry -- OpenAI caches automatically and offers no
+/// breakpoints -- so a faithfully converted body arrives at Anthropic marked
+/// nowhere, and Anthropic caches nothing it was not asked to. Nothing errors.
+/// Every turn simply pays full input price, and the capture records that
+/// larger number as though it were the only one available. On this repo's own
+/// traffic the native path reads roughly thirty cached tokens for every one it
+/// writes, so the loss is most of the input bill rather than a rounding error.
+///
+/// Two breakpoints, on the two prefixes a coding agent actually reuses: the end
+/// of the system prompt, which is stable for a session, and the end of the
+/// conversation so far, which is the prefix the *next* turn will replay.
+/// Client-set breakpoints are counted first and never rewritten -- only spare
+/// capacity is used, because exceeding four is a 400 rather than a degradation.
+fn mark_anthropic_cache_points(out: &mut Map<String, Value>) {
+    let mut spare = ANTHROPIC_CACHE_BREAKPOINTS.saturating_sub(anthropic_breakpoints(out));
+    if spare == 0 {
+        return;
+    }
+
+    if let Some(Value::Array(blocks)) = out.get_mut("system") {
+        if let Some(last) = blocks.last_mut().and_then(Value::as_object_mut) {
+            if !last.contains_key("cache_control") {
+                last.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                spare -= 1;
+            }
+        }
+    }
+    if spare == 0 {
+        return;
+    }
+    if let Some(Value::Array(messages)) = out.get_mut("messages") {
+        if let Some(Value::Array(blocks)) = messages
+            .last_mut()
+            .and_then(|message| message.get_mut("content"))
+        {
+            if let Some(last) = blocks.last_mut().and_then(Value::as_object_mut) {
+                if !last.contains_key("cache_control") {
+                    last.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                }
+            }
+        }
+    }
+}
+
+/// Breakpoints already present, wherever Anthropic accepts one.
+fn anthropic_breakpoints(out: &Map<String, Value>) -> usize {
+    let marked = |blocks: &Value| {
+        blocks.as_array().map_or(0, |blocks| {
+            blocks
+                .iter()
+                .filter(|block| block.get("cache_control").is_some())
+                .count()
+        })
+    };
+    let mut total = out.get("system").map_or(0, marked);
+    for message in out
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        total += message.get("content").map_or(0, marked);
+    }
+    total
+}
+
 /// Anthropic's tool choice in OpenAI's vocabulary.
 ///
 /// The two agree on the idea and disagree on every spelling: `any` means
@@ -399,6 +471,8 @@ pub fn responses_to_anthropic(
             out.insert("tool_choice".into(), converted);
         }
     }
+
+    mark_anthropic_cache_points(&mut out);
 
     for field in [
         "store",
@@ -699,6 +773,10 @@ enum ChatBlock {
 struct ToolIdentity {
     id: String,
     name: String,
+    /// Argument fragments that arrived before the name did. A block cannot be
+    /// opened without a name, so these are held rather than emitted into
+    /// nothing, and flushed when the name turns up.
+    held: String,
 }
 
 impl ChatEncoder {
@@ -780,13 +858,15 @@ impl ChatEncoder {
         // a block of its own.
         self.pending_ws.clear();
 
-        let stop = self.stop_reason.clone().unwrap_or_else(|| {
-            if self.saw_tool_call {
-                "tool_use".to_string()
-            } else {
-                "end_turn".to_string()
-            }
-        });
+        // A model can report `tool_calls` and produce nothing usable -- no call
+        // at all, or only nameless ones. Repeating that claim would tell the
+        // client to wait for a tool result that is never coming, so the reason
+        // is demoted to what actually happened.
+        let stop = match self.stop_reason.as_deref() {
+            Some("tool_use") | None if !self.saw_tool_call => "end_turn".to_string(),
+            Some(reason) => reason.to_string(),
+            None => "tool_use".to_string(),
+        };
         out.extend(sse(
             "message_delta",
             json!({"type": "message_delta",
@@ -882,6 +962,7 @@ impl ChatEncoder {
         let entry = self.tools.entry(slot).or_insert_with(|| ToolIdentity {
             id: String::new(),
             name: String::new(),
+            held: String::new(),
         });
         if entry.id.is_empty() {
             if let Some(id) = call
@@ -901,12 +982,28 @@ impl ChatEncoder {
                 entry.name = name.to_string();
             }
         }
+        let arguments = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        // Without a name the call cannot be acted on: a `tool_use` block naming
+        // nothing leaves the client waiting for a result for a tool it was
+        // never told about, which hangs the turn rather than failing it. Hold
+        // the fragments in case the name is simply late; drop them at the end
+        // if it never comes.
+        if entry.name.is_empty() {
+            entry.held.push_str(arguments);
+            return Vec::new();
+        }
+
         let name = entry.name.clone();
         let id = if entry.id.is_empty() {
             format!("toolu_{}_{slot}", self.message_id)
         } else {
             entry.id.clone()
         };
+        let held = std::mem::take(&mut entry.held);
 
         let mut out = Vec::new();
         if self.open != Some(ChatBlock::Tool(slot)) {
@@ -919,15 +1016,12 @@ impl ChatEncoder {
                        "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
             ));
         }
-        if let Some(args) = call
-            .pointer("/function/arguments")
-            .and_then(Value::as_str)
-            .filter(|args| !args.is_empty())
-        {
+        let partial = format!("{held}{arguments}");
+        if !partial.is_empty() {
             out.extend(sse(
                 "content_block_delta",
                 json!({"type": "content_block_delta", "index": self.index,
-                       "delta": {"type": "input_json_delta", "partial_json": args}}),
+                       "delta": {"type": "input_json_delta", "partial_json": partial}}),
             ));
         }
         out
@@ -1935,6 +2029,67 @@ mod tests {
         assert!(dropped.iter().any(|d| d == "cache_control"), "{dropped:?}");
     }
 
+    // ---- prompt caching on a converted Anthropic request ----
+
+    const CODEX_TURN: &str = r#"{"instructions":"be brief","input":[
+        {"role":"user","content":[{"type":"input_text","text":"hello"}]},
+        {"role":"assistant","content":[{"type":"output_text","text":"hi"}]},
+        {"role":"user","content":[{"type":"input_text","text":"again"}]}]}"#;
+
+    fn breakpoints(value: &Value) -> usize {
+        let in_blocks = |blocks: Option<&Vec<Value>>| {
+            blocks.map_or(0, |b| {
+                b.iter()
+                    .filter(|x| x.get("cache_control").is_some())
+                    .count()
+            })
+        };
+        let mut total = in_blocks(value.get("system").and_then(Value::as_array));
+        for message in value["messages"].as_array().into_iter().flatten() {
+            total += in_blocks(message.get("content").and_then(Value::as_array));
+        }
+        total
+    }
+
+    /// Anthropic caches nothing unless the request says where to, and a
+    /// Responses client has no breakpoints to carry -- OpenAI caches on its
+    /// own. Convert naively and every turn pays full input price, with nothing
+    /// erroring and the capture faithfully recording the larger bill.
+    #[test]
+    fn a_converted_request_asks_anthropic_to_cache() {
+        let out = responses_to_anthropic(CODEX_TURN.as_bytes(), "claude-opus-5").unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+
+        assert_eq!(
+            value["system"][0]["cache_control"]["type"], "ephemeral",
+            "the system prompt is the prefix every turn reuses: {value}"
+        );
+        let last = value["messages"].as_array().unwrap().last().unwrap();
+        let block = last["content"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            block["cache_control"]["type"], "ephemeral",
+            "and the conversation so far is what the *next* turn reuses: {value}"
+        );
+    }
+
+    /// Anthropic allows four. Going over is a 400, so spare capacity is what
+    /// gets used -- client breakpoints are counted first and never rewritten.
+    #[test]
+    fn injected_breakpoints_stay_within_anthropics_capacity() {
+        let out = responses_to_anthropic(CODEX_TURN.as_bytes(), "claude-opus-5").unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        assert!(breakpoints(&value) <= 4, "{}", breakpoints(&value));
+        assert_eq!(breakpoints(&value), 2, "one on system, one on the tail");
+    }
+
+    /// A turn with nothing to cache must not grow a breakpoint out of nothing.
+    #[test]
+    fn an_empty_conversation_gets_no_breakpoints() {
+        let out = responses_to_anthropic(br#"{"input":[]}"#, "claude-opus-5").unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(breakpoints(&value), 0, "{value}");
+    }
+
     // ---- reasoning effort, carried rather than dropped ----
 
     /// What Claude Code actually sends, from a real capture:
@@ -2219,6 +2374,62 @@ mod tests {
         ] {
             assert!(sse.contains(expected), "missing {expected}: {sse}");
         }
+    }
+
+    // ---- degenerate tool calls ----
+
+    /// A call with no name is unusable: Claude Code would be handed a
+    /// `tool_use` block naming nothing, and then wait for a result for a tool
+    /// that was never identified. The turn hangs rather than erroring.
+    #[test]
+    fn a_nameless_tool_call_is_dropped_rather_than_emitted_unusable() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
+        ]);
+        assert!(!sse.contains(r#""type":"tool_use""#), "{sse}");
+        assert!(
+            sse.contains(r#""stop_reason":"end_turn""#),
+            "a turn with no usable call must not claim it stopped for a tool: {sse}"
+        );
+    }
+
+    #[test]
+    fn a_named_call_survives_alongside_a_nameless_one() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"Bash","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
+        ]);
+        assert_eq!(sse.matches(r#""type":"tool_use""#).count(), 1, "{sse}");
+        assert!(sse.contains(r#""name":"Bash""#), "{sse}");
+        assert!(sse.contains(r#""stop_reason":"tool_use""#), "{sse}");
+    }
+
+    /// Some models answer in prose and still report `tool_calls`.
+    #[test]
+    fn a_tool_calls_finish_with_no_calls_at_all_is_demoted() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"content":"here you go"}}]}"#,
+            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
+        ]);
+        assert!(sse.contains(r#""stop_reason":"end_turn""#), "{sse}");
+    }
+
+    /// The name can arrive on a later delta than the first arguments, so the
+    /// early fragments have to be held rather than emitted into no block.
+    #[test]
+    fn arguments_arriving_before_the_name_are_not_lost() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"Bash","arguments":"1}"}}]}}]}"#,
+        ]);
+        assert!(sse.contains(r#""name":"Bash""#), "{sse}");
+        assert!(
+            sse.contains(r#"{\"a\":"#),
+            "held fragments must be flushed: {sse}"
+        );
+        assert!(sse.contains("1}"), "{sse}");
     }
 
     // ---- the response direction ----
