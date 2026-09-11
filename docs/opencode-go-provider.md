@@ -232,15 +232,22 @@ off the docs, and it lands as two providers:
 | Wire | Count | Models |
 | --- | --- | --- |
 | `anthropic_messages` | 13 | DeepSeek x4, `kimi-k3`, MiniMax x3, Qwen x5 |
-| `openai_responses` | 2 | `gpt-5.6-luna`, `grok-4.6` — through the M2b adapter |
+| `openai_responses` | 4 | `gpt-5.6-luna`, `grok-4.6`, Muse Spark x2 — through the M2b adapter |
 | `openai_chat_completions` | 11 | GLM x4, `kimi-k2.7-code`, `kimi-k2.6`, MiMo x2, `hy3`, `hy4-preview`, `longcat-2.0` — through the adapter in [chat-completions-adapter.md](chat-completions-adapter.md) |
-| *(unreachable)* | 2 | Muse Spark x2 |
+
+All 28 are reachable.
 
 `grok-4.6` is the only model OpenCode gates by format explicitly, and it is
 gated to `openai` alone: it refuses `anthropic` *and* `oa-compat` by name, which
 is how it ended up misfiled under chat-completions until a real session said
-otherwise. Muse Spark is the opposite — it passes the format check on all three
-endpoints and 500s on each, so no wire reaches it.
+otherwise.
+
+**Passing the format check does not mean a model is served there**, and that
+cost a wrong call. Muse Spark accepts a request on all three endpoints and 500s
+on two of them, which read as "no wire reaches it" — so it was briefly dropped
+as broken upstream. It is not broken: the docs' `AI SDK Package` column said
+`@ai-sdk/openai` all along, and it answers on `/v1/responses`. The column is the
+authority on where a model lives; a probe only tells you where it is *refused*.
 
 The chat-completions eleven were unreachable until the adapter in
 [chat-completions-adapter.md](chat-completions-adapter.md) existed, since
