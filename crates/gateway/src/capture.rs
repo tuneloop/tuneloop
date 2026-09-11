@@ -48,6 +48,10 @@ pub struct InFlight {
     pub path: String,
     pub unmatched_route: bool,
     pub provider_id: String,
+    /// Tools the client declared freeform, carried from the request conversion
+    /// to the response one. An Anthropic `tool_use` does not say which kind it
+    /// answers and the two are different item types going back.
+    pub custom_tools: Vec<String>,
     pub upstream_wire: String,
     /// The provider charges a flat subscription, so a priced turn is plan
     /// consumption rather than money owed. See `config::Billing`.
@@ -129,6 +133,7 @@ impl InFlight {
             path: path.to_string(),
             unmatched_route: false,
             provider_id: String::new(),
+            custom_tools: Vec::new(),
             upstream_wire: String::new(),
             subscription: false,
             transport: String::new(),

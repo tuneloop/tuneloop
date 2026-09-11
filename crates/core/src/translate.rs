@@ -115,6 +115,11 @@ pub struct Translated {
     /// Things the upstream will not be told about, named so a capability going
     /// missing shows up in a query rather than nowhere.
     pub dropped: Vec<String>,
+    /// Tools the request declared as freeform rather than as functions. The
+    /// response side needs this: an Anthropic `tool_use` carries no trace of
+    /// which kind it answers, and returning the wrong one hands the client a
+    /// freeform string where it declared parameters.
+    pub custom_tools: Vec<String>,
 }
 
 /// The reasoning intent a request carries, normalised across vocabularies.
@@ -361,6 +366,7 @@ pub fn responses_to_anthropic(
     let mut system: Vec<Value> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
     let mut tools: Vec<Value> = Vec::new();
+    let mut custom_tools: Vec<String> = Vec::new();
 
     // `instructions` is the shape's dedicated system field. Codex sends none
     // and uses developer-role items instead, so both feed the same place.
@@ -380,7 +386,12 @@ pub fn responses_to_anthropic(
     // item. Reading only the second is how every Codex turn reached the
     // upstream with no tools, while the check script -- whose fixture used that
     // shape -- stayed green.
-    collect_tools(request.get("tools"), &mut tools, &mut dropped);
+    collect_tools(
+        request.get("tools"),
+        &mut tools,
+        &mut dropped,
+        &mut custom_tools,
+    );
 
     let mut pending: Vec<Value> = Vec::new();
     let mut pending_role = "user";
@@ -394,7 +405,12 @@ pub fn responses_to_anthropic(
 
         match kind {
             "additional_tools" => {
-                collect_tools(item.get("tools"), &mut tools, &mut dropped);
+                collect_tools(
+                    item.get("tools"),
+                    &mut tools,
+                    &mut dropped,
+                    &mut custom_tools,
+                );
             }
             // Reasoning we did not write. See the module docs.
             "reasoning" => {
@@ -499,6 +515,7 @@ pub fn responses_to_anthropic(
         body: serde_json::to_vec(&Value::Object(out)).unwrap_or_default(),
         stream,
         dropped,
+        custom_tools,
     })
 }
 
@@ -608,7 +625,12 @@ fn image_block(block: &Value) -> Option<Value> {
 }
 
 /// Flatten Codex's grouped tool declarations into Anthropic's flat array.
-fn collect_tools(tools: Option<&Value>, out: &mut Vec<Value>, dropped: &mut Vec<String>) {
+fn collect_tools(
+    tools: Option<&Value>,
+    out: &mut Vec<Value>,
+    dropped: &mut Vec<String>,
+    custom: &mut Vec<String>,
+) {
     let Some(groups) = tools.and_then(Value::as_array) else {
         return;
     };
@@ -616,14 +638,14 @@ fn collect_tools(tools: Option<&Value>, out: &mut Vec<Value>, dropped: &mut Vec<
         match group.get("tools").and_then(Value::as_array) {
             Some(nested) => {
                 for tool in nested {
-                    if let Some(converted) = convert_tool(tool, dropped) {
+                    if let Some(converted) = convert_tool(tool, dropped, custom) {
                         out.push(converted);
                     }
                 }
             }
             // A group naming no nested tools is itself the tool.
             None => {
-                if let Some(converted) = convert_tool(group, dropped) {
+                if let Some(converted) = convert_tool(group, dropped, custom) {
                     out.push(converted);
                 }
             }
@@ -631,7 +653,11 @@ fn collect_tools(tools: Option<&Value>, out: &mut Vec<Value>, dropped: &mut Vec<
     }
 }
 
-fn convert_tool(tool: &Value, dropped: &mut Vec<String>) -> Option<Value> {
+fn convert_tool(
+    tool: &Value,
+    dropped: &mut Vec<String>,
+    custom: &mut Vec<String>,
+) -> Option<Value> {
     let name = tool.get("name").and_then(Value::as_str)?;
     let description = tool
         .get("description")
@@ -643,6 +669,7 @@ fn convert_tool(tool: &Value, dropped: &mut Vec<String>) -> Option<Value> {
         // express. The grammar is what is lost; the description, which carries
         // every nested tool's documentation, is not.
         Some("custom") => {
+            custom.push(name.to_string());
             if tool.get("format").is_some() {
                 dropped.push(format!("tools.{name}.format"));
             }
@@ -688,6 +715,7 @@ impl Encoder {
         model: &str,
         id: String,
         created_at: u64,
+        custom_tools: &[String],
     ) -> Option<Self> {
         match (conversion.from, conversion.to) {
             // A Responses client reading an Anthropic upstream.
@@ -696,6 +724,7 @@ impl Encoder {
                     model,
                     format!("resp_{id}"),
                     created_at,
+                    custom_tools,
                 ))))
             }
             // An Anthropic client reading a Responses upstream.
@@ -1077,6 +1106,10 @@ impl ChatEncoder {
 ///   blocks would need wrapping so Codex can replay them — see the notes on
 ///   `encrypted_content` in `docs/litellm-notes.md`.
 pub struct ResponsesEncoder {
+    /// Tools the request declared freeform. An Anthropic `tool_use` does not
+    /// say which kind it answers, and the two are different item types on the
+    /// way back, so the request has to tell us.
+    custom_tools: Vec<String>,
     response_id: String,
     model: String,
     created_at: u64,
@@ -1099,14 +1132,18 @@ enum OpenItem {
         call_id: String,
         name: String,
         json: String,
+        /// Declared freeform, so it goes back as a `custom_tool_call` with its
+        /// one-field wrapper unwrapped rather than as JSON arguments.
+        freeform: bool,
     },
     /// A block shape we do not emit — thinking, or anything added later.
     Ignored,
 }
 
 impl ResponsesEncoder {
-    pub fn new(model: &str, response_id: String, created_at: u64) -> Self {
+    pub fn new(model: &str, response_id: String, created_at: u64, custom_tools: &[String]) -> Self {
         Self {
+            custom_tools: custom_tools.to_vec(),
             response_id,
             model: model.to_string(),
             created_at,
@@ -1224,18 +1261,29 @@ impl ResponsesEncoder {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let item_id = format!("ctc_{call_id}");
+                let freeform = self.custom_tools.iter().any(|tool| *tool == name);
+                let item_id = if freeform {
+                    format!("ctc_{call_id}")
+                } else {
+                    format!("fc_{call_id}")
+                };
                 self.open = Some(OpenItem::Tool {
                     item_id: item_id.clone(),
                     call_id: call_id.clone(),
                     name: name.clone(),
                     json: String::new(),
+                    freeform,
                 });
+                let item = if freeform {
+                    json!({"id": item_id, "type": "custom_tool_call", "status": "in_progress",
+                           "call_id": call_id, "name": name, "input": ""})
+                } else {
+                    json!({"id": item_id, "type": "function_call", "status": "in_progress",
+                           "call_id": call_id, "name": name, "arguments": ""})
+                };
                 self.frame(
                     "response.output_item.added",
-                    json!({"output_index": index, "item": {
-                        "id": item_id, "type": "custom_tool_call", "status": "in_progress",
-                        "call_id": call_id, "name": name, "input": ""}}),
+                    json!({"output_index": index, "item": item}),
                 )
             }
             _ => {
@@ -1307,7 +1355,32 @@ impl ResponsesEncoder {
                 call_id,
                 name,
                 json: buffer,
+                freeform,
             } => {
+                if !freeform {
+                    // A function tool's arguments are a JSON string and travel
+                    // as one. Unwrapping anything here is what handed the
+                    // client a freeform string where it declared parameters.
+                    let arguments = buffer;
+                    let mut out = self.frame(
+                        "response.function_call_arguments.delta",
+                        json!({"output_index": index, "item_id": item_id,
+                               "delta": arguments}),
+                    );
+                    out.extend(self.frame(
+                        "response.function_call_arguments.done",
+                        json!({"output_index": index, "item_id": item_id,
+                               "arguments": arguments}),
+                    ));
+                    out.extend(self.frame(
+                        "response.output_item.done",
+                        json!({"output_index": index, "item": {
+                            "id": item_id, "type": "function_call", "status": "completed",
+                            "call_id": call_id, "name": name, "arguments": arguments}}),
+                    ));
+                    return out;
+                }
+
                 // Unwrap the one-field object the request-side conversion
                 // declared. A model that ignored the schema still gets its
                 // output through, as the raw JSON, rather than an empty call.
@@ -1881,7 +1954,7 @@ mod tests {
     #[test]
     fn the_encoder_is_chosen_by_the_pair_not_the_target() {
         let enc =
-            |from, to| Encoder::for_conversion(Translation::new(from, to), "m", "x".into(), 0);
+            |from, to| Encoder::for_conversion(Translation::new(from, to), "m", "x".into(), 0, &[]);
 
         assert!(matches!(
             enc(Wire::OpenaiResponses, Wire::AnthropicMessages),
@@ -2145,6 +2218,78 @@ mod tests {
             .collect();
         assert!(names.contains(&"top"), "{names:?}");
         assert!(names.contains(&"nested"), "{names:?}");
+    }
+
+    // ---- function vs custom tool calls on the way back ----
+
+    fn responses_sse(custom: &[String], events: &[&str]) -> String {
+        let mut enc = ResponsesEncoder::new("claude-sonnet-5", "resp_x".into(), 0, custom);
+        let mut out = Vec::new();
+        for raw in events {
+            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    const TOOL_CALL: [&str; 3] = [
+        r#"{"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":"toolu_1","name":"exec_command","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":0,
+            "delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls\"}"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+    ];
+
+    /// Codex declares `exec_command` as an ordinary function tool, so the call
+    /// has to come back as a `function_call` carrying `arguments`. Returning a
+    /// `custom_tool_call` hands it a freeform string where it expects declared
+    /// parameters -- which it reports as a call with the wrong parameter name.
+    #[test]
+    fn a_function_tool_comes_back_as_a_function_call() {
+        let sse = responses_sse(&[], &TOOL_CALL);
+        assert!(sse.contains(r#""type":"function_call""#), "{sse}");
+        assert!(
+            sse.contains("response.function_call_arguments.done"),
+            "{sse}"
+        );
+        assert!(
+            sse.contains(r#"{\"cmd\":\"ls\"}"#),
+            "arguments ride as the JSON string, unwrapped by nobody: {sse}"
+        );
+        assert!(!sse.contains("custom_tool_call"), "{sse}");
+    }
+
+    /// A tool the request declared custom keeps the freeform shape, and the
+    /// one-field wrapper the request-side conversion put around it is unwrapped
+    /// again here.
+    #[test]
+    fn a_declared_custom_tool_still_comes_back_as_one() {
+        let custom = vec!["exec".to_string()];
+        let sse = responses_sse(
+            &custom,
+            &[
+                r#"{"type":"content_block_start","index":0,
+                    "content_block":{"type":"tool_use","id":"toolu_1","name":"exec","input":{}}}"#,
+                r#"{"type":"content_block_delta","index":0,
+                    "delta":{"type":"input_json_delta","partial_json":"{\"code\":\"await tools.x()\"}"}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+            ],
+        );
+        assert!(sse.contains("custom_tool_call"), "{sse}");
+        assert!(sse.contains("await tools.x()"), "{sse}");
+        assert!(!sse.contains(r#""type":"function_call""#), "{sse}");
+    }
+
+    /// The request side is what knows which tools were custom, so it has to say.
+    #[test]
+    fn the_request_conversion_reports_which_tools_were_custom() {
+        let out = responses_to_anthropic(
+            br#"{"input":[],"tools":[
+                {"name":"plain","type":"function","parameters":{"type":"object"}},
+                {"name":"freeform","type":"custom","description":"d"}]}"#,
+            "claude-sonnet-5",
+        )
+        .unwrap();
+        assert_eq!(out.custom_tools, vec!["freeform".to_string()]);
     }
 
     // ---- reasoning effort, carried rather than dropped ----
@@ -2491,8 +2636,13 @@ mod tests {
 
     // ---- the response direction ----
 
+    /// `exec` is declared freeform, which is what Codex's custom tool is called
+    /// in these fixtures. A tool not named here is an ordinary function and
+    /// comes back as a `function_call`.
     fn encode(events: &[&str]) -> String {
-        let mut enc = ResponsesEncoder::new("claude-haiku-4-5", "resp_test".into(), 1700000000);
+        let custom = vec!["exec".to_string()];
+        let mut enc =
+            ResponsesEncoder::new("claude-haiku-4-5", "resp_test".into(), 1700000000, &custom);
         let mut out = Vec::new();
         for raw in events {
             let event: Value = serde_json::from_str(raw).unwrap();
@@ -2652,7 +2802,7 @@ mod tests {
     fn a_stream_cannot_finish_twice() {
         // `finish` is called both on message_stop and at end-of-body, because
         // an upstream that dies mid-turn sends no message_stop at all.
-        let mut enc = ResponsesEncoder::new("m", "resp_x".into(), 0);
+        let mut enc = ResponsesEncoder::new("m", "resp_x".into(), 0, &[]);
         let stop: Value = serde_json::from_str(r#"{"type":"message_stop"}"#).unwrap();
         assert!(!enc.push(&stop).is_empty());
         assert!(enc.finish().is_empty(), "the client must not be told twice");
@@ -2877,6 +3027,8 @@ pub fn anthropic_to_responses(
         body: serde_json::to_vec(&Value::Object(out)).unwrap_or_default(),
         stream,
         dropped,
+        // Neither of these shapes has a freeform-tool concept.
+        custom_tools: Vec::new(),
     })
 }
 
@@ -3134,6 +3286,8 @@ pub fn anthropic_to_chat_completions(
         body: serde_json::to_vec(&Value::Object(out)).unwrap_or_default(),
         stream,
         dropped,
+        // Neither of these shapes has a freeform-tool concept.
+        custom_tools: Vec::new(),
     })
 }
 

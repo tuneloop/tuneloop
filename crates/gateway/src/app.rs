@@ -664,6 +664,7 @@ async fn relay(
                     );
                 }
                 in_flight.response_wire = Some(conversion.to);
+                in_flight.custom_tools = translated.custom_tools;
                 let converted = Bytes::from(translated.body);
                 // Translation and Bedrock are not alternatives. A Bedrock
                 // provider reached by translation needs both: the body rebuilt
@@ -846,6 +847,7 @@ async fn relay(
                     &in_flight.model_requested.clone().unwrap_or_default(),
                     in_flight.id.clone(),
                     in_flight.received_at_ms / 1000,
+                    &in_flight.custom_tools,
                 )
             });
             // Routing and encoding decide what is convertible in two separate
