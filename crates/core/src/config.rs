@@ -50,12 +50,6 @@ pub enum ConfigError {
         found: &'static str,
         expected: &'static str,
     },
-    #[error("providers `{first}` and `{second}` are both serve wire format {wire}")]
-    DuplicateDefault {
-        first: String,
-        second: String,
-        wire: Wire,
-    },
 }
 
 /// A message-API wire format.
@@ -282,9 +276,6 @@ pub struct Provider {
     #[serde(default)]
     pub price_list: Option<String>,
 
-    /// Handles unknown models and unmatched routes on this upstream's protocol.
-    #[serde(default)]
-    pub default: bool,
     #[serde(default)]
     pub models: Vec<ModelSpec>,
 }
@@ -350,7 +341,6 @@ pub struct ResolvedProvider {
     /// provider asked for: the variable that was unset. `None` on a provider
     /// that has its credential, and on one that never wanted one.
     pub missing_credential_env: Option<String>,
-    pub default: bool,
     pub models: Vec<ModelSpec>,
 }
 
@@ -390,24 +380,11 @@ impl Config {
         }
 
         let mut seen_ids = HashSet::new();
-        let mut default_for: Vec<(Wire, String)> = Vec::new();
         let mut resolved = Vec::with_capacity(self.providers.len());
 
         for provider in self.providers {
             if !seen_ids.insert(provider.id.clone()) {
                 return Err(ConfigError::DuplicateProvider(provider.id));
-            }
-
-            let wire = provider.wire;
-            if provider.default {
-                if let Some((_, first)) = default_for.iter().find(|(w, _)| *w == wire) {
-                    return Err(ConfigError::DuplicateDefault {
-                        first: first.clone(),
-                        second: provider.id,
-                        wire,
-                    });
-                }
-                default_for.push((wire, provider.id.clone()));
             }
 
             let base_url = resolve_base_url(&provider)?;
@@ -431,7 +408,6 @@ impl Config {
                     .unwrap_or_else(|| provider.wire.price_list().to_string()),
                 billing: provider.billing,
                 missing_credential_env,
-                default: provider.default,
                 models: provider.models,
             });
         }
@@ -643,33 +619,22 @@ providers:
         ));
     }
 
+    /// Two providers may now serve the same wire without ceremony. This
+    /// previously had to name one of them the default for that wire; with
+    /// routing done by model name there is nothing for a default to decide.
     #[test]
-    fn rejects_two_defaults_for_one_protocol() {
+    fn two_providers_can_serve_the_same_wire() {
         let yaml = r#"
 providers:
-  - {id: a, wire: anthropic_messages, base_url: https://a.test, default: true}
-  - {id: b, wire: anthropic_messages, base_url: https://b.test, default: true}
-"#;
-        let err = Config::from_yaml(yaml, "test")
-            .unwrap()
-            .resolve(&env(&[]))
-            .expect_err("two anthropic defaults");
-        assert!(matches!(err, ConfigError::DuplicateDefault { .. }));
-    }
-
-    #[test]
-    fn bedrock_and_anthropic_both_serve_the_anthropic_protocol_so_only_one_can_default() {
-        let yaml = r#"
-providers:
-  - {id: a, wire: anthropic_messages, base_url: https://a.test, default: true}
-  - {id: b, wire: anthropic_messages, transport: bedrock, region: us-east-1, default: true,
+  - {id: a, wire: anthropic_messages, base_url: https://a.test}
+  - {id: b, wire: anthropic_messages, transport: bedrock, region: us-east-1,
      access_key_env: AWS_ACCESS_KEY_ID, secret_key_env: AWS_SECRET_ACCESS_KEY}
 "#;
-        let err = Config::from_yaml(yaml, "test")
+        let providers = Config::from_yaml(yaml, "test")
             .unwrap()
             .resolve(&env(&aws_env()))
-            .expect_err("both serve anthropic_messages");
-        assert!(matches!(err, ConfigError::DuplicateDefault { .. }));
+            .expect("both serving one wire is fine");
+        assert_eq!(providers.len(), 2);
     }
 
     #[test]

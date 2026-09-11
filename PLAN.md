@@ -177,14 +177,12 @@ providers:
     wire: anthropic_messages
     base_url: https://api.anthropic.com
     api_key_env: ANTHROPIC_API_KEY
-    default: true
     models: ["claude-*"]
 
   - id: openai
     wire: openai_responses
     base_url: https://api.openai.com
     api_key_env: OPENAI_API_KEY
-    default: true
     models: ["gpt-*", "o*"]
 
   - id: zai

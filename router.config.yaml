@@ -7,7 +7,6 @@ providers:
     # empty or unset, this provider serves subscription callers only and the
     # gateway 403s anyone else rather than billing the org account.
     api_key_env: ANTHROPIC_API_KEY
-    default: true
     models:
       # Concrete names are what GET /v1/models advertises, so these are what a
       # client's model picker offers.
@@ -23,7 +22,6 @@ providers:
     transport: bedrock
     region: us-east-1
     bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
-    default: false
     models:
       # Names carry `claude` because the Claude Code picker only surfaces
       # models it recognises as Claude ones. The `bedrock-` prefix keeps them
@@ -56,9 +54,6 @@ providers:
     wire: openai_responses
     base_url: https://api.openai.com
     api_key_env: OPENAI_API_KEY
-    # The default provider for this wire format. `default` is per wire, so it
-    # does not compete with the anthropic_messages entry above.
-    default: true
     models:
       # Codex has no gateway model discovery: `model` comes from
       # ~/.codex/config.toml or `codex -m`, so these names are what you type
@@ -100,7 +95,6 @@ providers:
     # for a Claude Code user on a subscription, their Anthropic OAuth token --
     # to opencode.ai. The caller's credential is provider-agnostic; the flag is
     # only safe where the credential belongs to the upstream receiving it.
-    default: false
     models:
       # Verified one by one against the live endpoint: these 13 are the models
       # OpenCode Go actually serves over the Anthropic Messages API. The other
@@ -173,9 +167,6 @@ providers:
     optional: true
     billing: subscription
     price_list: opencode-go
-    # `default` is per wire, and the openai provider already holds that slot
-    # for openai_responses. This one only answers for the ids it names.
-    default: false
     models:
       - id: opencode-go-gpt-5.6-luna
         upstream_id: gpt-5.6-luna
@@ -198,7 +189,6 @@ providers:
     optional: true
     billing: subscription
     price_list: opencode-go
-    default: false
     models:
       # GLM
       - id: opencode-go-glm-5.3

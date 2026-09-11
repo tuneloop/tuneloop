@@ -442,51 +442,34 @@ async fn chat_completions(
 
 /// Anything we did not name explicitly.
 ///
-/// Forwarding rather than 404ing is deliberate. We do not actually know every
-/// endpoint each harness calls — Claude Code posts telemetry to
-/// `/api/event_logging/batch`, for one — and a gateway that 404s an unknown
-/// route degrades the client in ways that are hard to attribute. Recording
-/// what arrives here is also how we find out what to support next.
+/// Refused, and recorded. Forwarding used to be the answer -- a gateway that
+/// 404s an unknown route degrades a client in ways that are hard to attribute,
+/// and Claude Code really does post telemetry to `/api/event_logging/batch`.
+/// But forwarding meant choosing a provider for a request that named none, and
+/// there is no such thing as the provider for a wire: any provider can speak
+/// Anthropic and any can speak OpenAI. The old code hardcoded the Anthropic
+/// one, so a Codex request to an unknown path went to Anthropic on a guess.
+///
+/// The log line is the half that was actually load-bearing: it is how we find
+/// out which endpoints a harness calls, and therefore what to support next.
 async fn catch_all(
-    State(state): State<AppState>,
+    _state: State<AppState>,
     key: ApiKey,
     method: Method,
     OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
 ) -> Response {
     tracing::info!(
         %method,
         path = uri.path(),
         key = %key.prefix,
-        "unmatched route"
+        "unmatched route refused"
     );
-
-    let resolved = match state.registry.default_for(Wire::AnthropicMessages) {
-        Ok(resolved) => resolved,
-        Err(error) => return not_found(&error.to_string()),
-    };
-    if !resolved.transport.relays_verbatim() {
-        return not_implemented(&format!(
-            "unmatched route `{}` resolves to the {} upstream, which this build cannot forward",
-            uri.path(),
-            resolved.transport
-        ));
-    }
-
-    let mut in_flight = InFlight::begin(&key.prefix, method.as_str(), uri.path(), &headers);
-    in_flight.unmatched_route = true;
-    relay(
-        &state,
-        &resolved,
-        in_flight,
-        key.client_credential_available,
+    not_found(&format!(
+        "`{} {}` is not a route this gateway serves. Requests are routed by the model \
+         they name; a path that names none cannot be attributed to a provider.",
         method,
-        &uri,
-        headers,
-        body,
-    )
-    .await
+        uri.path(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1169,7 +1152,6 @@ mod tests {
             missing_credential_env: None,
             allow_client_credential,
             upstream_model: "claude-opus-5".to_string(),
-            via_default: false,
             translate: None,
         }
     }

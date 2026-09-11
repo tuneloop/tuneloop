@@ -12,7 +12,6 @@ data:
         base_url: https://api.anthropic.com
         # Optional: empty the secret to make this subscription-only.
         api_key_env: ANTHROPIC_API_KEY
-        default: true
         models:
           - claude-opus-5
           - claude-sonnet-5
@@ -24,7 +23,6 @@ data:
         transport: bedrock
         region: us-east-1
         bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
-        default: false
         models:
           - id: bedrock-claude-haiku-4-5
             upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
@@ -41,7 +39,6 @@ data:
         wire: openai_responses
         base_url: https://api.openai.com
         api_key_env: OPENAI_API_KEY
-        default: true
         models:
           - gpt-6-astra
           - gpt-5.6-sol
@@ -60,7 +57,6 @@ data:
         optional: true
         billing: subscription
         price_list: opencode-go
-        default: false
         models:
           # Verified one by one against the live endpoint: these 13 are the models
           # OpenCode Go actually serves over the Anthropic Messages API. The other
@@ -133,9 +129,6 @@ data:
         optional: true
         billing: subscription
         price_list: opencode-go
-        # `default` is per wire, and the openai provider already holds that slot
-        # for openai_responses. This one only answers for the ids it names.
-        default: false
         models:
           - id: opencode-go-gpt-5.6-luna
             upstream_id: gpt-5.6-luna
@@ -158,7 +151,6 @@ data:
         optional: true
         billing: subscription
         price_list: opencode-go
-        default: false
         models:
           # GLM
           - id: opencode-go-glm-5.3

@@ -20,8 +20,6 @@ use crate::translate::{adapter_exists, Translation};
 pub enum ResolveError {
     #[error("no provider configured for model `{model}`; configured: {configured}")]
     UnknownModel { model: String, configured: String },
-    #[error("no default provider configured for wire {0}")]
-    NoDefault(Wire),
     #[error(
         "model `{model}` is served by provider `{provider}` over {to}, and nothing converts \
          from {from}"
@@ -67,8 +65,6 @@ pub struct Resolved {
     /// mapping renamed it — which is how `claude-opus-5` becomes a Bedrock
     /// inference-profile id.
     pub upstream_model: String,
-    /// True when the model was not matched and the wire default answered.
-    pub via_default: bool,
     /// Set when the upstream does not speak the caller's wire and an
     /// adapter stands between them. `None` is the passthrough case, where the
     /// bytes the client sent are the bytes the upstream receives.
@@ -94,20 +90,14 @@ pub struct Registry {
     exact: HashMap<String, (usize, Option<String>, bool)>,
     /// Wildcard patterns, most specific first.
     patterns: Vec<Pattern>,
-    defaults: HashMap<Wire, usize>,
 }
 
 impl Registry {
     pub fn build(providers: Vec<ResolvedProvider>) -> Result<Self, ResolveError> {
         let mut exact = HashMap::new();
         let mut patterns = Vec::new();
-        let mut defaults = HashMap::new();
 
         for (index, provider) in providers.iter().enumerate() {
-            if provider.default {
-                defaults.insert(provider.wire, index);
-            }
-
             for spec in &provider.models {
                 let pattern = spec.pattern();
                 let template = spec.upstream_template().map(str::to_string);
@@ -144,7 +134,6 @@ impl Registry {
             providers,
             exact,
             patterns,
-            defaults,
         })
     }
 
@@ -227,7 +216,7 @@ impl Registry {
             });
         };
 
-        Ok(self.build_with(index, upstream_model, false, translate))
+        Ok(self.build_with(index, upstream_model, translate))
     }
 
     /// Which provider serves this name, and under what name upstream.
@@ -260,24 +249,10 @@ impl Registry {
     /// falling through to the wire's default provider would route a
     /// Bedrock-picked model straight past Bedrock.
 
-    /// The provider that answers unmatched routes on a wire, used by the
-    /// catch-all where there is no model name to route on.
-    pub fn default_for(&self, wire: Wire) -> Result<Resolved, ResolveError> {
-        match self.defaults.get(&wire) {
-            Some(index) => Ok(self.build_resolved(*index, String::new(), true)),
-            None => Err(ResolveError::NoDefault(wire)),
-        }
-    }
-
-    fn build_resolved(&self, index: usize, upstream_model: String, via_default: bool) -> Resolved {
-        self.build_with(index, upstream_model, via_default, None)
-    }
-
     fn build_with(
         &self,
         index: usize,
         upstream_model: String,
-        via_default: bool,
         translate: Option<Translation>,
     ) -> Resolved {
         let provider = &self.providers[index];
@@ -292,7 +267,6 @@ impl Registry {
             missing_credential_env: provider.missing_credential_env.clone(),
             allow_client_credential: provider.allow_client_credential,
             upstream_model,
-            via_default,
             translate,
         }
     }
@@ -378,7 +352,6 @@ providers:
         let got = r.resolve("glm-5.2", Wire::AnthropicMessages).unwrap();
         assert_eq!(got.provider_id, "zai");
         assert_eq!(got.upstream_model, "glm-5.2-turbo");
-        assert!(!got.via_default);
     }
 
     #[test]
