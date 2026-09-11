@@ -49,6 +49,9 @@ pub struct InFlight {
     pub unmatched_route: bool,
     pub provider_id: String,
     pub upstream_wire: String,
+    /// The provider charges a flat subscription, so a priced turn is plan
+    /// consumption rather than money owed. See `config::Billing`.
+    pub subscription: bool,
     pub transport: String,
     pub model_requested: Option<String>,
     pub model_upstream: String,
@@ -127,6 +130,7 @@ impl InFlight {
             unmatched_route: false,
             provider_id: String::new(),
             upstream_wire: String::new(),
+            subscription: false,
             transport: String::new(),
             model_requested: None,
             model_upstream: String::new(),
@@ -340,6 +344,7 @@ fn cost_and_limits(
         },
         usage.source == UsageSource::Reported,
         in_flight.credential_mode == "client",
+        in_flight.subscription,
     );
     (cost, anthropic_limits_from(response_headers))
 }

@@ -119,13 +119,32 @@ pub fn price_for(upstream: &str, model: &str) -> Option<ModelPrice> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CostAbsent {
-    /// The caller's own credential paid. A subscription bills against rolling
-    /// quota, so there is no per-token price to apply.
+    /// No longer produced: a turn on the caller's own credential is now priced
+    /// at list and marked `CostBasis::Notional` instead. Kept because rows
+    /// written before that change still carry it, and reading them as anything
+    /// else would misreport history.
     ClientCredential,
     /// No entry in the price table. Add the model rather than read this as free.
     UnknownModel,
     /// The upstream reported no usage, so there is nothing to price.
     UsageAbsent,
+}
+
+/// What a dollar figure on a request actually is.
+///
+/// A subscription provider bills a flat monthly fee, so no per-request invoice
+/// exists -- but its limits are denominated in dollars and its credits burn
+/// against published per-model rates, which makes the figure real consumption
+/// rather than an estimate. Summing the two together gives a number that is
+/// neither spend nor usage, so the record says which it is holding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostBasis {
+    /// Metered credit: this figure is money owed.
+    Billed,
+    /// A subscription: this figure is what the turn consumed of a plan already
+    /// paid for. Nothing is invoiced for it.
+    Notional,
 }
 
 /// What a request cost, or why that cannot be said.
@@ -135,6 +154,11 @@ pub struct Cost {
     /// Which rates produced the figure, so it can be recomputed later.
     pub table_version: String,
     pub absent: Option<CostAbsent>,
+    /// What `usd` means. `None` exactly when `usd` is `None` -- a basis on a
+    /// figure that does not exist would be a claim about nothing. Defaulted for
+    /// spool entries written before the field existed.
+    #[serde(default)]
+    pub basis: Option<CostBasis>,
 }
 
 impl Default for Cost {
@@ -143,6 +167,7 @@ impl Default for Cost {
             usd: None,
             table_version: PRICE_TABLE_VERSION.to_string(),
             absent: Some(CostAbsent::UsageAbsent),
+            basis: None,
         }
     }
 }
@@ -153,6 +178,7 @@ impl Cost {
             usd: None,
             table_version: PRICE_TABLE_VERSION.to_string(),
             absent: Some(reason),
+            basis: None,
         }
     }
 }
@@ -170,18 +196,28 @@ pub struct Tokens {
 
 /// Price one request.
 ///
-/// `client_credential` short-circuits: a subscription turn has no per-token
-/// price, and inventing one would make a dollar column that reads like a fact.
+/// Neither `client_credential` nor `subscription` suppresses the figure; both
+/// set the basis to `Notional` instead.
+///
+/// This reverses an earlier decision that a subscription turn should carry no
+/// price, on the grounds that a dollar figure would be an invention. The
+/// figure is not an invention: the tokens and the model are known and the list
+/// rate is published, so it is a real statement of what the turn would cost at
+/// API rates. Suppressing it made routing savings unmeasurable on exactly the
+/// traffic we route -- comparing what ran against what `auto` would have
+/// chosen needs both priced on the same scale (§9 M3).
+///
+/// What is true is that nobody was invoiced, and that is what `Notional`
+/// records. `credential_mode` separately says whose credential paid, which is
+/// how a claude.ai plan is told apart from our own flat-rate provider.
 pub fn cost_of(
     upstream: &str,
     model: &str,
     tokens: Tokens,
     usage_reported: bool,
     client_credential: bool,
+    subscription: bool,
 ) -> Cost {
-    if client_credential {
-        return Cost::absent(CostAbsent::ClientCredential);
-    }
     if !usage_reported {
         return Cost::absent(CostAbsent::UsageAbsent);
     }
@@ -208,12 +244,85 @@ pub fn cost_of(
         usd: Some(usd),
         table_version: PRICE_TABLE_VERSION.to_string(),
         absent: None,
+        basis: Some(if subscription || client_credential {
+            CostBasis::Notional
+        } else {
+            CostBasis::Billed
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A third-party host serving an Anthropic-format endpoint bills at its own
+    /// rates, and the gap is not small: DeepSeek Flash priced as Claude would
+    /// over-report by more than an order of magnitude.
+    /// A subscription turn still gets a dollar figure -- its credits burn down
+    /// against published rates, so the number is real consumption -- but it is
+    /// not an invoice, and a spend total that mixes the two is wrong either way
+    /// it is read.
+    #[test]
+    fn a_subscription_turn_is_priced_but_marked_notional() {
+        let tokens = Tokens {
+            input: 1_000_000,
+            ..Default::default()
+        };
+        let metered = cost_of(
+            "opencode-go",
+            "deepseek-v4.1-flash",
+            tokens,
+            true,
+            false,
+            false,
+        );
+        let subscription = cost_of(
+            "opencode-go",
+            "deepseek-v4.1-flash",
+            tokens,
+            true,
+            false,
+            true,
+        );
+
+        assert_eq!(metered.usd, Some(0.15));
+        assert_eq!(metered.basis, Some(CostBasis::Billed));
+        assert_eq!(
+            subscription.usd,
+            Some(0.15),
+            "the rate is the same; what differs is whether anyone is invoiced"
+        );
+        assert_eq!(subscription.basis, Some(CostBasis::Notional));
+    }
+
+    /// No figure, no basis. A basis on an absent cost would be a claim about a
+    /// number that is not there.
+    #[test]
+    fn an_absent_cost_carries_no_basis() {
+        let cost = cost_of(
+            "anthropic",
+            "claude-something-unreleased",
+            tokens(),
+            true,
+            true,
+            false,
+        );
+        assert_eq!(cost.absent, Some(CostAbsent::UnknownModel));
+        assert_eq!(cost.basis, None);
+    }
+
+    #[test]
+    fn opencode_go_bills_against_its_own_list() {
+        let price = price_for("opencode-go", "deepseek-v4.1-flash")
+            .expect("the shipped table must price a model the shipped config routes");
+        assert_eq!(price.input, 0.15, "DeepSeek off-peak input rate");
+        assert_eq!(price.output, 0.60, "DeepSeek off-peak output rate");
+        assert!(
+            price_for("anthropic", "deepseek-v4.1-flash").is_none(),
+            "a DeepSeek id must never fall through to a Claude price"
+        );
+    }
 
     fn tokens() -> Tokens {
         Tokens {
@@ -265,7 +374,7 @@ mod tests {
 
     #[test]
     fn rates_are_per_million_tokens() {
-        let cost = cost_of("anthropic", "claude-opus-5", tokens(), true, false);
+        let cost = cost_of("anthropic", "claude-opus-5", tokens(), true, false, false);
         // Opus 5 input is $5/MTok.
         assert!((cost.usd.unwrap() - 5.0).abs() < 1e-9, "{:?}", cost.usd);
         assert!(cost.absent.is_none());
@@ -286,6 +395,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                false,
                 false,
             )
             .usd
@@ -309,17 +419,23 @@ mod tests {
             },
             true,
             false,
+            false,
         );
         assert!((cost.usd.unwrap() - 6.25).abs() < 1e-9, "attributed to 5m");
     }
 
     #[test]
-    fn a_subscription_turn_has_no_price_and_says_why() {
-        // Not zero. A claude.ai plan bills against quota, so a dollar figure
-        // would be an invention.
-        let cost = cost_of("anthropic", "claude-opus-5", tokens(), true, true);
-        assert_eq!(cost.usd, None);
-        assert_eq!(cost.absent, Some(CostAbsent::ClientCredential));
+    fn a_turn_on_the_callers_own_credential_is_priced_at_list_and_marked_notional() {
+        // Not absent, which is the reversal: measuring what `auto` would have
+        // saved needs the turn that actually ran priced on the same scale as
+        // the alternative. Nobody was invoiced by us, and that is the basis.
+        let cost = cost_of("anthropic", "claude-opus-5", tokens(), true, true, false);
+        assert!(
+            cost.usd.is_some(),
+            "a forwarded credential is still priceable"
+        );
+        assert_eq!(cost.absent, None);
+        assert_eq!(cost.basis, Some(CostBasis::Notional));
     }
 
     #[test]
@@ -332,6 +448,7 @@ mod tests {
             tokens(),
             true,
             false,
+            false,
         );
         assert_eq!(cost.usd, None);
         assert_eq!(cost.absent, Some(CostAbsent::UnknownModel));
@@ -343,6 +460,7 @@ mod tests {
             "anthropic",
             "claude-opus-5",
             Tokens::default(),
+            false,
             false,
             false,
         );
@@ -365,6 +483,7 @@ mod tests {
                 ..Default::default()
             },
             true,
+            false,
             false,
         );
         let usd = cost.usd.unwrap();

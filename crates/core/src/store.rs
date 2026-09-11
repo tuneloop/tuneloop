@@ -158,6 +158,12 @@ impl Store {
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_default()
         });
+        let cost_basis = record.cost.basis.map(|basis| {
+            serde_json::to_value(basis)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default()
+        });
         let limits = record
             .anthropic_limits
             .as_ref()
@@ -209,6 +215,7 @@ impl Store {
         all.push(&dispatch);
         all.push(&upstream_ttft);
         all.push(&classifier);
+        all.push(&cost_basis);
 
         let written =
             self.client
@@ -325,7 +332,8 @@ insert into requests (
     request_bytes, response_bytes, message_count, tool_count, system_bytes,
     request_blob, response_blob, record,
     cost_usd, cost_absent, price_table_version, credential_mode, anthropic_limits,
-    dispatch_ms, upstream_ttft_ms, classifier_ms
+    dispatch_ms, upstream_ttft_ms, classifier_ms,
+    cost_basis
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -337,7 +345,8 @@ insert into requests (
     $28, $29, $30, $31, $32,
     $33, $34, $35,
     $36, $37, $38, $39, $40,
-    $41, $42, $43
+    $41, $42, $43,
+    $44
 )
 on conflict (id) do nothing
 ";

@@ -57,6 +57,7 @@ and Claude Code onto a gpt model.
 | `serde_yaml` is archived (§11) | **unaddressed** — still on 0.9, and downgraded: config is moving to the database (§4) |
 | M3 — `auto` routing decision (§9) | **designed against captured traffic, not built** — EV replayed at 33% saved on real sequences |
 | M3 — session correlation with the enterprise store, eval export | not started |
+| OpenCode Go as a provider; `optional:` providers; notional pricing for subscription turns | **provider entry, per-provider pricing and the cost-basis column done**, not yet dogfooded; `count_tokens` and per-developer credentials deferred — [docs/opencode-go-provider.md](docs/opencode-go-provider.md) |
 
 Non-streaming is refused rather than mistranslated on a converted request, and
 chat completions converts to neither format — Codex dropped it in v0.153.4 and
@@ -191,6 +192,12 @@ not intend anyone to edit would be work thrown away, and would set an
 expectation the UI then has to contradict.
 
 **Gateway keys.** `tl_sk_` + 32 random bytes base62, stored as `sha256` hex — high-entropy tokens don't need argon2, and argon2 per proxied request is a non-starter. Accepted from `x-api-key` or `Authorization: Bearer`, verified against an in-memory map refreshed on a timer so the hot path never touches Postgres. The raw key is printed exactly once. Auth is an axum **extractor**, not middleware, so a route cannot forget it.
+
+**Subscription providers are a different animal.** A provider that is a monthly
+plan rather than metered credit changes what `cost_usd` means, forces a
+per-provider price matrix in place of one vendor per wire, and makes a credential
+a function of principal as well as provider. Worked through for the first such
+provider in [docs/opencode-go-provider.md](docs/opencode-go-provider.md).
 
 ## 5. The hot path
 
@@ -973,8 +980,11 @@ M0 is the one that has to land fast. Every day it runs is a day of real traces.
 | Client-side retries | Codex ships `stream_max_retries = 5` and `request_max_retries = 4`, so one logical turn can arrive as several requests. Until they can be told apart, record counts, cost totals and eval datasets all over-count. Measure before choosing a signal. |
 | Eval datasets | `requests` + blobs already are the dataset; the export is a query. |
 | Full AWS credential chain | Behind `CredentialProvider`. Profile, SSO, IMDS, ECS task role and STS assume-role become an added impl. |
-| Quota fields for subscription traffic | Header shapes for both credential modes are recorded in §7. Promote to columns alongside pricing: a record gets a dollar cost or a quota utilization, never both, chosen by `credential_mode`. |
+| Quota fields for subscription traffic | Header shapes for both credential modes are recorded in §7. **Revised:** a subscription turn now records a *notional* dollar cost at list price rather than no price at all, with a separate column stating the cost basis — subscription credits burn against published per-model rates, so the number is meaningful. Quota utilization stays a distinct, provider-shaped field. [docs/opencode-go-provider.md](docs/opencode-go-provider.md) §5. |
 | Vertex as an upstream | Structurally the same problem as Bedrock — OAuth instead of SigV4, and `rawPredict` instead of InvokeModel. Whatever M1 learns should generalise. |
+| `count_tokens` on a provider that does not serve it | A provider capability, not a transport property — today's check keys on `Transport`. Deliberately left degraded until captures say what breaking it actually costs an agent. [docs/opencode-go-provider.md](docs/opencode-go-provider.md) §3. |
+| ~~Per-provider price matrix~~ | **Resolved.** A provider names its own list with `price_list:`, defaulting to the wire's when unset; carried on `Resolved` and keyed by list plus *upstream* model id, so the same model from three hosts prices three ways. `Wire::price_list()` survives only as that default. Remaining: DeepSeek carries its Off-Peak rate because a time dimension would change the schema shared with `tuneloop-enterprise` — [docs/opencode-go-provider.md](docs/opencode-go-provider.md) §4. |
+| Per-principal provider credentials | `CredentialProvider` again, from the other direction: a credential as a function of principal *and* provider rather than a static env lookup. Pooling one subscription across developers burns one set of limits, so this gates offering a subscription provider to more than one person. Three shapes and the security tradeoff in [docs/opencode-go-provider.md](docs/opencode-go-provider.md) §2. |
 | Redaction, multi-tenancy, budgets, dashboard | Untouched. Capture stays local-only until redaction exists. |
 
 ## 11. Risks

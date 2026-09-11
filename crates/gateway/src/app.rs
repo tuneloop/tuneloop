@@ -20,7 +20,7 @@ use crate::client::TransportClient;
 use crate::error::{bad_request, forbidden, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
-use tuneloop_core::config::{Credential, Transport};
+use tuneloop_core::config::{Billing, Credential, Transport};
 use tuneloop_core::record::redact_headers;
 use tuneloop_core::translate::{self, Encoder};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
@@ -190,7 +190,8 @@ async fn bedrock_count_tokens(
     in_flight.wire = Wire::AnthropicMessages;
     in_flight.transport = resolved.transport.to_string();
     in_flight.provider_id = resolved.provider_id.clone();
-    in_flight.upstream_wire = resolved.wire.price_list().to_string();
+    in_flight.upstream_wire = resolved.price_list.clone();
+    in_flight.subscription = resolved.billing == Billing::Subscription;
     in_flight.model_upstream = resolved.upstream_model.clone();
 
     let mut timings = Timings::start();
@@ -578,6 +579,20 @@ fn credential_plan<'a>(
         )));
     }
 
+    // Configured, routable, and unusable. Refusing here is the point of
+    // `optional`: the provider stays in the registry so a request for its
+    // models cannot fall through to the wire's default and reach an account
+    // nobody meant to bill, and the 403 names the variable rather than leaving
+    // the caller to interpret an upstream 401.
+    if let Some(var) = &resolved.missing_credential_env {
+        return Err(forbidden(&format!(
+            "provider `{}` has no credential: `{var}` is unset. It is marked `optional`, \
+             so the gateway started without it; set the variable and restart to use \
+             these models.",
+            resolved.provider_id,
+        )));
+    }
+
     Ok(CredentialPlan::Provider(&resolved.credential))
 }
 
@@ -680,7 +695,8 @@ async fn relay(
 
     in_flight.event_stream = bedrock && wants_stream;
     in_flight.provider_id = resolved.provider_id.clone();
-    in_flight.upstream_wire = resolved.wire.price_list().to_string();
+    in_flight.upstream_wire = resolved.price_list.clone();
+    in_flight.subscription = resolved.billing == Billing::Subscription;
     in_flight.transport = resolved.transport.to_string();
     in_flight.model_upstream = resolved.upstream_model.clone();
     in_flight.upstream_url = uri.to_string();
@@ -1060,6 +1076,21 @@ mod tests {
         assert!(!is_event_stream(&HeaderMap::new()));
     }
 
+    /// The `optional` provider case. It stays routable so a request for its
+    /// models cannot fall through to the wire's default and be billed to the
+    /// wrong account -- but it must refuse here rather than go upstream with no
+    /// credential at all, where the answer would be the provider's own 401 and
+    /// the cause would be invisible.
+    #[test]
+    fn an_optional_provider_missing_its_key_refuses_and_names_the_variable() {
+        let mut resolved = provider(false, Credential::None);
+        resolved.missing_credential_env = Some("OPENCODE_GO_API_KEY".to_string());
+
+        let plan = credential_plan(&resolved, false, &HeaderMap::new());
+        let response = plan.err().expect("a provider with no credential must refuse");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
     fn provider(allow_client_credential: bool, credential: Credential) -> Resolved {
         Resolved {
             provider_id: "anthropic".to_string(),
@@ -1067,6 +1098,9 @@ mod tests {
             transport: Transport::Http,
             base_url: "https://api.anthropic.com".to_string(),
             credential,
+            price_list: "anthropic".to_string(),
+            billing: Billing::Metered,
+            missing_credential_env: None,
             allow_client_credential,
             upstream_model: "claude-opus-5".to_string(),
             via_default: false,

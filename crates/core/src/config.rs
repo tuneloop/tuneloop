@@ -108,6 +108,22 @@ impl fmt::Display for Wire {
     }
 }
 
+/// How a provider charges, which decides what a dollar figure on a request is.
+///
+/// Metered credit makes the figure an invoice. A subscription makes it
+/// consumption against a plan already paid for -- still a real number, because
+/// the plan's limits are denominated in dollars and burn at published per-model
+/// rates, but not money owed. Summing the two together yields neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    /// Pay per token. Every provider configured before this field existed.
+    #[default]
+    Metered,
+    /// A flat recurring fee. Per-request cost is notional.
+    Subscription,
+}
+
 /// How the gateway reaches a provider, independent of what format it speaks.
 ///
 /// Split from [`Wire`] because the two are genuinely independent: Bedrock is an
@@ -244,6 +260,28 @@ pub struct Provider {
     #[serde(default)]
     pub allow_client_credential: bool,
 
+    /// Start without this provider's credential rather than refusing to boot.
+    ///
+    /// For a provider not everyone running this gateway has an account for --
+    /// a personal subscription, typically. It stays *routable*: requests for
+    /// its models reach it and fail with a 403 naming the unset variable,
+    /// rather than falling through to the wire's default provider and being
+    /// billed somewhere unexpected. Opt-in, because the same silence would
+    /// otherwise hide a typo in a variable name.
+    #[serde(default)]
+    pub optional: bool,
+
+    /// Whether this provider is metered credit or a flat subscription. Decides
+    /// whether a recorded cost is money owed or plan consumption.
+    #[serde(default)]
+    pub billing: Billing,
+
+    /// Which price list this provider bills against, overriding the wire's
+    /// default. A third-party host serving an Anthropic-format endpoint is not
+    /// billed at Anthropic's rates, so the list belongs to the provider.
+    #[serde(default)]
+    pub price_list: Option<String>,
+
     /// Handles unknown models and unmatched routes on this upstream's protocol.
     #[serde(default)]
     pub default: bool,
@@ -305,6 +343,13 @@ pub struct ResolvedProvider {
     pub base_url: String,
     pub credential: Credential,
     pub allow_client_credential: bool,
+    /// Resolved: the provider's own list if it named one, else the wire's.
+    pub price_list: String,
+    pub billing: Billing,
+    /// Set when `optional` let the gateway boot without a credential this
+    /// provider asked for: the variable that was unset. `None` on a provider
+    /// that has its credential, and on one that never wanted one.
+    pub missing_credential_env: Option<String>,
     pub default: bool,
     pub models: Vec<ModelSpec>,
 }
@@ -367,6 +412,12 @@ impl Config {
 
             let base_url = resolve_base_url(&provider)?;
             let credential = resolve_credential(&provider, env_lookup)?;
+            // Distinguished from a provider that never asked for a credential:
+            // that one needs no auth and must keep working.
+            let missing_credential_env = match (&credential, &provider.api_key_env) {
+                (Credential::None, Some(var)) if provider.optional => Some(var.clone()),
+                _ => None,
+            };
 
             resolved.push(ResolvedProvider {
                 id: provider.id,
@@ -375,6 +426,11 @@ impl Config {
                 base_url,
                 credential,
                 allow_client_credential: provider.allow_client_credential,
+                price_list: provider
+                    .price_list
+                    .unwrap_or_else(|| provider.wire.price_list().to_string()),
+                billing: provider.billing,
+                missing_credential_env,
                 default: provider.default,
                 models: provider.models,
             });
@@ -483,7 +539,9 @@ fn resolve_credential(
             match &provider.api_key_env {
                 Some(var) => match env_lookup(var).filter(|key| !key.trim().is_empty()) {
                     Some(key) => Ok(Credential::ApiKey(key)),
-                    None if provider.allow_client_credential => Ok(Credential::None),
+                    None if provider.allow_client_credential || provider.optional => {
+                        Ok(Credential::None)
+                    }
                     None => Err(ConfigError::MissingEnv {
                         provider: provider.id.clone(),
                         var: var.to_string(),
@@ -786,6 +844,82 @@ providers:
         assert_eq!(providers[0].credential, Credential::None);
     }
 
+    /// A provider nobody on this gateway has a subscription for should not stop
+    /// the gateway serving the ones they do. Opt-in, because the same silence
+    /// otherwise hides a typo in a variable name.
+    #[test]
+    fn an_optional_provider_survives_a_missing_key_rather_than_failing_to_boot() {
+        let yaml = r#"
+providers:
+  - id: opencode-go
+    wire: anthropic_messages
+    base_url: https://opencode.ai/zen/go
+    api_key_env: OPENCODE_GO_API_KEY
+    optional: true
+    models: ["deepseek-*"]
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&[]))
+            .expect("an optional provider with no key must still boot");
+        assert_eq!(providers[0].credential, Credential::None);
+    }
+
+    /// Without the opt-in, nothing changes: a key named and not set is still the
+    /// loud failure, because a provider you meant to configure going quiet is
+    /// worse than a gateway that will not start.
+    #[test]
+    fn a_provider_that_is_not_optional_still_fails_to_boot_without_its_key() {
+        let yaml = r#"
+providers:
+  - id: opencode-go
+    wire: anthropic_messages
+    base_url: https://opencode.ai/zen/go
+    api_key_env: OPENCODE_GO_API_KEY
+    models: ["deepseek-*"]
+"#;
+        let error = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&[]))
+            .expect_err("a required key that is missing must fail at boot");
+        assert!(matches!(error, ConfigError::MissingEnv { .. }), "{error:?}");
+    }
+
+    /// A third-party host serving an Anthropic-format endpoint is not billed at
+    /// Anthropic's rates, so which price list applies is a property of the
+    /// provider, not of the wire it happens to speak.
+    #[test]
+    fn a_provider_can_name_its_own_price_list() {
+        let yaml = r#"
+providers:
+  - id: opencode-go
+    wire: anthropic_messages
+    base_url: https://opencode.ai/zen/go
+    api_key_env: OPENCODE_GO_API_KEY
+    price_list: opencode-go
+    models:
+      - id: opencode-go-deepseek-v4.1-flash
+        upstream_id: deepseek-v4.1-flash
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&env(&[("OPENCODE_GO_API_KEY", "k")]))
+            .unwrap();
+        assert_eq!(providers[0].price_list, "opencode-go");
+    }
+
+    /// Unset, the wire's list still answers. That is wrong for a third-party
+    /// host and right for every provider configured before this field existed,
+    /// so the default has to stay put rather than become an error.
+    #[test]
+    fn a_provider_without_a_price_list_falls_back_to_its_wire() {
+        let providers = Config::from_yaml(SAMPLE, "test")
+            .unwrap()
+            .resolve(&env(&[("ANTHROPIC_API_KEY", "k"), ("ZAI_API_KEY", "z")]))
+            .unwrap();
+        assert!(providers.iter().all(|p| p.price_list == "anthropic"));
+    }
+
     /// A provider that names a key var *and* accepts client credentials.
     /// Whether the org key is in play is then a property of the environment,
     /// so the switch is the secret rather than an edit to this file.
@@ -949,6 +1083,9 @@ providers:
     #[test]
     fn the_shipped_config_makes_the_anthropic_key_a_switch() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../router.config.yaml");
+        // No OpenCode key here on purpose: that provider is `optional`, so the
+        // shipped config must resolve without it. Anyone without a Go
+        // subscription still gets a gateway that starts.
         let rest = [
             ("AWS_BEARER_TOKEN_BEDROCK", "bedrock-token"),
             ("OPENAI_API_KEY", "sk-openai"),

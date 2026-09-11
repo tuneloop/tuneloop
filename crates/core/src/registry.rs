@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use regex::Regex;
 
-use crate::config::{Credential, ResolvedProvider, Transport, Wire};
+use crate::config::{Billing, Credential, ResolvedProvider, Transport, Wire};
 use crate::translate::{adapter_exists, Translation};
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +39,17 @@ pub struct Resolved {
     pub transport: Transport,
     pub base_url: String,
     pub credential: Credential,
+    /// The price list this provider bills against. Carried on the resolution
+    /// rather than derived from `wire`, because a third-party host serving an
+    /// Anthropic-format endpoint is not billed at Anthropic's rates.
+    pub price_list: String,
+    /// Metered or subscription. Decides whether a recorded cost is an invoice
+    /// or plan consumption; see `config::Billing`.
+    pub billing: Billing,
+    /// The credential variable this provider asked for and did not get, when
+    /// `optional` let the gateway boot anyway. Routing still reaches it; the
+    /// request is refused with this named, rather than silently rerouted.
+    pub missing_credential_env: Option<String>,
     /// Whether this provider accepts the caller's own credential in place of
     /// ours. See `ResolvedProvider::allow_client_credential`.
     pub allow_client_credential: bool,
@@ -263,6 +274,9 @@ impl Registry {
             transport: provider.transport,
             base_url: provider.base_url.clone(),
             credential: provider.credential.clone(),
+            price_list: provider.price_list.clone(),
+            billing: provider.billing,
+            missing_credential_env: provider.missing_credential_env.clone(),
             allow_client_credential: provider.allow_client_credential,
             upstream_model,
             via_default,
