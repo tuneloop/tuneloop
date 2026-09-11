@@ -153,7 +153,16 @@ async fn count_tokens(
     };
 
     if resolved.transport != Transport::Bedrock {
-        return proxy(state, key, Method::POST, &uri, headers, body, Wire::AnthropicMessages).await;
+        return proxy(
+            state,
+            key,
+            Method::POST,
+            &uri,
+            headers,
+            body,
+            Wire::AnthropicMessages,
+        )
+        .await;
     }
 
     bedrock_count_tokens(state, key, resolved, model, uri, headers, body).await
@@ -230,11 +239,7 @@ async fn bedrock_count_tokens(
     in_flight.upstream_url = uri.to_string();
     in_flight.request_body = client_body;
 
-    let plan = match credential_plan(
-        &resolved,
-        key.client_credential_available,
-        &inbound_headers,
-    ) {
+    let plan = match credential_plan(&resolved, key.client_credential_available, &inbound_headers) {
         Ok(plan) => plan,
         Err(response) => return response,
     };
@@ -659,11 +664,33 @@ async fn relay(
                     );
                 }
                 in_flight.response_wire = Some(conversion.to);
-                (
-                    translate::upstream_path(conversion.to).to_string(),
-                    Bytes::from(translated.body),
-                    translated.stream,
-                )
+                let converted = Bytes::from(translated.body);
+                // Translation and Bedrock are not alternatives. A Bedrock
+                // provider reached by translation needs both: the body rebuilt
+                // in the format it speaks, and then Bedrock's envelope around
+                // it. Taking only the first sends `/v1/messages` to
+                // bedrock-runtime, which answers 200 with an
+                // `UnknownOperationException` and no frames at all -- a stream
+                // that closes before it starts, from the client's side.
+                if bedrock {
+                    match bedrock_req::transform_request(&converted) {
+                        Ok(transformed) => (
+                            bedrock_req::upstream_path(
+                                &resolved.upstream_model,
+                                transformed.stream,
+                            ),
+                            Bytes::from(transformed.body),
+                            transformed.stream,
+                        ),
+                        Err(error) => return bad_request(&error.to_string()),
+                    }
+                } else {
+                    (
+                        translate::upstream_path(conversion.to).to_string(),
+                        converted,
+                        translated.stream,
+                    )
+                }
             }
             Err(error) => return bad_request(&error.to_string()),
         }
@@ -813,19 +840,37 @@ async fn relay(
             // content-type is authoritative and costs nothing.
             in_flight.stream = is_event_stream(&headers);
 
-            let out = if let Some(encoder) = resolved.translate.and_then(|c| {
+            let encoder = resolved.translate.and_then(|c| {
                 Encoder::for_conversion(
                     c,
                     &in_flight.model_requested.clone().unwrap_or_default(),
                     in_flight.id.clone(),
                     in_flight.received_at_ms / 1000,
                 )
-            }) {
+            });
+            // Routing and encoding decide what is convertible in two separate
+            // places, and they can drift. Without this the client is handed the
+            // provider's own bytes in a format it cannot read -- which looks
+            // like a corrupt stream rather than an unsupported route.
+            if resolved.translate.is_some() && encoder.is_none() {
+                return not_implemented(
+                    "this gateway can route this conversion but cannot encode the response for \
+                     it; the pair has no adapter",
+                );
+            }
+
+            let out = if let Some(encoder) = encoder {
                 // One format in, another out. The client cannot read what the
                 // provider sent.
                 axum::body::Body::new(crate::translate::TranslatedBody::new(
                     body,
                     encoder,
+                    // Bedrock answers a translated request in frames, not SSE.
+                    if bedrock && wants_stream {
+                        Some(tuneloop_core::eventstream::EventStreamDecoder::new())
+                    } else {
+                        None
+                    },
                     state.capture.clone(),
                     in_flight,
                     status.as_u16(),
@@ -1104,7 +1149,9 @@ mod tests {
         resolved.missing_credential_env = Some("OPENCODE_GO_API_KEY".to_string());
 
         let plan = credential_plan(&resolved, false, &HeaderMap::new());
-        let response = plan.err().expect("a provider with no credential must refuse");
+        let response = plan
+            .err()
+            .expect("a provider with no credential must refuse");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 

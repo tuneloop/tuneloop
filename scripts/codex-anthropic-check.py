@@ -102,6 +102,15 @@ CODEX_REQUEST = {
     "reasoning": {"context": "all_turns", "effort": "xhigh"},
     "text": {"verbosity": "low"},
     "tool_choice": "auto",
+    # Top-level, and with no `type` field, which is how Codex 0.153.4 actually
+    # sends them. The fixture below carries the older `additional_tools` shape
+    # as well; reading only that one is how every real Codex turn reached the
+    # upstream with no tools while this script stayed green.
+    "tools": [
+        {"name": "exec_command", "description": "Runs a command in a PTY.",
+         "parameters": {"type": "object", "additionalProperties": False,
+                        "properties": {"cmd": {"type": "string"}}}},
+    ],
     "input": [
         {"type": "additional_tools", "role": "developer", "tools": [
             {"name": "functions", "tools": [
@@ -205,8 +214,11 @@ def main():
                                tool_use["input"].get("code", "").startswith("await tools."),
                                str(tool_use["input"])[:60])]
         tools = body.get("tools") or []
-        failures += [not check("tools flattened out of their groups", len(tools) == 2,
-                               str([t["name"] for t in tools]))]
+        names = [t["name"] for t in tools]
+        failures += [not check("tools flattened out of their groups", len(tools) == 3,
+                               str(names))]
+        failures += [not check("top-level tools carried, not only grouped ones",
+                               "exec_command" in names, str(names))]
         exec_tool = next((t for t in tools if t["name"] == "exec"), {})
         failures += [not check("exec description carried whole",
                                "exec_command" in exec_tool.get("description", ""),

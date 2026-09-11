@@ -17,6 +17,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
+use tuneloop_core::eventstream::{transcode, EventStreamDecoder};
 use tuneloop_core::translate::Encoder;
 
 use crate::capture::{Capture, Captured, InFlight, Timings};
@@ -27,6 +28,10 @@ const MAX_CAPTURED_RESPONSE: usize = 32 * 1024 * 1024;
 pub struct TranslatedBody {
     inner: Incoming,
     encoder: Encoder,
+    /// Set when the upstream answers a translated request in AWS event-stream
+    /// frames rather than SSE -- Bedrock reached by translation. Decoding runs
+    /// first and everything downstream is identical either way.
+    frames: Option<EventStreamDecoder>,
     /// Upstream bytes not yet forming a complete SSE event.
     partial: Vec<u8>,
     /// Frames encoded but not yet handed to the client.
@@ -53,6 +58,7 @@ impl TranslatedBody {
     pub fn new(
         inner: Incoming,
         encoder: Encoder,
+        frames: Option<EventStreamDecoder>,
         capture: Option<Capture>,
         in_flight: InFlight,
         status: u16,
@@ -63,6 +69,7 @@ impl TranslatedBody {
         Self {
             inner,
             encoder,
+            frames,
             partial: Vec::new(),
             ready: VecDeque::new(),
             capture,
@@ -81,7 +88,42 @@ impl TranslatedBody {
     }
 
     /// Push upstream bytes through the encoder, queueing whatever comes out.
+    ///
+    /// A Bedrock upstream answers a translated request too, and it answers in
+    /// binary frames. Those are decoded to SSE here so the rest of this path
+    /// does not have to know which kind of upstream it is reading.
     fn absorb(&mut self, chunk: &[u8]) {
+        let Some(mut decoder) = self.frames.take() else {
+            self.absorb_sse(chunk);
+            return;
+        };
+        let mut decoded = Vec::new();
+        let mut usable = true;
+        decoder.push(chunk);
+        while let Some(message) = decoder.next_message() {
+            match message {
+                Ok(message) => {
+                    if let Some(sse) = transcode(&message) {
+                        decoded.extend_from_slice(&sse);
+                    }
+                }
+                Err(error) => {
+                    // A desync cannot be recovered from by guessing where the
+                    // next frame starts. The raw bytes are still captured.
+                    tracing::error!(%error, "bedrock event stream decode failed under translation");
+                    usable = false;
+                    break;
+                }
+            }
+        }
+        if usable {
+            self.frames = Some(decoder);
+        }
+        self.absorb_sse(&decoded);
+    }
+
+    /// The SSE half, which is all there is on a non-Bedrock upstream.
+    fn absorb_sse(&mut self, chunk: &[u8]) {
         self.partial.extend_from_slice(chunk);
 
         // An SSE event ends at a blank line. Anything after the last one is a

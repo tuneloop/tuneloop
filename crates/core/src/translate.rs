@@ -375,6 +375,13 @@ pub fn responses_to_anthropic(
         _ => Vec::new(),
     };
 
+    // Tools arrive in two places and both are real. Codex declares them at the
+    // top level; an older shape groups them into an `additional_tools` input
+    // item. Reading only the second is how every Codex turn reached the
+    // upstream with no tools, while the check script -- whose fixture used that
+    // shape -- stayed green.
+    collect_tools(request.get("tools"), &mut tools, &mut dropped);
+
     let mut pending: Vec<Value> = Vec::new();
     let mut pending_role = "user";
 
@@ -2088,6 +2095,56 @@ mod tests {
         let out = responses_to_anthropic(br#"{"input":[]}"#, "claude-opus-5").unwrap();
         let value: Value = serde_json::from_slice(&out.body).unwrap();
         assert_eq!(breakpoints(&value), 0, "{value}");
+    }
+
+    /// Codex declares its tools at the **top level** of the request. An older
+    /// shape nested them in an `additional_tools` input item, and the check
+    /// script's fixture used that one -- so the script stayed green while every
+    /// real Codex turn went upstream with no tools at all. The model then
+    /// described the call it wanted in prose, the turn ended with `end_turn`,
+    /// and nothing ran.
+    ///
+    /// Note the tools carry no `type` field. Codex 0.153.4 sends them bare.
+    #[test]
+    fn top_level_tools_reach_the_upstream() {
+        let out = responses_to_anthropic(
+            br#"{"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],
+                 "tools":[{"name":"exec_command","description":"Run a command",
+                           "parameters":{"type":"object",
+                                         "properties":{"cmd":{"type":"string"}}}}]}"#,
+            "claude-sonnet-5",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        let tools = value["tools"].as_array().expect("tools must survive");
+        assert_eq!(tools.len(), 1, "{value}");
+        assert_eq!(tools[0]["name"], "exec_command");
+        assert_eq!(
+            tools[0]["input_schema"]["properties"]["cmd"]["type"], "string",
+            "the schema moves to input_schema intact"
+        );
+    }
+
+    /// Both shapes at once, because a request may carry either or both.
+    #[test]
+    fn nested_and_top_level_tools_are_both_collected() {
+        let out = responses_to_anthropic(
+            br#"{"tools":[{"name":"top","parameters":{"type":"object"}}],
+                 "input":[{"type":"additional_tools","role":"developer",
+                           "tools":[{"name":"grouped","tools":[
+                               {"name":"nested","parameters":{"type":"object"}}]}]}]}"#,
+            "claude-sonnet-5",
+        )
+        .unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        let names: Vec<&str> = value["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"top"), "{names:?}");
+        assert!(names.contains(&"nested"), "{names:?}");
     }
 
     // ---- reasoning effort, carried rather than dropped ----
