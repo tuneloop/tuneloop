@@ -631,6 +631,13 @@ async fn relay(
     // the upstream does not speak the protocol the client used.
     let bedrock = resolved.transport == Transport::Bedrock;
 
+    // Whatever this request becomes, it must name the *upstream's* model rather
+    // than ours whenever `upstream_id` renamed it. Each branch below discharges
+    // that differently and all three have to: translation rebuilds the body and
+    // writes the name into it, Bedrock removes `model` from the body entirely
+    // and carries it in the URL, and a same-wire relay forwards the client's
+    // bytes and so has to rewrite the one field. Missing it in the third is why
+    // a renamed model reached the provider under the gateway's own id.
     let (path_and_query, body, wants_stream) = if let Some(conversion) = resolved.translate {
         match translate::request(&body, conversion.to, &resolved.upstream_model) {
             Ok(translated) => {
@@ -677,7 +684,17 @@ async fn relay(
             Err(error) => return bad_request(&error.to_string()),
         }
     } else {
-        (path_and_query.to_string(), body, false)
+        // A same-wire HTTP relay forwards the client's bytes, so a provider
+        // that renames a model needs its own name written into the body --
+        // `upstream_id` otherwise resolves, records, and never reaches the
+        // wire. Unchanged is the overwhelmingly common answer and keeps the
+        // byte relay intact.
+        match peek::rewrite_model(&body, &resolved.upstream_model, DEFAULT_PEEK_LIMIT_BYTES) {
+            peek::Rewrite::Unchanged => (path_and_query.to_string(), body, false),
+            peek::Rewrite::Rewritten(rewritten) => {
+                (path_and_query.to_string(), Bytes::from(rewritten), false)
+            }
+        }
     };
 
     let uri = match Outbound::uri_for(&resolved.base_url, &path_and_query) {

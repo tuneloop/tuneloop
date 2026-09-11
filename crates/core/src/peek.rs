@@ -19,6 +19,9 @@
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Peek {
     pub model: Option<String>,
+    /// Byte range of the model's JSON string token, quotes included, so the
+    /// value can be replaced without reserialising the body around it.
+    pub model_span: Option<(usize, usize)>,
     pub stream: Option<bool>,
     /// True when the scanner reached the end of the top-level object, so the
     /// absence of a field is a fact rather than an artifact of truncation.
@@ -26,9 +29,14 @@ pub struct Peek {
 }
 
 impl Peek {
-    fn incomplete(model: Option<String>, stream: Option<bool>) -> Self {
+    fn incomplete(
+        model: Option<String>,
+        stream: Option<bool>,
+        model_span: Option<(usize, usize)>,
+    ) -> Self {
         Self {
             model,
+            model_span,
             stream,
             complete: false,
         }
@@ -48,10 +56,11 @@ pub fn peek(body: &[u8], limit: usize) -> Peek {
 
     s.skip_ws();
     if s.take(b'{').is_none() {
-        return Peek::incomplete(None, None);
+        return Peek::incomplete(None, None, None);
     }
 
     let mut model = None;
+    let mut model_span = None;
     let mut stream = None;
 
     loop {
@@ -62,6 +71,7 @@ pub fn peek(body: &[u8], limit: usize) -> Peek {
             Some(b'}') => {
                 return Peek {
                     model,
+                    model_span,
                     stream,
                     complete: true,
                 }
@@ -72,39 +82,110 @@ pub fn peek(body: &[u8], limit: usize) -> Peek {
             }
             Some(b'"') => {}
             // Truncated, or not an object we understand.
-            _ => return Peek::incomplete(model, stream),
+            _ => return Peek::incomplete(model, stream, model_span),
         }
 
         let Some(key) = s.read_key() else {
-            return Peek::incomplete(model, stream);
+            return Peek::incomplete(model, stream, model_span);
         };
 
         s.skip_ws();
         if s.take(b':').is_none() {
-            return Peek::incomplete(model, stream);
+            return Peek::incomplete(model, stream, model_span);
         }
         s.skip_ws();
 
         match key.as_ref() {
-            "model" => match s.read_simple_string() {
-                Some(value) => model = Some(value),
-                None => return Peek::incomplete(model, stream),
-            },
+            "model" => {
+                let start = s.i;
+                match s.read_simple_string() {
+                    Some(value) => {
+                        model = Some(value);
+                        model_span = Some((start, s.i));
+                    }
+                    None => return Peek::incomplete(model, stream, model_span),
+                }
+            }
             "stream" => match s.read_bool() {
                 Some(value) => stream = Some(value),
-                None => return Peek::incomplete(model, stream),
+                None => return Peek::incomplete(model, stream, model_span),
             },
             _ => {
                 if !s.skip_value() {
-                    return Peek::incomplete(model, stream);
+                    return Peek::incomplete(model, stream, model_span);
                 }
             }
         }
 
         // Both in hand: stop early rather than walking a multi-megabyte body.
         if model.is_some() && stream.is_some() {
-            return Peek::incomplete(model, stream);
+            return Peek::incomplete(model, stream, model_span);
         }
+    }
+}
+
+/// What [`rewrite_model`] did, stated rather than inferred from an `Option`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rewrite {
+    /// The body already names this model, carries no model at all, or is not
+    /// JSON we can act on. The caller relays the original bytes untouched,
+    /// which is the hot path and must stay a byte relay.
+    Unchanged,
+    /// The body named a different model. These are the bytes to send.
+    Rewritten(Vec<u8>),
+}
+
+/// Point a request body at the upstream's own name for the model.
+///
+/// A provider that renames a model -- `upstream_id` in the config -- resolves
+/// the new name, but on a same-wire HTTP relay the body is forwarded verbatim,
+/// so without this the upstream is asked for the *gateway's* id and rejects it.
+/// Bedrock never needed it (the model rides in the URL) and a translated
+/// request never needed it (the body is rebuilt), which is why it went unseen.
+///
+/// The fast path reuses the scanner's depth awareness and splices the value in
+/// place, so a multi-megabyte body costs one copy rather than a parse and a
+/// reserialise. A body the scanner cannot finish falls back to a real parse;
+/// one that is not a JSON object at all is left alone, because the catch-all
+/// route relays plenty of bodies that have no model in them.
+pub fn rewrite_model(body: &[u8], upstream_model: &str, limit: usize) -> Rewrite {
+    let scanned = peek(body, limit);
+
+    if let (Some(current), Some((start, end))) = (scanned.model.as_deref(), scanned.model_span) {
+        if current == upstream_model {
+            return Rewrite::Unchanged;
+        }
+        let Ok(replacement) = serde_json::to_string(upstream_model) else {
+            return Rewrite::Unchanged;
+        };
+        let mut out = Vec::with_capacity(body.len() - (end - start) + replacement.len());
+        out.extend_from_slice(&body[..start]);
+        out.extend_from_slice(replacement.as_bytes());
+        out.extend_from_slice(&body[end..]);
+        return Rewrite::Rewritten(out);
+    }
+
+    // The scanner saw the whole object and there was no model in it.
+    if scanned.complete {
+        return Rewrite::Unchanged;
+    }
+
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Rewrite::Unchanged;
+    };
+    let Some(object) = value.as_object_mut() else {
+        return Rewrite::Unchanged;
+    };
+    match object.get("model").and_then(|m| m.as_str()) {
+        Some(current) if current == upstream_model => Rewrite::Unchanged,
+        Some(_) => {
+            object.insert(
+                "model".to_string(),
+                serde_json::Value::String(upstream_model.to_string()),
+            );
+            serde_json::to_vec(&value).map_or(Rewrite::Unchanged, Rewrite::Rewritten)
+        }
+        None => Rewrite::Unchanged,
     }
 }
 
@@ -369,5 +450,80 @@ mod tests {
         let got = peek(body, BIG);
         assert_eq!(got.model.as_deref(), Some("claude-opus-5"));
         assert_eq!(got.stream, Some(true));
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    const LIMIT: usize = 64 * 1024;
+
+    /// The bug this exists for: a provider that renames a model resolved the
+    /// new name and recorded it, but relayed the client's bytes untouched, so
+    /// the upstream saw the gateway's id and rejected it.
+    #[test]
+    fn renames_the_top_level_model() {
+        let body = br#"{"model":"opencode-go-deepseek-v4-flash","max_tokens":8}"#;
+        let Rewrite::Rewritten(out) = rewrite_model(body, "deepseek-v4-flash", LIMIT) else {
+            panic!("a differing model must be rewritten");
+        };
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["model"], "deepseek-v4-flash");
+        assert_eq!(parsed["max_tokens"], 8, "everything else survives");
+    }
+
+    /// The common case, and the one that must stay a verbatim byte relay.
+    #[test]
+    fn leaves_an_unrenamed_body_alone() {
+        let body = br#"{"model":"claude-opus-5","max_tokens":8}"#;
+        assert!(matches!(
+            rewrite_model(body, "claude-opus-5", LIMIT),
+            Rewrite::Unchanged
+        ));
+    }
+
+    /// A `model` inside message content is at depth 3. Rewriting it would
+    /// corrupt the conversation, which is the thing a regex gets wrong.
+    #[test]
+    fn ignores_a_nested_model_key() {
+        let body = br#"{"messages":[{"role":"user","content":"{\"model\":\"x\"}"}],"model":"a"}"#;
+        let Rewrite::Rewritten(out) = rewrite_model(body, "b", LIMIT) else {
+            panic!("the top-level model must still be found after a nested one");
+        };
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["model"], "b");
+        assert!(
+            String::from_utf8_lossy(&out).contains(r#"\"model\":\"x\""#),
+            "the nested occurrence must be untouched"
+        );
+    }
+
+    /// Bodies with no model at all -- a `/v1/models` GET, a catch-all route --
+    /// must pass through rather than being refused.
+    #[test]
+    fn a_body_with_no_model_is_unchanged() {
+        assert!(matches!(
+            rewrite_model(b"{}", "x", LIMIT),
+            Rewrite::Unchanged
+        ));
+        assert!(matches!(rewrite_model(b"", "x", LIMIT), Rewrite::Unchanged));
+        assert!(matches!(
+            rewrite_model(b"not json at all", "x", LIMIT),
+            Rewrite::Unchanged
+        ));
+    }
+
+    /// Past the scan limit the scanner gives up; a real parse must still find it
+    /// rather than the rename silently not happening.
+    #[test]
+    fn falls_back_to_a_parse_when_the_model_is_past_the_scan_limit() {
+        let filler = "x".repeat(500);
+        let body = format!(r#"{{"system":"{filler}","model":"old"}}"#);
+        let Rewrite::Rewritten(out) = rewrite_model(body.as_bytes(), "new", 64) else {
+            panic!("a model beyond the peek limit must still be renamed");
+        };
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["model"], "new");
     }
 }
