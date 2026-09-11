@@ -59,14 +59,25 @@ pub fn adapter_exists(from: Wire, to: Wire) -> bool {
 }
 
 /// Convert a request from one format into another.
-pub fn request(body: &[u8], to: Wire, upstream_model: &str) -> Result<Translated, TranslateError> {
-    match to {
-        Wire::AnthropicMessages => responses_to_anthropic(body, upstream_model),
-        Wire::OpenaiResponses => anthropic_to_responses(body, upstream_model),
-        Wire::OpenaiChatCompletions => Err(TranslateError::Unsupported {
-            from: Wire::AnthropicMessages,
-            to,
-        }),
+///
+/// Keyed on the *pair*, not the destination. Dispatching on the target alone
+/// reads fine while every target has one possible source, and stops being true
+/// the moment a third wire exists -- at which point the wrong reader runs on a
+/// body it half-understands and produces a plausible request rather than an
+/// error. An unsupported pair is refused here instead.
+pub fn request(
+    body: &[u8],
+    conversion: Translation,
+    upstream_model: &str,
+) -> Result<Translated, TranslateError> {
+    match (conversion.from, conversion.to) {
+        (Wire::OpenaiResponses, Wire::AnthropicMessages) => {
+            responses_to_anthropic(body, upstream_model)
+        }
+        (Wire::AnthropicMessages, Wire::OpenaiResponses) => {
+            anthropic_to_responses(body, upstream_model)
+        }
+        (from, to) => Err(TranslateError::Unsupported { from, to }),
     }
 }
 
@@ -405,20 +416,32 @@ pub enum Encoder {
 }
 
 impl Encoder {
-    /// Build the encoder for a conversion into `to`.
-    pub fn for_target(to: Wire, model: &str, id: String, created_at: u64) -> Option<Self> {
-        match to {
-            // Converting *to* Anthropic means the client wanted Responses.
-            Wire::AnthropicMessages => Some(Encoder::ToResponses(Box::new(ResponsesEncoder::new(
-                model,
-                format!("resp_{id}"),
-                created_at,
-            )))),
-            Wire::OpenaiResponses => Some(Encoder::ToAnthropic(Box::new(AnthropicEncoder::new(
-                model,
-                format!("msg_{id}"),
-            )))),
-            Wire::OpenaiChatCompletions => None,
+    /// Build the encoder for a conversion, chosen by the pair.
+    ///
+    /// The client's wire decides what to emit and the upstream's decides what
+    /// to read, so neither alone is enough once a third wire exists. `None`
+    /// means no adapter covers this pair, which is a routing question rather
+    /// than a failure to encode.
+    pub fn for_conversion(
+        conversion: Translation,
+        model: &str,
+        id: String,
+        created_at: u64,
+    ) -> Option<Self> {
+        match (conversion.from, conversion.to) {
+            // A Responses client reading an Anthropic upstream.
+            (Wire::OpenaiResponses, Wire::AnthropicMessages) => {
+                Some(Encoder::ToResponses(Box::new(ResponsesEncoder::new(
+                    model,
+                    format!("resp_{id}"),
+                    created_at,
+                ))))
+            }
+            // An Anthropic client reading a Responses upstream.
+            (Wire::AnthropicMessages, Wire::OpenaiResponses) => Some(Encoder::ToAnthropic(
+                Box::new(AnthropicEncoder::new(model, format!("msg_{id}"))),
+            )),
+            _ => None,
         }
     }
 
@@ -1233,6 +1256,48 @@ mod tests {
         .unwrap();
         assert!(!enc.push(&done).is_empty());
         assert!(enc.finish().is_empty());
+    }
+
+    /// A direction is a pair, not a destination.
+    ///
+    /// Dispatching on the target alone is sound only while each target has one
+    /// possible source. A third wire breaks that, and it breaks silently: a
+    /// chat-completions body handed to the Responses reader yields a
+    /// plausible-looking Anthropic request rather than an error, and the fault
+    /// then looks like a translation bug rather than a routing one.
+    #[test]
+    fn a_pair_with_no_adapter_is_refused_rather_than_mis_dispatched() {
+        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        let result = request(
+            body,
+            Translation::new(Wire::OpenaiChatCompletions, Wire::AnthropicMessages),
+            "m",
+        );
+        assert!(
+            matches!(result, Err(TranslateError::Unsupported { .. })),
+            "a pair with no adapter must error rather than fall through to the Responses reader"
+        );
+    }
+
+    /// Same argument for the response half: which encoder to build is a fact
+    /// about the pair, and inferring it from the target is the same latent bug.
+    #[test]
+    fn the_encoder_is_chosen_by_the_pair_not_the_target() {
+        let enc =
+            |from, to| Encoder::for_conversion(Translation::new(from, to), "m", "x".into(), 0);
+
+        assert!(matches!(
+            enc(Wire::OpenaiResponses, Wire::AnthropicMessages),
+            Some(Encoder::ToResponses(_))
+        ));
+        assert!(matches!(
+            enc(Wire::AnthropicMessages, Wire::OpenaiResponses),
+            Some(Encoder::ToAnthropic(_))
+        ));
+        assert!(
+            enc(Wire::OpenaiChatCompletions, Wire::AnthropicMessages).is_none(),
+            "no adapter for this pair yet, so there is no encoder to build"
+        );
     }
 
     #[test]

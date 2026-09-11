@@ -639,7 +639,7 @@ async fn relay(
     // bytes and so has to rewrite the one field. Missing it in the third is why
     // a renamed model reached the provider under the gateway's own id.
     let (path_and_query, body, wants_stream) = if let Some(conversion) = resolved.translate {
-        match translate::request(&body, conversion.to, &resolved.upstream_model) {
+        match translate::request(&body, conversion, &resolved.upstream_model) {
             Ok(translated) => {
                 if !translated.dropped.is_empty() {
                     // A capability the upstream is not being told about. Visible
@@ -814,8 +814,8 @@ async fn relay(
             in_flight.stream = is_event_stream(&headers);
 
             let out = if let Some(encoder) = resolved.translate.and_then(|c| {
-                Encoder::for_target(
-                    c.to,
+                Encoder::for_conversion(
+                    c,
                     &in_flight.model_requested.clone().unwrap_or_default(),
                     in_flight.id.clone(),
                     in_flight.received_at_ms / 1000,
