@@ -1,6 +1,8 @@
 # Anthropic ⇄ chat-completions: the third wire
 
-Status: **designed, refactor in progress** — 2026-09-11. Referenced from
+Status: **built and dogfooded against the live provider** — 2026-09-11.
+Steps 1-4 of §8 are done; the `<think>` splitter and a real Claude Code session
+remain. Referenced from
 [PLAN.md](../PLAN.md) §10. The motivating case is in
 [opencode-go-provider.md](opencode-go-provider.md) §4.
 
@@ -180,11 +182,20 @@ but it is the trigger to re-open the decision rather than absorbing it again.
 
 ## 8. Sequencing
 
-1. Direction-explicit refactor (§2).
-2. Request conversion (§3), including `reasoning_content` (§5).
-3. The encoder: reasoning, whitespace buffering, tool ledger, stop reasons (§4).
-4. Config — an `opencode-go-oai` provider carrying the 14 ids.
-5. A real Claude Code session on GLM.
+1. ~~Direction-explicit refactor~~ (§2) — **done**.
+2. ~~Request conversion~~ (§3), including `reasoning_content` (§5) — **done**,
+   verified by converting a real 130KB captured Claude Code turn and having
+   glm-5.3 accept it.
+3. ~~The encoder~~ (§4) — **done** as `ChatEncoder`: reasoning under both
+   spellings, whitespace buffering, the tool ledger, stop reasons and usage.
+4. ~~Config~~ — **done**, `opencode-go-oai` carries the 14 ids.
+5. A real Claude Code session on GLM — **not yet**.
+
+End to end through the gateway, a glm-5.3 tool call returns well-formed
+Anthropic SSE: `message_start`, a `tool_use` block whose `input_json_delta`
+chunks accumulate `{"command": "ls -la"}`, `stop_reason: "tool_use"`, and usage
+that prices correctly at `notional` basis. The provider omitted the tool id on
+every delta after the first, which is the ledger's whole reason for existing.
 
 Verification is unusually cheap: fourteen real models behind one key, and the
 families split along the gotchas — GLM for `reasoning_content`, DeepSeek for

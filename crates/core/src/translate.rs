@@ -417,6 +417,7 @@ fn convert_tool(tool: &Value, dropped: &mut Vec<String>) -> Option<Value> {
 pub enum Encoder {
     ToResponses(Box<ResponsesEncoder>),
     ToAnthropic(Box<AnthropicEncoder>),
+    ChatToAnthropic(Box<ChatEncoder>),
 }
 
 impl Encoder {
@@ -445,6 +446,10 @@ impl Encoder {
             (Wire::AnthropicMessages, Wire::OpenaiResponses) => Some(Encoder::ToAnthropic(
                 Box::new(AnthropicEncoder::new(model, format!("msg_{id}"))),
             )),
+            // An Anthropic client reading a chat-completions upstream.
+            (Wire::AnthropicMessages, Wire::OpenaiChatCompletions) => Some(
+                Encoder::ChatToAnthropic(Box::new(ChatEncoder::new(model, format!("msg_{id}")))),
+            ),
             _ => None,
         }
     }
@@ -453,6 +458,7 @@ impl Encoder {
         match self {
             Encoder::ToResponses(e) => e.push(event),
             Encoder::ToAnthropic(e) => e.push(event),
+            Encoder::ChatToAnthropic(e) => e.push(event),
         }
     }
 
@@ -460,6 +466,317 @@ impl Encoder {
         match self {
             Encoder::ToResponses(e) => e.finish(),
             Encoder::ToAnthropic(e) => e.finish(),
+            Encoder::ChatToAnthropic(e) => e.finish(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The response direction: chat-completions SSE back into Anthropic SSE.
+// ---------------------------------------------------------------------------
+
+/// Rebuilds an Anthropic event stream from a chat-completions one.
+///
+/// Four things make this harder than the Responses conversion, and all four
+/// were learned from providers rather than from a specification:
+///
+/// * **Reasoning arrives under two different keys.** DeepSeek, Qwen and GLM
+///   send `delta.reasoning_content`; OpenRouter sends `delta.reasoning`. Read
+///   neither and the model's private reasoning is rendered to the user as
+///   though it were the answer.
+/// * **A whitespace-only delta is not text yet.** DeepSeek emits a bare
+///   `"\n\n"` between its reasoning and its tool calls, and opening a text
+///   block for it renders an empty block. Whitespace is held until real text
+///   follows it, and dropped if none does.
+/// * **Tool calls are identified by index, never by id.** Providers omit the
+///   id on later deltas and some reuse one id across parallel calls, so the
+///   first id seen for an index is the one the client is told and a later one
+///   cannot invalidate a block already emitted.
+/// * **Usage arrives after the end.** With `stream_options.include_usage` the
+///   final chunk carries `usage` and no choices, *after* the chunk carrying
+///   `finish_reason`. Terminal frames therefore wait for the end of the
+///   stream rather than firing on the finish reason.
+pub struct ChatEncoder {
+    model: String,
+    message_id: String,
+    index: u32,
+    open: Option<ChatBlock>,
+    usage: Usage,
+    stop_reason: Option<String>,
+    started: bool,
+    finished: bool,
+    saw_tool_call: bool,
+    /// Whitespace-only content, held back until real text follows.
+    pending_ws: String,
+    /// Tool-call index to the identity we gave the client for it.
+    tools: std::collections::BTreeMap<u64, ToolIdentity>,
+}
+
+#[derive(PartialEq, Eq)]
+enum ChatBlock {
+    Thinking,
+    Text,
+    Tool(u64),
+}
+
+/// The first id and name seen for a tool index; later deltas usually carry
+/// neither.
+struct ToolIdentity {
+    id: String,
+    name: String,
+}
+
+impl ChatEncoder {
+    pub fn new(model: &str, message_id: String) -> Self {
+        Self {
+            model: model.to_string(),
+            message_id,
+            index: 0,
+            open: None,
+            usage: Usage::default(),
+            stop_reason: None,
+            started: false,
+            finished: false,
+            saw_tool_call: false,
+            pending_ws: String::new(),
+            tools: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Feed one decoded chat-completions chunk; get the Anthropic frames it
+    /// produces.
+    pub fn push(&mut self, chunk: &Value) -> Vec<u8> {
+        let mut out = self.start();
+
+        if let Some(usage) = chunk.get("usage") {
+            self.absorb_usage(usage);
+        }
+
+        let Some(choice) = chunk.pointer("/choices/0") else {
+            return out;
+        };
+
+        if let Some(delta) = choice.get("delta") {
+            if let Some(reasoning) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                out.extend(self.thinking(reasoning));
+            }
+            if let Some(text) = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                out.extend(self.text(text));
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    out.extend(self.tool_call(call));
+                }
+            }
+        }
+
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.stop_reason = Some(
+                match reason {
+                    "tool_calls" => "tool_use",
+                    "length" => "max_tokens",
+                    _ => "end_turn",
+                }
+                .to_string(),
+            );
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+
+        // A stream that produced nothing still owes the client a message.
+        let mut out = self.start();
+        out.extend(self.close_open());
+        // Whitespace that never became text is dropped rather than emitted as
+        // a block of its own.
+        self.pending_ws.clear();
+
+        let stop = self.stop_reason.clone().unwrap_or_else(|| {
+            if self.saw_tool_call {
+                "tool_use".to_string()
+            } else {
+                "end_turn".to_string()
+            }
+        });
+        out.extend(sse(
+            "message_delta",
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": stop, "stop_sequence": null},
+                   "usage": self.usage.anthropic()}),
+        ));
+        out.extend(sse("message_stop", json!({"type": "message_stop"})));
+        out
+    }
+
+    fn start(&mut self) -> Vec<u8> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        sse(
+            "message_start",
+            json!({"type": "message_start", "message": {
+                "id": self.message_id,
+                "type": "message",
+                "role": "assistant",
+                "model": self.model,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+            }}),
+        )
+    }
+
+    fn close_open(&mut self) -> Vec<u8> {
+        if self.open.take().is_none() {
+            return Vec::new();
+        }
+        let out = sse(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": self.index}),
+        );
+        self.index += 1;
+        out
+    }
+
+    fn thinking(&mut self, text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.open != Some(ChatBlock::Thinking) {
+            out.extend(self.close_open());
+            self.open = Some(ChatBlock::Thinking);
+            out.extend(sse(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": self.index,
+                       "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            ));
+        }
+        out.extend(sse(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": self.index,
+                   "delta": {"type": "thinking_delta", "thinking": text}}),
+        ));
+        out
+    }
+
+    fn text(&mut self, text: &str) -> Vec<u8> {
+        if self.open != Some(ChatBlock::Text) && text.trim().is_empty() {
+            self.pending_ws.push_str(text);
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.open != Some(ChatBlock::Text) {
+            out.extend(self.close_open());
+            self.open = Some(ChatBlock::Text);
+            out.extend(sse(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": self.index,
+                       "content_block": {"type": "text", "text": ""}}),
+            ));
+        }
+        let held = std::mem::take(&mut self.pending_ws);
+        let body = if held.is_empty() {
+            text.to_string()
+        } else {
+            format!("{held}{text}")
+        };
+        out.extend(sse(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": self.index,
+                   "delta": {"type": "text_delta", "text": body}}),
+        ));
+        out
+    }
+
+    fn tool_call(&mut self, call: &Value) -> Vec<u8> {
+        let slot = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let entry = self.tools.entry(slot).or_insert_with(|| ToolIdentity {
+            id: String::new(),
+            name: String::new(),
+        });
+        if entry.id.is_empty() {
+            if let Some(id) = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                entry.id = id.to_string();
+            }
+        }
+        if entry.name.is_empty() {
+            if let Some(name) = call
+                .pointer("/function/name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+            {
+                entry.name = name.to_string();
+            }
+        }
+        let name = entry.name.clone();
+        let id = if entry.id.is_empty() {
+            format!("toolu_{}_{slot}", self.message_id)
+        } else {
+            entry.id.clone()
+        };
+
+        let mut out = Vec::new();
+        if self.open != Some(ChatBlock::Tool(slot)) {
+            out.extend(self.close_open());
+            self.open = Some(ChatBlock::Tool(slot));
+            self.saw_tool_call = true;
+            out.extend(sse(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": self.index,
+                       "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}),
+            ));
+        }
+        if let Some(args) = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .filter(|args| !args.is_empty())
+        {
+            out.extend(sse(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": self.index,
+                       "delta": {"type": "input_json_delta", "partial_json": args}}),
+            ));
+        }
+        out
+    }
+
+    /// chat-completions reports prompt tokens inclusive of the cached ones;
+    /// Anthropic wants the three disjoint, which is what makes a client's own
+    /// token display add up.
+    fn absorb_usage(&mut self, usage: &Value) {
+        let n = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let cached = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let prompt = n("prompt_tokens");
+        let completion = n("completion_tokens");
+        if prompt > 0 || completion > 0 {
+            self.usage = Usage {
+                input: prompt.saturating_sub(cached),
+                cache_read: cached,
+                cache_write: 0,
+                output: completion,
+                reported: true,
+            };
         }
     }
 }
@@ -1443,6 +1760,131 @@ mod tests {
         assert!(dropped.iter().any(|d| d == "cache_control"), "{dropped:?}");
     }
 
+    // ---- chat completions -> Anthropic (response direction) ----
+
+    fn chat_stream(chunks: &[&str]) -> String {
+        let mut enc = ChatEncoder::new("glm-5.3", "msg_test".into());
+        let mut out = Vec::new();
+        for raw in chunks {
+            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+        }
+        out.extend(enc.finish());
+        String::from_utf8(out).unwrap()
+    }
+
+    /// DeepSeek, Qwen and GLM stream chain-of-thought in `reasoning_content`.
+    /// Read it as ordinary content and the model's private reasoning is
+    /// rendered to the user as if it were the answer.
+    #[test]
+    fn reasoning_content_becomes_a_thinking_block_not_visible_text() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"reasoning_content":"Let me think."}}]}"#,
+            r#"{"choices":[{"delta":{"content":"Hello."}}]}"#,
+        ]);
+        assert!(sse.contains(r#""type":"thinking""#), "{sse}");
+        assert!(sse.contains(r#""thinking_delta""#), "{sse}");
+        assert!(sse.contains("Let me think."));
+        // and the visible text is still its own block
+        assert!(sse.contains(r#""text_delta""#), "{sse}");
+        let thinking_at = sse.find("Let me think.").unwrap();
+        let text_at = sse.find("Hello.").unwrap();
+        assert!(thinking_at < text_at, "reasoning precedes the answer");
+    }
+
+    /// OpenRouter spells the same field `reasoning`.
+    #[test]
+    fn the_other_spelling_of_reasoning_also_lands_in_thinking() {
+        let sse = chat_stream(&[r#"{"choices":[{"delta":{"reasoning":"Hmm."}}]}"#]);
+        assert!(sse.contains(r#""thinking_delta""#), "{sse}");
+        assert!(sse.contains("Hmm."));
+    }
+
+    /// DeepSeek-v4 emits a bare "\n\n" between its reasoning and its tool
+    /// calls. Opening a text block for it renders an empty block in the client.
+    #[test]
+    fn a_whitespace_only_delta_does_not_open_an_empty_text_block() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"reasoning_content":"thinking"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"\n\n"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Bash","arguments":"{}"}}]}}]}"#,
+        ]);
+        assert!(
+            !sse.contains(r#""type":"text""#),
+            "no text block should have been opened: {sse}"
+        );
+        assert!(sse.contains(r#""type":"tool_use""#), "{sse}");
+    }
+
+    /// Whitespace that *is* followed by real text must not be swallowed.
+    #[test]
+    fn buffered_whitespace_is_flushed_once_real_text_arrives() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"content":"  "}}]}"#,
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+        ]);
+        assert!(sse.contains(r#""text":"  hi""#), "{sse}");
+    }
+
+    /// Providers omit the id on later deltas and some reuse one across parallel
+    /// calls, so the index is the identity and the first id seen is the one the
+    /// client is told.
+    #[test]
+    fn tool_calls_are_keyed_by_index_and_arguments_accumulate() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Bash","arguments":"{\"com"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"mand\":\"ls\"}"}}]}}]}"#,
+            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
+        ]);
+        assert_eq!(
+            sse.matches(r#""type":"tool_use""#).count(),
+            1,
+            "one block, not one per delta: {sse}"
+        );
+        assert!(sse.contains(r#""id":"call_1""#), "{sse}");
+        assert!(sse.contains(r#""name":"Bash""#), "{sse}");
+        assert!(sse.contains(r#"{\"com"#), "{sse}");
+        assert!(sse.contains(r#"mand\":\"ls\"}"#), "{sse}");
+        assert!(sse.contains(r#""stop_reason":"tool_use""#), "{sse}");
+    }
+
+    /// With `stream_options.include_usage` the counts arrive in a final chunk
+    /// carrying no choices, *after* the one that carried the finish reason.
+    #[test]
+    fn usage_arrives_after_the_finish_reason_and_still_lands() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            r#"{"choices":[{"finish_reason":"stop","delta":{}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":27079,"completion_tokens":48,"prompt_tokens_details":{"cached_tokens":50}}}"#,
+        ]);
+        assert!(sse.contains(r#""output_tokens":48"#), "{sse}");
+        assert!(sse.contains(r#""cache_read_input_tokens":50"#), "{sse}");
+        // prompt_tokens is inclusive of the cached ones; Anthropic wants them disjoint.
+        assert!(sse.contains(r#""input_tokens":27029"#), "{sse}");
+        assert!(sse.contains(r#""stop_reason":"end_turn""#), "{sse}");
+    }
+
+    #[test]
+    fn a_length_finish_maps_to_max_tokens() {
+        let sse =
+            chat_stream(&[r#"{"choices":[{"finish_reason":"length","delta":{"content":"x"}}]}"#]);
+        assert!(sse.contains(r#""stop_reason":"max_tokens""#), "{sse}");
+    }
+
+    #[test]
+    fn the_stream_is_well_formed_anthropic_sse() {
+        let sse = chat_stream(&[r#"{"choices":[{"delta":{"content":"hi"}}]}"#]);
+        for expected in [
+            "event: message_start",
+            "event: content_block_start",
+            "event: content_block_delta",
+            "event: content_block_stop",
+            "event: message_delta",
+            "event: message_stop",
+        ] {
+            assert!(sse.contains(expected), "missing {expected}: {sse}");
+        }
+    }
+
     // ---- the response direction ----
 
     fn encode(events: &[&str]) -> String {
@@ -2124,6 +2566,30 @@ enum AnthropicBlock {
     Ignored,
 }
 
+/// One Anthropic SSE frame.
+fn sse(kind: &str, body: Value) -> Vec<u8> {
+    format!(
+        "event: {kind}\ndata: {}\n\n",
+        serde_json::to_string(&body).unwrap_or_else(|_| "{}".into())
+    )
+    .into_bytes()
+}
+
+impl Usage {
+    /// The shape an Anthropic client reads counts from.
+    fn anthropic(&self) -> Value {
+        if !self.reported {
+            return json!({"input_tokens": 0, "output_tokens": 0});
+        }
+        json!({
+            "input_tokens": self.input,
+            "cache_read_input_tokens": self.cache_read,
+            "cache_creation_input_tokens": self.cache_write,
+            "output_tokens": self.output,
+        })
+    }
+}
+
 /// The token counts an Anthropic client expects, made disjoint.
 #[derive(Default, Clone, Copy)]
 struct Usage {
@@ -2150,11 +2616,7 @@ impl AnthropicEncoder {
     }
 
     fn frame(kind: &str, body: Value) -> Vec<u8> {
-        format!(
-            "event: {kind}\ndata: {}\n\n",
-            serde_json::to_string(&body).unwrap_or_else(|_| "{}".into())
-        )
-        .into_bytes()
+        sse(kind, body)
     }
 
     /// Feed one decoded Responses event; get the Anthropic frames it produces.
@@ -2340,14 +2802,6 @@ impl AnthropicEncoder {
     }
 
     fn anthropic_usage(&self) -> Value {
-        if !self.usage.reported {
-            return json!({"input_tokens": 0, "output_tokens": 0});
-        }
-        json!({
-            "input_tokens": self.usage.input,
-            "cache_read_input_tokens": self.usage.cache_read,
-            "cache_creation_input_tokens": self.usage.cache_write,
-            "output_tokens": self.usage.output,
-        })
+        self.usage.anthropic()
     }
 }
