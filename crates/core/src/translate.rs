@@ -3655,7 +3655,7 @@ pub fn anthropic_to_chat_completions(
     };
 
     let mut dropped = Vec::new();
-    let mut note = |field: &str, dropped: &mut Vec<String>| {
+    let note = |field: &str, dropped: &mut Vec<String>| {
         if !dropped.iter().any(|d| d == field) {
             dropped.push(field.to_string());
         }
