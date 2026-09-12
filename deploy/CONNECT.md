@@ -4,10 +4,8 @@ Ask Bharath for the gateway key if you don't have one.
 
 ---
 
-## Claude Code (Anthropic subscription)
+## Claude Code
 
-If you have your own Claude subscription, the gateway forwards your
-credential to Anthropic — you keep your existing billing relationship.
 
 ```bash
 unset CLAUDE_CODE_USE_BEDROCK
@@ -17,22 +15,30 @@ export ENABLE_TOOL_SEARCH=true
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
 ```
 
-Use Anthropic models as you normally would. The gateway routes them through
-and captures traffic for observability.
+Pick any model from the [models](#complete-list-of-supported-models) list below with:
+```bash
+claude --model=bedrock-claude-opus-5
+```
 
----
+### Subscription users
 
-## Claude Code (via Bedrock)
+If you have your own Claude subscription, the gateway forwards your
+credential to Anthropic — you keep your existing billing relationship.
 
-No Anthropic subscription or AWS credentials needed — the gateway handles
-Bedrock authentication.
+Use Anthropic models as you normally would. You are also free to pick any other
+model from the [models](#complete-list-of-supported-models) list below.
+
+### Bedrock users
+
+No AWS credentials needed — the gateway handles Bedrock authentication.
+
+You will want the following optional configuration if you are using Anthropic
+models exclusively via Bedrock
 
 ```bash
-unset CLAUDE_CODE_USE_BEDROCK
-export ANTHROPIC_BASE_URL=https://gateway-int.tuneloop.io
-export ANTHROPIC_AUTH_TOKEN=<your-gateway-key>
-export ENABLE_TOOL_SEARCH=true
-export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=bedrock-claude-haiku-4-5
+export ANTHROPIC_DEFAULT_SONNET_MODEL=bedrock-claude-sonnet-5
+export ANTHROPIC_DEFAULT_OPUS_MODEL=bedrock-claude-opus-5
 ```
 
 Open the model picker with `/model` — the Bedrock models show up as:
@@ -41,6 +47,7 @@ Open the model picker with `/model` — the Bedrock models show up as:
 - `bedrock-claude-sonnet-5`
 - `bedrock-claude-opus-5`
 - `bedrock-claude-opus-4-8`
+- `bedrock-claude-fable-5-1`
 
 ---
 
@@ -62,6 +69,11 @@ name = "tuneloop"
 base_url = "https://gateway-int.tuneloop.io/v1"
 env_key = "TUNELOOP_API_KEY"
 wire_api = "responses"
+```
+
+Pick any model from the [models](#complete-list-of-supported-models) list below with:
+```bash
+codex -m gpt-6-astra
 ```
 
 ---
@@ -130,16 +142,6 @@ Models from an [OpenCode Go](https://opencode.ai/docs/go) subscription route
 through the gateway like any other provider. The gateway holds the OpenCode key,
 so you do not configure one.
 
-Use the **Anthropic subscription** setup above — the one that puts the gateway
-key in `ANTHROPIC_CUSTOM_HEADERS`. That is what lets both halves work at once:
-`claude-*` requests forward your own subscription credential, and OpenCode
-requests have it stripped and the gateway's OpenCode key substituted.
-
-Do **not** use `ANTHROPIC_AUTH_TOKEN=<gateway-key>` for this. That variable
-replaces the `Authorization` header, which is where Claude Code carries your
-subscription token — so the gateway has nothing of yours to forward and your
-Anthropic traffic stops billing against your subscription.
-
 These ids do not appear in `/model`, which only lists ids containing `claude` or
 `anthropic`. Set one explicitly:
 
@@ -148,7 +150,8 @@ claude --model opencode-go-deepseek-v4.1-flash
 ```
 
 All 28 models on the plan are reachable. The id is always `opencode-go-` plus
-OpenCode's own model id, and `GET /v1/models` on the gateway lists them:
+OpenCode's own model id; the [models](#complete-list-of-supported-models) list below spells each one out, and
+`GET /v1/models` on the gateway serves the same set:
 
 | Family | Ids (`opencode-go-` + …) |
 | --- | --- |
@@ -162,9 +165,6 @@ OpenCode's own model id, and `GET /v1/models` on the gateway lists them:
 | Other | `grok-4.6`, `gpt-5.6-luna`, `longcat-2.0` |
 | Contributor | `muse-spark-1.3-contributor`, `muse-spark-1.2-contributor` |
 
-OpenCode serves each model over exactly one API format, so the gateway spreads
-them across three providers and translates where it has to. That is invisible
-from the client: every id above is asked for the same way.
 
 Two ids want a word of warning. `opencode-go-deepseek-v4-flash` needs the
 "models hosted in China" opt-in on your workspace's Go page. The two MiMo models
@@ -174,11 +174,93 @@ text — tracked in [docs/chat-completions-adapter.md](../docs/chat-completions-
 
 Two known rough edges:
 
-- **`count_tokens` is not served by OpenCode** and returns a 404. Claude Code
-  calls it internally, so context accounting may be off on these models. Being
-  measured before it is fixed — see
-  [docs/opencode-go-provider.md](../docs/opencode-go-provider.md).
 - **Usage limits are the subscription's, not yours.** The plan has 5-hour,
   weekly and monthly caps that everyone pointed at this gateway shares. Captures
   carry your key prefix, so consumption is attributable per person even though
   the limit is not.
+
+---
+
+## Complete list of supported models
+
+These are the exact IDs you will use to connect to the gateway. `GET /v1/models`
+serves this same set — an id that is not here is not refused, it falls through
+to the default provider for the wire and reaches an upstream that has never
+heard of it, so copy rather than guess.
+
+### Anthropic — your own subscription
+
+Only if you have a Claude subscription: the gateway forwards your credential to
+Anthropic and you keep your billing relationship. It holds no Anthropic key of
+its own, so without a subscription these come back as a 403 asking you to send
+yours.
+
+- `claude-opus-5`
+- `claude-sonnet-5`
+- `claude-haiku-4-5`
+- `claude-fable-5-1`
+
+Any other `claude-*` id reaches Anthropic too — the four above are what the
+`/model` picker lists, but a newer id routes the day Anthropic ships it.
+`claude-*` is a routing pattern rather than a model, so asking for it literally
+is refused.
+
+### OpenAI — our API key, use sparingly
+
+These bill to our OpenAI account.
+
+- `gpt-6-astra`
+- `gpt-5.6-sol`
+- `gpt-5.6-terra`
+- `gpt-5.6-luna`
+- `gpt-5.5`
+- `gpt-5.2`
+
+Legacy ids such as `gpt-5.3-codex` still route via `codex -m` even though they
+are not advertised.
+
+### Claude via Bedrock — our API key, and we have credits
+
+- `bedrock-claude-haiku-4-5`
+- `bedrock-claude-sonnet-5`
+- `bedrock-claude-opus-5`
+- `bedrock-claude-opus-4-8`
+- `bedrock-claude-fable-5-1`
+
+The `/model` picker shows every one but Haiku with a `[1m]` suffix — a Claude
+Code context-window hint. Either spelling routes to the same place.
+
+### OpenCode Go — one shared $10 subscription
+
+All 28 models on the plan. These do not appear in `/model`, so set one with
+`--model`. The usage caps and the two rough edges are described under
+[OpenCode Go models](#opencode-go-models) above.
+
+- `opencode-go-deepseek-v4.1-flash`
+- `opencode-go-deepseek-v4-pro`
+- `opencode-go-deepseek-v4-flash`
+- `opencode-go-deepseek-v4-flash-vision-exp`
+- `opencode-go-kimi-k3`
+- `opencode-go-minimax-m3`
+- `opencode-go-minimax-m2.7`
+- `opencode-go-minimax-m2.5`
+- `opencode-go-qwen3.8-max`
+- `opencode-go-qwen3.8-flash`
+- `opencode-go-qwen3.7-max`
+- `opencode-go-qwen3.7-plus`
+- `opencode-go-qwen3.6-plus`
+- `opencode-go-gpt-5.6-luna`
+- `opencode-go-grok-4.6`
+- `opencode-go-muse-spark-1.3-contributor`
+- `opencode-go-muse-spark-1.2-contributor`
+- `opencode-go-glm-5.3`
+- `opencode-go-glm-5.3-flash`
+- `opencode-go-glm-5.2`
+- `opencode-go-glm-5.1`
+- `opencode-go-kimi-k2.7-code`
+- `opencode-go-kimi-k2.6`
+- `opencode-go-mimo-v2.5-pro`
+- `opencode-go-mimo-v2.5`
+- `opencode-go-hy4-preview`
+- `opencode-go-hy3`
+- `opencode-go-longcat-2.0`
