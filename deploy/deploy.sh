@@ -86,14 +86,36 @@ if ! $SKIP_BUILD; then
   # Braces around ${ECR} are not style: in zsh `$ECR:latest` applies the `:l`
   # lowercase modifier and leaves `atest`, silently tagging a repository that
   # does not exist.
-  say "build and push ${ECR}:latest"
-  run docker buildx build \
-    --platform linux/amd64 \
-    --cache-from type=registry,ref=${ECR}:buildcache \
-    --cache-to   type=registry,ref=${ECR}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true \
-    -t ${ECR}:latest \
-    -t ${ECR}:${COMMIT} \
+  #
+  # An array rather than backslash continuations. The continuation form is one
+  # wrapped line away from disaster: break it inside the --cache-to value and
+  # the tags and --push land on an orphaned line, so docker builds happily,
+  # pushes nothing, and the shell reports `command not found` for the remains.
+  # An array has no continuations to break.
+  CACHE_FROM="type=registry,ref=${ECR}:buildcache"
+  CACHE_TO="${CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
+  BUILD_ARGS=(
+    --platform linux/amd64
+    --cache-from "$CACHE_FROM"
+    --cache-to "$CACHE_TO"
+    -t "${ECR}:latest"
+    -t "${ECR}:${COMMIT}"
     --push .
+  )
+
+  say "build and push ${ECR}:latest"
+  run docker buildx build "${BUILD_ARGS[@]}"
+
+  # `--push` is inside BUILD_ARGS, so a build that ran without pushing is a
+  # broken invocation rather than a normal outcome. Confirm the tag actually
+  # landed in the registry instead of trusting that it did.
+  if ! $DRY_RUN; then
+    aws ecr describe-images --region "$REGION" \
+        --repository-name "${ECR#*/}" --image-ids imageTag="$COMMIT" \
+        --query 'imageDetails[0].imagePushedAt' --output text \
+      || die "no image tagged $COMMIT in ECR: the build did not push"
+  fi
+
   # If this fails, re-run the script — every layer is a cache hit and it goes
   # straight to the push. Do NOT `docker push`: the docker-container builder
   # leaves nothing new in the local store, so that ships an older image.
