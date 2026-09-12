@@ -151,10 +151,33 @@ kubectl logs -n "$NAMESPACE" "$POD" -c migrate 2>&1 | tail -5 \
 
 echo
 echo "-- health, and the one number that must never be quietly nonzero"
-kubectl exec -n "$NAMESPACE" "$POD" -c gateway -- \
-  wget -qO- http://127.0.0.1:4318/healthz \
-  || die "gateway is not answering /healthz"
-echo
+# Not `kubectl exec ... wget`: the runtime image is debian-slim with only
+# ca-certificates added, so wget does not exist and the exec fails with
+# "executable file not found" -- which this then reported as "the gateway is
+# not answering", failing a deploy that had in fact succeeded. A check that
+# cries wolf is worse than no check, because the next person rolls back a good
+# release on the strength of it.
+#
+# Reachability is already proven by the time we get here: gateway.yaml has a
+# readinessProbe on /healthz, and the kubelet performs that GET itself, so
+# `rollout status` returning means /healthz answered 200. What it does not
+# surface is the body, and `traces_dropped` is in the body -- a lost trace is
+# a lost eval sample, so it is a release-blocking number rather than a metric.
+kubectl port-forward -n "$NAMESPACE" deployment/gateway 18318:4318 >/dev/null 2>&1 &
+PF=$!
+trap 'kill $PF 2>/dev/null' EXIT
+for _ in $(seq 20); do
+  curl -sf http://127.0.0.1:18318/healthz >/dev/null 2>&1 && break
+  sleep 0.3
+done
+HEALTH=$(curl -s http://127.0.0.1:18318/healthz) || die "gateway is not answering /healthz"
+kill $PF 2>/dev/null || true
+trap - EXIT
+echo "   $HEALTH"
+case "$HEALTH" in
+  *'"traces_dropped":0'*) ;;
+  *) die "traces are being dropped: $HEALTH" ;;
+esac
 
 echo
 echo "-- image actually running"
