@@ -110,7 +110,7 @@ if ! $SKIP_BUILD; then
   # broken invocation rather than a normal outcome. Confirm the tag actually
   # landed in the registry instead of trusting that it did.
   if ! $DRY_RUN; then
-    aws ecr describe-images --region "$REGION" \
+    aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" \
         --repository-name "${ECR#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
       || die "no image tagged $COMMIT in ECR: the build did not push"
