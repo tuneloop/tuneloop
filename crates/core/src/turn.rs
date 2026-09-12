@@ -1,0 +1,698 @@
+//! Which requests carry a routing decision.
+//!
+//! A coding agent turns one developer ask into a long run of API calls: the
+//! ask itself, then a tool result, then another, for a median of six and a
+//! maximum of sixty-three. Routing decides once, at the ask, and everything
+//! that follows serves on the model that decision picked. So the first
+//! question the router asks of a request is not "which model" but "is this
+//! mine to decide".
+//!
+//! Getting it wrong is not a small error. Re-deciding mid-turn moves a
+//! conversation off a warm cache for no reason; never deciding leaves the
+//! client's default in place forever.
+//!
+//! Two harnesses, two different amounts of help. Codex states its own
+//! structure in `x-codex-turn-metadata` -- a turn id that continuations
+//! inherit, and whether the turn came from the developer, the harness, or a
+//! subagent. Claude Code says nothing, so the shape of the request has to
+//! answer it.
+//!
+//! The division of labour here is the same on both wires, which is what keeps
+//! one type describing both: **structure says whether a turn is starting, and
+//! the harness's own metadata says whose turn it is.** A request whose last
+//! entry is a tool result is a continuation on any wire, header or no header.
+
+use crate::config::Wire;
+
+/// What a request is, from the router's point of view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// The developer's own ask. This is where a routing decision is taken, and
+    /// it holds until the next one.
+    User,
+    /// A turn the harness started for itself. It is routed -- it is a real
+    /// call that costs real money -- but it never changes what the session's
+    /// own turns are served on. See [`HarnessPrompt`].
+    Harness(HarnessPrompt),
+    /// A subagent's turn. A decision of its own, on its own lineage: the
+    /// conversation is separate from the one the developer is watching.
+    Subagent,
+    /// Inside a turn already under way -- a tool result coming back, a
+    /// continuation the harness drove. Serves on whatever the turn was
+    /// decided onto.
+    Continuation,
+    /// The body is not one we can read this way. Nothing is decided, and the
+    /// caller serves the model the client asked for.
+    ///
+    /// Distinct from [`Turn::Continuation`] on purpose: a continuation is a
+    /// positive finding about a request we understood, and treating an
+    /// unreadable body as one would silently pin every such request to a
+    /// session it may have nothing to do with.
+    Indeterminate,
+}
+
+impl Turn {
+    /// Whether a routing decision is taken here.
+    ///
+    /// True for a harness prompt as well as a developer ask: the suggestion
+    /// call and the security monitor are requests in their own right, and the
+    /// config has rules that reach them. What separates them is
+    /// [`Turn::pins`], not whether they route at all.
+    pub fn decides(self) -> bool {
+        matches!(self, Turn::User | Turn::Harness(_) | Turn::Subagent)
+    }
+
+    /// Whether the decision taken here becomes the session's model until the
+    /// next developer ask.
+    ///
+    /// Only a developer's own turn pins. A harness prompt routes and is
+    /// forgotten; a subagent runs on a lineage of its own and must not drag
+    /// the main thread with it.
+    pub fn pins(self) -> bool {
+        matches!(self, Turn::User)
+    }
+
+    /// The name recorded on a capture.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Turn::User => "user",
+            Turn::Harness(_) => "harness",
+            Turn::Subagent => "subagent",
+            Turn::Continuation => "continuation",
+            Turn::Indeterminate => "indeterminate",
+        }
+    }
+}
+
+/// A call the harness makes for its own purposes, on the developer's behalf
+/// but not at the developer's request.
+///
+/// These are turn *starts* by every structural test -- they carry a fresh user
+/// message, the full conversation, the same tools -- and on captured traffic
+/// they outnumber real asks four to one. Routing them as developer asks would
+/// send a classifier call after each one and let a title-generation prompt
+/// decide what the next hour of work runs on.
+///
+/// The list is matched from captures rather than inferred, and every match is
+/// recorded, so a client release that changes the wording shows up as a shift
+/// in the distribution rather than as quietly worse routing. That is the same
+/// discipline the unsupported-field lists use, for the same reason: these are
+/// strings the client owns and we do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessPrompt {
+    /// Claude Code's safety check on its own agent. Cheapest tier, always: it
+    /// reads a 125KB system prompt that is identical every time, so one cache
+    /// build pays for hundreds of calls.
+    SecurityMonitor,
+    /// The "what might you type next" hint under the prompt box.
+    NextPromptSuggestion,
+    /// Naming the conversation for the session list.
+    ConversationTitle,
+    /// A slash command echoed back into the conversation.
+    SlashCommandEcho,
+    /// A one-token call whose only purpose is to read the rate-limit headers
+    /// off the response.
+    QuotaProbe,
+    /// A turn Codex started on its own account rather than the developer's,
+    /// stated by the harness as `thread_source: system`.
+    ///
+    /// Unlike the Claude Code entries above, nothing here is inferred: the
+    /// harness names it. What it is *for* -- compaction, review, something
+    /// else -- is deliberately not recorded, because the header does not say
+    /// and the body of these calls is three items long.
+    HarnessThread,
+}
+
+impl HarnessPrompt {
+    /// Whether this call reads a cache prefix of its own, or shares the
+    /// developer's.
+    ///
+    /// The distinction decides whether forcing it to the cheapest tier saves
+    /// money or costs it, and the two classes genuinely differ. The security
+    /// monitor has its own system prompt and shares nothing, so one rebuild on
+    /// a cheap model buys every later call. A suggestion call reads a median
+    /// 57k tokens off the *main thread's* prefix, so sending it to another
+    /// model forks a second copy of the conversation and pays to build it.
+    ///
+    /// Both reference gateways send housekeeping to the cheapest tier
+    /// unconditionally. On this traffic that is right for one class and wrong
+    /// for the other.
+    pub fn has_own_lineage(self) -> bool {
+        match self {
+            HarnessPrompt::SecurityMonitor => true,
+            HarnessPrompt::ConversationTitle => true,
+            // Reads nothing at all, so there is no lineage to fork.
+            HarnessPrompt::QuotaProbe => true,
+            // Measured, not assumed: 16 captured calls carry 11 distinct
+            // `prompt_cache_key` values and never the main thread's.
+            HarnessPrompt::HarnessThread => true,
+            HarnessPrompt::NextPromptSuggestion => false,
+            HarnessPrompt::SlashCommandEcho => false,
+        }
+    }
+
+    /// The name recorded on a capture, so drift is a query rather than a
+    /// surprise.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HarnessPrompt::SecurityMonitor => "security_monitor",
+            HarnessPrompt::NextPromptSuggestion => "next_prompt_suggestion",
+            HarnessPrompt::ConversationTitle => "conversation_title",
+            HarnessPrompt::SlashCommandEcho => "slash_command_echo",
+            HarnessPrompt::QuotaProbe => "quota_probe",
+            HarnessPrompt::HarnessThread => "harness_thread",
+        }
+    }
+}
+
+/// What one request says about the turn it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnRead {
+    pub turn: Turn,
+    /// The harness's own identifier for this turn, when it states one.
+    ///
+    /// Continuations inherit it, which makes it the natural key for "what did
+    /// we decide for this turn" -- no inference, no heuristic grouping. Only
+    /// Codex supplies one today; on Claude Code this is `None` and the
+    /// equivalent grouping comes from the cache lineage instead.
+    pub turn_id: Option<String>,
+}
+
+impl TurnRead {
+    fn plain(turn: Turn) -> Self {
+        Self {
+            turn,
+            turn_id: None,
+        }
+    }
+}
+
+/// Read one request.
+///
+/// `header` looks up an inbound request header by lowercase name. It is a
+/// closure rather than a map so this stays free of any HTTP type -- the same
+/// reason config takes an env lookup.
+pub fn read<'a>(wire: Wire, header: impl Fn(&str) -> Option<&'a str>, body: &[u8]) -> TurnRead {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return TurnRead::plain(Turn::Indeterminate);
+    };
+    read_of(wire, header, &value)
+}
+
+/// As [`read`], for a caller that has already parsed the body.
+///
+/// The routing path parses once and asks both questions of the result — this
+/// one and [`crate::cache::anchors_of`] — because the bodies involved run to
+/// 150KB and parsing one twice to answer two questions about it is work for
+/// nothing.
+pub fn read_of<'a>(
+    wire: Wire,
+    header: impl Fn(&str) -> Option<&'a str>,
+    value: &serde_json::Value,
+) -> TurnRead {
+    match wire {
+        Wire::AnthropicMessages => read_anthropic(value),
+        Wire::OpenaiResponses => read_responses(header, value),
+        // Nothing we serve sends one, and guessing at a shape we have never
+        // captured would be a decision made on no evidence.
+        Wire::OpenaiChatCompletions => TurnRead::plain(Turn::Indeterminate),
+    }
+}
+
+/// Claude Code's `anthropic_messages` body.
+fn read_anthropic(value: &serde_json::Value) -> TurnRead {
+    let Some(ask) = trailing_ask(value) else {
+        return TurnRead::plain(Turn::Continuation);
+    };
+    match harness_prompt(value, &ask) {
+        Some(prompt) => TurnRead::plain(Turn::Harness(prompt)),
+        None => TurnRead::plain(Turn::User),
+    }
+}
+
+/// The developer-visible text of the last message, when this request starts a
+/// turn; `None` when it continues one.
+///
+/// Two things make this harder than reading `messages.last()`.
+///
+/// The first is the `mid-conversation-system` beta: Claude Code appends a
+/// `system`-role entry to the conversation on 39.7% of captured requests, so
+/// the raw last element is a system note rather than the turn. Reading it
+/// without the skip called 336 of 414 continuations fresh asks -- the single
+/// largest error available on this path, and silent.
+///
+/// The second is that a tool result arrives as a `user`-role message. The role
+/// alone therefore says nothing; what separates a developer ask from the agent
+/// handing itself a tool's output is whether the content carries a
+/// `tool_result` block.
+fn trailing_ask(value: &serde_json::Value) -> Option<String> {
+    let messages = value.get("messages")?.as_array()?;
+    let last = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(serde_json::Value::as_str) != Some("system"))?;
+
+    if last.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+        return None;
+    }
+    match last.get("content") {
+        Some(serde_json::Value::String(text)) => Some(text.clone()),
+        Some(serde_json::Value::Array(blocks)) => {
+            if blocks.iter().any(|b| block_type(b) == Some("tool_result")) {
+                return None;
+            }
+            Some(
+                blocks
+                    .iter()
+                    .filter(|b| block_type(b) == Some("text"))
+                    .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn block_type(block: &serde_json::Value) -> Option<&str> {
+    block.get("type").and_then(serde_json::Value::as_str)
+}
+
+/// A turn start Claude Code produced for itself, or `None` for a real ask.
+///
+/// Structural signals are checked first and win where they exist: a
+/// `max_tokens` of one and a schema demanding a title are properties of the
+/// request, not wording, so they survive a client release. The rest are
+/// openings matched verbatim from captures, because these calls are otherwise
+/// indistinguishable from a developer ask -- same tools, same system prompt,
+/// same model, same streaming.
+fn harness_prompt(value: &serde_json::Value, ask: &str) -> Option<HarnessPrompt> {
+    if value
+        .get("max_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|max| max <= QUOTA_PROBE_MAX_TOKENS)
+    {
+        return Some(HarnessPrompt::QuotaProbe);
+    }
+
+    if requests_a_title(value) {
+        return Some(HarnessPrompt::ConversationTitle);
+    }
+
+    // Checked against the system prompt before anything is checked against the
+    // ask, because the monitor's ask is a *transcript of the conversation it
+    // is watching*: a developer who ran a slash command has the echo of it
+    // quoted inside, and matching openings against that text would read the
+    // monitor as the thing it is monitoring.
+    if system_blocks(value).any(|text| text.trim_start().starts_with(SECURITY_MONITOR_OPENING)) {
+        return Some(HarnessPrompt::SecurityMonitor);
+    }
+
+    let ask = ask.trim_start();
+    if ask.starts_with(SUGGESTION_MODE_OPENING) {
+        return Some(HarnessPrompt::NextPromptSuggestion);
+    }
+    if ask.starts_with(SLASH_COMMAND_OPENING) {
+        return Some(HarnessPrompt::SlashCommandEcho);
+    }
+    None
+}
+
+/// A structured-output request whose schema asks for exactly a title.
+fn requests_a_title(value: &serde_json::Value) -> bool {
+    let Some(config) = value.get("output_config") else {
+        return false;
+    };
+    fn mentions_title(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.contains_key("title") || map.values().any(mentions_title)
+            }
+            serde_json::Value::Array(items) => items.iter().any(mentions_title),
+            _ => false,
+        }
+    }
+    mentions_title(config)
+}
+
+/// The system prompt, block by block rather than joined.
+///
+/// Joined is the wrong shape for the one question asked of it. Claude Code
+/// sends the system prompt as three blocks and puts a billing header in the
+/// first, so a prompt that unmistakably *opens* with a known line does not
+/// open the concatenation — the version of this that tested the joined string
+/// read every security-monitor call as a developer ask.
+fn system_blocks(value: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let blocks = match value.get("system") {
+        Some(serde_json::Value::String(text)) => vec![text.as_str()],
+        Some(serde_json::Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+            .collect(),
+        _ => Vec::new(),
+    };
+    blocks.into_iter()
+}
+
+/// Codex's `openai_responses` body, plus its turn metadata when it sent any.
+///
+/// The structural half mirrors the Anthropic path exactly: a trailing tool
+/// output is a continuation, a trailing `user` message starts a turn. What the
+/// header adds is *whose* turn -- and the id that ties continuations to it.
+///
+/// The fallback matters as much as the header. OpenCode speaks this wire and
+/// sends no Codex headers at all (58 of 199 captured Responses requests), so a
+/// reader that only knew how to read the header would decide nothing for that
+/// harness.
+fn read_responses<'a>(
+    header: impl Fn(&str) -> Option<&'a str>,
+    value: &serde_json::Value,
+) -> TurnRead {
+    let metadata = header(CODEX_TURN_METADATA_HEADER)
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let turn_id = metadata
+        .as_ref()
+        .and_then(|m| m.get("turn_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+
+    if !starts_a_turn(value) {
+        return TurnRead {
+            turn: Turn::Continuation,
+            turn_id,
+        };
+    }
+
+    let turn = match metadata
+        .as_ref()
+        .and_then(|m| m.get("thread_source"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("subagent") => Turn::Subagent,
+        // A turn the harness started for itself. It is a turn start by every
+        // structural test, and it is not the developer's.
+        Some("system") => Turn::Harness(HarnessPrompt::HarnessThread),
+        // Either the header said `user`, or there was no header and the
+        // structure is all we have. Both are a developer ask.
+        _ => Turn::User,
+    };
+    TurnRead { turn, turn_id }
+}
+
+/// Whether the last input item is a fresh user message rather than the agent
+/// feeding itself a tool's output.
+fn starts_a_turn(value: &serde_json::Value) -> bool {
+    let Some(last) = value.get("input").and_then(|i| i.as_array()).and_then(|i| i.last()) else {
+        return false;
+    };
+    last.get("role").and_then(serde_json::Value::as_str) == Some("user")
+}
+
+/// A `max_tokens` this small cannot produce an answer anyone reads; the call
+/// exists for the rate-limit headers on the response.
+const QUOTA_PROBE_MAX_TOKENS: u64 = 4;
+
+/// Openings matched verbatim from captured traffic. These are strings the
+/// client owns, so each match is recorded on the capture rather than only
+/// branched on -- a client release that rewords one shows up as a shift in the
+/// recorded distribution instead of as quietly worse routing.
+const SUGGESTION_MODE_OPENING: &str = "[SUGGESTION MODE";
+const SLASH_COMMAND_OPENING: &str = "<command-name>";
+/// Deliberately *not* the plan's original signal of "125KB system prompt and
+/// `max_tokens: 64`". Replayed over the corpus, four monitor calls arrived
+/// with `max_tokens: 8192`, and a size-and-budget rule read every one of them
+/// as a developer ask -- the expensive direction, since a monitor call carries
+/// the whole 125KB prefix. The prompt's own first line separates all 432.
+const SECURITY_MONITOR_OPENING: &str = "You are a security monitor for autonomous AI coding agents";
+
+const CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn none(_: &str) -> Option<&'static str> {
+        None
+    }
+
+    fn anthropic(body: &str) -> TurnRead {
+        read(Wire::AnthropicMessages, none, body.as_bytes())
+    }
+
+    fn responses(body: &str) -> TurnRead {
+        read(Wire::OpenaiResponses, none, body.as_bytes())
+    }
+
+    #[test]
+    fn a_typed_ask_is_the_developers_turn() {
+        let got = anthropic(
+            r#"{"model":"claude-opus-5","messages":[
+                 {"role":"user","content":[{"type":"text","text":"add a retry to the writer"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
+        assert!(got.turn.decides());
+        assert!(got.turn.pins());
+    }
+
+    #[test]
+    fn a_tool_result_continues_the_turn_despite_the_user_role() {
+        // The role says `user` because that is how the protocol carries a tool
+        // result. Deciding on the role alone re-routes mid-turn, every turn.
+        let got = anthropic(
+            r#"{"messages":[
+                 {"role":"user","content":[{"type":"text","text":"fix the build"}]},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"bash","input":{}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Continuation);
+        assert!(!got.turn.decides());
+    }
+
+    /// The largest error available on this path, and a silent one: 39.7% of
+    /// captured requests end in a `system`-role entry, and reading the raw
+    /// last element called 336 of 414 continuations fresh asks.
+    #[test]
+    fn a_trailing_system_note_does_not_hide_the_tool_result_behind_it() {
+        let got = anthropic(
+            r#"{"messages":[
+                 {"role":"user","content":[{"type":"text","text":"fix the build"}]},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"bash","input":{}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},
+                 {"role":"system","content":[{"type":"text","text":"<system-reminder>…</system-reminder>"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Continuation);
+    }
+
+    #[test]
+    fn a_trailing_system_note_does_not_hide_a_real_ask_either() {
+        let got = anthropic(
+            r#"{"messages":[
+                 {"role":"user","content":[{"type":"text","text":"now ship it"}]},
+                 {"role":"system","content":[{"type":"text","text":"<system-reminder>…</system-reminder>"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
+    }
+
+    #[test]
+    fn a_string_content_ask_reads_the_same_as_a_block_one() {
+        let got = anthropic(r#"{"messages":[{"role":"user","content":"say hi"}]}"#);
+        assert_eq!(got.turn, Turn::User);
+    }
+
+    #[test]
+    fn an_assistant_prefill_is_not_a_turn_start() {
+        let got = anthropic(
+            r#"{"messages":[{"role":"user","content":"hi"},
+                            {"role":"assistant","content":[{"type":"text","text":"Sure"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Continuation);
+    }
+
+    // --- the harness's own turn starts ------------------------------------
+
+    #[test]
+    fn the_security_monitor_is_named_by_its_own_system_prompt() {
+        // Shape taken from a captured monitor call: no tools, no stream, and
+        // an ask that is a transcript of the conversation being watched.
+        let got = anthropic(
+            r#"{"max_tokens":64,
+                "system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.263.b6e;"},
+                          {"type":"text","text":"You are a security monitor for autonomous AI coding agents.\n\n## Context\n"}],
+                "messages":[{"role":"user","content":"<transcript>\n{\"user\":\"push the branch\"}\n</transcript>"}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::SecurityMonitor));
+        assert!(got.turn.decides(), "it is still a real, billable call");
+        assert!(!got.turn.pins(), "and it must not decide the session's model");
+    }
+
+    /// The reason the monitor is matched on its prompt and not on its size.
+    /// Four captured monitor calls arrived with `max_tokens: 8192`, and the
+    /// plan's original signal — a 125KB system prompt *and* `max_tokens: 64` —
+    /// read every one of them as a developer ask.
+    #[test]
+    fn the_monitor_is_still_the_monitor_at_a_larger_max_tokens() {
+        let got = anthropic(
+            r#"{"max_tokens":8192,
+                "system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents.\n"}],
+                "messages":[{"role":"user","content":"<transcript>\n</transcript>"}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::SecurityMonitor));
+    }
+
+    /// A monitor call quotes the conversation it is watching, so a developer
+    /// who ran a slash command has that echo inside the monitor's own ask.
+    /// Checking openings against the ask first would read the watcher as the
+    /// watched.
+    #[test]
+    fn the_monitor_is_not_mistaken_for_what_it_quotes() {
+        let got = anthropic(
+            r#"{"max_tokens":64,
+                "system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents.\n"}],
+                "messages":[{"role":"user","content":"<transcript>\n{\"user\":\"<command-name>/model</command-name>\"}\n</transcript>"}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::SecurityMonitor));
+    }
+
+    #[test]
+    fn a_suggestion_call_is_not_a_developer_ask() {
+        let got = anthropic(
+            r#"{"messages":[{"role":"user","content":"[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]\n\nFIRST:"}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::NextPromptSuggestion));
+    }
+
+    #[test]
+    fn a_title_request_is_named_by_its_schema_rather_than_its_wording() {
+        let got = anthropic(
+            r#"{"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}}}}},
+                "messages":[{"role":"user","content":"<session> what's this repo about? </session>"}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::ConversationTitle));
+    }
+
+    #[test]
+    fn a_slash_command_echo_is_the_harness_talking() {
+        let got = anthropic(
+            r#"{"messages":[{"role":"user","content":"<command-name>/context</command-name>\n<command-message>context</command-message>"}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::SlashCommandEcho));
+    }
+
+    #[test]
+    fn a_quota_probe_is_recognised_by_a_budget_no_answer_fits_in() {
+        let got = anthropic(r#"{"max_tokens":1,"messages":[{"role":"user","content":"quota"}]}"#);
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::QuotaProbe));
+    }
+
+    /// Cheapest-tier-for-all-housekeeping is what both reference gateways do,
+    /// and on this traffic it is right for one class and wrong for another.
+    #[test]
+    fn lineage_separates_the_classes_that_can_be_moved_cheaply() {
+        assert!(HarnessPrompt::SecurityMonitor.has_own_lineage());
+        assert!(
+            !HarnessPrompt::NextPromptSuggestion.has_own_lineage(),
+            "a suggestion reads the main thread's prefix; moving it forks the conversation"
+        );
+    }
+
+    // --- the Responses wire -----------------------------------------------
+
+    #[test]
+    fn a_responses_user_message_starts_a_turn() {
+        let got = responses(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello!"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
+    }
+
+    #[test]
+    fn a_responses_tool_output_continues_one() {
+        let got = responses(
+            r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+                        {"type":"custom_tool_call_output","call_id":"c1","output":"ok"}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Continuation);
+    }
+
+    #[test]
+    fn codex_metadata_names_the_turn_and_whose_it_is() {
+        let metadata = r#"{"turn_id":"01a0920e-786f-7e02-bca3-4c232b57f6b5","thread_source":"subagent","request_kind":"turn"}"#;
+        let got = read(
+            Wire::OpenaiResponses,
+            |name| (name == "x-codex-turn-metadata").then_some(metadata),
+            br#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Subagent);
+        assert_eq!(
+            got.turn_id.as_deref(),
+            Some("01a0920e-786f-7e02-bca3-4c232b57f6b5")
+        );
+        assert!(got.turn.decides(), "a subagent turn is decided on its own");
+        assert!(!got.turn.pins(), "but never for the thread the developer sees");
+    }
+
+    /// A continuation inherits the turn id, which is what makes it the key for
+    /// "what did we already decide here" rather than something to infer.
+    #[test]
+    fn a_continuation_still_carries_the_turn_it_belongs_to() {
+        let metadata = r#"{"turn_id":"t-1","thread_source":"user"}"#;
+        let got = read(
+            Wire::OpenaiResponses,
+            |name| (name == "x-codex-turn-metadata").then_some(metadata),
+            br#"{"input":[{"type":"function_call_output","call_id":"c1","output":"ok"}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Continuation);
+        assert_eq!(got.turn_id.as_deref(), Some("t-1"));
+    }
+
+    #[test]
+    fn a_harness_thread_is_a_turn_start_that_is_not_the_developers() {
+        let metadata = r#"{"turn_id":"t-2","thread_source":"system"}"#;
+        let got = read(
+            Wire::OpenaiResponses,
+            |name| (name == "x-codex-turn-metadata").then_some(metadata),
+            br#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"summarise"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::HarnessThread));
+    }
+
+    /// OpenCode speaks this wire and sends no Codex headers — 58 of 199
+    /// captured Responses requests. Reading only the header would decide
+    /// nothing at all for that harness.
+    #[test]
+    fn the_structure_still_decides_when_no_harness_metadata_arrives() {
+        let got = responses(
+            r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
+        assert_eq!(got.turn_id, None);
+    }
+
+    #[test]
+    fn unreadable_metadata_falls_back_to_the_structure_rather_than_failing() {
+        let got = read(
+            Wire::OpenaiResponses,
+            |name| (name == "x-codex-turn-metadata").then_some("not json"),
+            br#"{"input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
+    }
+
+    // --- the edges --------------------------------------------------------
+
+    #[test]
+    fn a_body_we_cannot_read_decides_nothing_and_says_so() {
+        assert_eq!(anthropic("not json").turn, Turn::Indeterminate);
+        assert_eq!(
+            read(Wire::OpenaiChatCompletions, none, b"{}").turn,
+            Turn::Indeterminate,
+            "nothing we serve sends one; guessing at an uncaptured shape is not a decision"
+        );
+    }
+
+    #[test]
+    fn an_empty_conversation_is_not_a_turn_start() {
+        assert_eq!(anthropic(r#"{"messages":[]}"#).turn, Turn::Continuation);
+        assert_eq!(anthropic(r#"{"max_tokens":8}"#).turn, Turn::Continuation);
+    }
+}
