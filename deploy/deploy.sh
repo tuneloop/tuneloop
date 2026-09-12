@@ -24,6 +24,7 @@ ECR=762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router
 REGION=us-east-1
 NAMESPACE=tuneloop
 EXPECTED_CONTEXT=bbhat@tuneloop-router.us-east-1.eksctl.io
+AWS_PROFILE=AdministratorAccess-762233744949
 
 DRY_RUN=false
 SKIP_BUILD=false
@@ -73,7 +74,7 @@ if ! $SKIP_BUILD; then
   # fails at the push rather than at login.
   say "ECR login (expires every 12h)"
   if ! $DRY_RUN; then
-    aws ecr get-login-password --region "$REGION" \
+    aws ecr get-login-password --region "$REGION" --profile "$AWS_PROFILE" \
       | docker login --username AWS --password-stdin "${ECR%%/*}"
   fi
 
