@@ -55,7 +55,12 @@ and Claude Code onto a gpt model.
 | `CredentialProvider` trait (§4) | **pending** — the `Credential` enum serves the static-env case |
 | Per-provider price list (`Wire::price_list` is a stand-in) | **pending** — wrong for third-party hosts, right for everything configured |
 | `serde_yaml` is archived (§11) | **unaddressed** — still on 0.9, and downgraded: config is moving to the database (§4) |
-| M3 — `auto` routing decision (§9) | **designed against captured traffic, not built** — EV replayed at 33% saved on real sequences |
+| M3 — turn detection (`core::turn`) | **built** — one rule on both wires; 10.3% of 1,277 captured requests carry a developer decision, 33.8% are the security monitor |
+| M3 — cache warmth (`core::cache`) | **built** — prefix shadow table keyed `(tenant, provider, upstream model, prefix)`; 99.2% accurate with **zero** false "warm" on the Anthropic path, 100% on Bedrock |
+| M3 — `scripts/routing-replay.py` | **built** — replays both over Postgres + blobs; it is what corrected the monitor signal, the anchoring rule and the OpenAI path |
+| M3 — wiring either into the gateway | **not started** — `core` has them, the data plane does not call them |
+| M3 — tier config, classifier, EV decision, shadow mode | **designed against captured traffic, not built** — EV replayed at 33% saved on real sequences |
+| Multi-tenant `tenant` derivation (§9 M3) | **seam only** — `CacheScope::SELF_HOSTED` is a constant today; a hosted deployment passes the credential-owning account |
 | M3 — session correlation with the enterprise store, eval export | not started |
 | OpenCode Go as a provider; `optional:` providers; notional pricing for subscription turns | **provider entry, per-provider pricing and the cost-basis column done**, not yet dogfooded; `count_tokens` and per-developer credentials deferred — [docs/opencode-go-provider.md](docs/opencode-go-provider.md) |
 
@@ -740,7 +745,7 @@ is harness housekeeping, separated by a named exclusion list:
 
 | class | n | signal | own cache lineage |
 |---|---:|---|---|
-| security monitor | 391 | 125KB system prompt, `max_tokens: 64` | yes — 0/391 share the user anchor |
+| security monitor | 432 | its system prompt's own first line | yes — 0/432 share the user anchor |
 | next-prompt suggestion | 10 | ask opens `[SUGGESTION MODE` | **no** — 10/10 share it |
 | conversation title | 4 | `output_config` schema requesting `{title: string}` | yes |
 | slash-command echo | 3 | ask opens `<command-name>` | no |
@@ -751,7 +756,19 @@ So the classifier runs on **3.5%** of requests, which settles any worry about an
 LLM call per turn.
 
 Where a structural signal exists it wins — the title schema and the probe's
-`max_tokens` are properties, not wording. Suggestions and slash echoes have none:
+`max_tokens` are properties, not wording.
+
+**Corrected, 2026-09-11.** The monitor's signal above was `125KB system prompt`
+and `max_tokens: 64`, and it is wrong: four captured monitor calls arrive with
+`max_tokens: 8192`, and a size-and-budget rule reads every one of them as a
+developer ask — the expensive direction, since a monitor call carries the whole
+125KB prefix. The prompt's own opening line separates all 432. So the monitor
+joins the string-matched classes rather than the structural ones, which is the
+opposite of what this section assumed, and the match is recorded for the same
+reason theirs are. Second correction in the same place: the opening must be
+tested against each system *block*, not against the blocks joined — Claude Code
+puts a billing header in the first one, so the concatenation never starts with
+the prompt. Suggestions and slash echoes have none:
 they carry the full conversation, the same tools and system prompt, the same
 model, and stream. Only the ask's opening text separates them. Those entries are
 matched verbatim from captures and recorded as `harness_prompt_kind` on the
@@ -801,6 +818,22 @@ reported:
 | session timer, 5m TTL | 97.2% | 21/41 | 20 |
 | **prefix shadow table** | **99.4%** | **41/41** | **0** |
 
+Re-measured through the shipped implementation over 1,277 captured requests
+(`scripts/routing-replay.py`), which is a second implementation reaching the
+same numbers rather than the same analysis run twice:
+
+| provider | n | accuracy | misses caught | false "warm" |
+|---|---:|---:|---:|---:|
+| Anthropic API | 884 | 99.2% | 15/15 | **0** |
+| Bedrock | 101 | 100% | 11/11 | **0** |
+| OpenCode Go | 26 | 80.8% | 3/3 | **0** |
+
+Six of Anthropic's seven residual errors are the table starting empty against a
+prefix the provider had cached before the replay's window — a cold start, not a
+misprediction. OpenCode Go is the low row because it caches implicitly while the
+Claude Code client in front of it declares breakpoints anyway; the anchors are
+still read, they just describe a cache built on the provider's terms.
+
 LiteLLM's row is a constant, not a classifier: their key runs to the *last*
 marker, which on agent traffic is the conversation tail, so it never repeats —
 837 distinct keys across 866 requests.
@@ -813,13 +846,114 @@ cached prefix changes on 14.7% of consecutive turn pairs (and 0% after it), whic
 a clock cannot see. `session_id` is not the key either; one Claude Code session
 fans out to four or more prompt families with independent lineages.
 
-Two properties fall out. The model is part of the key, so routing away leaves the
+#### Whose cache — the key names a tenant
+
+The key is `(tenant, provider, upstream model, prefix digest)`. Two of those
+were learned rather than designed.
+
+**The tenant.** The anchor is Claude Code's system prompt, which is
+byte-identical for every developer on a client version — so without a tenant
+in the key, every customer of a hosted gateway reads warm off the first one's
+entries, on their very first turn, against a workspace holding nothing. Note
+this is not a flaw in the anchor: **the accuracy and the exposure are the same
+design choice.** Anchoring on the stable system prefix is exactly what lets a
+lookup survive across turns and sessions, and exactly what makes it shared.
+
+The tenant is the account that owns the provider credentials: a constant
+self-hosted, the team for a hosted deployment. That boundary is where two
+independent arguments coincide, which is what makes it defensible rather than a
+judgement call between them — it is a real correctness boundary, since
+providers isolate per workspace (Claude API) or per organization (Bedrock,
+Vertex) and never share across organizations; and it is a real trust boundary,
+since "warm, 41,928 tokens" on a chosen prefix is an oracle for whether someone
+else on this gateway sends exactly those bytes. The second argument is the
+load-bearing one: it needs no knowledge of a provider's policy, which differs by
+provider and changes without notice.
+
+Finer than that is wrong in the other direction. A team on one workspace shares
+a cache, so partitioning per developer or per gateway key is a silent
+undercount — a false "cold" is indistinguishable from a cold. Session is
+wronger still: one Claude Code session carries four or more independent
+lineages, and separate sessions of one developer genuinely share.
+
+Conservatism here is also not permanent. Because we record what the provider
+reported, merging two partitions is testable — predict warm across the boundary
+in shadow, see whether the provider agrees, and only then act on it.
+
+**The provider and upstream model**, from `Resolved`, rather than the name the
+client asked for. Two gateway ids aliasing one upstream model split a cache
+that is really shared; one gateway id whose `upstream_id` is re-pointed by a
+config edit keeps entries live against a cache that no longer exists. The
+first loses savings, the second is a false "warm".
+
+#### What the prior art does here — nothing, and instructively
+
+Neither reference router partitions, because neither keys on a stable shared
+prefix, so neither has the problem.
+
+**LiteLLM** (`router_utils/prompt_caching_cache.py`) keys
+`sha256(cacheable_prefix + tools) -> {model_id}`, TTL 300s, in a `DualCache`
+that is Redis-backed on a real proxy — no tenant, no key id, no team, no
+provider. It does not bite them because `extract_cacheable_prefix` runs to the
+*last* `cache_control` block, i.e. the conversation tail, so the key is
+near-unique per conversation by accident. The same property makes it inert:
+4.8% accuracy, 837 distinct keys over 866 requests.
+
+**The Go router** (`internal/proxy/session_key.go`) keys
+`sha256(apiKeyID, user_id, first_user_message)`. `apiKeyID` is in there as a
+domain separator against caller-controlled strings, by its own comment, not as
+a tenancy decision — and it is moot anyway, since `user_id` plus the first user
+message already scopes the key to one conversation. Warmth is the timer
+measured above (`cacheWarm` = `time.Since(pin.LastTurnEndedAt) <
+CacheTTLFor(provider)`), and provider and model are fields *on* the pin rather
+than parts of the key, which is why it cannot represent two models both warm.
+
+So the tradeoff is explicit rather than a matter of taste: state scoped to a
+conversation is tenancy-safe for free and measures 4.8% or 97%; state scoped to
+the content prefix measures 99.2% with zero false warms and has to name a
+tenant. One opaque string in the key is a cheap price for that.
+
+One convergence worth recording: the Go router carries
+`LastCachedReadTokens + LastCachedWriteTokens` on its pin, which is the same
+`cache_read + cache_creation` volume this table stores. That half is settled.
+
+Two further properties fall out. The model is part of the key, so routing away leaves the
 old model's entry live and a switch-back within its TTL is free — something a
 session timer cannot represent. And a request with no markers is skipped
 outright: it can neither hit nor write, which is a different state from a cold
 miss.
 
-**The OpenAI path needs none of this.** There are no markers, and the cache
+**Declared-versus-implicit is a property of the format, not of the request.**
+Tempting and wrong to read it off the body — markers present means the provider
+was told where to keep a prefix, markers absent means it decides for itself.
+Absent markers on the *Anthropic* wire mean neither: they mean the client
+declined to cache, and treating that as "the provider keeps everything" writes
+entries for prefixes Anthropic is holding nothing for. That mistake produced
+the only false "warm" answers this table has given in any replay, and it is the
+one class of error the whole design exists to have none of.
+
+**Revised: the OpenAI path can use the same table after all.** The rule below
+— warmth and size from the previous turn's usage, keyed on `prompt_cache_key` —
+works, and hashing running prefixes over `input` works better. Head to head over
+180 captured Responses requests:
+
+| | accuracy | false "warm" | requests it can answer for |
+|---|---:|---:|---:|
+| previous turn, keyed on `prompt_cache_key` | 93.5% | 2 | 169/180 |
+| **running-prefix digests** | **92.8%** | **1** | **180/180** |
+
+Every false "cold" on the digest row is a cold start, so in steady state it is
+99.4%. The key rule loses on both counts for one reason worth writing down:
+**`prompt_cache_key` is not unique to a lineage.** Codex hands a subagent the
+*parent thread's* key, so two conversations interleave under one entry and each
+one's prediction lands a turn behind the other's. Content-derived digests
+separate them with no header to read, which also covers the eleven captured
+requests that carry no `prompt_cache_key` at all.
+
+What survives of the paragraph below is the part that matters for routing
+economics rather than for lookup:
+
+**The OpenAI path needs no breakpoints.** There are no markers, and the cache
 absorbs the whole turn: `cache_read(N) = cache_read(N−1) + cache_write(N−1)` held
 on 35 of 37 turns keyed on `prompt_cache_key`. Warmth and size both come from the
 previous turn's recorded usage. Note also that retention there is **24h** against
