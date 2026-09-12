@@ -312,8 +312,19 @@ pub fn start(
 /// the client has its answer.
 async fn run(mut spool: Spool, mut rx: Receiver<Captured>) {
     tracing::info!(dir = %spool.dir().display(), "capture spool open");
+    // The routing decision, in shadow. It lives here rather than on the
+    // request path for two reasons: the body is already parsed here for
+    // `Shape`, so it costs a live request nothing; and this task is the one
+    // place a `&mut` table needs no lock. See `crate::shadow`.
+    let mut shadow = crate::shadow::RoutingShadow::new();
     while let Some(captured) = rx.recv().await {
-        let record = build_record(&captured);
+        let mut record = build_record(&captured);
+        let decision = shadow.decide(&captured.in_flight, record.status, &record.usage);
+        record.turn_kind = decision.turn_kind;
+        record.harness_prompt_kind = decision.harness_prompt_kind;
+        record.turn_id = decision.turn_id;
+        record.cache_warmth = decision.cache_warmth;
+        record.cache_prefix_tokens = decision.cache_prefix_tokens;
         if let Err(error) = spool.append(
             &record,
             &captured.in_flight.request_body,
@@ -473,6 +484,12 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         credential_mode: in_flight.credential_mode.to_string(),
         cost,
         anthropic_limits,
+        // Filled by the routing shadow after this record is built.
+        turn_kind: None,
+        harness_prompt_kind: None,
+        turn_id: None,
+        cache_warmth: None,
+        cache_prefix_tokens: None,
     }
 }
 
@@ -679,6 +696,12 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         credential_mode: in_flight.credential_mode.to_string(),
         cost,
         anthropic_limits,
+        // Filled by the routing shadow after this record is built.
+        turn_kind: None,
+        harness_prompt_kind: None,
+        turn_id: None,
+        cache_warmth: None,
+        cache_prefix_tokens: None,
     }
 }
 

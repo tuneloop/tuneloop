@@ -58,7 +58,7 @@ and Claude Code onto a gpt model.
 | M3 — turn detection (`core::turn`) | **built** — one rule on both wires; 10.3% of 1,277 captured requests carry a developer decision, 33.8% are the security monitor |
 | M3 — cache warmth (`core::cache`) | **built** — prefix shadow table keyed `(tenant, provider, upstream model, prefix)`; 99.2% accurate with **zero** false "warm" on the Anthropic path, 100% on Bedrock |
 | M3 — `scripts/routing-replay.py` | **built** — replays both over Postgres + blobs; it is what corrected the monitor signal, the anchoring rule and the OpenAI path |
-| M3 — wiring either into the gateway | **not started** — `core` has them, the data plane does not call them |
+| M3 — shadow mode in the gateway | **built** — both blocks run in the *writer*, filling `turn_kind`, `harness_prompt_kind`, `cache_warmth`, `cache_prefix_tokens` (migration 006). The request path is untouched, so §5's no-parse rule still holds. `scripts/shadow-check.py`, mutation-tested |
 | M3 — tier config, classifier, EV decision, shadow mode | **designed against captured traffic, not built** — EV replayed at 33% saved on real sequences |
 | Multi-tenant `tenant` derivation (§9 M3) | **seam only** — `CacheScope::SELF_HOSTED` is a constant today; a hosted deployment passes the credential-owning account |
 | M3 — session correlation with the enterprise store, eval export | not started |
@@ -1123,7 +1123,30 @@ publishing a wrong number is a test that can tell the two apart.
 #### Shipping order
 
 Shadow mode first: detect the turn, look up warmth, classify, compute the
-decision, **record it, and keep serving the model the client asked for.** That
+decision, **record it, and keep serving the model the client asked for.**
+
+**Where shadow mode runs — the writer, not the request path.** §5's first rule
+is that a request body is never parsed on the hot path, and shadow mode has to
+parse every one, because it runs on *named-model* traffic: `auto` traffic does
+not exist yet, so gating it on `auto` would observe nothing. The writer already
+parses each body for `Shape`, so running it there costs a live request nothing
+and leaves the rule intact.
+
+One caveat comes with that placement, stated now rather than discovered later:
+the writer sees exchanges in **completion** order, so a long turn is scored
+after shorter ones that started later. Within a conversation that cannot happen
+— an agent's next call waits for the previous answer — and across conversations
+the prefixes differ, so the entries never meet. The effect is that recorded
+warmth is very slightly pessimistic against what a request-path lookup would
+see. When the decision moves to the request path it reads from `message_start`
+at first token instead, which is where §2 says the counts arrive.
+
+Two failures here are silent rather than loud, so both have a test that dies
+without them. Probing *after* observing finds the entry the same request just
+wrote and calls everything warm — a 100% accuracy figure that means nothing.
+And keying on the client's model name rather than the resolved one splits a
+cache that two gateway aliases really share. `scripts/shadow-check.py` drives a
+mock that caches the way Anthropic does, and each mutation fails it. That
 yields a real distribution of `task_type` and of EV outcomes before a single
 request is re-routed, and it is the same discipline Weave uses for `shadowCosts`.
 It is also the only honest way to fill in the launch post's `[X]% cost savings`,

@@ -603,6 +603,41 @@ pub struct CaptureRecord {
     /// Absent for any upstream that is not Anthropic's own API.
     #[serde(default)]
     pub anthropic_limits: Option<AnthropicLimits>,
+
+    /// What the router would have decided, had it been deciding.
+    ///
+    /// Everything below is **shadow**: computed, recorded, and acted on by
+    /// nothing. It is the honest way to fill in the launch post's cost-savings
+    /// figure, since the counterfactual is exactly what these columns hold —
+    /// and the same discipline the reference gateways use for their own
+    /// shadow costs.
+    ///
+    /// All five are absent on a request no router would decide: an unmatched
+    /// route, a `count_tokens` call, a body that is not a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_kind: Option<String>,
+    /// Which of the harness's own prompts this was, when `turn_kind` is
+    /// `harness`. Recorded rather than only branched on: these are strings the
+    /// client owns, so a client release that rewords one shows up as a shift
+    /// in this distribution instead of as quietly worse routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_prompt_kind: Option<String>,
+    /// The harness's own id for the turn, when it states one. Only Codex does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// What the prefix shadow table said *before* this response arrived:
+    /// `warm`, `cold`, or `unmarked`.
+    ///
+    /// Scoring it needs no second column — `usage.cache_read_tokens > 0` is
+    /// what actually happened, so every row carries both the prediction and
+    /// the outcome and the accuracy is a query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_warmth: Option<String>,
+    /// The prefix size the table predicted, in tokens. This is the volume the
+    /// stay-or-move arithmetic prices a rebuild at, so its error against the
+    /// `cache_read + cache_creation` on the same row is the thing to watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_prefix_tokens: Option<u64>,
 }
 
 fn default_credential_mode() -> String {

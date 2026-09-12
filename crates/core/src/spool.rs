@@ -298,6 +298,11 @@ mod tests {
             credential_mode: "provider".into(),
             cost: Default::default(),
             anthropic_limits: None,
+            turn_kind: None,
+            harness_prompt_kind: None,
+            turn_id: None,
+            cache_warmth: None,
+            cache_prefix_tokens: None,
         }
     }
 

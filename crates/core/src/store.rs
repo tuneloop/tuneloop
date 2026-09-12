@@ -30,6 +30,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "005_cost_basis",
         include_str!("../../../migrations/005_cost_basis.sql"),
     ),
+    (
+        "006_routing_shadow",
+        include_str!("../../../migrations/006_routing_shadow.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -172,6 +176,7 @@ impl Store {
             .anthropic_limits
             .as_ref()
             .and_then(|l| serde_json::to_value(l).ok());
+        let cache_prefix_tokens = record.cache_prefix_tokens.map(|v| v as i64);
         let params: [&(dyn ToSql + Sync); 34] = [
             &record.id,
             &received_at,
@@ -220,6 +225,10 @@ impl Store {
         all.push(&upstream_ttft);
         all.push(&classifier);
         all.push(&cost_basis);
+        all.push(&record.turn_kind);
+        all.push(&record.harness_prompt_kind);
+        all.push(&record.cache_warmth);
+        all.push(&cache_prefix_tokens);
 
         let written =
             self.client
@@ -337,7 +346,8 @@ insert into requests (
     request_blob, response_blob, record,
     cost_usd, cost_absent, price_table_version, credential_mode, anthropic_limits,
     dispatch_ms, upstream_ttft_ms, classifier_ms,
-    cost_basis
+    cost_basis,
+    turn_kind, harness_prompt_kind, cache_warmth, cache_prefix_tokens
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -350,7 +360,8 @@ insert into requests (
     $33, $34, $35,
     $36, $37, $38, $39, $40,
     $41, $42, $43,
-    $44
+    $44,
+    $45, $46, $47, $48
 )
 on conflict (id) do nothing
 ";
