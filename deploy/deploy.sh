@@ -65,7 +65,12 @@ printf '   migrations in this image: %s\n' "$(echo "$PENDING" | tr '\n' ' ')"
 
 if ! $DRY_RUN; then
   say "tests"
-  cargo test --workspace --quiet 2>&1 | tail -3
+  # `cargo test --workspace` prints one summary per target, and the last of
+  # them is the doc-tests run, which has no tests -- so a `tail` of the output
+  # reports "0 passed" and reads like nothing ran. Total them instead.
+  cargo test --workspace --quiet 2>&1 \
+    | awk '/^test result:/ { p += $4; f += $6 }
+           END { printf "   %d passed, %d failed\n", p, f; exit (f > 0) }'
 fi
 
 # ------------------------------------------------------------- build & push
