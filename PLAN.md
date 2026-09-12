@@ -18,13 +18,37 @@ It is the substrate for the brief: once traces flow through the gateway, compari
 
 **Proof point:** a full day of Claude Code driven through the gateway, the §9 compatibility rows green, and `router show <id>` printing the complete request and response for any turn.
 
-## 1a. Status — 2026-09-08
+## 1a. Status — 2026-09-11
 
-M0, M1's streaming path and M2 are **done and dogfooded**. 261 unit tests pass,
-four end-to-end check scripts are green, and real sessions have run through the
+M0, M1's streaming path and M2 are **done and dogfooded**. 408 unit tests pass,
+six end-to-end check scripts are green, and real sessions have run through the
 gateway on every path it serves: Claude Code direct, Claude Code on a claude.ai
 subscription, Claude Code via Bedrock, Codex direct, Codex onto a Claude model,
 and Claude Code onto a gpt model.
+
+**M3's two building blocks are built and deployed, in shadow.** Turn detection
+and cache warmth run on every request the cluster serves, filling four columns
+that nothing reads — no classifier, no tier config, no routing. That is the
+order §9 sets out: a routing rule written before the distribution exists is
+written against an imagined workload, and the savings figure the launch post
+publishes is a counterfactual, which is what the columns hold.
+
+Both were corrected by replaying them over captured traffic rather than by
+reasoning about them, and the replay is kept (`scripts/routing-replay.py`):
+
+- The plan's security-monitor signal (`max_tokens: 64` and a 125KB system
+  prompt) missed four captured calls that arrive with `max_tokens: 8192`,
+  reading each as a developer ask.
+- Reading declared-versus-implicit caching off the *request* rather than the
+  format wrote entries for prefixes Anthropic was holding nothing for — the
+  only false "warm" answers the table has produced in any replay.
+- The OpenAI path does not need its own mechanism after all: running-prefix
+  digests beat the previous-turn `prompt_cache_key` rule on both false warms
+  (1 against 2) and coverage (180/180 against 169/180).
+
+The first cluster deploy is green: `006_routing_shadow` applied, `/healthz`
+reports `traces_dropped: 0`, and a local session scored 12/13 against what the
+provider reported with **zero false warms**.
 
 | Area | State |
 |---|---|
@@ -58,9 +82,12 @@ and Claude Code onto a gpt model.
 | M3 — turn detection (`core::turn`) | **built** — one rule on both wires; 10.3% of 1,277 captured requests carry a developer decision, 33.8% are the security monitor |
 | M3 — cache warmth (`core::cache`) | **built** — prefix shadow table keyed `(tenant, provider, upstream model, prefix)`; 99.2% accurate with **zero** false "warm" on the Anthropic path, 100% on Bedrock |
 | M3 — `scripts/routing-replay.py` | **built** — replays both over Postgres + blobs; it is what corrected the monitor signal, the anchoring rule and the OpenAI path |
+| M3 — deployed to the cluster | **done, 2026-09-11** — `deploy/deploy.sh` builds, pushes and rolls out, and checks the three things that fail silently: an expired ECR token, a build that did not push, and a migration that did not run |
 | M3 — shadow mode in the gateway | **built** — both blocks run in the *writer*, filling `turn_kind`, `harness_prompt_kind`, `cache_warmth`, `cache_prefix_tokens` (migration 006). The request path is untouched, so §5's no-parse rule still holds. `scripts/shadow-check.py`, mutation-tested |
 | M3 — tier config, classifier, EV decision, shadow mode | **designed against captured traffic, not built** — EV replayed at 33% saved on real sequences |
 | Multi-tenant `tenant` derivation (§9 M3) | **seam only** — `CacheScope::SELF_HOSTED` is a constant today; a hosted deployment passes the credential-owning account |
+| Shadow table across replicas | **not needed yet** — the table is in-memory per process, and `gateway.yaml` is `replicas: 1`. At two or more, a session landing on a pod that did not serve its previous turn reads cold: a systematic undercount, in the safe direction. Decide before scaling, not before |
+| Shadow table on the request path | **open** — it lives in the writer task today, where a `&mut` needs no lock. The classifier needs it on the request path, which is the first thing that work runs into |
 | M3 — session correlation with the enterprise store, eval export | not started |
 | OpenCode Go as a provider; `optional:` providers; notional pricing for subscription turns | **provider entry, per-provider pricing and the cost-basis column done**, not yet dogfooded; `count_tokens` and per-developer credentials deferred — [docs/opencode-go-provider.md](docs/opencode-go-provider.md) |
 
@@ -1153,6 +1180,24 @@ It is also the only honest way to fill in the launch post's `[X]% cost savings`,
 since the counterfactual is exactly what shadow mode records.
 
 M0 is the one that has to land fast. Every day it runs is a day of real traces.
+
+**Where this stands, 2026-09-11.** Detection, warmth and recording are built and
+deployed; classify, decide and the tier config are not. In order, and each
+gated on the one before:
+
+1. **Let it run.** The distribution of turn kinds, the warm/cold accuracy on
+   cluster traffic rather than replay, and the horizon — calls governed per
+   decision, which §3 says to observe rather than guess — are all queries over
+   the new columns now, not new code. The corpus median of 6 came from one
+   developer over two days.
+2. **The classifier.** One call, three fields, one schema (§4). `classifier_ms`
+   already exists to measure the latency question this section flags as open
+   and the launch post publishes. This is also what forces the shadow table
+   onto the request path.
+3. **Tier config and the EV arithmetic**, still in shadow: record
+   `predicted_model` beside what actually served, so the savings figure is
+   computed from real counterfactuals before a single request is re-routed.
+4. **Turn shadow off**, one rule at a time.
 
 ## 10. Seams held open
 
