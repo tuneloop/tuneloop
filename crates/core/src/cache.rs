@@ -535,11 +535,7 @@ fn marker_within(message: &serde_json::Value) -> Option<u64> {
     if let Some(direct) = marker(message) {
         return Some(direct);
     }
-    message
-        .get("content")?
-        .as_array()?
-        .iter()
-        .find_map(marker)
+    message.get("content")?.as_array()?.iter().find_map(marker)
 }
 
 fn ttl_of(control: &serde_json::Value) -> u64 {
@@ -698,19 +694,19 @@ mod tests {
     #[test]
     fn adjacent_segments_cannot_be_confused_for_one_another() {
         let a = anth(r#"{"system":[{"type":"text","text":"ab","cache_control":{}}]}"#);
-        let b = anth(r#"{"system":[{"type":"text","text":"a"},{"type":"text","text":"b","cache_control":{}}]}"#);
+        let b = anth(
+            r#"{"system":[{"type":"text","text":"a"},{"type":"text","text":"b","cache_control":{}}]}"#,
+        );
         assert_ne!(a.probe, b.probe);
     }
 
     #[test]
     fn the_tools_block_is_part_of_the_prefix() {
         let with = anth(&claude_code("hello", false));
-        let without = anth(
-            &claude_code("hello", false).replace(
-                r#""tools":[{"name":"bash","input_schema":{"type":"object"}}],"#,
-                "",
-            ),
-        );
+        let without = anth(&claude_code("hello", false).replace(
+            r#""tools":[{"name":"bash","input_schema":{"type":"object"}}],"#,
+            "",
+        ));
         assert_ne!(
             with.probe, without.probe,
             "the provider hashes tools first; a tool change invalidates everything after it"
@@ -767,7 +763,10 @@ mod tests {
 
         let mut table = ShadowTable::new(64);
         table.observe(scope("claude-opus-5"), &anchors, 40_000, 0);
-        assert!(table.is_empty(), "nothing was cached, so nothing is recorded");
+        assert!(
+            table.is_empty(),
+            "nothing was cached, so nothing is recorded"
+        );
         assert_eq!(
             table.probe(scope("claude-opus-5"), &anchors, MINUTE),
             Warmth::Unmarked
@@ -808,9 +807,18 @@ mod tests {
             Wire::OpenaiResponses,
         );
         let mut table = ShadowTable::new(64);
-        table.observe(CacheScope::new(CacheScope::SELF_HOSTED, "openai", "gpt-5.3"), &first, 12_000, 0);
+        table.observe(
+            CacheScope::new(CacheScope::SELF_HOSTED, "openai", "gpt-5.3"),
+            &first,
+            12_000,
+            0,
+        );
         assert_eq!(
-            table.probe(CacheScope::new(CacheScope::SELF_HOSTED, "openai", "gpt-5.3"), &second, MINUTE),
+            table.probe(
+                CacheScope::new(CacheScope::SELF_HOSTED, "openai", "gpt-5.3"),
+                &second,
+                MINUTE
+            ),
             Warmth::Warm { tokens: 12_000 }
         );
     }
@@ -821,7 +829,10 @@ mod tests {
     fn a_prefix_the_provider_built_reads_warm_next_turn() {
         let anchors = anth(&claude_code("hello", true));
         let mut table = ShadowTable::new(64);
-        assert_eq!(table.probe(scope("claude-opus-5"), &anchors, 0), Warmth::Cold);
+        assert_eq!(
+            table.probe(scope("claude-opus-5"), &anchors, 0),
+            Warmth::Cold
+        );
 
         table.observe(scope("claude-opus-5"), &anchors, 41_928, 0);
         assert_eq!(
@@ -846,8 +857,12 @@ mod tests {
             "the other model has built nothing, so moving there costs a rebuild"
         );
         table.observe(scope("claude-sonnet-5"), &anchors, 41_928, MINUTE);
-        assert!(table.probe(scope("claude-opus-5"), &anchors, 2 * MINUTE).is_warm());
-        assert!(table.probe(scope("claude-sonnet-5"), &anchors, 2 * MINUTE).is_warm());
+        assert!(table
+            .probe(scope("claude-opus-5"), &anchors, 2 * MINUTE)
+            .is_warm());
+        assert!(table
+            .probe(scope("claude-sonnet-5"), &anchors, 2 * MINUTE)
+            .is_warm());
     }
 
     #[test]
@@ -856,7 +871,9 @@ mod tests {
         let mut table = ShadowTable::new(64);
         table.observe(scope("claude-opus-5"), &anchors, 41_928, 0);
 
-        assert!(table.probe(scope("claude-opus-5"), &anchors, 4 * MINUTE).is_warm());
+        assert!(table
+            .probe(scope("claude-opus-5"), &anchors, 4 * MINUTE)
+            .is_warm());
         assert_eq!(
             table.probe(scope("claude-opus-5"), &anchors, 6 * MINUTE),
             Warmth::Cold,
@@ -866,13 +883,15 @@ mod tests {
 
     #[test]
     fn an_hour_breakpoint_outlives_a_five_minute_one() {
-        let anchors = anth(
-            &claude_code("hello", false)
-                .replace(r#""cache_control":{"type":"ephemeral"}"#, r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#),
-        );
+        let anchors = anth(&claude_code("hello", false).replace(
+            r#""cache_control":{"type":"ephemeral"}"#,
+            r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#,
+        ));
         let mut table = ShadowTable::new(64);
         table.observe(scope("claude-opus-5"), &anchors, 41_928, 0);
-        assert!(table.probe(scope("claude-opus-5"), &anchors, 30 * MINUTE).is_warm());
+        assert!(table
+            .probe(scope("claude-opus-5"), &anchors, 30 * MINUTE)
+            .is_warm());
     }
 
     /// Recording a fresh build as worth nothing is precisely backwards: a
@@ -884,7 +903,12 @@ mod tests {
         let mut table = ShadowTable::new(64);
         // The shape of a cold first turn: nothing read, 41,928 built.
         let (cache_read, cache_creation) = (0, 41_928);
-        table.observe(scope("claude-opus-5"), &anchors, cache_read + cache_creation, 0);
+        table.observe(
+            scope("claude-opus-5"),
+            &anchors,
+            cache_read + cache_creation,
+            0,
+        );
         assert_eq!(
             table.probe(scope("claude-opus-5"), &anchors, MINUTE),
             Warmth::Warm { tokens: 41_928 }
@@ -899,7 +923,10 @@ mod tests {
         let anchors = anth(&claude_code("hello", true));
         let mut table = ShadowTable::new(64);
         table.observe(scope("claude-opus-5"), &anchors, 0, 0);
-        assert_eq!(table.probe(scope("claude-opus-5"), &anchors, MINUTE), Warmth::Cold);
+        assert_eq!(
+            table.probe(scope("claude-opus-5"), &anchors, MINUTE),
+            Warmth::Cold
+        );
         assert!(table.is_empty());
     }
 
@@ -919,8 +946,10 @@ mod tests {
         for i in 0..10 {
             // Vary the system prompt: that is what the anchor covers, so this
             // is what makes ten conversations rather than one.
-            let body = claude_code("hello", true)
-                .replace("You are Claude Code.", &format!("You are Claude Code, run {i}."));
+            let body = claude_code("hello", true).replace(
+                "You are Claude Code.",
+                &format!("You are Claude Code, run {i}."),
+            );
             table.observe(scope("claude-opus-5"), &anth(&body), 1_000, 0);
         }
         assert_eq!(table.len(), 10);
@@ -978,9 +1007,18 @@ mod tests {
     fn the_same_model_on_two_providers_is_two_caches() {
         let anchors = anth(&claude_code("hello", true));
         let mut table = ShadowTable::new(64);
-        table.observe(CacheScope::new("acme", "zai", "glm-5.2"), &anchors, 41_928, 0);
+        table.observe(
+            CacheScope::new("acme", "zai", "glm-5.2"),
+            &anchors,
+            41_928,
+            0,
+        );
         assert_eq!(
-            table.probe(CacheScope::new("acme", "openrouter", "glm-5.2"), &anchors, MINUTE),
+            table.probe(
+                CacheScope::new("acme", "openrouter", "glm-5.2"),
+                &anchors,
+                MINUTE
+            ),
             Warmth::Cold
         );
     }
@@ -1000,7 +1038,11 @@ mod tests {
         );
         assert_eq!(
             table.probe(
-                CacheScope::new("acme", "bedrock", "us.anthropic.claude-opus-5-20260115-v1:0"),
+                CacheScope::new(
+                    "acme",
+                    "bedrock",
+                    "us.anthropic.claude-opus-5-20260115-v1:0"
+                ),
                 &anchors,
                 MINUTE
             ),

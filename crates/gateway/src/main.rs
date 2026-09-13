@@ -162,19 +162,17 @@ async fn main() -> anyhow::Result<()> {
 async fn open_blob_store() -> anyhow::Result<AnyBlobStore> {
     match std::env::var("BLOB_S3_BUCKET") {
         Ok(bucket) => {
-            let prefix =
-                std::env::var("BLOB_S3_PREFIX").unwrap_or_else(|_| "blobs".to_string());
+            let prefix = std::env::var("BLOB_S3_PREFIX").unwrap_or_else(|_| "blobs".to_string());
             tracing::info!(%bucket, %prefix, "blob store: s3");
             Ok(AnyBlobStore::S3(S3BlobStore::new(bucket, prefix).await))
         }
         Err(_) => {
-            let dir = std::env::var("ROUTER_BLOB_DIR")
-                .unwrap_or_else(|_| DEFAULT_BLOB_DIR.to_string());
+            let dir =
+                std::env::var("ROUTER_BLOB_DIR").unwrap_or_else(|_| DEFAULT_BLOB_DIR.to_string());
             tracing::info!(path = %dir, "blob store: local filesystem");
-            Ok(AnyBlobStore::Local(
-                LocalFs::open(&dir)
-                    .with_context(|| format!("opening the blob store at {dir}"))?,
-            ))
+            Ok(AnyBlobStore::Local(LocalFs::open(&dir).with_context(
+                || format!("opening the blob store at {dir}"),
+            )?))
         }
     }
 }
