@@ -18,23 +18,58 @@ It is the substrate for the brief: once traces flow through the gateway, compari
 
 **Proof point:** a full day of Claude Code driven through the gateway, the §9 compatibility rows green, and `router show <id>` printing the complete request and response for any turn.
 
-## 1a. Status — 2026-09-11
+## 1a. Status — 2026-09-13
 
-M0, M1's streaming path and M2 are **done and dogfooded**. 408 unit tests pass,
+M0, M1's streaming path and M2 are **done and dogfooded**. 439 unit tests pass,
 six end-to-end check scripts are green, and real sessions have run through the
 gateway on every path it serves: Claude Code direct, Claude Code on a claude.ai
 subscription, Claude Code via Bedrock, Codex direct, Codex onto a Claude model,
 and Claude Code onto a gpt model.
 
-**M3's two building blocks are built and deployed, in shadow.** Turn detection
-and cache warmth run on every request the cluster serves, filling four columns
-that nothing reads — no classifier, no tier config, no routing. That is the
-order §9 sets out: a routing rule written before the distribution exists is
-written against an imagined workload, and the savings figure the launch post
-publishes is a counterfactual, which is what the columns hold.
+**M3's three building blocks are built and deployed, in shadow.** Turn
+detection and cache warmth run in the writer on every request the cluster
+serves; the `task_type` classifier runs as a worker over a Postgres queue.
+Together they fill six columns and an evidence table that nothing reads — no
+tier config, no EV arithmetic, no routing. That is the order §9 sets out: a
+routing rule written before the distribution exists is written against an
+imagined workload, and the savings figure the launch post publishes is a
+counterfactual, which is what the columns hold.
 
-Both were corrected by replaying them over captured traffic rather than by
-reasoning about them, and the replay is kept (`scripts/routing-replay.py`):
+**Two days of cluster traffic has already paid for the order.** Shadow mode
+found three things that a router wired to act on its first day would have acted
+on wrongly, and each was invisible until the block downstream of it ran:
+
+- **13 false warms**, the one error class the cache table exists to have none
+  of, against zero in every replay. Root cause is not the table but its
+  placement: the writer scores exchanges in *completion* order while both
+  clocks are arrival times, so a short subagent call received later but
+  finishing first writes an entry that the longer parent then probes and finds
+  live — an entry from its own future. §9's placement note said this "cannot
+  happen within one conversation" and that the error would be pessimistic;
+  concurrent subagents make it happen, in the expensive direction.
+- **A harness class nobody had named.** 36 of the first 108 classified turns
+  were Claude Code's activity caption ("Describe your most recent action in 3-5
+  words…"). It does not land in `other` where junk is obvious — it asks the
+  model to name the file it just touched, so it reads as exploration, and it
+  was 76% of `coding:explore`, the largest bucket in the distribution.
+- **A detector that could not see what it was testing.** `slash_command_echo`
+  read zero over two days while the echoes were plainly present. Claude Code
+  batches consecutive user-side content into one message as separate text
+  blocks, and `trailing_ask` joined them without stripping reminders, so the
+  text always began with a `<system-reminder>` and an opening match could never
+  fire. The same join fed the classifier a mash of history and machinery, with
+  the real ask at the end where truncation cuts from.
+
+The first was read as client drift before the data was examined, and was not.
+The lesson is the one §9 already states about matched strings and now extends
+to matchers themselves: record what matched, and check that something ever
+does.
+
+Turn detection and cache warmth were corrected by replaying them over captured
+traffic rather than by reasoning about them, and the replay is kept
+(`scripts/routing-replay.py`). `scripts/shadow-report.py` is its counterpart
+for what the deployed blocks actually recorded, which is where replay and
+cluster diverge — new models, concurrent subagents, other people's sessions:
 
 - The plan's security-monitor signal (`max_tokens: 64` and a 125KB system
   prompt) missed four captured calls that arrive with `max_tokens: 8192`,
@@ -46,9 +81,24 @@ reasoning about them, and the replay is kept (`scripts/routing-replay.py`):
   digests beat the previous-turn `prompt_cache_key` rule on both false warms
   (1 against 2) and coverage (180/180 against 169/180).
 
-The first cluster deploy is green: `006_routing_shadow` applied, `/healthz`
-reports `traces_dropped: 0`, and a local session scored 12/13 against what the
-provider reported with **zero false warms**.
+Measured over 782 scored requests and 108 classified turns on the cluster:
+
+| | |
+|---|---|
+| warm/cold accuracy | 96.3%, **13 false warms** — all one Bedrock model, all the completion-order inversion above |
+| prefix-size error | median 1.2%, p90 10.4%, max 131.6% |
+| horizon, API calls per decision | median 3, mean 6.2, p90 16, max 46 — about half the corpus's median 6 |
+| classifier | 108 turns, **0 failures**, $0.145, p50 908ms, p90 981ms |
+
+The classifier latency is the useful number: it lands inside the 700–1200ms §4
+budgets for Haiku, which is the first measurement of a figure the launch post
+publishes. It is measured *off* the request path, so it is a fair estimate of
+what blocking would cost and not yet the cost itself.
+
+The horizon being half the corpus figure matters for §3: a rebuild amortises
+over it, so fewer switches are EV-positive than the 33% replay suggested. That
+replay should be re-run against cluster numbers before the savings figure is
+quoted anywhere.
 
 | Area | State |
 |---|---|
@@ -79,15 +129,19 @@ provider reported with **zero false warms**.
 | `CredentialProvider` trait (§4) | **pending** — the `Credential` enum serves the static-env case |
 | Per-provider price list (`Wire::price_list` is a stand-in) | **pending** — wrong for third-party hosts, right for everything configured |
 | `serde_yaml` is archived (§11) | **unaddressed** — still on 0.9, and downgraded: config is moving to the database (§4) |
-| M3 — turn detection (`core::turn`) | **built** — one rule on both wires; 10.3% of 1,277 captured requests carry a developer decision, 33.8% are the security monitor |
-| M3 — cache warmth (`core::cache`) | **built** — prefix shadow table keyed `(tenant, provider, upstream model, prefix)`; 99.2% accurate with **zero** false "warm" on the Anthropic path, 100% on Bedrock |
+| M3 — turn detection (`core::turn`) | **built, corrected twice** — one rule on both wires. Two bugs found only by classifying its output: `activity_summary` was an unnamed harness class (36 of 108 turns), and `slash_command_echo` could never match because `trailing_ask` joined a message's text blocks without stripping reminders. Filtering is now per *block*, with `SYNTHETIC_USER_RE` ported alongside `stripReminders` |
+| M3 — cache warmth (`core::cache`) | **built; the table is right and its placement is not** — 99.2%/zero false warm in replay, 96.3% with **13 false warms** on the cluster. Every one is the writer's completion-order inversion, not the table. Fixed by the move to the request path, not before |
 | M3 — `scripts/routing-replay.py` | **built** — replays both over Postgres + blobs; it is what corrected the monitor signal, the anchoring rule and the OpenAI path |
-| M3 — deployed to the cluster | **done, 2026-09-11** — `deploy/deploy.sh` builds, pushes and rolls out, and checks the three things that fail silently: an expired ECR token, a build that did not push, and a migration that did not run |
+| M3 — deployed to the cluster | **done, 2026-09-11; classifier 2026-09-13** — the worker is its own Deployment reusing the gateway's service account for the IRSA role that reaches the blob bucket, and `deploy.sh` restarts both. The ConfigMap is a hand-maintained copy of `router.config.yaml`, so a test pins the classifier model across the two.  `deploy/deploy.sh` builds, pushes and rolls out, and checks the three things that fail silently: an expired ECR token, a build that did not push, and a migration that did not run |
 | M3 — shadow mode in the gateway | **built** — both blocks run in the *writer*, filling `turn_kind`, `harness_prompt_kind`, `cache_warmth`, `cache_prefix_tokens` (migration 006). The request path is untouched, so §5's no-parse rule still holds. `scripts/shadow-check.py`, mutation-tested |
-| M3 — tier config, classifier, EV decision, shadow mode | **designed against captured traffic, not built** — EV replayed at 33% saved on real sequences |
+| M3 — `task_type` classifier | **built and deployed, 2026-09-13** — Haiku 4.5 on Bedrock, prompt and enum ported from `classify-turns.ts`. 108 turns, 0 failures, $0.145, p90 981ms |
+| M3 — classifier placement | **a worker over a Postgres queue** (`router classify`, `crates/cli/src/classify.rs`), not the gateway. The capture task is a single sequential consumer of a bounded channel, so a ~1s call there drops traces; the writer has one consumer and one checkpoint, so it blocks every row behind it. `for update skip locked` gives per-row retry and a restart that resumes |
+| M3 — classification evidence (migration 008) | **built** — prompt, raw response, label and cost per *attempt*, appended not overwritten. `task_type` has no ground truth, so a disagreement between two of our own runs is one of the few real signals available |
+| M3 — `predicted_complexity`, `steering` | **not taken** — §3's algorithm needs only `task_type`, and the prompt was benchmarked on that field alone. A schema change and a re-benchmark, not a code change |
+| M3 — tier config and EV decision | **designed against captured traffic, not built** — EV replayed at 33% saved, on a corpus whose horizon is twice the cluster's. Re-run before quoting |
 | Multi-tenant `tenant` derivation (§9 M3) | **seam only** — `CacheScope::SELF_HOSTED` is a constant today; a hosted deployment passes the credential-owning account |
 | Shadow table across replicas | **not needed yet** — the table is in-memory per process, and `gateway.yaml` is `replicas: 1`. At two or more, a session landing on a pod that did not serve its previous turn reads cold: a systematic undercount, in the safe direction. Decide before scaling, not before |
-| Shadow table on the request path | **open** — it lives in the writer task today, where a `&mut` needs no lock. The classifier needs it on the request path, which is the first thing that work runs into |
+| Shadow table on the request path | **open, and now the top of the list** — it lives in the writer, where a `&mut` needs no lock and where completion-order scoring produces the 13 false warms above. A request-path probe reads in arrival order and observes at `message_start`, so the inversion becomes unrepresentable rather than fixed. Costs a lock and a `model: auto` gate on the parse (§5 rule 1) |
 | M3 — session correlation with the enterprise store, eval export | not started |
 | OpenCode Go as a provider; `optional:` providers; notional pricing for subscription turns | **provider entry, per-provider pricing and the cost-basis column done**, not yet dogfooded; `count_tokens` and per-developer credentials deferred — [docs/opencode-go-provider.md](docs/opencode-go-provider.md) |
 
@@ -441,7 +495,14 @@ router tail [--follow] [--model] [--key]
 router show <id> [--request | --response | --sse | --raw] [--out file.json]
 router stats --since 24h --by model|harness|path|session
 router migrate
+router classify [--once] [--interval N]   # the shadow classifier worker
 ```
+
+`classify` is the one command here that is not inspection: it reads a queue out
+of Postgres, asks a small model what kind of work each turn is, and writes the
+answer back. It routes nothing. Alongside it, `scripts/shadow-report.py` reads
+the shadow columns — turn-kind mix, warm/cold accuracy against what the
+provider reported, the horizon, and prefix-size error.
 
 `tail` prints one line per request — model, stream, in/cache-read/cache-write, out, TTFT, duration, cost, abort flag. `show` prints the request, the reassembled response, the SSE event sequence, headers and usage. This is the deliverable for "what does the data actually look like."
 
@@ -775,7 +836,8 @@ is harness housekeeping, separated by a named exclusion list:
 | security monitor | 432 | its system prompt's own first line | yes — 0/432 share the user anchor |
 | next-prompt suggestion | 10 | ask opens `[SUGGESTION MODE` | **no** — 10/10 share it |
 | conversation title | 4 | `output_config` schema requesting `{title: string}` | yes |
-| slash-command echo | 3 | ask opens `<command-name>` | no |
+| slash-command echo | 3 | *a block* opens `<command-name>`, and no real block follows | no |
+| activity summary | 36¹ | ask opens `Describe your most recent action` | no |
 | quota probe | 5 | `max_tokens <= 4` | n/a — reads nothing |
 | **user turn** | **30** | none of the above | — |
 
@@ -784,6 +846,23 @@ LLM call per turn.
 
 Where a structural signal exists it wins — the title schema and the probe's
 `max_tokens` are properties, not wording.
+
+¹ Counted over the 108 turns the classifier ran on, not the 942-request corpus
+the rest of the table is drawn from. `activity_summary` was added on
+2026-09-13, found by classifying rather than by reading captures: it is
+indistinguishable from a developer ask by every structural test, and it does
+not look like junk in the output either, because it asks the model to name the
+file it just touched and so reads as `coding:explore`.
+
+**The unit of matching is the text *block*, not the message.** Claude Code
+batches consecutive user-side content into one message as separate text blocks
+— session reminders, what the developer typed, a slash command's echo, that
+command's stdout, then what they typed next — and only starts a new message
+once the assistant replies. Joining them first put a `<system-reminder>` at the
+front of every ask, so `slash_command_echo` matched nothing for two days while
+the echoes were plainly there. Two cases fall out and both have a test: a turn
+whose blocks are *all* machinery is a slash echo, and a developer who runs
+`/model` and then types a question has asked a question.
 
 **Corrected, 2026-09-11.** The monitor's signal above was `125KB system prompt`
 and `max_tokens: 64`, and it is wrong: four captured monitor calls arrive with
@@ -860,6 +939,30 @@ prefix the provider had cached before the replay's window — a cold start, not 
 misprediction. OpenCode Go is the low row because it caches implicitly while the
 Claude Code client in front of it declares breakpoints anyway; the anchors are
 still read, they just describe a cache built on the provider's terms.
+
+**And then measured a third time, on the cluster, where it was worse.** Over
+782 scored requests: 96.3% accurate with **13 false warms**, against zero in
+every replay. The table is not what changed — its *placement* is. Shadow mode
+runs in the writer, which drains a channel in **completion** order while both
+`probe` and `observe` stamp times from the request's `received_at`. A subagent
+call received 1–14s later but finishing in 3s is scored first, writes an entry
+expiring from *its* arrival, and the longer parent — scored second, probing
+with its own earlier timestamp — finds that entry live. It reads warm on a
+prefix built by a request that, from its point of view, has not happened.
+
+Eight of the thirteen carry the signature exactly: a sibling in the same
+session, received after, completed before, writing precisely the token count
+the parent was told to expect. All thirteen are on one Bedrock model added
+after the replay corpus was captured, which is why no replay could have caught
+them.
+
+Two things in §9's placement note were wrong, and the second is the one worth
+keeping. "Within one conversation that cannot happen, because an agent's next
+call waits for the previous answer" — true of a linear conversation, false the
+moment a subagent runs concurrently with its parent. And the predicted effect
+was that recorded warmth would be "very slightly more pessimistic": a false
+*cold*, in the safe direction. It is a false warm, in the expensive one. A
+caveat stated as harmless is worth re-deriving rather than re-reading.
 
 LiteLLM's row is a constant, not a classifier: their key runs to the *last*
 marker, which on agent traffic is the conversation tail, so it never repeats —
@@ -1181,23 +1284,41 @@ since the counterfactual is exactly what shadow mode records.
 
 M0 is the one that has to land fast. Every day it runs is a day of real traces.
 
-**Where this stands, 2026-09-11.** Detection, warmth and recording are built and
-deployed; classify, decide and the tier config are not. In order, and each
-gated on the one before:
+**Where this stands, 2026-09-13.** Detection, warmth, recording and the
+`task_type` classifier are built and deployed, all in shadow. Steps 1 and 2
+below are done; the decision and the tier config are not.
 
-1. **Let it run.** The distribution of turn kinds, the warm/cold accuracy on
-   cluster traffic rather than replay, and the horizon — calls governed per
-   decision, which §3 says to observe rather than guess — are all queries over
-   the new columns now, not new code. The corpus median of 6 came from one
-   developer over two days.
-2. **The classifier.** One call, three fields, one schema (§4). `classifier_ms`
-   already exists to measure the latency question this section flags as open
-   and the launch post publishes. This is also what forces the shadow table
-   onto the request path.
-3. **Tier config and the EV arithmetic**, still in shadow: record
+1. ~~**Let it run.**~~ **Done.** `scripts/shadow-report.py` answers the three
+   questions as queries. Two of the three answers moved: the horizon is about
+   half the corpus median, and the share of requests carrying a developer
+   decision read 10.7% but is inflated by the harness traffic the classifier
+   then exposed — nearer 6% once `activity_summary` is excluded.
+2. ~~**The classifier.**~~ **Done, with one field rather than three.** Latency
+   lands inside §4's 700–1200ms estimate. It did *not* force the shadow table
+   onto the request path, because it runs as a worker over a Postgres queue
+   instead — which is also why it could ship without touching the data plane.
+3. **Move the shadow table to the request path.** Promoted from a consequence
+   of step 2 to a step of its own, because the 13 false warms are that
+   placement and nothing else. A request-path probe reads in arrival order and
+   observes at `message_start`, so the inversion cannot be represented rather
+   than being fixed. This is also the move that makes the classifier's answer
+   usable *during* a request instead of after one.
+4. **Tier config and the EV arithmetic**, still in shadow: record
    `predicted_model` beside what actually served, so the savings figure is
    computed from real counterfactuals before a single request is re-routed.
-4. **Turn shadow off**, one rule at a time.
+   Re-run the EV replay on cluster horizons first — the 33% figure assumes a
+   horizon twice as long as the cluster's.
+5. **Turn shadow off**, one rule at a time.
+
+**What is still missing and is not on that list: a way to know the labels are
+right.** Cache warmth self-scores — `cache_read_tokens` on the same row says
+what actually happened, which is how 13 false warms were findable at all.
+Nothing in a response says "this was a debug turn". The candidates are a
+hand-labelled sample taken *before* any prompt tuning, and agreement with
+`classify-turns.ts` on sessions present in both stores, which is what the
+session-correlation row in §1a is for. Until one exists, the distribution is
+well-formed and unvalidated, and that distinction should survive into anything
+the launch post says.
 
 ## 10. Seams held open
 
