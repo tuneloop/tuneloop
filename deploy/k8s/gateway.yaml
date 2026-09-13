@@ -325,6 +325,14 @@ metadata:
     alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
     alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:762233744949:certificate/41b8a902-3b44-4682-8655-4a70684ee9f2
     alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    # The ALB default is 60s, and it counts *idle* time, not elapsed time. A
+    # Bedrock stream goes silent while the model generates a tool_use input --
+    # no bytes at all, because the Bedrock event-stream carries no `ping` the
+    # way Anthropic's native API does -- and at 60s the ALB hangs up. The
+    # client reports "Connection lost mid-response" on a response that was
+    # fine. This buys headroom; the real fix is a synthesized keepalive in the
+    # event-stream -> SSE transcoder, after which this can come back down.
+    alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=600
 spec:
   ingressClassName: alb
   rules:
