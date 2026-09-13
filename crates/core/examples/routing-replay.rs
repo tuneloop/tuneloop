@@ -125,13 +125,21 @@ fn main() {
             }
         }
 
-        table.observe(scope, &anchors, row.cache_read + row.cache_creation, row.at_ms);
+        table.observe(
+            scope,
+            &anchors,
+            row.cache_read + row.cache_creation,
+            row.at_ms,
+        );
     }
 
     println!("== which requests carry a routing decision");
     let total: u32 = turns.values().sum();
     for (kind, n) in &turns {
-        println!("   {kind:<34} {n:5}  {:5.1}%", 100.0 * *n as f64 / total as f64);
+        println!(
+            "   {kind:<34} {n:5}  {:5.1}%",
+            100.0 * *n as f64 / total as f64
+        );
     }
     let deciding: u32 = turns
         .iter()

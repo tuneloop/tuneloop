@@ -283,6 +283,24 @@ pub struct Provider {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub providers: Vec<Provider>,
+    /// Absent on a gateway that does no classification, which is every
+    /// deployment until one opts in. The gateway itself never reads this — the
+    /// classifier runs as a separate worker — but it lives here so the model
+    /// is named once, beside the providers whose credentials reach it.
+    #[serde(default)]
+    pub classifier: Option<Classifier>,
+}
+
+/// Which model answers classification calls.
+///
+/// A gateway model id, not a provider and an upstream id: resolving it through
+/// the same registry the request path uses means the credential, region,
+/// transport and price list are the configured ones rather than a second copy
+/// that can drift. Pointing it at a model this gateway does not serve is a
+/// config error at load rather than a failure on the first call.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct Classifier {
+    pub model: String,
 }
 
 /// A resolved credential. `Debug` prints placeholders, never material.
@@ -532,6 +550,78 @@ fn resolve_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_with_no_classifier_still_loads() {
+        // Every deployment before this feature has no such section, and the
+        // gateway does not need one to serve traffic.
+        let config = Config::from_yaml(SAMPLE, "test").unwrap();
+        assert_eq!(config.classifier, None);
+    }
+
+    #[test]
+    fn the_classifier_names_a_gateway_model_id() {
+        let text = format!("classifier:\n  model: bedrock-claude-haiku-4-5\n{SAMPLE}");
+        let config = Config::from_yaml(&text, "test").unwrap();
+        assert_eq!(
+            config.classifier,
+            Some(Classifier {
+                model: "bedrock-claude-haiku-4-5".into()
+            })
+        );
+    }
+
+    /// The ConfigMap in `deploy/k8s/gateway.yaml` is a hand-maintained copy of
+    /// `router.config.yaml`, so the two drift unless both are edited. This
+    /// caught exactly that: the `classifier:` section was added to the repo
+    /// file and the cluster's copy did not have it, which would have started a
+    /// worker that fails on its first line with "no `classifier:` section".
+    ///
+    /// It checks the classifier model specifically rather than diffing the
+    /// whole document, because the two are allowed to differ elsewhere -- the
+    /// cluster copy trims comments and carries deployment-specific notes.
+    #[test]
+    fn the_cluster_configmap_names_the_same_classifier_model() {
+        let manifest =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/k8s/gateway.yaml"))
+                .unwrap();
+        let repo = Config::from_yaml(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../router.config.yaml"
+            ))
+            .unwrap(),
+            "router.config.yaml",
+        )
+        .unwrap();
+        let model = repo.classifier.expect("a classifier section").model;
+        assert!(
+            manifest.contains(&format!("model: {model}")),
+            "deploy/k8s/gateway.yaml's ConfigMap does not name `{model}`: the worker would \
+             start and fail on a config it cannot find"
+        );
+    }
+
+    #[test]
+    fn the_shipped_config_names_a_model_the_registry_can_resolve() {
+        // The failure this prevents is a classifier that starts, polls, claims
+        // a row and only then discovers it cannot reach a model.
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../router.config.yaml"
+        ))
+        .unwrap();
+        let config = Config::from_yaml(&text, "router.config.yaml").unwrap();
+        let classifier = config.classifier.clone().expect("a classifier section");
+        let providers = config
+            .resolve(&|name| Some(format!("test-{name}")))
+            .unwrap();
+        let registry = crate::registry::Registry::build(providers).unwrap();
+        let resolved = registry
+            .resolve(&classifier.model, Wire::AnthropicMessages)
+            .unwrap_or_else(|e| panic!("{} does not resolve: {e}", classifier.model));
+        assert_eq!(resolved.transport, Transport::Bedrock);
+    }
 
     const SAMPLE: &str = r#"
 providers:

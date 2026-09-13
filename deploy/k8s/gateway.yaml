@@ -4,7 +4,16 @@ metadata:
   name: router-config
   namespace: tuneloop
 data:
+  # This is a hand-maintained copy of the repo's router.config.yaml, not a
+  # generated one, so the two drift unless a change is made in both places.
   router.config.yaml: |
+    # Which model answers classification calls, for the `classify` worker
+    # below. A gateway model id, so it resolves through the same registry the
+    # request path uses and the credential, region and price list are the
+    # configured ones. The gateway itself never reads this.
+    classifier:
+      model: bedrock-claude-haiku-4-5
+
     providers:
       - id: anthropic
         wire: anthropic_messages
@@ -300,6 +309,110 @@ spec:
         - name: spool
           emptyDir: {}
 ---
+# The classifier worker: label the turns that carry a routing decision, and
+# route nothing.
+#
+# A workload of its own rather than a thread in the gateway, and the reason is
+# structural. The gateway's capture task is a single sequential consumer of a
+# bounded channel; awaiting a ~1s model call inside it drains that channel
+# slower than traffic fills it, and a full channel drops traces. The
+# spool->Postgres writer has the same shape -- one consumer, one checkpoint --
+# so a slow call there blocks every row behind it. Postgres is already a queue
+# that does not have either problem: `for update skip locked`, per-row retry,
+# and a restart that resumes where it stopped.
+#
+# Being a separate Deployment is what that buys in practice: it can crash, be
+# scaled to zero, or fall behind for an hour, and the data plane does not
+# notice.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: classify
+  namespace: tuneloop
+spec:
+  # One. The claim is safe for more (`skip locked`, and the write is
+  # conditional), but `requeue_running` on startup would steal rows a second
+  # worker had in flight -- so going past one means a claim timestamp first.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: classify
+  template:
+    metadata:
+      labels:
+        app: classify
+    spec:
+      # The same service account as the gateway, for the same reason: its IRSA
+      # role is what reaches the blob bucket. The worker re-reads request
+      # bodies from S3 that the gateway wrote there.
+      serviceAccountName: gateway
+      containers:
+        - name: classify
+          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
+          command: ["router", "classify"]
+          env:
+            - name: ROUTER_CONFIG
+              value: /config/router.config.yaml
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: DATABASE_URL
+            - name: BLOB_S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: BLOB_S3_BUCKET
+                  optional: true
+            - name: BLOB_S3_PREFIX
+              value: blobs
+            # The credential the classifier actually spends.
+            - name: AWS_BEARER_TOKEN_BEDROCK
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: AWS_BEARER_TOKEN_BEDROCK
+            # The rest are here because config load resolves *every* provider
+            # before the classifier's own model is looked up, so a missing key
+            # for a provider this worker never calls still fails startup. That
+            # coupling is worth loosening; until it is, these have to be here
+            # and have to stay in step with the gateway's list above.
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: ANTHROPIC_API_KEY
+                  optional: true
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: OPENAI_API_KEY
+            - name: OPENCODE_GO_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: OPENCODE_GO_API_KEY
+                  optional: true
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+          # No probes. The worker serves nothing, and a liveness check that
+          # restarts it mid-batch would leave rows in `running` for the next
+          # startup to requeue -- churn in place of a signal. Whether it is
+          # keeping up is a query: rows with a null classifier_status.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: router-config
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -325,6 +438,14 @@ metadata:
     alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
     alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:762233744949:certificate/41b8a902-3b44-4682-8655-4a70684ee9f2
     alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    # The ALB default is 60s, and it counts *idle* time, not elapsed time. A
+    # Bedrock stream goes silent while the model generates a tool_use input --
+    # no bytes at all, because the Bedrock event-stream carries no `ping` the
+    # way Anthropic's native API does -- and at 60s the ALB hangs up. The
+    # client reports "Connection lost mid-response" on a response that was
+    # fine. This buys headroom; the real fix is a synthesized keepalive in the
+    # event-stream -> SSE transcoder, after which this can come back down.
+    alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=600
 spec:
   ingressClassName: alb
   rules:

@@ -1,3 +1,21 @@
+# Which model answers classification calls (`router classify`).
+#
+# Named as a gateway model id so it resolves through the same registry the
+# request path uses: one place decides the credential, region, transport and
+# price list, and a re-pointed provider cannot leave the classifier calling a
+# model nobody else is.
+#
+# Bedrock rather than the Anthropic API because the cluster's credential is
+# already there, and Haiku because §4's latency budget assumes it -- a
+# structured answer in roughly 700-1200ms, against the 1.5s an Opus turn takes
+# to reach its first token.
+#
+# The gateway never reads this. Classification runs as a worker against the
+# Postgres queue, not on the request path -- see crates/cli/src/classify.rs for
+# why the capture task cannot host it.
+classifier:
+  model: bedrock-claude-haiku-4-5
+
 providers:
   - id: anthropic
     wire: anthropic_messages

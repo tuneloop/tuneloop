@@ -282,10 +282,8 @@ mod tests {
     fn count_tokens_out(body: &[u8]) -> (serde_json::Value, bool) {
         let out = transform_count_tokens_request(body).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
-        let inner: serde_json::Value = serde_json::from_str(
-            parsed["input"]["invokeModel"]["body"].as_str().unwrap(),
-        )
-        .unwrap();
+        let inner: serde_json::Value =
+            serde_json::from_str(parsed["input"]["invokeModel"]["body"].as_str().unwrap()).unwrap();
         (inner, out.dropped.is_empty())
     }
 
@@ -296,10 +294,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
 
         // The outer envelope.
-        assert!(
-            parsed.get("input").is_some(),
-            "must nest inside `input`"
-        );
+        assert!(parsed.get("input").is_some(), "must nest inside `input`");
         let invoke_model = &parsed["input"]["invokeModel"];
         assert!(
             invoke_model.get("body").is_some(),
@@ -314,7 +309,6 @@ mod tests {
         let inner: serde_json::Value =
             serde_json::from_str(invoke_model["body"].as_str().unwrap()).unwrap();
         assert!(inner.get("messages").is_some(), "messages survive inside");
-
     }
 
     #[test]
@@ -328,7 +322,10 @@ mod tests {
     fn count_tokens_strips_stream_from_inner_body() {
         let body = br#"{"model":"m","stream":true,"messages":[]}"#;
         let (inner, _) = count_tokens_out(body);
-        assert!(inner.get("stream").is_none(), "stream is not meaningful here");
+        assert!(
+            inner.get("stream").is_none(),
+            "stream is not meaningful here"
+        );
     }
 
     #[test]
@@ -356,10 +353,7 @@ mod tests {
 
     #[test]
     fn count_tokens_path_is_correct() {
-        assert_eq!(
-            count_tokens_path("m"),
-            "/model/m/count-tokens"
-        );
+        assert_eq!(count_tokens_path("m"), "/model/m/count-tokens");
         assert_eq!(
             count_tokens_path("us.anthropic.claude-opus-4-5-v1:0"),
             "/model/us.anthropic.claude-opus-4-5-v1:0/count-tokens"
@@ -377,12 +371,8 @@ mod tests {
 
     #[test]
     fn count_tokens_rejects_non_object_body() {
-        assert!(
-            transform_count_tokens_request(b"[1,2,3]").is_err()
-        );
-        assert!(
-            transform_count_tokens_request(b"not json").is_err()
-        );
+        assert!(transform_count_tokens_request(b"[1,2,3]").is_err());
+        assert!(transform_count_tokens_request(b"not json").is_err());
     }
 
     #[test]
