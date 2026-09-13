@@ -571,6 +571,37 @@ mod tests {
         );
     }
 
+    /// The ConfigMap in `deploy/k8s/gateway.yaml` is a hand-maintained copy of
+    /// `router.config.yaml`, so the two drift unless both are edited. This
+    /// caught exactly that: the `classifier:` section was added to the repo
+    /// file and the cluster's copy did not have it, which would have started a
+    /// worker that fails on its first line with "no `classifier:` section".
+    ///
+    /// It checks the classifier model specifically rather than diffing the
+    /// whole document, because the two are allowed to differ elsewhere -- the
+    /// cluster copy trims comments and carries deployment-specific notes.
+    #[test]
+    fn the_cluster_configmap_names_the_same_classifier_model() {
+        let manifest =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/k8s/gateway.yaml"))
+                .unwrap();
+        let repo = Config::from_yaml(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../router.config.yaml"
+            ))
+            .unwrap(),
+            "router.config.yaml",
+        )
+        .unwrap();
+        let model = repo.classifier.expect("a classifier section").model;
+        assert!(
+            manifest.contains(&format!("model: {model}")),
+            "deploy/k8s/gateway.yaml's ConfigMap does not name `{model}`: the worker would \
+             start and fail on a config it cannot find"
+        );
+    }
+
     #[test]
     fn the_shipped_config_names_a_model_the_registry_can_resolve() {
         // The failure this prevents is a classifier that starts, polls, claims
