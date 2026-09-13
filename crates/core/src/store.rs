@@ -38,6 +38,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "007_classifier",
         include_str!("../../../migrations/007_classifier.sql"),
     ),
+    (
+        "008_classifications",
+        include_str!("../../../migrations/008_classifications.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

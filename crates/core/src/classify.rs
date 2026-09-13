@@ -22,34 +22,9 @@
 //! earlier turns"* — free rather than something to be careful about: a request
 //! body cannot contain a turn that has not happened.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{json, Value};
 
-/// Drop the harness's injected blocks, leaving what a person (or a dispatching
-/// agent) actually wrote.
-///
-/// A direct port of `classify-turns.ts`'s `stripReminders`, including the
-/// non-greedy match and the trailing-whitespace cleanup, because the prompt was
-/// benchmarked against text this function produced.
-///
-/// It is not a nicety on this path. One captured subagent start ran 17,911
-/// characters, of which 11,312 were an injected `CLAUDE.md`; classify it
-/// unstripped and the answer describes the repo's coding standards rather than
-/// the task.
-pub fn strip_reminders(text: &str) -> String {
-    static REMINDER: OnceLock<Regex> = OnceLock::new();
-    static TRAILING: OnceLock<Regex> = OnceLock::new();
-    // Both patterns are literal and compile-tested below, so a failure here is
-    // a bug in this file rather than anything a request can cause.
-    let reminder = REMINDER.get_or_init(|| {
-        Regex::new(r"(?is)<system-reminder>.*?</system-reminder>").expect("literal pattern")
-    });
-    let trailing = TRAILING.get_or_init(|| Regex::new(r"[ \t]+\n").expect("literal pattern"));
-    let without = reminder.replace_all(text, " ");
-    trailing.replace_all(&without, "\n").trim().to_string()
-}
+use crate::turn::{is_synthetic, strip_reminders};
 
 /// The enum from `classify-turns.ts`, in its order. Ported exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,10 +111,44 @@ const MAX_PRIOR: usize = 600;
 /// the call a fixed size rather than one that grows with the session.
 const MAX_PRIOR_TURNS: usize = 6;
 
+/// Every real ask in one message, in order.
+///
+/// Claude Code batches consecutive user-side content into a *single* message as
+/// separate text blocks — session reminders, what the developer typed, a slash
+/// command's echo, that command's stdout, then what they typed next — and only
+/// starts a new message once the assistant has replied. So the unit to filter
+/// is the block, not the message.
+///
+/// Joining the blocks first, which is what this did originally, hands the
+/// classifier a mash of history and machinery and calls it one ask. It also
+/// puts the real ask at the *end*, where `MAX_ASK` truncates from — so the
+/// preamble survives and the question does not.
+fn asks_in(message: &Value) -> Vec<String> {
+    let blocks: Vec<String> = match message.get("content") {
+        Some(Value::String(text)) => vec![text.clone()],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    blocks
+        .into_iter()
+        .map(|text| strip_reminders(&text))
+        .filter(|text| !text.is_empty() && !is_synthetic(text))
+        .collect()
+}
+
 /// Pull the turn and its context out of an `anthropic_messages` request body.
 ///
-/// Returns `None` when there is nothing a classifier could read — no messages,
-/// or a last user message that is empty once reminders are stripped.
+/// Returns `None` when there is nothing a classifier could read: no messages,
+/// or a last user message that is entirely reminders and harness machinery. The
+/// second case is not hypothetical — a captured turn filtered to nothing and
+/// was still handed a confident `coding:plan`, because there was no way for the
+/// classifier to say "there was no question here".
 pub fn extract(body: &Value) -> Option<TurnContext> {
     let messages = body.get("messages")?.as_array()?;
 
@@ -156,10 +165,7 @@ pub fn extract(body: &Value) -> Option<TurnContext> {
         if has_tool_result(message) {
             continue;
         }
-        let text = strip_reminders(&text_of(message));
-        if !text.is_empty() {
-            asks.push(text);
-        }
+        asks.extend(asks_in(message));
     }
 
     let ask = asks.pop()?;
@@ -185,20 +191,6 @@ fn has_tool_result(message: &Value) -> bool {
                 .iter()
                 .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
         })
-}
-
-/// The text of a message, whether its content is a bare string or blocks.
-fn text_of(message: &Value) -> String {
-    match message.get("content") {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(blocks)) => blocks
-            .iter()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
 }
 
 /// Cut on a character boundary, never mid-`char`.
@@ -439,6 +431,72 @@ mod tests {
         assert_eq!(context.ask, "ask 19");
         assert_eq!(context.prior.len(), MAX_PRIOR_TURNS);
         assert_eq!(context.prior[0], "ask 13");
+    }
+
+    #[test]
+    fn a_slash_command_before_a_question_leaves_only_the_question() {
+        // The exact shape of a captured turn: the developer typed "hi", ran
+        // /model, then typed "hi" again -- and Claude Code batches all of it
+        // into ONE message as seven text blocks. Joining them first hands the
+        // classifier the command echo and its stdout as though they were the
+        // ask, and puts the real ask last, where MAX_ASK truncates from.
+        let body = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "<system-reminder>CLAUDE.md...</system-reminder>" },
+                    { "type": "text", "text": "hi\n" },
+                    { "type": "text", "text": "Caveat: The messages below were generated by the user while running local commands." },
+                    { "type": "text", "text": "<command-name>/model</command-name>\n<command-args></command-args>" },
+                    { "type": "text", "text": "<local-command-stdout>Set model to `Fable 5.1`</local-command-stdout>" },
+                    { "type": "text", "text": "what changed in the writer?" },
+                ],
+            }]
+        });
+        let context = extract(&body).unwrap();
+        assert_eq!(context.ask, "what changed in the writer?");
+        assert_eq!(context.prior, vec!["hi".to_string()]);
+    }
+
+    #[test]
+    fn a_turn_that_is_only_machinery_is_not_classifiable() {
+        // One captured turn filtered to nothing and was still handed a
+        // confident `coding:plan`. There has to be a way to say "no question
+        // was asked here" other than inventing an answer.
+        let body = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "<command-name>/clear</command-name>" },
+                    { "type": "text", "text": "<local-command-stdout>done</local-command-stdout>" },
+                ],
+            }]
+        });
+        assert_eq!(extract(&body), None);
+    }
+
+    #[test]
+    fn an_interrupt_and_a_tool_rejection_are_not_asks() {
+        for injected in [
+            "[Request interrupted by user]",
+            "The user doesn't want to proceed with this tool use",
+            "Base directory for this skill: /x/y",
+        ] {
+            assert!(is_synthetic(injected), "{injected} should be synthetic");
+        }
+        assert!(!is_synthetic("fix the flaky test in writer.rs"));
+    }
+
+    #[test]
+    fn a_new_command_tag_variant_does_not_leak_through() {
+        // The generic `<...command-*>` match is why this is a port rather than
+        // a list of the tags we happen to have seen.
+        assert!(is_synthetic(
+            "<command-somethingnew>x</command-somethingnew>"
+        ));
+        assert!(is_synthetic(
+            "<local-command-whatever>x</local-command-whatever>"
+        ));
     }
 
     #[test]

@@ -45,6 +45,17 @@ struct Claimed {
     blob: Option<String>,
 }
 
+/// The exact call, kept so a label that looks wrong can be traced to what was
+/// asked rather than argued about from the request body it came from.
+///
+/// `None` when the run never got as far as building a prompt.
+#[derive(Default)]
+struct Evidence {
+    prompt_system: Option<String>,
+    prompt_user: Option<String>,
+    response: Option<serde_json::Value>,
+}
+
 /// What happened to one row. Every variant ends up in `classifier_status`, so
 /// a missing label always says why it is missing.
 enum Outcome {
@@ -199,7 +210,7 @@ impl<B: BlobStore> Worker<B> {
             .collect())
     }
 
-    async fn classify(&self, claimed: &Claimed) -> Outcome {
+    async fn classify(&self, claimed: &Claimed, evidence: &mut Evidence) -> Outcome {
         let Some(reference) = claimed.blob.as_ref() else {
             return Outcome::NoBody;
         };
@@ -221,12 +232,18 @@ impl<B: BlobStore> Worker<B> {
             return Outcome::NotExtractable;
         };
 
+        // Recorded before the call, so a request that never comes back still
+        // leaves behind what was asked.
+        evidence.prompt_system = Some(classify::system_prompt());
+        evidence.prompt_user = Some(classify::user_prompt(&context));
+
         let started = Instant::now();
         let response = match self.invoke(&classify::invoke_body(&context)).await {
             Ok(response) => response,
             Err(error) => return Outcome::Upstream(error.to_string()),
         };
         let took = started.elapsed();
+        evidence.response = Some(response.clone());
 
         let task_type = match classify::task_type_of(&response) {
             Ok(task_type) => task_type,
@@ -290,7 +307,7 @@ impl<B: BlobStore> Worker<B> {
     /// The `classifier_status = 'running'` predicate is what makes a duplicate
     /// classification harmless: two workers racing the same row both call the
     /// model, and the second write lands on nothing.
-    async fn record(&self, id: &str, outcome: &Outcome) -> Result<()> {
+    async fn record(&self, id: &str, outcome: &Outcome, evidence: &Evidence) -> Result<()> {
         let (task_type, input, output, cost, ms) = match outcome {
             Outcome::Ok {
                 task_type,
@@ -335,6 +352,35 @@ impl<B: BlobStore> Worker<B> {
             )
             .await
             .with_context(|| format!("recording the classification of {id}"))?;
+
+        // Append the evidence, unconditionally: the summary above is the latest
+        // answer, this is every answer. A re-run after an extractor change is
+        // only interpretable if the previous prompt and response survive it.
+        self.store
+            .client()
+            .execute(
+                "insert into classifications (
+                     request_id, model, task_type, status, error,
+                     prompt_system, prompt_user, response,
+                     input_tokens, output_tokens, cost_usd, took_ms
+                 ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                &[
+                    &id,
+                    &self.model_id.as_str(),
+                    &task_type,
+                    &outcome.status(),
+                    &outcome.error(),
+                    &evidence.prompt_system,
+                    &evidence.prompt_user,
+                    &evidence.response,
+                    &input,
+                    &output,
+                    &cost,
+                    &ms,
+                ],
+            )
+            .await
+            .with_context(|| format!("recording the evidence for {id}"))?;
         Ok(())
     }
 
@@ -350,7 +396,8 @@ impl<B: BlobStore> Worker<B> {
         // a day, so concurrency would buy nothing and a burst of parallel calls
         // into one Bedrock account is the kind of thing that earns a throttle.
         for row in &claimed {
-            let outcome = self.classify(row).await;
+            let mut evidence = Evidence::default();
+            let outcome = self.classify(row, &mut evidence).await;
             match &outcome {
                 Outcome::Ok { cost_usd, .. } => {
                     pass.labelled += 1;
@@ -366,7 +413,7 @@ impl<B: BlobStore> Worker<B> {
                     );
                 }
             }
-            self.record(&row.id, &outcome).await?;
+            self.record(&row.id, &outcome, &evidence).await?;
         }
 
         Ok(pass)

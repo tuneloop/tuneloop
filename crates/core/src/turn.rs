@@ -22,6 +22,10 @@
 //! the harness's own metadata says whose turn it is.** A request whose last
 //! entry is a tool result is a continuation on any wire, header or no header.
 
+use std::sync::OnceLock;
+
+use regex::Regex;
+
 use crate::config::Wire;
 
 /// What a request is, from the router's point of view.
@@ -110,6 +114,17 @@ pub enum HarnessPrompt {
     ConversationTitle,
     /// A slash command echoed back into the conversation.
     SlashCommandEcho,
+    /// The one-line "what is the agent doing right now" caption, asked for in
+    /// the present participle and rendered under the spinner.
+    ///
+    /// Found by classifying: 36 of the first 108 turns the shadow classifier
+    /// ran on were this, and because the prompt asks the model to name the file
+    /// or function it just touched, it does not land in `other` where a junk
+    /// answer would be obvious -- it reads as exploration. It was 76% of
+    /// `coding:explore`, the largest bucket in the distribution, which is
+    /// exactly the shape of error that would have been invisible had the
+    /// classifier been wired to route on its first day.
+    ActivitySummary,
     /// A one-token call whose only purpose is to read the rate-limit headers
     /// off the response.
     QuotaProbe,
@@ -148,6 +163,9 @@ impl HarnessPrompt {
             HarnessPrompt::HarnessThread => true,
             HarnessPrompt::NextPromptSuggestion => false,
             HarnessPrompt::SlashCommandEcho => false,
+            // Sent on the main thread's conversation, so it reads the
+            // developer's prefix rather than one of its own.
+            HarnessPrompt::ActivitySummary => false,
         }
     }
 
@@ -159,10 +177,59 @@ impl HarnessPrompt {
             HarnessPrompt::NextPromptSuggestion => "next_prompt_suggestion",
             HarnessPrompt::ConversationTitle => "conversation_title",
             HarnessPrompt::SlashCommandEcho => "slash_command_echo",
+            HarnessPrompt::ActivitySummary => "activity_summary",
             HarnessPrompt::QuotaProbe => "quota_probe",
             HarnessPrompt::HarnessThread => "harness_thread",
         }
     }
+}
+
+/// Drop the harness's injected blocks, leaving what a person (or a dispatching
+/// agent) actually wrote.
+///
+/// A direct port of `classify-turns.ts`'s `stripReminders`, including the
+/// non-greedy match and the trailing-whitespace cleanup, because the prompt was
+/// benchmarked against text this function produced.
+///
+/// It is not a nicety on this path. One captured subagent start ran 17,911
+/// characters, of which 11,312 were an injected `CLAUDE.md`; classify it
+/// unstripped and the answer describes the repo's coding standards rather than
+/// the task.
+pub fn strip_reminders(text: &str) -> String {
+    static REMINDER: OnceLock<Regex> = OnceLock::new();
+    static TRAILING: OnceLock<Regex> = OnceLock::new();
+    // Both patterns are literal and compile-tested below, so a failure here is
+    // a bug in this file rather than anything a request can cause.
+    let reminder = REMINDER.get_or_init(|| {
+        Regex::new(r"(?is)<system-reminder>.*?</system-reminder>").expect("literal pattern")
+    });
+    let trailing = TRAILING.get_or_init(|| Regex::new(r"[ \t]+\n").expect("literal pattern"));
+    let without = reminder.replace_all(text, " ");
+    trailing.replace_all(&without, "\n").trim().to_string()
+}
+
+/// Injected `user`-role content that is the harness talking, not a person.
+///
+/// A port of `classify-turns.ts`'s `SYNTHETIC_USER_RE`, tags and all, including
+/// its generic `<…command-*>` match so a new tag variant does not leak through
+/// as a real prompt.
+///
+/// This is the complement of the harness list in turn detection, not a
+/// duplicate of it: that one drops whole API calls that are not turns, this one
+/// drops injected content *inside* a turn that is otherwise real. They overlap
+/// only on `<command-name>`, and both are needed — a developer who runs
+/// `/model` and then types a question produces one message carrying the command
+/// echo, its stdout, and the question.
+pub fn is_synthetic(text: &str) -> bool {
+    static SYNTHETIC: OnceLock<Regex> = OnceLock::new();
+    SYNTHETIC
+        .get_or_init(|| {
+            Regex::new(
+                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|</?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use",
+            )
+            .expect("literal pattern")
+        })
+        .is_match(text)
 }
 
 /// What one request says about the turn it belongs to.
@@ -308,14 +375,70 @@ fn harness_prompt(value: &serde_json::Value, ask: &str) -> Option<HarnessPrompt>
         return Some(HarnessPrompt::SecurityMonitor);
     }
 
-    let ask = ask.trim_start();
+    // Matched against the trailing message's *blocks* rather than against
+    // `ask`, which is their join.
+    //
+    // Claude Code batches consecutive user-side content into one message as
+    // separate text blocks -- session reminders, what the developer typed, a
+    // slash command's echo, that command's stdout, then what they typed next.
+    // So the join almost always begins with a `<system-reminder>`, and an
+    // opening matched against it can never fire. That is why `slash_command_echo`
+    // read zero over two days of cluster traffic while the echoes were plainly
+    // there: not client drift, a test that could not see what it was testing.
+    let blocks = trailing_blocks(value);
+    let real: Vec<&str> = blocks
+        .iter()
+        .map(|text| text.as_str())
+        .filter(|text| !text.is_empty() && !is_synthetic(text))
+        .collect();
+
+    // Every block is machinery, so nothing was asked. The developer ran a
+    // slash command and typed nothing after it.
+    if real.is_empty() {
+        return blocks
+            .iter()
+            .any(|text| text.trim_start().starts_with(SLASH_COMMAND_OPENING))
+            .then_some(HarnessPrompt::SlashCommandEcho);
+    }
+
+    // The last real block is the ask. Anything before it is history the
+    // developer has already had answered.
+    let ask = real.last().map(|text| text.trim_start()).unwrap_or(ask);
     if ask.starts_with(SUGGESTION_MODE_OPENING) {
         return Some(HarnessPrompt::NextPromptSuggestion);
     }
-    if ask.starts_with(SLASH_COMMAND_OPENING) {
-        return Some(HarnessPrompt::SlashCommandEcho);
+    if ask.starts_with(ACTIVITY_SUMMARY_OPENING) {
+        return Some(HarnessPrompt::ActivitySummary);
     }
     None
+}
+
+/// The trailing user message's text blocks, reminders stripped.
+///
+/// Empty when the trailing message is not one a developer could have written
+/// into -- which the callers above have already established, so this only ever
+/// returns nothing for a body that changed shape underneath us.
+fn trailing_blocks(value: &serde_json::Value) -> Vec<String> {
+    let Some(messages) = value.get("messages").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let Some(last) = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(serde_json::Value::as_str) != Some("system"))
+    else {
+        return Vec::new();
+    };
+    match last.get("content") {
+        Some(serde_json::Value::String(text)) => vec![strip_reminders(text)],
+        Some(serde_json::Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| block_type(b) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+            .map(strip_reminders)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// A structured-output request whose schema asks for exactly a title.
@@ -402,7 +525,11 @@ fn read_responses<'a>(
 /// Whether the last input item is a fresh user message rather than the agent
 /// feeding itself a tool's output.
 fn starts_a_turn(value: &serde_json::Value) -> bool {
-    let Some(last) = value.get("input").and_then(|i| i.as_array()).and_then(|i| i.last()) else {
+    let Some(last) = value
+        .get("input")
+        .and_then(|i| i.as_array())
+        .and_then(|i| i.last())
+    else {
         return false;
     };
     last.get("role").and_then(serde_json::Value::as_str) == Some("user")
@@ -418,6 +545,11 @@ const QUOTA_PROBE_MAX_TOKENS: u64 = 4;
 /// recorded distribution instead of as quietly worse routing.
 const SUGGESTION_MODE_OPENING: &str = "[SUGGESTION MODE";
 const SLASH_COMMAND_OPENING: &str = "<command-name>";
+/// Matched verbatim from captures, like the openings above, and recorded as
+/// `harness_prompt_kind` for the same reason: the client owns this string and
+/// rewords it between releases, so drift shows up as this class emptying out
+/// rather than as quietly worse routing.
+const ACTIVITY_SUMMARY_OPENING: &str = "Describe your most recent action";
 /// Deliberately *not* the plan's original signal of "125KB system prompt and
 /// `max_tokens: 64`". Replayed over the corpus, four monitor calls arrived
 /// with `max_tokens: 8192`, and a size-and-budget rule read every one of them
@@ -522,7 +654,10 @@ mod tests {
         );
         assert_eq!(got.turn, Turn::Harness(HarnessPrompt::SecurityMonitor));
         assert!(got.turn.decides(), "it is still a real, billable call");
-        assert!(!got.turn.pins(), "and it must not decide the session's model");
+        assert!(
+            !got.turn.pins(),
+            "and it must not decide the session's model"
+        );
     }
 
     /// The reason the monitor is matched on its prompt and not on its size.
@@ -559,6 +694,48 @@ mod tests {
             r#"{"messages":[{"role":"user","content":"[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]\n\nFIRST:"}]}"#,
         );
         assert_eq!(got.turn, Turn::Harness(HarnessPrompt::NextPromptSuggestion));
+    }
+
+    #[test]
+    fn an_activity_summary_is_the_harness_talking() {
+        // 36 of the first 108 classified turns were this, and they did not
+        // land in `other` where junk is obvious -- they read as exploration,
+        // and were 76% of the largest bucket in the distribution.
+        let got = anthropic(
+            r#"{"messages":[{"role":"user","content":"Describe your most recent action in 3-5 words using present tense (-ing). Name the file or function, not the branch."}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::ActivitySummary));
+    }
+
+    #[test]
+    fn a_slash_echo_is_found_even_when_reminders_precede_it() {
+        // The regression that made `slash_command_echo` read zero over two
+        // days of cluster traffic. Claude Code batches user-side content into
+        // one message as blocks, so the join begins with a `<system-reminder>`
+        // and an opening matched against it can never fire.
+        let got = anthropic(
+            r#"{"messages":[{"role":"user","content":[
+                {"type":"text","text":"<system-reminder>CLAUDE.md says...</system-reminder>"},
+                {"type":"text","text":"Caveat: The messages below were generated by the user while running local commands."},
+                {"type":"text","text":"<command-name>/model</command-name>"},
+                {"type":"text","text":"<local-command-stdout>Set model to Fable 5.1</local-command-stdout>"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::SlashCommandEcho));
+    }
+
+    #[test]
+    fn typing_after_a_slash_command_is_still_the_developers_turn() {
+        // The other half, and the one that matters more: a developer who runs
+        // /model and then asks a question has asked a question. Treating the
+        // echo as the whole message would drop a real decision on the floor.
+        let got = anthropic(
+            r#"{"messages":[{"role":"user","content":[
+                {"type":"text","text":"<system-reminder>CLAUDE.md says...</system-reminder>"},
+                {"type":"text","text":"<command-name>/model</command-name>"},
+                {"type":"text","text":"<local-command-stdout>Set model to Fable 5.1</local-command-stdout>"},
+                {"type":"text","text":"now rerun the failing test"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
     }
 
     #[test]
@@ -628,7 +805,10 @@ mod tests {
             Some("01a0920e-786f-7e02-bca3-4c232b57f6b5")
         );
         assert!(got.turn.decides(), "a subagent turn is decided on its own");
-        assert!(!got.turn.pins(), "but never for the thread the developer sees");
+        assert!(
+            !got.turn.pins(),
+            "but never for the thread the developer sees"
+        );
     }
 
     /// A continuation inherits the turn id, which is what makes it the key for
