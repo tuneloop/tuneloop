@@ -1,6 +1,7 @@
 pub mod bedrock;
 pub mod blob;
 pub mod cache;
+pub mod classify;
 pub mod config;
 pub mod constants;
 pub mod eventstream;

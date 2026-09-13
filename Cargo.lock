@@ -2737,7 +2737,13 @@ name = "tuneloop-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
+ "http 1.5.0",
+ "http-body-util",
+ "hyper-rustls 0.27.9",
+ "hyper-util",
+ "rustls 0.23.44",
  "serde",
  "serde_json",
  "tokio",

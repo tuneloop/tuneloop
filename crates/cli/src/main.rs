@@ -12,6 +12,9 @@ use clap::{Parser, Subcommand};
 use tuneloop_core::record::CaptureRecord;
 use tuneloop_core::spool::{Frame, Spool, SpoolReader};
 
+mod classify;
+mod http;
+
 #[derive(Parser)]
 #[command(name = "router", about = "Inspect captured gateway traffic")]
 struct Cli {
@@ -96,6 +99,32 @@ enum Command {
         /// Where compressed bodies go.
         #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
         blobs: PathBuf,
+    },
+    /// Label the turns that carry a routing decision, and route nothing.
+    ///
+    /// Shadow mode: this fills `task_type` on traffic that was already served
+    /// on the model the client asked for. It exists so that the distribution
+    /// of task types is known before a routing rule is written against one,
+    /// and so the savings figure is computed from real counterfactuals.
+    ///
+    /// Reads the queue from Postgres rather than running inside the gateway:
+    /// the capture task is a single sequential consumer and a model call there
+    /// would drop traces under load. See `classify.rs`.
+    Classify {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        /// The gateway's config, for the `classifier:` section naming the model.
+        #[arg(long, env = "ROUTER_CONFIG", default_value = "router.config.yaml")]
+        config: PathBuf,
+        /// Where compressed bodies live, when not using S3.
+        #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
+        blobs: PathBuf,
+        /// Classify one batch and stop, rather than polling.
+        #[arg(long)]
+        once: bool,
+        /// Seconds between passes when polling.
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
     },
     /// Delete spool day-files already written durably to Postgres and blobs.
     ///
@@ -207,6 +236,17 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Command::Classify {
+        database_url,
+        config,
+        blobs,
+        once,
+        interval,
+    } = &cli.command
+    {
+        return run_classifier(database_url, config, blobs, *once, *interval).await;
+    }
+
     if let Command::Prune { keep, apply } = &cli.command {
         let today = format!("{}.tlr", tuneloop_core::time::date_of(now_ms()));
         let report = tuneloop_core::writer::reclaimable(&cli.spool, &today, *keep)?;
@@ -253,9 +293,9 @@ async fn main() -> Result<()> {
                     tuneloop_core::blob::S3BlobStore::new(bucket, prefix).await,
                 )
             }
-            Err(_) => tuneloop_core::blob::AnyBlobStore::Local(
-                tuneloop_core::blob::LocalFs::open(blobs)?,
-            ),
+            Err(_) => {
+                tuneloop_core::blob::AnyBlobStore::Local(tuneloop_core::blob::LocalFs::open(blobs)?)
+            }
         };
         let mut writer = tuneloop_core::writer::Writer::new(&cli.spool, blob_store, store);
         let report = writer.drain_once().await?;
@@ -287,6 +327,7 @@ async fn main() -> Result<()> {
         Command::Migrate { .. }
         | Command::Drain { .. }
         | Command::Prune { .. }
+        | Command::Classify { .. }
         | Command::Keys { .. } => {
             unreachable!("handled above")
         }
@@ -827,6 +868,77 @@ fn print_json_or_raw(bytes: &[u8]) {
 
 /// `HH:MM:SS` in UTC. Deliberately not local time: traces get compared across
 /// machines and a local-time column is a lie the moment they do.
+/// Resolve the classifier's model through the same registry the request path
+/// uses, so its credential, region and price list are the configured ones
+/// rather than a second copy that can drift out of step.
+async fn run_classifier(
+    database_url: &str,
+    config_path: &PathBuf,
+    blobs: &PathBuf,
+    once: bool,
+    interval: u64,
+) -> Result<()> {
+    let config = tuneloop_core::config::Config::load(config_path)
+        .with_context(|| format!("loading {}", config_path.display()))?;
+    let classifier = config.classifier.clone().context(
+        "no `classifier:` section in the config; name the model that answers classification calls",
+    )?;
+    let providers = config.resolve(&|name| std::env::var(name).ok())?;
+    let registry = tuneloop_core::registry::Registry::build(providers)?;
+
+    // Resolved here rather than per call: a model this gateway does not serve
+    // should fail at startup, not on the first row off the queue.
+    let resolved = registry
+        .resolve(
+            &classifier.model,
+            tuneloop_core::config::Wire::AnthropicMessages,
+        )
+        .with_context(|| format!("resolving the classifier model `{}`", classifier.model))?;
+
+    let store = tuneloop_core::store::Store::connect(database_url).await?;
+    let blob_store = match std::env::var("BLOB_S3_BUCKET") {
+        Ok(bucket) => {
+            let prefix = std::env::var("BLOB_S3_PREFIX").unwrap_or_else(|_| "blobs".to_string());
+            tuneloop_core::blob::AnyBlobStore::S3(
+                tuneloop_core::blob::S3BlobStore::new(bucket, prefix).await,
+            )
+        }
+        Err(_) => {
+            tuneloop_core::blob::AnyBlobStore::Local(tuneloop_core::blob::LocalFs::open(blobs)?)
+        }
+    };
+
+    let worker = classify::Worker::new(
+        store,
+        blob_store,
+        http::Client::new(),
+        resolved,
+        classifier.model.clone(),
+    )?;
+
+    let requeued = worker.requeue_running().await?;
+    if requeued > 0 {
+        println!("requeued {requeued} row(s) left running by a previous worker");
+    }
+    println!("classifying with {}", classifier.model);
+
+    loop {
+        let pass = worker.run_once().await?;
+        if pass.claimed > 0 {
+            println!(
+                "{} claimed · {} labelled · {} failed · ${:.4}",
+                pass.claimed, pass.labelled, pass.failed, pass.cost_usd
+            );
+        }
+        if once {
+            return Ok(());
+        }
+        // Nothing to do means nothing arrived; sleeping is the whole backpressure
+        // mechanism and it needs no more than this.
+        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+    }
+}
+
 fn clock(millis: u64) -> String {
     let secs = (millis / 1000) % 86_400;
     format!(
