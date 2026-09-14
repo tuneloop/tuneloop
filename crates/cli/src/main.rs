@@ -883,8 +883,15 @@ async fn run_classifier(
     let classifier = config.classifier.clone().context(
         "no `classifier:` section in the config; name the model that answers classification calls",
     )?;
-    let providers = config.resolve(&|name| std::env::var(name).ok())?;
+    let providers = config.clone().resolve(&|name| std::env::var(name).ok())?;
     let registry = tuneloop_core::registry::Registry::build(providers)?;
+
+    // Every model id the config names, checked in one place rather than here
+    // alone. This worker used to be the only thing that checked the classifier
+    // model, which meant the gateway never did and `routing:` -- added later,
+    // and read by the gateway rather than by this binary -- would have gone
+    // unchecked by whichever of the two started first.
+    config.check_models(&registry)?;
 
     // Resolved here rather than per call: a model this gateway does not serve
     // should fail at startup, not on the first row off the queue.

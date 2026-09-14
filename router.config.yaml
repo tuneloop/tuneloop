@@ -16,6 +16,61 @@
 classifier:
   model: bedrock-claude-haiku-4-5
 
+# What `model: tuneloop-auto` resolves to.
+#
+# A client that names a model gets that model, byte for byte. A client that
+# names `tuneloop-auto` gets one chosen from the tiers below -- and as of R2
+# the choosing is not implemented: every routed request goes to `default_tier`,
+# so this section's job today is to put the id on the request path and make the
+# file read the way it will finally read.
+#
+# `tuneloop-auto` is not a provider model and must not become one. It is
+# intercepted before the registry is asked, and appears in `GET /v1/models`
+# without ever being resolvable as a model itself.
+#
+# It will NOT show up in Claude Code's `/model` picker, which keeps only ids
+# containing `claude` or `anthropic`. `claude --model tuneloop-auto` and a
+# settings default both send the string regardless; the consequence to know is
+# that opening the picker mid-session cannot get you back to it.
+routing:
+  model_id: tuneloop-auto
+  default_tier: t3
+  # How many API calls one decision is expected to govern. Seeded from the
+  # cluster's measured median (3, against the replay corpus's 6) and unread
+  # until the expected-value arithmetic lands in R5.
+  horizon_calls: 3
+
+  # Ordered, cheapest first. The order is the rank: escalation compares
+  # positions in this list, which is why ids rather than models are what the
+  # rules below name.
+  #
+  # One model per tier for now; `options` is a list because choosing among
+  # them -- by price, by availability, by what is up -- is R5's problem.
+  #
+  # Anthropic-API ids rather than the `bedrock-` aliases while we dogfood,
+  # because that provider forwards a caller's own credential: a developer on a
+  # claude.ai subscription who switches to `tuneloop-auto` keeps paying the way
+  # they already were. The `bedrock-*` aliases accept no client credential, so
+  # the same edit would quietly move that spend onto the org's AWS account.
+  tiers:
+    - id: t1
+      options: [{model: claude-haiku-4-5}]
+    - id: t2
+      options: [{model: claude-sonnet-5}]
+    - id: t3
+      options: [{model: claude-opus-5}]
+
+  # Most specific match wins. Parsed and validated now, read by nothing until
+  # R5 -- which is deliberate: a routing rule written before the task_type
+  # distribution exists is a rule written against an imagined workload.
+  rules:
+    - match: {task_type: [coding:explore, writing:summary, other]}
+      tier: t1
+    - match: {task_type: [coding:implement, coding:debug, coding:testing]}
+      tier: t2
+    - match: {task_type: [coding:plan, coding:review]}
+      tier: t3
+
 providers:
   - id: anthropic
     wire: anthropic_messages

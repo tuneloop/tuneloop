@@ -90,6 +90,12 @@ pub struct Registry {
     exact: HashMap<String, (usize, Option<String>, bool)>,
     /// Wildcard patterns, most specific first.
     patterns: Vec<Pattern>,
+    /// The id that means "route this", when routing is configured.
+    ///
+    /// Held here only to be *advertised*: it is not a model, it resolves to
+    /// nothing, and `app::proxy` intercepts it before this type is asked. See
+    /// [`Registry::advertising`].
+    routed: Option<String>,
 }
 
 impl Registry {
@@ -134,11 +140,41 @@ impl Registry {
             providers,
             exact,
             patterns,
+            routed: None,
         })
+    }
+
+    /// Also advertise the routed id, for a gateway that has routing configured.
+    ///
+    /// Advertising is the *whole* of what this does. The id must not become a
+    /// registry entry: a synthetic model would make pricing, [`Resolved`] and
+    /// the capture columns all treat a non-model as real, and the first
+    /// symptom would be a bill attributed to a model nobody serves. So it
+    /// appears in the one place a client reads to learn what it may ask for,
+    /// and nowhere else — [`Registry::resolve`] still refuses it, which is
+    /// correct: by the time anything reaches this type the interception in
+    /// `app::proxy` has already replaced it with a real model, and a request
+    /// arriving here still carrying it is a bug that should be loud.
+    pub fn advertising(mut self, routed: Option<String>) -> Self {
+        self.routed = routed;
+        self
     }
 
     pub fn providers(&self) -> &[ResolvedProvider] {
         &self.providers
+    }
+
+    /// Whether a provider names this model id exactly.
+    ///
+    /// Exact entries only, and deliberately not globs. An exact id in a
+    /// provider's list is a statement that *this* provider serves *this*
+    /// model; a glob is a fallback for names nobody enumerated. Routing's
+    /// `model_id` colliding with the first is a configuration mistake worth
+    /// refusing (see `routing::Routing::check_servable`); overlapping the
+    /// second is not, since the interception runs before any resolution and a
+    /// catch-all provider never sees the id.
+    pub fn configures_model(&self, id: &str) -> bool {
+        self.exact.contains_key(id)
     }
 
     /// Everything configured, patterns included. For diagnostics — the body of
@@ -160,6 +196,16 @@ impl Registry {
     /// Claude Code, which can't otherwise verify 1M support behind a gateway,
     /// sizes its context-window accounting correctly; `resolve` strips the
     /// suffix again before matching, so routing is unaffected either way.
+    /// The routed id is appended after them, when one is configured. It is the
+    /// only entry here that no provider serves, and it is last rather than
+    /// sorted in so the list still reads as "the models, and then the router".
+    ///
+    /// Deliberately **without** a `[1m]` suffix, whatever the tier models
+    /// carry. Claude Code sizes its context accounting from the id alone, and
+    /// a routed request's real window is whatever the tier it lands on has —
+    /// which can change per turn. Under-claiming makes the client compact
+    /// earlier than it needs to; over-claiming makes it overrun a window the
+    /// model does not have, and only one of those is recoverable.
     pub fn advertised_models(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .exact
@@ -173,6 +219,7 @@ impl Registry {
             })
             .collect();
         names.sort();
+        names.extend(self.routed.clone());
         names
     }
 
@@ -822,6 +869,39 @@ providers:
             "the forwarder must know it has to rewrite and transcode"
         );
         assert!(matches!(via_bedrock.credential, Credential::Aws { .. }));
+    }
+
+    /// The routed id is advertised and is not a model. A client reads this list
+    /// to learn what it may ask for, so an id it cannot see is an id nobody
+    /// discovers -- and an id that *resolved* would be a synthetic model
+    /// entering pricing, `Resolved` and the capture columns as though it were
+    /// real.
+    #[test]
+    fn the_routed_id_is_advertised_and_still_resolves_to_nothing() {
+        let plain = registry(TWO_PROVIDERS);
+        assert!(
+            !plain.advertised_models().contains(&"tuneloop-auto".into()),
+            "a gateway with no routing configured advertises no routed id"
+        );
+
+        let routing = registry(TWO_PROVIDERS).advertising(Some("tuneloop-auto".into()));
+        let advertised = routing.advertised_models();
+        assert_eq!(
+            advertised.last().map(String::as_str),
+            Some("tuneloop-auto"),
+            "last, so the list reads as the models and then the router: {advertised:?}"
+        );
+        assert!(
+            routing
+                .resolve("tuneloop-auto", Wire::AnthropicMessages)
+                .is_err(),
+            "`app::proxy` replaces it with a real model before this is asked; one that \
+             arrives here still carrying it is a bug, and must be loud"
+        );
+        assert!(
+            !routing.configures_model("tuneloop-auto"),
+            "advertising it must not make it a provider's model"
+        );
     }
 
     #[test]

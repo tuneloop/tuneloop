@@ -15,6 +15,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::registry::Registry;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("reading {path}: {source}")]
@@ -50,6 +52,18 @@ pub enum ConfigError {
         found: &'static str,
         expected: &'static str,
     },
+    // Both of these are boxed. They carry another error enum with several
+    // `String` fields, and unboxed they push every `Result<_, ConfigError>` in
+    // this module past the size clippy warns about -- for two variants that can
+    // only be constructed once, at startup, on the way to exiting.
+    #[error("the `classifier:` model `{model}` is not one this gateway serves: {source}")]
+    ClassifierUnresolvable {
+        model: String,
+        #[source]
+        source: Box<crate::registry::ResolveError>,
+    },
+    #[error(transparent)]
+    Routing(#[from] Box<crate::routing::RoutingError>),
 }
 
 /// A message-API wire format.
@@ -309,6 +323,15 @@ pub struct Config {
     /// is named once, beside the providers whose credentials reach it.
     #[serde(default)]
     pub classifier: Option<Classifier>,
+    /// Absent on a gateway that routes nothing, which is every deployment
+    /// until one opts in: with no `routing:` section there is no id that means
+    /// "choose for me", and every request is served the model it names.
+    ///
+    /// Validated in [`Config::check_models`] rather than at first use, because
+    /// a tier naming a model nobody serves should stop the process rather than
+    /// 404 a developer whose session is already running.
+    #[serde(default)]
+    pub routing: Option<crate::routing::Routing>,
 }
 
 /// Which model answers classification calls.
@@ -451,6 +474,36 @@ impl Config {
         }
 
         Ok(resolved)
+    }
+
+    /// Every model id this config names, checked against the registry that
+    /// would have to serve it.
+    ///
+    /// Called once at startup, after [`Config::resolve`] has produced the
+    /// providers and [`Registry::build`] has turned them into a registry —
+    /// which is the earliest a model id can be checked at all, and the reason
+    /// this is a second pass rather than part of `resolve`.
+    ///
+    /// It covers `classifier:` as well as `routing:`. The classifier was
+    /// checked ad hoc at the top of the worker's own `main`, which meant the
+    /// gateway never checked it and a second consumer would have had to
+    /// remember to. One function, both sections, called from both binaries:
+    /// the failure this prevents is a model that resolves nowhere being
+    /// discovered by the first request that needs it.
+    pub fn check_models(&self, registry: &Registry) -> Result<(), ConfigError> {
+        if let Some(classifier) = &self.classifier {
+            registry
+                .resolve(&classifier.model, Wire::AnthropicMessages)
+                .map_err(|source| ConfigError::ClassifierUnresolvable {
+                    model: classifier.model.clone(),
+                    source: Box::new(source),
+                })?;
+        }
+        if let Some(routing) = &self.routing {
+            routing.check().map_err(Box::new)?;
+            routing.check_servable(registry).map_err(Box::new)?;
+        }
+        Ok(())
     }
 }
 
@@ -622,6 +675,110 @@ mod tests {
             "deploy/k8s/gateway.yaml's ConfigMap does not name `{model}`: the worker would \
              start and fail on a config it cannot find"
         );
+    }
+
+    /// The shipped config, checked the way the gateway checks it at boot.
+    ///
+    /// This is the whole of R2's startup contract in one assertion: the
+    /// `routing:` section parses, its shape holds, and every tier names a model
+    /// this gateway can actually serve on both wires. A tier model that
+    /// resolves nowhere would otherwise be found by the first developer who
+    /// sends `tuneloop-auto`.
+    #[test]
+    fn the_shipped_config_routes_to_models_the_registry_can_serve() {
+        let config = shipped();
+        let routing = config.routing.clone().expect("a routing section");
+        let registry = registry_for(&config);
+
+        config
+            .check_models(&registry)
+            .expect("the shipped config must pass the check the gateway runs at boot");
+
+        let route = routing
+            .route(&routing.model_id)
+            .expect("the configured id must route");
+        assert_eq!(route.tier, routing.default_tier);
+        registry
+            .resolve(&route.model, Wire::AnthropicMessages)
+            .unwrap_or_else(|e| panic!("{} does not resolve: {e}", route.model));
+    }
+
+    /// The routed id is advertised, and is not a model. Both halves matter: a
+    /// client has to be able to see it, and nothing may be able to resolve it
+    /// -- a synthetic registry entry would make pricing, `Resolved` and the
+    /// capture columns all treat a non-model as real.
+    #[test]
+    fn the_shipped_config_advertises_the_routed_id_without_serving_it() {
+        let config = shipped();
+        let routing = config.routing.clone().expect("a routing section");
+        let registry = registry_for(&config);
+
+        assert!(
+            registry.advertised_models().contains(&routing.model_id),
+            "a client reads this list to learn what it may ask for"
+        );
+        assert!(
+            registry
+                .resolve(&routing.model_id, Wire::AnthropicMessages)
+                .is_err(),
+            "it is a routing instruction, not a model: `proxy` intercepts it \
+             before the registry is ever asked"
+        );
+    }
+
+    /// The same drift this file already guards for `classifier:`, for the
+    /// section a developer's session actually routes on. A cluster copy without
+    /// `routing:` serves `tuneloop-auto` as an unknown model -- a 404 per
+    /// request, to a client that was working a minute earlier.
+    #[test]
+    fn the_cluster_configmap_carries_the_same_routing_section() {
+        let manifest = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/k8s/gateway.yaml"
+        ))
+        .unwrap();
+        let routing = shipped().routing.expect("a routing section");
+
+        assert!(
+            manifest.contains(&format!("model_id: {}", routing.model_id)),
+            "deploy/k8s/gateway.yaml's ConfigMap does not name `{}`: the cluster would 404 \
+             every routed request",
+            routing.model_id
+        );
+        assert!(
+            manifest.contains(&format!("default_tier: {}", routing.default_tier)),
+            "the cluster routes everything to its default tier, and it is not this one"
+        );
+        for tier in &routing.tiers {
+            for option in &tier.options {
+                assert!(
+                    manifest.contains(&option.model),
+                    "tier `{}` names `{}`, which the cluster's copy does not configure",
+                    tier.id,
+                    option.model
+                );
+            }
+        }
+    }
+
+    fn shipped() -> Config {
+        Config::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../router.config.yaml"
+        ))
+        .expect("the shipped config must parse")
+    }
+
+    /// The shipped config's registry, with every credential satisfied. The
+    /// point here is the model ids, not the secrets.
+    fn registry_for(config: &Config) -> crate::registry::Registry {
+        let providers = config
+            .clone()
+            .resolve(&|name| Some(format!("test-{name}")))
+            .expect("the shipped config must resolve");
+        crate::registry::Registry::build(providers)
+            .expect("builds")
+            .advertising(config.routing.as_ref().map(|r| r.model_id.clone()))
     }
 
     #[test]

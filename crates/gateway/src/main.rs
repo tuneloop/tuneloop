@@ -43,8 +43,12 @@ async fn main() -> anyhow::Result<()> {
 
     let config_path =
         std::env::var("ROUTER_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
-    let providers = Config::load(&config_path)
-        .with_context(|| format!("loading {config_path}"))?
+    let config = Config::load(&config_path).with_context(|| format!("loading {config_path}"))?;
+    // `resolve` consumes the config and hands back providers, and the model ids
+    // it names cannot be checked until those providers are a registry. So the
+    // config outlives the call, at the cost of one clone per process start.
+    let providers = config
+        .clone()
         .resolve(&|name| std::env::var(name).ok())
         .context("resolving provider credentials")?;
 
@@ -59,7 +63,30 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let base_urls: Vec<String> = providers.iter().map(|p| p.base_url.clone()).collect();
-    let registry = Registry::build(providers).context("building the model registry")?;
+    let routing = config.routing.clone().map(Arc::new);
+    let registry = Registry::build(providers)
+        .context("building the model registry")?
+        // Advertised, never resolvable: `proxy` replaces the id with a real
+        // model before the registry is asked. See `Registry::advertising`.
+        .advertising(routing.as_ref().map(|r| r.model_id.clone()));
+
+    // Every model id the config names, checked against the registry that would
+    // have to serve it -- `classifier:` and every tier under `routing:`. A tier
+    // naming a model nobody serves stops the process here, rather than 404ing
+    // the first developer who sends `tuneloop-auto`.
+    config
+        .check_models(&registry)
+        .context("checking the model ids this config names")?;
+
+    match &routing {
+        Some(routing) => tracing::info!(
+            model_id = %routing.model_id,
+            default_tier = %routing.default_tier,
+            tiers = routing.tiers.len(),
+            "routing configured"
+        ),
+        None => tracing::info!("no `routing:` section: every request is served the model it names"),
+    }
 
     // Keys come from the database when there is one, with ROUTER_API_KEYS as an
     // additive escape hatch for CI and first boot. Refusing to start with none
@@ -148,6 +175,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = app::AppState {
         registry: Arc::new(registry),
+        routing,
         client,
         keys,
         capture: Some(capture),

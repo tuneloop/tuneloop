@@ -60,8 +60,25 @@ pub struct InFlight {
     /// consumption rather than money owed. See `config::Billing`.
     pub subscription: bool,
     pub transport: String,
+    /// What the **client** asked for, which for a routed request is
+    /// `tuneloop-auto` and not the model that answered. Deliberately not
+    /// overwritten with the decision: doing that would leave the capture data
+    /// unable to answer how often the router was consulted at all.
     pub model_requested: Option<String>,
     pub model_upstream: String,
+    /// The tier the routing decision landed on, when this request was routed.
+    /// `None` on every named request, which is most of them.
+    pub route_tier: Option<String>,
+    /// The **gateway** model id the decision chose — `model_requested`'s
+    /// counterpart, and the one a pin stores. Not `model_upstream`, which is
+    /// the provider's own name for it.
+    pub route_model: Option<String>,
+    /// Why this model and not another. One value in R2 (`default_tier`) and a
+    /// table of them in §8, several of which are failures: a routing decision
+    /// that fell back because Redis was unreachable and one that fell back
+    /// because nothing matched are the same model and completely different
+    /// facts about whether the router works.
+    pub route_reason: Option<&'static str>,
     pub upstream_url: String,
     pub stream: bool,
     /// Which wire shape arrived. Decides how the request body is measured and
@@ -101,6 +118,30 @@ pub struct InFlight {
 }
 
 impl InFlight {
+    /// Carry a routing decision onto the record. A no-op for named traffic,
+    /// where there is no decision to carry.
+    pub fn record_route(&mut self, route: Option<tuneloop_core::routing::Route>) {
+        if let Some(route) = route {
+            self.route_tier = Some(route.tier);
+            self.route_model = Some(route.model);
+            self.route_reason = Some(route.reason.as_str());
+        }
+    }
+
+    /// The gateway model id this request was served on.
+    ///
+    /// The routed model when there was one, and the client's own name
+    /// otherwise. This is what a pin stores: `model_requested` alone would
+    /// write `tuneloop-auto` into the pin table — a model nobody serves, which
+    /// resolves to nothing and becomes a silent miss on every continuation of
+    /// the turn it was supposed to hold together.
+    pub fn gateway_model(&self) -> String {
+        self.route_model
+            .clone()
+            .or_else(|| self.model_requested.clone())
+            .unwrap_or_else(|| self.model_upstream.clone())
+    }
+
     /// Which price list this turn bills against.
     ///
     /// `bedrock` is its own key because the price table unwraps an inference
@@ -138,6 +179,9 @@ impl InFlight {
             transport: String::new(),
             model_requested: None,
             model_upstream: String::new(),
+            route_tier: None,
+            route_model: None,
+            route_reason: None,
             upstream_url: String::new(),
             stream: false,
             wire: Wire::AnthropicMessages,
@@ -230,9 +274,28 @@ impl Timings {
     }
 
     /// The wait on the upstream: dispatch to its first byte.
+    ///
+    /// Derived from the other two rather than measured as a third duration of
+    /// its own, and that is the only way the identity
+    /// `dispatch_ms + upstream_ttft_ms == ttft_ms` can actually hold. Three
+    /// independent `as_millis()` calls truncate independently: 0.9ms of
+    /// dispatch and 401.5ms to the first byte read as 0 and 400 against a
+    /// `ttft_ms` of 401, and the sum is short by one.
+    ///
+    /// That was invisible while the clock started immediately before the
+    /// upstream call, where `dispatch_ms` was a rounding error's worth of time
+    /// and the truncation had nothing to lose. It starts when the request
+    /// arrives now, because that is what makes the number include the routing
+    /// decision -- so the sub-millisecond part is real, and the identity has to
+    /// be constructed rather than hoped for.
+    ///
+    /// The cost is that this is accurate to within a millisecond of the
+    /// measured interval instead of being it. On a figure whose whole purpose
+    /// is the subtraction, an exact identity is worth more than a millisecond
+    /// of a number that is already dominated by the upstream.
     pub fn upstream_ttft_ms(&self, first_byte_at: Option<Instant>) -> Option<u64> {
-        let (dispatched, first) = (self.dispatched_at?, first_byte_at?);
-        Some(first.saturating_duration_since(dispatched).as_millis() as u64)
+        let (dispatch, ttft) = (self.dispatch_ms()?, self.ttft_ms(first_byte_at)?);
+        Some(ttft.saturating_sub(dispatch))
     }
 
     /// Client-observed time to first byte, upstream included. Unchanged.
@@ -495,6 +558,9 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         transport: in_flight.transport.clone(),
         model_requested: in_flight.model_requested.clone(),
         model_upstream: in_flight.model_upstream.clone(),
+        route_tier: in_flight.route_tier.clone(),
+        route_model: in_flight.route_model.clone(),
+        route_reason: in_flight.route_reason.map(str::to_string),
         upstream_url: in_flight.upstream_url.clone(),
         // True when a conversion rebuilt the body, which is the one case where
         // the request shape and the response shape disagree.
@@ -713,6 +779,9 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         transport: in_flight.transport.clone(),
         model_requested: in_flight.model_requested.clone(),
         model_upstream: in_flight.model_upstream.clone(),
+        route_tier: in_flight.route_tier.clone(),
+        route_model: in_flight.route_model.clone(),
+        route_reason: in_flight.route_reason.map(str::to_string),
         upstream_url: in_flight.upstream_url.clone(),
         // Bedrock always rewrites: SigV4 signs a hash of the body.
         body_rewritten: true,
@@ -798,6 +867,41 @@ mod tests {
         assert_eq!(
             timings.dispatch_ms().unwrap() + timings.upstream_ttft_ms(first_byte).unwrap(),
             timings.ttft_ms(first_byte).unwrap()
+        );
+    }
+
+    /// The identity has to survive the truncation, not just whole milliseconds.
+    ///
+    /// All three numbers are `as_millis()` of independently measured durations,
+    /// so three truncations can disagree: 0.9ms of dispatch and 401.5ms to the
+    /// first byte read as 0 + 400, against a `ttft_ms` of 401. The millisecond
+    /// does not matter; the identity does, because the figure the product
+    /// publishes is the subtraction of two of these and a reader has to be able
+    /// to do it.
+    ///
+    /// This was latent while the clock started immediately before the upstream
+    /// call, where dispatch was a rounding error's worth of time. Starting it
+    /// when the request arrives -- which is what makes `dispatch_ms` include
+    /// the routing decision -- gives the truncation something to lose.
+    #[test]
+    fn the_halves_still_sum_when_the_marks_fall_between_milliseconds() {
+        let t0 = Instant::now();
+        let timings = Timings {
+            started: t0,
+            dispatched_at: Some(t0 + Duration::from_micros(900)),
+            classifier: None,
+        };
+        let first_byte = Some(t0 + Duration::from_micros(401_500));
+
+        let (dispatch, upstream, ttft) = (
+            timings.dispatch_ms().unwrap(),
+            timings.upstream_ttft_ms(first_byte).unwrap(),
+            timings.ttft_ms(first_byte).unwrap(),
+        );
+        assert_eq!(
+            dispatch + upstream,
+            ttft,
+            "dispatch {dispatch} + upstream {upstream} != ttft {ttft}"
         );
     }
 

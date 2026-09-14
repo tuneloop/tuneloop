@@ -52,6 +52,15 @@ EVENTS = [
 ]
 
 
+# Every model name this upstream was actually asked for, in order.
+#
+# The routing half of this check rests entirely on it: a gateway that
+# "supported" `tuneloop-auto` by forwarding the string verbatim would look
+# identical from the client's side, since this mock answers anything. What
+# separates the two is which name arrived here.
+RECEIVED_MODELS = []
+
+
 class SlowAnthropic(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -60,7 +69,11 @@ class SlowAnthropic(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("content-length", 0))
-        self.rfile.read(length)
+        raw = self.rfile.read(length)
+        try:
+            RECEIVED_MODELS.append(json.loads(raw).get("model"))
+        except ValueError:
+            RECEIVED_MODELS.append(None)
 
         # The stall goes here: after the request is fully received, before any
         # byte goes back. That is exactly the window `upstream_ttft_ms` claims
@@ -105,7 +118,19 @@ def main():
     spool = tempfile.mkdtemp(prefix="tlr-latency-")
     config = os.path.join(spool, "config.yaml")
     with open(config, "w") as f:
-        f.write("""providers:
+        f.write("""routing:
+  model_id: tuneloop-auto
+  default_tier: t2
+  tiers:
+    - id: t1
+      options: [{{model: claude-haiku-4-5}}]
+    - id: t2
+      options: [{{model: claude-sonnet-5}}]
+  rules:
+    - match: {{task_type: [coding:plan]}}
+      tier: t2
+
+providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: http://127.0.0.1:{}
@@ -113,6 +138,7 @@ def main():
     default: true
     models:
       - claude-haiku-4-5
+      - claude-sonnet-5
       - "claude-*"
 """.format(upstream_port))
 
@@ -146,13 +172,23 @@ def main():
               "messages": [{"role": "user", "content": "hi"}]})
         time.sleep(0.4)  # the record is emitted on body drop
 
+        # The same turn, asking the router to choose. Everything the client
+        # sends is identical but the model name.
+        post({"model": "tuneloop-auto", "max_tokens": 16, "stream": True,
+              "messages": [{"role": "user", "content": "hi"}]})
+        time.sleep(0.4)
+
         out = subprocess.run(
             [os.path.join(BIN, "router"), "--spool", spool, "tail", "-n", "5", "--json"],
             capture_output=True, text=True, check=True)
         records = [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
         if not records:
             raise SystemExit("nothing captured")
-        r = records[-1]
+        by_requested = {r.get("model_requested"): r for r in records}
+        r = by_requested.get("claude-haiku-4-5")
+        routed = by_requested.get("tuneloop-auto")
+        if r is None:
+            raise SystemExit("the named request was not captured")
 
         ttft = r.get("ttft_ms")
         dispatch = r.get("dispatch_ms")
@@ -192,6 +228,62 @@ def main():
         failures += [not check(
             "classifier absent on a named model", r.get("classifier_ms") is None,
             str(r.get("classifier_ms")))]
+
+        print("\n── tuneloop-auto resolves and forwards ────────────")
+        # R2's exit criterion. The failure it guards against is a gateway that
+        # appears to support the routed id by forwarding the string: this mock
+        # answers any model, so only the name that reached it tells them apart.
+        failures += [not check(
+            "the routed request was served", routed is not None,
+            "status {}".format(routed.get("status") if routed else "not captured"))]
+        if routed is None:
+            raise SystemExit("the routed request never arrived; the rest cannot run")
+
+        failures += [not check(
+            "the upstream was asked for the tier's model, not the routed id",
+            RECEIVED_MODELS[-1] == "claude-sonnet-5",
+            "upstream saw {}".format(RECEIVED_MODELS))]
+        # `default_tier` is t2 and t1 is listed first, on purpose: a router that
+        # took "the first tier" instead of "the configured default" would send
+        # claude-haiku-4-5 here and pass a laxer check.
+        failures += [not check(
+            "the default tier decided it, not the first one",
+            routed.get("route_tier") == "t2", str(routed.get("route_tier")))]
+        failures += [not check(
+            "the decision is recorded as a gateway model id",
+            routed.get("route_model") == "claude-sonnet-5",
+            str(routed.get("route_model")))]
+        failures += [not check(
+            "and why", routed.get("route_reason") == "default_tier",
+            str(routed.get("route_reason")))]
+        # The client's own word survives, which is what keeps "how often was the
+        # router consulted" a query rather than a guess.
+        failures += [not check(
+            "model_requested still says what the client sent",
+            routed.get("model_requested") == "tuneloop-auto",
+            str(routed.get("model_requested")))]
+        failures += [not check(
+            "a named request records no decision",
+            r.get("route_model") is None and r.get("route_tier") is None,
+            "{} / {}".format(r.get("route_tier"), r.get("route_model")))]
+
+        print("\n── what the routing costs, measured ───────────────")
+        auto_dispatch = routed.get("dispatch_ms")
+        failures += [not check(
+            "dispatch_ms recorded on the routed request",
+            auto_dispatch is not None, str(auto_dispatch))]
+        # Reported rather than asserted against a threshold in milliseconds.
+        # The number that matters is measured on the cluster over a real
+        # session; what a single localhost request can prove is that routing
+        # added no blocking call, which the bound below is.
+        print("     named {}ms   routed {}ms".format(dispatch, auto_dispatch))
+        failures += [not check(
+            "routing added no blocking call",
+            auto_dispatch is not None and auto_dispatch < UPSTREAM_STALL_MS / 2,
+            "{}ms, well under the {}ms stall".format(auto_dispatch, UPSTREAM_STALL_MS))]
+        failures += [not check(
+            "no classifier on the routed path yet -- that is R4",
+            routed.get("classifier_ms") is None, str(routed.get("classifier_ms")))]
 
         print("\n── the CLI reports it ─────────────────────────────")
         latency = subprocess.run(
