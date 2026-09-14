@@ -108,7 +108,7 @@ async fn main() -> anyhow::Result<()> {
 
     let spool_dir =
         std::env::var("ROUTER_SPOOL_DIR").unwrap_or_else(|_| DEFAULT_SPOOL_DIR.to_string());
-    let (capture, _writer) = capture::start(&spool_dir, prefix_table, pin_table)
+    let (capture, _writer) = capture::start(&spool_dir, prefix_table, pin_table.clone())
         .with_context(|| format!("opening the capture spool at {spool_dir}"))?;
 
     // The writer is optional. Without a database the gateway still captures
@@ -176,6 +176,12 @@ async fn main() -> anyhow::Result<()> {
     let state = app::AppState {
         registry: Arc::new(registry),
         routing,
+        // The same table the capture task holds. R3 splits the two halves of
+        // the pin across the request boundary: the request path reads it, where
+        // the decision is acted on, and the capture task writes and refreshes
+        // it, which is where §8 requires the write to be -- after a dispatch
+        // that actually succeeded.
+        pins: pin_table,
         client,
         keys,
         capture: Some(capture),

@@ -2,11 +2,21 @@
 //!
 //! A client that names a model gets that model. A client that names the id in
 //! [`Routing::model_id`] gets one chosen from a configured tier list — and the
-//! whole of the choosing is the design document's §2. **None of it is here
-//! yet.** R2 puts the id on the request path and nothing else: every request
-//! routes to [`Routing::default_tier`], so this module's job is to parse the
-//! configuration, refuse the shapes that cannot mean anything, and answer one
-//! question — *is this the routed id, and what does it become*.
+//! whole of the choosing is the design document's §2.
+//!
+//! **R3 builds the first half of it: which requests decide at all.** A coding
+//! agent turns one developer ask into a long run of API calls, and only the ask
+//! is the router's to decide. Everything after it serves on what that decision
+//! picked, which is what [`Basis`] carries. The *second* half — a classifier, a
+//! tier the rules pick out, and the expected-value arithmetic that prices a
+//! downgrade — is R4 and R5, so every decision taken here is still
+//! [`Routing::default_tier`].
+//!
+//! That ordering is deliberate and it is why this is worth a milestone of its
+//! own. With one tier in play, inheriting and deciding land on the same model,
+//! so the only thing R3 can get wrong is *which requests are allowed to
+//! decide* — and that question is separable, testable, and the one both
+//! reference gateways get wrong (§5).
 //!
 //! The tiers and rules parse now rather than later because a config file is
 //! the slowest thing in this system to change: it lives in the repo, in a
@@ -19,7 +29,7 @@
 //! A synthetic registry entry would be the small change here, and it would make
 //! pricing, [`crate::Resolved`] and the capture columns all treat a non-model as
 //! real. So the id is held outside the registry and reaches it only as the
-//! model it resolved *to*; see [`Routing::route`] and the two hooks in
+//! model it resolved *to*; see [`Routing::routes`] and the two hooks in
 //! `app::proxy` and [`crate::Registry::advertised_models`].
 //!
 //! ## Why `effort:` is an error rather than a field
@@ -120,20 +130,100 @@ pub struct Match {
 /// rather than a string literal at the one call site: every later milestone
 /// adds branches here, and a reason that is not recorded makes a routing
 /// decision that failed indistinguishable from one that worked.
+///
+/// Note how many of §8's rows land on the *same model* by different routes. At
+/// R3 `default_tier`, `pin_missed`, `pin_unavailable` and `indeterminate` all
+/// serve the default tier, and only this field tells them apart — which is the
+/// whole argument for recording it: a router that is working and a router whose
+/// Redis is down look identical in `route_model`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteReason {
-    /// Nothing decided anything: R2 routes every `tuneloop-auto` request here
-    /// by construction. It keeps this meaning afterwards for the §8 rows that
-    /// fall back to the default with nothing else to say.
+    /// Nothing decided anything. R2 routed every `tuneloop-auto` request here
+    /// by construction; R3 narrows it to requests that genuinely take a
+    /// decision of their own — a developer ask, a subagent spawn, an
+    /// own-lineage harness call — and there is still no classifier and no rule
+    /// to decide anything *with*.
+    ///
+    /// Deliberately **not** spelled `no_rule`, which §8 reserves for a turn
+    /// that was classified and matched nothing. Spending that name here would
+    /// make R5's arrival invisible: every row would already say the rules had
+    /// been consulted.
     DefaultTier,
+    /// Served on the decision this lineage was already running on. The happy
+    /// path of §5's `inherit`, and the only reason here that is not a fallback.
+    Inherited,
+    /// This request inherits, and the table answered that there is nothing to
+    /// inherit — no decision taken for this lineage, or the last one expired.
+    PinMissed,
+    /// This request inherits, and the pin table did not answer.
+    ///
+    /// Distinct from [`RouteReason::PinMissed`] because the two are different
+    /// facts about the router rather than different facts about the request: a
+    /// miss is the system working, and this is Redis being unreachable. They
+    /// serve the same model and must never be counted together.
+    PinUnavailable,
+    /// We could not tell what this request was, so it inherits rather than
+    /// guessing — §5, a switch mid-tool-loop is worse than a guess. Covers an
+    /// unparseable body and the whole `openai_chat_completions` wire, where
+    /// turn detection has never had a captured shape to read.
+    Indeterminate,
+    /// This request inherits, a decision was in hand, and it named a model this
+    /// gateway can no longer serve. The pin is the one model id in the system
+    /// that startup validation cannot cover: tier models are checked against
+    /// the registry before the process listens, and a pin may name anything a
+    /// client once asked for.
+    TargetUnresolvable,
 }
 
 impl RouteReason {
     pub fn as_str(self) -> &'static str {
         match self {
             RouteReason::DefaultTier => "default_tier",
+            RouteReason::Inherited => "inherited",
+            RouteReason::PinMissed => "pin_missed",
+            RouteReason::PinUnavailable => "pin_unavailable",
+            RouteReason::Indeterminate => "indeterminate",
+            RouteReason::TargetUnresolvable => "target_unresolvable",
         }
     }
+}
+
+/// What the pin table said, in the three states §8 needs it to have.
+///
+/// Two would be cheaper and would be wrong. "There is no decision" routes to
+/// the default tier; "we could not ask" must not, because doing that on a Redis
+/// blip moves every in-flight conversation at once. The type exists so that a
+/// caller cannot collapse them by writing `unwrap_or_default`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinLookup {
+    /// A decision is in hand, naming this **gateway** model id.
+    Found(String),
+    /// The table answered, and this lineage has no decision.
+    Missing,
+    /// The table did not answer.
+    Unavailable,
+}
+
+/// What the router knows about a request by the time it has to answer.
+///
+/// This is §5's branch table as a closed type, and the closure is the point:
+/// every request is exactly one of these three, so there is no fourth state for
+/// a caller to invent and no "inherits but nobody read the pin" to handle. The
+/// caller picks the variant from [`crate::turn::Turn::inherits`] and supplies
+/// the lookup only where one was actually made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Basis {
+    /// Serves on whatever this lineage already decided: a continuation, a
+    /// harness call riding the developer's prefix, or a `count_tokens`.
+    Inherited(PinLookup),
+    /// Serves on what the lineage decided, but we could not read the request
+    /// well enough to say it *is* a continuation. Same behaviour as
+    /// [`Basis::Inherited`] and a different recorded reason, because "we could
+    /// not tell" is a fact about the router rather than about the turn.
+    Indeterminate(PinLookup),
+    /// Takes a decision of its own: a developer ask, a subagent spawn, or a
+    /// harness call that reads a cache prefix of its own.
+    Own,
 }
 
 /// What the router decided, before the registry is asked about it.
@@ -266,29 +356,106 @@ impl Routing {
         Ok(())
     }
 
-    /// Whether this is the routed id, and what it becomes.
+    /// Whether this request is the router's to answer at all.
     ///
-    /// `None` for every named model, which is the verbatim-relay guarantee
+    /// `false` for every named model, which is the verbatim-relay guarantee
     /// expressed as a return type: a client that named a model takes a branch
-    /// that does nothing at all.
+    /// that does nothing at all — no parse, no pin read, no decision.
     ///
     /// The comparison is exact. A `[1m]` suffix is Claude Code's marker for a
     /// model's context window and the registry strips it before matching; here
     /// there is nothing to strip it *for*, since the routed id is not a model
     /// and its window is whatever the tier's model has.
-    pub fn route(&self, requested: &str) -> Option<Route> {
-        if requested != self.model_id {
-            return None;
+    pub fn routes(&self, requested: &str) -> bool {
+        requested == self.model_id
+    }
+
+    /// §5's branch table: what a routed request is served on, and why.
+    ///
+    /// Pure, and deliberately so. Everything that can fail — reading the body,
+    /// reading the pin, reaching Redis — has already happened by the time this
+    /// is called, and arrives as a [`Basis`]. What is left is a table, which is
+    /// the part worth being able to walk exhaustively in a test.
+    ///
+    /// Note what is *not* here: no rules and no expected-value arithmetic, so
+    /// [`Basis::Own`] resolves to the default tier however much the config has
+    /// to say. R4 gives it a `task_type` and R5 gives it somewhere to send one.
+    pub fn resolve(&self, basis: Basis) -> Route {
+        match basis {
+            Basis::Own => self.default_route(RouteReason::DefaultTier),
+            Basis::Inherited(pin) => self.inherit(pin),
+            Basis::Indeterminate(pin) => {
+                // Two of §8's rows apply at once here — "body unparseable" and,
+                // where there was nothing to inherit, "pin absent" — and this
+                // is the one place they are ranked.
+                //
+                // `indeterminate` wins, and the reason is which question the
+                // column is the only answer to. "How much traffic can we not
+                // read" is answerable *nowhere else*, and the whole
+                // `openai_chat_completions` wire lives in it. "Was there a
+                // decision in hand" is answered exactly by `pin_hit`, which is
+                // recorded beside this and is not lossy. So the row keeps the
+                // fact that has no other home.
+                let mut route = self.inherit(pin);
+                route.reason = RouteReason::Indeterminate;
+                route
+            }
         }
-        // R2 routes everything to the default tier. `check` has already
-        // established it exists, and a config that changed underneath a running
-        // process is not a thing that can happen.
-        let tier = self.tier(&self.default_tier)?;
-        Some(Route {
-            tier: tier.id.clone(),
-            model: tier.options.first()?.model.clone(),
-            reason: RouteReason::DefaultTier,
-        })
+    }
+
+    /// Serve what the lineage is already running on, or fall back and say so.
+    fn inherit(&self, pin: PinLookup) -> Route {
+        let model = match pin {
+            PinLookup::Found(model) => model,
+            PinLookup::Missing => return self.default_route(RouteReason::PinMissed),
+            PinLookup::Unavailable => return self.default_route(RouteReason::PinUnavailable),
+        };
+        // §3: the tier is not stored, it is the model looked up in the tier
+        // list. A pinned model that belongs to no tier has no rank, and a rank
+        // is what R5's escalate-or-hold comparison is made of -- so it is a pin
+        // miss rather than a tier we quietly invent. This is reachable without
+        // a config edit: a pin written from *named* traffic holds whatever
+        // model that client asked for, which need not be in the ladder at all.
+        match self.tier_of(&model) {
+            Some(tier) => Route {
+                tier: tier.id.clone(),
+                model,
+                reason: RouteReason::Inherited,
+            },
+            None => self.default_route(RouteReason::PinMissed),
+        }
+    }
+
+    /// Where everything lands that nothing else decided.
+    ///
+    /// `check` has already established that the default tier exists and holds
+    /// at least one option, so the fallbacks below are unreachable — but they
+    /// are a fallback rather than an `expect`, because this is the request path
+    /// and the failure would be a panic in the middle of a developer's session.
+    fn default_route(&self, reason: RouteReason) -> Route {
+        match self.tier(&self.default_tier) {
+            Some(tier) => Route {
+                tier: tier.id.clone(),
+                model: tier
+                    .options
+                    .first()
+                    .map(|option| option.model.clone())
+                    .unwrap_or_default(),
+                reason,
+            },
+            None => Route {
+                tier: self.default_tier.clone(),
+                model: String::new(),
+                reason,
+            },
+        }
+    }
+
+    /// The tier a gateway model id belongs to, if any.
+    pub fn tier_of(&self, model: &str) -> Option<&Tier> {
+        self.tiers
+            .iter()
+            .find(|tier| tier.options.iter().any(|option| option.model == model))
     }
 
     fn tier(&self, id: &str) -> Option<&Tier> {
@@ -470,31 +637,150 @@ tiers:
             "TUNELOOP-AUTO",
             "",
         ] {
-            assert_eq!(routing.route(named), None, "{named} was routed");
+            assert!(!routing.routes(named), "{named} was routed");
         }
+        assert!(routing.routes("tuneloop-auto"));
     }
 
     #[test]
-    fn the_routed_id_becomes_the_default_tiers_model() {
-        let route = routing(TIERS)
-            .route("tuneloop-auto")
-            .expect("the configured id routes");
+    fn a_request_that_decides_for_itself_takes_the_default_tier() {
+        let route = routing(TIERS).resolve(Basis::Own);
         assert_eq!(route.tier, "t3");
         assert_eq!(route.model, "bedrock-claude-opus-5");
         assert_eq!(route.reason, RouteReason::DefaultTier);
     }
 
-    /// R2's whole behaviour, stated once: the rules parse and decide nothing.
+    /// R3's whole behaviour, stated once: the rules parse and decide nothing.
     /// When R5 makes this fail, the rules have started working.
     #[test]
     fn the_rules_are_parsed_and_not_yet_consulted() {
         let routing = routing(TIERS);
         assert_eq!(routing.rules.len(), 2);
         assert_eq!(
-            routing.route("tuneloop-auto").unwrap().tier,
+            routing.resolve(Basis::Own).tier,
             routing.default_tier,
-            "R2 routes everything to the default tier, rules or no rules"
+            "R3 decides everything onto the default tier, rules or no rules"
         );
+    }
+
+    // --- the branch table -------------------------------------------------
+
+    fn found(model: &str) -> Basis {
+        Basis::Inherited(PinLookup::Found(model.to_string()))
+    }
+
+    /// The one reason here that is not a fallback: a lineage with a decision in
+    /// hand serves on it, and the tier comes from looking the model up rather
+    /// than from anything the pin stored (§3).
+    #[test]
+    fn an_inheriting_request_serves_on_the_decision_already_taken() {
+        let route = routing(TIERS).resolve(found("bedrock-claude-haiku-4-5"));
+        assert_eq!(route.model, "bedrock-claude-haiku-4-5");
+        assert_eq!(
+            route.tier, "t1",
+            "the rank is the model's place in the list"
+        );
+        assert_eq!(route.reason, RouteReason::Inherited);
+    }
+
+    /// The two ways there is nothing to inherit, which land on the same model
+    /// and must never be counted together: one is the system working and the
+    /// other is Redis unreachable.
+    #[test]
+    fn a_missing_and_an_unavailable_pin_are_told_apart() {
+        let routing = routing(TIERS);
+
+        let missed = routing.resolve(Basis::Inherited(PinLookup::Missing));
+        assert_eq!(missed.tier, "t3");
+        assert_eq!(missed.reason, RouteReason::PinMissed);
+
+        let blind = routing.resolve(Basis::Inherited(PinLookup::Unavailable));
+        assert_eq!(blind.tier, "t3");
+        assert_eq!(blind.reason, RouteReason::PinUnavailable);
+    }
+
+    /// §8: an unreadable body inherits rather than guessing, because a switch
+    /// mid-tool-loop is worse than a guess -- but it is recorded as the thing
+    /// that happened. Without this the whole `openai_chat_completions` wire,
+    /// where turn detection can never say anything, would be indistinguishable
+    /// from traffic the router understood.
+    #[test]
+    fn a_request_we_could_not_read_inherits_and_says_so() {
+        let routing = routing(TIERS);
+
+        let held = routing.resolve(Basis::Indeterminate(PinLookup::Found(
+            "bedrock-claude-haiku-4-5".to_string(),
+        )));
+        assert_eq!(
+            held.model, "bedrock-claude-haiku-4-5",
+            "it still serves on the decision in hand"
+        );
+        assert_eq!(
+            held.reason,
+            RouteReason::Indeterminate,
+            "but the reason records that we could not tell, not that we knew"
+        );
+
+        let nothing = routing.resolve(Basis::Indeterminate(PinLookup::Missing));
+        assert_eq!(nothing.tier, "t3");
+        assert_eq!(nothing.reason, RouteReason::Indeterminate);
+    }
+
+    /// A pin naming a model outside the ladder is a miss, not a tier we invent.
+    ///
+    /// Reachable without any config edit: R1 writes pins for **named** traffic
+    /// too, holding whatever model that client asked for. A developer who runs
+    /// a session on an explicit model and then switches to `tuneloop-auto`
+    /// leaves exactly this behind. §3 makes it a miss because a model with no
+    /// place in the list has no rank, and rank is what R5's escalate-or-hold
+    /// comparison is made of.
+    #[test]
+    fn a_pinned_model_belonging_to_no_tier_is_a_miss() {
+        let route = routing(TIERS).resolve(found("gpt-5.6-sol"));
+        assert_eq!(route.tier, "t3", "the default tier, not an invented one");
+        assert_eq!(route.model, "bedrock-claude-opus-5");
+        assert_eq!(route.reason, RouteReason::PinMissed);
+    }
+
+    /// Every fallback lands on the configured default and not on the first
+    /// tier. `default_tier` is `t3` and `t1` is listed first on purpose here:
+    /// a router that reached for "the cheapest" would pass a laxer check and
+    /// silently downgrade every conversation whose Redis lookup failed.
+    #[test]
+    fn every_fallback_lands_on_the_configured_default_not_the_first_tier() {
+        let routing = routing(TIERS);
+        for basis in [
+            Basis::Own,
+            Basis::Inherited(PinLookup::Missing),
+            Basis::Inherited(PinLookup::Unavailable),
+            Basis::Indeterminate(PinLookup::Missing),
+            Basis::Indeterminate(PinLookup::Unavailable),
+            found("gpt-5.6-sol"),
+        ] {
+            let route = routing.resolve(basis.clone());
+            assert_eq!(route.tier, "t3", "{basis:?} did not land on default_tier");
+            assert_eq!(route.model, "bedrock-claude-opus-5", "{basis:?}");
+        }
+    }
+
+    /// Each row of §8 that R3 can produce has a name of its own, and they are
+    /// all different. A reason reused across two conditions is a column that
+    /// cannot answer the question it exists for.
+    #[test]
+    fn the_recorded_reasons_are_distinct() {
+        let names: Vec<&str> = [
+            RouteReason::DefaultTier,
+            RouteReason::Inherited,
+            RouteReason::PinMissed,
+            RouteReason::PinUnavailable,
+            RouteReason::Indeterminate,
+            RouteReason::TargetUnresolvable,
+        ]
+        .iter()
+        .map(|reason| reason.as_str())
+        .collect();
+        let unique: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
     }
 
     /// The id a client sends is a *routing instruction*. A provider that also

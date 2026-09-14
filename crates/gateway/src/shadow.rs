@@ -41,6 +41,7 @@ use std::sync::Arc;
 use tuneloop_core::cache::{self, CacheScope, PrefixTable};
 use tuneloop_core::pin::{pin_ttl_ms, Pin, PinKey, PinTable};
 use tuneloop_core::record::Usage;
+use tuneloop_core::routing::PinLookup;
 use tuneloop_core::turn::{self, Turn};
 
 use crate::capture::Captured;
@@ -240,8 +241,33 @@ impl RoutingShadow {
             turn_id: read.turn_id,
             cache_warmth: warmth.map(|w| w.as_str().to_string()),
             cache_prefix_tokens: warmth.filter(|w| w.is_warm()).map(|w| w.tokens()),
-            pin_hit: existing.as_ref().map(Option::is_some),
-            pin_model: existing.flatten().map(|pin| pin.model),
+            // What the **request path** found, whenever it asked — and its
+            // answer, not this one, is what the client was actually served on.
+            //
+            // Reading it again here would be systematically generous in exactly
+            // the place the number is used to judge the router: the writer
+            // drains after the fact, so a pin written by the turn's opening can
+            // be visible to this read and not to the request that mattered. The
+            // column would then report a decision as found that nothing acted
+            // on, and R1's agreement figure would improve for the wrong reason.
+            //
+            // For named traffic nothing asked on the path, this read is the
+            // counterfactual the shadow exists to produce, and it is honest.
+            pin_hit: match &in_flight.pin_read {
+                Some(PinLookup::Found(_)) => Some(true),
+                Some(PinLookup::Missing) => Some(false),
+                // The table did not answer, which is the third state `pin_hit`
+                // is nullable for: collapsing it into `false` would make a
+                // Redis blip indistinguishable from a cold start, and §8 gives
+                // the two opposite behaviour.
+                Some(PinLookup::Unavailable) => None,
+                None => existing.as_ref().map(Option::is_some),
+            },
+            pin_model: match &in_flight.pin_read {
+                Some(PinLookup::Found(model)) => Some(model.clone()),
+                Some(_) => None,
+                None => existing.flatten().map(|pin| pin.model),
+            },
         }
     }
 }
