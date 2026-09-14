@@ -60,8 +60,25 @@ pub struct InFlight {
     /// consumption rather than money owed. See `config::Billing`.
     pub subscription: bool,
     pub transport: String,
+    /// What the **client** asked for, which for a routed request is
+    /// `tuneloop-auto` and not the model that answered. Deliberately not
+    /// overwritten with the decision: doing that would leave the capture data
+    /// unable to answer how often the router was consulted at all.
     pub model_requested: Option<String>,
     pub model_upstream: String,
+    /// The tier the routing decision landed on, when this request was routed.
+    /// `None` on every named request, which is most of them.
+    pub route_tier: Option<String>,
+    /// The **gateway** model id the decision chose — `model_requested`'s
+    /// counterpart, and the one a pin stores. Not `model_upstream`, which is
+    /// the provider's own name for it.
+    pub route_model: Option<String>,
+    /// Why this model and not another. One value in R2 (`default_tier`) and a
+    /// table of them in §8, several of which are failures: a routing decision
+    /// that fell back because Redis was unreachable and one that fell back
+    /// because nothing matched are the same model and completely different
+    /// facts about whether the router works.
+    pub route_reason: Option<&'static str>,
     pub upstream_url: String,
     pub stream: bool,
     /// Which wire shape arrived. Decides how the request body is measured and
@@ -101,6 +118,30 @@ pub struct InFlight {
 }
 
 impl InFlight {
+    /// Carry a routing decision onto the record. A no-op for named traffic,
+    /// where there is no decision to carry.
+    pub fn record_route(&mut self, route: Option<tuneloop_core::routing::Route>) {
+        if let Some(route) = route {
+            self.route_tier = Some(route.tier);
+            self.route_model = Some(route.model);
+            self.route_reason = Some(route.reason.as_str());
+        }
+    }
+
+    /// The gateway model id this request was served on.
+    ///
+    /// The routed model when there was one, and the client's own name
+    /// otherwise. This is what a pin stores: `model_requested` alone would
+    /// write `tuneloop-auto` into the pin table — a model nobody serves, which
+    /// resolves to nothing and becomes a silent miss on every continuation of
+    /// the turn it was supposed to hold together.
+    pub fn gateway_model(&self) -> String {
+        self.route_model
+            .clone()
+            .or_else(|| self.model_requested.clone())
+            .unwrap_or_else(|| self.model_upstream.clone())
+    }
+
     /// Which price list this turn bills against.
     ///
     /// `bedrock` is its own key because the price table unwraps an inference
@@ -138,6 +179,9 @@ impl InFlight {
             transport: String::new(),
             model_requested: None,
             model_upstream: String::new(),
+            route_tier: None,
+            route_model: None,
+            route_reason: None,
             upstream_url: String::new(),
             stream: false,
             wire: Wire::AnthropicMessages,
@@ -495,6 +539,9 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         transport: in_flight.transport.clone(),
         model_requested: in_flight.model_requested.clone(),
         model_upstream: in_flight.model_upstream.clone(),
+        route_tier: in_flight.route_tier.clone(),
+        route_model: in_flight.route_model.clone(),
+        route_reason: in_flight.route_reason.map(str::to_string),
         upstream_url: in_flight.upstream_url.clone(),
         // True when a conversion rebuilt the body, which is the one case where
         // the request shape and the response shape disagree.
@@ -713,6 +760,9 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         transport: in_flight.transport.clone(),
         model_requested: in_flight.model_requested.clone(),
         model_upstream: in_flight.model_upstream.clone(),
+        route_tier: in_flight.route_tier.clone(),
+        route_model: in_flight.route_model.clone(),
+        route_reason: in_flight.route_reason.map(str::to_string),
         upstream_url: in_flight.upstream_url.clone(),
         // Bedrock always rewrites: SigV4 signs a hash of the body.
         body_rewritten: true,

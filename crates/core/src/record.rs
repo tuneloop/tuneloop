@@ -647,6 +647,24 @@ pub struct CaptureRecord {
     /// what actually served the following calls of the same lineage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_model: Option<String>,
+
+    /// What the router decided, on a request that was actually routed.
+    ///
+    /// Unlike everything above, these three are **not** shadow: they are the
+    /// decision the client was served on. All three are absent on named
+    /// traffic, which is how "was the router even consulted" stays a query —
+    /// `model_requested` keeps the id the client sent, and these say what it
+    /// became.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_tier: Option<String>,
+    /// The gateway model id chosen. `model_upstream` on the same row is the
+    /// provider's name for it, and the two differ on every Bedrock alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_model: Option<String>,
+    /// Why. `default_tier` is R2's only value; §8's table is the rest, and
+    /// several of them are failures wearing a successful response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_reason: Option<String>,
 }
 
 fn default_credential_mode() -> String {

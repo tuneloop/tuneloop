@@ -12,6 +12,7 @@ use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
+use tuneloop_core::routing::Routing;
 use tuneloop_core::{peek, Registry, Resolved};
 
 use crate::auth::{ApiKey, KeySet, GATEWAY_KEY_HEADER};
@@ -28,6 +29,10 @@ use tuneloop_core::{bedrock as bedrock_req, sigv4};
 #[derive(Clone)]
 pub struct AppState {
     pub registry: Arc<Registry>,
+    /// The tier list, when this gateway routes. `None` is a gateway with no
+    /// `routing:` section, where every request is served the model it names and
+    /// nothing below ever branches.
+    pub routing: Option<Arc<Routing>>,
     pub client: TransportClient,
     pub keys: KeySet,
     /// The recorder. `None` disables capture entirely.
@@ -118,6 +123,7 @@ async fn messages(
         headers,
         body,
         Wire::AnthropicMessages,
+        Timings::start(),
     )
     .await
 }
@@ -136,6 +142,7 @@ async fn count_tokens(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let timings = Timings::start();
     let Some(model) = requested_model(&body) else {
         return bad_request("request body is not a JSON object with a top-level `model` string");
     };
@@ -147,7 +154,18 @@ async fn count_tokens(
         ));
     }
 
-    let resolved = match state.registry.resolve(&model, Wire::AnthropicMessages) {
+    // Claude Code calls this constantly, with the routed id in the body like
+    // any other request. Without the same interception it would resolve
+    // `tuneloop-auto` against the registry, find nothing, and 404 -- and the
+    // client degrades quietly when this endpoint stops answering.
+    //
+    // §5 says `count_tokens` inherits and never decides, so the decision taken
+    // here is R2's placeholder: once the pin is read on the request path (R3),
+    // this reads it rather than routing afresh.
+    let route = state.routing.as_deref().and_then(|r| r.route(&model));
+    let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
+
+    let resolved = match state.registry.resolve(serving, Wire::AnthropicMessages) {
         Ok(resolved) => resolved,
         Err(error) => return not_found(&error.to_string()),
     };
@@ -161,11 +179,15 @@ async fn count_tokens(
             headers,
             body,
             Wire::AnthropicMessages,
+            timings,
         )
         .await;
     }
 
-    bedrock_count_tokens(state, key, resolved, model, uri, headers, body).await
+    bedrock_count_tokens(
+        state, key, resolved, model, route, uri, headers, body, timings,
+    )
+    .await
 }
 
 /// Proxy a count_tokens call through to Bedrock's CountTokens API.
@@ -179,6 +201,7 @@ async fn count_tokens(
 /// We take care of the body transform, the separate URL path, SigV4 signing,
 /// and then normalise the response back to Anthropic's `{"input_tokens": N}`
 /// shape so the client does not know anything changed.
+#[allow(clippy::too_many_arguments)]
 async fn bedrock_count_tokens(
     state: AppState,
     key: ApiKey,
@@ -186,9 +209,14 @@ async fn bedrock_count_tokens(
     // Already parsed and validated by `count_tokens`; re-scanning a 150KB
     // body to learn it again is work for nothing.
     model: String,
+    // What the routing decided, when the client sent the routed id. Recorded
+    // here rather than re-derived, so the row says which model answered and
+    // the pin written from it names a model that exists.
+    route: Option<tuneloop_core::routing::Route>,
     inbound_uri: http::Uri,
     inbound_headers: HeaderMap,
     body: Bytes,
+    mut timings: Timings,
 ) -> Response {
     let mut in_flight = InFlight::begin(
         &key.prefix,
@@ -203,8 +231,10 @@ async fn bedrock_count_tokens(
     in_flight.subscription = resolved.billing == Billing::Subscription;
     in_flight.model_upstream = resolved.upstream_model.clone();
 
-    let mut timings = Timings::start();
+    // What the client sent, which for a routed request is the routed id and not
+    // the model that answered. See `InFlight::record_route`.
     in_flight.model_requested = Some(model);
+    in_flight.record_route(route);
 
     // Transform the body: strip model/stream, inject anthropic_version, wrap
     // in the CountTokens envelope.
@@ -433,6 +463,7 @@ async fn responses(
         headers,
         body,
         Wire::OpenaiResponses,
+        Timings::start(),
     )
     .await
 }
@@ -452,6 +483,7 @@ async fn chat_completions(
         headers,
         body,
         Wire::OpenaiChatCompletions,
+        Timings::start(),
     )
     .await
 }
@@ -497,6 +529,13 @@ async fn proxy(
     headers: HeaderMap,
     body: Bytes,
     wire: Wire,
+    // Started by the handler, before any of this gateway's own work. It used to
+    // start inside `relay`, after the model was resolved -- which was fine
+    // while resolution was the only thing that happened first, and stops being
+    // fine the moment a routing decision precedes it. `dispatch_ms` is the
+    // number that says what the gateway costs; it has to bracket the work that
+    // makes it cost more.
+    timings: Timings,
 ) -> Response {
     let protocol = match wire {
         Wire::AnthropicMessages => Wire::AnthropicMessages,
@@ -521,7 +560,22 @@ async fn proxy(
 
     in_flight.model_requested = Some(model.clone());
 
-    let resolved = match state.registry.resolve(&model, protocol) {
+    // The interception, and it is deliberately **before** `registry.resolve`.
+    //
+    // `tuneloop-auto` is not a provider model and must not become one: a
+    // synthetic registry entry would make pricing, `Resolved` and the capture
+    // columns all treat a non-model as real. So the id is replaced with a real
+    // one here, and everything downstream -- resolution, the credential plan,
+    // the body rewrite, pricing -- sees only the model that will serve.
+    //
+    // Named traffic takes no branch at all: `route` returns `None` for every id
+    // that is not the configured one, which is the verbatim guarantee stated as
+    // a return type.
+    let route = state.routing.as_deref().and_then(|r| r.route(&model));
+    let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
+    in_flight.record_route(route.clone());
+
+    let resolved = match state.registry.resolve(serving, protocol) {
         Ok(resolved) => resolved,
         Err(error) => return not_found(&error.to_string()),
     };
@@ -535,6 +589,7 @@ async fn proxy(
         uri,
         headers,
         body,
+        timings,
     )
     .await
 }
@@ -610,8 +665,8 @@ async fn relay(
     inbound_uri: &http::Uri,
     inbound_headers: HeaderMap,
     body: Bytes,
+    mut timings: Timings,
 ) -> Response {
-    let mut timings = Timings::start();
     // The client's own bytes, before any conversion. What we store, and what
     // `Shape` is measured from.
     //
@@ -848,10 +903,16 @@ async fn relay(
             // content-type is authoritative and costs nothing.
             in_flight.stream = is_event_stream(&headers);
 
+            // The name this response reports as its model. A translated
+            // response has no provider bytes to echo, so the gateway writes one
+            // -- and on a routed request that must be the model that answered,
+            // not the id that asked. A passthrough relay already reports the
+            // real thing, having never rewritten the response at all, so this
+            // is what keeps the two paths saying the same kind of name.
             let encoder = resolved.translate.and_then(|c| {
                 Encoder::for_conversion(
                     c,
-                    &in_flight.model_requested.clone().unwrap_or_default(),
+                    &in_flight.gateway_model(),
                     in_flight.id.clone(),
                     in_flight.received_at_ms / 1000,
                     &in_flight.custom_tools,

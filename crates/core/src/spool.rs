@@ -305,6 +305,9 @@ mod tests {
             cache_prefix_tokens: None,
             pin_hit: None,
             pin_model: None,
+            route_tier: None,
+            route_model: None,
+            route_reason: None,
         }
     }
 

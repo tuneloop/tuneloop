@@ -43,6 +43,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../../migrations/008_classifications.sql"),
     ),
     ("009_pin", include_str!("../../../migrations/009_pin.sql")),
+    (
+        "010_route",
+        include_str!("../../../migrations/010_route.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -241,6 +245,9 @@ impl Store {
         all.push(&record.turn_id);
         all.push(&record.pin_hit);
         all.push(&record.pin_model);
+        all.push(&record.route_tier);
+        all.push(&record.route_model);
+        all.push(&record.route_reason);
 
         let written =
             self.client
@@ -360,7 +367,8 @@ insert into requests (
     dispatch_ms, upstream_ttft_ms, classifier_ms,
     cost_basis,
     turn_kind, harness_prompt_kind, cache_warmth, cache_prefix_tokens,
-    turn_id, pin_hit, pin_model
+    turn_id, pin_hit, pin_model,
+    route_tier, route_model, route_reason
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -375,7 +383,8 @@ insert into requests (
     $41, $42, $43,
     $44,
     $45, $46, $47, $48,
-    $49, $50, $51
+    $49, $50, $51,
+    $52, $53, $54
 )
 on conflict (id) do nothing
 ";

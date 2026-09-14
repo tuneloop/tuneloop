@@ -177,14 +177,18 @@ impl RoutingShadow {
         // continuations instead of leaving every one of them to the default.
         if read.turn.pins() {
             let pin = Pin {
-                // The gateway model id the client asked for. In R1 nothing
-                // chose it -- the pin records what actually served, which is
-                // exactly the ground truth the exit criterion needs. When the
-                // router decides (R5), this becomes the decision.
-                model: in_flight
-                    .model_requested
-                    .clone()
-                    .unwrap_or_else(|| in_flight.model_upstream.clone()),
+                // The gateway model id this request was served on: the routed
+                // model where R2 chose one, and the client's own name
+                // otherwise. Both are the same namespace a tier list uses, so
+                // a pin can be compared with either.
+                //
+                // Not `model_requested` alone, which was right while every
+                // request named its own model and became wrong the moment one
+                // could name `tuneloop-auto`: that would pin a lineage to an id
+                // no provider serves, which re-resolves to nothing and turns
+                // into a silent miss on every continuation of the turn the pin
+                // exists to hold together.
+                model: in_flight.gateway_model(),
                 // No classifier on this path until R4.
                 task_type: None,
             };
@@ -512,6 +516,45 @@ mod tests {
             second.pin_model.as_deref(),
             Some("claude-opus-5"),
             "the pin names the model that actually served the turn's opening"
+        );
+    }
+
+    /// A routed turn pins the model that answered, not the id that asked.
+    ///
+    /// `tuneloop-auto` is not a model: it resolves to nothing. A pin holding it
+    /// would re-resolve to nothing on the next continuation, read as a miss,
+    /// and send a turn already in flight to the default tier — the
+    /// mid-turn re-decision the pin exists to prevent, arriving through the
+    /// very feature that introduced the pin. So what is stored is the decision,
+    /// and `model_requested` keeps the client's own word for it.
+    #[tokio::test]
+    async fn a_routed_turn_pins_the_model_that_answered() {
+        let shadow = shadow();
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let mut opening = in_flight_from(&ask("plan the migration"), &session);
+        // What `app::proxy` leaves behind on a routed request: the client's id
+        // in `model_requested`, the decision beside it.
+        opening.model_requested = Some("tuneloop-auto".to_string());
+        opening.route_tier = Some("t3".to_string());
+        opening.route_model = Some("bedrock-claude-opus-5".to_string());
+        opening.route_reason = Some("default_tier");
+        opening.model_upstream = "us.anthropic.claude-opus-5".to_string();
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+
+        let mut next = in_flight_from(&tool_result(), &session);
+        next.received_at_ms = start + 5_000;
+        let second = shadow
+            .decide(&exchange(next, 200, 500), &usage(41_928, 0))
+            .await;
+
+        assert_eq!(
+            second.pin_model.as_deref(),
+            Some("bedrock-claude-opus-5"),
+            "the pin has to name a model the registry can resolve, not the routed id"
         );
     }
 
