@@ -201,10 +201,12 @@ decision alive on a conversation that had gone quiet. A pin therefore expires on
 a lineage that has genuinely stopped, and only then.
 
 `Turn::inherits()` is where that set is defined, alongside `decides()` and
-`pins()`. Note it **overlaps `decides()`** for a no-own-lineage harness call:
-`decides()` calls every harness prompt a routing decision, while the table above
-says a `NextPromptSuggestion` inherits. `inherits()` is the behaviour; narrowing
-`decides()` belongs with R3, which is the milestone that acts on the table.
+`pins()`. It used to **overlap `decides()`** for a no-own-lineage harness call:
+`decides()` called every harness prompt a routing decision, while the table
+above says a `NextPromptSuggestion` inherits. R1 left the disagreement standing
+because nothing read either function. **R3 closed it**, and by making `decides()`
+the literal complement of `inherits()` rather than a second list — two lists
+that must agree are two lists that will eventually not.
 
 ### The cache prefix table
 
@@ -275,12 +277,34 @@ named-versus-auto.**
 | | request path | capture task |
 |---|---|---|
 | **named** | nothing — verbatim relay intact | anchors, cache write, pin write |
-| **auto, inherit** | pin read, model rewrite | cache write |
-| **auto, seam** | parse, turn detect, probe, classify, decide, pin write | — (observed synchronously) |
+| **auto, inherit** | parse, turn detect, pin read, model rewrite | cache write, **pin refresh** |
+| **auto, seam** | parse, turn detect, probe, classify, decide | cache write, **pin write** |
 
 Nothing reads a cache entry until the next probe, which is a human turn away;
 nothing reads a named pin until the developer switches to `tuneloop-auto`, which
 is a human action. Both defer safely.
+
+**The pin *write* stays in the capture task, which is a change from this table
+as first drafted, and §8 is the reason.** That section requires the pin to be
+written after a successful dispatch rather than before it: a 403 or a 429
+arriving from the upstream after we pinned would leave every continuation in
+the turn retrying into the same failure for the life of the pin. The capture
+task is already exactly that moment — it runs on a completed exchange and
+`carries_a_decision` excludes anything that was not a 2xx — so putting the write
+there satisfies §8 by construction instead of by a second check. It also keeps
+`anchors_of`, which the derived TTL needs and which SHA-256s the whole body, off
+the request path on the inherit branch, where §4's whole argument is that
+nothing expensive belongs.
+
+What that buys is a race, and it is worth naming rather than discovering: a
+continuation that arrives before the capture task has drained its turn's opening
+reads a pin miss. It is bounded the same way §4 bounds the deferred `observe`
+— within a lineage requests are serial, so the previous response completed
+before the next request was sent — and it is harmless while a miss and a
+decision produce the same model, which is true until R5. **R5 is where this has
+to be revisited**, because there a miss re-decides against a warm cache. The
+pin-miss rate is already a query (`pin_hit`), so the cost of the race is
+measurable before anything depends on it being small.
 
 **Deferring `observe` does not reintroduce the 13 false warms.** That inversion
 came from stamping `received_at` on both sides, not from where the work ran: the
@@ -466,6 +490,7 @@ bill rather than an error.
 
 | condition | action | `route_reason` |
 |---|---|---|
+| *(none — it worked)* | serve the lineage's decision | `inherited` |
 | classifier exceeds deadline | inherit; `default_tier` if no pin | `classifier_timeout` |
 | classifier errors — `NoToolCall`, `OffEnum`, upstream | inherit; `default_tier` if no pin | `classifier_error` |
 | Redis unreachable on pin read | `default_tier` | `pin_unavailable` |
@@ -476,7 +501,25 @@ bill rather than an error.
 | target provider missing credential | hold on incumbent | `target_unavailable` |
 | body unparseable | inherit (`Indeterminate`) | `indeterminate` |
 
-Two of these are not obvious.
+The top row is added by R3 and is the only one here that is not a failure. It
+earns a place because of how many of the others land on the **same model**:
+`default_tier`, `pin_missed`, `pin_unavailable` and `indeterminate` are all the
+default tier, so `route_model` cannot tell a router that is working from one
+whose Redis is down. This column is the only thing that can.
+
+R3 also leaves `no_rule` deliberately unspent. It reads as the obvious name for
+"decided, and nothing chose a tier", which at R3 is every decision — but §8
+means it for a turn that was *classified* and matched nothing. Spending it now
+would make R5's arrival invisible, because every row would already claim the
+rules had been consulted. A decision taken with no classifier records
+`default_tier`, which is what actually happened.
+
+**A pin that is unreadable and a pin that is absent are both `pin_missed`,**
+and one more case joins them: a pinned model belonging to no tier (§3's orphan
+rule). All three mean *there is no usable decision here*. What separates them
+from `pin_unavailable` is whether the table answered.
+
+Two of the rows below are not obvious.
 
 **An unavailable probe is treated as warm, not cold.** Unknown warmth must
 default to *hold*, because cold is the branch that says moving is free. Failing
@@ -505,6 +548,16 @@ current code encodes the opposite for a reason that has expired.
 |---|---|---|
 | spawn call | `Turn::User` → **pins today** | `Turn::Subagent` → does not pin |
 | tool-loop calls | `Continuation` | `Continuation` — `turn.rs:502` returns before the metadata is read |
+
+**R3 corrected the second column, and the fix was not where this section
+assumed.** `read_responses` did return early — but on a spawn it returned
+early *every* time, because `starts_a_turn` asked only whether the last `input`
+item carries `role: "user"` and a spawn ends with an `agent_message`, which
+carries no `role` at all. So the Codex spawn never reached the `thread_source`
+check, and `Turn::Subagent` was unreachable from traffic rather than merely
+rare. §11's R3 entry has the replay figures; the shape to know is that the same
+`agent_message` carries the subagent's **answer back to its parent**, where it
+is mid-turn and must stay a continuation.
 
 So the same situation already gets opposite answers by harness, and not by
 design: a Claude Code subagent's opening message is a user-role message with no
@@ -661,6 +714,8 @@ it does:**
   constructed tests**, never by traffic, and that one real subagent lineage
   records a pin miss on all 30 of its calls. Fixing the detection is R3's
   branch-table work; until then the correction is argued, not measured.
+  **Fixed in R3, and the 30 misses went to zero** — see that milestone for the
+  before/after replay.
 - **Agreement is computed over rows that *found* a pin.** 42 of 297 inheriting
   rows (14%) found nothing and are outside the denominator, so a key that is too
   *fine* — one that splits a lineage in two — shows up as `pin missed` rather
@@ -802,7 +857,7 @@ there would move that spend onto the org's AWS account, leaving
 `credential_mode: provider` as the only trace. Neither is wrong; only one of
 them is what you get by not thinking about it.
 
-### R3 — turn kinds route differently, still no classifier
+### R3 — turn kinds route differently, still no classifier ✅
 
 The §5 branch table: continuations and no-own-lineage harness calls inherit;
 own-lineage harness calls route by rules; `count_tokens` inherits.
@@ -812,6 +867,114 @@ prefix rather than writing a fresh one — visible directly in
 `cache_read_tokens` against `cache_creation_tokens` on that row. The failure this
 guards against is a silent cost increase, so the test has to be a usage
 assertion, not a code path.
+
+**Met in mechanism, and the exit criterion as written cannot fail — which is
+the first thing R3 turned up.** With one tier reachable the branch table is
+invisible: `default_tier` is `t3`, every decision is Opus, every pin names
+Opus, so inheriting and deciding land on the same model and a suggestion call
+reads the main thread's prefix either way. The criterion describes R5's
+observable, written down at R3.
+
+So `scripts/routing-check.py` creates the difference the way a developer would
+— the session opens on an explicitly named model, which pins it, then switches
+to `tuneloop-auto` — after which inherit serves `claude-sonnet-5` and decide
+serves `claude-opus-5`, and a mock upstream records which arrived. Fourteen
+checks: a continuation and a suggestion call ride the developer's model, a
+developer ask and a security monitor take the default tier, `count_tokens`
+inherits, and `route_reason` names which of §8's rows each one was. Forcing
+every request to decide fails four of them; forcing every request to inherit
+fails two. The usage assertion the criterion asks for stays a **cluster**
+observation, because the mock's token counts are fabricated — what the script
+can assert honestly is `cache_warmth`, which is our own prefix table's answer
+and whose scope is `(tenant, provider, upstream model)`, so a suggestion routed
+anywhere else could not find the entry at all.
+
+**R1's unmeasured correction is now measured, and the number moved exactly as
+predicted.** R1 recorded that `Turn::Subagent` never occurs in the corpus, so
+the §9 `pins()` correction was argued rather than observed, and that the one
+real Codex subagent lineage recorded a pin miss on all 30 of its calls.
+`starts_a_turn` asked only whether the last `input` item carries `role: "user"`;
+a spawn ends with an `agent_message`, which has no `role`, so it read as a
+continuation and returned before `thread_source` was consulted. Replayed over
+the same captured traffic, before and after (`scripts/routing-replay.py
+--spool`):
+
+| | before | after |
+|---|---|---|
+| `continuation` | 659 | 658 |
+| `subagent` | — | **1** |
+| decisions written | 66 | 67 |
+| scored | 253 | 282 |
+| agreement | 95.7% | **96.1%** |
+| disagreed | 11 | 11 |
+| pin missed | 42 — 14.2% | **12 — 4.1%** |
+
+One row moves from `continuation` to `subagent`, one more decision is written,
+and 30 pin misses disappear: the spawn, and the 29 continuations that can now
+find what it decided. The 11 disagreements are unchanged, which is the part
+worth stating — the gain is entirely in the coverage gap R1 named and not in
+the agreement figure, where a change would have meant the key itself had moved.
+
+**The same `agent_message` carries the answer back, and admitting it blindly
+would have re-decided a live turn.** Not in the design document, and found by
+reading the corpus rather than by reasoning: a finished subagent hands its
+parent a `FINAL_ANSWER` in an item shaped exactly like the `NEW_TASK` that
+spawned it. But it arrives **mid-turn on the parent's own lineage** — the
+parent spawned, waited on a tool call, and is reading the reply — so calling it
+a turn start would re-decide the developer's model in the middle of their ask
+and against a warm cache, which is the failure the pin exists to prevent. Both
+of the corpus's only two `agent_message`-terminated bodies are these, one in
+each direction. The harness separates them (`thread_source` is `subagent` on
+the spawn and `user` on the reply) and we let it, which keeps this module's
+division of labour intact: structure says something is opening, the metadata
+says whose it is.
+
+Three more things the milestone turned up that the design did not say:
+
+- **`pin_hit` was about to start lying, and in the flattering direction.** §12
+  has it recorded by the shadow, which reads the pin from the capture task —
+  after the fact, asking about arrival. That is a fair counterfactual for named
+  traffic and wrong for routed traffic, where the request path has already read
+  the pin and *served* on it: the writer drains later, so its read can see a
+  write the request path missed, and the column would report a decision as
+  found that nothing acted on. Precisely the number used to judge the router,
+  biased upward. The request path now records what it found, and the shadow
+  reports that wherever the request path asked.
+- **`count_tokens` cannot be routed by going back through `proxy`.** R2 found
+  it needed its own interception; R3 finds it needs its own *decision*. Its
+  body carries the whole conversation and reads as a fresh developer ask, and
+  falling through `proxy` would also have read the pin a second time on the
+  endpoint Claude Code calls most. It resolves and calls `relay` directly.
+- **An inherited model is the one model id startup cannot vouch for.** Every
+  tier model is proved against the registry before the process listens
+  (`check_models`). A pin holds whatever a client once asked for, and a config
+  edit can retire it underneath a conversation already running on it. That
+  falls back to the default tier and records `target_unresolvable` rather than
+  404ing a developer mid-turn. §3's orphan rule gets the same treatment one
+  level up: a pinned model belonging to no tier is a pin miss, because a model
+  with no place in the ladder has no rank, and rank is what R5's
+  escalate-or-hold comparison is made of.
+
+**§4's accepted cost is now a number, and it is not zero.** R2 reported 0ms on
+both paths and said plainly that the parse was not in that figure, because
+nothing in R2 told turn kinds apart. It is now. On a ~143KB body built from
+~1,200 small blocks — structure, not one long string, which is the cheapest
+150KB `serde_json` will ever see — the named path stays at **0ms** and the
+routed path reads **2–5ms**. The verbatim figure the launch post publishes is
+untouched, which is exactly what putting the split on "does anything read this
+during the request" was for. Two caveats before that 2–5ms is quoted as the
+cost of routing: `dispatch_ms` truncates to whole milliseconds, so the named
+0ms is a bound rather than a measurement; and the pin read in that harness is
+in-process, where on the cluster it is a Redis round trip. §4's tail scanner
+now has a measurement behind it rather than a hypothesis, and still does not
+pay for itself against a 1,563ms p50 TTFT.
+
+**Nothing observable changes on the shipped config**, for the same reason the
+exit criterion cannot fail on it: every decision and every pin is `t3`. R3 is
+safe to deploy and saves nothing, which is the same shape as R2. The one
+behaviour a developer could notice is an improvement — a session switched from
+a named model to `tuneloop-auto` mid-turn now finishes that turn on the model
+it started on, rather than jumping to the default tier.
 
 ### R4 — the classifier on the request path
 
@@ -867,7 +1030,13 @@ migration that adds columns nothing fills.
   **Landed in 009, and nullable on purpose**: true found a pin, false is a real
   miss, and null means the table did not answer. Collapsing null into false
   would make a Redis blip indistinguishable from a cold start, and the two call
-  for opposite behaviour (§8).
+  for opposite behaviour (§8). **R3 changed where it is sourced from**, and had
+  to: on a routed row it is now what the *request path* found, because that is
+  the read the client was actually served on. The shadow's read happens in the
+  capture task, after the fact, asking about arrival — so it can see a write the
+  request path missed and would report a decision as found that nothing acted
+  on. Generous in exactly the place the number judges the router. Named traffic
+  is unchanged and still records the shadow's counterfactual.
 - `pin_model` — what the pin named, landed in 009. Scored against what actually
   served the following rows of the same lineage, which is R1's exit criterion.
 - `cache_prefix_digest` — a warm claim that cannot name the prefix it found is
