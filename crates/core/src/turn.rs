@@ -225,7 +225,7 @@ pub fn is_synthetic(text: &str) -> bool {
     SYNTHETIC
         .get_or_init(|| {
             Regex::new(
-                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|</?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use",
+                r"(?i)^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|</?(local-)?command-[a-z]+>|The user doesn't want to proceed with this tool use|^<environment_context>",
             )
             .expect("literal pattern")
         })
@@ -506,6 +506,20 @@ fn read_responses<'a>(
         };
     }
 
+    // The harness naming the conversation for its session list. On the
+    // Anthropic wire this is declared in `output_config` and `requests_a_title`
+    // reads it there; on this wire it arrives as an ordinary user item with
+    // nothing to distinguish it but the words. 23 of 60 captured
+    // `/v1/responses` turns were this, so leaving it unclassified would have
+    // filed harness prompts as developer asks -- the same error
+    // `ActivitySummary` records on the other wire.
+    if responses_requests_a_title(value) {
+        return TurnRead {
+            turn: Turn::Harness(HarnessPrompt::ConversationTitle),
+            turn_id,
+        };
+    }
+
     let turn = match metadata
         .as_ref()
         .and_then(|m| m.get("thread_source"))
@@ -524,6 +538,60 @@ fn read_responses<'a>(
 
 /// Whether the last input item is a fresh user message rather than the agent
 /// feeding itself a tool's output.
+/// The title prompt as it arrives on the Responses wire.
+///
+/// Every `input` item is checked rather than the trailing one, because the two
+/// harnesses lay the request out differently and a trailing-only test sees only
+/// one of them. Codex ends with the instruction; opencode puts it second and
+/// follows it with the conversation being named, so the last item there is the
+/// *content* and matching on it alone read the transcript as a developer ask.
+///
+/// Two signals, because neither covers both. opencode declares itself in the
+/// prompt — "You are a title generator" — which is unambiguous harness text and
+/// the same kind of marker `SECURITY_MONITOR_OPENING` relies on. Codex sends no
+/// such prompt, so its instruction is matched on the shape both harnesses share
+/// rather than on either exact string.
+fn responses_requests_a_title(value: &serde_json::Value) -> bool {
+    static TITLE: OnceLock<Regex> = OnceLock::new();
+    let title = TITLE.get_or_init(|| {
+        Regex::new(r"(?i)^\W{0,2}Generate a [^\n]{0,60}title").expect("literal pattern")
+    });
+
+    let Some(items) = value.get("input").and_then(|i| i.as_array()) else {
+        return false;
+    };
+    items.iter().any(|item| {
+        let prompt = matches!(
+            item.get("role").and_then(serde_json::Value::as_str),
+            Some("system" | "developer")
+        );
+        responses_item_text(item).iter().any(|text| {
+            let text = text.trim_start();
+            if prompt {
+                text.starts_with(TITLE_GENERATOR_OPENING)
+            } else {
+                title.is_match(text)
+            }
+        })
+    })
+}
+
+/// How opencode opens the prompt of a title request.
+const TITLE_GENERATOR_OPENING: &str = "You are a title generator";
+
+/// Text of one `input` item, whether its content is blocks or a bare string.
+fn responses_item_text(item: &serde_json::Value) -> Vec<String> {
+    match item.get("content") {
+        Some(serde_json::Value::String(text)) => vec![text.clone()],
+        Some(serde_json::Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn starts_a_turn(value: &serde_json::Value) -> bool {
     let Some(last) = value
         .get("input")
@@ -557,7 +625,7 @@ const ACTIVITY_SUMMARY_OPENING: &str = "Describe your most recent action";
 /// the whole 125KB prefix. The prompt's own first line separates all 432.
 const SECURITY_MONITOR_OPENING: &str = "You are a security monitor for autonomous AI coding agents";
 
-const CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
+pub(crate) const CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
 
 #[cfg(test)]
 mod tests {
@@ -778,6 +846,39 @@ mod tests {
     fn a_responses_user_message_starts_a_turn() {
         let got = responses(
             r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello!"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
+    }
+
+    #[test]
+    fn a_title_request_is_the_harness_on_both_layouts() {
+        // opencode: the instruction is *second* and the conversation being
+        // named follows it, so the trailing item is the transcript. Matching
+        // only the tail read this as a developer ask -- 23 of 60 captured
+        // `/v1/responses` turns.
+        let opencode = responses(
+            r#"{"input":[
+                {"role":"developer","content":"You are a title generator. You output ONLY a thread title."},
+                {"role":"user","content":"Generate a title for this conversation:\n"},
+                {"role":"user","content":"Context so far (what happened before this task)"}]}"#,
+        );
+        assert_eq!(
+            opencode.turn,
+            Turn::Harness(HarnessPrompt::ConversationTitle)
+        );
+
+        // Codex: no title-generator prompt, and the instruction is last.
+        let codex = responses(
+            r#"{"input":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"Generate a concise, single-line task title of at most 36 characters."}]}]}"#,
+        );
+        assert_eq!(codex.turn, Turn::Harness(HarnessPrompt::ConversationTitle));
+    }
+
+    #[test]
+    fn an_ordinary_ask_is_not_read_as_a_title_request() {
+        let got = responses(
+            r#"{"input":[{"role":"user","content":"add a title column to the migration"}]}"#,
         );
         assert_eq!(got.turn, Turn::User);
     }

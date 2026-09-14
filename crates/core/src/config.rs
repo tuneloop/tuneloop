@@ -86,6 +86,26 @@ impl Wire {
         }
     }
 
+    /// The shape a captured request body is in, from the route that served it.
+    ///
+    /// Read from the path rather than from the recorded `inbound_protocol`,
+    /// which has drifted: rows written by older builds say `anthropic` and
+    /// `openai` where newer ones say `anthropic_messages` and
+    /// `openai_responses`, so a reader that trusted it would have to know every
+    /// spelling every build ever used. The path has been stable since M0.
+    ///
+    /// `None` for the catch-all, where we forwarded something without knowing
+    /// its shape and still do not.
+    pub fn of_path(path: &str) -> Option<Wire> {
+        match path.split('?').next().unwrap_or(path).trim_end_matches('/') {
+            // `count_tokens` carries the same body shape as the call it prices.
+            "/v1/messages" | "/v1/messages/count_tokens" => Some(Wire::AnthropicMessages),
+            "/v1/responses" => Some(Wire::OpenaiResponses),
+            "/v1/chat/completions" => Some(Wire::OpenaiChatCompletions),
+            _ => None,
+        }
+    }
+
     /// The name recorded on a capture and shown in errors.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -582,9 +602,11 @@ mod tests {
     /// cluster copy trims comments and carries deployment-specific notes.
     #[test]
     fn the_cluster_configmap_names_the_same_classifier_model() {
-        let manifest =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/k8s/gateway.yaml"))
-                .unwrap();
+        let manifest = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/k8s/gateway.yaml"
+        ))
+        .unwrap();
         let repo = Config::from_yaml(
             &std::fs::read_to_string(concat!(
                 env!("CARGO_MANIFEST_DIR"),

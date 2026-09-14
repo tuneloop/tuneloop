@@ -24,6 +24,7 @@
 
 use serde_json::{json, Value};
 
+use crate::config::Wire;
 use crate::turn::{is_synthetic, strip_reminders};
 
 /// The enum from `classify-turns.ts`, in its order. Ported exactly.
@@ -75,41 +76,53 @@ impl TaskType {
     }
 }
 
-/// The turn to classify, with the context that precedes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnContext {
-    /// `classify-turns.ts` leads with this and falls back to `unknown`, so the
-    /// prompt keeps its shape whether or not we know the repo.
-    pub repo: Option<String>,
-    /// Earlier user asks in this conversation, oldest first, already stripped.
-    pub prior: Vec<String>,
-    /// The ask being classified.
-    pub ask: String,
+/// One turn: what was asked, and what the agent did about it.
+///
+/// `classify-turns.ts` carries all three fields. The first port carried only
+/// the first, which left the classifier reading a column of the developer's own
+/// messages with no idea what happened between them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Turn {
+    /// The ask, already stripped of reminders and harness machinery.
+    pub user_text: String,
+    /// The text of the *last* assistant message in this turn. `extractTurns`
+    /// assigns rather than appends, so a turn that ends in a tool call
+    /// contributes no assistant text at all; that is reproduced here.
+    pub assistant_text: String,
+    /// Tools used during this turn, deduplicated, first use first.
+    pub tool_names: Vec<String>,
 }
 
-/// How much of the ask survives.
+/// The turn to classify, with every turn that precedes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnContext {
+    /// Declared by the client in a header. `classify-turns.ts` reads it off the
+    /// session store and falls back to `unknown`; the fallback is the same
+    /// here, because no harness we serve puts it in the body reliably.
+    pub repo: Option<String>,
+    /// Every turn in the conversation, oldest first. The last is the one being
+    /// classified.
+    pub turns: Vec<Turn>,
+}
+
+/// How much of the ask *being classified* survives.
 ///
-/// `classify-turns.ts` uses 1,500, which is right for what it reads: messages a
-/// human typed into a session store. It is wrong here. A subagent start is a
-/// machine-written brief — one captured off the cluster ran 17,911 characters
-/// raw and 6,599 after reminders are stripped, with the actual task stated
-/// several paragraphs in — so 1,500 would cut it off before it says what the
-/// work is, and every subagent would classify on its preamble.
+/// `classify-turns.ts` uses 1,500 for every turn, which is right for what it
+/// reads: messages a human typed into a session store. It is wrong for the turn
+/// under examination here. A subagent start is a machine-written brief — one
+/// captured off the cluster ran 17,911 characters raw and 6,599 after reminders
+/// are stripped, with the actual task stated several paragraphs in — so 1,500
+/// would cut it off before it says what the work is, and every subagent would
+/// classify on its preamble. Subagents share this prompt shape rather than
+/// having their own, so the case is live rather than hypothetical.
 const MAX_ASK: usize = 8_000;
 
-/// Prior asks are context, not the subject, so they are cut much harder. A
-/// continuation like "yes, do that" is unclassifiable alone and needs only
-/// enough of what came before to be read against.
-const MAX_PRIOR: usize = 600;
+/// `MAX_USER_TEXT` in `classify-turns.ts`: turns that are context rather than
+/// the subject.
+const MAX_USER_TEXT: usize = 1_500;
 
-/// How many earlier asks to carry.
-///
-/// `classify-turns.ts` replays every turn from the start of the session, which
-/// it can afford: it runs offline over a finished transcript. The cluster's
-/// measured horizon is a median 3 API calls per decision and a p90 of 16, so
-/// six earlier asks covers the great majority of conversations while keeping
-/// the call a fixed size rather than one that grows with the session.
-const MAX_PRIOR_TURNS: usize = 6;
+/// `MAX_ASSISTANT_TEXT` in `classify-turns.ts`.
+const MAX_ASSISTANT_TEXT: usize = 800;
 
 /// Every real ask in one message, in order.
 ///
@@ -126,9 +139,11 @@ const MAX_PRIOR_TURNS: usize = 6;
 fn asks_in(message: &Value) -> Vec<String> {
     let blocks: Vec<String> = match message.get("content") {
         Some(Value::String(text)) => vec![text.clone()],
+        // Any block carrying text: Anthropic's `text`, and the Responses API's
+        // `input_text`. Selecting on the block's *type* rather than on whether
+        // it has text would have skipped every Responses ask.
         Some(Value::Array(blocks)) => blocks
             .iter()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
             .filter_map(|b| b.get("text").and_then(Value::as_str))
             .map(str::to_string)
             .collect(),
@@ -142,44 +157,274 @@ fn asks_in(message: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Pull the turn and its context out of an `anthropic_messages` request body.
+/// One piece of a conversation, in the order it happened, with the wire's
+/// spelling already gone.
 ///
-/// Returns `None` when there is nothing a classifier could read: no messages,
-/// or a last user message that is entirely reminders and harness machinery. The
+/// The wires disagree about almost everything — Anthropic nests tool calls in
+/// an assistant message, the Responses API lifts them out as sibling items,
+/// opencode omits `type` altogether — but they agree on this much. Folding each
+/// wire down to a `Piece` stream keeps `extractTurns`'s semantics in one place
+/// and leaves each wire reader thin enough to check against a captured body.
+enum Piece {
+    /// A real ask, already stripped of reminders and machinery.
+    Ask(String),
+    /// One assistant message's text. Emitted even when empty, because
+    /// `extractTurns` assigns rather than appends and an assistant message that
+    /// is only a tool call therefore clears the turn's text.
+    Assistant(String),
+    /// One tool call.
+    Tool(String),
+}
+
+/// Pull the turn and its context out of a captured request body.
+///
+/// Takes the wire and a header lookup for the same reason [`crate::turn::read`]
+/// does, and deliberately with the same shape: the first port took a bare
+/// `&Value`, assumed `messages`, and so returned `None` for every request on
+/// the OpenAI wire. Turn detection meanwhile read both wires correctly and
+/// enqueued those turns, so 148 of them — every `/v1/responses` turn the
+/// cluster served — recorded `not_extractable`, a status that reads like a
+/// turn with no content rather than a format we had never taught it.
+///
+/// Returns `None` when there is genuinely nothing to read: no conversation, or
+/// a last user message that is entirely reminders and harness machinery. The
 /// second case is not hypothetical — a captured turn filtered to nothing and
 /// was still handed a confident `coding:plan`, because there was no way for the
 /// classifier to say "there was no question here".
-pub fn extract(body: &Value) -> Option<TurnContext> {
-    let messages = body.get("messages")?.as_array()?;
+pub fn extract<'a>(
+    wire: Wire,
+    header: impl Fn(&str) -> Option<&'a str>,
+    body: &Value,
+) -> Option<TurnContext> {
+    let pieces = match wire {
+        Wire::AnthropicMessages => pieces_anthropic(body),
+        Wire::OpenaiResponses => pieces_responses(body),
+        Wire::OpenaiChatCompletions => pieces_chat(body),
+    };
 
-    let mut asks: Vec<String> = Vec::new();
-    for message in messages {
-        // Skip `system`-role entries exactly as turn detection does: the
-        // mid-conversation-system beta puts them at the tail of 39.7% of
-        // captured requests, and reading one as the ask misclassifies the turn.
-        if message.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        // A tool result is the harness answering the model, not a person
-        // asking for something.
-        if has_tool_result(message) {
-            continue;
-        }
-        asks.extend(asks_in(message));
+    let mut turns = fold(pieces);
+
+    // No ask anywhere means no turn to classify, whatever else the body held.
+    let last = turns.len().checked_sub(1)?;
+    for (index, turn) in turns.iter_mut().enumerate() {
+        let max = if index == last {
+            MAX_ASK
+        } else {
+            MAX_USER_TEXT
+        };
+        turn.user_text = truncate(&turn.user_text, max);
+        turn.assistant_text = truncate(&turn.assistant_text, MAX_ASSISTANT_TEXT);
     }
 
-    let ask = asks.pop()?;
-    let start = asks.len().saturating_sub(MAX_PRIOR_TURNS);
-    let prior = asks[start..]
-        .iter()
-        .map(|t| truncate(t, MAX_PRIOR))
-        .collect();
-
     Some(TurnContext {
-        repo: None,
-        prior,
-        ask: truncate(&ask, MAX_ASK),
+        repo: repo_of(&header),
+        turns,
     })
+}
+
+/// Gather pieces into turns, following `extractTurns`.
+///
+/// An ask opens a turn; assistant text and tool calls attach to whichever turn
+/// is open. Anything before the first ask is dropped, which is what makes the
+/// harness's opening banter — and a greeting answered before the developer had
+/// typed anything — stay out of the prompt.
+fn fold(pieces: Vec<Piece>) -> Vec<Turn> {
+    let mut turns: Vec<Turn> = Vec::new();
+    for piece in pieces {
+        match piece {
+            Piece::Ask(text) => turns.push(Turn {
+                user_text: text,
+                ..Turn::default()
+            }),
+            Piece::Assistant(text) => {
+                if let Some(turn) = turns.last_mut() {
+                    turn.assistant_text = text;
+                }
+            }
+            Piece::Tool(name) => {
+                if let Some(turn) = turns.last_mut() {
+                    if !turn.tool_names.contains(&name) {
+                        turn.tool_names.push(name);
+                    }
+                }
+            }
+        }
+    }
+    turns
+}
+
+/// The repo, as the client declared it.
+///
+/// Two sources, both headers and neither parsed out of a body. Codex states it
+/// outright; anything else can be told to send `x-tuneloop-repo`, which Claude
+/// Code can do today through `ANTHROPIC_CUSTOM_HEADERS` — it already sets that
+/// for the gateway key.
+///
+/// Claude Code's own environment block is deliberately *not* read. It carries
+/// the working directory, but it is a harness string rather than a field: it
+/// appears in only 59 of 250 captured bodies, in three different places (the
+/// system prompt, a mid-conversation system message, and occasionally a user
+/// message), and its wording can change in any release without warning.
+fn repo_of<'a>(header: &impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+    if let Some(declared) = header(REPO_HEADER).map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(declared.to_string());
+    }
+    // Codex's `workspaces` is keyed by absolute path, with the git commit and
+    // dirty flag alongside. One entry in every captured turn; if a future one
+    // carries several, the first is as good a choice as any and better than
+    // none.
+    let metadata = header(crate::turn::CODEX_TURN_METADATA_HEADER)?;
+    let parsed: Value = serde_json::from_str(metadata).ok()?;
+    let path = parsed.get("workspaces")?.as_object()?.keys().next()?;
+    Some(path.rsplit('/').next().unwrap_or(path).to_string())
+}
+
+/// What a client sends to name its repo when the harness has no field for it.
+const REPO_HEADER: &str = "x-tuneloop-repo";
+
+/// Claude Code's `anthropic_messages` body.
+fn pieces_anthropic(body: &Value) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return pieces;
+    };
+    for message in messages {
+        match message.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                // A tool result is the harness answering the model, not a
+                // person asking for something.
+                if has_tool_result(message) {
+                    continue;
+                }
+                pieces.extend(asks_in(message).into_iter().map(Piece::Ask));
+            }
+            Some("assistant") => {
+                pieces.push(Piece::Assistant(text_of(message)));
+                pieces.extend(
+                    blocks_of(message)
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                        .filter_map(|b| b.get("name").and_then(Value::as_str))
+                        .map(|name| Piece::Tool(name.to_string()))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            // `system`, and anything new. The mid-conversation-system beta puts
+            // one at the tail of 39.7% of captured requests, and reading it as
+            // the ask classifies the harness's tool listing.
+            _ => {}
+        }
+    }
+    pieces
+}
+
+/// The `openai_responses` body: a flat `input` array rather than nested
+/// messages.
+///
+/// Shapes confirmed against 258 captured bodies across Codex and opencode:
+/// opencode omits `type` entirely and sends bare `{role, content}` items whose
+/// content may be a plain string, while Codex types everything and puts its
+/// prompt in `developer` items. Both spellings of "this is the prompt, not a
+/// turn" — `system` and `developer` — have to be skipped, and only opencode
+/// sends the first.
+fn pieces_responses(body: &Value) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return pieces;
+    };
+    for item in items {
+        match item.get("type").and_then(Value::as_str) {
+            // An item with no `type` is a bare message; opencode sends nothing
+            // else.
+            None | Some("message") => match item.get("role").and_then(Value::as_str) {
+                Some("user") => pieces.extend(asks_in(item).into_iter().map(Piece::Ask)),
+                Some("assistant") => pieces.push(Piece::Assistant(text_of(item))),
+                // `system` and `developer` are both the prompt.
+                _ => {}
+            },
+            // A teammate or subagent brief, addressed to this agent. It is the
+            // task it was given, which rule 3 asks the model to classify on.
+            Some("agent_message") => {
+                pieces.extend(asks_in(item).into_iter().map(Piece::Ask));
+            }
+            // `custom_tool_call` is Codex's grammar-constrained `exec`;
+            // `function_call` is an ordinary one. The `*_output` twins carry no
+            // name and are the harness answering, so they are not turns.
+            Some("function_call" | "custom_tool_call") => {
+                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                    pieces.push(Piece::Tool(name.to_string()));
+                }
+            }
+            // `reasoning` is ciphertext, `additional_tools` is a menu, and
+            // neither is a turn.
+            _ => {}
+        }
+    }
+    pieces
+}
+
+/// The `openai_chat_completions` body.
+///
+/// No client we serve sends one today — Codex dropped the shape in v0.153.4 —
+/// so this is untested against real traffic and deliberately minimal. It exists
+/// because the alternative is a third wire that silently returns `None`, which
+/// is the bug this whole function was rewritten to remove.
+fn pieces_chat(body: &Value) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return pieces;
+    };
+    for message in messages {
+        match message.get("role").and_then(Value::as_str) {
+            Some("user") => pieces.extend(asks_in(message).into_iter().map(Piece::Ask)),
+            Some("assistant") => {
+                pieces.push(Piece::Assistant(text_of(message)));
+                pieces.extend(
+                    message
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|call| {
+                            call.get("function")?
+                                .get("name")?
+                                .as_str()
+                                .map(str::to_string)
+                        })
+                        .map(Piece::Tool)
+                        .collect::<Vec<_>>(),
+                );
+            }
+            _ => {}
+        }
+    }
+    pieces
+}
+
+/// Every content block of a message, whatever the wire calls them.
+fn blocks_of(message: &Value) -> impl Iterator<Item = &Value> {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// A message's text, joined as `textOf` joins it.
+///
+/// Reads any block carrying a `text` string, which covers Anthropic's `text`,
+/// the Responses API's `input_text` and `output_text`, and a bare string
+/// `content`. Blocks with no text — `thinking`, `tool_use`, `reasoning`,
+/// `encrypted_content` — contribute nothing, which is what keeps a thinking
+/// block out of the prompt.
+fn text_of(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(_)) => blocks_of(message)
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 fn has_tool_result(message: &Value) -> bool {
@@ -222,20 +467,64 @@ Rules:
     )
 }
 
-/// The user message, following `buildTurnPrompt`'s layout.
+/// The user message, following `buildTurnPrompt`'s layout exactly.
+///
+/// Each turn contributes what the developer asked; each turn *after the first*
+/// is preceded by what the agent did about the previous one — the tools it
+/// reached for and what it said back — and carries a running count of tools
+/// used so far. That trailing context is what makes rule 2 work at all: "yes,
+/// do that" is unclassifiable on its own, and the thing it continues is the
+/// assistant's proposal, not the developer's previous sentence.
+///
+/// The last turn's own assistant text is never emitted, because it belongs to
+/// the answer being classified rather than to its context. The causal rule is
+/// therefore structural here rather than something the model is trusted to
+/// honour.
 pub fn user_prompt(context: &TurnContext) -> String {
     let mut lines = vec![format!(
         "Session repo: {}",
         context.repo.as_deref().unwrap_or("unknown")
     )];
-    for (index, prior) in context.prior.iter().enumerate() {
+
+    // Insertion-ordered, so ties in the sort below break the way
+    // `Object.entries` leaves them.
+    let mut cumulative: Vec<(&str, usize)> = Vec::new();
+
+    for (index, turn) in context.turns.iter().enumerate() {
+        if index > 0 {
+            let previous = &context.turns[index - 1];
+            if !previous.tool_names.is_empty() {
+                lines.push(format!("[Tools used]: {}", previous.tool_names.join(", ")));
+            }
+            if !previous.assistant_text.is_empty() {
+                lines.push(format!("[Assistant]: {}", previous.assistant_text));
+            }
+            for name in &previous.tool_names {
+                match cumulative.iter_mut().find(|(seen, _)| *seen == name) {
+                    Some((_, count)) => *count += 1,
+                    None => cumulative.push((name, 1)),
+                }
+            }
+        }
+
         lines.push(String::new());
         lines.push(format!("=== Turn {index} ==="));
-        lines.push(format!("[User]: {prior}"));
+
+        if !cumulative.is_empty() {
+            let mut ranked = cumulative.clone();
+            // Stable, so equal counts keep first-use order.
+            ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+            let summary = ranked
+                .iter()
+                .map(|(name, count)| format!("{name}: {count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("[Cumulative tools: {summary}]"));
+        }
+
+        lines.push(format!("[User]: {}", turn.user_text));
     }
-    lines.push(String::new());
-    lines.push(format!("=== Turn {} ===", context.prior.len()));
-    lines.push(format!("[User]: {}", context.ask));
+
     lines.push(String::new());
     lines.push("Classify the LAST turn only.".to_string());
     lines.join("\n")
@@ -352,12 +641,32 @@ mod tests {
         json!({ "role": "user", "content": [{ "type": "text", "text": text }] })
     }
 
+    /// A client that declares nothing.
+    fn bare(_: &str) -> Option<&'static str> {
+        None
+    }
+
+    /// Extract from an `anthropic_messages` body with no headers.
+    fn anthropic_of(body: &Value) -> Option<TurnContext> {
+        extract(Wire::AnthropicMessages, bare, body)
+    }
+
+    /// Extract from an `openai_responses` body with no headers.
+    fn responses_of(body: &Value) -> Option<TurnContext> {
+        extract(Wire::OpenaiResponses, bare, body)
+    }
+
+    /// The ask being classified.
+    fn ask(context: &TurnContext) -> &str {
+        &context.turns.last().expect("a turn").user_text
+    }
+
     #[test]
     fn the_last_user_message_is_the_ask() {
         let body = json!({ "messages": [user("first"), user("second")] });
-        let context = extract(&body).unwrap();
-        assert_eq!(context.ask, "second");
-        assert_eq!(context.prior, vec!["first".to_string()]);
+        let context = anthropic_of(&body).unwrap();
+        assert_eq!(ask(&context), "second");
+        assert_eq!(context.turns[0].user_text, "first");
     }
 
     #[test]
@@ -371,7 +680,7 @@ mod tests {
                 { "role": "system", "content": [{ "type": "text", "text": "Available tools: ..." }] },
             ]
         });
-        assert_eq!(extract(&body).unwrap().ask, "fix the flaky test");
+        assert_eq!(ask(&anthropic_of(&body).unwrap()), "fix the flaky test");
     }
 
     #[test]
@@ -382,9 +691,9 @@ mod tests {
                 { "role": "user", "content": [{ "type": "tool_result", "content": "ok" }] },
             ]
         });
-        let context = extract(&body).unwrap();
-        assert_eq!(context.ask, "run the tests");
-        assert!(context.prior.is_empty());
+        let context = anthropic_of(&body).unwrap();
+        assert_eq!(ask(&context), "run the tests");
+        assert_eq!(context.turns.len(), 1);
     }
 
     #[test]
@@ -397,8 +706,7 @@ mod tests {
                 "<system-reminder>Contents of CLAUDE.md: always write tests</system-reminder>\nrefactor the parser"
             )]
         });
-        let context = extract(&body).unwrap();
-        assert_eq!(context.ask, "refactor the parser");
+        assert_eq!(ask(&anthropic_of(&body).unwrap()), "refactor the parser");
     }
 
     #[test]
@@ -406,7 +714,180 @@ mod tests {
         let body = json!({
             "messages": [user("<system-reminder>nothing but this</system-reminder>")]
         });
-        assert_eq!(extract(&body), None);
+        assert_eq!(anthropic_of(&body), None);
+    }
+
+    #[test]
+    fn what_the_agent_did_between_two_asks_is_carried() {
+        // The whole point of the port. Without the assistant text and the tool
+        // names, rule 2 has nothing to read a continuation against.
+        let body = json!({
+            "messages": [
+                user("what's this repo about?"),
+                { "role": "assistant", "content": [
+                    { "type": "thinking", "thinking": "hidden" },
+                    { "type": "tool_use", "id": "t1", "name": "Bash", "input": {} },
+                ]},
+                { "role": "user", "content": [{ "type": "tool_result", "content": "..." }] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "A Rust gateway." }] },
+                user("ok, keep going"),
+            ]
+        });
+        let context = anthropic_of(&body).unwrap();
+        assert_eq!(context.turns.len(), 2);
+        assert_eq!(context.turns[0].tool_names, vec!["Bash".to_string()]);
+        // The *last* assistant message's text, and no thinking anywhere.
+        assert_eq!(context.turns[0].assistant_text, "A Rust gateway.");
+        assert!(!user_prompt(&context).contains("hidden"));
+    }
+
+    #[test]
+    fn a_turn_ending_in_a_tool_call_contributes_no_assistant_text() {
+        // `extractTurns` assigns rather than appends, so the last assistant
+        // message wins even when it is only a tool call. Appending instead
+        // would put stale text under the wrong turn.
+        let body = json!({
+            "messages": [
+                user("go"),
+                { "role": "assistant", "content": [{ "type": "text", "text": "on it" }] },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "t1", "name": "Edit", "input": {} }
+                ]},
+                user("and now?"),
+            ]
+        });
+        let context = anthropic_of(&body).unwrap();
+        assert_eq!(context.turns[0].assistant_text, "");
+        assert_eq!(context.turns[0].tool_names, vec!["Edit".to_string()]);
+    }
+
+    #[test]
+    fn every_turn_is_replayed_not_the_last_few() {
+        // `classify-turns.ts` replays from turn 0. The first port capped this
+        // at six, which made the prompt a different question from the one the
+        // offline processor asks -- and agreement with it is the only external
+        // check `task_type` has.
+        let messages: Vec<Value> = (0..20).map(|i| user(&format!("ask {i}"))).collect();
+        let context = anthropic_of(&json!({ "messages": messages })).unwrap();
+        assert_eq!(context.turns.len(), 20);
+        assert_eq!(context.turns[0].user_text, "ask 0");
+        assert_eq!(ask(&context), "ask 19");
+    }
+
+    #[test]
+    fn a_responses_body_is_readable_at_all() {
+        // 148 captured turns -- every one the cluster served on this wire --
+        // recorded `not_extractable` because `extract` reached for `messages`.
+        let body = json!({
+            "input": [
+                { "type": "message", "role": "developer",
+                  "content": [{ "type": "input_text", "text": "You are Codex..." }] },
+                { "type": "message", "role": "user",
+                  "content": [{ "type": "input_text", "text": "tell me about this repo" }] },
+                { "type": "reasoning", "summary": [] },
+                { "type": "custom_tool_call", "name": "exec", "input": "ls" },
+                { "type": "custom_tool_call_output", "output": "..." },
+                { "type": "message", "role": "assistant",
+                  "content": [{ "type": "output_text", "text": "It is a gateway." }] },
+                { "type": "message", "role": "user",
+                  "content": [{ "type": "input_text", "text": "what about the writer?" }] },
+            ]
+        });
+        let context = responses_of(&body).unwrap();
+        assert_eq!(context.turns.len(), 2);
+        assert_eq!(ask(&context), "what about the writer?");
+        assert_eq!(context.turns[0].tool_names, vec!["exec".to_string()]);
+        assert_eq!(context.turns[0].assistant_text, "It is a gateway.");
+    }
+
+    #[test]
+    fn opencodes_untyped_items_and_bare_strings_are_read() {
+        // opencode sends no `type` at all and a plain string for content: 133
+        // of 133 items across 55 captured bodies. It also spells the prompt
+        // `system` where Codex spells it `developer`, and only one of those was
+        // ever skipped.
+        let body = json!({
+            "input": [
+                { "role": "system", "content": "You are a coding agent." },
+                { "role": "user", "content": "fix these issues please" },
+            ]
+        });
+        let context = responses_of(&body).unwrap();
+        assert_eq!(context.turns.len(), 1);
+        assert_eq!(ask(&context), "fix these issues please");
+    }
+
+    #[test]
+    fn a_codex_environment_block_is_not_an_ask() {
+        // Codex opens every session with a user-role item that is pure
+        // machinery. Unfiltered it becomes turn 0 of every Codex conversation.
+        let body = json!({
+            "input": [
+                { "type": "message", "role": "user", "content": [{ "type": "input_text",
+                  "text": "<environment_context>\n  <cwd>/x/y</cwd>\n</environment_context>" }] },
+                { "type": "message", "role": "user",
+                  "content": [{ "type": "input_text", "text": "spawn a subagent" }] },
+            ]
+        });
+        let context = responses_of(&body).unwrap();
+        assert_eq!(context.turns.len(), 1);
+        assert_eq!(ask(&context), "spawn a subagent");
+    }
+
+    #[test]
+    fn a_chat_completions_body_is_readable() {
+        // No client we serve sends one, which is exactly why it is tested: the
+        // failure mode being fixed is a wire that silently returns `None`.
+        let body = json!({
+            "messages": [
+                { "role": "system", "content": "be helpful" },
+                { "role": "user", "content": "add a test" },
+                { "role": "assistant", "content": "done", "tool_calls": [
+                    { "type": "function", "function": { "name": "write_file" } }
+                ]},
+                { "role": "user", "content": "now run it" },
+            ]
+        });
+        let context = extract(Wire::OpenaiChatCompletions, bare, &body).unwrap();
+        assert_eq!(context.turns.len(), 2);
+        assert_eq!(context.turns[0].tool_names, vec!["write_file".to_string()]);
+        assert_eq!(ask(&context), "now run it");
+    }
+
+    #[test]
+    fn the_repo_comes_from_a_header_and_never_from_the_body() {
+        let body = json!({ "messages": [user("x")] });
+
+        // What a harness with no field of its own is asked to send.
+        let declared = extract(
+            Wire::AnthropicMessages,
+            |name| (name == "x-tuneloop-repo").then_some("tuneloop-router"),
+            &body,
+        )
+        .unwrap();
+        assert_eq!(declared.repo.as_deref(), Some("tuneloop-router"));
+
+        // What Codex states outright, keyed by absolute path.
+        let codex = extract(
+            Wire::OpenaiResponses,
+            |name| {
+                (name == "x-codex-turn-metadata")
+                    .then_some(r#"{"workspaces":{"/Users/x/projects/arvo":{"has_changes":false}}}"#)
+            },
+            &json!({ "input": [{ "role": "user", "content": "hi" }] }),
+        )
+        .unwrap();
+        assert_eq!(codex.repo.as_deref(), Some("arvo"));
+
+        // And a body that mentions a working directory still says nothing.
+        let from_body = anthropic_of(&json!({
+            "messages": [
+                { "role": "system", "content": "Primary working directory: /Users/x/projects/nope" },
+                user("x"),
+            ]
+        }))
+        .unwrap();
+        assert_eq!(from_body.repo, None);
     }
 
     #[test]
@@ -416,21 +897,23 @@ mod tests {
         let brief = format!("{}\nNOW DO THE THING", "context. ".repeat(700));
         assert!(brief.len() > 6_000);
         let body = json!({ "messages": [user(&brief)] });
-        let context = extract(&body).unwrap();
+        let context = anthropic_of(&body).unwrap();
         assert!(
-            context.ask.contains("NOW DO THE THING"),
+            ask(&context).contains("NOW DO THE THING"),
             "the task must survive truncation, or every subagent classifies on its preamble"
         );
     }
 
     #[test]
-    fn only_the_last_few_prior_asks_are_carried() {
-        let messages: Vec<Value> = (0..20).map(|i| user(&format!("ask {i}"))).collect();
-        let body = json!({ "messages": messages });
-        let context = extract(&body).unwrap();
-        assert_eq!(context.ask, "ask 19");
-        assert_eq!(context.prior.len(), MAX_PRIOR_TURNS);
-        assert_eq!(context.prior[0], "ask 13");
+    fn a_prior_turn_is_cut_harder_than_the_ask() {
+        // `MAX_USER_TEXT` for context, `MAX_ASK` for the subject. The TS uses
+        // 1,500 for both; the ask keeps the larger limit because subagent
+        // briefs come through this same shape.
+        let long = "x".repeat(9_000);
+        let body = json!({ "messages": [user(&long), user(&long)] });
+        let context = anthropic_of(&body).unwrap();
+        assert_eq!(context.turns[0].user_text.chars().count(), MAX_USER_TEXT);
+        assert_eq!(context.turns[1].user_text.chars().count(), MAX_ASK);
     }
 
     #[test]
@@ -453,9 +936,9 @@ mod tests {
                 ],
             }]
         });
-        let context = extract(&body).unwrap();
-        assert_eq!(context.ask, "what changed in the writer?");
-        assert_eq!(context.prior, vec!["hi".to_string()]);
+        let context = anthropic_of(&body).unwrap();
+        assert_eq!(ask(&context), "what changed in the writer?");
+        assert_eq!(context.turns[0].user_text, "hi");
     }
 
     #[test]
@@ -472,7 +955,7 @@ mod tests {
                 ],
             }]
         });
-        assert_eq!(extract(&body), None);
+        assert_eq!(anthropic_of(&body), None);
     }
 
     #[test]
@@ -502,7 +985,47 @@ mod tests {
     #[test]
     fn content_may_be_a_bare_string() {
         let body = json!({ "messages": [{ "role": "user", "content": "plain" }] });
-        assert_eq!(extract(&body).unwrap().ask, "plain");
+        assert_eq!(ask(&anthropic_of(&body).unwrap()), "plain");
+    }
+
+    #[test]
+    fn the_prompt_is_laid_out_exactly_as_build_turn_prompt() {
+        // The layout `classify-turns.ts::buildTurnPrompt` produces, byte for
+        // byte. The previous port dropped `[Tools used]`, `[Assistant]` and
+        // `[Cumulative tools]` entirely, which is most of the context the
+        // prompt exists to carry -- the classifier was reading a column of the
+        // developer's own messages with no idea what the agent did between
+        // them.
+        let context = TurnContext {
+            repo: Some("tuneloop-router".into()),
+            turns: vec![
+                Turn {
+                    user_text: "what's this repo about?".into(),
+                    assistant_text: "A Rust gateway.".into(),
+                    tool_names: vec!["Bash".into()],
+                },
+                Turn {
+                    user_text: "what have I committed today?".into(),
+                    assistant_text: String::new(),
+                    tool_names: vec![],
+                },
+            ],
+        };
+        assert_eq!(
+            user_prompt(&context),
+            "Session repo: tuneloop-router\n\
+             \n\
+             === Turn 0 ===\n\
+             [User]: what's this repo about?\n\
+             [Tools used]: Bash\n\
+             [Assistant]: A Rust gateway.\n\
+             \n\
+             === Turn 1 ===\n\
+             [Cumulative tools: Bash: 1]\n\
+             [User]: what have I committed today?\n\
+             \n\
+             Classify the LAST turn only."
+        );
     }
 
     #[test]
@@ -519,24 +1042,28 @@ mod tests {
         assert!(system_prompt().contains("CAUSAL"));
     }
 
+    /// A context of plain asks and nothing else.
+    fn asked(repo: Option<&str>, texts: &[&str]) -> TurnContext {
+        TurnContext {
+            repo: repo.map(str::to_string),
+            turns: texts
+                .iter()
+                .map(|text| Turn {
+                    user_text: (*text).to_string(),
+                    ..Turn::default()
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn an_unknown_repo_keeps_the_prompt_shape() {
-        let context = TurnContext {
-            repo: None,
-            prior: vec![],
-            ask: "x".into(),
-        };
-        assert!(user_prompt(&context).starts_with("Session repo: unknown"));
+        assert!(user_prompt(&asked(None, &["x"])).starts_with("Session repo: unknown"));
     }
 
     #[test]
     fn the_prompt_asks_for_the_last_turn_only() {
-        let context = TurnContext {
-            repo: Some("tuneloop-router".into()),
-            prior: vec!["earlier".into()],
-            ask: "later".into(),
-        };
-        let prompt = user_prompt(&context);
+        let prompt = user_prompt(&asked(Some("tuneloop-router"), &["earlier", "later"]));
         assert!(prompt.contains("Session repo: tuneloop-router"));
         assert!(prompt.contains("=== Turn 0 ===\n[User]: earlier"));
         assert!(prompt.contains("=== Turn 1 ===\n[User]: later"));
@@ -544,12 +1071,21 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_used_across_several_turns_is_counted_once_per_turn() {
+        // `extractTurns` dedupes within a turn before counting, so the
+        // cumulative line reads "turns in which this tool was used" rather than
+        // total calls. Ranked by count, ties in first-use order.
+        let mut context = asked(None, &["a", "b", "c"]);
+        context.turns[0].tool_names = vec!["Read".into(), "Bash".into()];
+        context.turns[1].tool_names = vec!["Read".into()];
+        let prompt = user_prompt(&context);
+        assert!(prompt.contains("[Cumulative tools: Read: 1, Bash: 1]"));
+        assert!(prompt.contains("[Cumulative tools: Read: 2, Bash: 1]"));
+    }
+
+    #[test]
     fn the_invoke_body_follows_bedrocks_three_rules() {
-        let body = invoke_body(&TurnContext {
-            repo: None,
-            prior: vec![],
-            ask: "x".into(),
-        });
+        let body = invoke_body(&asked(None, &["x"]));
         assert_eq!(body["anthropic_version"], crate::bedrock::ANTHROPIC_VERSION);
         assert!(body.get("model").is_none(), "model moves into the URL");
         assert!(body.get("stream").is_none(), "stream moves into the URL");
@@ -557,11 +1093,7 @@ mod tests {
 
     #[test]
     fn the_tool_is_forced_so_the_answer_is_structured() {
-        let body = invoke_body(&TurnContext {
-            repo: None,
-            prior: vec![],
-            ask: "x".into(),
-        });
+        let body = invoke_body(&asked(None, &["x"]));
         assert_eq!(body["tool_choice"]["type"], "tool");
         assert_eq!(body["tool_choice"]["name"], TOOL_NAME);
         let enumerated = body["tools"][0]["input_schema"]["properties"]["task_type"]["enum"]

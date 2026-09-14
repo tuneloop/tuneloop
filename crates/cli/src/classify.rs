@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tuneloop_core::blob::{BlobRef, BlobStore};
 use tuneloop_core::classify::{self, TaskType};
-use tuneloop_core::config::{Credential, Transport};
+use tuneloop_core::config::{Credential, Transport, Wire};
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
 use tuneloop_core::store::Store;
@@ -43,6 +43,11 @@ const BATCH: i64 = 20;
 struct Claimed {
     id: String,
     blob: Option<String>,
+    /// The route that served it, which is what says the body's shape.
+    path: String,
+    /// The headers the client sent, as captured. The classifier reads the repo
+    /// out of these rather than out of the body — see `classify::extract`.
+    headers: serde_json::Value,
 }
 
 /// The exact call, kept so a label that looks wrong can be traced to what was
@@ -195,7 +200,7 @@ impl<B: BlobStore> Worker<B> {
                      limit $1
                      for update skip locked
                  )
-                 returning id, request_blob",
+                 returning id, request_blob, path, record -> 'request_headers'",
                 &[&BATCH],
             )
             .await
@@ -206,6 +211,10 @@ impl<B: BlobStore> Worker<B> {
             .map(|row| Claimed {
                 id: row.get(0),
                 blob: row.get(1),
+                path: row.get(2),
+                headers: row
+                    .get::<_, Option<serde_json::Value>>(3)
+                    .unwrap_or(serde_json::Value::Null),
             })
             .collect())
     }
@@ -228,7 +237,18 @@ impl<B: BlobStore> Worker<B> {
         let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             return Outcome::NotExtractable;
         };
-        let Some(context) = classify::extract(&body) else {
+        // The catch-all forwarded something whose shape we never knew. That is
+        // not a turn we can read, and guessing at the shape is how the first
+        // port came to treat every OpenAI-wire turn as unreadable.
+        let Some(wire) = Wire::of_path(&claimed.path) else {
+            return Outcome::NotExtractable;
+        };
+        let headers = &claimed.headers;
+        let Some(context) = classify::extract(
+            wire,
+            |name| headers.get(name).and_then(serde_json::Value::as_str),
+            &body,
+        ) else {
             return Outcome::NotExtractable;
         };
 
