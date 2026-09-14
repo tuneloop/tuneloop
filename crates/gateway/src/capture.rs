@@ -22,6 +22,7 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tuneloop_core::cache::PrefixTable;
 use tuneloop_core::config::Wire;
 use tuneloop_core::openai;
 use tuneloop_core::pricing::{cost_of, Tokens};
@@ -331,6 +332,7 @@ impl Capture {
 /// drains it.
 pub fn start(
     spool_dir: impl Into<std::path::PathBuf>,
+    prefix_table: Arc<dyn PrefixTable>,
 ) -> std::io::Result<(Capture, tokio::task::JoinHandle<()>)> {
     let spool = Spool::open(spool_dir)?;
     let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_DEPTH);
@@ -338,7 +340,7 @@ pub fn start(
         tx,
         dropped: Arc::new(AtomicU64::new(0)),
     };
-    let task = tokio::spawn(run(spool, rx));
+    let task = tokio::spawn(run(spool, rx, prefix_table));
     Ok((capture, task))
 }
 
@@ -347,16 +349,15 @@ pub fn start(
 /// Parsing lives here rather than on the request path: this is where a body
 /// gets read for its shape and a stream gets summarised for usage, long after
 /// the client has its answer.
-async fn run(mut spool: Spool, mut rx: Receiver<Captured>) {
+async fn run(mut spool: Spool, mut rx: Receiver<Captured>, prefix_table: Arc<dyn PrefixTable>) {
     tracing::info!(dir = %spool.dir().display(), "capture spool open");
     // The routing decision, in shadow. It lives here rather than on the
-    // request path for two reasons: the body is already parsed here for
-    // `Shape`, so it costs a live request nothing; and this task is the one
-    // place a `&mut` table needs no lock. See `crate::shadow`.
-    let mut shadow = crate::shadow::RoutingShadow::new();
+    // request path because the body is already parsed here for `Shape`, so it
+    // costs a live request nothing. See `crate::shadow`.
+    let shadow = crate::shadow::RoutingShadow::new(prefix_table);
     while let Some(captured) = rx.recv().await {
         let mut record = build_record(&captured);
-        let decision = shadow.decide(&captured, &record.usage);
+        let decision = shadow.decide(&captured, &record.usage).await;
         record.turn_kind = decision.turn_kind;
         record.harness_prompt_kind = decision.harness_prompt_kind;
         record.turn_id = decision.turn_id;

@@ -36,16 +36,13 @@
 //! recover it — and a `cache::Entry` is live over an interval rather than until
 //! an expiry. The inversion is no longer a bug to fix; it is unrepresentable.
 
-use tuneloop_core::cache::{self, CacheScope, ShadowTable};
+use std::sync::Arc;
+
+use tuneloop_core::cache::{self, CacheScope, PrefixTable};
 use tuneloop_core::record::Usage;
 use tuneloop_core::turn::{self, Turn};
 
 use crate::capture::Captured;
-
-/// Entries kept before expired ones are swept. Generous: an entry is a few
-/// tens of bytes and expires on the provider's own clock, so this is a
-/// backstop against a pathological client rather than a working limit.
-const SHADOW_TABLE_CAPACITY: usize = 100_000;
 
 /// What the router would have decided. Every field lands on the capture
 /// record and is read by nothing else.
@@ -60,20 +57,12 @@ pub struct ShadowDecision {
 
 /// The routing decision, run for the record and for nothing else.
 pub struct RoutingShadow {
-    table: ShadowTable,
-}
-
-impl Default for RoutingShadow {
-    fn default() -> Self {
-        Self::new()
-    }
+    table: Arc<dyn PrefixTable>,
 }
 
 impl RoutingShadow {
-    pub fn new() -> Self {
-        Self {
-            table: ShadowTable::new(SHADOW_TABLE_CAPACITY),
-        }
+    pub fn new(table: Arc<dyn PrefixTable>) -> Self {
+        Self { table }
     }
 
     /// Decide in shadow, then record what the response revealed.
@@ -92,7 +81,7 @@ impl RoutingShadow {
     /// parent leave an entry the parent read as live, having probed from before
     /// the sibling was written. Thirteen false warms on the cluster, against
     /// zero in every replay, and no bug in the table at all.
-    pub fn decide(&mut self, captured: &Captured, usage: &Usage) -> ShadowDecision {
+    pub async fn decide(&self, captured: &Captured, usage: &Usage) -> ShadowDecision {
         if !carries_a_decision(captured) {
             return ShadowDecision::default();
         }
@@ -118,15 +107,38 @@ impl RoutingShadow {
 
         // Arrival: what a request-path probe would have found, which is what
         // this column is a stand-in for until the decision moves there.
-        let warmth = self.table.probe(scope, &anchors, in_flight.received_at_ms);
+        //
+        // A store that did not answer is recorded as nothing at all, not as
+        // cold. This column is scored against `cache_read_tokens` on the same
+        // row, so a prediction we did not actually make would enter that
+        // accuracy figure as though we had.
+        let warmth = match self
+            .table
+            .probe(scope, &anchors, in_flight.received_at_ms)
+            .await
+        {
+            Ok(warmth) => Some(warmth),
+            Err(error) => {
+                tracing::warn!(%error, "prefix table unavailable on probe; recording no warmth");
+                None
+            }
+        };
 
         // `message_start`: when the provider actually reported holding this.
-        self.table.observe(
-            scope,
-            &anchors,
-            usage.cache_read_tokens + usage.cache_creation_tokens,
-            captured.observed_at_ms(),
-        );
+        if let Err(error) = self
+            .table
+            .observe(
+                scope,
+                &anchors,
+                usage.cache_read_tokens + usage.cache_creation_tokens,
+                captured.observed_at_ms(),
+            )
+            .await
+        {
+            // The next turn reads cold and rebuilds a prefix that was in fact
+            // live: a miss, not a wrong answer. Worth a line, not a failure.
+            tracing::warn!(%error, "prefix table unavailable on observe; entry not recorded");
+        }
 
         ShadowDecision {
             turn_kind: Some(read.turn.as_str().to_string()),
@@ -135,8 +147,8 @@ impl RoutingShadow {
                 _ => None,
             },
             turn_id: read.turn_id,
-            cache_warmth: Some(warmth.as_str().to_string()),
-            cache_prefix_tokens: warmth.is_warm().then(|| warmth.tokens()),
+            cache_warmth: warmth.map(|w| w.as_str().to_string()),
+            cache_prefix_tokens: warmth.filter(|w| w.is_warm()).map(|w| w.tokens()),
         }
     }
 }
@@ -165,8 +177,14 @@ fn carries_a_decision(captured: &Captured) -> bool {
 mod tests {
     use super::*;
     use crate::capture::InFlight;
+    use tuneloop_core::cache::LocalTable;
     use tuneloop_core::config::Wire;
     use tuneloop_core::record::UsageSource;
+
+    /// A shadow over a table of its own, so no test can see another's entries.
+    fn shadow() -> RoutingShadow {
+        RoutingShadow::new(Arc::new(LocalTable::default()))
+    }
 
     fn in_flight(body: &str) -> InFlight {
         let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &http::HeaderMap::new());
@@ -225,9 +243,11 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_developers_ask_is_recorded_as_one() {
-        let got = RoutingShadow::new().decide(&served(&ask("add a retry")), &usage(0, 41_928));
+    #[tokio::test]
+    async fn a_developers_ask_is_recorded_as_one() {
+        let got = shadow()
+            .decide(&served(&ask("add a retry")), &usage(0, 41_928))
+            .await;
 
         assert_eq!(got.turn_kind.as_deref(), Some("user"));
         assert_eq!(got.harness_prompt_kind, None);
@@ -237,26 +257,68 @@ mod tests {
 
     /// The two halves, in order. Probing after observing would find the entry
     /// this very request just wrote, and every request would read warm.
-    #[test]
-    fn a_request_never_reads_the_entry_it_is_about_to_write() {
-        let got = RoutingShadow::new().decide(&served(&ask("first")), &usage(0, 41_928));
+    #[tokio::test]
+    async fn a_request_never_reads_the_entry_it_is_about_to_write() {
+        let got = shadow()
+            .decide(&served(&ask("first")), &usage(0, 41_928))
+            .await;
         assert_eq!(got.cache_warmth.as_deref(), Some("cold"));
     }
 
-    #[test]
-    fn the_next_turn_reads_warm_with_the_prefix_the_provider_reported() {
-        let mut shadow = RoutingShadow::new();
+    #[tokio::test]
+    async fn the_next_turn_reads_warm_with_the_prefix_the_provider_reported() {
+        let shadow = shadow();
 
         // Answered 500ms in, so the entry is dated from there.
         let first = served(&ask("first"));
-        shadow.decide(&first, &usage(0, 41_928));
+        shadow.decide(&first, &usage(0, 41_928)).await;
 
         let mut second = in_flight(&ask("second"));
         second.received_at_ms = first.in_flight.received_at_ms + 1_000;
-        let got = shadow.decide(&exchange(second, 200, 500), &usage(41_928, 200));
+        let got = shadow
+            .decide(&exchange(second, 200, 500), &usage(41_928, 200))
+            .await;
 
         assert_eq!(got.cache_warmth.as_deref(), Some("warm"));
         assert_eq!(got.cache_prefix_tokens, Some(41_928));
+    }
+
+    /// The other half of the clock, and the half the inversion test cannot
+    /// see: a prefix's five minutes run from when the provider reported
+    /// holding it, not from when we asked.
+    ///
+    /// A long turn makes the two visibly different. This one arrives at 0 and
+    /// reaches `message_start` four minutes later, so the entry is live until
+    /// nine. Dated from arrival it would expire at five — and the next turn,
+    /// six minutes in, would rebuild a prefix the provider was still holding.
+    /// A false cold rather than a false warm, so it costs money quietly
+    /// instead of loudly.
+    #[tokio::test]
+    async fn a_prefix_lives_from_when_the_provider_reported_it() {
+        const MINUTE: u64 = 60_000;
+        let shadow = shadow();
+
+        let slow = in_flight(&ask("rewrite the migration"));
+        let start = slow.received_at_ms;
+        shadow
+            .decide(&exchange(slow, 200, 4 * MINUTE), &usage(0, 41_928))
+            .await;
+
+        let mut next = in_flight(&ask("now run it"));
+        next.received_at_ms = start + 6 * MINUTE;
+        let ex = exchange(next, 200, 500);
+        eprintln!(
+            "DBG start={start} observed_first={} probe_at={}",
+            start + 4 * MINUTE,
+            ex.in_flight.received_at_ms
+        );
+        let got = shadow.decide(&ex, &usage(41_928, 200)).await;
+
+        assert_eq!(
+            got.cache_warmth.as_deref(),
+            Some("warm"),
+            "the provider reported this prefix at four minutes, so it is live until nine"
+        );
     }
 
     /// The thirteen false warms, in the shape they actually occurred.
@@ -270,9 +332,9 @@ mod tests {
     /// All thirteen were on one Bedrock model added after the replay corpus was
     /// captured, which is why no replay could have caught this and why it is
     /// pinned here instead.
-    #[test]
-    fn a_sibling_scored_out_of_order_does_not_fabricate_a_warm_prefix() {
-        let mut shadow = RoutingShadow::new();
+    #[tokio::test]
+    async fn a_sibling_scored_out_of_order_does_not_fabricate_a_warm_prefix() {
+        let shadow = shadow();
 
         let parent = in_flight(&ask("plan the migration"));
         let start = parent.received_at_ms;
@@ -280,10 +342,14 @@ mod tests {
         // Received 10s later, answered in 3s, and scored first.
         let mut subagent = in_flight(&ask("plan the migration"));
         subagent.received_at_ms = start + 10_000;
-        shadow.decide(&exchange(subagent, 200, 3_000), &usage(0, 41_928));
+        shadow
+            .decide(&exchange(subagent, 200, 3_000), &usage(0, 41_928))
+            .await;
 
         // The parent, scored second, asking about the moment it arrived.
-        let got = shadow.decide(&exchange(parent, 200, 20_000), &usage(0, 41_928));
+        let got = shadow
+            .decide(&exchange(parent, 200, 20_000), &usage(0, 41_928))
+            .await;
         assert_eq!(
             got.cache_warmth.as_deref(),
             Some("cold"),
@@ -292,12 +358,12 @@ mod tests {
         assert_eq!(got.cache_prefix_tokens, None);
     }
 
-    #[test]
-    fn the_harness_talking_to_itself_is_named() {
+    #[tokio::test]
+    async fn the_harness_talking_to_itself_is_named() {
         let body = r#"{"max_tokens":64,
             "system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents.\n"}],
             "messages":[{"role":"user","content":"<transcript></transcript>"}]}"#;
-        let got = RoutingShadow::new().decide(&served(body), &usage(0, 0));
+        let got = shadow().decide(&served(body), &usage(0, 0)).await;
 
         assert_eq!(got.turn_kind.as_deref(), Some("harness"));
         assert_eq!(got.harness_prompt_kind.as_deref(), Some("security_monitor"));
@@ -306,45 +372,53 @@ mod tests {
     /// Claude Code calls `count_tokens` constantly with the full conversation,
     /// so counting those as developer asks would inflate the one number this
     /// whole exercise exists to produce.
-    #[test]
-    fn count_tokens_is_not_a_turn() {
+    #[tokio::test]
+    async fn count_tokens_is_not_a_turn() {
         let mut flight = in_flight(&ask("add a retry"));
         flight.path = "/v1/messages/count_tokens".to_string();
-        let got = RoutingShadow::new().decide(&exchange(flight, 200, 500), &usage(0, 0));
+        let got = shadow()
+            .decide(&exchange(flight, 200, 500), &usage(0, 0))
+            .await;
 
         assert_eq!(got, ShadowDecision::default());
     }
 
-    #[test]
-    fn a_failed_request_is_not_scored() {
+    #[tokio::test]
+    async fn a_failed_request_is_not_scored() {
         let flight = in_flight(&ask("add a retry"));
         assert_eq!(
-            RoutingShadow::new().decide(&exchange(flight, 429, 500), &usage(0, 0)),
+            shadow()
+                .decide(&exchange(flight, 429, 500), &usage(0, 0))
+                .await,
             ShadowDecision::default()
         );
     }
 
-    #[test]
-    fn an_unmatched_route_is_not_scored() {
+    #[tokio::test]
+    async fn an_unmatched_route_is_not_scored() {
         let mut flight = in_flight("{}");
         flight.unmatched_route = true;
         assert_eq!(
-            RoutingShadow::new().decide(&exchange(flight, 200, 500), &usage(0, 0)),
+            shadow()
+                .decide(&exchange(flight, 200, 500), &usage(0, 0))
+                .await,
             ShadowDecision::default()
         );
     }
 
     /// The tenancy boundary, reached through the writer rather than the table
     /// directly: two providers serving the same model id are two caches.
-    #[test]
-    fn two_providers_serving_one_model_id_do_not_share() {
-        let mut shadow = RoutingShadow::new();
+    #[tokio::test]
+    async fn two_providers_serving_one_model_id_do_not_share() {
+        let shadow = shadow();
 
         let mut zai = in_flight(&ask("hello"));
         zai.provider_id = "zai".to_string();
         zai.model_upstream = "glm-5.2".to_string();
         let received_at_ms = zai.received_at_ms;
-        shadow.decide(&exchange(zai, 200, 500), &usage(0, 41_928));
+        shadow
+            .decide(&exchange(zai, 200, 500), &usage(0, 41_928))
+            .await;
 
         let mut other = in_flight(&ask("hello"));
         other.provider_id = "openrouter".to_string();
@@ -354,6 +428,7 @@ mod tests {
         assert_eq!(
             shadow
                 .decide(&exchange(other, 200, 500), &usage(0, 0))
+                .await
                 .cache_warmth
                 .as_deref(),
             Some("cold")
@@ -363,8 +438,8 @@ mod tests {
     /// Codex states the turn id and continuations inherit it, which is what
     /// makes "how many calls did this decision govern" a group-by rather than
     /// an inference.
-    #[test]
-    fn a_codex_turn_id_is_carried_onto_the_record() {
+    #[tokio::test]
+    async fn a_codex_turn_id_is_carried_onto_the_record() {
         let metadata = r#"{"turn_id":"01a0920e-786f","thread_source":"user"}"#;
         let mut headers = http::HeaderMap::new();
         headers.insert("x-codex-turn-metadata", metadata.parse().unwrap());
@@ -377,7 +452,9 @@ mod tests {
             r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}]}"#,
         );
 
-        let got = RoutingShadow::new().decide(&exchange(flight, 200, 500), &usage(0, 12_000));
+        let got = shadow()
+            .decide(&exchange(flight, 200, 500), &usage(0, 12_000))
+            .await;
         assert_eq!(got.turn_kind.as_deref(), Some("user"));
         assert_eq!(got.turn_id.as_deref(), Some("01a0920e-786f"));
     }

@@ -140,6 +140,13 @@ impl Anchors {
     pub fn digests(&self) -> &[u64] {
         &self.probe
     }
+
+    /// The prefixes this request will leave behind, each with the lifetime the
+    /// provider gave it. For a [`PrefixTable`] that has to write them somewhere
+    /// this module cannot reach into.
+    pub fn stores(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.store.iter().map(|a| (a.digest, a.ttl_ms))
+    }
 }
 
 /// What the table knows about this request's prefix.
@@ -239,6 +246,15 @@ impl CacheScope {
     /// customer into one cache.
     pub const SELF_HOSTED: &'static str = "self-hosted";
 
+    /// The scope as it appears in an out-of-process key.
+    ///
+    /// Lower-case hex of all 128 bits. A key has to be a string for Redis and
+    /// this is the whole of the digest, so two scopes collide in the key space
+    /// exactly when they collide as values and not a bit sooner.
+    pub fn to_hex(self) -> String {
+        format!("{:032x}", self.0)
+    }
+
     pub fn new(tenant: &str, provider_id: &str, upstream_model: &str) -> Self {
         let mut hasher = Sha256::new();
         // Length-prefixed, so a tenant named `a` with provider `bc` cannot
@@ -255,6 +271,64 @@ impl CacheScope {
     }
 }
 
+/// Where the prefix table lives.
+///
+/// Two implementations, and the choice is a deployment property rather than a
+/// behavioural one: [`LocalTable`] holds entries in this process, and a Redis
+/// one holds them where every pod can see them. The answers must not differ,
+/// which is the reason this is a trait rather than two call sites — a probe
+/// that means something different depending on which backend answered would
+/// make every measurement taken against one of them unusable against the other.
+///
+/// **Why it has to move out of process at all.** PLAN.md reasoned that a
+/// session landing on a pod that did not serve its previous turn "reads cold: a
+/// systematic undercount, in the safe direction". That is true in shadow and
+/// false the moment routing is live, because *cold means switching is free* —
+/// the algorithm applies the target tier and unlocks cross-family options. A
+/// false cold then buys a full prefix rebuild the router priced at zero, which
+/// is the expensive direction and the error class this table exists to have
+/// none of. At N pods with no shared state, warmth is right about 1/N of the
+/// time.
+///
+/// `&self` rather than `&mut self`: a Redis handle is shared and a local one
+/// takes a lock. The methods are `async` because one of the two does I/O, and a
+/// blocking call on the writer task would stall every row behind it.
+///
+/// Both return a `Result`, which for the local table is always `Ok`. That is
+/// not ceremony: "the store did not answer" is a third state, and a caller that
+/// cannot tell it from `Cold` has to guess — where `Cold` is the answer that
+/// says *moving is free*. §8 of the routing design turns an unavailable probe
+/// into a hold on the incumbent under `warmth_unavailable`, which it can only
+/// do if this signature leaves room to say so.
+#[async_trait::async_trait]
+pub trait PrefixTable: Send + Sync {
+    /// Look for a live prefix, as of `now_ms`.
+    async fn probe(
+        &self,
+        scope: CacheScope,
+        anchors: &Anchors,
+        now_ms: u64,
+    ) -> Result<Warmth, TableError>;
+
+    /// Record what the provider reported holding, as of `now_ms`.
+    ///
+    /// `now_ms` is `message_start`, not the request's arrival — see
+    /// [`ShadowTable::observe`], which is where that distinction is argued and
+    /// where getting it wrong cost thirteen false warms.
+    async fn observe(
+        &self,
+        scope: CacheScope,
+        anchors: &Anchors,
+        live_tokens: u64,
+        now_ms: u64,
+    ) -> Result<(), TableError>;
+}
+
+/// The store did not answer. Never "the prefix is cold".
+#[derive(Debug, thiserror::Error)]
+#[error("the prefix table is unavailable: {0}")]
+pub struct TableError(pub String);
+
 /// A shadow copy of the prefixes we have seen a provider build.
 ///
 /// Entries are tiny and expire on the provider's own clock, so this is bounded
@@ -262,6 +336,10 @@ impl CacheScope {
 /// `capacity` is a backstop against a pathological client, not a working
 /// limit: expired entries are swept before anything is evicted, and on
 /// captured traffic the sweep alone has always been enough.
+///
+/// This is the data structure. [`LocalTable`] is the [`PrefixTable`] around it;
+/// the two are separate because the replay harness wants the `&mut` structure
+/// with no lock and no async, and the gateway wants the shared one.
 pub struct ShadowTable {
     entries: HashMap<(CacheScope, u64), Entry>,
     capacity: usize,
@@ -382,6 +460,66 @@ impl ShadowTable {
         self.entries.is_empty()
     }
 }
+
+/// The in-process [`PrefixTable`]: one pod's own view.
+///
+/// Correct for a single gateway and for every test, and wrong for a replica set
+/// in exactly the way the trait's doc comment describes. Kept rather than
+/// replaced because it is what local development and the replay harness run on,
+/// and because it is the thing a Redis outage is measured against.
+pub struct LocalTable {
+    inner: std::sync::Mutex<ShadowTable>,
+}
+
+impl LocalTable {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(ShadowTable::new(capacity)),
+        }
+    }
+
+    /// A poisoned lock means another thread panicked mid-update. The table is
+    /// a cache of observations, not a ledger: the worst an inconsistent entry
+    /// can do is misprice one switch, where refusing to answer at all would
+    /// take down the writer. Recover and carry on.
+    fn lock(&self) -> std::sync::MutexGuard<'_, ShadowTable> {
+        self.inner.lock().unwrap_or_else(|held| held.into_inner())
+    }
+}
+
+impl Default for LocalTable {
+    fn default() -> Self {
+        Self::new(DEFAULT_CAPACITY)
+    }
+}
+
+#[async_trait::async_trait]
+impl PrefixTable for LocalTable {
+    async fn probe(
+        &self,
+        scope: CacheScope,
+        anchors: &Anchors,
+        now_ms: u64,
+    ) -> Result<Warmth, TableError> {
+        Ok(self.lock().probe(scope, anchors, now_ms))
+    }
+
+    async fn observe(
+        &self,
+        scope: CacheScope,
+        anchors: &Anchors,
+        live_tokens: u64,
+        now_ms: u64,
+    ) -> Result<(), TableError> {
+        self.lock().observe(scope, anchors, live_tokens, now_ms);
+        Ok(())
+    }
+}
+
+/// Entries kept before expired ones are swept. Generous: an entry is a few
+/// tens of bytes and expires on the provider's own clock, so this is a backstop
+/// against a pathological client rather than a working limit.
+pub const DEFAULT_CAPACITY: usize = 100_000;
 
 /// Read a request's cache anchors.
 pub fn anchors(body: &[u8], wire: Wire) -> Anchors {

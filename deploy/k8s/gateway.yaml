@@ -278,6 +278,15 @@ spec:
                   optional: true
             - name: BLOB_S3_PREFIX
               value: blobs
+            # The cache prefix table, shared across pods. Set means the gateway
+            # refuses to start if it cannot reach Redis -- deliberate, because
+            # the alternative failure is silent: every pod would answer from its
+            # own table and warmth would be right about 1/N of the time, showing
+            # up only as a savings figure quietly worse than the measured one.
+            # Unset falls back to a per-pod table, which is what local
+            # development runs on. See `open_prefix_table` in the gateway.
+            - name: REDIS_URL
+              value: redis://redis.tuneloop.svc.cluster.local:6379
             - name: ROUTER_SPOOL_DIR
               value: /data/spool
           volumeMounts:
