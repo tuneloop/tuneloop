@@ -79,6 +79,19 @@ pub struct InFlight {
     /// because nothing matched are the same model and completely different
     /// facts about whether the router works.
     pub route_reason: Option<&'static str>,
+    /// What the pin table said when the **request path** asked, and `None` when
+    /// it never asked — a named request, or a routed one that takes a decision
+    /// of its own and has nothing to hold against until R5.
+    ///
+    /// This exists so that `pin_hit` and `pin_model` can mean what they say. In
+    /// R1 both came from `shadow`, which reads the pin from the capture task —
+    /// after the fact, and asking about arrival. That is a fair counterfactual
+    /// for named traffic and a **lie** for routed traffic: the writer drains
+    /// later, so it can see a write the request path missed, and the column
+    /// would report a decision as found that the client was never served on.
+    /// Systematically generous, and in exactly the place the number is used to
+    /// judge the router.
+    pub pin_read: Option<tuneloop_core::routing::PinLookup>,
     pub upstream_url: String,
     pub stream: bool,
     /// Which wire shape arrived. Decides how the request body is measured and
@@ -182,6 +195,7 @@ impl InFlight {
             route_tier: None,
             route_model: None,
             route_reason: None,
+            pin_read: None,
             upstream_url: String::new(),
             stream: false,
             wire: Wire::AnthropicMessages,

@@ -694,9 +694,11 @@ mod tests {
             .check_models(&registry)
             .expect("the shipped config must pass the check the gateway runs at boot");
 
-        let route = routing
-            .route(&routing.model_id)
-            .expect("the configured id must route");
+        assert!(
+            routing.routes(&routing.model_id),
+            "the configured id must route"
+        );
+        let route = routing.resolve(crate::routing::Basis::Own);
         assert_eq!(route.tier, routing.default_tier);
         registry
             .resolve(&route.model, Wire::AnthropicMessages)

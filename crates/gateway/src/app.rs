@@ -10,9 +10,12 @@ use axum::Router;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
+use tuneloop_core::cache::CacheScope;
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
-use tuneloop_core::routing::Routing;
+use tuneloop_core::pin::{PinKey, PinTable};
+use tuneloop_core::routing::{Basis, PinLookup, Route, RouteReason, Routing};
+use tuneloop_core::turn::Turn;
 use tuneloop_core::{peek, Registry, Resolved};
 
 use crate::auth::{ApiKey, KeySet, GATEWAY_KEY_HEADER};
@@ -33,6 +36,11 @@ pub struct AppState {
     /// `routing:` section, where every request is served the model it names and
     /// nothing below ever branches.
     pub routing: Option<Arc<Routing>>,
+    /// What each lineage is already running on. Shared with the capture task,
+    /// which writes and refreshes what this reads: R3 splits the two halves
+    /// across the seam, so that the read happens where it is acted on and the
+    /// write happens where §8 requires it — after a dispatch that succeeded.
+    pub pins: Arc<dyn PinTable>,
     pub client: TransportClient,
     pub keys: KeySet,
     /// The recorder. `None` disables capture entirely.
@@ -133,8 +141,16 @@ async fn messages(
 /// When the resolved provider is Bedrock, this hits the separate CountTokens
 /// API (`/model/{id}/count-tokens`) rather than InvokeModel — the two are
 /// different endpoints with different body and response shapes. When the
-/// provider is not Bedrock it falls through to the existing `proxy` path,
-/// which forwards verbatim to the upstream's own `count_tokens` endpoint.
+/// provider is not Bedrock it relays verbatim to the upstream's own
+/// `count_tokens` endpoint.
+///
+/// It calls [`relay`] rather than going back through [`proxy`], and that is a
+/// correctness point rather than a tidiness one. `proxy` is a prologue and a
+/// `relay`, and the prologue's job is to take a routing decision — so routing
+/// through it would read the pin a second time on the endpoint Claude Code
+/// calls most, and would then hand the body to `route_auto`, which would read
+/// the whole conversation as a fresh developer ask. Both are avoided by
+/// deciding once, here, where the rule is stated.
 async fn count_tokens(
     State(state): State<AppState>,
     key: ApiKey,
@@ -159,35 +175,50 @@ async fn count_tokens(
     // `tuneloop-auto` against the registry, find nothing, and 404 -- and the
     // client degrades quietly when this endpoint stops answering.
     //
-    // §5 says `count_tokens` inherits and never decides, so the decision taken
-    // here is R2's placeholder: once the pin is read on the request path (R3),
-    // this reads it rather than routing afresh.
-    let route = state.routing.as_deref().and_then(|r| r.route(&model));
+    // **It inherits, always, and never reads the turn** (§5). The body carries
+    // the whole conversation and would read as a fresh developer ask, so a
+    // router that treated it as one would decide from a request nobody is going
+    // to be answered from -- and Claude Code sends several per turn. Counting
+    // tokens against the model that is actually going to serve is also the only
+    // answer that is *correct*: the client sizes its context from this number
+    // and decides when to compact on it.
+    //
+    // Which is why this is not a parse the endpoint can skip its way around: it
+    // needs no turn read, but it does need the pin.
+    let mut in_flight = InFlight::begin(&key.prefix, Method::POST.as_str(), uri.path(), &headers);
+    in_flight.wire = Wire::AnthropicMessages;
+    in_flight.model_requested = Some(model.clone());
+
+    let route = match state.routing.as_deref() {
+        Some(routing) if routing.routes(&model) => Some(routing.resolve(Basis::Inherited(
+            read_pin(&*state.pins, &mut in_flight).await,
+        ))),
+        _ => None,
+    };
     let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
 
     let resolved = match state.registry.resolve(serving, Wire::AnthropicMessages) {
         Ok(resolved) => resolved,
         Err(error) => return not_found(&error.to_string()),
     };
+    in_flight.record_route(route);
 
     if resolved.transport != Transport::Bedrock {
-        return proxy(
-            state,
-            key,
+        return relay(
+            &state,
+            &resolved,
+            in_flight,
+            key.client_credential_available,
             Method::POST,
             &uri,
             headers,
             body,
-            Wire::AnthropicMessages,
             timings,
         )
         .await;
     }
 
-    bedrock_count_tokens(
-        state, key, resolved, model, route, uri, headers, body, timings,
-    )
-    .await
+    bedrock_count_tokens(state, key, resolved, in_flight, headers, body, timings).await
 }
 
 /// Proxy a count_tokens call through to Bedrock's CountTokens API.
@@ -206,35 +237,20 @@ async fn bedrock_count_tokens(
     state: AppState,
     key: ApiKey,
     resolved: Resolved,
-    // Already parsed and validated by `count_tokens`; re-scanning a 150KB
-    // body to learn it again is work for nothing.
-    model: String,
-    // What the routing decided, when the client sent the routed id. Recorded
-    // here rather than re-derived, so the row says which model answered and
-    // the pin written from it names a model that exists.
-    route: Option<tuneloop_core::routing::Route>,
-    inbound_uri: http::Uri,
+    // Built by `count_tokens`, which has already identified the request and
+    // taken the routing decision. Rebuilding it here would re-derive the
+    // lineage and, worse, lose the pin read that decision was made from -- the
+    // record would then say the router was never consulted.
+    mut in_flight: InFlight,
     inbound_headers: HeaderMap,
     body: Bytes,
     mut timings: Timings,
 ) -> Response {
-    let mut in_flight = InFlight::begin(
-        &key.prefix,
-        http::Method::POST.as_str(),
-        inbound_uri.path(),
-        &inbound_headers,
-    );
-    in_flight.wire = Wire::AnthropicMessages;
     in_flight.transport = resolved.transport.to_string();
     in_flight.provider_id = resolved.provider_id.clone();
     in_flight.upstream_wire = resolved.price_list.clone();
     in_flight.subscription = resolved.billing == Billing::Subscription;
     in_flight.model_upstream = resolved.upstream_model.clone();
-
-    // What the client sent, which for a routed request is the routed id and not
-    // the model that answered. See `InFlight::record_route`.
-    in_flight.model_requested = Some(model);
-    in_flight.record_route(route);
 
     // Transform the body: strip model/stream, inject anthropic_version, wrap
     // in the CountTokens envelope.
@@ -568,17 +584,50 @@ async fn proxy(
     // one here, and everything downstream -- resolution, the credential plan,
     // the body rewrite, pricing -- sees only the model that will serve.
     //
-    // Named traffic takes no branch at all: `route` returns `None` for every id
-    // that is not the configured one, which is the verbatim guarantee stated as
-    // a return type.
-    let route = state.routing.as_deref().and_then(|r| r.route(&model));
+    // Named traffic takes no branch at all: `routes` is false for every id that
+    // is not the configured one, which is the verbatim guarantee stated as a
+    // return type. Nothing below runs -- no parse, no pin read, no decision.
+    let mut route = match state.routing.as_deref() {
+        Some(routing) if routing.routes(&model) => {
+            Some(route_auto(routing, &*state.pins, &mut in_flight, wire, &headers, &body).await)
+        }
+        _ => None,
+    };
     let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
-    in_flight.record_route(route.clone());
+    let mut resolution = state.registry.resolve(serving, protocol);
 
-    let resolved = match state.registry.resolve(serving, protocol) {
+    // A **tier** model that does not resolve is impossible: `check_models`
+    // proves every one of them against this registry before the process
+    // listens. An **inherited** one is not, and it is the only model id in the
+    // system that startup cannot vouch for -- a pin holds whatever a client
+    // once asked for, and a config edit can retire that model underneath a
+    // conversation already running on it. So this one case falls back to the
+    // default tier rather than 404ing a developer mid-turn, and records which
+    // happened (§8, `target_unresolvable`).
+    if let (Err(error), Some(held)) = (&resolution, route.as_mut()) {
+        if held.reason == RouteReason::Inherited {
+            if let Some(routing) = state.routing.as_deref() {
+                tracing::warn!(
+                    pinned = %held.model,
+                    %error,
+                    "the model this lineage was running on no longer resolves; \
+                     falling back to the default tier"
+                );
+                *held = Route {
+                    reason: RouteReason::TargetUnresolvable,
+                    ..routing.resolve(Basis::Own)
+                };
+                resolution = state.registry.resolve(&held.model, protocol);
+            }
+        }
+    }
+
+    let resolved = match resolution {
         Ok(resolved) => resolved,
         Err(error) => return not_found(&error.to_string()),
     };
+
+    in_flight.record_route(route);
 
     relay(
         &state,
@@ -592,6 +641,80 @@ async fn proxy(
         timings,
     )
     .await
+}
+
+/// What a `tuneloop-auto` request is served on — §5's branch table, executed.
+///
+/// **This is where §4's split has its cost.** Telling a turn seam from a
+/// continuation needs `turn::read_of`, which needs the parsed body, so the
+/// parse that named traffic never pays for lands on 100% of `auto` traffic
+/// rather than the ~3.5% that carries a decision. That is accepted and measured
+/// rather than argued about: `scripts/latency-check.py` sends the same
+/// 150KB-class body twice, once naming a model and once naming the routed id,
+/// and reports both `dispatch_ms` figures. A tail scanner -- walking back from
+/// the end of `messages` the way `peek.rs` walks forward -- is the optimization
+/// if that measurement ever demands one, and not before.
+///
+/// The pin is read **only where it is going to be used**, which is the
+/// inheriting half. A seam has nothing to hold its decision against until R5
+/// brings the expected-value arithmetic, and reading a value nothing consults
+/// would put a Redis round trip on the one request in the turn a developer is
+/// watching for its first token.
+async fn route_auto(
+    routing: &Routing,
+    pins: &dyn PinTable,
+    in_flight: &mut InFlight,
+    wire: Wire,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Route {
+    let turn = match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(value) => {
+            tuneloop_core::turn::read_of(
+                wire,
+                |name| headers.get(name).and_then(|value| value.to_str().ok()),
+                &value,
+            )
+            .turn
+        }
+        // Not the same as a continuation, and the distinction is the whole
+        // reason `Turn::Indeterminate` exists: a continuation is a positive
+        // finding about a request we understood.
+        Err(_) => Turn::Indeterminate,
+    };
+
+    if !turn.inherits() {
+        return routing.resolve(Basis::Own);
+    }
+    let pin = read_pin(pins, in_flight).await;
+    routing.resolve(match turn {
+        Turn::Indeterminate => Basis::Indeterminate(pin),
+        _ => Basis::Inherited(pin),
+    })
+}
+
+/// Ask the pin table what this lineage is running on, and record the answer.
+///
+/// The recording is not incidental. `pin_hit` and `pin_model` are how the
+/// router is judged, and they have to be what the request path *found* -- not
+/// what the capture task finds later, asking about the same instant from the
+/// other side of a queue. See [`InFlight::pin_read`].
+async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> PinLookup {
+    let key = PinKey::new(CacheScope::SELF_HOSTED, &in_flight.lineage);
+    let lookup = match pins.read(&key, in_flight.received_at_ms).await {
+        Ok(Some(pin)) => PinLookup::Found(pin.model),
+        Ok(None) => PinLookup::Missing,
+        Err(error) => {
+            // Degraded, not failed. A Redis blip must not take a developer's
+            // session with it, and §8 is explicit that this must not be read as
+            // a miss: a miss is an instruction to take the default tier, and
+            // obeying it here would move every in-flight conversation at once.
+            tracing::warn!(%error, "pin table unavailable on read; serving the default tier");
+            PinLookup::Unavailable
+        }
+    };
+    in_flight.pin_read = Some(lookup.clone());
+    lookup
 }
 
 /// Decide how the upstream request gets its credential, or refuse to send it.
@@ -1318,6 +1441,178 @@ mod tests {
     fn a_response_that_is_not_json_is_refused() {
         assert!(normalize_count_tokens(b"not json").is_none());
         assert!(normalize_count_tokens(b"").is_none());
+    }
+
+    // --- §5's branch table, on the request path -----------------------------
+    //
+    // Every test below turns on the pinned model being *different* from the
+    // default tier. With one tier in play inheriting and deciding land on the
+    // same model, and a router that had the table exactly backwards would pass
+    // every assertion — which is also why R3 changes nothing observable on the
+    // shipped config, where `default_tier` is t3 and every decision is Opus.
+
+    fn branch_tiers() -> Routing {
+        let tier = |id: &str, model: &str| tuneloop_core::routing::Tier {
+            id: id.to_string(),
+            options: vec![tuneloop_core::routing::TierOption {
+                model: model.to_string(),
+                effort: None,
+            }],
+        };
+        Routing {
+            model_id: "tuneloop-auto".to_string(),
+            default_tier: "t3".to_string(),
+            horizon_calls: 3,
+            tiers: vec![tier("t1", "claude-haiku-4-5"), tier("t3", "claude-opus-5")],
+            rules: Vec::new(),
+        }
+    }
+
+    /// A lineage already running on the cheap tier, so anything that decides
+    /// afresh visibly moves to `claude-opus-5`.
+    async fn held_on_haiku() -> (tuneloop_core::pin::LocalPins, HeaderMap) {
+        let session = {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-claude-code-session-id", "sess-a".parse().unwrap());
+            headers
+        };
+        let pins = tuneloop_core::pin::LocalPins::new();
+        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &session);
+        pins.write(
+            &PinKey::new(CacheScope::SELF_HOSTED, &flight.lineage),
+            &tuneloop_core::pin::Pin {
+                model: "claude-haiku-4-5".to_string(),
+                task_type: None,
+            },
+            5 * 60 * 1000,
+            flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+        (pins, session)
+    }
+
+    async fn routed(body: &str, headers: &HeaderMap) -> (Route, Option<PinLookup>) {
+        let routing = branch_tiers();
+        let (pins, _) = held_on_haiku().await;
+        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", headers);
+        let route = route_auto(
+            &routing,
+            &pins,
+            &mut flight,
+            Wire::AnthropicMessages,
+            headers,
+            &Bytes::from(body.to_string()),
+        )
+        .await;
+        (route, flight.pin_read)
+    }
+
+    fn ask(text: &str) -> String {
+        format!(
+            r#"{{"model":"tuneloop-auto",
+                "messages":[{{"role":"user","content":[{{"type":"text","text":"{text}"}}]}}]}}"#
+        )
+    }
+
+    /// A developer's ask is the one decision point, so it takes the default
+    /// tier rather than whatever the lineage happened to be running on.
+    #[tokio::test]
+    async fn a_developers_ask_decides_rather_than_inheriting() {
+        let (_, session) = held_on_haiku().await;
+        let (route, pin) = routed(&ask("add a retry"), &session).await;
+        assert_eq!(route.model, "claude-opus-5");
+        assert_eq!(route.reason, RouteReason::DefaultTier);
+        assert_eq!(
+            pin, None,
+            "a seam has nothing to hold its decision against until R5, so it \
+             must not spend a Redis round trip on the request a developer is \
+             watching for its first token"
+        );
+    }
+
+    /// Mid-turn. Switching here breaks the turn and throws away its cache, so
+    /// the pin wins over the default tier.
+    #[tokio::test]
+    async fn a_continuation_serves_on_the_decision_the_turn_was_given() {
+        let (_, session) = held_on_haiku().await;
+        let tool_result = r#"{"model":"tuneloop-auto","messages":[
+             {"role":"user","content":[{"type":"text","text":"go"}]},
+             {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"bash","input":{}}]},
+             {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
+        let (route, pin) = routed(tool_result, &session).await;
+        assert_eq!(route.model, "claude-haiku-4-5");
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.reason, RouteReason::Inherited);
+        assert_eq!(pin, Some(PinLookup::Found("claude-haiku-4-5".to_string())));
+    }
+
+    /// **The R3 case, and the expensive one to get wrong.**
+    ///
+    /// A suggestion call reads a median 57k tokens off the main thread's
+    /// prefix. Both reference gateways send housekeeping to the cheapest tier
+    /// unconditionally; doing that here forks a second copy of the conversation
+    /// and pays to build it, once per user turn, which surfaces as "auto is
+    /// more expensive than Opus" and is very hard to attribute.
+    #[tokio::test]
+    async fn a_suggestion_call_rides_the_developers_model_rather_than_choosing_one() {
+        let (_, session) = held_on_haiku().await;
+        let (route, _) = routed(
+            &ask("[SUGGESTION MODE: Suggest what the user might naturally type next.]"),
+            &session,
+        )
+        .await;
+        assert_eq!(
+            route.model, "claude-haiku-4-5",
+            "it shares the developer's prefix, so it must share the developer's model"
+        );
+        assert_eq!(route.reason, RouteReason::Inherited);
+    }
+
+    /// The other half of the same split. The security monitor reads a 125KB
+    /// system prompt of its own, identical every time, so one cache build on a
+    /// cheap tier pays for hundreds of calls — and it must *not* ride the
+    /// developer's decision.
+    #[tokio::test]
+    async fn a_security_monitor_takes_a_decision_of_its_own() {
+        let (_, session) = held_on_haiku().await;
+        let monitor = r#"{"model":"tuneloop-auto","max_tokens":8192,
+            "system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents.\n"}],
+            "messages":[{"role":"user","content":"<transcript></transcript>"}]}"#;
+        let (route, _) = routed(monitor, &session).await;
+        assert_eq!(route.model, "claude-opus-5");
+        assert_eq!(
+            route.reason,
+            RouteReason::DefaultTier,
+            "it reads a prefix of its own, so it routes by rules -- of which \
+             there are none until R5"
+        );
+    }
+
+    /// An unreadable body inherits rather than guessing, and says which it was.
+    /// Sending it to the default mid-tool-loop would be a model switch inside a
+    /// turn, which is worse than a guess.
+    #[tokio::test]
+    async fn a_body_we_cannot_read_holds_the_turn_together_and_records_why() {
+        let (_, session) = held_on_haiku().await;
+        let (route, _) = routed("{ not json", &session).await;
+        assert_eq!(route.model, "claude-haiku-4-5");
+        assert_eq!(route.reason, RouteReason::Indeterminate);
+    }
+
+    /// A lineage with nothing decided falls to the default tier, and the reason
+    /// separates it from the Redis-unreachable case that serves the same model.
+    #[tokio::test]
+    async fn a_continuation_on_an_unknown_lineage_falls_to_the_default() {
+        let (route, pin) = routed(
+            r#"{"model":"tuneloop-auto","messages":[
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#,
+            &HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(route.model, "claude-opus-5");
+        assert_eq!(route.reason, RouteReason::PinMissed);
+        assert_eq!(pin, Some(PinLookup::Missing));
     }
 
     #[test]
