@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Replay captured traffic through the routing building blocks.
 
-The two questions this answers -- what fraction of requests carry a routing
-decision, and whether the cache shadow table's warm/cold answer matches the
-provider's -- cannot be answered by a fixture. Both depend on what a real
+The three questions this answers -- what fraction of requests carry a routing
+decision, whether the cache shadow table's warm/cold answer matches the
+provider's, and whether the pin at turn N names the model that actually served
+turn N+1 -- cannot be answered by a fixture. Both depend on what a real
 harness actually sends, and both have already been wrong in a way only a
 replay caught: the plan's security-monitor signal (`max_tokens: 64` and a
 125KB system prompt) missed four captured monitor calls that arrived with
@@ -92,7 +93,8 @@ def main():
     rows = query(f"""
         select path, provider_id, model_upstream, (record->>'received_at_ms')::bigint,
                cache_read_tokens, cache_creation_tokens, request_blob,
-               coalesce(record->'request_headers', '{{}}'::jsonb)::text
+               coalesce(record->'request_headers', '{{}}'::jsonb)::text,
+               coalesce(ttft_ms, 0)
         from requests
         where {' and '.join(where)}
         order by received_at
@@ -100,7 +102,8 @@ def main():
     """)
 
     lines, missing = [], 0
-    for path, provider_id, upstream_model, at_ms, read, creation, ref, headers in rows:
+    for (path, provider_id, upstream_model, at_ms, read, creation, ref, headers,
+         ttft) in rows:
         wire = WIRE_BY_PATH.get(path)
         if wire is None:
             continue
@@ -115,6 +118,10 @@ def main():
             "at_ms": int(at_ms),
             "cache_read": int(read),
             "cache_creation": int(creation),
+            # Arrival to `message_start`. The pin is stamped from there, so it
+            # expires with the prefix it protects rather than from arrival --
+            # the clock correction R0 made to the cache table.
+            "ttft_ms": int(ttft),
             "headers": json.loads(headers),
             "body": body.decode("utf-8", "replace"),
         }))

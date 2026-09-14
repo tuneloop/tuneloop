@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Read the four shadow columns migration 006 fills.
+"""Read the shadow columns migrations 006 and 009 fill.
 
 `scripts/routing-replay.py` replays the routing blocks over captured traffic to
 correct them. This is the other half: what the deployed blocks actually recorded
 while serving, which is the only place cluster traffic differs from a replay --
 new models, concurrent subagents, other people's sessions.
 
-Four questions, in the order PLAN.md §9 "Where this stands" asks them:
+Five questions, in the order PLAN.md §9 "Where this stands" asks them:
 
     mix        the distribution of turn kinds, and the drift alarm -- several
                harness classes match on strings the client owns, so a client
@@ -17,6 +17,10 @@ Four questions, in the order PLAN.md §9 "Where this stands" asks them:
                cache warm prices staying as cheap and switching as costly on
                exactly the turns where switching was free, and it is the one
                class of error the table exists to have none of.
+    pin        whether a decision was already in hand for this lineage, and
+               whether it named the model that actually served. The live half
+               of R1's exit criterion -- the replay's half is
+               `scripts/routing-replay.py`.
     horizon    API calls governed per decision. §3 prices a rebuild over this
                and says to observe it rather than guess it.
     error      the predicted prefix size against what actually landed. Its tail
@@ -193,19 +197,59 @@ def false_warms(q, since):
     print("  prefix while CacheScope::SELF_HOSTED is a constant.")
 
 
+def pins(q, since):
+    """What migration 009 records: was a decision already in hand?
+
+    Three states and not two, which is the whole reason the column is nullable.
+    A MISS routes to the default tier; an UNAVAILABLE table must hold instead,
+    because doing the former on a Redis blip would move every in-flight
+    conversation at once. Collapsing them would hide exactly that.
+    """
+    print("\n== the pin: was a decision already in hand? ==\n")
+    rows = q(f"""
+        select case when pin_hit is null then 'unavailable'
+                    when pin_hit then 'hit' else 'miss' end,
+               count(*),
+               round(100.0 * count(*) / sum(count(*)) over (), 1)
+        from requests
+        where received_at >= '{since}' and turn_kind is not null
+        group by 1 order by 2 desc
+    """)
+    table(["PIN", "N", "PCT"], rows, ["<", ">", ">"])
+    print("\n  A miss on a turn that does not pin is a lineage whose opening")
+    print("  was never captured, or a decision that expired with the prefix it")
+    print("  protected. An UNAVAILABLE is Redis, and must never read as a miss.")
+
+    print("\n  does the pin name what actually served?\n")
+    rows = q(f"""
+        select case when pin_model = model_requested then 'agrees'
+                    else 'differs' end,
+               count(*),
+               round(100.0 * count(*) / sum(count(*)) over (), 1)
+        from requests
+        where received_at >= '{since}' and pin_model is not null
+          and model_requested is not null
+        group by 1 order by 2 desc
+    """)
+    table(["PIN vs SERVED", "N", "PCT"], rows, ["<", ">", ">"])
+    print("\n  Named traffic has a ground truth, so this is the live half of")
+    print("  R1's exit criterion. DIFFERS is the client changing model between")
+    print("  turns -- legitimate -- unless it outruns how often that happens.")
+
+
 def horizon(q, since):
     print("\n== horizon: API calls governed per decision ==\n")
     rows = q(f"""
         with marked as (
-          select session_id, received_at,
-                 sum(case when turn_kind = 'user' then 1 else 0 end)
-                   over (partition by session_id order by received_at
-                         rows unbounded preceding) as decision_no
+          select session_id, agent_id, received_at,
+                 sum(case when turn_kind in ('user', 'subagent') then 1 else 0 end)
+                   over (partition by session_id, coalesce(agent_id, '-')
+                         order by received_at rows unbounded preceding) as decision_no
           from requests
           where received_at >= '{since}' and turn_kind is not null and {NOT_A_DECISION}
         ), spans as (
-          select session_id, decision_no, count(*) as n
-          from marked where decision_no > 0 group by 1, 2
+          select session_id, agent_id, decision_no, count(*) as n
+          from marked where decision_no > 0 group by 1, 2, 3
         )
         select count(*),
                round(percentile_cont(0.5) within group (order by n)),
@@ -217,6 +261,12 @@ def horizon(q, since):
     table(["DECISIONS", "MEDIAN", "MEAN", "P90", "MAX"], rows, [">"] * 5)
     print("\n  Corpus: median 6, mean 16.2, p90 58, max 63. A rebuild amortises")
     print("  over this, so a shorter horizon makes fewer switches EV-positive.")
+    print("\n  Partitioned by LINEAGE, not session, and marking `subagent` as a")
+    print("  decision alongside `user` -- both follow R1's `pins()`. Keyed on")
+    print("  session alone, a subagent's calls landed inside its parent's span")
+    print("  and inflated the one number the EV arithmetic multiplies by.")
+    print("  Rows written before R1 have a null agent_id on every Codex")
+    print("  request, so a window spanning that change mixes two meanings.")
 
 
 def error(q, since):
@@ -258,6 +308,7 @@ def main():
     warmth(q, args.since)
     if args.false_warms:
         false_warms(q, args.since)
+    pins(q, args.since)
     horizon(q, args.since)
     error(q, args.since)
     print()

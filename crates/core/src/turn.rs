@@ -66,14 +66,82 @@ impl Turn {
         matches!(self, Turn::User | Turn::Harness(_) | Turn::Subagent)
     }
 
-    /// Whether the decision taken here becomes the session's model until the
-    /// next developer ask.
+    /// Whether the decision taken here is stored against this request's own
+    /// lineage, and so governs the calls that follow it.
     ///
-    /// Only a developer's own turn pins. A harness prompt routes and is
-    /// forgotten; a subagent runs on a lineage of its own and must not drag
-    /// the main thread with it.
+    /// > **A request pins iff its routing decision is stored under its own pin
+    /// > key.**
+    ///
+    /// That is the whole rule, and it is worth stating in those terms because
+    /// the obvious paraphrase — "only the developer's own turn pins" — is what
+    /// this used to say, and it was wrong in a way that cost real money.
+    ///
+    /// Pinning is a subset of [`Turn::decides`]: nothing pins without deciding.
+    /// The only legitimate exclusion is a **harness prompt**, and it is excluded
+    /// for a reason about keys rather than about importance. A
+    /// `NextPromptSuggestion` provably rides the main thread's prefix
+    /// ([`HarnessPrompt::has_own_lineage`] — 10/10 sharing the anchor), and
+    /// sharing a conversation's prefix means sharing its
+    /// `(session_id, agent_id)`. If it pinned, it would overwrite the
+    /// developer's decision with the cheapest tier once per turn.
+    ///
+    /// **A subagent pins.** The guard that used to exclude it —
+    /// *"a subagent runs on a lineage of its own and must not drag the main
+    /// thread with it"* — was written when the pin was implicitly
+    /// session-scoped and nothing had a key of its own, so overwriting the
+    /// parent's entry was the only failure available. Under
+    /// [`crate::lineage::Lineage`] a subagent writes its own entry and cannot
+    /// reach the parent's, which makes the guard redundant — and then harmful,
+    /// because `decides()` is true for `Subagent`: the pair said *take a
+    /// routing decision, apply it to this one API call, then discard it*, so
+    /// every continuation of that subagent found no pin and fell back to the
+    /// default tier. Coherent for a harness prompt, which genuinely is one
+    /// call. Not coherent for a lineage several calls long, and PLAN.md puts
+    /// subagents at 47% of captured bytes.
     pub fn pins(self) -> bool {
-        matches!(self, Turn::User)
+        matches!(self, Turn::User | Turn::Subagent)
+    }
+
+    /// Whether this request serves on whatever the turn was already decided
+    /// onto, rather than on a decision of its own.
+    ///
+    /// The third question of the routing branch table, and the one that does
+    /// *not* split on named-versus-harness. What it splits on is **whose cache
+    /// prefix this call reads.**
+    ///
+    /// A continuation is mid-turn. A `NextPromptSuggestion` rides the
+    /// developer's prefix — 10/10 sharing the anchor — so it inherits too, and
+    /// routing it anywhere else forks the conversation and pays to rebuild it.
+    /// An `Indeterminate` body inherits because we could not tell, and a switch
+    /// mid-tool-loop is worse than a guess.
+    ///
+    /// An own-lineage harness call does not inherit: it reads a prefix of its
+    /// own, so one rebuild on a cheap model buys every later call and the rules
+    /// send it there. That also makes it no evidence about whether the
+    /// developer's cache is still warm, which is why it must not refresh the
+    /// developer's pin — the security monitor fires on its own schedule and
+    /// would otherwise keep a dead conversation's decision alive.
+    ///
+    /// **This overlaps [`Turn::decides`], and the overlap is a real
+    /// disagreement rather than a wording problem.** `decides` answers the
+    /// older, looser question — is this a billable call the config has rules
+    /// for — and returns true for *every* harness prompt. The branch table says
+    /// a no-own-lineage harness call **inherits** instead, because routing it
+    /// anywhere but the developer's model forks a 57k-token prefix. So a
+    /// `NextPromptSuggestion` currently answers true to both.
+    ///
+    /// Where they disagree, this one is the behaviour. `decides` is used by
+    /// nothing but tests today; narrowing it to
+    /// `User | Subagent | Harness(own lineage)` belongs with the branch table
+    /// that acts on it, and is deliberately not done here — R1 records and
+    /// applies nothing, so changing it now would move a definition without
+    /// moving any behaviour with it.
+    pub fn inherits(self) -> bool {
+        match self {
+            Turn::Continuation | Turn::Indeterminate => true,
+            Turn::Harness(prompt) => !prompt.has_own_lineage(),
+            Turn::User | Turn::Subagent => false,
+        }
     }
 
     /// The name recorded on a capture.
@@ -907,8 +975,87 @@ mod tests {
         );
         assert!(got.turn.decides(), "a subagent turn is decided on its own");
         assert!(
-            !got.turn.pins(),
-            "but never for the thread the developer sees"
+            got.turn.pins(),
+            "and on its own key, so it governs its own continuations"
+        );
+    }
+
+    /// §5's branch table, whole, so a new variant has to answer all three
+    /// questions rather than inherit an accident.
+    ///
+    /// The row that is easy to get wrong is the harness split: both reference
+    /// gateways send all housekeeping to the cheapest tier, which is right for
+    /// the class that reads its own prefix and a cost *increase* for the class
+    /// that rides the developer's.
+    #[test]
+    fn deciding_and_inheriting_are_exclusive_and_split_the_harness() {
+        // Nothing that takes a decision of its own also inherits one -- with a
+        // single exception, pinned below because it is a live disagreement
+        // between `decides()` and the branch table rather than an oversight.
+        for turn in [
+            Turn::User,
+            Turn::Subagent,
+            Turn::Continuation,
+            Turn::Indeterminate,
+        ] {
+            assert!(
+                !(turn.decides() && turn.inherits()),
+                "{turn:?} both decides and inherits"
+            );
+        }
+        let suggestion = Turn::Harness(HarnessPrompt::NextPromptSuggestion);
+        assert!(
+            suggestion.decides() && suggestion.inherits(),
+            "the known overlap: `decides()` calls every harness prompt a routing \
+             decision, the branch table says this one inherits. `inherits()` is the \
+             behaviour; narrowing `decides()` belongs with the table that acts on it"
+        );
+
+        assert!(Turn::Continuation.inherits());
+        assert!(Turn::Indeterminate.inherits());
+        assert!(!Turn::User.inherits(), "a developer ask decides");
+        assert!(
+            !Turn::Subagent.inherits(),
+            "a spawn decides, on its own key"
+        );
+
+        // The split that costs money either way round.
+        assert!(
+            Turn::Harness(HarnessPrompt::NextPromptSuggestion).inherits(),
+            "it rides the developer's prefix; moving it forks the conversation"
+        );
+        assert!(
+            !Turn::Harness(HarnessPrompt::SecurityMonitor).inherits(),
+            "it reads its own prefix, so it routes by rules and is no evidence \
+             about the developer's cache"
+        );
+    }
+
+    /// The invariant, stated over the whole enum rather than case by case, so
+    /// that a new `Turn` variant has to answer it deliberately.
+    ///
+    /// A request pins iff its decision is stored under its own pin key. Harness
+    /// prompts are the one legitimate exclusion from `decides()`: they share the
+    /// developer's `(session_id, agent_id)`, so pinning would overwrite the
+    /// developer's choice with a title generator's.
+    #[test]
+    fn pinning_is_deciding_minus_the_turns_that_share_someone_elses_key() {
+        for turn in [
+            Turn::User,
+            Turn::Subagent,
+            Turn::Harness(HarnessPrompt::SecurityMonitor),
+            Turn::Harness(HarnessPrompt::NextPromptSuggestion),
+            Turn::Continuation,
+            Turn::Indeterminate,
+        ] {
+            if turn.pins() {
+                assert!(turn.decides(), "{turn:?} pins without deciding");
+            }
+        }
+        assert!(
+            Turn::Harness(HarnessPrompt::NextPromptSuggestion).decides()
+                && !Turn::Harness(HarnessPrompt::NextPromptSuggestion).pins(),
+            "the one exclusion: it decides, on the developer's key, so it must not pin"
         );
     }
 

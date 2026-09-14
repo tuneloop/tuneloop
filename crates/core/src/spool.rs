@@ -303,6 +303,8 @@ mod tests {
             turn_id: None,
             cache_warmth: None,
             cache_prefix_tokens: None,
+            pin_hit: None,
+            pin_model: None,
         }
     }
 

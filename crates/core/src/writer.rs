@@ -233,7 +233,11 @@ impl<B: BlobStore> Writer<B> {
         if body.is_empty() {
             return Ok(None);
         }
-        self.blobs.put(body).await.map(Some).map_err(WriterError::Blob)
+        self.blobs
+            .put(body)
+            .await
+            .map(Some)
+            .map_err(WriterError::Blob)
     }
 }
 
