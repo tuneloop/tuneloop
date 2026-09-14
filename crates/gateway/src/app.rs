@@ -280,6 +280,10 @@ async fn bedrock_count_tokens(
                         dispatch_ms: timings.dispatch_ms(),
                         upstream_ttft_ms: None,
                         classifier_ms: timings.classifier_ms(),
+                        // No first byte was ever measured here, same as
+                        // `ttft_ms` above: this path either failed or drained a
+                        // small JSON body whole.
+                        first_byte_at_ms: None,
                         client_aborted: false,
                     });
                 }
@@ -324,6 +328,10 @@ async fn bedrock_count_tokens(
                             dispatch_ms: timings.dispatch_ms(),
                             upstream_ttft_ms: None,
                             classifier_ms: timings.classifier_ms(),
+                            // No first byte was ever measured here, same as
+                            // `ttft_ms` above: this path either failed or
+                            // drained a small JSON body whole.
+                            first_byte_at_ms: None,
                             client_aborted: false,
                         });
                     }
@@ -348,6 +356,10 @@ async fn bedrock_count_tokens(
                         dispatch_ms: timings.dispatch_ms(),
                         upstream_ttft_ms: None,
                         classifier_ms: timings.classifier_ms(),
+                        // No first byte was ever measured here, same as
+                        // `ttft_ms` above: this path either failed or drained a
+                        // small JSON body whole.
+                        first_byte_at_ms: None,
                         client_aborted: false,
                     });
                 }
@@ -376,6 +388,10 @@ async fn bedrock_count_tokens(
                     dispatch_ms: timings.dispatch_ms(),
                     upstream_ttft_ms: None,
                     classifier_ms: timings.classifier_ms(),
+                    // No first byte was ever measured here, same as `ttft_ms`
+                    // above: this path either failed or drained a small JSON
+                    // body whole.
+                    first_byte_at_ms: None,
                     client_aborted: false,
                 });
             }
@@ -768,6 +784,10 @@ async fn relay(
                     dispatch_ms: timings.dispatch_ms(),
                     upstream_ttft_ms: None,
                     classifier_ms: timings.classifier_ms(),
+                    // No first byte was ever measured here, same as `ttft_ms`
+                    // above: this path either failed or drained a small JSON
+                    // body whole.
+                    first_byte_at_ms: None,
                     client_aborted: false,
                 });
             }
@@ -808,6 +828,10 @@ async fn relay(
                     dispatch_ms: timings.dispatch_ms(),
                     upstream_ttft_ms: None,
                     classifier_ms: timings.classifier_ms(),
+                    // No first byte was ever measured here, same as `ttft_ms`
+                    // above: this path either failed or drained a small JSON
+                    // body whole.
+                    first_byte_at_ms: None,
                     client_aborted: false,
                 });
             }

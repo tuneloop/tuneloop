@@ -1,0 +1,77 @@
+# The cache prefix table, shared across gateway pods.
+#
+# The gateway keeps a shadow copy of every prefix it has seen a provider build,
+# and asks it whether moving a conversation to another model is free or
+# expensive. Held in process, that answer is a property of *which pod* served
+# the request: at N replicas with no shared state it is right about 1/N of the
+# time, and the errors are false colds -- which read as "switching is free" and
+# buy a full prefix rebuild the router priced at zero.
+#
+# Redis rather than Postgres because every entry here is TTL-native: an entry's
+# expiry is its lifetime, so expiry is a `SET ... PX` on one server clock rather
+# than a sweep with pod skew to reason about.
+#
+# **This holds no durable state.** Every entry is a cache of what a provider
+# reported and is reconstructed by ordinary traffic within one prefix lifetime.
+# Losing the lot costs a window of pessimistic routing, not data -- which is why
+# there is no volume claim here, unlike `postgres.yaml`, and why persistence is
+# switched off rather than left at the image default.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: tuneloop
+spec:
+  clusterIP: None
+  selector:
+    app: redis
+  ports:
+    - port: 6379
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: tuneloop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          args:
+            # No RDB snapshots, no append-only file. See the note above: this is
+            # a cache, and a restart that comes back empty is correct behaviour
+            # rather than data loss.
+            - "--save"
+            - ""
+            - "--appendonly"
+            - "no"
+            # Bounded by live prefixes rather than by traffic -- entries are a
+            # few tens of bytes and expire on the provider's own TTL -- so this
+            # is a backstop against a pathological client, not a working limit.
+            # `volatile-ttl` evicts the prefix closest to expiry, which is the
+            # one worth least: it is about to stop being warm anyway.
+            - "--maxmemory"
+            - "256mb"
+            - "--maxmemory-policy"
+            - "volatile-ttl"
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 384Mi

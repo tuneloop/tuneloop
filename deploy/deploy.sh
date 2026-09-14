@@ -126,6 +126,13 @@ fi
 # restart is required rather than hygiene: secretKeyRef values are injected at
 # container start, so a Secret change never reaches a running pod on its own.
 say "rollout"
+# Redis first, and waited for. The gateway is configured with REDIS_URL and
+# refuses to start when it cannot reach it, so a gateway rolled out ahead of
+# this one crashloops until Redis happens to come up. Applying is idempotent
+# and costs a second; getting the order wrong costs a failed deploy that looks
+# like a gateway bug.
+run kubectl apply -f deploy/k8s/redis.yaml
+run kubectl rollout status deployment/redis -n "$NAMESPACE" --timeout=5m
 run kubectl apply -f deploy/k8s/gateway.yaml
 if [ -f deploy/k8s/secrets.yaml ]; then
   run kubectl apply -f deploy/k8s/secrets.yaml

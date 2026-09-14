@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context};
 use tuneloop_core::blob::{AnyBlobStore, LocalFs, S3BlobStore};
+use tuneloop_core::cache::{LocalTable, PrefixTable};
+use tuneloop_core::cache_redis::RedisTable;
 use tuneloop_core::store::Store;
 use tuneloop_core::writer::Writer;
 use tuneloop_core::{Config, Registry};
@@ -72,9 +74,11 @@ async fn main() -> anyhow::Result<()> {
     let client = client::build();
     client::prewarm(&client, &base_urls).await;
 
+    let prefix_table = open_prefix_table().await?;
+
     let spool_dir =
         std::env::var("ROUTER_SPOOL_DIR").unwrap_or_else(|_| DEFAULT_SPOOL_DIR.to_string());
-    let (capture, _writer) = capture::start(&spool_dir)
+    let (capture, _writer) = capture::start(&spool_dir, prefix_table)
         .with_context(|| format!("opening the capture spool at {spool_dir}"))?;
 
     // The writer is optional. Without a database the gateway still captures
@@ -156,6 +160,42 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("serving")?;
     Ok(())
+}
+
+/// `REDIS_URL` selects the shared prefix table; otherwise this pod's own.
+///
+/// The asymmetry between the two failure cases is deliberate. **Unset** is a
+/// choice — local development and single-pod deployments have nothing to share
+/// state with, and an in-process table is exactly right there. **Set and
+/// unreachable** is a broken deployment, and it is one whose symptom would
+/// otherwise be silent: every pod would answer from its own table, warmth would
+/// be right about 1/N of the time, and the only visible effect would be a
+/// savings figure quietly worse than the one that was measured. So it stops the
+/// process, the way a provider credential that was named and not supplied does.
+///
+/// A connection that drops *later* is not this function's business: it degrades
+/// to a logged warning per observation, because a Redis blip must not take a
+/// developer's session with it. See `shadow::RoutingShadow::decide`.
+async fn open_prefix_table() -> anyhow::Result<Arc<dyn PrefixTable>> {
+    match std::env::var("REDIS_URL") {
+        Ok(url) => {
+            let table = RedisTable::connect(&url).await.with_context(|| {
+                "connecting to redis for the cache prefix table. REDIS_URL is set, so this \
+                 gateway is part of a replica set that has to share prefix state; unset it to \
+                 run on a per-pod table instead"
+            })?;
+            // Never the URL: it carries the password.
+            tracing::info!("prefix table: redis");
+            Ok(Arc::new(table))
+        }
+        Err(_) => {
+            tracing::info!(
+                "REDIS_URL unset: prefix table is per-pod. Correct for one gateway; with \
+                 replicas, cache warmth is right about 1/N of the time"
+            );
+            Ok(Arc::new(LocalTable::default()))
+        }
+    }
 }
 
 /// `BLOB_S3_BUCKET` selects S3; otherwise the local filesystem.

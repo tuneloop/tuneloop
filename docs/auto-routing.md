@@ -1,0 +1,667 @@
+# `model: tuneloop-auto` — putting the routing decision on the request path
+
+Sources: [PLAN.md](../PLAN.md) §9 M3, `~/projects/newCo-X/docs/smart_router_brief.md`,
+`smart_router_routing_logic.md`, `smart_router_launch_post_v2.md`. This document
+is the design for the step PLAN.md's shipping order calls 3, 4 and 5; the three
+building blocks it depends on are built, deployed and measured in shadow.
+
+## 1. What this is
+
+A client that names a model gets that model, byte-for-byte, exactly as today.
+A client that names **`tuneloop-auto`** gets a model chosen per developer turn
+from a configured tier list, and every request in that turn runs on the same
+choice.
+
+The verbatim guarantee (§5 rules 1, 2, 5) is preserved for named traffic. That
+is not a nice-to-have: `dispatch_ms` measures **under 1ms** on a verbatim relay
+today and the launch post publishes it. §4 below is the part of this design that
+exists to keep that number true.
+
+**In scope** — the pin and cache tables in Redis, turn-kind-aware routing, the
+blocking classifier, tier config, the EV decision, and the shadow-to-live
+transition.
+
+**Out of scope, deliberately, each with a note in §10** — effort as part of a
+tier, reasoning-state affinity and safe switch points, a permanent holdout arm,
+an L1 cache in front of Redis, `predicted_complexity` and `domain`.
+
+## 2. The decision
+
+Two specs disagree and this resolves them. The brief's routing logic holds on a
+warm downgrade except across `plan → implement`; PLAN.md §3 replaces the hold
+with expected-value arithmetic, which is where its 33% replayed saving comes
+from. **We build PLAN.md's version.** Escalation is never cost-gated — that is
+the product's quality claim — so EV governs the downgrade branch only.
+
+Per request arriving on `tuneloop-auto`:
+
+```
+lineage = (tenant, session_id, agent_id)        # headers only, no parse
+turn    = turn::read_of(wire, headers, body)    # this is what forces the parse
+
+match turn:
+    Continuation                          -> inherit
+    Harness(h) if !h.has_own_lineage()    -> inherit
+    Harness(h) if  h.has_own_lineage()    -> route by rules, do not pin
+    Indeterminate                         -> inherit; default_tier if no pin
+    Subagent                              -> decide, on its own key (§9)
+    User                                  -> decide
+```
+
+`inherit` means: read the pin, rewrite the model, forward. Nothing else runs —
+no probe, no classifier, no rules.
+
+`decide` is:
+
+```
+warmth  = probe(scope(tenant, provider, upstream_model of incumbent), anchors, now)
+task    = classify(...)                      # blocking; §6 bounds it
+target  = rules.resolve(task, repo)          # most specific match, else default_tier
+current = pin.tier
+
+if pin is absent          -> apply(target)   # nothing to hold against
+if warmth is Cold         -> apply(target)   # a move is free
+if warmth is Unmarked     -> apply(target)   # reads nothing, writes nothing
+if rank(target) > rank(current)  -> apply(target)      # escalate, always
+if rank(target) == rank(current) -> hold
+if rank(target) < rank(current)  -> apply(target) iff EV is positive
+```
+
+The order matters and an earlier draft had it backwards: **the EV arithmetic
+cannot run before the classification**, because it prices staying against
+switching *to a target*, and the target comes from the rules, which read the
+classification.
+
+### The arithmetic
+
+From PLAN.md §3, unchanged:
+
+```
+stay   = Σᵢ readᵢ · pin$   · cache_read_rate            + Σᵢ outᵢ · pin$   · output_rate
+switch = (read₀ + write₀) · fresh$ · cache_write_rate
+                + Σᵢ₌₁ readᵢ · fresh$ · cache_read_rate + Σᵢ outᵢ · fresh$ · output_rate
+move when stay − switch > threshold
+```
+
+`read₀ + write₀` is `Warmth::Warm { tokens }` — an observation of what the
+provider actually reported, not an estimate, and replayed against the next
+turn's usage it lands within a median 0%.
+
+**The horizon is API calls, not user turns**, and getting that wrong once
+inverted PLAN.md's entire conclusion. Counted in user turns the same horizon
+reads median 0. Seed `N` from config, refresh it on a timer from capture, and
+fall back to the measured median.
+
+Note the cluster's horizon is **median 3** against the corpus's 6. PLAN.md's
+33% figure assumes the longer one, so **the EV replay is re-run against cluster
+horizons before that number is quoted anywhere** — fewer switches are
+EV-positive over a shorter horizon.
+
+## 3. State — two tables, two keys, one Redis
+
+Redis as its own service on the cluster. Both tables are TTL-native, which is
+why Redis rather than Postgres: an entry's expiry *is* its lifetime, so
+`ShadowTable::sweep()` disappears and expiry moves to one server clock with no
+pod skew to reason about.
+
+### The pin
+
+```
+key    pin:{tenant}:{session_id}:{agent_id}
+value  {model, task_type}
+TTL    the cache TTL
+```
+
+`Turn::pins()` (`turn.rs:69-77`) already defines what this holds: *"the decision
+taken here becomes the session's model until the next developer ask."* The
+structure is new; the concept is not. §9 corrects which turns satisfy it.
+
+**`agent_id` is derived, not a header copy.** It names a lineage, and each
+harness states one differently:
+
+| harness | source |
+|---|---|
+| Claude Code | `x-claude-code-agent-id` |
+| Codex | `agent_name` from `x-codex-turn-metadata` |
+| anything else | none — the main thread |
+
+One function, one test per harness. Today's `agent_id` (`capture.rs:160`,
+`record.rs:578`) is the raw Claude Code header and is **null on every Codex
+row**, so a key built on it would collapse a Codex parent and all its subagents
+into one pin — in a session where PLAN.md records 29 of 32 requests as subagent
+traffic. Populating it for Codex is an improvement, not a break, but historical
+rows will not match and a query spanning the change has to know that.
+
+*To verify before R1:* whether Codex's `agent_name` is unique per subagent
+**instance** or per subagent **type**. PLAN.md records it as a path
+(`/root/audit_codex_support`), which reads like a type. Two concurrent subagents
+of one type would then derive one `agent_id` and share a pin. Claude Code's is an
+instance id and does not have this problem. If it is a type, `turn_id` /
+`root_turn_id` / `parent_turn_id` are in the same header we are already parsing.
+
+**`model` is the gateway model id, not the resolved provider/upstream pair**,
+re-resolved through the registry on each request. Same choice `classifier:`
+makes (`config.rs:306-309`), and for the same reason: a config edit that
+repoints a provider takes effect, instead of leaving pins aimed at a model
+nobody serves.
+
+**`tier` is not stored** — it is `model` looked up in the tier list. If a config
+edit orphans a pinned model so it belongs to no tier, its rank is undefined and
+the comparison has nothing to compare: treat it as a pin miss.
+
+**The TTL is derived, not tuned.** The pin must survive within a turn, or the
+model changes mid-tool-loop. Across turns it must survive too, or a seam takes
+the no-pin branch and can downgrade against a warm cache — the one thing the
+hysteresis exists to prevent. But once the cache is genuinely cold, deciding
+afresh *is* correct. So the pin expires exactly when the thing it protects stops
+mattering.
+
+### The cache prefix table
+
+Unchanged in shape from `cache.rs`; moved out of process.
+
+```
+key    cache:{scope_hex}:{prefix_digest_hex}
+value  tokens
+TTL    from the anchor — 5m, 1h, or 24h implicit
+```
+
+```
+CacheScope(u128) = sha256_128( len‖tenant, len‖provider_id, len‖upstream_model )
+```
+
+Length-prefixed so tenant `a` + provider `bc` cannot collide with tenant `ab` +
+provider `c`. 128 bits against the prefix digest's 64 because, per
+`cache.rs:225-227`, *"a prefix collision is content meeting content while a
+scope collision would cross the boundary this type exists to hold."*
+Provider and upstream model come from `Resolved`, never the client's name.
+
+Deliberately **not** in this key (`cache.rs:208-221`): session, gateway key or
+user, harness or client version.
+
+### They are almost disjoint, and that is the point
+
+| | cache | pin |
+|---|---|---|
+| key | tenant, provider, upstream model, **content digest** | tenant, **session, agent** |
+| value | `tokens` | `{model, task_type}` |
+| written | every response, at `message_start` | developer turns only |
+| read | seams only | **every `tuneloop-auto` request** |
+
+Only `tenant` is common. Session is excluded from one *because* including it
+discards most of the saving — it is what makes LiteLLM measure 4.8% and the Go
+router 97% — and is the whole key of the other, because the pin answers a
+conversation-identity question and the cache answers a content question. Sharing
+one Redis is convenience, not coupling.
+
+The consequence worth exploiting: **warmth is a question about a model, not
+about a conversation.** Routing away leaves the old model's entry live, so a
+switch-back inside its TTL reads warm — something a session timer structurally
+cannot represent. Probe the target as well as the incumbent.
+
+### Why not in-process, and one correction to PLAN.md
+
+PLAN.md's replica row says a session landing on a pod that did not serve its
+previous turn *"reads cold: a systematic undercount, in the safe direction."*
+That is true in shadow and **false once routing is live.** Cold means *switching
+is free*: the algorithm applies the target tier and unlocks cross-family
+options. A false cold buys a full prefix rebuild the router priced at zero.
+That is the expensive direction, and it is the error class the shadow table
+exists to have none of. At N pods with no shared state, warmth is right about
+1/N of the time.
+
+## 4. Where the work happens — the split that preserves the hot path
+
+`cache::anchors_of` walks the whole parsed body and SHA-256s every segment. On
+150KB bodies that is the real cost here, and `cache.rs`'s module header justifies
+breaking §5's no-parse rule only because it runs on the ~3.5% of traffic that
+carries a decision. Writing a cache entry for *every* request would put a parse
+and a full-body hash on 100% of traffic, including pure passthrough — and
+destroy the sub-1ms number the launch post publishes.
+
+**The split is on "does anything read this during the request," not on
+named-versus-auto.**
+
+| | request path | capture task |
+|---|---|---|
+| **named** | nothing — verbatim relay intact | anchors, cache write, pin write |
+| **auto, inherit** | pin read, model rewrite | cache write |
+| **auto, seam** | parse, turn detect, probe, classify, decide, pin write | — (observed synchronously) |
+
+Nothing reads a cache entry until the next probe, which is a human turn away;
+nothing reads a named pin until the developer switches to `tuneloop-auto`, which
+is a human action. Both defer safely.
+
+**Deferring `observe` does not reintroduce the 13 false warms.** That inversion
+came from stamping `received_at` on both sides, not from where the work ran: the
+capture task drains in completion order while both clocks were arrival times, so
+a short subagent wrote an entry the longer parent then read as live. The fix is
+the clock, not the thread. Stamp real time at `message_start` — the tee already
+stamps `first_byte_at` (`capture.rs:566-578`) — carry it through the channel, and
+compute `expires_at = stamped + anchor.ttl`. Probes stamp real time at arrival.
+Both are monotonic real time, so the inversion becomes unrepresentable.
+
+The residual is a probe that beats its own lineage's deferred observe, which
+reads cold — now the expensive direction. It is bounded: within a lineage
+requests are serial, so the previous turn's response completed before the next
+request was sent, giving the capture task a full agent round trip to catch up.
+It is removed entirely for `auto` traffic by observing synchronously there, which
+has already paid for the parse.
+
+**A lineage is effectively single-threaded** — an agent's next call waits for the
+previous answer, and concurrent subagents are separate lineages. That is what
+makes last-write-wins correct and means no compare-and-set is needed on the pin.
+It is also the assumption that would quietly break if a harness ever pipelined,
+so it is written down rather than relied on silently.
+
+### The parse still lands on every `auto` request
+
+Telling a seam from a continuation needs `turn::read_of`, which needs the parsed
+body. So the parse is on 100% of `auto` traffic, not 3.5%. Accept and measure:
+**report `dispatch_ms` split by `auto` versus named**, so the "without smart
+routing" figure stays a fact about the path it describes. A tail scanner — walking
+back from the end of `messages` the way `peek.rs` walks forward — is the
+optimization if the measurement demands one, and not before.
+
+## 5. Routing by turn kind
+
+| `Turn` | action | pins? | why |
+|---|---|---|---|
+| `User` | decide | **yes** | the only decision point |
+| `Continuation` | inherit | no | mid-turn; switching breaks the turn and the cache |
+| `Harness`, `has_own_lineage()` | route by rules | no | own prefix — one rebuild buys every later call |
+| `Harness`, `!has_own_lineage()` | **inherit** | no | rides the developer's prefix |
+| `Subagent` | decide | **yes** | own lineage, own pin key — §9 |
+| `Indeterminate` | inherit; `default_tier` if no pin | no | we could not tell; a switch is worse than a guess |
+
+The invariant behind the `pins?` column, which §9 derives:
+
+> **A request pins iff its routing decision is stored under its own pin key.**
+
+**The harness split is the expensive one to get wrong**, and both reference
+gateways get it wrong. `HarnessPrompt::has_own_lineage()` (`turn.rs:142-170`)
+already encodes it:
+
+> *"A suggestion call reads a median 57k tokens off the main thread's prefix, so
+> sending it to another model forks a second copy of the conversation and pays to
+> build it. Both reference gateways send housekeeping to the cheapest tier
+> unconditionally. On this traffic that is right for one class and wrong for the
+> other."*
+
+Own lineage: `SecurityMonitor`, `ConversationTitle`, `QuotaProbe`,
+`HarnessThread`. Shares the developer's: `NextPromptSuggestion`,
+`SlashCommandEcho`, `ActivitySummary`. Routing the second group to a cheap tier
+is a cost *increase* of roughly one 57k-token cache write per user turn, which
+would surface as "auto is more expensive than Opus" and be very hard to
+attribute.
+
+`Indeterminate` inherits rather than defaulting because it means *we could not
+tell*, and an unparseable body mid-tool-loop sent to the default is a model
+switch mid-turn. It still resolves to `default_tier` for the entire
+`openai_chat_completions` wire, where `turn.rs:285` always returns
+`Indeterminate` — nothing there ever pins, which is the honest answer for a wire
+we cannot read.
+
+`count_tokens` inherits and never decides. `carries_a_decision`
+(`shadow.rs:131-135`) already excludes it; that exclusion has to survive the
+move.
+
+## 6. The classifier on the request path
+
+`core::classify` is already a pure library with no CLI binding — `extract`,
+`invoke_body`, `task_type_of`, `usage_of`. The CLI worker's only non-portable
+parts are its own hyper client, a blob fetch it needs because the queue threw the
+body away, and its `Store` writes. On the request path the body is in hand.
+
+**It blocks, with a deadline, falling through to the incumbent.** Measured off
+the path at p50 908ms / p90 981ms, inside §4's 700–1200ms budget. In front of an
+Opus turn at 1,563ms p50 TTFT that is a ~58% increase at the most visible
+moment. We take it, measure it in production, and revisit with real data — the
+alternative that costs nothing (deciding a turn late) gets `plan → implement`
+exactly wrong, since that rule is about a transition.
+
+Three constraints carry over:
+
+- **It must not recurse.** `cli/classify.rs:301-308` calls Bedrock directly
+  rather than through this gateway, because a classification arriving as a
+  captured request satisfies the queue predicate and schedules another forever.
+  A request-path classifier inherits that.
+- **`Timings::classified`** (`capture.rs:221`) is the hook, already plumbed
+  through `Captured`, the record, the store, migration 004 and the CLI, and
+  called by nothing. Its comment says so: *"Written by `model: auto` handling,
+  which does not exist yet."*
+- **`Timings::start()` has to move up.** It sits at `app.rs:598` inside `relay`,
+  after `proxy` resolves the model at `app.rs:508`. Classification precedes
+  resolution, so the clock has to start in `proxy` or `dispatch_ms` will not
+  bracket the work it exists to measure. Preserve the asserted identity
+  `dispatch_ms + upstream_ttft_ms == ttft_ms` (`capture.rs:741-747`).
+
+**The queue worker stays.** It classifies *named* traffic, which is where the
+task_type distribution comes from — and the brief's step 1 ("for each user
+message we extract lightweight signals") feeds the model-mix audit and dataset
+creation, which are the product rather than the router. During rollout nearly all
+traffic is named; after it, anyone on an explicit model still needs signals. The
+gateway writes `classifier_status` for turns it classified so the queue predicate
+(`classifier_status is null and turn_kind in ('user','subagent')`) skips them.
+Without that, every auto turn is classified and billed twice.
+
+## 7. Configuration
+
+A top-level `routing:` key, alongside the `classifier:` precedent
+(`config.rs:311`).
+
+```yaml
+routing:
+  model_id: tuneloop-auto
+  default_tier: t3
+  horizon_calls: 3            # seeded; refreshed from capture
+
+  tiers:                      # ordered, low -> high
+    - id: t1
+      options: [{model: bedrock-claude-haiku-4-5}]
+    - id: t2
+      options: [{model: bedrock-claude-sonnet-5}]
+    - id: t3
+      options: [{model: bedrock-claude-opus-5}]
+
+  rules:                      # most specific match wins
+    - match: {task_type: [coding:explore, writing:summary, other]}
+      tier: t1
+    - match: {task_type: [coding:implement, coding:debug, coding:testing]}
+      tier: t2
+    - match: {task_type: [coding:plan, coding:review]}
+      tier: t3
+```
+
+- Models are **gateway model ids**, resolved through the registry, so credential,
+  region, transport and price list are decided in one place.
+- **`effort:` is rejected at load, not accepted and ignored.** §10 explains the
+  punt; a field that parses and does nothing is the exact failure PLAN.md cites
+  against the Go router's `NormalizationNotes`.
+- **Every tier model is resolved at startup**, failing there rather than on the
+  first request. `classifier.model` sets the precedent (`cli/main.rs:891`) — and
+  shows the gap to close: it is validated ad hoc rather than in
+  `Config::resolve`, so `routing:` should be validated there and `classifier:`
+  moved alongside it.
+
+`tuneloop-auto` is not a provider model and must not become one. A synthetic
+registry entry would make pricing, `Resolved` and the capture columns all treat a
+non-model as real. Two hooks instead: `proxy` intercepts the id **before**
+`registry.resolve` (`app.rs:508`), and `advertised_models()` (`registry.rs:163`,
+which iterates only the exact map) appends it.
+
+It will **not** appear in Claude Code's `/model` picker, which keeps only ids
+containing `claude` or `anthropic`. That is accepted: `claude --model
+tuneloop-auto` and a settings default both send the string regardless. The
+consequence to know is that a developer who opens the picker mid-session cannot
+get back to auto from it.
+
+## 8. Failure paths
+
+Every one has a named fallback and a recorded reason. A routing decision that
+fails silently is worse than one that fails loudly, because the symptom is a
+bill rather than an error.
+
+| condition | action | `route_reason` |
+|---|---|---|
+| classifier exceeds deadline | inherit; `default_tier` if no pin | `classifier_timeout` |
+| classifier errors — `NoToolCall`, `OffEnum`, upstream | inherit; `default_tier` if no pin | `classifier_error` |
+| Redis unreachable on pin read | `default_tier` | `pin_unavailable` |
+| Redis unreachable on probe | **treat as warm and hold** | `warmth_unavailable` |
+| pin absent | `default_tier` | `pin_missed` |
+| no rule matches | `default_tier` | `no_rule` |
+| target model will not resolve | hold on incumbent | `target_unresolvable` |
+| target provider missing credential | hold on incumbent | `target_unavailable` |
+| body unparseable | inherit (`Indeterminate`) | `indeterminate` |
+
+Two of these are not obvious.
+
+**An unavailable probe is treated as warm, not cold.** Unknown warmth must
+default to *hold*, because cold is the branch that says moving is free. Failing
+to the expensive direction on a Redis blip is exactly the mistake this design
+spent three measurements finding.
+
+**The pin is written after a successful dispatch, not before it.** The target's
+credential is checkable synchronously — `Resolved.missing_credential_env` is on
+`Resolved` — but a 403 or a 429 arriving from the upstream after we pinned would
+leave every continuation in the turn retrying into the same failure for the life
+of the pin.
+
+## 9. Subagents, and the `pins()` correction
+
+A subagent spawn decides and pins, on its own key. That falls out of fixing one
+line rather than adding a rule, and the reasoning is worth keeping because the
+current code encodes the opposite for a reason that has expired.
+
+### `Turn::Subagent` only exists on one wire
+
+`read_anthropic` (`turn.rs:290-298`) returns `Continuation`, `Harness(_)` or
+`User` and **never `Subagent`**. The only producer is `turn.rs:528`, reading
+`thread_source: "subagent"` out of `x-codex-turn-metadata`.
+
+| | Claude Code subagent | Codex subagent |
+|---|---|---|
+| spawn call | `Turn::User` → **pins today** | `Turn::Subagent` → does not pin |
+| tool-loop calls | `Continuation` | `Continuation` — `turn.rs:502` returns before the metadata is read |
+
+So the same situation already gets opposite answers by harness, and not by
+design: a Claude Code subagent's opening message is a user-role message with no
+`tool_result` block, and nothing distinguishes it. `Subagent` is not a class of
+traffic — it is the class of traffic that *tells us*.
+
+### The guard's reason has expired
+
+> *"a subagent runs on a lineage of its own and must not drag the main thread
+> with it."* — `turn.rs:72-74`
+
+That guards against overwriting **the parent's pin**, which was the only failure
+available when the pin was implicitly session-scoped and nothing had a key of its
+own. Under `(tenant, session_id, agent_id)` a subagent writes its own entry and
+cannot reach the parent's. The guard is redundant, and now harmful: `decides()`
+is `true` for `Subagent` (`turn.rs:66`), so the pair currently says *take a
+routing decision, apply it to this one API call, then discard it* — and every
+continuation of that subagent finds no pin and falls to `default_tier`. That is
+coherent for a harness prompt, which genuinely is one call. It is not coherent
+for a lineage several calls long.
+
+### The invariant
+
+`pins()` is a subset of `decides()` — nothing pins without deciding — so the only
+question is which members are excluded, and there is exactly one legitimate
+exclusion. **Harness prompts** route by rules but share the developer's
+`(session_id, agent_id)`: a `NextPromptSuggestion` provably rides the main
+thread's prefix (`has_own_lineage() == false`, 10/10 sharing the anchor), and
+sharing a conversation's prefix means sharing its session. If one pinned, it
+would overwrite the developer's decision with the cheapest tier for the rest of
+the turn.
+
+> **A request pins iff its routing decision is stored under its own pin key.**
+
+which is `User | Subagent`:
+
+```rust
+pub fn pins(self) -> bool { matches!(self, Turn::User | Turn::Subagent) }
+```
+
+The doc comment is rewritten to state that reason rather than the obsolete one.
+It is load-bearing and would otherwise mean the opposite of what it says.
+
+### Why classifying a spawn is the cheapest decision in the design
+
+A subagent has its own system prompt, so its own cache lineage, so `probe`
+returns `Cold` and the algorithm takes `apply(target)` with **no EV arithmetic
+at all**. There is nothing to rebuild, so the switch is free. A spawn is the one
+moment where a routing decision costs nothing but the classifier call.
+
+And it is where the money is. PLAN.md puts subagents at 47% of captured bytes,
+387 of 942 requests, and one Codex session where 91% of spend was a subagent's.
+Inheriting the parent's tier means a developer who asks for a plan (→ t3) runs
+every subsequent exploration subagent at t3 — which is exactly the "82% of tokens
+were going to Opus models" that opens the brief.
+
+The alternative was real rather than strawman: strip `agent_id` to reach
+`(tenant, session_id, NULL)`, copy the parent's pin, skip the classifier. It is
+cheaper per spawn and forfeits the largest single saving available.
+
+### What is left, and it is calibration rather than design
+
+The classifier prompt was written for developer asks and benchmarked on them; a
+subagent's prompt is written by the parent model. PLAN.md notes ~30% of
+classified asks are already agent-to-agent machinery, and the resynced prompt
+sends "machinery with no work in flight" to `other`. If spawns come back
+overwhelmingly `other`, classification still happens — it just yields a constant,
+and the fix is a prompt case or an `other` rule. That lands in R5, where the
+distribution is read.
+
+Both wires already classify these turns (the queue predicate is
+`turn_kind in ('user','subagent')`), so the data exists:
+
+```sql
+select turn_kind, task_type, count(*)
+from requests
+where turn_kind in ('user','subagent') and task_type is not null
+group by 1, 2 order by 1, 3 desc;
+```
+
+Note that `turn_kind = 'subagent'` returns **Codex only**, for the reason above.
+Claude Code subagent volume lives in rows that read `user` and `continuation`,
+and is found through `agent_id`:
+
+```sql
+select turn_kind,
+       count(*) filter (where agent_id is not null) as claude_subagent,
+       count(*) filter (where agent_id is null)     as main_or_codex
+from requests
+where received_at > now() - interval '7 days'
+group by 1;
+```
+
+## 10. Punted, with reasons
+
+| | why, and what it costs |
+|---|---|
+| **Effort as part of a tier** | The brief's t3/t4 are one model at `high` and `max`, so punting collapses them. Effort passes through as the client sent it, consistent with §2's "client's parameters are used as given". Its own design pass after routing lands: effort is part of the cache key, so applying it at a seam and not on continuations misses cache on every one — silent, and 5-10x. It is also not a splice — `reasoning.effort` and `thinking.budget_tokens` are usually *absent* rather than present, so inserting one means a real parse and reserialize on every `auto` request, and on Anthropic it interacts with `max_tokens`. |
+| **Reasoning-state affinity / safe switch points** | At a user seam the previous assistant turn's thinking blocks are in history carrying signatures only the issuer verifies. PLAN.md §10 calls for "a notion of a safe switch point" and none exists. Whether Opus→Sonnet within one provider preserves validity — and whether `claude-opus-5` and `bedrock-claude-opus-5` are one family or two — is checkable against captures, because we hold both sides. Do that before the algorithm's `family` concept gets a definition by default. |
+| **An L1 cache in front of Redis** | Makes the common case free and turns a Redis outage into today's per-pod behaviour instead of every in-flight conversation switching models mid-turn. Revisit once Redis latency through the gateway is measured rather than assumed. |
+| **A permanent holdout arm** | The counterfactual inverts at go-live: shadow knows what it would have done, live knows only what it did. A holdout fraction is the only way the savings figure stays measured rather than modelled. Deferred, which means the number after go-live is an estimate and should be described as one. |
+| **`predicted_complexity`, `domain`** | The brief's rules match on both; the classifier emits `task_type` alone and was benchmarked on that field. A schema change and a re-benchmark, not a code change. |
+| **`repo`** | Deterministic from headers — Codex's `x-codex-turn-metadata.workspaces`, otherwise `x-tuneloop-repo`. Absent for Claude Code unless set via `ANTHROPIC_CUSTOM_HEADERS`. Rules may match it where present. |
+| **Session affinity at the ingress** | A locality optimization once Redis holds the state, not a correctness mechanism. Composes later; would make correctness depend on a load-balancer annotation, where the failure is silent. |
+
+## 11. Milestones
+
+Each has an exit criterion that can fail. The order is chosen so that every step
+is verifiable against something already measured, rather than against itself.
+
+### R0 — Redis, and the cache table moves out of process
+
+Redis as a cluster service. `ShadowTable` behind a trait with the in-memory
+implementation kept; cache entries written from the capture task with a
+`message_start` timestamp carried through the channel. Still pure shadow —
+nothing routes.
+
+*Exit*: `scripts/shadow-report.py` reproduces the in-memory run's accuracy, **and
+the 13 false warms go to zero.** That number is the whole reason this step
+exists, it is already measured, and it is the one thing that proves the clock
+fix rather than asserting it.
+
+### R1 — the pin table, written and read, acting on nothing
+
+Written from the capture task on turns where `pins()` holds; read and recorded
+but never applied. Carries the two §3/§9 corrections, because the key depends on
+both: **`agent_id` derived per harness**, and **`pins()` extended to
+`Subagent`** with its doc comment rewritten to the real invariant.
+
+*Exit*: replayed over captured sessions, the pin at turn N names the model that
+actually served turn N+1's continuations. Named traffic has a ground truth — what
+really served — so this validates `(tenant, session_id, agent_id)` as a lineage
+key *before* anything depends on it. A disagreement here is a key problem, and
+much cheaper to find now.
+
+Two cases must be in the replay explicitly, because both are invisible in the
+aggregate and both were wrong in the first draft of this design:
+
+- **A Codex session with concurrent subagents.** On today's null `agent_id` they
+  collapse into one pin and stomp each other. This is also where `agent_name`
+  being a type rather than an instance would show up.
+- **A Claude Code session with a `NextPromptSuggestion`.** It shares the
+  developer's key, so a `pins()` that let it through would overwrite the
+  developer's pin once per turn.
+
+### R2 — `tuneloop-auto` resolves and forwards, with no intelligence
+
+Config, `advertised_models()`, interception before `registry.resolve`,
+`Timings::start()` moved into `proxy`, model rewrite. Every request routes to
+`default_tier`.
+
+*Exit*: a full Claude Code session on `tuneloop-auto` with every request served;
+`dispatch_ms` on **named** traffic unchanged at under 1ms; `dispatch_ms` on auto
+measured and reported separately. This is where the cost of the parse becomes a
+number instead of an argument.
+
+### R3 — turn kinds route differently, still no classifier
+
+The §5 branch table: continuations and no-own-lineage harness calls inherit;
+own-lineage harness calls route by rules; `count_tokens` inherits.
+
+*Exit*: in a real session, a `NextPromptSuggestion` call reads the main thread's
+prefix rather than writing a fresh one — visible directly in
+`cache_read_tokens` against `cache_creation_tokens` on that row. The failure this
+guards against is a silent cost increase, so the test has to be a usage
+assertion, not a code path.
+
+### R4 — the classifier on the request path
+
+`core::classify` called in-process with a deadline and fall-through;
+`Timings::classified` wired; `classifier_status` written so the queue worker
+skips what the gateway did.
+
+*Exit*: `classifier_ms` populated on auto turns; p50/p90 through the gateway
+measured against the 908/981ms off-path figures; `scripts/latency-check.py`
+extended to cover it; the timeout fall-through exercised by forcing one.
+Mutation-test it the way the latency check already is — a timing or fall-through
+bug does not crash, so only a test that can tell the two apart stands between us
+and a flattering number.
+
+### R5 — tiers, rules and EV, computed in shadow
+
+The full decision runs and records `predicted_model` beside what actually served.
+Clients are still served the pin or the default.
+
+*Exit*: the EV replay re-run on **cluster** horizons, and the savings figure
+computed from real counterfactuals rather than the corpus's 33%. Also the thing
+PLAN.md flags as missing and still is: nothing in a response says "this was a
+debug turn", so `task_type` has no ground truth. A hand-labelled sample taken
+*before* any prompt tuning, or agreement with `classify-turns.ts` on shared
+sessions, is what turns a well-formed distribution into a validated one — and
+that distinction should survive into whatever the launch post says.
+
+### R6 — turn shadow off, one rule at a time
+
+*Exit*: realized cost per session against the shadow-predicted figure, per rule,
+with the ability to revert a single rule without reverting the router.
+
+## 12. Schema
+
+Migration 009. `predicted_model` and everything below it do not exist today — I
+checked `CaptureRecord`, the INSERT and every migration.
+
+- `route_tier`, `route_model`, `route_reason` — the decision and why
+- `predicted_model` — what the router would have chosen, for R5's shadow and for
+  any later holdout
+- `pin_hit` — so `pin_missed` frequency is a query rather than a guess
+- `cache_prefix_digest` — a warm claim that cannot name the prefix it found is
+  unfalsifiable after the fact. `Anchors::digests()` (`cache.rs:140`) is already
+  exposed for exactly this, and its doc comment says so.
+- **`agent_id` changes meaning** — from the raw `x-claude-code-agent-id` to the
+  derived lineage id of §3, populated on the Codex wire for the first time.
+  Rows written before R1 have it null for every Codex request, so a query
+  spanning the change is comparing two different fields.
+- **promote `turn_id` to a column.** It is currently written only inside the
+  `record` jsonb (`store.rs:236-239` pushes four shadow fields and not this one),
+  so "how many API calls did this decision govern" — the horizon, the number the
+  entire EV arithmetic multiplies by — is a jsonb query today.
+
+`model_requested` keeps `tuneloop-auto`, what the client actually sent. The
+decision is recorded beside it. Overwriting it with the routed model would make
+the capture data unable to answer how often the router was even consulted.

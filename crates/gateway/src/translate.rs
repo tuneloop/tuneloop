@@ -256,6 +256,10 @@ impl Drop for TranslatedBody {
             return;
         };
         let now = Instant::now();
+        // Read before `in_flight` is moved into the struct below.
+        let first_byte_at_ms = state
+            .timings
+            .first_byte_at_ms(state.in_flight.received_at_ms, state.first_byte_at);
         capture.submit(Captured {
             in_flight: state.in_flight,
             status: state.status,
@@ -269,6 +273,7 @@ impl Drop for TranslatedBody {
             dispatch_ms: state.timings.dispatch_ms(),
             upstream_ttft_ms: state.timings.upstream_ttft_ms(state.first_byte_at),
             classifier_ms: state.timings.classifier_ms(),
+            first_byte_at_ms,
             client_aborted: !state.finished,
         });
     }
