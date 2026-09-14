@@ -155,11 +155,17 @@ carries `parent_thread_id` pointing back. So the rule is **the thread id, unless
 it is the session itself** — which yields null for the main thread and keeps
 "null means the developer's own thread" true on both wires.
 
-**The session is derived too**, which was not in the original design. Codex's
-plain `session-id` header is newer than the metadata: 42 of 141 captured Codex
-requests carry the metadata and no `session-id` header, and all 99 that carry
-both agree. Reading the header alone leaves those 42 with a null session, on the
-wire where subagent traffic is the majority.
+**The session is derived too**, which was not in the original design — but not
+for the reason first claimed here. A draft of this section said 42 of 141
+captured Codex requests send the metadata and no `session-id` header. That was
+wrong: all 141 send both, and all 141 agree. The 42 are rows whose `session_id`
+*column* is null, because the gateway of the day read only Claude Code's header
+— a fact about our code read off a derived column, not a fact about Codex.
+
+The real reason is consistency. The agent half has to come from the metadata, so
+taking the session from the same statement keeps one key's two halves from
+drifting apart if the harness changes one of them, and the blob is already
+parsed. The header stays as a fallback.
 
 **`model` is the gateway model id, not the resolved provider/upstream pair**,
 re-resolved through the registry on each request. Same choice `classifier:`
@@ -600,13 +606,35 @@ really served — so this validates `(tenant, session_id, agent_id)` as a lineag
 key *before* anything depends on it. A disagreement here is a key problem, and
 much cheaper to find now.
 
-**Met.** `scripts/routing-replay.py` over 1,294 captured requests: 255 scored,
-**95.7% agreement, and zero unexplained disagreements.** All 11 disagreements are
-lineages where the client itself changed model, which the pin is right to be
-stale about until the next seam.
+**Partly met, and the gaps are named below rather than rounded off.**
+`scripts/routing-replay.py` over 1,294 captured requests: 255 scored, **95.7%
+agreement**; 11 disagreements, of which 9 are rows sharing no cache prefix with
+the row that pinned and 2 cannot be attributed because the pinning row anchored
+nothing. Inspected by hand, the 9 are one session that genuinely ran three
+models, where a haiku call read as `user` pinned the developer's key and later
+opus continuations disagreed. That is consistent with an undetected harness
+prompt rather than with a key collision — **and telling those apart is R3's
+job, not R1's.** No disagreement anywhere is two lineages on one key.
 
-Three things the replay had to be corrected on before that number meant
-anything, each of which made it *worse* and truer:
+**Two coverage gaps that the number does not show, and which matter more than
+it does:**
+
+- **`Turn::Subagent` never occurs in the corpus.** `read_responses`
+  (`turn.rs:502`) returns `Continuation` before `thread_source` is read unless
+  the last `input` item has `role: "user"`, and the corpus's only Codex subagent
+  spawn ends with an `agent_message` item that has no `role`. So the §9 `pins()`
+  correction — the centrepiece of this milestone — is exercised **only by
+  constructed tests**, never by traffic, and that one real subagent lineage
+  records a pin miss on all 30 of its calls. Fixing the detection is R3's
+  branch-table work; until then the correction is argued, not measured.
+- **Agreement is computed over rows that *found* a pin.** 42 of 297 inheriting
+  rows (14%) found nothing and are outside the denominator, so a key that is too
+  *fine* — one that splits a lineage in two — shows up as `pin missed` rather
+  than as lower agreement. The two have to be read together, and the report now
+  prints both.
+
+Three things the replay had to be corrected on before the number meant anything,
+each of which made it *worse* and truer:
 
 - **Only rows that inherit are scored.** §5's branch table says an own-lineage
   harness call routes by rules rather than inheriting, so scoring the security
@@ -616,9 +644,21 @@ anything, each of which made it *worse* and truer:
   was not captured whole until partway through the corpus, and a row without
   them derives an *empty* lineage — so all 841 of them key alike and would be
   scored against each other as one long conversation. Including them read 98.2%.
-- **The concurrent-subagent check compares against the raw header**, not against
-  the derived `agent_id`. The pin key is built *from* `agent_id`, so a check
-  keyed on that can never fail and proves nothing.
+- **Disagreements are attributed by cache prefix, not by model.** The first
+  version asked whether the lineage had ever been served more than one model —
+  which is derived from the same two facts as the disagreement itself, so it was
+  always true and "unexplained disagreements" was **identically zero for any
+  corpus**. It reported 0 because it could report nothing else. The check now
+  asks whether the row shares a prefix with the row that pinned, which digests
+  content and is independent of the model.
+
+A fourth correction is still outstanding and is recorded rather than hidden: the
+**concurrent-subagent check remains close to tautological.** It compares the raw
+header against the pin key, but the derived `agent_id` *is* that raw value on
+both wires, so two rows sharing a key necessarily share a thread. It is a useful
+regression guard — it would fire if the derivation went back to `agent_name` —
+but "0 collapsed over 5 threads" is arithmetic, not evidence about the current
+derivation.
 
 Two cases must be in the replay explicitly, because both are invisible in the
 aggregate and both were wrong in the first draft of this design:

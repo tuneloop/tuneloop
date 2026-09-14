@@ -18,20 +18,42 @@
 -- Three states and not two, which is why it is nullable rather than `not null
 -- default false`. True found a pin, false is a real miss -- nothing decided
 -- yet, or the last decision expired past the prefix it protected -- and null
--- means the pin table did not answer. Collapsing null into false would make a
--- Redis blip indistinguishable from a cold start, and the two call for
--- opposite behaviour: a miss routes to the default tier, an unavailable table
--- must hold. `pin_missed` frequency is the number this exists to make a query
--- rather than a guess.
+-- means the pin table did not answer.
+--
+-- §8 gives both of the latter the same *action* (`default_tier`) and different
+-- reasons (`pin_missed`, `pin_unavailable`); the "treat as warm and hold" row
+-- is the cache probe, not this. So they are kept apart for diagnosis rather
+-- than for behaviour: a Redis blip and a cold start produce the same routing
+-- and completely different conclusions about whether the router is working, and
+-- `pin_missed` frequency is the number this exists to make a query rather than
+-- a guess.
+--
+-- CAVEAT, and it limits what this column can answer: null is ALSO written for
+-- every row that carries no decision at all -- an unmatched route, a
+-- count_tokens call, an unparseable body -- because `RoutingShadow::decide`
+-- returns early for those. So null means "no answer recorded", not specifically
+-- "Redis failed", and "how often was the pin table unavailable" is NOT
+-- queryable from this column alone. A separate state or a `route_reason` value
+-- is needed before that question can be asked; see §8.
 alter table requests add column if not exists pin_hit boolean;
 
 -- The gateway model id the pin named, when there was one.
 --
--- Scored against `model_upstream` on the *following* rows of the same lineage,
--- which is exactly R1's exit criterion: the pin at turn N must name the model
--- that actually served turn N+1's continuations. Named traffic has a ground
--- truth -- what really served -- so this validates the lineage key before
--- anything depends on it.
+-- Scored against `model_requested` -- NOT `model_upstream`. Both are on the row
+-- and they are different namespaces: the pin stores the gateway id (§3, so a
+-- config edit that repoints a provider takes effect), while `model_upstream` is
+-- the provider's own name for it. In this corpus 487 of 1,476 rows differ
+-- (`bedrock-claude-sonnet-5` vs `us.anthropic.claude-sonnet-5`), so comparing
+-- against the wrong one reports 0% agreement for every Bedrock lineage.
+--
+-- That comparison on the *following* rows of a lineage is R1's exit criterion:
+-- the pin at turn N must name the model that actually served turn N+1's
+-- continuations. Named traffic has a ground truth -- what really served -- so it
+-- validates the lineage key before anything depends on it.
+--
+-- On a row that itself pins, this holds the *preceding* decision: the read
+-- happens before the write, deliberately, so that a request never scores
+-- against the pin it is about to leave behind.
 alter table requests add column if not exists pin_model text;
 
 -- The harness's own id for the turn, promoted out of the `record` jsonb.

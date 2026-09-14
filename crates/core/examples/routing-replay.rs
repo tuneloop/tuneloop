@@ -30,17 +30,22 @@
 //! `(tenant, session_id, agent_id)` before anything depends on it, and a
 //! disagreement is a key problem rather than a modelling one.
 //!
-//! A disagreement is not automatically a bug, and the report separates the two
-//! causes it can have. A developer who runs `/model` mid-session genuinely
-//! changed models, and the pin is right to be stale until the next seam — that
-//! shows up as a disagreement on a row whose *lineage* served more than one
-//! model. Two lineages sharing one key is the failure that matters, and it
-//! shows up as a disagreement inside a lineage that only ever used one.
+//! A disagreement is not automatically a bug, and it is attributed by **cache
+//! prefix** rather than by model. A row that shares a prefix with the row that
+//! pinned is continuing that conversation, so one conversation was served by two
+//! models: the client changed its mind and the pin is stale, not wrong. A row
+//! that shares none is a different conversation on the same key, which is what a
+//! collision looks like — and also what one session starting something new looks
+//! like, so it is printed for inspection rather than asserted to be zero.
 //!
-//! The excuse is deliberately scoped to the lineage and not the session, since
-//! the session is the looser test and would wave through exactly the failure
-//! being looked for: two lineages inside one session sharing a key read as a
-//! session that simply "used more than one model".
+//! Attributing it by model instead is the trap, and this file fell into it: the
+//! first version asked whether the lineage had ever been served more than one
+//! model. Both models in a disagreement are by construction in that set — the
+//! row contributes one and the pin carries the other — so the answer was always
+//! yes and "unexplained disagreement" was identically zero **for any corpus**.
+//! It reported zero because it could report nothing else. The anchors digest
+//! content and say nothing about the model, which is what makes them an
+//! independent signal.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
@@ -80,9 +85,18 @@ struct PinScore {
     agreed: u32,
     /// The pin named a different model than the one that served.
     disagreed: u32,
-    /// …of which: this lineage really did serve more than one model, so the
-    /// client changed its mind and the pin is stale rather than wrong.
+    /// …of which: this row continues the same conversation the pin was written
+    /// for — it shares a cache prefix with it — so one conversation was served
+    /// by two models and the pin is stale rather than wrong.
     disagreed_after_a_model_change: u32,
+    /// …and of the rest: the pinning row and this one carry unrelated
+    /// conversations. Two lineages on one key would look like this — and so
+    /// would one session whose developer started something genuinely new, which
+    /// is why this is reported for inspection rather than asserted to be zero.
+    disagreed_no_shared_prefix: u32,
+    /// …and: the pinning row anchored nothing, so there is no prefix to compare
+    /// and the question cannot be answered for this row at all.
+    disagreed_unattributable: u32,
     /// Rows that did not pin and found nothing — the pin had expired, or the
     /// lineage's opening turn was never captured.
     missed: u32,
@@ -96,7 +110,7 @@ struct PinScore {
     /// whole until partway through this corpus, and a row without them derives
     /// an *empty* lineage — so every one of them keys to the same anonymous
     /// pin, and they would be scored against each other as though they were one
-    /// long conversation. On this corpus that is 770 of 1295 rows.
+    /// long conversation. On this corpus that is 841 of 1,294 rows.
     no_lineage: u32,
 }
 
@@ -132,16 +146,12 @@ fn main() {
     // --- the pin replay ---------------------------------------------------
     let mut pins = PinStore::new();
     let mut pin_score = PinScore::default();
-    // Which models each *lineage* was ever served by, so a disagreement caused
-    // by a developer running `/model` can be told from one caused by two
-    // lineages sharing a key. Needs a first pass, because the answer is about
-    // the whole lineage and the replay is in arrival order.
-    //
-    // Keyed on the lineage rather than the session deliberately: a session is
-    // the looser test, and it would excuse exactly the failure being looked
-    // for — two lineages inside one session sharing a key show up as a session
-    // that "used more than one model" and get waved through.
-    let mut models_per_lineage: HashMap<String, BTreeSet<String>> = HashMap::new();
+    // The cache anchors of the row that last wrote each key's pin, so a
+    // disagreement can be attributed without circularity. See the disagreement
+    // branch below for why this and not the models the lineage was served by:
+    // that answer is derived from the same two facts as the disagreement, so it
+    // is always "yes" and the check can never fail.
+    let mut digests_at_pin: HashMap<String, BTreeSet<u64>> = HashMap::new();
     // Every *raw* thread identity seen under each pin key, to catch a
     // derivation that collapses two concurrent lineages into one.
     //
@@ -168,15 +178,6 @@ fn main() {
             }
         })
         .collect();
-
-    for row in &rows {
-        let lineage = Lineage::read(|name| row.headers.get(name).map(String::as_str));
-        let key = PinKey::new(CacheScope::SELF_HOSTED, &lineage);
-        models_per_lineage
-            .entry(key.as_str().to_string())
-            .or_default()
-            .insert(row.upstream_model.clone());
-    }
 
     for row in &rows {
         let Some(wire) = parse_wire(&row.wire) else {
@@ -218,6 +219,18 @@ fn main() {
                 row.at_ms + row.ttft_ms.unwrap_or(0),
             );
             pin_score.written += 1;
+            // What conversation this decision was taken for, so a later
+            // disagreement can be attributed to a model change or to a
+            // collision without reasoning in a circle.
+            // What this row LEFT BEHIND, not what it probed for. The next turn
+            // of the same conversation probes for exactly these, which is the
+            // pairing `ShadowTable::observe`/`probe` already use -- intersecting
+            // two probe sets instead would ask whether both rows were looking
+            // for the same thing rather than whether one continues the other.
+            digests_at_pin.insert(
+                pin_key.as_str().to_string(),
+                anchors.stores().map(|(digest, _)| digest).collect(),
+            );
         } else if inherits(&read.turn) {
             // Only rows that *inherit* are scored. §5's branch table: a
             // continuation, a harness call with no lineage of its own, and an
@@ -235,19 +248,40 @@ fn main() {
                     } else {
                         pin_score.disagreed += 1;
                         *disagreements_by_kind.entry(label(&read.turn)).or_default() += 1;
-                        let changed = models_per_lineage
+                        // Does this row continue the conversation that wrote the
+                        // pin, or a different one that landed on the same key?
+                        //
+                        // Answered by the cache anchors, which digest *content*
+                        // and say nothing about the model — so they are
+                        // independent of the disagreement itself. Sharing a
+                        // prefix with the pinning row means one conversation
+                        // served by two models, which is the client changing its
+                        // mind and is the pin being stale rather than wrong.
+                        // Sharing no prefix means two conversations under one
+                        // key, which is the failure the key exists to prevent.
+                        let written: Option<&BTreeSet<u64>> = digests_at_pin
                             .get(pin_key.as_str())
-                            .is_some_and(|models| models.len() > 1);
-                        if changed {
-                            pin_score.disagreed_after_a_model_change += 1;
+                            .filter(|written| !written.is_empty());
+                        match written {
+                            // The pinning row anchored nothing (`Warmth::
+                            // Unmarked`), so there is no prefix to share and the
+                            // test says nothing either way. Counted apart rather
+                            // than as a key problem: an inconclusive check that
+                            // reports as a failure is as useless as one that
+                            // reports as a pass.
+                            None => pin_score.disagreed_unattributable += 1,
+                            Some(written) => {
+                                if anchors.digests().iter().any(|d| written.contains(d)) {
+                                    pin_score.disagreed_after_a_model_change += 1;
+                                } else {
+                                    pin_score.disagreed_no_shared_prefix += 1;
+                                }
+                            }
                         }
                     }
                 }
                 None => pin_score.missed += 1,
             }
-            // The `NextPromptSuggestion` case the design requires explicitly:
-            // it shares the developer's key, so under a `pins()` that let it
-            // through it would have overwritten the developer's decision.
         }
 
         // The `NextPromptSuggestion` case the design requires explicitly. It
@@ -369,21 +403,34 @@ fn main() {
             "   scored                   {:5}   agreement={agreement:5.1}%",
             pin_score.scored
         );
+        println!("   disagreed                {:5}", pin_score.disagreed);
         println!(
-            "   disagreed                {:5}   of which this lineage really changed model: {}",
-            pin_score.disagreed, pin_score.disagreed_after_a_model_change,
+            "      same conversation, two models  {:5}   client changed model; the pin is stale, \
+             not wrong",
+            pin_score.disagreed_after_a_model_change
         );
-        let key_problems = pin_score.disagreed - pin_score.disagreed_after_a_model_change;
         println!(
-            "   unexplained disagreement {key_problems:5}   <- a key problem if this is not zero"
+            "      unrelated conversations        {:5}   <- inspect: a key collision looks like \
+             this,",
+            pin_score.disagreed_no_shared_prefix
+        );
+        println!("{:<41}and so does one session starting something new", "");
+        println!(
+            "      cannot attribute               {:5}   the pinning row anchored nothing",
+            pin_score.disagreed_unattributable
         );
         for (kind, n) in &disagreements_by_kind {
             println!("      disagreed as {kind:<32} {n:5}");
         }
+        let inheriting = pin_score.scored + pin_score.missed;
         println!(
-            "   pin missed               {:5}   (expired, or the lineage's opening turn \
-             predates the corpus)",
-            pin_score.missed
+            "   pin missed               {:5}   {:.1}% of the {inheriting} inheriting rows found \
+             nothing",
+            pin_score.missed,
+            100.0 * pin_score.missed as f64 / inheriting as f64,
+        );
+        println!(
+            "\n   NOTE: agreement is over rows that FOUND a pin, so a key that is too *fine*\n                hides in `pin missed` rather than lowering it. Read the two together."
         );
     }
 

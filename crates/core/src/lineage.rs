@@ -49,13 +49,20 @@
 //!
 //! ## Why the session is derived too
 //!
-//! Codex's plain `session-id` header is a newer addition than the metadata: 42
-//! of 141 captured Codex requests carry the metadata and no `session-id` header
-//! at all, and every one of the 99 that carry both agree. Reading the header
-//! alone leaves those 42 with a null session — a degenerate key on a wire where
-//! PLAN.md records 29 of 32 requests as subagent traffic. The metadata is
-//! strictly more available and costs nothing extra, because deriving the agent
-//! has already parsed it.
+//! Not availability. An earlier version of this comment claimed 42 of 141
+//! captured Codex requests send the metadata and no `session-id` header; that
+//! was wrong, and the way it was wrong is worth keeping. All 141 carry both,
+//! and all 141 agree. The 42 were rows whose `session_id` *column* is null —
+//! because the gateway of the day read only `x-claude-code-session-id`. That is
+//! a fact about our own code, not about Codex, and reading it off a derived
+//! column rather than off the captured headers is what made it look like one.
+//!
+//! The real reason is consistency: the agent half must come from the metadata,
+//! and taking the session from the same statement keeps the two halves of one
+//! key from disagreeing when the harness changes one of them. The blob is
+//! already parsed for the thread, so it costs nothing. The header fallback
+//! stays because it is free and because a future Codex that drops `session_id`
+//! from the blob should degrade to it rather than to a null session.
 
 /// Which conversation, and which thread of it.
 ///
@@ -113,10 +120,23 @@ impl Lineage {
             // producing a null session.
             let session = field("session_id").or_else(|| generic_session(&header));
             let thread = field("thread_id");
+            // The harness's own word for whose turn this is. Used only to
+            // refuse the main-thread collapse below, never to grant it: a
+            // subagent must not end up on the developer's key on the strength
+            // of a `thread_id` that happens to equal the session.
+            //
+            // Not reachable on captured traffic — all 30 subagent rows have a
+            // distinct `thread_id` — but the cost of the guard is one field
+            // read of a blob already parsed, and the cost of being wrong is a
+            // subagent overwriting the developer's decision, which is the exact
+            // failure the key exists to prevent. Closed by construction rather
+            // than by corpus observation.
+            let spawned = field("thread_source").as_deref() == Some("subagent")
+                || field("parent_thread_id").is_some();
             return Self {
                 // The thread, unless it *is* the session — see the module doc.
                 agent_id: match (&thread, &session) {
-                    (Some(thread), Some(session)) if thread == session => None,
+                    (Some(thread), Some(session)) if thread == session && !spawned => None,
                     _ => thread,
                 },
                 session_id: session,
@@ -255,6 +275,39 @@ mod tests {
         );
     }
 
+    /// A subagent must never land on the developer's key, even if its
+    /// `thread_id` matches the session. Not seen in captures — the guard exists
+    /// so that the case is closed by construction rather than by observation,
+    /// because the failure is a spawn overwriting the developer's decision.
+    #[test]
+    fn a_spawn_never_collapses_onto_the_main_thread() {
+        let got = lineage(&[(
+            "x-codex-turn-metadata",
+            r#"{"session_id":"s1","thread_id":"s1","thread_source":"subagent"}"#,
+        )]);
+        assert_eq!(got.session_id.as_deref(), Some("s1"));
+        assert_eq!(
+            got.agent_id.as_deref(),
+            Some("s1"),
+            "it says it is a spawn, so it gets a lineage of its own"
+        );
+        assert!(!got.is_main_thread());
+
+        // A parent pointer says the same thing when `thread_source` does not.
+        let got = lineage(&[(
+            "x-codex-turn-metadata",
+            r#"{"session_id":"s1","thread_id":"s1","parent_thread_id":"s0"}"#,
+        )]);
+        assert!(!got.is_main_thread());
+
+        // And the ordinary main thread is still the main thread.
+        let got = lineage(&[(
+            "x-codex-turn-metadata",
+            r#"{"session_id":"s1","thread_id":"s1","thread_source":"user"}"#,
+        )]);
+        assert!(got.is_main_thread());
+    }
+
     #[test]
     fn a_harness_that_states_nothing_but_a_session_is_one_main_thread() {
         let got = lineage(&[("session-id", "01a08239-be14")]);
@@ -296,9 +349,10 @@ mod tests {
 
     // --- the edges --------------------------------------------------------
 
-    /// 42 of 141 captured Codex requests carry the metadata and no `session-id`
-    /// header. Reading the header alone leaves every one of them with a null
-    /// session — on the wire where subagent traffic is the majority.
+    /// Not a case seen in the corpus — all 141 captured Codex requests carry
+    /// both — but the metadata is the half that must be read for the thread, so
+    /// the session is taken from it too rather than from a header that could
+    /// drift away from it.
     #[test]
     fn codex_without_the_session_header_still_has_a_session() {
         let got = lineage(&[(

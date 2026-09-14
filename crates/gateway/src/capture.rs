@@ -148,10 +148,15 @@ impl InFlight {
             // One derivation for both wires, because the pin key depends on
             // both halves and each harness states them differently. This does
             // parse `x-codex-turn-metadata` -- a few hundred bytes of JSON, not
-            // the 150KB body the hot-path rule is about -- which buys a session
-            // id for the 42 captured Codex requests that send the metadata and
-            // no `session-id` header, and an `agent_id` that names a thread
-            // instance rather than a subagent *kind*. See `Lineage`.
+            // the 150KB body the hot-path rule is about -- which is what buys an
+            // `agent_id` naming a thread instance rather than a subagent *kind*.
+            // See `Lineage`.
+            //
+            // §4's table describes the named relay as doing "nothing" on the
+            // request path. This is the exception, and it is deliberate: the
+            // lineage has to be on that path by R2 anyway, and a ~1KB parse is
+            // microseconds against the sub-1ms budget. It should be measured
+            // rather than assumed when R2 reports `dispatch_ms` by kind.
             lineage: Lineage::read(|name| headers.get(name).and_then(|value| value.to_str().ok())),
             betas: headers
                 .get_all("anthropic-beta")
