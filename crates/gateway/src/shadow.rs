@@ -13,20 +13,34 @@
 //! exist yet. Running it where the body is *already* parsed for `Shape` costs
 //! a live request nothing and keeps the rule intact.
 //!
-//! That placement buys one caveat, stated rather than discovered later: the
-//! writer sees exchanges in **completion** order, so a long turn is scored
-//! after shorter ones that started later. Within one conversation that cannot
-//! happen, because an agent's next call waits for the previous answer. Across
-//! conversations the prefixes differ, so the entries do not meet. What it does
-//! mean is that the warmth recorded here is very slightly more pessimistic
-//! than a request-path lookup would be, and when the decision moves to the
-//! request path it will read from `message_start` at first token instead.
+//! That placement buys one caveat, and the caveat as first stated was wrong in
+//! both halves — which is worth keeping, because a note claiming an error is
+//! harmless is exactly the kind that stops being re-derived.
+//!
+//! It said: the writer sees exchanges in **completion** order, so a long turn
+//! is scored after shorter ones that started later; within one conversation
+//! that cannot happen, because an agent's next call waits for the previous
+//! answer; so the warmth recorded here is very slightly more *pessimistic* than
+//! a request-path lookup would be.
+//!
+//! Neither held. A subagent runs concurrently with its parent, so out-of-order
+//! scoring happens inside one conversation routinely. And the error it produced
+//! was a false **warm** — the expensive direction, not the safe one: thirteen
+//! of them over 782 scored cluster requests, against zero in every replay.
+//!
+//! The cause was one clock, not the thread. Both `probe` and `observe` stamped
+//! the request's arrival, so a subagent received later and answered sooner left
+//! an entry dated from *its* arrival that the parent, probing from earlier,
+//! read as live. `observe` now stamps `message_start` — carried through the
+//! channel on [`Captured::first_byte_at_ms`], because the writer has no way to
+//! recover it — and a `cache::Entry` is live over an interval rather than until
+//! an expiry. The inversion is no longer a bug to fix; it is unrepresentable.
 
 use tuneloop_core::cache::{self, CacheScope, ShadowTable};
 use tuneloop_core::record::Usage;
 use tuneloop_core::turn::{self, Turn};
 
-use crate::capture::InFlight;
+use crate::capture::Captured;
 
 /// Entries kept before expired ones are swept. Generous: an entry is a few
 /// tens of bytes and expires on the provider's own clock, so this is a
@@ -69,10 +83,20 @@ impl RoutingShadow {
     /// because the two halves must happen in this order. Probing *after*
     /// observing would find the entry this very request just wrote, and every
     /// request would read warm: a 100% accuracy figure that means nothing.
-    pub fn decide(&mut self, in_flight: &InFlight, status: u16, usage: &Usage) -> ShadowDecision {
-        if !carries_a_decision(in_flight, status) {
+    ///
+    /// The two halves also read **different clocks**, and that is the whole of
+    /// the correction this carries. A probe asks what was live when the request
+    /// arrived; an observation records what the provider reported at
+    /// `message_start`, which is a stream's length later. Stamping arrival on
+    /// both — which this did — let a short subagent scored ahead of its longer
+    /// parent leave an entry the parent read as live, having probed from before
+    /// the sibling was written. Thirteen false warms on the cluster, against
+    /// zero in every replay, and no bug in the table at all.
+    pub fn decide(&mut self, captured: &Captured, usage: &Usage) -> ShadowDecision {
+        if !carries_a_decision(captured) {
             return ShadowDecision::default();
         }
+        let in_flight = &captured.in_flight;
         let Ok(body) = serde_json::from_slice::<serde_json::Value>(&in_flight.request_body) else {
             return ShadowDecision::default();
         };
@@ -92,13 +116,16 @@ impl RoutingShadow {
             &in_flight.model_upstream,
         );
 
+        // Arrival: what a request-path probe would have found, which is what
+        // this column is a stand-in for until the decision moves there.
         let warmth = self.table.probe(scope, &anchors, in_flight.received_at_ms);
 
+        // `message_start`: when the provider actually reported holding this.
         self.table.observe(
             scope,
             &anchors,
             usage.cache_read_tokens + usage.cache_creation_tokens,
-            in_flight.received_at_ms,
+            captured.observed_at_ms(),
         );
 
         ShadowDecision {
@@ -128,21 +155,21 @@ impl RoutingShadow {
 /// - **Errors.** A 4xx or 5xx reports no usage, so observing it would record
 ///   a prefix as worth nothing. `observe` already ignores a zero, but the
 ///   *probe* would still be recorded as a prediction nothing can score.
-fn carries_a_decision(in_flight: &InFlight, status: u16) -> bool {
-    !in_flight.unmatched_route
-        && !in_flight.path.ends_with("/count_tokens")
-        && (200..300).contains(&status)
+fn carries_a_decision(captured: &Captured) -> bool {
+    !captured.in_flight.unmatched_route
+        && !captured.in_flight.path.ends_with("/count_tokens")
+        && (200..300).contains(&captured.status)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::InFlight;
     use tuneloop_core::config::Wire;
     use tuneloop_core::record::UsageSource;
 
     fn in_flight(body: &str) -> InFlight {
-        let mut flight =
-            InFlight::begin("tl_ab", "POST", "/v1/messages", &http::HeaderMap::new());
+        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &http::HeaderMap::new());
         flight.wire = Wire::AnthropicMessages;
         flight.provider_id = "anthropic".to_string();
         flight.model_upstream = "claude-opus-5".to_string();
@@ -159,6 +186,34 @@ mod tests {
         }
     }
 
+    /// An exchange as the writer sees it. `took_ms` is the gap from arrival to
+    /// `message_start` — the two clocks this module has to keep apart, so the
+    /// helper makes stating them unavoidable rather than convenient.
+    fn exchange(in_flight: InFlight, status: u16, took_ms: u64) -> Captured {
+        let first_byte_at_ms = in_flight.received_at_ms + took_ms;
+        Captured {
+            in_flight,
+            status,
+            error_kind: None,
+            upstream_request_id: None,
+            response_body: bytes::Bytes::new(),
+            response_headers: Default::default(),
+            response_truncated: false,
+            ttft_ms: Some(took_ms),
+            duration_ms: took_ms,
+            dispatch_ms: Some(1),
+            upstream_ttft_ms: Some(took_ms),
+            classifier_ms: None,
+            first_byte_at_ms: Some(first_byte_at_ms),
+            client_aborted: false,
+        }
+    }
+
+    /// The common case: a turn answered promptly and scored in order.
+    fn served(body: &str) -> Captured {
+        exchange(in_flight(body), 200, 500)
+    }
+
     /// A trimmed Claude Code body: the breakpoint on the second system block,
     /// and an ask that is not a tool result.
     fn ask(text: &str) -> String {
@@ -172,8 +227,7 @@ mod tests {
 
     #[test]
     fn a_developers_ask_is_recorded_as_one() {
-        let flight = in_flight(&ask("add a retry"));
-        let got = RoutingShadow::new().decide(&flight, 200, &usage(0, 41_928));
+        let got = RoutingShadow::new().decide(&served(&ask("add a retry")), &usage(0, 41_928));
 
         assert_eq!(got.turn_kind.as_deref(), Some("user"));
         assert_eq!(got.harness_prompt_kind, None);
@@ -185,8 +239,7 @@ mod tests {
     /// this very request just wrote, and every request would read warm.
     #[test]
     fn a_request_never_reads_the_entry_it_is_about_to_write() {
-        let flight = in_flight(&ask("first"));
-        let got = RoutingShadow::new().decide(&flight, 200, &usage(0, 41_928));
+        let got = RoutingShadow::new().decide(&served(&ask("first")), &usage(0, 41_928));
         assert_eq!(got.cache_warmth.as_deref(), Some("cold"));
     }
 
@@ -194,15 +247,49 @@ mod tests {
     fn the_next_turn_reads_warm_with_the_prefix_the_provider_reported() {
         let mut shadow = RoutingShadow::new();
 
-        let first = in_flight(&ask("first"));
-        shadow.decide(&first, 200, &usage(0, 41_928));
+        // Answered 500ms in, so the entry is dated from there.
+        let first = served(&ask("first"));
+        shadow.decide(&first, &usage(0, 41_928));
 
         let mut second = in_flight(&ask("second"));
-        second.received_at_ms = first.received_at_ms + 1_000;
-        let got = shadow.decide(&second, 200, &usage(41_928, 200));
+        second.received_at_ms = first.in_flight.received_at_ms + 1_000;
+        let got = shadow.decide(&exchange(second, 200, 500), &usage(41_928, 200));
 
         assert_eq!(got.cache_warmth.as_deref(), Some("warm"));
         assert_eq!(got.cache_prefix_tokens, Some(41_928));
+    }
+
+    /// The thirteen false warms, in the shape they actually occurred.
+    ///
+    /// The writer drains in completion order, so a subagent received *after*
+    /// its parent but answering in a fraction of the time is scored first. Both
+    /// sides used to stamp arrival, which dated the subagent's entry from 10s
+    /// and let the parent — probing from 0s — read it as live: warm on a prefix
+    /// built by a request that, from its point of view, had not happened.
+    ///
+    /// All thirteen were on one Bedrock model added after the replay corpus was
+    /// captured, which is why no replay could have caught this and why it is
+    /// pinned here instead.
+    #[test]
+    fn a_sibling_scored_out_of_order_does_not_fabricate_a_warm_prefix() {
+        let mut shadow = RoutingShadow::new();
+
+        let parent = in_flight(&ask("plan the migration"));
+        let start = parent.received_at_ms;
+
+        // Received 10s later, answered in 3s, and scored first.
+        let mut subagent = in_flight(&ask("plan the migration"));
+        subagent.received_at_ms = start + 10_000;
+        shadow.decide(&exchange(subagent, 200, 3_000), &usage(0, 41_928));
+
+        // The parent, scored second, asking about the moment it arrived.
+        let got = shadow.decide(&exchange(parent, 200, 20_000), &usage(0, 41_928));
+        assert_eq!(
+            got.cache_warmth.as_deref(),
+            Some("cold"),
+            "nothing was cached when this request arrived"
+        );
+        assert_eq!(got.cache_prefix_tokens, None);
     }
 
     #[test]
@@ -210,7 +297,7 @@ mod tests {
         let body = r#"{"max_tokens":64,
             "system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents.\n"}],
             "messages":[{"role":"user","content":"<transcript></transcript>"}]}"#;
-        let got = RoutingShadow::new().decide(&in_flight(body), 200, &usage(0, 0));
+        let got = RoutingShadow::new().decide(&served(body), &usage(0, 0));
 
         assert_eq!(got.turn_kind.as_deref(), Some("harness"));
         assert_eq!(got.harness_prompt_kind.as_deref(), Some("security_monitor"));
@@ -223,7 +310,7 @@ mod tests {
     fn count_tokens_is_not_a_turn() {
         let mut flight = in_flight(&ask("add a retry"));
         flight.path = "/v1/messages/count_tokens".to_string();
-        let got = RoutingShadow::new().decide(&flight, 200, &usage(0, 0));
+        let got = RoutingShadow::new().decide(&exchange(flight, 200, 500), &usage(0, 0));
 
         assert_eq!(got, ShadowDecision::default());
     }
@@ -232,7 +319,7 @@ mod tests {
     fn a_failed_request_is_not_scored() {
         let flight = in_flight(&ask("add a retry"));
         assert_eq!(
-            RoutingShadow::new().decide(&flight, 429, &usage(0, 0)),
+            RoutingShadow::new().decide(&exchange(flight, 429, 500), &usage(0, 0)),
             ShadowDecision::default()
         );
     }
@@ -242,7 +329,7 @@ mod tests {
         let mut flight = in_flight("{}");
         flight.unmatched_route = true;
         assert_eq!(
-            RoutingShadow::new().decide(&flight, 200, &usage(0, 0)),
+            RoutingShadow::new().decide(&exchange(flight, 200, 500), &usage(0, 0)),
             ShadowDecision::default()
         );
     }
@@ -256,15 +343,19 @@ mod tests {
         let mut zai = in_flight(&ask("hello"));
         zai.provider_id = "zai".to_string();
         zai.model_upstream = "glm-5.2".to_string();
-        shadow.decide(&zai, 200, &usage(0, 41_928));
+        let received_at_ms = zai.received_at_ms;
+        shadow.decide(&exchange(zai, 200, 500), &usage(0, 41_928));
 
         let mut other = in_flight(&ask("hello"));
         other.provider_id = "openrouter".to_string();
         other.model_upstream = "glm-5.2".to_string();
-        other.received_at_ms = zai.received_at_ms + 1_000;
+        other.received_at_ms = received_at_ms + 1_000;
 
         assert_eq!(
-            shadow.decide(&other, 200, &usage(0, 0)).cache_warmth.as_deref(),
+            shadow
+                .decide(&exchange(other, 200, 500), &usage(0, 0))
+                .cache_warmth
+                .as_deref(),
             Some("cold")
         );
     }
@@ -286,7 +377,7 @@ mod tests {
             r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}]}"#,
         );
 
-        let got = RoutingShadow::new().decide(&flight, 200, &usage(0, 12_000));
+        let got = RoutingShadow::new().decide(&exchange(flight, 200, 500), &usage(0, 12_000));
         assert_eq!(got.turn_kind.as_deref(), Some("user"));
         assert_eq!(got.turn_id.as_deref(), Some("01a0920e-786f"));
     }

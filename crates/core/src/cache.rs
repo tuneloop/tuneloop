@@ -267,10 +267,30 @@ pub struct ShadowTable {
     capacity: usize,
 }
 
+/// What the provider was holding for one prefix, and over what interval.
+///
+/// The interval is the part that was learned. An entry used to carry only an
+/// expiry, which makes "is this live" a question about the *reader's* clock
+/// alone — so a table written out of order answers differently from the same
+/// table written in order. That is the whole of the thirteen false warms: a
+/// subagent scored before its parent left an entry the parent then read as
+/// live, having probed with a timestamp from before the sibling was written.
+///
+/// With both ends recorded, an entry is live over `[created, expires)` and no
+/// probe can find one written after the moment it is asking about. The
+/// inversion stops being a bug to fix and becomes a state that cannot be
+/// represented.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     tokens: u64,
+    created_at_ms: u64,
     expires_at_ms: u64,
+}
+
+impl Entry {
+    fn live_at(&self, now_ms: u64) -> bool {
+        self.created_at_ms <= now_ms && now_ms < self.expires_at_ms
+    }
 }
 
 impl ShadowTable {
@@ -289,7 +309,7 @@ impl ShadowTable {
         }
         for digest in &anchors.probe {
             if let Some(entry) = self.entries.get(&(scope, *digest)) {
-                if entry.expires_at_ms > now_ms {
+                if entry.live_at(now_ms) {
                     return Warmth::Warm {
                         tokens: entry.tokens,
                     };
@@ -308,9 +328,13 @@ impl ShadowTable {
     /// prefix there is and the one most worth not throwing away.
     ///
     /// Anthropic reports both in `message_start`, which arrives at first token
-    /// rather than at the end of the stream. Nothing here depends on that, and
-    /// the caller decides when to call — but a caller that waits for the end
-    /// of a long stream leaves the table stale for the length of the turn.
+    /// rather than at the end of the stream.
+    ///
+    /// `now_ms` is **when the provider said this**, not when the request
+    /// arrived, and the difference is not a detail: it is both ends of the
+    /// entry's live interval. Passing an arrival time here dates a prefix from
+    /// before it existed, which is what a caller draining in completion order
+    /// did to produce thirteen false warms. See [`Entry`].
     pub fn observe(&mut self, scope: CacheScope, anchors: &Anchors, live_tokens: u64, now_ms: u64) {
         // Nothing is cached, so recording an entry would assert warmth that
         // does not exist — the one error class this design has none of.
@@ -318,13 +342,27 @@ impl ShadowTable {
             return;
         }
         for anchor in &anchors.store {
-            self.entries.insert(
-                (scope, anchor.digest),
-                Entry {
-                    tokens: live_tokens,
-                    expires_at_ms: now_ms.saturating_add(anchor.ttl_ms),
-                },
-            );
+            let entry = Entry {
+                tokens: live_tokens,
+                created_at_ms: now_ms,
+                expires_at_ms: now_ms.saturating_add(anchor.ttl_ms),
+            };
+            match self.entries.entry((scope, anchor.digest)) {
+                // The newer observation of a prefix wins, whichever order the
+                // two are applied in. A caller draining in completion order
+                // hands these over out of sequence, and letting an older
+                // reading overwrite a newer one would expire the entry early —
+                // a false cold rather than a false warm, but still an answer
+                // that depends on arrival order at the table.
+                std::collections::hash_map::Entry::Occupied(mut held) => {
+                    if held.get().created_at_ms <= entry.created_at_ms {
+                        held.insert(entry);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(entry);
+                }
+            }
         }
         if self.entries.len() > self.capacity {
             self.sweep(now_ms);
@@ -863,6 +901,56 @@ mod tests {
         assert!(table
             .probe(scope("claude-sonnet-5"), &anchors, 2 * MINUTE)
             .is_warm());
+    }
+
+    /// The thirteen false warms, reduced to three lines.
+    ///
+    /// On the cluster the writer drained in *completion* order while both sides
+    /// stamped the request's arrival, so a subagent received at 10s and
+    /// answered at 13s was scored before its parent, which arrived at 0 and ran
+    /// for 20. The parent then probed with its own earlier timestamp and found
+    /// the sibling's entry live — warm on a prefix built by a request that, from
+    /// its point of view, had not happened yet.
+    ///
+    /// An entry is live over an interval, not merely until an expiry. Without
+    /// the lower bound the answer depends on the order the table happens to be
+    /// written in, which is exactly the property that broke.
+    #[test]
+    fn a_probe_cannot_find_an_entry_written_after_it() {
+        let anchors = anth(&claude_code("hello", true));
+        let mut table = ShadowTable::new(64);
+        table.observe(scope("claude-opus-5"), &anchors, 41_928, 13 * MINUTE);
+
+        assert_eq!(
+            table.probe(scope("claude-opus-5"), &anchors, 0),
+            Warmth::Cold,
+            "the entry did not exist yet at the moment being asked about"
+        );
+        assert!(
+            table
+                .probe(scope("claude-opus-5"), &anchors, 14 * MINUTE)
+                .is_warm(),
+            "and it is plainly live a minute after it was written"
+        );
+    }
+
+    /// The same order-independence on the writing side. A caller draining in
+    /// completion order hands observations over out of sequence, and an older
+    /// reading overwriting a newer one would expire the entry early.
+    #[test]
+    fn an_older_observation_does_not_overwrite_a_newer_one() {
+        let anchors = anth(&claude_code("hello", true));
+        let mut table = ShadowTable::new(64);
+
+        table.observe(scope("claude-opus-5"), &anchors, 41_928, 10 * MINUTE);
+        // A request that reached the provider earlier, scored afterwards.
+        table.observe(scope("claude-opus-5"), &anchors, 30_000, 2 * MINUTE);
+
+        assert_eq!(
+            table.probe(scope("claude-opus-5"), &anchors, 12 * MINUTE),
+            Warmth::Warm { tokens: 41_928 },
+            "the later reading is the current one, whichever order they arrive in"
+        );
     }
 
     #[test]

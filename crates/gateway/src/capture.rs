@@ -240,6 +240,24 @@ impl Timings {
         first_byte_at.map(|at| at.duration_since(self.started).as_millis() as u64)
     }
 
+    /// Wall-clock time of the first upstream byte — for Anthropic, the
+    /// `message_start` frame that reports what the cache holds.
+    ///
+    /// Derived from the request's arrival stamp plus the monotonic gap since,
+    /// rather than read from the system clock a second time. That keeps it on
+    /// exactly the timeline `received_at_ms` is on, which is what the prefix
+    /// table compares the two against: an observation stamped from one clock
+    /// and a probe from another would put the interval arithmetic in
+    /// `cache::Entry` back where it started.
+    pub fn first_byte_at_ms(
+        &self,
+        received_at_ms: u64,
+        first_byte_at: Option<Instant>,
+    ) -> Option<u64> {
+        self.ttft_ms(first_byte_at)
+            .map(|elapsed| received_at_ms.saturating_add(elapsed))
+    }
+
     pub fn duration_ms(&self, now: Instant) -> u64 {
         now.duration_since(self.started).as_millis() as u64
     }
@@ -263,7 +281,26 @@ pub struct Captured {
     pub dispatch_ms: Option<u64>,
     pub upstream_ttft_ms: Option<u64>,
     pub classifier_ms: Option<u64>,
+    /// Wall-clock time of the first upstream byte. Carried through the channel
+    /// rather than re-derived in the writer, which drains in completion order
+    /// and so has no way to recover when anything happened.
+    ///
+    /// This is the clock the prefix table dates an entry from; see
+    /// [`Timings::first_byte_at_ms`] and `cache::Entry`.
+    pub first_byte_at_ms: Option<u64>,
     pub client_aborted: bool,
+}
+
+impl Captured {
+    /// When the provider told us what it was holding.
+    ///
+    /// The fallback is unreachable rather than approximate: a response with no
+    /// first byte carried no `message_start`, so it reported no cached tokens,
+    /// and `ShadowTable::observe` discards a zero before the stamp is read.
+    pub fn observed_at_ms(&self) -> u64 {
+        self.first_byte_at_ms
+            .unwrap_or(self.in_flight.received_at_ms)
+    }
 }
 
 #[derive(Clone)]
@@ -319,7 +356,7 @@ async fn run(mut spool: Spool, mut rx: Receiver<Captured>) {
     let mut shadow = crate::shadow::RoutingShadow::new();
     while let Some(captured) = rx.recv().await {
         let mut record = build_record(&captured);
-        let decision = shadow.decide(&captured.in_flight, record.status, &record.usage);
+        let decision = shadow.decide(&captured, &record.usage);
         record.turn_kind = decision.turn_kind;
         record.harness_prompt_kind = decision.harness_prompt_kind;
         record.turn_id = decision.turn_id;
@@ -593,6 +630,10 @@ impl Drop for CaptureBody {
             return;
         };
         let now = Instant::now();
+        // Read before `in_flight` is moved into the struct below.
+        let first_byte_at_ms = state
+            .timings
+            .first_byte_at_ms(state.in_flight.received_at_ms, state.first_byte_at);
         self.capture.submit(Captured {
             in_flight: state.in_flight,
             status: state.status,
@@ -606,6 +647,7 @@ impl Drop for CaptureBody {
             dispatch_ms: state.timings.dispatch_ms(),
             upstream_ttft_ms: state.timings.upstream_ttft_ms(state.first_byte_at),
             classifier_ms: state.timings.classifier_ms(),
+            first_byte_at_ms,
             // Dropped before the stream ended: the client went away.
             client_aborted: !state.finished,
         });
@@ -884,6 +926,7 @@ mod tests {
         in_flight.request_body = Bytes::from_static(
             br#"{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"hi"}]}"#,
         );
+        let in_flight_received_at = in_flight.received_at_ms;
         Captured {
             in_flight,
             status: 200,
@@ -897,6 +940,7 @@ mod tests {
             dispatch_ms: Some(4),
             upstream_ttft_ms: Some(596),
             classifier_ms: None,
+            first_byte_at_ms: Some(in_flight_received_at + 600),
             client_aborted: false,
         }
     }
@@ -955,6 +999,7 @@ mod tests {
         in_flight.model_requested = Some("gpt-5.3-codex".into());
         in_flight.model_upstream = "gpt-5.3-codex".into();
         in_flight.request_body = Bytes::from_static(request);
+        let in_flight_received_at = in_flight.received_at_ms;
         Captured {
             in_flight,
             status: 200,
@@ -968,6 +1013,7 @@ mod tests {
             dispatch_ms: Some(3),
             upstream_ttft_ms: Some(297),
             classifier_ms: None,
+            first_byte_at_ms: Some(in_flight_received_at + 300),
             client_aborted: false,
         }
     }
