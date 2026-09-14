@@ -434,6 +434,18 @@ routing:
   `Config::resolve`, so `routing:` should be validated there and `classifier:`
   moved alongside it.
 
+  **Built as `Config::check_models(&Registry)`, not inside `Config::resolve`,
+  and the reason is an ordering one.** `resolve` turns `*_env` names into
+  credentials and hands back providers; a *model* id cannot be checked until
+  those providers are a `Registry`, which is built from what `resolve` returns.
+  So it is a second pass, called by both binaries right after the registry
+  exists, covering `classifier:` and every tier under `routing:`. Each tier
+  model is resolved on **both** wires `proxy` resolves with —
+  `anthropic_messages` and `openai_responses`, since `proxy` collapses
+  chat-completions callers onto the latter — because reachability is a property
+  of the pair: a tier model a Claude Code client can reach and a Codex client
+  cannot is a config that works until someone points Codex at it.
+
 `tuneloop-auto` is not a provider model and must not become one. A synthetic
 registry entry would make pricing, `Resolved` and the capture columns all treat a
 non-model as real. Two hooks instead: `proxy` intercepts the id **before**
@@ -698,7 +710,7 @@ aggregate and both were wrong in the first draft of this design:
   developer's pin once per turn. Replay: **19 such calls found a live decision on
   the developer's own key** and would have overwritten it.
 
-### R2 — `tuneloop-auto` resolves and forwards, with no intelligence
+### R2 — `tuneloop-auto` resolves and forwards, with no intelligence ✅
 
 Config, `advertised_models()`, interception before `registry.resolve`,
 `Timings::start()` moved into `proxy`, model rewrite. Every request routes to
@@ -708,6 +720,66 @@ Config, `advertised_models()`, interception before `registry.resolve`,
 `dispatch_ms` on **named** traffic unchanged at under 1ms; `dispatch_ms` on auto
 measured and reported separately. This is where the cost of the parse becomes a
 number instead of an argument.
+
+**Met, with one claim in that exit criterion withdrawn.** `scripts/latency-check.py`
+now sends the same turn twice — once naming a model, once naming
+`tuneloop-auto` — against an upstream that stalls 400ms on purpose, and asserts
+what reached it. Nineteen checks: the tier's model arrives upstream and the
+routed id does not, `route_tier`/`route_model`/`route_reason` land on the row,
+`model_requested` still says `tuneloop-auto`, and a named request records no
+decision at all. Both `dispatch_ms` figures read 0ms and the stall lands wholly
+in `upstream_ttft_ms`.
+
+**The parse is not in this number, and R2 was never going to put it there.**
+§4 says the parse lands on every `auto` request because telling a seam from a
+continuation needs `turn::read_of`. Nothing in R2 tells them apart — every
+request goes to `default_tier` — so no `auto` request parses a body, and the
+0ms measured here is a *floor*, not the cost §4 argues about. The harness that
+will report it exists and is wired; the number it reports changes at **R3**,
+which is the milestone that adds the parse and therefore the one whose exit
+criterion this sentence belongs to.
+
+Four things the milestone turned up that the design did not say:
+
+- **`count_tokens` needed the same interception, and §5 does not mention it.**
+  The branch table says `count_tokens` inherits, which is a statement about R3
+  and later. In R2 there is nothing to inherit, and `count_tokens` resolves the
+  model itself (`app.rs`, before the Bedrock/passthrough split) — so without an
+  interception of its own, every `count_tokens` call in an `auto` session 404s.
+  Claude Code calls it constantly and degrades quietly when it stops answering,
+  so this would have read as "auto sessions behave oddly" rather than as an
+  error.
+- **The pin had to stop naming `model_requested`.** §3 says the pin stores the
+  gateway model id; R1 implemented that as `model_requested`, which *was* one
+  until a client could send `tuneloop-auto`. A pin holding the routed id
+  re-resolves to nothing on the next continuation, reads as a miss, and sends a
+  turn already in flight to the default tier — the mid-turn re-decision the pin
+  exists to prevent, arriving through the feature that introduced the pin. It
+  now stores `InFlight::gateway_model()`: the routed model where there was one.
+- **The same correction applies to a query, not just to the code.**
+  `scripts/shadow-report.py` scored the pin as `pin_model = model_requested`.
+  On routed rows that compares a real model against `tuneloop-auto` and reports
+  `differs` for a pin working exactly as designed. It is now
+  `coalesce(route_model, model_requested)` — what served, whoever chose it.
+- **A translated response was going to name a model nobody serves.** A
+  passthrough relay echoes the provider's own bytes, so the client sees the real
+  model; a translated one has no bytes to echo and the gateway writes the name
+  itself, which was `model_requested`. Same class of bug as the pin, one layer
+  out.
+
+The clock now starts in the **handler** rather than in `proxy`, which is one
+step earlier than §6 asks for and for the same reason: `InFlight::begin` parses
+`x-codex-turn-metadata` to derive the lineage (`capture.rs`), and that work is
+the gateway's own. `capture.rs` asked for it to be measured rather than assumed
+when R2 reported `dispatch_ms` by kind. Measured: below the millisecond the
+column records, on both paths, which at this resolution is the answer.
+
+**`default_tier` is `t3` in the shipped config, so R2 routes every `auto`
+request to Opus.** That is not an oversight and it is not a saving: §8 makes the
+default tier the landing place for every "we could not tell", and escalation is
+never cost-gated. A dogfood session on `tuneloop-auto` today costs what an Opus
+session costs. The savings arrive with the rules and the EV arithmetic at R5,
+measured against this as the baseline.
 
 ### R3 — turn kinds route differently, still no classifier
 
@@ -754,11 +826,20 @@ with the ability to revert a single rule without reverting the router.
 ## 12. Schema
 
 Migration 009 landed with R1 and carries the three columns R1 actually writes —
-`pin_hit`, `pin_model`, and `turn_id` promoted out of the jsonb. The rest below
-belong to the milestone that first writes them, rather than to one migration
-that adds columns nothing fills.
+`pin_hit`, `pin_model`, and `turn_id` promoted out of the jsonb. Migration 010
+landed with R2 and carries `route_tier`, `route_model` and `route_reason`. The
+rest below belong to the milestone that first writes them, rather than to one
+migration that adds columns nothing fills.
 
-- `route_tier`, `route_model`, `route_reason` — the decision and why
+- `route_tier`, `route_model`, `route_reason` — the decision and why. **Landed
+  in 010, and the first columns here that are not shadow**: they record what the
+  client was actually served on. All three are null on named traffic, which is
+  what keeps "was the router consulted" a query — `model_requested` holds the
+  id the client sent and these say what it became. R2 writes one reason,
+  `default_tier`, because it has no other; the rest of §8's table arrives with
+  the milestone that can produce it. This is also the column that closes 009's
+  own caveat, where a null `pin_hit` could not distinguish a Redis failure from
+  a row that carried no decision at all.
 - `predicted_model` — what the router would have chosen, for R5's shadow and for
   any later holdout
 - `pin_hit` — so `pin_missed` frequency is a query rather than a guess.

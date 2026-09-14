@@ -221,20 +221,45 @@ def pins(q, since):
     print("  protected. An UNAVAILABLE is Redis, and must never read as a miss.")
 
     print("\n  does the pin name what actually served?\n")
+    # `coalesce(route_model, model_requested)` rather than `model_requested`
+    # alone, and the difference arrived with R2. A routed request carries
+    # `tuneloop-auto` in `model_requested` and the model that answered in
+    # `route_model`, so comparing against the former reports DIFFERS on every
+    # routed row -- a pin working exactly as intended, scored as a
+    # disagreement. What is wanted on both is "what served", whoever chose it.
     rows = q(f"""
-        select case when pin_model = model_requested then 'agrees'
-                    else 'differs' end,
+        select case when pin_model = coalesce(route_model, model_requested)
+                    then 'agrees' else 'differs' end,
                count(*),
                round(100.0 * count(*) / sum(count(*)) over (), 1)
         from requests
         where received_at >= '{since}' and pin_model is not null
-          and model_requested is not null
+          and coalesce(route_model, model_requested) is not null
         group by 1 order by 2 desc
     """)
     table(["PIN vs SERVED", "N", "PCT"], rows, ["<", ">", ">"])
     print("\n  Named traffic has a ground truth, so this is the live half of")
     print("  R1's exit criterion. DIFFERS is the client changing model between")
     print("  turns -- legitimate -- unless it outruns how often that happens.")
+
+    print("\n  how much traffic is routed, and where does it land?\n")
+    # R2's own number. Everything lands on the default tier by construction
+    # until R5, so what this says today is how much traffic is on the routed
+    # id at all -- the rollout figure, not a distribution.
+    rows = q(f"""
+        select coalesce(route_tier, '(named)'),
+               coalesce(route_model, model_requested, '-'),
+               coalesce(route_reason, '-'),
+               count(*),
+               round(100.0 * count(*) / sum(count(*)) over (), 1)
+        from requests
+        where received_at >= '{since}'
+        group by 1, 2, 3 order by 4 desc limit 12
+    """)
+    table(["TIER", "MODEL", "REASON", "N", "PCT"], rows, ["<", "<", "<", ">", ">"])
+    print("\n  Every routed row reads `default_tier` until R5 computes a real")
+    print("  one. A routed row with no reason at all would be the bug: the")
+    print("  decision was taken and not written down.")
 
 
 def horizon(q, since):
