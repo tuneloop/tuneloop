@@ -446,8 +446,32 @@ fn truncate(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// The system prompt, ported from `classify-turns.ts::buildSystem` with the two
-/// fields we do not ask for removed and nothing else reworded.
+/// The system prompt, ported from `classify-turns.ts::buildSystem` at processor
+/// version 11, with the three fields we do not ask for removed and nothing else
+/// reworded.
+///
+/// Version 8 was a field list. Version 11 is a policy — a core rule, an ordered
+/// decision procedure, and task boundaries — and the change is not cosmetic. It
+/// targets the two errors the shadow corpus actually shows:
+///
+/// *"a question inside an implementation is coding:implement, not
+/// coding:explore"*, and *"task_type: the USER'S GOAL, not the agent's
+/// activity"*, both aimed at `coding:explore` absorbing anything
+/// interrogative. It was our largest coding bucket, and PLAN.md §1a records
+/// that 76% of it was the harness's own activity caption.
+///
+/// *"Machinery with NO work in flight — a lone greeting, pasted output between
+/// tasks, a session-continuation summary opening a session — is 'other'"*,
+/// which is the class 30% of our classified asks fall into: agent-to-agent
+/// reports and continuation summaries that read as exploration.
+///
+/// Three removals, each because the field is not asked for: the
+/// `predicted_complexity`, `steering` and `confidence` bullets, the
+/// steering-only rule 2, and the clause in step 1 carrying complexity forward
+/// alongside type. Rule 3 keeps our wording rather than the processor's —
+/// "classify based on the task it was given" describes the prompt a subagent
+/// actually receives here, since subagents share the main turn shape rather
+/// than getting `buildSubagentPrompt`.
 pub fn system_prompt() -> String {
     let values = TaskType::ALL
         .iter()
@@ -455,15 +479,63 @@ pub fn system_prompt() -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "You classify user turns in coding agent sessions. For each turn, assign:
+        r#"You classify user turns in coding agent sessions.
 
-- task_type: the kind of work the user is asking for.
+THE CORE RULE — classify the TASK, not the message. A task is one thing the
+user is trying to get done, often spanning many turns. Classify each turn by
+the task it advances.
+
+DECISION PROCEDURE — apply to every turn, in order:
+1. Is a task already in flight? A task is in flight when earlier turns asked
+   for something (a change, a decision, an answer, a fix) and the user has
+   not moved on to a different goal since. If this turn continues that work
+   — follow-up questions ("wdym?", "didn't understand, explain"),
+   refinements ("also handle the empty case"), corrections ("no — use the
+   other field"), pasted terminal/tool output, progress steps ("now do step
+   3") — it keeps the in-flight task's type. Decide this BEFORE reading the
+   turn's surface form: a question inside an implementation is
+   coding:implement, not coding:explore.
+2. Only when the turn starts something new, classify by the DELIVERABLE the
+   user wants:
+   - an answer about how things currently work → coding:explore
+   - a decision about how to build something ("how should we…", weighing
+     options or trade-offs) → coding:plan. A decision is a deliverable:
+     plan applies even though no change is requested yet.
+   - new code or changed behavior → coding:implement
+   - something broken BEFORE this task started, made to work again →
+     coding:debug. Diagnosing a reported problem is coding:debug even while
+     every turn is a question — the deliverable is the thing working again.
+   - judgment on written code or a diff → coding:review (judgment on an
+     approach not yet built is coding:plan)
+   - tests or a verification pass as the ask in itself → coding:testing
+   - documents, messages to humans, summaries → writing:*
+
+Task boundaries:
+- A new task starts when the user's goal changes: a new topic, feature, or
+  ticket ("now, unrelated —", "next let's…"), or a PHASE change on the same
+  subject — deciding (plan), building (implement), and standalone testing
+  are DIFFERENT tasks even on the same feature. "How should we structure
+  this?" → plan; "ok, implement it" → a new implement task starts there.
+- But execution keeps its satellites: while building, fixing what was just
+  built (its test fails, review findings on its fresh code), clarifying the
+  plan being executed, and tests that ride along with the build ("implement
+  X with tests") all stay coding:implement.
+- Watching a feature's output to understand its behaviour is coding:explore,
+  not testing or debug.
+- A skill/slash-command invocation (/…) is a real request — classify by what
+  the expanded skill asks for.
+- Machinery with NO work in flight — a lone greeting, pasted output between
+  tasks, a session-continuation summary opening a session — is 'other'. The
+  same content while a task is in flight belongs to that task (step 1).
+
+- task_type: the USER'S GOAL, not the agent's activity (an implement task
+  where the agent reads code all turn is still coding:implement).
   Values: {values}
 
 Rules:
 1. CAUSAL: classify each turn using only information from that turn and earlier turns. Do not let later turns influence earlier classifications.
-2. \"yes\", \"ok\", \"continue\", \"looks good\" are continuations, not new work: classify them as the work they continue.
-3. For a subagent entry, classify based on the task it was given."
+2. "yes", "ok", "continue", "looks good" are continuations, not new work: classify them as the work they continue.
+3. For a subagent entry, classify based on the task it was given."#
     )
 }
 
@@ -481,16 +553,48 @@ Rules:
 /// therefore structural here rather than something the model is trusted to
 /// honour.
 pub fn user_prompt(context: &TurnContext) -> String {
-    let mut lines = vec![format!(
-        "Session repo: {}",
-        context.repo.as_deref().unwrap_or("unknown")
-    )];
+    let mut prompt = turn_chunks(context).concat();
+    prompt.push_str(CLASSIFY_SUFFIX);
+    prompt
+}
+
+/// The instruction, kept out of the chunks so nothing is ever appended after
+/// them. `buildTurnChunks`'s contract, and the reason the chunks stay a valid
+/// cache prefix.
+const CLASSIFY_SUFFIX: &str = "\n\nClassify the LAST turn only.";
+
+/// One chunk per turn, following `buildTurnChunks`.
+///
+/// Chunk *k* depends only on the repo and turns `0..=k`, never on how many
+/// turns follow — so the chunks for the first *n* turns are always a strict
+/// prefix of the chunks for *n+1*. That append-only property is the whole
+/// point: consecutive classifications within one session differ only by a
+/// suffix, so everything before it can be read from cache instead of re-sent.
+///
+/// Chunk 0 opens with the header; every later chunk opens with an empty line so
+/// that concatenating them reproduces exactly the string a single
+/// `buildTurnPrompt` call used to return. That equality is asserted by
+/// [`tests::chunks_concatenate_to_the_prompt`] rather than left as a comment,
+/// because the rendered prompt is what the evidence table stores and what any
+/// comparison against the offline processor is made against.
+pub fn turn_chunks(context: &TurnContext) -> Vec<String> {
+    let mut chunks = Vec::with_capacity(context.turns.len());
 
     // Insertion-ordered, so ties in the sort below break the way
-    // `Object.entries` leaves them.
+    // `Object.entries` leaves them. Carried across chunks, not rebuilt per
+    // chunk, which is what keeps each one a function of the turns before it.
     let mut cumulative: Vec<(&str, usize)> = Vec::new();
 
     for (index, turn) in context.turns.iter().enumerate() {
+        let mut lines = if index == 0 {
+            vec![format!(
+                "Session repo: {}",
+                context.repo.as_deref().unwrap_or("unknown")
+            )]
+        } else {
+            vec![String::new()]
+        };
+
         if index > 0 {
             let previous = &context.turns[index - 1];
             if !previous.tool_names.is_empty() {
@@ -523,11 +627,10 @@ pub fn user_prompt(context: &TurnContext) -> String {
         }
 
         lines.push(format!("[User]: {}", turn.user_text));
+        chunks.push(lines.join("\n"));
     }
 
-    lines.push(String::new());
-    lines.push("Classify the LAST turn only.".to_string());
-    lines.join("\n")
+    chunks
 }
 
 const TOOL_NAME: &str = "classify_turn";
@@ -545,11 +648,29 @@ const MAX_TOKENS: u64 = 64;
 /// the enum is enforced by the provider rather than validated afterwards, so an
 /// off-enum label is not a state this has to represent.
 pub fn invoke_body(context: &TurnContext) -> Value {
+    // One block per turn, so a cached prefix always ends on a block boundary.
+    // Sent as one block instead, the previous call's breakpoint would fall in
+    // the middle of this call's first block and there would be nothing to match
+    // against.
+    let mut content: Vec<Value> = turn_chunks(context)
+        .into_iter()
+        .map(|chunk| json!({ "type": "text", "text": chunk }))
+        .collect();
+
+    // The breakpoint goes on the last *turn* chunk rather than on the
+    // instruction after it: the instruction is constant, and a prefix ending
+    // after it would include this turn's own ask, which the next call does not
+    // repeat in that position.
+    if let Some(last) = content.last_mut() {
+        last["cache_control"] = json!({ "type": "ephemeral" });
+    }
+    content.push(json!({ "type": "text", "text": CLASSIFY_SUFFIX }));
+
     json!({
         "anthropic_version": crate::bedrock::ANTHROPIC_VERSION,
         "max_tokens": MAX_TOKENS,
         "system": system_prompt(),
-        "messages": [{ "role": "user", "content": user_prompt(context) }],
+        "messages": [{ "role": "user", "content": content }],
         "tools": [{
             "name": TOOL_NAME,
             "description": "Record the classification of the last turn.",
@@ -562,6 +683,12 @@ pub fn invoke_body(context: &TurnContext) -> Value {
                     },
                 },
                 "required": ["task_type"],
+                // Without this the enum above is advice. The processor added it
+                // after seeing models return `writing:review` and `coding:edit`
+                // in production. We refuse an off-enum label rather than
+                // coercing it (see `ClassifyError::OffEnum`), so this turns a
+                // recorded failure into one that never happens.
+                "additionalProperties": false,
             },
         }],
         "tool_choice": { "type": "tool", "name": TOOL_NAME },
@@ -1081,6 +1208,75 @@ mod tests {
         let prompt = user_prompt(&context);
         assert!(prompt.contains("[Cumulative tools: Read: 1, Bash: 1]"));
         assert!(prompt.contains("[Cumulative tools: Read: 2, Bash: 1]"));
+    }
+
+    #[test]
+    fn chunks_concatenate_to_the_prompt() {
+        // The chunking exists for caching and must not change a byte of what
+        // the model reads -- the rendered prompt is what the evidence table
+        // stores and what any comparison with the offline processor is made
+        // against.
+        let mut context = asked(Some("r"), &["a", "b", "c"]);
+        context.turns[0].tool_names = vec!["Read".into()];
+        context.turns[0].assistant_text = "looked".into();
+        let joined = format!("{}{}", turn_chunks(&context).concat(), CLASSIFY_SUFFIX);
+        assert_eq!(joined, user_prompt(&context));
+    }
+
+    #[test]
+    fn chunks_for_n_turns_are_a_prefix_of_the_chunks_for_n_plus_one() {
+        // The property the cache depends on: a later turn appends and never
+        // rewrites, so everything before it can be read rather than re-sent.
+        let mut context = asked(Some("r"), &["a", "b", "c", "d"]);
+        context.turns[1].tool_names = vec!["Bash".into()];
+        context.turns[2].assistant_text = "said".into();
+
+        let all = turn_chunks(&context);
+        for n in 1..=context.turns.len() {
+            let mut shorter = context.clone();
+            shorter.turns.truncate(n);
+            assert_eq!(
+                turn_chunks(&shorter),
+                all[..n],
+                "chunks for {n} turns diverge from the first {n} of the full set"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cache_breakpoint_sits_on_the_last_turn_not_the_instruction() {
+        let body = invoke_body(&asked(None, &["a", "b"]));
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        // Two turns plus the instruction.
+        assert_eq!(content.len(), 3);
+        assert!(content[0].get("cache_control").is_none());
+        assert_eq!(content[1]["cache_control"]["type"], "ephemeral");
+        assert_eq!(content[2]["text"], CLASSIFY_SUFFIX);
+        assert!(content[2].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn the_schema_refuses_anything_outside_the_enum() {
+        let body = invoke_body(&asked(None, &["x"]));
+        assert_eq!(
+            body["tools"][0]["input_schema"]["additionalProperties"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn the_prompt_states_the_two_rules_the_corpus_needed() {
+        // Version 11's additions, both aimed at errors the shadow corpus
+        // showed: `coding:explore` absorbing anything interrogative, and
+        // harness machinery reading as real work.
+        let system = system_prompt();
+        assert!(system.contains("classify the TASK, not the message"));
+        assert!(system.contains("a question inside an implementation is"));
+        assert!(system.contains("Machinery with NO work in flight"));
+        // The fields we do not ask for must not be described.
+        assert!(!system.contains("predicted_complexity"));
+        assert!(!system.contains("steering"));
+        assert!(!system.contains("confidence"));
     }
 
     #[test]
