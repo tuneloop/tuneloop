@@ -102,6 +102,48 @@ impl Turn {
         matches!(self, Turn::User | Turn::Subagent)
     }
 
+    /// Whether this request serves on whatever the turn was already decided
+    /// onto, rather than on a decision of its own.
+    ///
+    /// The third question of the routing branch table, and the one that does
+    /// *not* split on named-versus-harness. What it splits on is **whose cache
+    /// prefix this call reads.**
+    ///
+    /// A continuation is mid-turn. A `NextPromptSuggestion` rides the
+    /// developer's prefix — 10/10 sharing the anchor — so it inherits too, and
+    /// routing it anywhere else forks the conversation and pays to rebuild it.
+    /// An `Indeterminate` body inherits because we could not tell, and a switch
+    /// mid-tool-loop is worse than a guess.
+    ///
+    /// An own-lineage harness call does not inherit: it reads a prefix of its
+    /// own, so one rebuild on a cheap model buys every later call and the rules
+    /// send it there. That also makes it no evidence about whether the
+    /// developer's cache is still warm, which is why it must not refresh the
+    /// developer's pin — the security monitor fires on its own schedule and
+    /// would otherwise keep a dead conversation's decision alive.
+    ///
+    /// **This overlaps [`Turn::decides`], and the overlap is a real
+    /// disagreement rather than a wording problem.** `decides` answers the
+    /// older, looser question — is this a billable call the config has rules
+    /// for — and returns true for *every* harness prompt. The branch table says
+    /// a no-own-lineage harness call **inherits** instead, because routing it
+    /// anywhere but the developer's model forks a 57k-token prefix. So a
+    /// `NextPromptSuggestion` currently answers true to both.
+    ///
+    /// Where they disagree, this one is the behaviour. `decides` is used by
+    /// nothing but tests today; narrowing it to
+    /// `User | Subagent | Harness(own lineage)` belongs with the branch table
+    /// that acts on it, and is deliberately not done here — R1 records and
+    /// applies nothing, so changing it now would move a definition without
+    /// moving any behaviour with it.
+    pub fn inherits(self) -> bool {
+        match self {
+            Turn::Continuation | Turn::Indeterminate => true,
+            Turn::Harness(prompt) => !prompt.has_own_lineage(),
+            Turn::User | Turn::Subagent => false,
+        }
+    }
+
     /// The name recorded on a capture.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -935,6 +977,57 @@ mod tests {
         assert!(
             got.turn.pins(),
             "and on its own key, so it governs its own continuations"
+        );
+    }
+
+    /// §5's branch table, whole, so a new variant has to answer all three
+    /// questions rather than inherit an accident.
+    ///
+    /// The row that is easy to get wrong is the harness split: both reference
+    /// gateways send all housekeeping to the cheapest tier, which is right for
+    /// the class that reads its own prefix and a cost *increase* for the class
+    /// that rides the developer's.
+    #[test]
+    fn deciding_and_inheriting_are_exclusive_and_split_the_harness() {
+        // Nothing that takes a decision of its own also inherits one -- with a
+        // single exception, pinned below because it is a live disagreement
+        // between `decides()` and the branch table rather than an oversight.
+        for turn in [
+            Turn::User,
+            Turn::Subagent,
+            Turn::Continuation,
+            Turn::Indeterminate,
+        ] {
+            assert!(
+                !(turn.decides() && turn.inherits()),
+                "{turn:?} both decides and inherits"
+            );
+        }
+        let suggestion = Turn::Harness(HarnessPrompt::NextPromptSuggestion);
+        assert!(
+            suggestion.decides() && suggestion.inherits(),
+            "the known overlap: `decides()` calls every harness prompt a routing \
+             decision, the branch table says this one inherits. `inherits()` is the \
+             behaviour; narrowing `decides()` belongs with the table that acts on it"
+        );
+
+        assert!(Turn::Continuation.inherits());
+        assert!(Turn::Indeterminate.inherits());
+        assert!(!Turn::User.inherits(), "a developer ask decides");
+        assert!(
+            !Turn::Subagent.inherits(),
+            "a spawn decides, on its own key"
+        );
+
+        // The split that costs money either way round.
+        assert!(
+            Turn::Harness(HarnessPrompt::NextPromptSuggestion).inherits(),
+            "it rides the developer's prefix; moving it forks the conversation"
+        );
+        assert!(
+            !Turn::Harness(HarnessPrompt::SecurityMonitor).inherits(),
+            "it reads its own prefix, so it routes by rules and is no evidence \
+             about the developer's cache"
         );
     }
 

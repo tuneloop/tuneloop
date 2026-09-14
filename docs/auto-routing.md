@@ -184,6 +184,28 @@ hysteresis exists to prevent. But once the cache is genuinely cold, deciding
 afresh *is* correct. So the pin expires exactly when the thing it protects stops
 mattering.
 
+**That rule is about the prefix's lifetime, not about one write of it**, and R1
+got this wrong before fixing it. A prefix entry is re-dated by every request
+that touches the conversation, so a turn that keeps looping keeps its cache warm
+indefinitely; a pin written once at the seam and never touched does not. It
+expired part-way through a long tool loop while the cache was still hot, and the
+next continuation took the no-pin branch straight to `default_tier` — the
+downgrade-against-a-warm-cache above, fired *mid-turn* rather than at a seam,
+on turns running past five minutes, which is routine.
+
+So the pin is refreshed wherever the prefix is: on every request that
+**inherits** it. Deliberately not on one that reads a prefix of its own — an
+own-lineage harness call shares the developer's key but is no evidence about the
+developer's cache, and letting the security monitor refresh would keep a
+decision alive on a conversation that had gone quiet. A pin therefore expires on
+a lineage that has genuinely stopped, and only then.
+
+`Turn::inherits()` is where that set is defined, alongside `decides()` and
+`pins()`. Note it **overlaps `decides()`** for a no-own-lineage harness call:
+`decides()` calls every harness prompt a routing decision, while the table above
+says a `NextPromptSuggestion` inherits. `inherits()` is the behaviour; narrowing
+`decides()` belongs with R3, which is the milestone that acts on the table.
+
 ### The cache prefix table
 
 Unchanged in shape from `cache.rs`; moved out of process.

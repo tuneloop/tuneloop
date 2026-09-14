@@ -197,6 +197,34 @@ impl RoutingShadow {
                 // a lost decision, not a wrong one. Worth a line, not a failure.
                 tracing::warn!(%error, "pin table unavailable on write; decision not recorded");
             }
+        } else if read.turn.inherits() {
+            // Refresh, so the pin outlives the prefix it protects and no
+            // longer.
+            //
+            // `observe` above re-dates this conversation's prefix entry from
+            // *this* request's `message_start`, so a turn that keeps looping
+            // keeps its cache warm indefinitely. A pin written once at the seam
+            // and never touched does not: it expires on the way through a long
+            // tool loop, the next continuation takes the no-pin branch, and §8
+            // sends it to `default_tier` — a downgrade against a cache that is
+            // still hot, mid-turn, which is the one thing the hysteresis exists
+            // to prevent. Agentic turns outrunning a five-minute breakpoint are
+            // routine.
+            //
+            // Only a turn that *inherits* refreshes, and that exclusion is the
+            // load-bearing half: an own-lineage harness call shares this key but
+            // reads a prefix of its own, so it is no evidence the developer's
+            // cache is live. Letting the security monitor refresh would keep a
+            // decision alive on a conversation that had gone quiet.
+            if let Some(pin) = existing.as_ref().and_then(Option::as_ref) {
+                if let Err(error) = self
+                    .pins
+                    .write(&key, pin, pin_ttl_ms(&anchors), captured.observed_at_ms())
+                    .await
+                {
+                    tracing::warn!(%error, "pin table unavailable on refresh; decision may expire early");
+                }
+            }
         }
 
         ShadowDecision {
@@ -648,6 +676,117 @@ mod tests {
             .decide(&exchange(parent_cont, 200, 500), &usage(41_928, 0))
             .await;
         assert_eq!(in_parent.pin_model.as_deref(), Some("claude-opus-5"));
+    }
+
+    /// A turn that outruns its own prefix TTL keeps its decision.
+    ///
+    /// The pin is supposed to expire "exactly when the thing it protects stops
+    /// mattering", and the thing it protects is refreshed on every
+    /// continuation: `observe` re-dates the prefix entry from each
+    /// `message_start`. A pin written once at the seam and never touched
+    /// expires while the cache it guards is still hot — and then a continuation
+    /// takes the no-pin branch and falls to the default tier **mid-turn**,
+    /// which is the downgrade-against-a-warm-cache the hysteresis exists to
+    /// prevent. Agentic turns running past five minutes are routine.
+    #[tokio::test]
+    async fn a_long_tool_loop_does_not_lose_its_decision_halfway_through() {
+        const MINUTE: u64 = 60_000;
+        let shadow = shadow();
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let opening = in_flight_from(&ask("rewrite the migration"), &session);
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+
+        // Four minutes in, still looping. Finds the pin, and refreshes it the
+        // way this request refreshes the prefix entry it probes.
+        let mut mid = in_flight_from(&tool_result(), &session);
+        mid.received_at_ms = start + 4 * MINUTE;
+        let at_four = shadow
+            .decide(&exchange(mid, 200, 500), &usage(41_928, 200))
+            .await;
+        assert_eq!(at_four.pin_hit, Some(true));
+
+        // Eight minutes in. The original pin's five minutes are long gone; the
+        // refresh at four is what has to carry it.
+        let mut late = in_flight_from(&tool_result(), &session);
+        late.received_at_ms = start + 8 * MINUTE;
+        let at_eight = shadow
+            .decide(&exchange(late, 200, 500), &usage(41_928, 200))
+            .await;
+        assert_eq!(
+            at_eight.pin_model.as_deref(),
+            Some("claude-opus-5"),
+            "the turn is still running on a warm prefix, so the decision must still hold"
+        );
+    }
+
+    /// …but a lineage that genuinely goes quiet does expire, or the pin would
+    /// outlive the cache and a cold seam would never re-decide.
+    #[tokio::test]
+    async fn a_lineage_that_goes_quiet_still_expires() {
+        const MINUTE: u64 = 60_000;
+        let shadow = shadow();
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let opening = in_flight_from(&ask("rewrite the migration"), &session);
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+
+        let mut later = in_flight_from(&tool_result(), &session);
+        later.received_at_ms = start + 9 * MINUTE;
+        let got = shadow
+            .decide(&exchange(later, 200, 500), &usage(0, 41_928))
+            .await;
+        assert_eq!(
+            got.pin_hit,
+            Some(false),
+            "nothing refreshed it and the prefix went cold, so deciding afresh is correct"
+        );
+    }
+
+    /// An own-lineage harness call must not extend the developer's decision.
+    ///
+    /// It shares the developer's `(session, agent)` but reads a prefix of its
+    /// own, so it is no evidence that the developer's cache is still warm.
+    /// Letting it refresh would keep a pin alive on a conversation that had
+    /// gone quiet — the security monitor fires on its own schedule.
+    #[tokio::test]
+    async fn a_security_monitor_does_not_keep_the_developers_pin_alive() {
+        const MINUTE: u64 = 60_000;
+        let shadow = shadow();
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let opening = in_flight_from(&ask("rewrite the migration"), &session);
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+
+        let monitor_body = r#"{"max_tokens":64,
+            "system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents.\n"}],
+            "messages":[{"role":"user","content":"<transcript></transcript>"}]}"#;
+        let mut monitor = in_flight_from(monitor_body, &session);
+        monitor.received_at_ms = start + 4 * MINUTE;
+        let got = shadow
+            .decide(&exchange(monitor, 200, 300), &usage(0, 1_000))
+            .await;
+        assert_eq!(got.harness_prompt_kind.as_deref(), Some("security_monitor"));
+
+        let mut later = in_flight_from(&tool_result(), &session);
+        later.received_at_ms = start + 8 * MINUTE;
+        assert_eq!(
+            shadow
+                .decide(&exchange(later, 200, 500), &usage(0, 41_928))
+                .await
+                .pin_hit,
+            Some(false),
+            "the monitor reads its own prefix, so it is no evidence the developer's is warm"
+        );
     }
 
     /// A miss and an unavailable table are different answers, and the column

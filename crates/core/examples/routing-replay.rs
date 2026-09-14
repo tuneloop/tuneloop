@@ -231,7 +231,7 @@ fn main() {
                 pin_key.as_str().to_string(),
                 anchors.stores().map(|(digest, _)| digest).collect(),
             );
-        } else if inherits(&read.turn) {
+        } else if read.turn.inherits() {
             // Only rows that *inherit* are scored. §5's branch table: a
             // continuation, a harness call with no lineage of its own, and an
             // indeterminate body all serve on whatever the turn was decided
@@ -279,6 +279,17 @@ fn main() {
                             }
                         }
                     }
+                    // Refresh, exactly as the gateway does, and on agreement or
+                    // not: the prefix this request probes is re-dated by its own
+                    // response, so the pin protecting it has to be too, or it
+                    // expires part-way through a long tool loop. A replay that
+                    // skipped this would be measuring a router nobody deployed.
+                    pins.write(
+                        &pin_key,
+                        &pin,
+                        pin_ttl_ms(&anchors),
+                        row.at_ms + row.ttft_ms.unwrap_or(0),
+                    );
                 }
                 None => pin_score.missed += 1,
             }
@@ -491,27 +502,6 @@ fn raw_thread(headers: &BTreeMap<String, String>) -> Option<String> {
     let thread = field("thread_id")?;
     // A thread that is its own session is the main thread, not a spawn.
     (Some(&thread) != field("session_id").as_ref()).then(|| format!("codex:{thread}"))
-}
-
-/// Whether this request serves on whatever the turn was decided onto.
-///
-/// §5's branch table, and the distinction it turns on is not
-/// named-versus-harness but *whose prefix this call reads*. A continuation is
-/// mid-turn. A `NextPromptSuggestion` rides the developer's prefix — 10/10
-/// sharing the anchor — so it inherits too, and routing it anywhere else forks
-/// the conversation and pays to rebuild it. An `Indeterminate` body inherits
-/// because we could not tell, and a switch is worse than a guess.
-///
-/// An own-lineage harness call does **not** inherit. It reads a prefix of its
-/// own, so one rebuild on a cheap model buys every later call, and the rules
-/// send it there. Scoring it against the developer's pin would measure the
-/// harness's own model choices — 36% of this corpus.
-fn inherits(turn: &Turn) -> bool {
-    match turn {
-        Turn::Continuation | Turn::Indeterminate => true,
-        Turn::Harness(prompt) => !prompt.has_own_lineage(),
-        Turn::User | Turn::Subagent => false,
-    }
 }
 
 fn label(turn: &Turn) -> String {

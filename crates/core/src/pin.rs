@@ -37,6 +37,20 @@
 //! this request left behind — [`pin_ttl_ms`] — and there is no number here for
 //! anyone to tune.
 //!
+//! **That rule is about the prefix's lifetime, not about one write of it**, and
+//! the difference is the whole of it. A prefix entry is re-dated by every
+//! request that touches the conversation, so a turn that keeps looping keeps
+//! its cache warm indefinitely. A pin written once at the seam and left alone
+//! does not track that: it expires part-way through a long tool loop while the
+//! cache is still hot, and the next continuation takes the no-pin branch and
+//! falls to the default tier *mid-turn*. So the pin is refreshed wherever the
+//! prefix is — on every request that **inherits** it (see
+//! [`crate::turn::Turn::inherits`]), and deliberately not on one that reads a
+//! prefix of its own, since that is no evidence about this conversation.
+//!
+//! A pin therefore expires on a lineage that has genuinely gone quiet, and only
+//! then, which is what the rule asks for.
+//!
 //! ## Why there is no interval, and no compare-and-set
 //!
 //! [`crate::cache::Entry`] carries `created_at` as well as `expires_at`,
