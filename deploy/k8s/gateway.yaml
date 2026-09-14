@@ -21,17 +21,27 @@ data:
     # The gateway refuses to start if any tier names a model it cannot serve,
     # so a typo here is a CrashLoopBackOff with the model id in the log rather
     # than a 404 to whoever is mid-session.
+    #
+    # Anthropic-API ids while we dogfood, so a caller on a claude.ai
+    # subscription keeps their own billing -- that provider forwards the
+    # caller's credential and the `bedrock-*` aliases do not.
+    #
+    # The consequence: a caller who brings none falls back to
+    # ANTHROPIC_API_KEY, and with that secret empty this provider is
+    # subscription-only and answers 403. Existing provider policy rather than
+    # anything routing introduces -- a named `claude-opus-5` behaves
+    # identically -- but routed traffic inherits it too.
     routing:
       model_id: tuneloop-auto
       default_tier: t3
       horizon_calls: 3
       tiers:
         - id: t1
-          options: [{model: bedrock-claude-haiku-4-5}]
+          options: [{model: claude-haiku-4-5}]
         - id: t2
-          options: [{model: bedrock-claude-sonnet-5}]
+          options: [{model: claude-sonnet-5}]
         - id: t3
-          options: [{model: bedrock-claude-opus-5}]
+          options: [{model: claude-opus-5}]
       rules:
         - match: {task_type: [coding:explore, writing:summary, other]}
           tier: t1

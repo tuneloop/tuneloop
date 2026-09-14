@@ -793,6 +793,15 @@ never cost-gated. A dogfood session on `tuneloop-auto` today costs what an Opus
 session costs. The savings arrive with the rules and the EV arithmetic at R5,
 measured against this as the baseline.
 
+The tiers name **Anthropic-API ids rather than the `bedrock-` aliases**, which
+is a dogfooding choice with one consequence worth stating: that provider sets
+`allow_client_credential`, so a developer on a claude.ai subscription who
+switches to `tuneloop-auto` keeps paying the way they already were. The
+`bedrock-*` aliases accept no client credential, so the same tier list pointed
+there would move that spend onto the org's AWS account, leaving
+`credential_mode: provider` as the only trace. Neither is wrong; only one of
+them is what you get by not thinking about it.
+
 ### R3 — turn kinds route differently, still no classifier
 
 The §5 branch table: continuations and no-own-lineage harness calls inherit;
