@@ -66,14 +66,40 @@ impl Turn {
         matches!(self, Turn::User | Turn::Harness(_) | Turn::Subagent)
     }
 
-    /// Whether the decision taken here becomes the session's model until the
-    /// next developer ask.
+    /// Whether the decision taken here is stored against this request's own
+    /// lineage, and so governs the calls that follow it.
     ///
-    /// Only a developer's own turn pins. A harness prompt routes and is
-    /// forgotten; a subagent runs on a lineage of its own and must not drag
-    /// the main thread with it.
+    /// > **A request pins iff its routing decision is stored under its own pin
+    /// > key.**
+    ///
+    /// That is the whole rule, and it is worth stating in those terms because
+    /// the obvious paraphrase — "only the developer's own turn pins" — is what
+    /// this used to say, and it was wrong in a way that cost real money.
+    ///
+    /// Pinning is a subset of [`Turn::decides`]: nothing pins without deciding.
+    /// The only legitimate exclusion is a **harness prompt**, and it is excluded
+    /// for a reason about keys rather than about importance. A
+    /// `NextPromptSuggestion` provably rides the main thread's prefix
+    /// ([`HarnessPrompt::has_own_lineage`] — 10/10 sharing the anchor), and
+    /// sharing a conversation's prefix means sharing its
+    /// `(session_id, agent_id)`. If it pinned, it would overwrite the
+    /// developer's decision with the cheapest tier once per turn.
+    ///
+    /// **A subagent pins.** The guard that used to exclude it —
+    /// *"a subagent runs on a lineage of its own and must not drag the main
+    /// thread with it"* — was written when the pin was implicitly
+    /// session-scoped and nothing had a key of its own, so overwriting the
+    /// parent's entry was the only failure available. Under
+    /// [`crate::lineage::Lineage`] a subagent writes its own entry and cannot
+    /// reach the parent's, which makes the guard redundant — and then harmful,
+    /// because `decides()` is true for `Subagent`: the pair said *take a
+    /// routing decision, apply it to this one API call, then discard it*, so
+    /// every continuation of that subagent found no pin and fell back to the
+    /// default tier. Coherent for a harness prompt, which genuinely is one
+    /// call. Not coherent for a lineage several calls long, and PLAN.md puts
+    /// subagents at 47% of captured bytes.
     pub fn pins(self) -> bool {
-        matches!(self, Turn::User)
+        matches!(self, Turn::User | Turn::Subagent)
     }
 
     /// The name recorded on a capture.
@@ -907,8 +933,36 @@ mod tests {
         );
         assert!(got.turn.decides(), "a subagent turn is decided on its own");
         assert!(
-            !got.turn.pins(),
-            "but never for the thread the developer sees"
+            got.turn.pins(),
+            "and on its own key, so it governs its own continuations"
+        );
+    }
+
+    /// The invariant, stated over the whole enum rather than case by case, so
+    /// that a new `Turn` variant has to answer it deliberately.
+    ///
+    /// A request pins iff its decision is stored under its own pin key. Harness
+    /// prompts are the one legitimate exclusion from `decides()`: they share the
+    /// developer's `(session_id, agent_id)`, so pinning would overwrite the
+    /// developer's choice with a title generator's.
+    #[test]
+    fn pinning_is_deciding_minus_the_turns_that_share_someone_elses_key() {
+        for turn in [
+            Turn::User,
+            Turn::Subagent,
+            Turn::Harness(HarnessPrompt::SecurityMonitor),
+            Turn::Harness(HarnessPrompt::NextPromptSuggestion),
+            Turn::Continuation,
+            Turn::Indeterminate,
+        ] {
+            if turn.pins() {
+                assert!(turn.decides(), "{turn:?} pins without deciding");
+            }
+        }
+        assert!(
+            Turn::Harness(HarnessPrompt::NextPromptSuggestion).decides()
+                && !Turn::Harness(HarnessPrompt::NextPromptSuggestion).pins(),
+            "the one exclusion: it decides, on the developer's key, so it must not pin"
         );
     }
 

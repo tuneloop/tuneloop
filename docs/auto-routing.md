@@ -119,25 +119,47 @@ structure is new; the concept is not. §9 corrects which turns satisfy it.
 **`agent_id` is derived, not a header copy.** It names a lineage, and each
 harness states one differently:
 
-| harness | source |
-|---|---|
-| Claude Code | `x-claude-code-agent-id` |
-| Codex | `agent_name` from `x-codex-turn-metadata` |
-| anything else | none — the main thread |
+| harness | session | agent (the thread) |
+|---|---|---|
+| Claude Code | `x-claude-code-session-id` | `x-claude-code-agent-id` |
+| Codex | `session_id` from `x-codex-turn-metadata` | `thread_id` from the same |
+| anything else | `session-id` | none — the main thread |
 
-One function, one test per harness. Today's `agent_id` (`capture.rs:160`,
-`record.rs:578`) is the raw Claude Code header and is **null on every Codex
-row**, so a key built on it would collapse a Codex parent and all its subagents
-into one pin — in a session where PLAN.md records 29 of 32 requests as subagent
-traffic. Populating it for Codex is an improvement, not a break, but historical
-rows will not match and a query spanning the change has to know that.
+One function, one test per harness — `lineage.rs`. Today's `agent_id`
+(`capture.rs:160`, `record.rs:578`) is the raw Claude Code header and is **null
+on every Codex row**, so a key built on it would collapse a Codex parent and all
+its subagents into one pin — in a session where PLAN.md records 29 of 32
+requests as subagent traffic. Populating it for Codex is an improvement, not a
+break, but historical rows will not match and a query spanning the change has to
+know that.
 
-*To verify before R1:* whether Codex's `agent_name` is unique per subagent
-**instance** or per subagent **type**. PLAN.md records it as a path
-(`/root/audit_codex_support`), which reads like a type. Two concurrent subagents
-of one type would then derive one `agent_id` and share a pin. Claude Code's is an
-instance id and does not have this problem. If it is a type, `turn_id` /
-`root_turn_id` / `parent_turn_id` are in the same header we are already parsing.
+**Verified before R1, and the answer changed the design.** The question was
+whether Codex's `agent_name` is unique per subagent *instance* or per subagent
+*type*. **It is a type.** Every main thread in the corpus sends
+`agent_name: "/root"` and the one subagent sends
+`/root/audit_codex_support` — a path naming which subagent kind was spawned. Two
+concurrent subagents of one kind would derive one `agent_id` and share a pin,
+which is the exact failure the key exists to prevent.
+
+`thread_id` in the same header is the instance, and the corpus shows it
+directly:
+
+```text
+session_id                            thread_id                             agent_name                 source
+01a08251-cd15-7373-89ba-c0a50f002f6b  01a08251-cd15-7373-89ba-c0a50f002f6b  /root                      user
+01a08251-cd15-7373-89ba-c0a50f002f6b  01a08261-a6cb-75e1-b999-9e14a1986894  /root/audit_codex_support  subagent
+```
+
+It equals the session on every main thread and differs on the subagent, which
+carries `parent_thread_id` pointing back. So the rule is **the thread id, unless
+it is the session itself** — which yields null for the main thread and keeps
+"null means the developer's own thread" true on both wires.
+
+**The session is derived too**, which was not in the original design. Codex's
+plain `session-id` header is newer than the metadata: 42 of 141 captured Codex
+requests carry the metadata and no `session-id` header, and all 99 that carry
+both agree. Reading the header alone leaves those 42 with a null session, on the
+wire where subagent traffic is the majority.
 
 **`model` is the gateway model id, not the resolved provider/upstream pair**,
 re-resolved through the registry on each request. Same choice `classifier:`
@@ -565,7 +587,7 @@ the 13 false warms go to zero.** That number is the whole reason this step
 exists, it is already measured, and it is the one thing that proves the clock
 fix rather than asserting it.
 
-### R1 — the pin table, written and read, acting on nothing
+### R1 — the pin table, written and read, acting on nothing ✅
 
 Written from the capture task on turns where `pins()` holds; read and recorded
 but never applied. Carries the two §3/§9 corrections, because the key depends on
@@ -578,15 +600,41 @@ really served — so this validates `(tenant, session_id, agent_id)` as a lineag
 key *before* anything depends on it. A disagreement here is a key problem, and
 much cheaper to find now.
 
+**Met.** `scripts/routing-replay.py` over 1,294 captured requests: 255 scored,
+**95.7% agreement, and zero unexplained disagreements.** All 11 disagreements are
+lineages where the client itself changed model, which the pin is right to be
+stale about until the next seam.
+
+Three things the replay had to be corrected on before that number meant
+anything, each of which made it *worse* and truer:
+
+- **Only rows that inherit are scored.** §5's branch table says an own-lineage
+  harness call routes by rules rather than inheriting, so scoring the security
+  monitor against the developer's pin measures the harness's model choices. That
+  is 36% of this corpus, and including it read 59.6%.
+- **Rows with no captured headers are skipped**, not scored. `request_headers`
+  was not captured whole until partway through the corpus, and a row without
+  them derives an *empty* lineage — so all 841 of them key alike and would be
+  scored against each other as one long conversation. Including them read 98.2%.
+- **The concurrent-subagent check compares against the raw header**, not against
+  the derived `agent_id`. The pin key is built *from* `agent_id`, so a check
+  keyed on that can never fail and proves nothing.
+
 Two cases must be in the replay explicitly, because both are invisible in the
 aggregate and both were wrong in the first draft of this design:
 
 - **A Codex session with concurrent subagents.** On today's null `agent_id` they
   collapse into one pin and stomp each other. This is also where `agent_name`
-  being a type rather than an instance would show up.
+  being a type rather than an instance would show up — and it *is* a type; see
+  §3. Replay: 66 rows named a thread, 5 distinct threads, 5 pin keys, **0
+  collapsed.** The corpus holds only one Codex subagent thread, so the genuinely
+  concurrent two-spawns-of-one-kind case is carried by a constructed test
+  (`shadow.rs`, `concurrent_subagents_of_one_kind_keep_separate_decisions`)
+  rather than by traffic.
 - **A Claude Code session with a `NextPromptSuggestion`.** It shares the
   developer's key, so a `pins()` that let it through would overwrite the
-  developer's pin once per turn.
+  developer's pin once per turn. Replay: **19 such calls found a live decision on
+  the developer's own key** and would have overwritten it.
 
 ### R2 — `tuneloop-auto` resolves and forwards, with no intelligence
 
@@ -643,24 +691,35 @@ with the ability to revert a single rule without reverting the router.
 
 ## 12. Schema
 
-Migration 009. `predicted_model` and everything below it do not exist today — I
-checked `CaptureRecord`, the INSERT and every migration.
+Migration 009 landed with R1 and carries the three columns R1 actually writes —
+`pin_hit`, `pin_model`, and `turn_id` promoted out of the jsonb. The rest below
+belong to the milestone that first writes them, rather than to one migration
+that adds columns nothing fills.
 
 - `route_tier`, `route_model`, `route_reason` — the decision and why
 - `predicted_model` — what the router would have chosen, for R5's shadow and for
   any later holdout
-- `pin_hit` — so `pin_missed` frequency is a query rather than a guess
+- `pin_hit` — so `pin_missed` frequency is a query rather than a guess.
+  **Landed in 009, and nullable on purpose**: true found a pin, false is a real
+  miss, and null means the table did not answer. Collapsing null into false
+  would make a Redis blip indistinguishable from a cold start, and the two call
+  for opposite behaviour (§8).
+- `pin_model` — what the pin named, landed in 009. Scored against what actually
+  served the following rows of the same lineage, which is R1's exit criterion.
 - `cache_prefix_digest` — a warm claim that cannot name the prefix it found is
   unfalsifiable after the fact. `Anchors::digests()` (`cache.rs:140`) is already
   exposed for exactly this, and its doc comment says so.
 - **`agent_id` changes meaning** — from the raw `x-claude-code-agent-id` to the
   derived lineage id of §3, populated on the Codex wire for the first time.
   Rows written before R1 have it null for every Codex request, so a query
-  spanning the change is comparing two different fields.
-- **promote `turn_id` to a column.** It is currently written only inside the
-  `record` jsonb (`store.rs:236-239` pushes four shadow fields and not this one),
-  so "how many API calls did this decision govern" — the horizon, the number the
-  entire EV arithmetic multiplies by — is a jsonb query today.
+  spanning the change is comparing two different fields. No backfill is
+  possible: it depends on headers that were not captured for most of the corpus
+  (only 525 of 1,295 replay-eligible rows hold any).
+- **`turn_id` promoted to a column**, landed in 009 and backfilled from the
+  jsonb where it is present. It was written only inside the `record` jsonb
+  (`store.rs:236-239` pushed four shadow fields and not this one), so "how many
+  API calls did this decision govern" — the horizon, the number the entire EV
+  arithmetic multiplies by — was a jsonb query.
 
 `model_requested` keeps `tuneloop-auto`, what the client actually sent. The
 decision is recorded beside it. Overwriting it with the routed model would make

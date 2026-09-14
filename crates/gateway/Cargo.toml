@@ -32,3 +32,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tower = "0.5"
 sha2 = "0.10"
 subtle = "2"
+
+[dev-dependencies]
+# Only for test doubles of `tuneloop_core`'s async traits -- a `PinTable` that
+# fails, so that "the store did not answer" is exercised rather than asserted.
+# Pinned to the version core already resolves, so this adds nothing to the lock.
+async-trait = "0.1.92"

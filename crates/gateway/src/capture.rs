@@ -24,7 +24,9 @@ use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tuneloop_core::cache::PrefixTable;
 use tuneloop_core::config::Wire;
+use tuneloop_core::lineage::Lineage;
 use tuneloop_core::openai;
+use tuneloop_core::pin::PinTable;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::record::{
     anthropic_limits_from, harness_from_user_agent, new_id, redact_headers,
@@ -83,8 +85,11 @@ pub struct InFlight {
     pub event_stream: bool,
     pub harness: Option<String>,
     pub harness_version: Option<String>,
-    pub session_id: Option<String>,
-    pub agent_id: Option<String>,
+    /// Which conversation and which thread of it — the key a routing decision
+    /// is stored against. Derived per harness rather than copied from a header;
+    /// see [`Lineage`], and note that `agent_id` **changed meaning** here: it
+    /// was the raw `x-claude-code-agent-id` and was null on every Codex row.
+    pub lineage: Lineage,
     pub betas: Vec<String>,
     pub request_body: Bytes,
     /// Whose credential paid: `provider` or `client`.
@@ -119,13 +124,6 @@ impl InFlight {
             .map(harness_from_user_agent)
             .unwrap_or((None, None));
 
-        let header = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        };
-
         Self {
             id: new_id(),
             received_at_ms: now_ms(),
@@ -147,18 +145,14 @@ impl InFlight {
             event_stream: false,
             harness,
             harness_version,
-            // Claude Code's names first, then Codex's. Codex sends a plain
-            // `session-id` header (and a `thread-id` that equals it on a fresh
-            // thread), so correlation costs a lookup rather than a parse.
-            //
-            // It also sends `x-codex-turn-metadata`, a JSON blob carrying the
-            // turn id, the agent name, and the workspace path with its git
-            // commit -- the brief's `repo` routing dimension, deterministically
-            // and for free. Deliberately not parsed here: this runs on the
-            // request path, and the whole header is already captured in
-            // `request_headers`, so it stays recoverable in the writer.
-            session_id: header("x-claude-code-session-id").or_else(|| header("session-id")),
-            agent_id: header("x-claude-code-agent-id"),
+            // One derivation for both wires, because the pin key depends on
+            // both halves and each harness states them differently. This does
+            // parse `x-codex-turn-metadata` -- a few hundred bytes of JSON, not
+            // the 150KB body the hot-path rule is about -- which buys a session
+            // id for the 42 captured Codex requests that send the metadata and
+            // no `session-id` header, and an `agent_id` that names a thread
+            // instance rather than a subagent *kind*. See `Lineage`.
+            lineage: Lineage::read(|name| headers.get(name).and_then(|value| value.to_str().ok())),
             betas: headers
                 .get_all("anthropic-beta")
                 .iter()
@@ -333,6 +327,7 @@ impl Capture {
 pub fn start(
     spool_dir: impl Into<std::path::PathBuf>,
     prefix_table: Arc<dyn PrefixTable>,
+    pin_table: Arc<dyn PinTable>,
 ) -> std::io::Result<(Capture, tokio::task::JoinHandle<()>)> {
     let spool = Spool::open(spool_dir)?;
     let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_DEPTH);
@@ -340,7 +335,7 @@ pub fn start(
         tx,
         dropped: Arc::new(AtomicU64::new(0)),
     };
-    let task = tokio::spawn(run(spool, rx, prefix_table));
+    let task = tokio::spawn(run(spool, rx, prefix_table, pin_table));
     Ok((capture, task))
 }
 
@@ -349,12 +344,17 @@ pub fn start(
 /// Parsing lives here rather than on the request path: this is where a body
 /// gets read for its shape and a stream gets summarised for usage, long after
 /// the client has its answer.
-async fn run(mut spool: Spool, mut rx: Receiver<Captured>, prefix_table: Arc<dyn PrefixTable>) {
+async fn run(
+    mut spool: Spool,
+    mut rx: Receiver<Captured>,
+    prefix_table: Arc<dyn PrefixTable>,
+    pin_table: Arc<dyn PinTable>,
+) {
     tracing::info!(dir = %spool.dir().display(), "capture spool open");
     // The routing decision, in shadow. It lives here rather than on the
     // request path because the body is already parsed here for `Shape`, so it
     // costs a live request nothing. See `crate::shadow`.
-    let shadow = crate::shadow::RoutingShadow::new(prefix_table);
+    let shadow = crate::shadow::RoutingShadow::new(prefix_table, pin_table);
     while let Some(captured) = rx.recv().await {
         let mut record = build_record(&captured);
         let decision = shadow.decide(&captured, &record.usage).await;
@@ -363,6 +363,8 @@ async fn run(mut spool: Spool, mut rx: Receiver<Captured>, prefix_table: Arc<dyn
         record.turn_id = decision.turn_id;
         record.cache_warmth = decision.cache_warmth;
         record.cache_prefix_tokens = decision.cache_prefix_tokens;
+        record.pin_hit = decision.pin_hit;
+        record.pin_model = decision.pin_model;
         if let Err(error) = spool.append(
             &record,
             &captured.in_flight.request_body,
@@ -513,8 +515,8 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         usage,
         harness: in_flight.harness.clone(),
         harness_version: in_flight.harness_version.clone(),
-        session_id: in_flight.session_id.clone(),
-        agent_id: in_flight.agent_id.clone(),
+        session_id: in_flight.lineage.session_id.clone(),
+        agent_id: in_flight.lineage.agent_id.clone(),
         betas: in_flight.betas.clone(),
         shape,
         request_headers: in_flight.request_headers.clone(),
@@ -528,6 +530,8 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         turn_id: None,
         cache_warmth: None,
         cache_prefix_tokens: None,
+        pin_hit: None,
+        pin_model: None,
     }
 }
 
@@ -730,8 +734,8 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         usage: summary.usage,
         harness: in_flight.harness.clone(),
         harness_version: in_flight.harness_version.clone(),
-        session_id: in_flight.session_id.clone(),
-        agent_id: in_flight.agent_id.clone(),
+        session_id: in_flight.lineage.session_id.clone(),
+        agent_id: in_flight.lineage.agent_id.clone(),
         betas: in_flight.betas.clone(),
         shape,
         request_headers: in_flight.request_headers.clone(),
@@ -745,6 +749,8 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         turn_id: None,
         cache_warmth: None,
         cache_prefix_tokens: None,
+        pin_hit: None,
+        pin_model: None,
     }
 }
 
@@ -860,8 +866,11 @@ mod tests {
 
         assert_eq!(in_flight.harness.as_deref(), Some("claude-cli"));
         assert_eq!(in_flight.harness_version.as_deref(), Some("2.1.233"));
-        assert_eq!(in_flight.session_id.as_deref(), Some("sess-abc12345"));
-        assert_eq!(in_flight.agent_id.as_deref(), Some("agent-1"));
+        assert_eq!(
+            in_flight.lineage.session_id.as_deref(),
+            Some("sess-abc12345")
+        );
+        assert_eq!(in_flight.lineage.agent_id.as_deref(), Some("agent-1"));
         assert_eq!(
             in_flight.betas,
             vec![
@@ -887,7 +896,7 @@ mod tests {
         assert_eq!(in_flight.harness.as_deref(), Some("codex-tui"));
         assert_eq!(in_flight.harness_version.as_deref(), Some("0.153.4"));
         assert_eq!(
-            in_flight.session_id.as_deref(),
+            in_flight.lineage.session_id.as_deref(),
             Some("01a08239-be14-7503-97ab-20cbccce2460")
         );
     }
@@ -903,14 +912,14 @@ mod tests {
                 ("session-id", "sess-generic"),
             ]),
         );
-        assert_eq!(in_flight.session_id.as_deref(), Some("sess-claude"));
+        assert_eq!(in_flight.lineage.session_id.as_deref(), Some("sess-claude"));
     }
 
     #[test]
     fn a_request_without_the_session_headers_records_nulls_not_guesses() {
         let in_flight = InFlight::begin("tl_sk_abcdef", "POST", "/v1/messages", &HeaderMap::new());
-        assert_eq!(in_flight.session_id, None);
-        assert_eq!(in_flight.agent_id, None);
+        assert_eq!(in_flight.lineage.session_id, None);
+        assert_eq!(in_flight.lineage.agent_id, None);
         assert_eq!(in_flight.harness, None);
         assert!(in_flight.betas.is_empty());
     }

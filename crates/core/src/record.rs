@@ -638,6 +638,15 @@ pub struct CaptureRecord {
     /// `cache_read + cache_creation` on the same row is the thing to watch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_prefix_tokens: Option<u64>,
+    /// Whether this lineage already had a routing decision when the request
+    /// arrived. `None` means the pin table did not answer, which is not the
+    /// same as a miss — see migration 009.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_hit: Option<bool>,
+    /// The gateway model id the pin named, when there was one. Scored against
+    /// what actually served the following calls of the same lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_model: Option<String>,
 }
 
 fn default_credential_mode() -> String {

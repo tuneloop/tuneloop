@@ -39,6 +39,7 @@
 use std::sync::Arc;
 
 use tuneloop_core::cache::{self, CacheScope, PrefixTable};
+use tuneloop_core::pin::{pin_ttl_ms, Pin, PinKey, PinTable};
 use tuneloop_core::record::Usage;
 use tuneloop_core::turn::{self, Turn};
 
@@ -53,16 +54,29 @@ pub struct ShadowDecision {
     pub turn_id: Option<String>,
     pub cache_warmth: Option<String>,
     pub cache_prefix_tokens: Option<u64>,
+    /// Whether this lineage already had a decision when the request arrived.
+    ///
+    /// Three states, not two. `Some(true)` found one, `Some(false)` is a real
+    /// miss — nothing decided, or the last decision expired — and `None` means
+    /// the table did not answer, which must never be read as a miss: a miss
+    /// routes to the default tier, and doing that on a Redis blip would move
+    /// every in-flight conversation at once.
+    pub pin_hit: Option<bool>,
+    /// The model the pin named, when there was one. Scored against
+    /// `model_upstream` on the *following* rows of the same lineage, which is
+    /// what R1's exit criterion checks.
+    pub pin_model: Option<String>,
 }
 
 /// The routing decision, run for the record and for nothing else.
 pub struct RoutingShadow {
     table: Arc<dyn PrefixTable>,
+    pins: Arc<dyn PinTable>,
 }
 
 impl RoutingShadow {
-    pub fn new(table: Arc<dyn PrefixTable>) -> Self {
-        Self { table }
+    pub fn new(table: Arc<dyn PrefixTable>, pins: Arc<dyn PinTable>) -> Self {
+        Self { table, pins }
     }
 
     /// Decide in shadow, then record what the response revealed.
@@ -140,6 +154,51 @@ impl RoutingShadow {
             tracing::warn!(%error, "prefix table unavailable on observe; entry not recorded");
         }
 
+        // The pin, read as of arrival and written as of the decision. Both
+        // halves run here in R1 and neither is applied: the client was served
+        // the model it named, and this records what a router *would* have had
+        // in hand. Reading before writing matters for the same reason it does
+        // above -- a read after the write would find this request's own
+        // decision and report a 100% hit rate that means nothing.
+        let key = PinKey::new(CacheScope::SELF_HOSTED, &in_flight.lineage);
+        let existing = match self.pins.read(&key, in_flight.received_at_ms).await {
+            Ok(pin) => Some(pin),
+            Err(error) => {
+                // Recorded as nothing rather than as a miss. A miss is a
+                // routing instruction -- take the default tier -- and a table
+                // that did not answer has not given one.
+                tracing::warn!(%error, "pin table unavailable on read; recording no pin");
+                None
+            }
+        };
+
+        // Only a turn that pins writes one, and `pins()` is now
+        // `User | Subagent`: a subagent has its own key, so it governs its own
+        // continuations instead of leaving every one of them to the default.
+        if read.turn.pins() {
+            let pin = Pin {
+                // The gateway model id the client asked for. In R1 nothing
+                // chose it -- the pin records what actually served, which is
+                // exactly the ground truth the exit criterion needs. When the
+                // router decides (R5), this becomes the decision.
+                model: in_flight
+                    .model_requested
+                    .clone()
+                    .unwrap_or_else(|| in_flight.model_upstream.clone()),
+                // No classifier on this path until R4.
+                task_type: None,
+            };
+            if let Err(error) = self
+                .pins
+                .write(&key, &pin, pin_ttl_ms(&anchors), captured.observed_at_ms())
+                .await
+            {
+                // The lineage's next turn reads a miss and decides afresh:
+                // a lost decision, not a wrong one. Worth a line, not a failure.
+                tracing::warn!(%error, "pin table unavailable on write; decision not recorded");
+            }
+        }
+
         ShadowDecision {
             turn_kind: Some(read.turn.as_str().to_string()),
             harness_prompt_kind: match read.turn {
@@ -149,6 +208,8 @@ impl RoutingShadow {
             turn_id: read.turn_id,
             cache_warmth: warmth.map(|w| w.as_str().to_string()),
             cache_prefix_tokens: warmth.filter(|w| w.is_warm()).map(|w| w.tokens()),
+            pin_hit: existing.as_ref().map(Option::is_some),
+            pin_model: existing.flatten().map(|pin| pin.model),
         }
     }
 }
@@ -179,20 +240,37 @@ mod tests {
     use crate::capture::InFlight;
     use tuneloop_core::cache::LocalTable;
     use tuneloop_core::config::Wire;
+    use tuneloop_core::pin::LocalPins;
     use tuneloop_core::record::UsageSource;
 
-    /// A shadow over a table of its own, so no test can see another's entries.
+    /// A shadow over tables of its own, so no test can see another's entries.
     fn shadow() -> RoutingShadow {
-        RoutingShadow::new(Arc::new(LocalTable::default()))
+        RoutingShadow::new(Arc::new(LocalTable::default()), Arc::new(LocalPins::new()))
     }
 
     fn in_flight(body: &str) -> InFlight {
-        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &http::HeaderMap::new());
+        in_flight_from(body, &http::HeaderMap::new())
+    }
+
+    fn in_flight_from(body: &str, headers: &http::HeaderMap) -> InFlight {
+        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", headers);
         flight.wire = Wire::AnthropicMessages;
         flight.provider_id = "anthropic".to_string();
         flight.model_upstream = "claude-opus-5".to_string();
+        flight.model_requested = Some("claude-opus-5".to_string());
         flight.request_body = bytes::Bytes::from(body.to_string());
         flight
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> http::HeaderMap {
+        let mut map = http::HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                http::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
     }
 
     fn usage(cache_read: u64, cache_creation: u64) -> Usage {
@@ -230,6 +308,18 @@ mod tests {
     /// The common case: a turn answered promptly and scored in order.
     fn served(body: &str) -> Captured {
         exchange(in_flight(body), 200, 500)
+    }
+
+    /// The same conversation, continuing: a `tool_result` coming back. Same
+    /// anchors as [`ask`], so it probes the prefix the opening left behind.
+    fn tool_result() -> String {
+        r#"{"model":"claude-opus-5",
+            "system":[{"type":"text","text":"billing"},
+                      {"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"go"}]},
+                        {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"bash","input":{}}]},
+                        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#
+            .to_string()
     }
 
     /// A trimmed Claude Code body: the breakpoint on the second system block,
@@ -356,6 +446,276 @@ mod tests {
             "nothing was cached when this request arrived"
         );
         assert_eq!(got.cache_prefix_tokens, None);
+    }
+
+    // --- the pin ----------------------------------------------------------
+
+    /// A developer's ask pins; the continuations that follow find it.
+    ///
+    /// The pin is not *applied* in R1 — the client was served the model it
+    /// named either way — so what is checked is that the decision was in hand
+    /// and names what actually served.
+    #[tokio::test]
+    async fn a_developers_turn_pins_and_its_continuations_find_it() {
+        let shadow = shadow();
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let opening = in_flight_from(&ask("plan the migration"), &session);
+        let start = opening.received_at_ms;
+        let first = shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+        assert_eq!(first.turn_kind.as_deref(), Some("user"));
+        assert_eq!(
+            first.pin_hit,
+            Some(false),
+            "nothing had been decided for this lineage yet"
+        );
+
+        let mut next = in_flight_from(&tool_result(), &session);
+        next.received_at_ms = start + 5_000;
+        let second = shadow
+            .decide(&exchange(next, 200, 500), &usage(41_928, 0))
+            .await;
+
+        assert_eq!(second.turn_kind.as_deref(), Some("continuation"));
+        assert_eq!(second.pin_hit, Some(true));
+        assert_eq!(
+            second.pin_model.as_deref(),
+            Some("claude-opus-5"),
+            "the pin names the model that actually served the turn's opening"
+        );
+    }
+
+    /// The first of the two cases the design document requires explicitly.
+    ///
+    /// A `NextPromptSuggestion` shares the developer's `(session, agent)` — it
+    /// rides the main thread's prefix, which is why it must not be routed to a
+    /// cheap tier. So a `pins()` that let it through would overwrite the
+    /// developer's decision once per turn, and the continuation after it would
+    /// run on a suggestion generator's choice.
+    #[tokio::test]
+    async fn a_suggestion_call_never_overwrites_the_developers_decision() {
+        let shadow = shadow();
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let opening = in_flight_from(&ask("plan the migration"), &session);
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+
+        // The suggestion call, on the same session and the same key, asking to
+        // be served by something cheap.
+        let mut suggestion = in_flight_from(
+            &ask("[SUGGESTION MODE: Suggest what the user might naturally type next.]"),
+            &session,
+        );
+        suggestion.received_at_ms = start + 1_000;
+        suggestion.model_requested = Some("claude-haiku-4-5".to_string());
+        suggestion.model_upstream = "claude-haiku-4-5".to_string();
+        let got = shadow
+            .decide(&exchange(suggestion, 200, 300), &usage(41_928, 0))
+            .await;
+        assert_eq!(
+            got.harness_prompt_kind.as_deref(),
+            Some("next_prompt_suggestion")
+        );
+
+        // The developer's next continuation must still find the developer's
+        // decision.
+        let mut next = in_flight_from(&tool_result(), &session);
+        next.received_at_ms = start + 2_000;
+        let after = shadow
+            .decide(&exchange(next, 200, 500), &usage(41_928, 0))
+            .await;
+        assert_eq!(
+            after.pin_model.as_deref(),
+            Some("claude-opus-5"),
+            "a suggestion call shares the developer's key, so it must not pin"
+        );
+    }
+
+    /// The second required case: concurrent subagents of one kind.
+    ///
+    /// On today's raw `x-claude-code-agent-id` these are already separate; the
+    /// failure this guards is the Codex one, where `agent_name` is a path
+    /// naming the subagent *kind*, so two concurrent spawns of one kind would
+    /// collapse into a single pin and stomp each other.
+    #[tokio::test]
+    async fn concurrent_subagents_of_one_kind_keep_separate_decisions() {
+        let shadow = shadow();
+
+        let spawn = |thread: &str, model: &str| {
+            // One line: a header value cannot carry a newline.
+            let metadata = format!(
+                r#"{{"session_id":"01a08251-cd15","thread_id":"{thread}","agent_name":"/root/audit_codex_support","thread_source":"subagent","turn_id":"turn-{thread}"}}"#
+            );
+            let mut flight = in_flight_from(
+                r#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}]}"#,
+                &headers(&[("x-codex-turn-metadata", &metadata)]),
+            );
+            flight.wire = Wire::OpenaiResponses;
+            flight.path = "/v1/responses".to_string();
+            flight.provider_id = "openai".to_string();
+            flight.model_requested = Some(model.to_string());
+            flight.model_upstream = model.to_string();
+            flight
+        };
+
+        let one = spawn("thread-a", "gpt-5.3-codex");
+        let start = one.received_at_ms;
+        let got = shadow
+            .decide(&exchange(one, 200, 500), &usage(0, 12_000))
+            .await;
+        assert_eq!(got.turn_kind.as_deref(), Some("subagent"));
+        assert_eq!(
+            got.pin_hit,
+            Some(false),
+            "a spawn has its own lineage, so it starts with nothing"
+        );
+
+        let mut two = spawn("thread-b", "gpt-5.3-mini");
+        two.received_at_ms = start + 100;
+        shadow
+            .decide(&exchange(two, 200, 400), &usage(0, 9_000))
+            .await;
+
+        // Now a continuation of the *first* subagent. It must find the first
+        // spawn's decision, not the second's.
+        let mut cont = spawn("thread-a", "gpt-5.3-codex");
+        cont.received_at_ms = start + 2_000;
+        cont.request_body = bytes::Bytes::from(
+            r#"{"input":[{"type":"function_call_output","call_id":"c1","output":"ok"}]}"#
+                .to_string(),
+        );
+        let after = shadow
+            .decide(&exchange(cont, 200, 500), &usage(12_000, 0))
+            .await;
+
+        assert_eq!(after.turn_kind.as_deref(), Some("continuation"));
+        assert_eq!(
+            after.pin_model.as_deref(),
+            Some("gpt-5.3-codex"),
+            "the sibling spawned 100ms later must not have moved this lineage"
+        );
+    }
+
+    /// A subagent pins on its own key, and the parent is untouched. This is the
+    /// `pins()` correction: before it, `decides()` was true and `pins()` false,
+    /// so a spawn took a decision, applied it to one call, and discarded it —
+    /// leaving every continuation of that subagent to the default tier.
+    #[tokio::test]
+    async fn a_subagent_decides_without_dragging_the_parent() {
+        let shadow = shadow();
+        let parent_headers = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let child_headers = headers(&[
+            ("x-claude-code-session-id", "sess-a"),
+            ("x-claude-code-agent-id", "a9d3eebc5c38dfd9f"),
+        ]);
+
+        let parent = in_flight_from(&ask("plan the migration"), &parent_headers);
+        let start = parent.received_at_ms;
+        shadow
+            .decide(&exchange(parent, 200, 500), &usage(0, 41_928))
+            .await;
+
+        let mut child = in_flight_from(&ask("explore the auth module"), &child_headers);
+        child.received_at_ms = start + 1_000;
+        child.model_requested = Some("claude-haiku-4-5".to_string());
+        child.model_upstream = "claude-haiku-4-5".to_string();
+        shadow
+            .decide(&exchange(child, 200, 400), &usage(0, 8_000))
+            .await;
+
+        // The subagent's own continuation finds the subagent's decision …
+        let mut child_cont = in_flight_from(&tool_result(), &child_headers);
+        child_cont.received_at_ms = start + 2_000;
+        let in_child = shadow
+            .decide(&exchange(child_cont, 200, 400), &usage(8_000, 0))
+            .await;
+        assert_eq!(
+            in_child.pin_model.as_deref(),
+            Some("claude-haiku-4-5"),
+            "a subagent's continuations must inherit the subagent's decision, \
+             not fall to a default"
+        );
+
+        // … and the developer's own thread is untouched.
+        let mut parent_cont = in_flight_from(&tool_result(), &parent_headers);
+        parent_cont.received_at_ms = start + 3_000;
+        let in_parent = shadow
+            .decide(&exchange(parent_cont, 200, 500), &usage(41_928, 0))
+            .await;
+        assert_eq!(in_parent.pin_model.as_deref(), Some("claude-opus-5"));
+    }
+
+    /// A miss and an unavailable table are different answers, and the column
+    /// has to keep them apart: a miss routes to the default tier, and doing
+    /// that on a Redis blip would move every in-flight conversation at once.
+    #[tokio::test]
+    async fn a_pin_table_that_does_not_answer_is_not_a_miss() {
+        struct Broken;
+        #[async_trait::async_trait]
+        impl PinTable for Broken {
+            async fn read(
+                &self,
+                _: &PinKey,
+                _: u64,
+            ) -> Result<Option<Pin>, tuneloop_core::cache::TableError> {
+                Err(tuneloop_core::cache::TableError("no route to host".into()))
+            }
+            async fn write(
+                &self,
+                _: &PinKey,
+                _: &Pin,
+                _: u64,
+                _: u64,
+            ) -> Result<(), tuneloop_core::cache::TableError> {
+                Err(tuneloop_core::cache::TableError("no route to host".into()))
+            }
+        }
+
+        let shadow = RoutingShadow::new(Arc::new(LocalTable::default()), Arc::new(Broken));
+        let got = shadow
+            .decide(&served(&ask("add a retry")), &usage(0, 41_928))
+            .await;
+        assert_eq!(
+            got.pin_hit, None,
+            "null, not false: we did not learn that there was no pin"
+        );
+        assert_eq!(got.pin_model, None);
+        assert_eq!(
+            got.turn_kind.as_deref(),
+            Some("user"),
+            "and the rest of the decision still lands"
+        );
+    }
+
+    /// `count_tokens` inherits and never decides, and that exclusion has to
+    /// survive the move: Claude Code calls it constantly with the full
+    /// conversation, so a pin written from one would name whatever model the
+    /// harness happened to count against.
+    #[tokio::test]
+    async fn count_tokens_writes_no_pin() {
+        let shadow = shadow();
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let mut counting = in_flight_from(&ask("add a retry"), &session);
+        counting.path = "/v1/messages/count_tokens".to_string();
+        let start = counting.received_at_ms;
+        shadow
+            .decide(&exchange(counting, 200, 50), &usage(0, 0))
+            .await;
+
+        let mut next = in_flight_from(&tool_result(), &session);
+        next.received_at_ms = start + 1_000;
+        let got = shadow.decide(&exchange(next, 200, 500), &usage(0, 0)).await;
+        assert_eq!(
+            got.pin_hit,
+            Some(false),
+            "a count_tokens call decided nothing"
+        );
     }
 
     #[tokio::test]

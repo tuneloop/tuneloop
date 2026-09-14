@@ -17,6 +17,8 @@ use anyhow::{bail, Context};
 use tuneloop_core::blob::{AnyBlobStore, LocalFs, S3BlobStore};
 use tuneloop_core::cache::{LocalTable, PrefixTable};
 use tuneloop_core::cache_redis::RedisTable;
+use tuneloop_core::pin::{LocalPins, PinTable};
+use tuneloop_core::pin_redis::RedisPins;
 use tuneloop_core::store::Store;
 use tuneloop_core::writer::Writer;
 use tuneloop_core::{Config, Registry};
@@ -75,10 +77,11 @@ async fn main() -> anyhow::Result<()> {
     client::prewarm(&client, &base_urls).await;
 
     let prefix_table = open_prefix_table().await?;
+    let pin_table = open_pin_table().await?;
 
     let spool_dir =
         std::env::var("ROUTER_SPOOL_DIR").unwrap_or_else(|_| DEFAULT_SPOOL_DIR.to_string());
-    let (capture, _writer) = capture::start(&spool_dir, prefix_table)
+    let (capture, _writer) = capture::start(&spool_dir, prefix_table, pin_table)
         .with_context(|| format!("opening the capture spool at {spool_dir}"))?;
 
     // The writer is optional. Without a database the gateway still captures
@@ -194,6 +197,41 @@ async fn open_prefix_table() -> anyhow::Result<Arc<dyn PrefixTable>> {
                  replicas, cache warmth is right about 1/N of the time"
             );
             Ok(Arc::new(LocalTable::default()))
+        }
+    }
+}
+
+/// `REDIS_URL` selects the shared pin table; otherwise this pod's own.
+///
+/// The same switch as [`open_prefix_table`], on the same variable and with the
+/// same two failure cases, because the two tables share a Redis and a
+/// deployment that has one has both. Kept as a separate function rather than
+/// folded in so that a per-pod fallback stays legible: a shared *prefix* table
+/// with a per-pod *pin* table would be a silent mess, and this is where anyone
+/// tempted to configure them apart has to come first.
+///
+/// The asymmetry is worse here than for the prefix table, which is worth saying
+/// plainly. A per-pod prefix table misprices a switch; a per-pod pin table
+/// re-decides mid-conversation, because a continuation landing on a pod that
+/// did not serve the turn's opening finds no pin at all.
+async fn open_pin_table() -> anyhow::Result<Arc<dyn PinTable>> {
+    match std::env::var("REDIS_URL") {
+        Ok(url) => {
+            let pins = RedisPins::connect(&url).await.with_context(|| {
+                "connecting to redis for the routing pin table. REDIS_URL is set, so this \
+                 gateway is part of a replica set that has to share routing state; unset it to \
+                 run on a per-pod table instead"
+            })?;
+            // Never the URL: it carries the password.
+            tracing::info!("pin table: redis");
+            Ok(Arc::new(pins))
+        }
+        Err(_) => {
+            tracing::info!(
+                "REDIS_URL unset: pin table is per-pod. Correct for one gateway; with replicas, \
+                 a continuation landing on another pod finds no decision and re-decides"
+            );
+            Ok(Arc::new(LocalPins::new()))
         }
     }
 }
