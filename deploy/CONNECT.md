@@ -15,6 +15,19 @@ export ENABLE_TOOL_SEARCH=true
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
 ```
 
+### Telling the gateway which repo you are in
+
+Optional, and only useful if you want per-repo numbers. Claude Code sends no
+header naming your working directory, so the gateway cannot know it unless you
+say so. Add `x-tuneloop-repo` alongside the key — separate headers with a comma:
+
+```bash
+export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>, x-tuneloop-repo: $(basename "$PWD")"
+```
+
+Codex needs nothing here: it already sends the repo path, its latest commit and
+whether the tree is dirty, in `x-codex-turn-metadata`.
+
 Pick any model from the [models](#complete-list-of-supported-models) list below with:
 ```bash
 claude --model=bedrock-claude-opus-5
