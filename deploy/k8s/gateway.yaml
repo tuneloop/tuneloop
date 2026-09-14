@@ -14,6 +14,32 @@ data:
     classifier:
       model: bedrock-claude-haiku-4-5
 
+    # What `model: tuneloop-auto` resolves to. As of R2 the choosing is not
+    # implemented: every routed request goes to `default_tier`, and the tiers
+    # and rules below are parsed, validated at startup, and read by nothing.
+    #
+    # The gateway refuses to start if any tier names a model it cannot serve,
+    # so a typo here is a CrashLoopBackOff with the model id in the log rather
+    # than a 404 to whoever is mid-session.
+    routing:
+      model_id: tuneloop-auto
+      default_tier: t3
+      horizon_calls: 3
+      tiers:
+        - id: t1
+          options: [{model: bedrock-claude-haiku-4-5}]
+        - id: t2
+          options: [{model: bedrock-claude-sonnet-5}]
+        - id: t3
+          options: [{model: bedrock-claude-opus-5}]
+      rules:
+        - match: {task_type: [coding:explore, writing:summary, other]}
+          tier: t1
+        - match: {task_type: [coding:implement, coding:debug, coding:testing]}
+          tier: t2
+        - match: {task_type: [coding:plan, coding:review]}
+          tier: t3
+
     providers:
       - id: anthropic
         wire: anthropic_messages
