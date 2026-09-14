@@ -274,9 +274,28 @@ impl Timings {
     }
 
     /// The wait on the upstream: dispatch to its first byte.
+    ///
+    /// Derived from the other two rather than measured as a third duration of
+    /// its own, and that is the only way the identity
+    /// `dispatch_ms + upstream_ttft_ms == ttft_ms` can actually hold. Three
+    /// independent `as_millis()` calls truncate independently: 0.9ms of
+    /// dispatch and 401.5ms to the first byte read as 0 and 400 against a
+    /// `ttft_ms` of 401, and the sum is short by one.
+    ///
+    /// That was invisible while the clock started immediately before the
+    /// upstream call, where `dispatch_ms` was a rounding error's worth of time
+    /// and the truncation had nothing to lose. It starts when the request
+    /// arrives now, because that is what makes the number include the routing
+    /// decision -- so the sub-millisecond part is real, and the identity has to
+    /// be constructed rather than hoped for.
+    ///
+    /// The cost is that this is accurate to within a millisecond of the
+    /// measured interval instead of being it. On a figure whose whole purpose
+    /// is the subtraction, an exact identity is worth more than a millisecond
+    /// of a number that is already dominated by the upstream.
     pub fn upstream_ttft_ms(&self, first_byte_at: Option<Instant>) -> Option<u64> {
-        let (dispatched, first) = (self.dispatched_at?, first_byte_at?);
-        Some(first.saturating_duration_since(dispatched).as_millis() as u64)
+        let (dispatch, ttft) = (self.dispatch_ms()?, self.ttft_ms(first_byte_at)?);
+        Some(ttft.saturating_sub(dispatch))
     }
 
     /// Client-observed time to first byte, upstream included. Unchanged.
@@ -848,6 +867,41 @@ mod tests {
         assert_eq!(
             timings.dispatch_ms().unwrap() + timings.upstream_ttft_ms(first_byte).unwrap(),
             timings.ttft_ms(first_byte).unwrap()
+        );
+    }
+
+    /// The identity has to survive the truncation, not just whole milliseconds.
+    ///
+    /// All three numbers are `as_millis()` of independently measured durations,
+    /// so three truncations can disagree: 0.9ms of dispatch and 401.5ms to the
+    /// first byte read as 0 + 400, against a `ttft_ms` of 401. The millisecond
+    /// does not matter; the identity does, because the figure the product
+    /// publishes is the subtraction of two of these and a reader has to be able
+    /// to do it.
+    ///
+    /// This was latent while the clock started immediately before the upstream
+    /// call, where dispatch was a rounding error's worth of time. Starting it
+    /// when the request arrives -- which is what makes `dispatch_ms` include
+    /// the routing decision -- gives the truncation something to lose.
+    #[test]
+    fn the_halves_still_sum_when_the_marks_fall_between_milliseconds() {
+        let t0 = Instant::now();
+        let timings = Timings {
+            started: t0,
+            dispatched_at: Some(t0 + Duration::from_micros(900)),
+            classifier: None,
+        };
+        let first_byte = Some(t0 + Duration::from_micros(401_500));
+
+        let (dispatch, upstream, ttft) = (
+            timings.dispatch_ms().unwrap(),
+            timings.upstream_ttft_ms(first_byte).unwrap(),
+            timings.ttft_ms(first_byte).unwrap(),
+        );
+        assert_eq!(
+            dispatch + upstream,
+            ttft,
+            "dispatch {dispatch} + upstream {upstream} != ttft {ttft}"
         );
     }
 

@@ -774,6 +774,18 @@ the gateway's own. `capture.rs` asked for it to be measured rather than assumed
 when R2 reported `dispatch_ms` by kind. Measured: below the millisecond the
 column records, on both paths, which at this resolution is the answer.
 
+**And moving that clock broke the identity §6 asks to preserve**, intermittently,
+which is how it was found — two of the nineteen checks failing on roughly one
+run in six. `dispatch_ms`, `upstream_ttft_ms` and `ttft_ms` were three
+independent `as_millis()` truncations, so 0.9ms of dispatch and 401.5ms to the
+first byte read as `0 + 400` against a `ttft_ms` of 401. It was latent while
+the clock started immediately before the upstream call and dispatch was a
+rounding error's worth of time; starting it at arrival gives the truncation
+something to lose. `upstream_ttft_ms` is now the subtraction rather than a third
+measurement, so the identity holds by construction — accurate to within a
+millisecond of the measured interval instead of being it, which on a figure
+whose entire purpose is that subtraction is the right way round.
+
 **`default_tier` is `t3` in the shipped config, so R2 routes every `auto`
 request to Opus.** That is not an oversight and it is not a saving: §8 makes the
 default tier the landing place for every "we could not tell", and escalation is
