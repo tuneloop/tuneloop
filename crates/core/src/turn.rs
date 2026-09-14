@@ -58,12 +58,25 @@ pub enum Turn {
 impl Turn {
     /// Whether a routing decision is taken here.
     ///
-    /// True for a harness prompt as well as a developer ask: the suggestion
-    /// call and the security monitor are requests in their own right, and the
-    /// config has rules that reach them. What separates them is
-    /// [`Turn::pins`], not whether they route at all.
+    /// The exact complement of [`Turn::inherits`], and that is the whole
+    /// definition: a request either serves on a decision already taken for its
+    /// lineage, or it takes one. There is no third thing, and expressing it as
+    /// a complement is what stops the two drifting apart again.
+    ///
+    /// **They did drift, and it cost the milestone its meaning.** This used to
+    /// read `User | Harness(_) | Subagent` — every harness prompt a decision of
+    /// its own — while the branch table said a `NextPromptSuggestion` inherits.
+    /// Both could not be the behaviour. The suggestion call reads a median 57k
+    /// tokens off the *main thread's* prefix
+    /// ([`HarnessPrompt::has_own_lineage`]), so deciding for it separately
+    /// forks the conversation and pays to rebuild it: routing that class to a
+    /// cheap tier is a cost *increase* of roughly one 57k-token cache write per
+    /// user turn, which surfaces as "auto is more expensive than Opus" and is
+    /// very hard to attribute. R1 left the disagreement in place deliberately,
+    /// because nothing read either function yet; R3 is the milestone that acts
+    /// on the table, so the definition moves with the behaviour.
     pub fn decides(self) -> bool {
-        matches!(self, Turn::User | Turn::Harness(_) | Turn::Subagent)
+        !self.inherits()
     }
 
     /// Whether the decision taken here is stored against this request's own
@@ -567,7 +580,12 @@ fn read_responses<'a>(
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
 
-    if !starts_a_turn(value) {
+    let source = metadata
+        .as_ref()
+        .and_then(|m| m.get("thread_source"))
+        .and_then(serde_json::Value::as_str);
+
+    if !starts_a_turn(value, source == Some("subagent")) {
         return TurnRead {
             turn: Turn::Continuation,
             turn_id,
@@ -588,11 +606,7 @@ fn read_responses<'a>(
         };
     }
 
-    let turn = match metadata
-        .as_ref()
-        .and_then(|m| m.get("thread_source"))
-        .and_then(serde_json::Value::as_str)
-    {
+    let turn = match source {
         Some("subagent") => Turn::Subagent,
         // A turn the harness started for itself. It is a turn start by every
         // structural test, and it is not the developer's.
@@ -604,8 +618,6 @@ fn read_responses<'a>(
     TurnRead { turn, turn_id }
 }
 
-/// Whether the last input item is a fresh user message rather than the agent
-/// feeding itself a tool's output.
 /// The title prompt as it arrives on the Responses wire.
 ///
 /// Every `input` item is checked rather than the trailing one, because the two
@@ -660,7 +672,33 @@ fn responses_item_text(item: &serde_json::Value) -> Vec<String> {
     }
 }
 
-fn starts_a_turn(value: &serde_json::Value) -> bool {
+/// Whether the last input item opens something, rather than being the agent
+/// feeding itself a tool's output.
+///
+/// Two shapes open a turn on this wire, and only one of them has a `role`.
+///
+/// The ordinary one is a trailing `user` message — a developer typing, an
+/// OpenCode client, a Codex ask. The other is a **subagent spawn**, which ends
+/// with an `agent_message`: the wire's inter-agent mailbox item, carrying
+/// `{author, recipient, content}` and no `role` at all. Reading the role alone
+/// called that a continuation, so the one real Codex spawn in the corpus
+/// recorded a pin miss on all thirty of its calls and `Turn::Subagent` — the
+/// centrepiece of the §9 correction — was exercised by constructed tests and
+/// never by traffic.
+///
+/// **`spawned` is not belt-and-braces, and leaving it out reclassifies a turn
+/// that must not move.** `agent_message` is the mailbox in *both* directions:
+/// the parent hands the new thread a `NEW_TASK`, and the finished subagent
+/// hands the parent back a `FINAL_ANSWER`. Both end an input array the same
+/// way. But the second arrives mid-turn on the parent's own lineage — it
+/// spawned, waited on a tool call, and is now reading the reply — so treating
+/// it as a turn start would re-decide the developer's model in the middle of
+/// their ask, against a warm cache, which is the one thing the pin exists to
+/// prevent. The harness already separates them: the spawn carries
+/// `thread_source: "subagent"` and the reply carries `user`. So structure says
+/// something is opening and the metadata says whose it is, which is the
+/// division of labour this module is built on.
+fn starts_a_turn(value: &serde_json::Value, spawned: bool) -> bool {
     let Some(last) = value
         .get("input")
         .and_then(|i| i.as_array())
@@ -668,8 +706,14 @@ fn starts_a_turn(value: &serde_json::Value) -> bool {
     else {
         return false;
     };
-    last.get("role").and_then(serde_json::Value::as_str) == Some("user")
+    if last.get("role").and_then(serde_json::Value::as_str) == Some("user") {
+        return true;
+    }
+    spawned && last.get("type").and_then(serde_json::Value::as_str) == Some(AGENT_MESSAGE)
 }
+
+/// The inter-agent mailbox item: one agent handing another a task or an answer.
+const AGENT_MESSAGE: &str = "agent_message";
 
 /// A `max_tokens` this small cannot produce an answer anyone reads; the call
 /// exists for the rate-limit headers on the response.
@@ -980,6 +1024,86 @@ mod tests {
         );
     }
 
+    /// The spawn shape, taken from the corpus rather than imagined.
+    ///
+    /// R1 shipped the §9 `pins()` correction and could not measure it: the one
+    /// real Codex spawn in 199 captured Responses requests ends with an
+    /// `agent_message`, which carries no `role`, so the structural test read it
+    /// as a continuation and returned before `thread_source` was ever consulted.
+    /// `Turn::Subagent` therefore never occurred in traffic, and that lineage
+    /// recorded a pin miss on all thirty of its calls.
+    #[test]
+    fn a_codex_subagent_spawn_is_a_turn_start_rather_than_a_continuation() {
+        let metadata = r#"{"session_id":"01a08251-cd15","thread_id":"01a08261-a6cb","agent_name":"/root/audit_codex_support","thread_source":"subagent","subagent_kind":"thread_spawn","turn_id":"01a08261-a724"}"#;
+        let got = read(
+            Wire::OpenaiResponses,
+            |name| (name == "x-codex-turn-metadata").then_some(metadata),
+            br#"{"input":[
+                 {"type":"message","role":"developer","content":[{"type":"input_text","text":"You are Codex."}]},
+                 {"type":"message","role":"developer","content":[{"type":"input_text","text":"<collaboration_mode></collaboration_mode>"}]},
+                 {"type":"agent_message","id":"amsg_01a08261",
+                  "author":"/root","recipient":"/root/audit_codex_support",
+                  "content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/audit_codex_support\nSender: /root\nPayload:\n"},
+                             {"type":"encrypted_content","encrypted_content":"gAAAAAB"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Subagent);
+        assert!(got.turn.pins(), "a spawn governs its own continuations");
+    }
+
+    /// The other end of the same mailbox, and the reason the spawn test cannot
+    /// simply match on the item type.
+    ///
+    /// A finished subagent hands its parent a `FINAL_ANSWER` in an
+    /// `agent_message` shaped exactly like the `NEW_TASK` above. But it lands
+    /// **mid-turn on the parent's own lineage** — the parent spawned, waited on
+    /// a tool call, and is now reading the reply — so calling it a turn start
+    /// would re-decide the developer's model in the middle of their ask and
+    /// against a warm cache. The harness separates the two and we let it:
+    /// `thread_source` is `subagent` on the spawn and `user` here.
+    ///
+    /// Not hypothetical. It is the parent thread's resumption in the same
+    /// captured session, and it is the second of the corpus's only two
+    /// `agent_message`-terminated bodies.
+    #[test]
+    fn an_answer_coming_back_to_the_parent_does_not_start_a_turn() {
+        let metadata = r#"{"session_id":"01a08251-cd15","thread_id":"01a08251-cd15","agent_name":"/root","thread_source":"user","turn_id":"01a0840e-7620"}"#;
+        let got = read(
+            Wire::OpenaiResponses,
+            |name| (name == "x-codex-turn-metadata").then_some(metadata),
+            br#"{"input":[
+                 {"type":"message","role":"user","content":[{"type":"input_text","text":"can you spawn a subagent"}]},
+                 {"type":"function_call_output","call_id":"c1","output":"{\"message\":\"Wait completed.\"}"},
+                 {"type":"agent_message","id":"amsg_01a0840e",
+                  "author":"/root/audit_codex_support","recipient":"/root",
+                  "content":[{"type":"input_text","text":"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/audit_codex_support\nPayload:\nOverall: strong support"}]}]}"#,
+        );
+        assert_eq!(
+            got.turn,
+            Turn::Continuation,
+            "the parent is mid-turn: it spawned, waited, and is reading the reply"
+        );
+        assert!(!got.turn.pins());
+    }
+
+    /// And the twenty-nine calls that follow a spawn are still continuations,
+    /// so the fix reclassifies the seam and nothing else. They end with a tool
+    /// output, which the structural test has always read correctly — the risk
+    /// is a change that makes every request on a subagent thread a fresh
+    /// decision, which would re-decide thirty times per spawn.
+    #[test]
+    fn the_calls_inside_a_spawned_thread_stay_continuations() {
+        let metadata = r#"{"thread_id":"01a08261-a6cb","thread_source":"subagent","subagent_kind":"thread_spawn","turn_id":"01a08261-a724"}"#;
+        let got = read(
+            Wire::OpenaiResponses,
+            |name| (name == "x-codex-turn-metadata").then_some(metadata),
+            br#"{"input":[
+                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"reading the docs"}]},
+                 {"type":"custom_tool_call","call_id":"c1","input":"sed -n 1,240p"},
+                 {"type":"custom_tool_call_output","call_id":"c1","output":"Script completed"}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Continuation);
+    }
+
     /// §5's branch table, whole, so a new variant has to answer all three
     /// questions rather than inherit an accident.
     ///
@@ -989,26 +1113,32 @@ mod tests {
     /// that rides the developer's.
     #[test]
     fn deciding_and_inheriting_are_exclusive_and_split_the_harness() {
-        // Nothing that takes a decision of its own also inherits one -- with a
-        // single exception, pinned below because it is a live disagreement
-        // between `decides()` and the branch table rather than an oversight.
+        // Nothing that takes a decision of its own also inherits one, and there
+        // is no longer an exception. R1 left `decides()` reading
+        // `User | Harness(_) | Subagent` while the branch table said a
+        // `NextPromptSuggestion` inherits; R3 is the milestone that acts on the
+        // table, so the two now agree by construction.
         for turn in [
             Turn::User,
             Turn::Subagent,
             Turn::Continuation,
             Turn::Indeterminate,
+            Turn::Harness(HarnessPrompt::NextPromptSuggestion),
+            Turn::Harness(HarnessPrompt::SecurityMonitor),
         ] {
             assert!(
-                !(turn.decides() && turn.inherits()),
-                "{turn:?} both decides and inherits"
+                turn.decides() != turn.inherits(),
+                "{turn:?} must do exactly one of the two"
             );
         }
-        let suggestion = Turn::Harness(HarnessPrompt::NextPromptSuggestion);
         assert!(
-            suggestion.decides() && suggestion.inherits(),
-            "the known overlap: `decides()` calls every harness prompt a routing \
-             decision, the branch table says this one inherits. `inherits()` is the \
-             behaviour; narrowing `decides()` belongs with the table that acts on it"
+            !Turn::Harness(HarnessPrompt::NextPromptSuggestion).decides(),
+            "it rides the developer's prefix, so it takes no decision of its own"
+        );
+        assert!(
+            Turn::Harness(HarnessPrompt::SecurityMonitor).decides(),
+            "it reads a prefix of its own, so one rebuild on a cheap tier pays \
+             for every later call"
         );
 
         assert!(Turn::Continuation.inherits());
@@ -1053,9 +1183,11 @@ mod tests {
             }
         }
         assert!(
-            Turn::Harness(HarnessPrompt::NextPromptSuggestion).decides()
-                && !Turn::Harness(HarnessPrompt::NextPromptSuggestion).pins(),
-            "the one exclusion: it decides, on the developer's key, so it must not pin"
+            Turn::Harness(HarnessPrompt::SecurityMonitor).decides()
+                && !Turn::Harness(HarnessPrompt::SecurityMonitor).pins(),
+            "the one exclusion: an own-lineage harness call routes by rules, but it \
+             shares the developer's (session, agent), so pinning would overwrite \
+             the developer's choice with a security monitor's"
         );
     }
 
