@@ -79,9 +79,16 @@ pub struct InFlight {
     /// because nothing matched are the same model and completely different
     /// facts about whether the router works.
     pub route_reason: Option<&'static str>,
+    /// What the rules named, before the escalate-or-hold comparison. Different
+    /// from `route_model` exactly when something held this lineage where it
+    /// was, which `route_reason` cannot show: a hold records `inherited`, the
+    /// same value an ordinary continuation records.
+    pub predicted_model: Option<String>,
     /// What the pin table said when the **request path** asked, and `None` when
-    /// it never asked — a named request, or a routed one that takes a decision
-    /// of its own and has nothing to hold against until R5.
+    /// it never asked — which from R5 means a named request only: §2's
+    /// comparison needs the incumbent on every deciding turn, so the read is
+    /// back on that path, joined onto the classifier call so it costs no wall
+    /// clock.
     ///
     /// This exists so that `pin_hit` and `pin_model` can mean what they say. In
     /// R1 both came from `shadow`, which reads the pin from the capture task —
@@ -146,6 +153,7 @@ impl InFlight {
             self.route_tier = Some(route.tier);
             self.route_model = Some(route.model);
             self.route_reason = Some(route.reason.as_str());
+            self.predicted_model = route.predicted;
         }
     }
 
@@ -203,6 +211,7 @@ impl InFlight {
             route_tier: None,
             route_model: None,
             route_reason: None,
+            predicted_model: None,
             pin_read: None,
             classified: None,
             upstream_url: String::new(),
@@ -616,6 +625,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         route_tier: in_flight.route_tier.clone(),
         route_model: in_flight.route_model.clone(),
         route_reason: in_flight.route_reason.map(str::to_string),
+        predicted_model: in_flight.predicted_model.clone(),
         upstream_url: in_flight.upstream_url.clone(),
         // True when a conversion rebuilt the body, which is the one case where
         // the request shape and the response shape disagree.
@@ -845,6 +855,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         route_tier: in_flight.route_tier.clone(),
         route_model: in_flight.route_model.clone(),
         route_reason: in_flight.route_reason.map(str::to_string),
+        predicted_model: in_flight.predicted_model.clone(),
         upstream_url: in_flight.upstream_url.clone(),
         // Bedrock always rewrites: SigV4 signs a hash of the body.
         body_rewritten: true,

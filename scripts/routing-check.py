@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""§5's branch table, checked against a mock upstream that records what it was asked for.
+"""§5's branch table and §2's decision, checked against a mock upstream that records what it was asked for.
 
 R3's claim is that turn kinds route differently: a continuation and a
 suggestion call serve on whatever the turn was already decided onto, while a
@@ -31,6 +31,30 @@ Token counts are NOT evidence here -- the mock reports whatever it is told to,
 so `cache_read_tokens` on these rows is fabricated. The design document's exit
 criterion asks for that comparison *in a real session*; §11 records the query.
 
+**R5 adds the rules and the expected-value arithmetic**, and the same "it has to
+be able to fail" problem arrives a second time. §11 says so directly: *"This has
+to be checked on tiers that differ, or it cannot fail: on the shipped config
+every decision is Opus, so a rule that never fires is indistinguishable from one
+that does."* Three tiers are configured here and all three are reached, by three
+different routes:
+
+  security monitor -> t1   a `harness_prompt` rule, no classifier involved
+  plan ask         -> t3   a `task_type` rule, escalating past the incumbent
+  harness thread   -> t3   no rule matches, and `default_tier` is the safe tier
+
+The arithmetic is checked on **one pair of asks that differ only in what the
+classifier called them**, which is what makes the EV branch observable rather
+than asserted. Both are downgrades against the same warm 41,928-token prefix,
+and they come out opposite ways because the incumbent differs:
+
+  sonnet -> haiku   stay $0.0535 vs switch $0.0661   holds, and records
+                    `predicted_model: claude-haiku-4-5` beside the sonnet it served
+  opus   -> haiku   stay $0.0891 vs switch $0.0661   switches
+
+Those two numbers come from the real price table and the real seeded horizon, so
+a change to either flips an assertion here -- which is the point. A hold is
+otherwise invisible: it records `inherited`, exactly as a continuation does.
+
 Usage:  scripts/routing-check.py     (run cargo build --release first)
 """
 
@@ -50,6 +74,7 @@ PORT = 4337
 SESSION = "sess-r3-branch-table"
 MESSAGES = "/v1/messages"
 COUNT = "/v1/messages/count_tokens"
+RESPONSES = "/v1/responses"
 
 # One shared, cache-marked system prefix across every request below, so that
 # requests served on the same model share a prefix digest and a scope. That is
@@ -83,6 +108,54 @@ for _i in range(300):
          "content": "crates/core/src/store.rs:236: migration applied"}]})
 
 RECEIVED = []
+
+# Every classifier call the gateway made, as its mock saw it. A classification
+# that had gone through the gateway instead of straight to its provider would
+# land on the *other* mock and be captured, which the row count below would
+# catch -- the recursion `cli/classify.rs` warns about, made visible.
+CLASSIFIER_CALLS = []
+
+# What the classifier says, keyed off a marker in the ask. Two labels, because
+# the rules below send them to opposite ends of the ladder and the whole point
+# is that the label is what moved the request.
+PLAN_MARKER = "PLANNING-PHASE"
+
+
+class MockBedrockClassifier(BaseHTTPRequestHandler):
+    """A Bedrock `InvokeModel` upstream answering one forced tool call.
+
+    Deliberately a separate server from the one serving traffic, so that a
+    classifier call routed through the gateway would be visible as an extra
+    captured row rather than silently absorbed.
+    """
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length", 0))
+        raw = self.rfile.read(length)
+        try:
+            prompt = json.dumps(json.loads(raw).get("messages", []))
+        except ValueError:
+            prompt = ""
+        CLASSIFIER_CALLS.append((self.path, prompt))
+
+        label = "coding:plan" if PLAN_MARKER in prompt else "coding:explore"
+        payload = json.dumps({
+            "content": [
+                {"type": "tool_use", "name": "classify_turn",
+                 "input": {"task_type": label}},
+            ],
+            "usage": {"input_tokens": 1200, "output_tokens": 9},
+        }).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
 
 class MockAnthropic(BaseHTTPRequestHandler):
@@ -144,14 +217,16 @@ def check(label, ok, detail=""):
     return ok
 
 
-def post(payload, path="/v1/messages"):
+def post(payload, path="/v1/messages", extra_headers=None):
+    headers = {"content-type": "application/json",
+               "x-api-key": "tl_sk_routingcheck",
+               "anthropic-version": "2023-06-01",
+               "x-claude-code-session-id": SESSION}
+    headers.update(extra_headers or {})
     request = urllib.request.Request(
         "http://127.0.0.1:{}{}".format(PORT, path),
         data=json.dumps(payload).encode(),
-        headers={"content-type": "application/json",
-                 "x-api-key": "tl_sk_routingcheck",
-                 "anthropic-version": "2023-06-01",
-                 "x-claude-code-session-id": SESSION},
+        headers=headers,
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         return response.read()
@@ -179,9 +254,18 @@ def tool_result():
     ]
 
 
-CONFIG = """routing:
+# The horizon and the output figure are the shipped seeds, restated rather than
+# defaulted so that the two EV assertions below can be arithmetic a reader can
+# redo. Changing either here changes which way those two steps go.
+CONFIG = """classifier:
+  model: bedrock-claude-haiku-4-5
+  timeout_ms: 5000
+
+routing:
   model_id: tuneloop-auto
   default_tier: t3
+  horizon_calls: 3
+  output_tokens_per_call: 350
   tiers:
     - id: t1
       options: [{{model: claude-haiku-4-5}}]
@@ -189,18 +273,53 @@ CONFIG = """routing:
       options: [{{model: claude-sonnet-5}}]
     - id: t3
       options: [{{model: claude-opus-5}}]
+  rules:
+    # No classifier runs for these, so the kind the harness named is the only
+    # thing there is to match on. `harness_thread` is deliberately absent.
+    - match: {{harness_prompt: [security_monitor, conversation_title]}}
+      tier: t1
+    - match: {{task_type: [coding:explore]}}
+      tier: t1
+    - match: {{task_type: [coding:plan]}}
+      tier: t3
 
 providers:
   - id: anthropic
     wire: anthropic_messages
-    base_url: http://127.0.0.1:{}
+    base_url: http://127.0.0.1:{upstream}
     api_key_env: MOCK_ANTHROPIC_KEY
     default: true
     models:
       - claude-haiku-4-5
       - claude-sonnet-5
       - claude-opus-5
+  # The classifier's own provider, on its own port. Bedrock because that is the
+  # only transport the classifier implements.
+  - id: bedrock
+    wire: anthropic_messages
+    transport: bedrock
+    base_url: http://127.0.0.1:{classifier}
+    bearer_token_env: MOCK_BEDROCK_KEY
+    models:
+      - id: bedrock-claude-haiku-4-5
+        upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
 """
+
+
+def codex_turn(text, source):
+    """A Codex `/v1/responses` turn, with the harness naming who started it."""
+    return {"model": "tuneloop-auto", "stream": True,
+            "input": [{"type": "message", "role": "user",
+                       "content": [{"type": "input_text", "text": text}]}]}
+
+
+CODEX_METADATA = json.dumps({
+    "session_id": "01a08251-cd15-7373-89ba-c0a50f002f6b",
+    "thread_id": "01a08251-cd15-7373-89ba-c0a50f002f6b",
+    "agent_name": "/root",
+    "thread_source": "system",
+    "turn_id": "01a0840e-7620-7c31-9d33-2f7e6a3b1c40",
+})
 
 
 def main():
@@ -208,10 +327,14 @@ def main():
     upstream_port = mock.server_address[1]
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
+    brain = HTTPServer(("127.0.0.1", 0), MockBedrockClassifier)
+    classifier_port = brain.server_address[1]
+    threading.Thread(target=brain.serve_forever, daemon=True).start()
+
     spool = tempfile.mkdtemp(prefix="tlr-routing-")
     config = os.path.join(spool, "config.yaml")
     with open(config, "w") as f:
-        f.write(CONFIG.format(upstream_port))
+        f.write(CONFIG.format(upstream=upstream_port, classifier=classifier_port))
 
     env = dict(os.environ)
     env.update({
@@ -220,6 +343,7 @@ def main():
         "ROUTER_SPOOL_DIR": spool,
         "ROUTER_API_KEYS": "tl_sk_routingcheck",
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
+        "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
         "RUST_LOG": "warn",
     })
     env.pop("DATABASE_URL", None)
@@ -265,6 +389,26 @@ def main():
                 "system": [{"type": "text", "text":
                             "You are a security monitor for autonomous AI coding agents.\n"}],
                 "messages": [{"role": "user", "content": "<transcript></transcript>"}]}, MESSAGES),
+            # Codex's own turn. §7 leaves it without a rule on purpose: the
+            # harness does not say what it is for, and a compaction turn is
+            # exactly where guessing cheap is expensive, because it writes the
+            # summary the rest of the session runs on.
+            ("harness thread", codex_turn("summarise the session so far", "system"),
+             RESPONSES),
+            # R5's arithmetic, both directions, on one pair of asks that differ
+            # only in what the classifier called them. Order is load-bearing:
+            # each pins what it served, so the second reads the first's answer
+            # as its incumbent.
+            #
+            #   held:  sonnet -> haiku   stay $0.0535 vs switch $0.0661   holds
+            #   plan:  sonnet -> opus    an escalation, never cost-gated
+            #   moved: opus   -> haiku   stay $0.0891 vs switch $0.0661   switches
+            ("explore ask held", turn("tuneloop-auto", ask(
+                "poke around the store module and tell me what is there")), MESSAGES),
+            ("plan ask", turn("tuneloop-auto", ask(
+                PLAN_MARKER + ": lay out how the migration should go")), MESSAGES),
+            ("explore ask moved", turn("tuneloop-auto", ask(
+                "have another look at what the writer does")), MESSAGES),
             ("fresh ask", turn("tuneloop-auto", ask("now ship it")), MESSAGES),
             # A second named request, and the only one the latency assertion
             # below uses. The opening is this process's first request and pays
@@ -274,11 +418,12 @@ def main():
             ("named again", turn("claude-sonnet-5", tool_result()), MESSAGES),
         ]
         for _, payload, path in steps:
-            post(payload, path=path)
+            extra = {"x-codex-turn-metadata": CODEX_METADATA} if path == RESPONSES else None
+            post(payload, path=path, extra_headers=extra)
             time.sleep(0.5)
 
         out = subprocess.run(
-            [os.path.join(BIN, "router"), "--spool", spool, "tail", "-n", "20", "--json"],
+            [os.path.join(BIN, "router"), "--spool", spool, "tail", "-n", "40", "--json"],
             capture_output=True, text=True, check=True)
         rows = sorted(
             (json.loads(line) for line in out.stdout.splitlines() if line.strip()),
@@ -335,23 +480,129 @@ def main():
             "{} / {}".format(served["count_tokens"], row["count_tokens"].get("route_reason")))]
 
         print("\n── what decides ──────────────────────────────────")
+        # By this point the lineage is already on t1, and this ask classifies to
+        # t1 as well -- so §2's middle branch applies: equal rank holds. It is
+        # still a *decision*, which is what the two assertions below separate
+        # from an inherit. Getting this wrong in the other direction would be a
+        # router that re-applies its own answer every turn and reports a fresh
+        # decision each time.
         failures += [not check(
             "a developer's ask takes a decision of its own",
-            served["fresh ask"] == "claude-opus-5"
-            and row["fresh ask"].get("route_reason") == "default_tier",
-            "{} / {}".format(served["fresh ask"], row["fresh ask"].get("route_reason")))]
+            row["fresh ask"].get("task_type") == "coding:explore"
+            and row["fresh ask"].get("classifier_ms") is not None,
+            "{} / {}".format(row["fresh ask"].get("task_type"),
+                             row["fresh ask"].get("classifier_ms")))]
+        failures += [not check(
+            "and a rule naming the tier it is already on holds",
+            served["fresh ask"] == "claude-haiku-4-5"
+            and row["fresh ask"].get("route_reason") == "inherited"
+            and row["fresh ask"].get("predicted_model") == "claude-haiku-4-5",
+            "{} / {} / {}".format(served["fresh ask"],
+                                  row["fresh ask"].get("route_reason"),
+                                  row["fresh ask"].get("predicted_model")))]
         # The other half of the harness split. It reads a 125KB system prompt of
         # its own, identical every time, so one cache build on a cheap tier pays
         # for hundreds of calls -- and it must not ride the developer's model.
         failures += [not check(
             "an own-lineage harness call does not ride the developer's",
-            served["security monitor"] == "claude-opus-5"
-            and row["security monitor"].get("route_reason") == "default_tier",
-            "{} / {}".format(served["security monitor"], row["security monitor"].get("route_reason")))]
+            served["security monitor"] != "claude-sonnet-5",
+            served["security monitor"])]
         failures += [not check(
             "it was recognised as the security monitor",
             row["security monitor"].get("harness_prompt_kind") == "security_monitor",
             str(row["security monitor"].get("harness_prompt_kind")))]
+
+        print("\n── R5: the rules, on tiers that differ ───────────")
+        # §7's largest single thing R5 has to get right. An own-lineage harness
+        # call is never classified, so it reaches the rules with no `task_type`
+        # and nothing a task rule could read -- 34% of captured requests, which
+        # without a rule of their own would land on `default_tier`, which is
+        # Opus, for the class that belongs on the cheapest tier always.
+        failures += [not check(
+            "a security monitor reaches the upstream on t1",
+            served["security monitor"] == "claude-haiku-4-5"
+            and row["security monitor"].get("route_tier") == "t1"
+            and row["security monitor"].get("route_reason") == "rule_matched",
+            "{} / {} / {}".format(served["security monitor"],
+                                  row["security monitor"].get("route_tier"),
+                                  row["security monitor"].get("route_reason")))]
+        failures += [not check(
+            "and it paid for no classification to get there",
+            row["security monitor"].get("task_type") is None
+            and row["security monitor"].get("classifier_ms") is None,
+            "{} / {}".format(row["security monitor"].get("task_type"),
+                             row["security monitor"].get("classifier_ms")))]
+        # The kind §7 leaves without a rule on purpose. `default_tier` is the
+        # *safe* tier, and a compaction turn is exactly where guessing cheap is
+        # expensive.
+        failures += [not check(
+            "a harness thread falls through to default_tier",
+            served["harness thread"] == "claude-opus-5"
+            and row["harness thread"].get("route_tier") == "t3",
+            "{} / {}".format(served["harness thread"],
+                             row["harness thread"].get("route_tier")))]
+        failures += [not check(
+            "and says `no_rule`, not `default_tier`",
+            row["harness thread"].get("route_reason") == "no_rule",
+            str(row["harness thread"].get("route_reason")))]
+        failures += [not check(
+            "it was recognised as Codex's own turn",
+            row["harness thread"].get("harness_prompt_kind") == "harness_thread",
+            str(row["harness thread"].get("harness_prompt_kind")))]
+
+        print("\n── R5: the classifier moves a turn ───────────────")
+        failures += [not check(
+            "a plan ask escalates to t3, and escalation is never cost-gated",
+            served["plan ask"] == "claude-opus-5"
+            and row["plan ask"].get("task_type") == "coding:plan"
+            and row["plan ask"].get("route_reason") == "rule_matched",
+            "{} / {} / {}".format(served["plan ask"], row["plan ask"].get("task_type"),
+                                  row["plan ask"].get("route_reason")))]
+        failures += [not check(
+            "the classifier ran on the request path and was charged for",
+            row["plan ask"].get("classifier_ms") is not None
+            and row["plan ask"].get("classifier_status") == "ok",
+            "{} / {}".format(row["plan ask"].get("classifier_ms"),
+                             row["plan ask"].get("classifier_status")))]
+        # Neither mock can see the other, so a classification that went through
+        # the gateway would be captured as an extra row and the count guard
+        # above would already have failed. This says the calls happened at all,
+        # and only on the turns that pin.
+        failures += [not check(
+            "classifications went straight to the provider, not through us",
+            len(CLASSIFIER_CALLS) == 4,
+            "{} calls".format(len(CLASSIFIER_CALLS)))]
+
+        print("\n── R5: the arithmetic, both directions ───────────")
+        # The whole reason `predicted_model` exists: a hold records `inherited`,
+        # exactly as an ordinary continuation does, so without this column an EV
+        # hold and a mid-turn call are the same row.
+        failures += [not check(
+            "a downgrade that does not pay back holds on the incumbent",
+            served["explore ask held"] == "claude-sonnet-5"
+            and row["explore ask held"].get("route_reason") == "inherited",
+            "{} / {}".format(served["explore ask held"],
+                             row["explore ask held"].get("route_reason")))]
+        failures += [not check(
+            "and records what it would have moved to",
+            row["explore ask held"].get("predicted_model") == "claude-haiku-4-5",
+            str(row["explore ask held"].get("predicted_model")))]
+        failures += [not check(
+            "it was classified -- the hold is the arithmetic, not a fall-through",
+            row["explore ask held"].get("task_type") == "coding:explore",
+            str(row["explore ask held"].get("task_type")))]
+        # Same rule, same target, same prefix -- a dearer incumbent is the only
+        # thing that changed, and it is enough.
+        failures += [not check(
+            "a downgrade that does pay back is taken",
+            served["explore ask moved"] == "claude-haiku-4-5"
+            and row["explore ask moved"].get("route_reason") == "rule_matched",
+            "{} / {}".format(served["explore ask moved"],
+                             row["explore ask moved"].get("route_reason")))]
+        failures += [not check(
+            "the held turn really was warm, or it proved nothing",
+            row["explore ask held"].get("cache_warmth") == "warm",
+            str(row["explore ask held"].get("cache_warmth")))]
 
         print("\n── the pin says what the request path found ──────")
         # Not what the capture task finds later, asking about the same instant
@@ -389,7 +640,7 @@ def main():
         # routing.
         named_ms = row["named again"].get("dispatch_ms")
         auto_ms = [row[label].get("dispatch_ms")
-                   for label in ("continuation", "suggestion", "fresh ask")]
+                   for label in ("continuation", "suggestion")]
         print("     cold start {}ms   named {}ms   auto {}".format(
             row["named opening"].get("dispatch_ms"), named_ms,
             ", ".join("{}ms".format(ms) for ms in auto_ms)))
@@ -411,6 +662,7 @@ def main():
         proc.terminate()
         proc.wait(timeout=5)
         mock.shutdown()
+        brain.shutdown()
 
     total = len(failures)
     bad = sum(failures)

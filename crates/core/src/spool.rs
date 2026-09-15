@@ -315,6 +315,7 @@ mod tests {
             route_tier: None,
             route_model: None,
             route_reason: None,
+            predicted_model: None,
         }
     }
 

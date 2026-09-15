@@ -1,0 +1,357 @@
+# Tier fallback — more than one option per tier
+
+Sources: [auto-routing.md](auto-routing.md) §8, §10, §13, [PLAN.md](../PLAN.md)
+§5 rule 6 and §10, `~/projects/newCo-X/docs/smart_router_launch_post_v2.md`.
+This document is design only — nothing here is built. It assumes
+auto-routing.md's R5 (rules + EV) and R6 (turn shadow off) are done, and picks
+up as R7.
+
+## 1. What this is
+
+A tier may list more than one option. When the first cannot serve — rate
+limited, temporarily unavailable, unreachable, or refused before dispatch — a
+later option in the same tier serves instead, the lineage follows it for the
+rest of the turn, and every request records which option answered and why.
+
+`router.config.yaml` already declares the shape, with a comment admitting the
+list is aspirational:
+
+```yaml
+# One model per tier for now; `options` is a list because choosing among
+# them -- by price, by availability, by what is up -- is R5's problem.
+tiers:
+  - id: t1
+    options: [{model: claude-haiku-4-5}]
+```
+
+Nothing reads past `.first()`. Two independent calls — `routing.rs:1137`
+(`route_to`) and `routing.rs:1092` (`default_route`) — are the only places a
+tier becomes a model, and both take the head of the list.
+
+**In scope** — decision-time avoidance via a health memo, a single pre-first-byte
+retry hop, the pin rewrite that makes a mid-turn failover stick, and recording
+the attempts.
+
+**Out of scope, deliberately** — within-tier cost optimisation and load
+balancing (the config shape accommodates it; nothing here does it), failover
+after the first byte (§3.4), and any timeout-driven trigger (§3.5).
+
+## 2. Why
+
+auto-routing.md §13: fourteen classifier failures, every one a Bedrock 503, all
+inside a 33-minute window across three sessions, none before or since. Bursty
+upstream unavailability rather than a background rate. On the request path each
+one was a silent fall to `default_tier`. The same shape on the *serving* path is
+worse — the developer's turn stops.
+
+The headline use case is already written down in
+[opencode-go-provider.md](opencode-go-provider.md):76-78 — a developer holding
+both an Anthropic subscription and an OpenCode Go subscription, wanting
+Anthropic traffic billed against the subscription and Go models available to
+fall back to when it rate-limits.
+
+## 3. Decisions taken, and what each one costs
+
+| | |
+|---|---|
+| **Scope** | `tuneloop-auto` only. Named traffic keeps the verbatim guarantee and its upstream errors pass through unchanged — `error.rs:3-6`, `app.rs:1213-1215`. |
+| **What an option may be** | Anything the registry resolves. Same model on another provider, or a different model entirely. Not constrained at load. |
+| **Mechanism** | Both halves: an in-gateway retry onto the next option, *and* a health memo so later requests skip a known-down option at decision time. |
+| **Cooldown TTL** | A static configured value. Not derived from `anthropic-ratelimit-*`, which only one provider sends and which the §13 incident (Bedrock 503) does not carry at all. |
+| **Mid-turn** | A continuation may fail over, and the pin is rewritten to the fallback so the rest of the tool loop follows it. |
+
+### 3.1 This inverts §8's philosophy, so the recording has to carry the weight
+
+auto-routing.md §8: *"A routing decision that fails silently is worse than one
+that fails loudly, because the symptom is a bill rather than an error."* A
+fallback is by construction a silent substitution. The mitigation is that it is
+never silent in the data: a new `RouteReason` variant and the existing
+`predicted_model` column both say the first option was not what served.
+
+### 3.2 Failing over is expensive, and the cost is the one the router exists to avoid
+
+A fallback changes `CacheScope` (`cache.rs`, keyed on tenant, provider_id,
+upstream_model), so the prompt-cache prefix is rebuilt from scratch: measured at
+39,233 tokens written against a warm 38.8k read. The pin, the warmth probe and
+the whole EV comparison exist to prevent exactly this move. Failover does it
+anyway, for a possibly-transient reason.
+
+That is why the health memo matters more than the retry. The retry pays the
+rebuild *and* a wasted round trip; the memo pays only the rebuild, and only
+until the cooldown lapses.
+
+### 3.3 Without the pin rewrite, the rebuild is paid per request, not per turn
+
+`shadow.rs:179` writes a pin only when `turn.pins()` (`User | Subagent`). A
+continuation takes the `inherits()` branch at `shadow.rs:219-247`, which
+refreshes the TTL of the pin *as read* and keeps its model. So a continuation
+that fails over succeeds, and the next continuation inherits the dead model,
+fails over again, and rebuilds again.
+
+The fix is small and local: in the `inherits()` branch, write
+`Pin { model: in_flight.gateway_model(), ..existing }` rather than `existing`
+unchanged. Spreading `existing` preserves `task_type`, which is right — no
+classifier ran on a continuation.
+
+This does not violate §4's invariant (*a request pins iff its routing decision
+is stored under its own pin key*): a continuation's key **is** its own lineage's
+key. The `pins()` exclusion exists for harness prompts that share *someone
+else's* key, and those must stay excluded. `count_tokens` stays excluded too,
+via `carries_a_decision` at `shadow.rs:303-307`.
+
+### 3.4 Post-first-byte is a hard boundary
+
+`forward.rs:107-123` splits the response into `Relay::Stream` (live `Incoming`,
+committed) and `Relay::Failed` (fully drained `Bytes`, nothing written to the
+client). Only the second is retryable, plus the `Err(ForwardError::Unreachable)`
+arm. This matches PLAN.md:343 rule 6 and costs almost nothing, because a 429 or
+503 arrives before the first byte by definition.
+
+Worth knowing: a mid-stream error is currently recorded as a **success** —
+`capture.rs:767` sets `finished = true` on `Err`, so the row carries the
+upstream's 200 and `error_kind: None`. Not this feature's bug, but it means
+"failures after first byte" is a class we cannot currently count, so we cannot
+argue from data about whether it is worth handling later.
+
+### 3.5 There is no request deadline to hang a timeout-based failover on
+
+`client.rs:15-18` is explicit: a short connect timeout, and *no* total request
+timeout, because long agentic turns legitimately run for minutes. So a hung
+upstream after connect hangs forever and no failover can fire.
+
+Do not add one. Thinking turns are slow by design, `SO_KEEPALIVE` exists for
+exactly this, and a TTFT-based trigger would fail over healthy Opus turns.
+
+### 3.6 Not every failure should fail over
+
+429, 529, 503 and connection errors, yes. A 400 fails identically on the
+sibling, having paid a rebuild first. A 401/403 is a misconfiguration, and
+silently routing around it is precisely what §8 forbids — the operator would see
+a working gateway and a mysterious bill. The taxonomy belongs in one named
+predicate so it can be tested and pointed at.
+
+### 3.7 But some pre-dispatch failures *should* fail over — and today they vanish
+
+`relay` has four early returns before any `capture.submit`: `uri_for`
+(`app.rs:1133`), `credential_plan` (`app.rs:1138`), `sign_bedrock`
+(`app.rs:1157`), and the non-streaming-translation 501 (`app.rs:1063-1068`).
+This is auto-routing.md §13's "a refused routed request records nothing".
+
+It is a prerequisite, not a nicety. `check_servable` (`routing.rs:728-747`)
+proves every option *resolves* on both wires, but proves nothing about whether
+its credential is present at request time. A fallback option that 403s on a
+missing credential is exactly the case this feature is for, and right now it
+produces neither a fallback nor a row.
+
+### 3.8 A model in two tiers corrupts `rank_of`, and rank is what R5 is made of
+
+`tier_of` (`routing.rs:1114`) is first-tier-wins, `rank_of` (`routing.rs:1131`)
+reads through it, and `check` (`routing.rs:656-717`) does not reject the
+duplicate. Put `claude-sonnet-5` in both t2 and t3 as a fallback and the lineage
+reads as t2, a t3 target reads as an escalation, escalation is never cost-gated,
+and it snaps back — paying another rebuild.
+
+Reject at load, which is the convention the `effort:` error
+(`routing.rs:592-598`) already sets: refuse rather than accept and ignore. Same
+for a duplicate model within one tier, which is a typo that silently shortens
+the fallback list.
+
+### 3.9 Every per-attempt artifact must be rebuilt, and one of them silently must be
+
+The body rewrite (`app.rs:1049-1129`) is a pure function of
+`(&client_body, resolved)` and is re-callable. But `sign_bedrock`
+(`app.rs:1355-1436`) signs a SHA-256 of the exact body against the exact path,
+and the path embeds the model — a reused signature 403s. `upstream_headers`
+(`headers.rs:78-100`) attaches the credential in the shape the *wire* wants. And
+`in_flight.response_wire` / `in_flight.custom_tools` (`app.rs:1069-1070`) are set
+from the translation and must be **reset**, including back to `None` when the
+fallback is same-wire and the first attempt was not.
+
+### 3.10 An unconstrained option list can change quality, not just availability
+
+auto-routing.md §10 punts reasoning-state affinity — *"a notion of a safe switch
+point ... none exists"*. A cross-family switch drops thinking-block signatures
+and OpenAI reasoning ciphertext through the conversion, silently.
+
+This is accepted: the operator chooses the list. But it belongs in the config
+comment, because a reliability measure that quietly degrades output is the kind
+of thing nobody looks for.
+
+### 3.11 A tier mixing credential modes moves money
+
+`t3: [claude-opus-5, bedrock-claude-opus-5]` fails over from the developer's
+Anthropic subscription to the org's AWS bill on a rate limit — arguably the most
+compelling use of the feature, and one that must be visible. `credential_mode`
+is already a column (`app.rs:1140-1142`), so it is, as long as §3.7 is fixed and
+refused attempts get rows.
+
+### 3.12 Health is global and small — unlike the pin
+
+A pin is per-lineage and must be shared across pods, hence Redis. Health is a
+handful of model ids and a timestamp each. It can be an in-process snapshot,
+keeping the inherit path free of a new Redis round trip — which auto-routing.md
+§4 guards jealously. `replicas: 1` today, and the cache table already set the
+precedent of going in-process first and Redis later.
+
+## 4. Approach
+
+### 4.1 Decision time — pure, in `routing.rs`
+
+`applied` at `routing.rs:1011` is already the function that asks "can this
+target actually be served" and falls back when it cannot. Today it holds on the
+incumbent or takes `default_tier` without re-checking that tier's own first
+option. It becomes: walk this tier's options in order, take the first that
+`Models::look_up` says is both resolvable and healthy, and only then fall
+through to the existing hold/default behaviour.
+
+`route_to` and `default_route` stop being `.first()` calls and share one
+
+```rust
+fn first_servable(&self, tier: &Tier, models: &dyn Models) -> Option<&TierOption>
+```
+
+`predicted` keeps its current meaning — the head of the list, what the rules
+named (`routing.rs:570-579`) — so `predicted_model != route_model` continues to
+mean "something overrode the rules", now disambiguated by `route_reason`.
+
+This keeps the whole selection a pure function of (tier list, health snapshot)
+and testable in `routing.rs`'s existing exhaustive style, with no gateway
+plumbing in the test.
+
+### 4.2 Dispatch time — the loop goes in `proxy`, not `relay`
+
+The deciding reason is `count_tokens`. It calls `relay` **directly**
+(`app.rs:168-239`) with `Basis::Inherited` and must never fail over: Claude Code
+calls it constantly, it carries the full conversation, and `carries_a_decision`
+already excludes it from pinning for the same reason. A loop inside `relay`
+would hand it failover for free. A loop in `proxy` cannot.
+
+`proxy` also already owns everything the retry needs — `protocol` (which `relay`
+does not receive, and which neither `resolved.wire` nor `in_flight.wire` is a
+substitute for), the registry, the routing config, the `Route` — and the
+pre-dispatch re-resolve at `app.rs:638-667` is the template sitting right there.
+
+### 4.3 One helper carries both halves
+
+Lift `app.rs:1049-1166` — body rewrite, URI, credential plan, headers, Bedrock
+signing, `Outbound` — into
+
+```rust
+fn outbound_for(
+    resolved: &Resolved,
+    client_body: &Bytes,
+    inbound: &Inbound,          // method, uri, headers, client_credential_available
+    in_flight: &mut InFlight,
+) -> Result<Outbound, Refusal>
+```
+
+where `Refusal` carries the client `Response` *and* whether another option could
+plausibly do better. One helper, two jobs: the per-attempt rebuild R9 needs
+(re-signing Bedrock, re-deriving headers per wire, resetting
+`response_wire`/`custom_tools`), and the single funnel that makes §3.7's four
+early returns recordable instead of silent.
+
+### 4.4 One hop, not a walk
+
+The memo means a second failure is rare — the first request that hits it marks
+the model down and everything after avoids it. A walk mostly buys latency on the
+pathological case while making the capture story (how many rows? which attempt
+is "the" request?) much harder.
+
+### 4.5 The health memo
+
+Small and in-process, and the pattern already exists: `auth.rs:34-36`'s `KeySet`
+is an `Arc<RwLock<HashSet<String>>>` read on every request and swapped wholesale
+by `replace_hashes`. The memo is the same shape — model id → "down until"
+instant — behind a trait so a Redis implementation can replace it later exactly
+as `PinTable` (`pin.rs:121-142`) did for the pin, and for the reason stated
+there: every pod must answer alike, while tests and the replay harness run in
+memory.
+
+Read synchronously on the decision path and fed into `ModelFacts` so
+`routing.rs` sees one notion of "cannot serve". But as its **own field**, not
+folded into `unavailable`: `routing.rs:513-515` documents that one as *the
+provider resolves and is missing the credential it asked for*, a permanent
+config fact. Health is transient and has a different right answer — and telling
+them apart is exactly what the new `RouteReason` has to report.
+
+Written from the capture side of the failure arms, from the same predicate that
+decides whether to retry.
+
+### 4.6 Config
+
+`constants.rs` is where every tunable lives with a `DEFAULT_` prefix and nothing
+reads the environment — so the cooldown's default goes there beside
+`DEFAULT_KEY_CACHE_TTL`, with an override under `routing:` and a serde default
+so no existing config breaks.
+
+Three mirrors must move together: `router.config.yaml`,
+`deploy/k8s/gateway.yaml:43-53`, `scripts/routing-check.py:264-285`.
+
+## 5. Milestones
+
+Each independently shippable and observable, smallest first.
+
+- **R7 — record what is refused.** Fix the four early returns in `relay` so a
+  refused routed request produces a row. Pure prerequisite; no behaviour change
+  for anything that currently succeeds. Makes the failure class this feature
+  targets countable *before* it is acted on, which is how R0–R6 were sequenced.
+- **R8 — decision-time avoidance.** The health memo, `first_servable`, the new
+  `RouteReason`, the load-time duplicate rejection, the config field. No retry
+  yet: the client's own backoff (Claude Code's, Codex's
+  `stream_max_retries = 5`) provides the second attempt, and by then the model
+  is marked down. Shippable and useful on its own.
+- **R9 — in-gateway retry.** The pre-first-byte hop, the per-attempt rebuild
+  helper, the capture attribution, the pin rewrite in `shadow.rs`'s `inherits()`
+  branch. This is the half that removes the client's `retry-after` wait.
+
+## 6. Files
+
+| File | Change |
+|---|---|
+| `crates/core/src/routing.rs` | `first_servable`; `applied` walks the tier; `route_to`/`default_route` stop calling `.first()`; new `RouteReason` variant; `check` rejects a model in two tiers and a duplicate within one; health on `ModelFacts`; cooldown config field |
+| `crates/gateway/src/app.rs` | `outbound_for` helper, replacing the early returns in `relay` (R7); the retry loop in `proxy` and the memo writes (R9) |
+| `crates/gateway/src/shadow.rs` | `inherits()` branch writes the served model, not the pin as read (R9) |
+| `crates/gateway/src/capture.rs` | failover timing; attribution for the failed attempt |
+| `crates/core/src/health.rs` (new) | the memo type and trait, shaped like `pin.rs`'s `PinTable` |
+| `crates/core/src/constants.rs` | `DEFAULT_` cooldown, beside `DEFAULT_KEY_CACHE_TTL` |
+| `router.config.yaml` + `deploy/k8s/gateway.yaml` + `scripts/routing-check.py` | the cooldown field and multi-option tiers, kept in sync |
+| `migrations/` | only if attribution needs a column; `011_predicted.sql` is still untracked, so the next number may shift |
+
+## 7. Verification
+
+- **Unit, in `routing.rs`** — the crate's existing style: a config with a
+  two-option tier, a `Models` closure returning health, and a table walking
+  every combination of (first healthy / first down / both down) × (incumbent
+  present / absent). Plus the two new `check` rejections, red first.
+- **End-to-end, via `scripts/routing-check.py`** — it already runs the gateway
+  against a mock upstream on `127.0.0.1` (`routing-check.py:264+`), so the mock
+  can be taught to answer 429 for one model. Assert: the client gets a 2xx, the
+  row names the second option, `route_reason` says fallback, `predicted_model`
+  names the first, and the *next* request skips the first option without a
+  wasted round trip.
+- **Latency identity** — `scripts/latency-check.py` asserts
+  `dispatch_ms + upstream_ttft_ms == ttft_ms`. A retried request must not
+  silently bury the failed attempt's round trip in `upstream_ttft_ms`; whatever
+  attribution is chosen has to keep that assertion true, the way `classifier_ms`
+  nests inside `dispatch_ms` rather than sitting beside it.
+- **Build release first** — `cargo test` does not refresh the binaries the check
+  scripts exec, and a stale one reads as a real regression.
+
+## 8. One thing worth measuring before R8
+
+`router.config.yaml` already flags it, as the reason `quota_probe` is absent
+from the rules: *"if rate-limit headers turn out to be per-model, routing the
+probe changes what it measures."* The same unknown decides how much of this
+feature works.
+
+If Anthropic's rate limits are **account-wide**, then a tier holding
+`claude-opus-5` and `claude-sonnet-5` fails over into the same 429, and the only
+options that help are ones on a different account or provider — which the
+unconstrained option list permits, but which an operator would have to know to
+configure. If they are **per-model**, a same-provider sibling is enough.
+
+`AnthropicLimits` (`record.rs:299-376`) already captures the headers as jsonb on
+every row and nothing but `cli/src/main.rs:584` reads them. So this is a query
+against data already on disk, not an experiment — and worth running before R8,
+because it changes what the shipped `router.config.yaml` example should say.

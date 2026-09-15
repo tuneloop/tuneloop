@@ -10,11 +10,14 @@ use axum::Router;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
-use tuneloop_core::cache::CacheScope;
+use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::pin::{PinKey, PinTable};
-use tuneloop_core::routing::{Basis, Classification, PinLookup, Route, RouteReason, Routing};
+use tuneloop_core::routing::{
+    Basis, Classification, Incumbent, ModelFacts, PinLookup, Probe, Route, RouteReason,
+    Routing,
+};
 use tuneloop_core::turn::Turn;
 use tuneloop_core::{peek, Registry, Resolved};
 
@@ -41,6 +44,12 @@ pub struct AppState {
     /// across the seam, so that the read happens where it is acted on and the
     /// write happens where §8 requires it — after a dispatch that succeeded.
     pub pins: Arc<dyn PinTable>,
+    /// What prefixes each model is holding. Shared with the capture task, which
+    /// writes what this reads — and R5 is the milestone that makes the request
+    /// path a reader: §2 prices a downgrade against the incumbent's live cache,
+    /// so `Warmth` moved from a thing the shadow recorded to a thing a decision
+    /// is made of.
+    pub prefixes: Arc<dyn PrefixTable>,
     /// What kind of work a turn is asking for, answered before it dispatches.
     /// `None` is a gateway with no `classifier:` section, or one that routes
     /// nothing — either way, R3's behaviour: every decision is the default
@@ -195,9 +204,12 @@ async fn count_tokens(
     in_flight.model_requested = Some(model.clone());
 
     let route = match state.routing.as_deref() {
-        Some(routing) if routing.routes(&model) => Some(routing.resolve(Basis::Inherited(
-            read_pin(&*state.pins, &mut in_flight).await,
-        ))),
+        Some(routing) if routing.routes(&model) => {
+            let pin = read_pin(&*state.pins, &mut in_flight).await;
+            let models =
+                |gateway_model: &str| model_facts(&state.registry, Wire::AnthropicMessages, gateway_model);
+            Some(routing.resolve(Basis::Inherited(pin), &models))
+        }
         _ => None,
     };
     let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
@@ -597,11 +609,14 @@ async fn proxy(
         Some(routing) if routing.routes(&model) => Some(
             route_auto(
                 routing,
+                &state.registry,
                 &*state.pins,
+                &*state.prefixes,
                 state.classifier.as_deref(),
                 &mut in_flight,
                 &mut timings,
                 wire,
+                protocol,
                 &headers,
                 &body,
             )
@@ -632,9 +647,19 @@ async fn proxy(
                 // The default tier, reached without classifying: this is a
                 // conversation already in flight whose pinned model was retired
                 // underneath it, so there is nothing here a label would change.
+                // `Incumbent::None` is the literal truth -- the thing it was
+                // running on is exactly what stopped resolving.
+                let models =
+                    |gateway_model: &str| model_facts(&state.registry, protocol, gateway_model);
                 *held = Route {
                     reason: RouteReason::TargetUnresolvable,
-                    ..routing.resolve(Basis::Own(Classification::NotAttempted))
+                    ..routing.resolve(
+                        Basis::Decides {
+                            classification: Classification::NotAttempted,
+                            incumbent: Incumbent::None,
+                        },
+                        &models,
+                    )
                 };
                 resolution = state.registry.resolve(&held.model, protocol);
             }
@@ -662,7 +687,8 @@ async fn proxy(
     .await
 }
 
-/// What a `tuneloop-auto` request is served on — §5's branch table, executed.
+/// What a `tuneloop-auto` request is served on — §5's branch table and §2's
+/// decision, executed.
 ///
 /// **This is where §4's split has its cost.** Telling a turn seam from a
 /// continuation needs `turn::read_of`, which needs the parsed body, so the
@@ -674,29 +700,37 @@ async fn proxy(
 /// the end of `messages` the way `peek.rs` walks forward -- is the optimization
 /// if that measurement ever demands one, and not before.
 ///
-/// The pin is read **only where it is going to be used**, which is the
-/// inheriting half and, since R4, the classifier's fall-through. A seam that
-/// gets its label has nothing to hold its decision against until R5 brings the
-/// expected-value arithmetic, and reading a value nothing consults would put a
-/// Redis round trip on the one request in the turn a developer is watching for
-/// its first token. A seam whose classifier failed is the opposite case: it has
-/// already spent the deadline, and the pin is the only thing that can stop it
-/// deciding blind.
+/// **R5 puts the pin read back on the deciding path, and hides it.** R3 kept it
+/// off because a seam had nothing to hold its decision against, and R4 made it
+/// lazy for the classifier's fall-through alone: a Redis round trip on the one
+/// request in a turn a developer is watching for its first token is the last
+/// place to spend one. §2 removes that option -- the downgrade branch prices
+/// staying against switching, and *staying* is the pin. So the pin read and the
+/// prefix probe now run **concurrently with the classifier**, which was already
+/// going to block for ~900ms. Two round trips behind a call that dominates them
+/// both costs nothing in wall clock, which is a better answer than laziness was.
+///
+/// The probe is the other thing §4 keeps off the inheriting path: `anchors_of`
+/// SHA-256s the whole body, and it runs here only when there is an incumbent to
+/// probe *for*.
 #[allow(clippy::too_many_arguments)]
 async fn route_auto(
     routing: &Routing,
+    registry: &Registry,
     pins: &dyn PinTable,
+    prefixes: &dyn PrefixTable,
     classifier: Option<&crate::classifier::Classifier>,
     in_flight: &mut InFlight,
     timings: &mut Timings,
     wire: Wire,
+    protocol: Wire,
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Route {
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-    // Parsed once, and read twice: turn detection needs it, and so does the
-    // classifier's extractor. §4's accepted cost is one parse per routed
-    // request, not one per reader.
+    // Parsed once, and read three times: turn detection needs it, the
+    // classifier's extractor needs it, and so do the anchors the probe walks.
+    // §4's accepted cost is one parse per routed request, not one per reader.
     let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
     let turn = match &parsed {
         Some(value) => tuneloop_core::turn::read_of(wire, header, value).turn,
@@ -706,30 +740,50 @@ async fn route_auto(
         None => Turn::Indeterminate,
     };
 
+    // Everything the decision needs to know about a candidate model that only
+    // the registry and the price table can answer.
+    let models = |gateway_model: &str| model_facts(registry, protocol, gateway_model);
+
     if turn.inherits() {
         let pin = read_pin(pins, in_flight).await;
-        return routing.resolve(match turn {
-            Turn::Indeterminate => Basis::Indeterminate(pin),
-            _ => Basis::Inherited(pin),
-        });
+        return routing.resolve(
+            match turn {
+                Turn::Indeterminate => Basis::Indeterminate(pin),
+                _ => Basis::Inherited(pin),
+            },
+            &models,
+        );
     }
 
-    // **A request classifies iff it pins**, which is `User | Subagent`, and the
-    // two coincide for a reason rather than by accident: §3's pin value is
-    // `{model, task_type}`, so a decision stored under nobody's own key has
-    // nowhere to put a label and nothing later that would read one.
-    //
-    // The excluded case is an own-lineage harness call, which decides but does
-    // not pin. `turn.rs` states the cost of getting that wrong: *"routing them
-    // as developer asks would send a classifier call after each one and let a
-    // title-generation prompt decide what the next hour of work runs on."* On
-    // captured traffic they outnumber real asks four to one, and their tier is
-    // already deterministic from `harness_prompt_kind` — a string match, not a
-    // Haiku call. So they take the default tier here and get a rule of their
-    // own in R5.
-    let classification = match (classifier, parsed.as_ref()) {
-        (Some(classifier), Some(value)) if turn.pins() => {
-            let outcome = classifier.classify(wire, header, value).await;
+    // An own-lineage harness call. §2 says *route by rules, do not pin*, and
+    // that is the whole of its work: it matches on the kind the harness named,
+    // which is a string match rather than a Haiku call. No classifier -- `turn.rs`
+    // states the cost of the other answer, *"routing them as developer asks would
+    // send a classifier call after each one and let a title-generation prompt
+    // decide what the next hour of work runs on"*, and on captured traffic these
+    // outnumber real asks four to one. No pin and no probe either: it reads a
+    // prefix of its own, so the developer's cache is not evidence about it and
+    // it has nothing of theirs to break.
+    if let Turn::Harness(prompt) = turn {
+        return routing.resolve(Basis::Harness(prompt), &models);
+    }
+
+    // What is left is `User | Subagent` -- exactly `Turn::pins()`, and exactly
+    // the turns §3's `{model, task_type}` has somewhere to put a label.
+    let lineage = in_flight.lineage.clone();
+    let now_ms = in_flight.received_at_ms;
+    let (classified, (pin, incumbent)) = tokio::join!(
+        classify_turn(classifier, wire, header, parsed.as_ref()),
+        incumbent_of(pins, prefixes, registry, protocol, &lineage, now_ms, parsed.as_ref(), wire),
+    );
+
+    // Recorded from the request path's own read, not the writer's later one:
+    // `pin_hit` is the number the router is judged by, and a writer draining
+    // behind the request can see a write the request path missed.
+    in_flight.pin_read = Some(pin);
+
+    let classification = match classified {
+        Some(outcome) => {
             // Recorded before the branch, so a fall-through is measured rather
             // than inferred from the absence of a label. On a timeout this is
             // the deadline, which is the number that says whether the deadline
@@ -737,12 +791,7 @@ async fn route_auto(
             timings.classified(outcome.took);
             let classification = match outcome.task_type {
                 Some(task_type) => Classification::Labelled(task_type),
-                // §8: hold. Both fall-throughs need the pin, and this is the
-                // only place on the deciding path that reads one — after a
-                // deadline has already been spent, where a Redis round trip is
-                // not the thing anyone will notice.
                 None => {
-                    let pin = read_pin(pins, in_flight).await;
                     tracing::warn!(
                         status = outcome.status,
                         error = outcome.error.as_deref().unwrap_or("-"),
@@ -750,19 +799,124 @@ async fn route_auto(
                         "classifier did not answer; holding this lineage's decision"
                     );
                     if outcome.timed_out() {
-                        Classification::TimedOut(pin)
+                        Classification::TimedOut
                     } else {
-                        Classification::Failed(pin)
+                        Classification::Failed
                     }
                 }
             };
             in_flight.classified = Some(outcome);
             classification
         }
-        _ => Classification::NotAttempted,
+        None => Classification::NotAttempted,
     };
 
-    routing.resolve(Basis::Own(classification))
+    routing.resolve(
+        Basis::Decides {
+            classification,
+            incumbent,
+        },
+        &models,
+    )
+}
+
+/// What only the registry and the price table can say about a candidate model.
+///
+/// `None` is §8's `target_unresolvable`: nothing here serves that id. A `Some`
+/// carrying `unavailable` is `target_unavailable` -- it resolves, and the
+/// provider is missing the credential it asked for. The distinction survives
+/// because the two call for different fixes.
+fn model_facts(registry: &Registry, protocol: Wire, gateway_model: &str) -> Option<ModelFacts> {
+    let resolved = registry.resolve(gateway_model, protocol).ok()?;
+    Some(ModelFacts {
+        price: tuneloop_core::pricing::price_for(
+            tuneloop_core::classify::price_key(&resolved),
+            &resolved.upstream_model,
+        ),
+        unavailable: resolved.missing_credential_env.is_some(),
+    })
+}
+
+/// The classifier call, as a future that can be joined against the pin read.
+///
+/// Returns `None` where nothing was asked -- a gateway with no `classifier:`
+/// section, or a body that would not parse.
+async fn classify_turn<'a>(
+    classifier: Option<&crate::classifier::Classifier>,
+    wire: Wire,
+    header: impl Fn(&str) -> Option<&'a str>,
+    parsed: Option<&serde_json::Value>,
+) -> Option<crate::classifier::Outcome> {
+    let (classifier, value) = (classifier?, parsed?);
+    Some(classifier.classify(wire, header, value).await)
+}
+
+/// §2's `current` and `warmth`: what this lineage is running on, and what
+/// leaving it would cost.
+///
+/// The probe happens only where there is an incumbent to probe for, which is
+/// what keeps `anchors_of` -- a SHA-256 of the whole body -- off every request
+/// that was going to apply the target anyway.
+///
+/// **Warmth is a question about a model, not about a conversation** (§3), so
+/// the scope is built from the *incumbent's* provider and upstream model rather
+/// than from whatever this request is about to be served by. Routing away
+/// leaves the old model's entry live, and that is the entry being asked about.
+#[allow(clippy::too_many_arguments)]
+async fn incumbent_of(
+    pins: &dyn PinTable,
+    prefixes: &dyn PrefixTable,
+    registry: &Registry,
+    protocol: Wire,
+    lineage: &tuneloop_core::lineage::Lineage,
+    now_ms: u64,
+    parsed: Option<&serde_json::Value>,
+    wire: Wire,
+) -> (PinLookup, Incumbent) {
+    let key = PinKey::new(CacheScope::SELF_HOSTED, lineage);
+    let pin = match pins.read(&key, now_ms).await {
+        Ok(Some(pin)) => PinLookup::Found(pin.model),
+        Ok(None) => PinLookup::Missing,
+        Err(error) => {
+            // Degraded, not failed. §8 is explicit that this must not be read
+            // as a miss on the inheriting path; on this one the two happen to
+            // agree, because neither leaves anything to hold against.
+            tracing::warn!(%error, "pin table unavailable on read; deciding with no incumbent");
+            PinLookup::Unavailable
+        }
+    };
+
+    let (PinLookup::Found(model), Some(value)) = (&pin, parsed) else {
+        return (pin, Incumbent::None);
+    };
+
+    // The incumbent has to resolve before it can be probed, because the scope
+    // is the provider's own identity for it. A pinned model the registry no
+    // longer serves has nothing to probe and nothing to hold: `arbitrate`
+    // reaches the same place through §3's orphan rule.
+    let Ok(resolved) = registry.resolve(model, protocol) else {
+        return (pin.clone(), Incumbent::None);
+    };
+    let scope = CacheScope::new(
+        CacheScope::SELF_HOSTED,
+        &resolved.provider_id,
+        &resolved.upstream_model,
+    );
+    let anchors: Anchors = cache::anchors_of(value, wire);
+    let warmth = match prefixes.probe(scope, &anchors, now_ms).await {
+        Ok(warmth) => Probe::Known(warmth),
+        Err(error) => {
+            tracing::warn!(%error, "prefix table unavailable on probe; treating as warm");
+            Probe::Unavailable
+        }
+    };
+    (
+        pin.clone(),
+        Incumbent::Running {
+            model: model.clone(),
+            warmth,
+        },
+    )
 }
 
 /// Ask the pin table what this lineage is running on, and record the answer.
@@ -1536,9 +1690,35 @@ mod tests {
             model_id: "tuneloop-auto".to_string(),
             default_tier: "t3".to_string(),
             horizon_calls: 3,
+            output_tokens_per_call: 350,
+            switch_threshold_usd: 0.0,
             tiers: vec![tier("t1", "claude-haiku-4-5"), tier("t3", "claude-opus-5")],
+            // No rules, which is what makes these tests about §5's table rather
+            // than about §2's: every decision lands on `default_tier`, so the
+            // only thing they can catch is a request allowed to decide that
+            // should have inherited, or the reverse.
             rules: Vec::new(),
         }
+    }
+
+    /// Both tier models, served by one provider, so a decision has somewhere to
+    /// resolve to. R5 gives `route_auto` a registry because §2 prices a
+    /// downgrade, and pricing needs the provider's own name for a model.
+    fn branch_registry() -> Registry {
+        let providers = tuneloop_core::config::Config::from_yaml(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models: [claude-haiku-4-5, claude-opus-5]
+"#,
+            "test",
+        )
+        .expect("parses")
+        .resolve(&|_| Some("test-credential".to_string()))
+        .expect("resolves");
+        Registry::build(providers).expect("builds")
     }
 
     /// A lineage already running on the cheap tier, so anything that decides
@@ -1579,14 +1759,18 @@ mod tests {
     ) -> (Route, Option<PinLookup>, InFlight) {
         let routing = branch_tiers();
         let (pins, _) = held_on_haiku().await;
+        let prefixes = tuneloop_core::cache::LocalTable::default();
         let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", headers);
         let mut timings = Timings::start();
         let route = route_auto(
             &routing,
+            &branch_registry(),
             &pins,
+            &prefixes,
             classifier,
             &mut flight,
             &mut timings,
+            Wire::AnthropicMessages,
             Wire::AnthropicMessages,
             headers,
             &Bytes::from(body.to_string()),
@@ -1639,19 +1823,38 @@ mod tests {
         )
     }
 
-    /// A developer's ask is the one decision point, so it takes the default
-    /// tier rather than whatever the lineage happened to be running on.
+    /// A developer's ask is a decision point — and with nothing to decide
+    /// *with*, deciding means holding.
+    ///
+    /// `branch_tiers` configures no rules and these tests wire no classifier,
+    /// so this turn reaches the rules with no label and matches none. It used
+    /// to take `default_tier` here, which was wrong in a way that only showed
+    /// up once the rules were live: `default_tier` is the *top* of the ladder,
+    /// so an unplaceable turn read as an escalation and pulled the lineage up
+    /// to Opus. Now the model matches what a continuation would serve and only
+    /// `route_reason` separates the two — which is the honest answer, because
+    /// with no rules there is no other difference to have.
     #[tokio::test]
     async fn a_developers_ask_decides_rather_than_inheriting() {
         let (_, session) = held_on_haiku().await;
         let (route, pin) = routed(&ask("add a retry"), &session).await;
-        assert_eq!(route.model, "claude-opus-5");
-        assert_eq!(route.reason, RouteReason::DefaultTier);
         assert_eq!(
-            pin, None,
-            "a seam has nothing to hold its decision against until R5, so it \
-             must not spend a Redis round trip on the request a developer is \
-             watching for its first token"
+            route.model, "claude-haiku-4-5",
+            "an unplaceable turn must not drag the lineage to the default tier"
+        );
+        assert_eq!(
+            route.reason,
+            RouteReason::DefaultTier,
+            "it decided -- a continuation on the same model records `inherited`, \
+             and that difference is all there is to see without rules"
+        );
+        assert_eq!(
+            pin,
+            Some(PinLookup::Found("claude-haiku-4-5".to_string())),
+            "R5 reads the incumbent on every deciding turn -- §2 prices staying \
+             against switching, and staying is the pin. R3 and R4 kept the read \
+             off this path; it is back, and joined onto the classifier call so \
+             it costs no wall clock"
         );
     }
 
@@ -1707,9 +1910,11 @@ mod tests {
         assert_eq!(route.model, "claude-opus-5");
         assert_eq!(
             route.reason,
-            RouteReason::DefaultTier,
-            "it reads a prefix of its own, so it routes by rules -- of which \
-             there are none until R5"
+            RouteReason::NoRule,
+            "it reads a prefix of its own, so it routes by rules -- and this \
+             tier list has none for it, which from R5 is `no_rule` rather than \
+             `default_tier`: the harness named a kind, so there was something \
+             to match on"
         );
     }
 
@@ -1838,8 +2043,8 @@ mod tests {
         assert_eq!(route.model, "claude-opus-5");
         assert_eq!(
             route.reason,
-            RouteReason::DefaultTier,
-            "it decides -- and with no rules yet that is the default tier"
+            RouteReason::NoRule,
+            "it decides by rules, and this tier list has none for its kind"
         );
         assert_eq!(flight.classified, None, "and it decides without a label");
         assert!(
@@ -1857,9 +2062,23 @@ mod tests {
     async fn a_gateway_with_no_classifier_still_decides() {
         let (_, session) = held_on_haiku().await;
         let (route, pin, flight) = routed_with(None, &ask("add a retry"), &session).await;
-        assert_eq!(route.model, "claude-opus-5");
-        assert_eq!(route.reason, RouteReason::DefaultTier);
-        assert_eq!(pin, None, "and it still spends no Redis round trip");
+        assert_eq!(
+            route.model, "claude-haiku-4-5",
+            "no label and no rule is the deepest `we could not tell` there is, \
+             and §8 says those hold"
+        );
+        assert_eq!(
+            route.reason,
+            RouteReason::DefaultTier,
+            "no classifier means no label to match on at all, which is the one \
+             shape `default_tier` still names from R5"
+        );
+        assert_eq!(
+            pin,
+            Some(PinLookup::Found("claude-haiku-4-5".to_string())),
+            "the incumbent is read even with no classifier to hide it behind: \
+             §2's comparison needs it whether or not there is a label"
+        );
         assert_eq!(flight.classified, None);
     }
 

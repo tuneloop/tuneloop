@@ -220,6 +220,34 @@ pub enum HarnessPrompt {
 }
 
 impl HarnessPrompt {
+    /// Every kind, so that a config file naming one can be checked against the
+    /// list rather than against a guess.
+    ///
+    /// The same shape as [`crate::classify::TaskType::ALL`] and for the same
+    /// reason: `routing.rules` match on these names, and a rule that says
+    /// `security_moniter` would otherwise parse, match nothing, route nothing
+    /// and look configured — the `NormalizationNotes` failure exactly.
+    pub const ALL: [HarnessPrompt; 7] = [
+        HarnessPrompt::SecurityMonitor,
+        HarnessPrompt::NextPromptSuggestion,
+        HarnessPrompt::ConversationTitle,
+        HarnessPrompt::SlashCommandEcho,
+        HarnessPrompt::ActivitySummary,
+        HarnessPrompt::QuotaProbe,
+        HarnessPrompt::HarnessThread,
+    ];
+
+    /// A name from config or a capture, back to the kind.
+    ///
+    /// Written in terms of [`HarnessPrompt::ALL`] and [`HarnessPrompt::as_str`]
+    /// so the three cannot drift: adding a variant without adding it to `ALL`
+    /// is what the round-trip test catches.
+    pub fn parse(text: &str) -> Option<HarnessPrompt> {
+        HarnessPrompt::ALL
+            .into_iter()
+            .find(|prompt| prompt.as_str() == text)
+    }
+
     /// Whether this call reads a cache prefix of its own, or shares the
     /// developer's.
     ///
@@ -950,6 +978,38 @@ mod tests {
             !HarnessPrompt::NextPromptSuggestion.has_own_lineage(),
             "a suggestion reads the main thread's prefix; moving it forks the conversation"
         );
+    }
+
+    /// `routing.rules` name these in a config file, so the list an operator can
+    /// write against has to be the list the code knows. Two ways it could rot,
+    /// both covered here: a kind missing from `ALL` (the match below stops
+    /// compiling when a variant is added, which is the only tripwire Rust
+    /// offers) and a name `parse` cannot read back.
+    #[test]
+    fn every_harness_prompt_is_listed_and_round_trips() {
+        for prompt in HarnessPrompt::ALL {
+            // Exhaustive on purpose. Adding a variant fails to compile here
+            // rather than silently leaving a kind no rule can ever name.
+            match prompt {
+                HarnessPrompt::SecurityMonitor
+                | HarnessPrompt::NextPromptSuggestion
+                | HarnessPrompt::ConversationTitle
+                | HarnessPrompt::SlashCommandEcho
+                | HarnessPrompt::ActivitySummary
+                | HarnessPrompt::QuotaProbe
+                | HarnessPrompt::HarnessThread => {}
+            }
+            assert_eq!(HarnessPrompt::parse(prompt.as_str()), Some(prompt));
+        }
+
+        let names: std::collections::HashSet<&str> =
+            HarnessPrompt::ALL.iter().map(|p| p.as_str()).collect();
+        assert_eq!(names.len(), HarnessPrompt::ALL.len(), "two kinds share a name");
+
+        // The typo §7 names. It has to be `None` rather than anything, because
+        // the whole point of validating at load is that this cannot be written
+        // in a config file and look fine.
+        assert_eq!(HarnessPrompt::parse("security_moniter"), None);
     }
 
     // --- the Responses wire -----------------------------------------------

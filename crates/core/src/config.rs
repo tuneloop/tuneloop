@@ -744,9 +744,15 @@ mod tests {
             routing.routes(&routing.model_id),
             "the configured id must route"
         );
-        let route = routing.resolve(crate::routing::Basis::Own(
-            crate::routing::Classification::NotAttempted,
-        ));
+        // Nothing to match on and nothing to hold against, which is the one
+        // shape that still lands on `default_tier` now that the rules are live.
+        let route = routing.resolve(
+            crate::routing::Basis::Decides {
+                classification: crate::routing::Classification::NotAttempted,
+                incumbent: crate::routing::Incumbent::None,
+            },
+            &crate::routing::unpriced,
+        );
         assert_eq!(route.tier, routing.default_tier);
         registry
             .resolve(&route.model, Wire::AnthropicMessages)

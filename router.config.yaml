@@ -54,16 +54,30 @@ routing:
   model_id: tuneloop-auto
   default_tier: t3
   # How many API calls one decision is expected to govern. Seeded from the
-  # cluster's measured median (3, against the replay corpus's 6) and unread
-  # until the expected-value arithmetic lands in R5.
+  # cluster's measured median (3, against the replay corpus's 6). Note the
+  # short one is the conservative one: fewer calls means less to amortise a
+  # cache rebuild over, so fewer switches are worth taking.
   horizon_calls: 3
+
+  # What one of those calls emits. §2's arithmetic prices output on both sides,
+  # so the difference between staying and switching is mostly this number times
+  # the gap in output rates. Seeded from the *mean* of 406 priced captured rows
+  # (346) rather than the median (164): the formula sums over a horizon, and a
+  # sum of draws converges on the mean.
+  output_tokens_per_call: 350
+
+  # How much cheaper a switch has to be before it is worth taking, in dollars
+  # over the whole horizon. Zero is the neutral reading of §2's `> threshold`;
+  # raise it to damp churn once there is a churn rate to look at.
+  switch_threshold_usd: 0.0
 
   # Ordered, cheapest first. The order is the rank: escalation compares
   # positions in this list, which is why ids rather than models are what the
   # rules below name.
   #
   # One model per tier for now; `options` is a list because choosing among
-  # them -- by price, by availability, by what is up -- is R5's problem.
+  # them -- by price, by availability, by what is up -- needs the `family`
+  # concept §10 still holds back. R5 takes the first, as every milestone has.
   #
   # Anthropic-API ids rather than the `bedrock-` aliases while we dogfood,
   # because that provider forwards a caller's own credential: a developer on a
@@ -78,11 +92,36 @@ routing:
     - id: t3
       options: [{model: claude-opus-5}]
 
-  # Most specific match wins. Parsed and validated now, read by nothing until
-  # R5 -- which is deliberate: a routing rule written before the task_type
-  # distribution exists is a rule written against an imagined workload.
+  # First match in file order wins, which is what "most specific match wins"
+  # comes to once you ask what could collide: the two dimensions are disjoint
+  # in practice, because a harness turn is never classified and a classified
+  # turn carries no harness kind. Every name here is validated at load.
   rules:
-    - match: {task_type: [coding:explore, writing:summary, other]}
+    # An own-lineage harness call decides without a classifier (§6), so it
+    # arrives with no `task_type` and nothing a task rule could read. Without
+    # this rule it would land on `default_tier` -- Opus -- on 34% of captured
+    # requests, for the class that belongs on the cheapest tier always.
+    #
+    # `security_monitor` alone is 434 of the 483 own-lineage rows in the replay
+    # corpus: one rule covers almost all of it. It reads a 125KB system prompt
+    # that is identical every time, so one cache build pays for hundreds of
+    # calls.
+    #
+    # `harness_thread` is deliberately absent. It is Codex's own turn and the
+    # harness does not say what for -- compaction, review, something else -- and
+    # a compaction turn is exactly where guessing cheap is expensive, because it
+    # writes the summary the rest of the session runs on. It falls through to
+    # `default_tier`, which §8 makes the *safe* tier rather than the cheap one.
+    # `quota_probe` is absent too, pending the check in §7: if rate-limit
+    # headers turn out to be per-model, routing the probe changes what it
+    # measures.
+    - match: {harness_prompt: [security_monitor, conversation_title]}
+      tier: t1
+    # `writing:*` rather than the three names: the classifier's enum can grow,
+    # and the failure of forgetting to add one here is silent -- an unlisted
+    # label matches no rule. Validated at load against what the enum can
+    # actually emit, so a typo in the prefix is still a boot failure.
+    - match: {task_type: [coding:explore, "writing:*"]}
       tier: t1
     - match: {task_type: [coding:implement, coding:debug, coding:testing]}
       tier: t2
