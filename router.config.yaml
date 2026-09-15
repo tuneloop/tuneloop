@@ -116,7 +116,11 @@ routing:
     # measures.
     - match: {harness_prompt: [security_monitor, conversation_title]}
       tier: t1
-    - match: {task_type: [coding:explore, writing:summary, other]}
+    # `writing:*` rather than the three names: the classifier's enum can grow,
+    # and the failure of forgetting to add one here is silent -- an unlisted
+    # label matches no rule. Validated at load against what the enum can
+    # actually emit, so a typo in the prefix is still a boot failure.
+    - match: {task_type: [coding:explore, "writing:*"]}
       tier: t1
     - match: {task_type: [coding:implement, coding:debug, coding:testing]}
       tier: t2

@@ -467,7 +467,9 @@ routing:
     # a `task_type` (§5, §6), so it matches on what the harness told us instead.
     - match: {harness_prompt: [security_monitor, conversation_title]}
       tier: t1
-    - match: {task_type: [coding:explore, writing:summary, other]}
+    # `writing:*` rather than three names: the enum can grow, and forgetting to
+    # add one here fails silently. `other` is deliberately absent -- see below.
+    - match: {task_type: [coding:explore, "writing:*"]}
       tier: t1
     - match: {task_type: [coding:implement, coding:debug, coding:testing]}
       tier: t2
@@ -603,7 +605,7 @@ bill rather than an error.
 | Redis unreachable on pin read | `default_tier` | `pin_unavailable` |
 | Redis unreachable on probe | **treat as warm and hold** | `warmth_unavailable` |
 | pin absent | `default_tier` | `pin_missed` |
-| no rule matches | `default_tier` | `no_rule` |
+| no rule matches | hold on incumbent; `default_tier` if none | `no_rule` |
 | target model will not resolve | hold on incumbent | `target_unresolvable` |
 | target provider missing credential | hold on incumbent | `target_unavailable` |
 | body unparseable | inherit (`Indeterminate`) | `indeterminate` |
@@ -1342,6 +1344,38 @@ Eight things the milestone turned up that the design did not say.
   per-model, routing the probe changes what it measures — and the SQL that
   settles it. Leaving it out of the rules means it falls to `default_tier`,
   which is the safe direction while the question is open.
+
+**Three corrections after the first read of the shipped rules**, all of which
+change what R5 does rather than how it says it.
+
+- **An unmatched label used to move the conversation, and always the same way.**
+  The no-match fallback is `default_tier`, which sits at the **top** of the
+  ladder — so a label with no rule read as an escalation and pulled a cheap
+  lineage up to Opus. §8's rule everywhere else is that unknown defaults to
+  hold, and this was the one branch not obeying it. `no_rule` now holds on the
+  incumbent and takes the default tier only where there is nothing to hold.
+  The one case that still does not hold is an own-lineage harness call, which
+  reads no pin at all: it does not share the developer's cache, so their model
+  is not evidence about it, and §7 wants a compaction turn on the safe tier
+  rather than on whatever the developer happens to be doing.
+- **`other` is deliberately not a rule.** The classifier answers `other` when
+  there is not enough in the turn to tell, which is a statement about our
+  confidence rather than about the work — so it should keep whatever model the
+  lineage is on, which is exactly what the correction above gives it for free.
+  **The exposure is a subagent spawn**, which has no incumbent to hold and
+  therefore takes `default_tier`: §9 puts subagents at 47% of captured bytes
+  and predicts that spawns may come back overwhelmingly `other`. Left out
+  anyway, because Opus is the safe direction and §9 already records the query
+  that settles it. If spawns do land there, the fix is a rule keyed on
+  `turn_kind` rather than on the label — the two cases want opposite answers
+  and one rule on `task_type` cannot give both.
+- **`writing:summary` was the only writing label with a rule**, so
+  `writing:doc` and `writing:email` matched nothing and went to Opus. Rules now
+  take a trailing-`*` prefix and the shipped config says `writing:*`. A glob is
+  validated by the same question an exact name is — does it cover anything the
+  enum can emit — so `writeing:*` is a boot failure, and a bare `*` is refused
+  like an empty `match:`, because the disjointness argument for first-match
+  ordering only holds while no rule can match everything.
 
 **On the shipped config R5 is the first milestone that changes a bill.** R2, R3
 and R4 each cost something and saved nothing, because `default_tier` is `t3` and

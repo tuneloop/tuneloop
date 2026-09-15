@@ -1823,14 +1823,31 @@ providers:
         )
     }
 
-    /// A developer's ask is the one decision point, so it takes the default
-    /// tier rather than whatever the lineage happened to be running on.
+    /// A developer's ask is a decision point — and with nothing to decide
+    /// *with*, deciding means holding.
+    ///
+    /// `branch_tiers` configures no rules and these tests wire no classifier,
+    /// so this turn reaches the rules with no label and matches none. It used
+    /// to take `default_tier` here, which was wrong in a way that only showed
+    /// up once the rules were live: `default_tier` is the *top* of the ladder,
+    /// so an unplaceable turn read as an escalation and pulled the lineage up
+    /// to Opus. Now the model matches what a continuation would serve and only
+    /// `route_reason` separates the two — which is the honest answer, because
+    /// with no rules there is no other difference to have.
     #[tokio::test]
     async fn a_developers_ask_decides_rather_than_inheriting() {
         let (_, session) = held_on_haiku().await;
         let (route, pin) = routed(&ask("add a retry"), &session).await;
-        assert_eq!(route.model, "claude-opus-5");
-        assert_eq!(route.reason, RouteReason::DefaultTier);
+        assert_eq!(
+            route.model, "claude-haiku-4-5",
+            "an unplaceable turn must not drag the lineage to the default tier"
+        );
+        assert_eq!(
+            route.reason,
+            RouteReason::DefaultTier,
+            "it decided -- a continuation on the same model records `inherited`, \
+             and that difference is all there is to see without rules"
+        );
         assert_eq!(
             pin,
             Some(PinLookup::Found("claude-haiku-4-5".to_string())),
@@ -1838,11 +1855,6 @@ providers:
              against switching, and staying is the pin. R3 and R4 kept the read \
              off this path; it is back, and joined onto the classifier call so \
              it costs no wall clock"
-        );
-        assert_eq!(
-            route.reason,
-            RouteReason::DefaultTier,
-            "t1 -> t3 is an escalation, which §2 never cost-gates"
         );
     }
 
@@ -2050,7 +2062,11 @@ providers:
     async fn a_gateway_with_no_classifier_still_decides() {
         let (_, session) = held_on_haiku().await;
         let (route, pin, flight) = routed_with(None, &ask("add a retry"), &session).await;
-        assert_eq!(route.model, "claude-opus-5");
+        assert_eq!(
+            route.model, "claude-haiku-4-5",
+            "no label and no rule is the deepest `we could not tell` there is, \
+             and §8 says those hold"
+        );
         assert_eq!(
             route.reason,
             RouteReason::DefaultTier,

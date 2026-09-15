@@ -193,11 +193,29 @@ pub struct Rule {
 /// Stated dimensions are ANDed and an unstated one is "don't care" — but see
 /// [`Routing::rules`]: the two cannot both be stated by a turn that has only
 /// one of them, so in practice each rule reads on exactly one.
+/// Whether a configured pattern covers a label.
+///
+/// An exact name, or a trailing-`*` prefix: `writing:*` is every writing label
+/// there is and every one there will be. That second property is the reason to
+/// have globs at all — the alternative is a list that has to be edited every
+/// time the classifier's enum grows, and the failure of *not* editing it is
+/// silent, because an unlisted label simply matches no rule.
+///
+/// A bare `*` is refused at load for the same reason an empty `match:` is.
+fn covers(pattern: &str, label: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => label.starts_with(prefix),
+        None => pattern == label,
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct Match {
+    /// Names from [`TaskType::ALL`], or a trailing-`*` prefix of one. Validated
+    /// at load.
     #[serde(default)]
     pub task_type: Vec<String>,
-    /// Names from [`HarnessPrompt::ALL`], validated at load.
+    /// Names from [`HarnessPrompt::ALL`], same rules.
     #[serde(default)]
     pub harness_prompt: Vec<String>,
 }
@@ -206,15 +224,15 @@ impl Match {
     /// Whether this rule reads on a turn described by these two labels.
     ///
     /// A dimension the rule does not state matches anything; a dimension it
-    /// states has to be present *and* listed. That second half is the part
+    /// states has to be present *and* covered. That second half is the part
     /// worth being careful about: a `Match` on `harness_prompt` must not fire
     /// for a classified developer ask merely because the ask has no harness
     /// kind to disagree with.
     fn reads(&self, task: Option<TaskType>, prompt: Option<HarnessPrompt>) -> bool {
         let task_ok = self.task_type.is_empty()
-            || task.is_some_and(|t| self.task_type.iter().any(|name| name == t.as_str()));
+            || task.is_some_and(|t| self.task_type.iter().any(|p| covers(p, t.as_str())));
         let prompt_ok = self.harness_prompt.is_empty()
-            || prompt.is_some_and(|p| self.harness_prompt.iter().any(|name| name == p.as_str()));
+            || prompt.is_some_and(|p| self.harness_prompt.iter().any(|q| covers(q, p.as_str())));
         task_ok && prompt_ok
     }
 
@@ -262,14 +280,27 @@ pub enum RouteReason {
     /// `t3` is both the default and where `coding:plan` lands, so those two are
     /// the same *model* and must not be the same reason.
     RuleMatched,
-    /// Classified — or named by the harness — and no rule matched, so the
-    /// default tier it is.
+    /// Classified — or named by the harness — and no rule matched.
+    ///
+    /// **This holds the lineage where it is**, and takes the default tier only
+    /// where there is nothing to hold. The other way round was a live bug: the
+    /// no-match fallback is `default_tier`, which sits at the *top* of the
+    /// ladder, so an unmatched label read as an escalation and pulled a cheap
+    /// conversation up to the dearest tier. A turn we cannot place is the last
+    /// one that should move anything.
+    ///
+    /// `other` is the label this matters most for, and it is why the shipped
+    /// config no longer names it: the classifier answers `other` when there is
+    /// not enough in the turn to tell, which is a statement about our
+    /// confidence rather than about the work.
     ///
     /// Held back through R3 and R4 on purpose (see [`RouteReason::DefaultTier`])
     /// and spent here. `harness_thread` is the kind §7 deliberately leaves
-    /// without a rule, so this is its steady-state reason rather than a
-    /// symptom: a compaction turn is exactly where guessing cheap is expensive,
-    /// and `default_tier` is the *safe* tier.
+    /// without a rule — and it is the one case that does *not* hold, because a
+    /// harness call reads no pin at all: it does not share the developer's
+    /// cache, so their model is not evidence about it, and §7 wants a
+    /// compaction turn on the safe tier rather than on whatever the developer
+    /// happens to be doing.
     NoRule,
     /// Served on the decision this lineage was already running on. The happy
     /// path of §5's `inherit`, and the only reason here that is not a fallback.
@@ -694,8 +725,15 @@ impl Routing {
             if rule.matches.is_empty() {
                 return Err(RoutingError::EmptyMatch { index });
             }
+            // A pattern is checked by asking whether it covers anything the
+            // classifier can actually emit, which is the same question for an
+            // exact name and for a glob -- and the same failure either way: a
+            // rule that looks configured, matches nothing and routes nothing.
             for name in &rule.matches.task_type {
-                if TaskType::parse(name).is_none() {
+                if name == "*" {
+                    return Err(RoutingError::EmptyMatch { index });
+                }
+                if !TaskType::ALL.iter().any(|t| covers(name, t.as_str())) {
                     return Err(RoutingError::UnknownTaskType {
                         index,
                         name: name.clone(),
@@ -704,7 +742,10 @@ impl Routing {
                 }
             }
             for name in &rule.matches.harness_prompt {
-                if HarnessPrompt::parse(name).is_none() {
+                if name == "*" {
+                    return Err(RoutingError::EmptyMatch { index });
+                }
+                if !HarnessPrompt::ALL.iter().any(|p| covers(name, p.as_str())) {
                     return Err(RoutingError::UnknownHarnessPrompt {
                         index,
                         name: name.clone(),
@@ -834,7 +875,30 @@ impl Routing {
             }
         };
 
-        self.arbitrate(self.by_rules(task, None), incumbent, models)
+        let target = self.by_rules(task, None);
+        if target.reason != RouteReason::RuleMatched {
+            // **Nothing chose a tier, so nothing is asking us to move.** This
+            // is §8's rule everywhere else in this function -- unknown defaults
+            // to hold -- arriving at the one branch that used to ignore it, and
+            // ignoring it was a live bug rather than a preference: the
+            // no-match fallback is `default_tier`, which is the *top* of the
+            // ladder, so a label with no rule read as an escalation and pulled
+            // a cheap lineage up to Opus. A turn we cannot place is the last
+            // one that should move a conversation.
+            //
+            // `other` is the case this matters most for, and it is why the
+            // shipped config no longer names it: the classifier says `other`
+            // when there is not enough in the turn to tell, which is a
+            // statement about our confidence and not about the work.
+            let mut held = self.hold_or_default(incumbent, target.reason);
+            // The counterfactual still records where the rules came out, so
+            // `predicted_model != route_model` keeps meaning "something held
+            // this" whether the something was the arithmetic or the absence of
+            // a rule.
+            held.predicted = target.predicted;
+            return held;
+        }
+        self.arbitrate(target, incumbent, models)
     }
 
     /// The rules, in file order, first match wins. See [`Routing::rules`] for
@@ -1531,6 +1595,133 @@ tiers:
             RouteReason::NoRule,
             "classified and matched nothing is not the same fact as never labelled"
         );
+    }
+
+    /// **A label with no rule must not move a conversation**, and before this
+    /// was fixed it moved every one of them the same way: the no-match fallback
+    /// is `default_tier`, which sits at the *top* of the ladder, so an
+    /// unmatched label read as an escalation and pulled a cheap lineage up to
+    /// Opus. §8's rule everywhere else is that unknown defaults to hold, and
+    /// this is that branch obeying it.
+    #[test]
+    fn a_label_with_no_rule_holds_the_lineage_where_it_is() {
+        let routing = routing(TIERS);
+        // `coding:debug` is in no rule in TIERS, and the lineage is on t1 --
+        // two rungs below the default tier, so a router that applied the
+        // fallback would visibly escalate.
+        let route = routing.resolve(
+            asked(
+                TaskType::CodingDebug,
+                warm("bedrock-claude-haiku-4-5", 100_000),
+            ),
+            &priced,
+        );
+        assert_eq!(
+            route.model, "bedrock-claude-haiku-4-5",
+            "an unmatched label escalated the lineage to the default tier"
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.reason, RouteReason::NoRule);
+        assert_eq!(
+            route.predicted.as_deref(),
+            Some("bedrock-claude-opus-5"),
+            "the counterfactual still says where the rules came out"
+        );
+
+        // The same holds with no label at all -- a gateway with no classifier
+        // should not drag a running conversation to the top of the ladder
+        // either.
+        let unlabelled = routing.resolve(
+            decides(
+                Classification::NotAttempted,
+                warm("bedrock-claude-haiku-4-5", 100_000),
+            ),
+            &priced,
+        );
+        assert_eq!(unlabelled.model, "bedrock-claude-haiku-4-5");
+        assert_eq!(unlabelled.reason, RouteReason::DefaultTier);
+    }
+
+    /// `writing:*` is every writing label there is and every one there will be.
+    /// The alternative is a list that has to be edited whenever the
+    /// classifier's enum grows, where the failure of not editing it is silent:
+    /// an unlisted label matches no rule and, from now on, holds.
+    #[test]
+    fn a_glob_covers_a_whole_family_of_labels() {
+        let routing = routing(
+            r#"
+model_id: tuneloop-auto
+default_tier: t3
+tiers:
+  - id: t1
+    options: [{model: cheap}]
+  - id: t3
+    options: [{model: dear}]
+rules:
+  - match: {task_type: ["writing:*"]}
+    tier: t1
+"#,
+        );
+        for task in [
+            TaskType::WritingDoc,
+            TaskType::WritingEmail,
+            TaskType::WritingSummary,
+        ] {
+            let route = routing.resolve(asked(task, Incumbent::None), &unpriced);
+            assert_eq!(route.tier, "t1", "{task:?}");
+        }
+        // …and it stops at the prefix. `coding:*` labels and `other` are not
+        // writing, and a glob that leaked past its family would be worse than
+        // no glob at all.
+        for task in [TaskType::CodingPlan, TaskType::Other] {
+            let route = routing.resolve(asked(task, Incumbent::None), &unpriced);
+            assert_eq!(route.tier, "t3", "{task:?} was caught by writing:*");
+        }
+    }
+
+    /// A glob is validated by the same question an exact name is: does it cover
+    /// anything the classifier can actually emit? A `writeing:*` routes nothing
+    /// and looks configured, which is the failure the whole check exists for.
+    #[test]
+    fn a_glob_that_covers_nothing_is_a_config_error() {
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: m}]
+rules:
+  - match: {task_type: ["writeing:*"]}
+    tier: t1
+"#,
+        );
+        assert!(
+            matches!(error, RoutingError::UnknownTaskType { ref name, .. } if name == "writeing:*"),
+            "{error:?}"
+        );
+    }
+
+    /// A bare `*` matches everything, so it is the empty `match:` wearing a
+    /// character -- it would shadow every rule below it and become a second
+    /// default tier.
+    #[test]
+    fn a_bare_star_is_refused_like_an_empty_match() {
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default_tier: t2
+tiers:
+  - id: t1
+    options: [{model: cheap}]
+  - id: t2
+    options: [{model: dear}]
+rules:
+  - match: {task_type: ["*"]}
+    tier: t1
+"#,
+        );
+        assert!(matches!(error, RoutingError::EmptyMatch { index: 0 }), "{error:?}");
     }
 
     /// …and the other half of that distinction, which is the whole of what §8
