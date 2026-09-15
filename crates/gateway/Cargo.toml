@@ -38,3 +38,8 @@ subtle = "2"
 # fails, so that "the store did not answer" is exercised rather than asserted.
 # Pinned to the version core already resolves, so this adds nothing to the lock.
 async-trait = "0.1.92"
+# `ServiceExt::oneshot`, so `/v1/route`'s tests go through the real `router()`
+# rather than calling the handler. That is the only way the auth test can fail
+# if someone drops `ApiKey` from the signature -- which is the one property
+# §7 says must not regress. Same version the build already resolves.
+tower = { version = "0.5", features = ["util"] }

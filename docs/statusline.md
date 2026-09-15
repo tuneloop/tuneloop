@@ -4,8 +4,10 @@ Sources: [auto-routing.md](auto-routing.md) §3, §4, §7, §8, §13,
 [tier-fallback.md](tier-fallback.md) §3.1, §3.11, [CONNECT.md](../deploy/CONNECT.md),
 Claude Code's `statusLine` setting, and `~/projects/router` — an OSS router whose
 statusline is the closest prior art and answers a narrower question than this one.
-This document is design only — nothing here is built. It depends on auto-routing's
-R0–R5, which are done, and on nothing in tier-fallback.
+**S1, S2 and S3 are built** — see §5 for what each one landed and where the
+implementation departed from the design below. The design text is left as it
+was written, so the reasoning can still be read against the result. It depends
+on auto-routing's R0–R5, which are done, and on nothing in tier-fallback.
 
 ## 1. What this is
 
@@ -369,18 +371,40 @@ Never a non-zero exit, never empty stdout — both blank the line, which reads a
 Numbered on their own track rather than continuing R7–R9, because nothing here
 depends on tier-fallback and the two can be built in either order.
 
-- **S1 — the endpoint.** `GET /v1/route`, the response shape, unit tests against
-  an in-memory `PinTable`. Verifiable with `curl` and a real session id, which is
-  already how `CONNECT.md:133` has teammates exercise `/v1/models`. Useful before
-  any script exists: it is the first way to ask the running gateway what a
-  session is pinned to.
-- **S2 — the script and the install.** `deploy/statusline.sh`, the cache and
-  background refresh, the degradation ladder, the `CONNECT.md` section. This is
-  the milestone that closes the ask.
-- **S3 — the response header.** `x-tuneloop-route-model` and
-  `x-tuneloop-task-type` at the `build_response` seam, for every client that is
-  not Claude Code, plus the agreement test in §7. Independent of S1 and S2; last
-  because it serves nobody's statusline.
+- **S1 — the endpoint.** *Done.* `GET /v1/route`, the response shape, and eleven
+  tests through the real `router()` rather than against the handler — the auth
+  property lives in the handler's *signature*, so a test handed a constructed
+  `ApiKey` cannot fail when someone deletes the argument.
+- **S2 — the script and the install.** *Done.* `deploy/statusline.sh`, the cache
+  and background refresh, the degradation ladder, the `CONNECT.md` section.
+- **S3 — the response header.** *Done.* `x-tuneloop-route-model` and
+  `x-tuneloop-task-type` at the `build_response` seam, plus §7's agreement
+  check. Emitted on every response, named traffic included: the header answers
+  "what served", which is a question named traffic has an answer to.
+
+### What the implementation did differently, and why
+
+- **`jq` *or* `python3`.** §3.5 says not to depend on `jq` without a check. The
+  check alone turned out not to be enough — the machine this was written on has
+  no `jq`, so the honest degraded line would have been the *only* line that
+  developer ever saw. Both readers are real, `jq` is preferred, and the
+  two-parser path costs about fifteen lines. Fields are read in one batched
+  invocation rather than one per field, which is what keeps the foreground at
+  ~20ms warm rather than the ~10ms §3.5 assumed for three `jq` calls. Both are
+  far inside the 300ms debounce.
+- **No `trap ... EXIT` for the lock.** The obvious way to release the `mkdir`
+  mutex does not work: bash does not fire an EXIT trap registered inside a
+  background subshell, which is exactly where the refresh runs. Verified on bash
+  3.2, the `/bin/bash` macOS ships. It looks right, never runs, and leaks the
+  lock on every refresh. The lock is released explicitly, with a 60-second sweep
+  as the backstop for a refresh that is killed outright.
+- **A blank `session_id` is a 400.** §4.1 names three outcomes, all `200`, and
+  all three are about the *pin read*. An empty session id never gets that far:
+  `Lineage`'s own rule folds `Some("")` into the anonymous lineage — the bucket
+  every client that states no identity shares — so answering from it would show
+  one developer a decision taken by a smoke test.
+- **`no_decision` and `unavailable` carry every field as `null`** rather than
+  omitting them, so a reader never has to tell "absent" from "unset".
 
 ## 6. Files
 

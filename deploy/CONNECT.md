@@ -33,6 +33,59 @@ Pick any model from the [models](#complete-list-of-supported-models) list below 
 claude --model=bedrock-claude-opus-5
 ```
 
+### Seeing what auto-routing chose
+
+Only useful on `--model tuneloop-auto`. Auto-routing picks a model per turn, but
+Claude Code displays the model you *set* — so the session reads `tuneloop-auto`
+forever and the one thing that varies is the one thing you cannot see. The
+statusline shows what actually served:
+
+```
+◆ auto → bedrock-claude-opus-5 · t3 · coding:plan
+```
+
+Model, then the tier it sits in, then what the classifier called your turn. The
+tier is coloured by its position in the ladder — green cheapest, red dearest —
+so relative spend is legible without reading it.
+
+Copy the script and name it in your settings:
+
+```bash
+cp deploy/statusline.sh ~/.claude/statusline-tuneloop.sh
+chmod +x ~/.claude/statusline-tuneloop.sh
+```
+
+Then in `~/.claude/settings.json`:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "~/.claude/statusline-tuneloop.sh"
+  }
+}
+```
+
+**No new environment variable.** The script reuses the `ANTHROPIC_BASE_URL` and
+`ANTHROPIC_CUSTOM_HEADERS` you already exported above, replaying the header
+string verbatim — so the two-header `x-tuneloop-repo` form works unchanged, and
+the key is never parsed out into a variable that could leak into a trace or a
+`set -x`. It needs `jq` or `python3` on your `PATH`; most machines have one.
+
+A session on a named model prints that model and never touches the network.
+
+Two things worth knowing. The line is the decision your **next** call inherits,
+not a receipt for the last one — the router records a decision after the
+response, so it can lag by a turn. And after about five idle minutes the
+decision expires and the line reads `◆ auto · no decision held`, which is not a
+failure: it means the next thing you send will be routed afresh.
+
+If the gateway cannot be reached the line degrades rather than disappearing —
+`◆ auto · ?` — and there is deliberately no cost figure on it. Claude Code
+prices a whole auto session against `tuneloop-auto`, which it has no rate for,
+so the number it computes is wrong; showing it would spread a figure we know to
+be false.
+
 ### Subscription users
 
 If you have your own Claude subscription, the gateway forwards your
@@ -145,6 +198,29 @@ context-window hint and is stripped above; the gateway strips it too, so either
 form routes. And a model the gateway does not serve is not refused — it falls
 through to the default provider for the wire and reaches an upstream that has
 never heard of it, so generate the list rather than guessing at ids.
+
+---
+
+## Seeing what served, from any other client
+
+Codex, opencode and anything else pointed at the gateway have no statusline, so
+the routing decision rides back on the response itself. Every response carries:
+
+| Header | |
+|---|---|
+| `x-tuneloop-route-model` | the model that served this request — never `tuneloop-auto`, which is what was *asked for* |
+| `x-tuneloop-task-type` | what the classifier called this turn, absent when nothing classified it |
+
+Unlike the statusline's endpoint these describe the request they are attached
+to, with no lag at all:
+
+```bash
+curl -sD - -o /dev/null https://gateway-int.tuneloop.io/v1/messages \
+  -H "x-tuneloop-key: $TUNELOOP_API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{"model":"tuneloop-auto","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}' \
+  | grep -i x-tuneloop
+```
 
 ---
 
