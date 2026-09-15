@@ -76,7 +76,8 @@ routing:
   # rules below name.
   #
   # One model per tier for now; `options` is a list because choosing among
-  # them -- by price, by availability, by what is up -- is R5's problem.
+  # them -- by price, by availability, by what is up -- needs the `family`
+  # concept §10 still holds back. R5 takes the first, as every milestone has.
   #
   # Anthropic-API ids rather than the `bedrock-` aliases while we dogfood,
   # because that provider forwards a caller's own credential: a developer on a

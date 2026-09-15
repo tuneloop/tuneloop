@@ -306,6 +306,18 @@ to be revisited**, because there a miss re-decides against a warm cache. The
 pin-miss rate is already a query (`pin_hit`), so the cost of the race is
 measurable before anything depends on it being small.
 
+**Revisited at R5, and left as it is.** A continuation that loses the race
+records `pin_missed` and takes `default_tier`, which is now a visible event
+rather than a no-op: on the shipped config it puts one mid-turn call on Opus
+that should have been on whatever the lineage decided. Three things make that
+the right trade rather than a bug to fix. It fails *upward*, so the cost is
+money and never a worse answer. It cannot compound, because the pin it missed
+is still there for the next call. And the alternative — writing the pin before
+dispatch — is the thing §8 forbids by construction, since a 403 or a 429 would
+then leave every continuation in the turn retrying into the same failure for
+the pin's whole life. What R5 changes is that the rate is now worth watching:
+R3's replay put it at 4.1% of inheriting rows, and that figure now has a price.
+
 **Deferring `observe` does not reintroduce the 13 false warms.** That inversion
 came from stamping `received_at` on both sides, not from where the work ran: the
 capture task drains in completion order while both clocks were arrival times, so
@@ -1344,6 +1356,12 @@ Eight things the milestone turned up that the design did not say.
   per-model, routing the probe changes what it measures — and the SQL that
   settles it. Leaving it out of the rules means it falls to `default_tier`,
   which is the safe direction while the question is open.
+
+**Two things R4 handed down that R5 did not close**, recorded so they are not
+mistaken for done: the `classifications` evidence row is still not written from
+the request path, so the hand-labelled sample and the `classify-turns.ts`
+agreement check both remain outstanding alongside the savings figure; and §7's
+`quota_probe` question is unanswered, which is why that kind has no rule.
 
 **Three corrections after the first read of the shipped rules**, all of which
 change what R5 does rather than how it says it.

@@ -152,8 +152,13 @@ fn default_output_tokens_per_call() -> u64 {
 pub struct Tier {
     pub id: String,
     /// The models that serve this tier. More than one is allowed by the shape
-    /// and unused by the code: R2 takes the first, and choosing among them —
-    /// by price, by availability, by family affinity — is R5's problem.
+    /// and unused by the code: every milestone so far takes the first.
+    ///
+    /// **R5 did not settle this and no longer claims to.** Choosing among
+    /// options — by price, by availability, by family affinity — needs the
+    /// `family` concept §10 is still holding back, because the interesting
+    /// choice is between models of *different* providers and that is exactly
+    /// where reasoning-state affinity is unresolved.
     pub options: Vec<TierOption>,
 }
 
