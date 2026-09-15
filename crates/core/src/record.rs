@@ -661,10 +661,19 @@ pub struct CaptureRecord {
     /// provider's name for it, and the two differ on every Bedrock alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_model: Option<String>,
-    /// Why. `default_tier` is R2's only value; §8's table is the rest, and
-    /// several of them are failures wearing a successful response.
+    /// Why. §8's table, and several of them are failures wearing a successful
+    /// response. From R5 `default_tier` narrows to "no label to match on at
+    /// all" and `no_rule` covers a turn that was labelled and matched nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_reason: Option<String>,
+    /// What the **rules** named, before the escalate-or-hold comparison.
+    ///
+    /// Equal to `route_model` when the choice was applied, different when
+    /// something held the lineage where it was -- which is the only trace a
+    /// hold leaves, since it records `inherited` exactly as a continuation
+    /// does. Null on a request that took no decision of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_model: Option<String>,
 
     /// What the classifier called this turn, when the **request path** ran one.
     ///

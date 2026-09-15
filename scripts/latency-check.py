@@ -431,8 +431,12 @@ providers:
             "the decision is recorded as a gateway model id",
             routed.get("route_model") == "claude-sonnet-5",
             str(routed.get("route_model")))]
+        # From R5 the rules are consulted and this config has one for
+        # `coding:plan` -- naming t2, which is *also* the default tier. The
+        # model is therefore identical either way and only this column says
+        # which happened, which is the entire argument for having it.
         failures += [not check(
-            "and why", routed.get("route_reason") == "default_tier",
+            "and why", routed.get("route_reason") == "rule_matched",
             str(routed.get("route_reason")))]
         # The client's own word survives, which is what keeps "how often was the
         # router consulted" a query rather than a guess.
@@ -521,12 +525,14 @@ providers:
             "which model produced the label",
             routed.get("classifier_model") == "bedrock-claude-haiku-4-5",
             str(routed.get("classifier_model")))]
-        # R4 records the label and does not spend it. `coding:plan` names t2 in
-        # this config, which is also the default tier -- so this asserts the
-        # *reason*, where R5's arrival will be visible.
+        # R4 recorded the label and did not spend it; R5 spends it. `coding:plan`
+        # names t2 here, which is also the default tier, so the tier cannot tell
+        # the two apart and the reason is the whole signal. This assertion read
+        # `default_tier` through R4 and the comment beside it said R5's arrival
+        # would be visible here. It was.
         failures += [not check(
-            "the label is recorded and not yet spent -- the rules are R5",
-            routed.get("route_reason") == "default_tier",
+            "the label is spent -- the rules are live",
+            routed.get("route_reason") == "rule_matched",
             str(routed.get("route_reason")))]
 
         print("\n── the deadline fires, and the turn holds ─────────")
@@ -587,10 +593,13 @@ providers:
             and row["continuation"].get("route_reason") == "inherited",
             "{} / {}".format(row["continuation"].get("classifier_ms"),
                              row["continuation"].get("route_reason")))]
+        # `no_rule` rather than `default_tier`: this config has no
+        # `harness_prompt` rule, so the monitor named a kind, consulted the
+        # rules and matched none. The tier is the same; the reason is not.
         failures += [not check(
             "an own-lineage harness call decided without paying for one",
             row["security monitor"].get("classifier_ms") is None
-            and row["security monitor"].get("route_reason") == "default_tier",
+            and row["security monitor"].get("route_reason") == "no_rule",
             "{} / {}".format(row["security monitor"].get("classifier_ms"),
                              row["security monitor"].get("route_reason")))]
         failures += [not check(

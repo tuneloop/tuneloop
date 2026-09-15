@@ -515,20 +515,25 @@ Note how little this costs to be right about: `security_monitor` alone is 434
 of the 483 own-lineage rows in the replay corpus, so one rule covers almost all
 of it.
 
-Two things R5 has to build alongside the field:
+Two things R5 has to build alongside the field, **both now built**:
 
 - **The names are validated at load**, like `effort:` and for the same reason.
   `security_moniter` would otherwise parse, match nothing, route nothing and
   look configured — the `NormalizationNotes` failure exactly. This needs
   `HarnessPrompt::ALL` and `HarnessPrompt::parse` mirroring
-  `TaskType::ALL`/`parse` (`classify.rs:46-76`); neither exists today.
+  `TaskType::ALL`/`parse` (`classify.rs:46-76`); neither existed. Both now do,
+  and `task_type` names are validated on the same pass — the argument for one is
+  the argument for the other, and `coding:explor` was as writable as
+  `security_moniter`.
 - **"Most specific match wins" has to be defined**, which this section has
   asserted since R2 without saying what it means. The useful observation is
   that the two dimensions are **disjoint in practice** — a harness turn has no
   `task_type` and a classified turn has no `harness_prompt` — so they cannot
   collide yet. First match in file order is sufficient, and the reason it is
   sufficient should be written down rather than a specificity lattice invented
-  for a collision that cannot occur.
+  for a collision that cannot occur. **Now enforced rather than observed**: the
+  disjointness holds only while no rule can match everything, so a `match:`
+  naming neither dimension is a load error.
 
 **A separate question this turned up, recorded rather than folded in.**
 `quota_probe` reads rate-limit headers off its response. If those headers are
@@ -592,6 +597,7 @@ bill rather than an error.
 | condition | action | `route_reason` |
 |---|---|---|
 | *(none — it worked)* | serve the lineage's decision | `inherited` |
+| *(none — a rule matched)* | serve the tier it named | `rule_matched` |
 | classifier exceeds deadline | inherit; `default_tier` if no pin | `classifier_timeout` |
 | classifier errors — `NoToolCall`, `OffEnum`, upstream | inherit; `default_tier` if no pin | `classifier_error` |
 | Redis unreachable on pin read | `default_tier` | `pin_unavailable` |
@@ -602,8 +608,16 @@ bill rather than an error.
 | target provider missing credential | hold on incumbent | `target_unavailable` |
 | body unparseable | inherit (`Indeterminate`) | `indeterminate` |
 
-The top row is added by R3 and is the only one here that is not a failure. It
-earns a place because of how many of the others land on the **same model**:
+**R5 adds the second row, and it is the other one that is not a failure.** The
+table as drafted had no name for the ordinary case — a rule fired and its tier
+was applied — which reads like an oversight until you notice that until R5 there
+was no such case. It cannot borrow `inherited`, which means the opposite, and it
+cannot be left blank: on the shipped config `t3` is both `default_tier` and
+where `coding:plan` lands, so a rule firing and a rule missing produce the same
+`route_model` and only this column separates them.
+
+The top row is added by R3 and is the only other one here that is not a failure.
+It earns a place because of how many of the others land on the **same model**:
 `default_tier`, `pin_missed`, `pin_unavailable` and `indeterminate` are all the
 default tier, so `route_model` cannot tell a router that is working from one
 whose Redis is down. This column is the only thing that can.
@@ -1189,10 +1203,22 @@ where classifier_ms is not null and classifier_model is not null
 group by 1, 2 order by 3 desc;
 ```
 
-### R5 — tiers, rules and EV, computed in shadow
+### R5 — tiers, rules and EV ✅ (mechanism; the savings figure is outstanding)
 
-The full decision runs and records `predicted_model` beside what actually served.
-Clients are still served the pin or the default.
+The full decision runs and is **served**: the rules choose the tier, escalation
+is applied unconditionally, and the expected-value arithmetic governs the
+downgrade. `predicted_model` records what the rules named, beside what served.
+
+**The milestone list said "computed in shadow, clients are still served the pin
+or the default", and that was withdrawn rather than met.** It contradicted both
+of the exit criteria R4 handed down — *"a `security_monitor` call reaches the
+upstream on t1"*, and *"a row carrying a `task_type` and a `route_reason` of
+`default_tier` is the signal that the rules are not yet live; when that
+combination disappears, they are"*. `route_tier`, `route_model` and
+`route_reason` are §12's only non-shadow columns: they say what the client was
+served on. Neither criterion means anything unless the rules decide that. R6
+keeps its name — what it turns off is per-rule, which is a different switch from
+the one this paragraph was describing.
 
 *Exit*: the EV replay re-run on **cluster** horizons, and the savings figure
 computed from real counterfactuals rather than the corpus's 33%. Also the thing
@@ -1201,6 +1227,140 @@ debug turn", so `task_type` has no ground truth. A hand-labelled sample taken
 *before* any prompt tuning, or agreement with `classify-turns.ts` on shared
 sessions, is what turns a well-formed distribution into a validated one — and
 that distinction should survive into whatever the launch post says.
+
+**The savings figure is not computed here, and that is a gap rather than a
+deferral to the cluster.** The two are worth telling apart, because R3 and R4
+both deferred a *measurement* of something already working. This is a piece of
+the exit criterion that has not been built: the EV replay needs a corpus that is
+both labelled and lineage-keyed, and the local spool is neither — 564 rows, zero
+with a `task_type`, because every label in the corpus was written by the offline
+worker into Postgres and the spool predates the request path classifying
+anything. `scripts/routing-replay.py` reads Postgres for exactly this reason.
+What *is* established is the arithmetic (unit-tested against the formula worked
+by hand, and against the monotonicity the hysteresis argument rests on) and the
+end-to-end behaviour (asserted both ways in `scripts/routing-check.py`). What is
+not established is what either is worth on real traffic. **Nothing should quote
+a savings number until that replay runs**, and PLAN.md's 33% in particular
+remains a corpus-horizon figure that §2 already required re-running.
+
+**Met in mechanism, and the exit criterion R4 wrote can fail.** R3's could not,
+and R4's note said this would be the second time — so `scripts/routing-check.py`
+now configures three tiers and reaches all three by three different routes: a
+`harness_prompt` rule with no classifier involved (t1), a `task_type` rule
+escalating past the incumbent (t3), and no rule at all (`default_tier`, t3).
+Twenty-eight checks, against a mock upstream that records which model actually
+arrived.
+
+The arithmetic is checked on **one pair of asks that differ only in what the
+classifier called them**, which is what makes the EV branch observable rather
+than asserted. Both are downgrades against the same warm 41,928-token prefix,
+and they come out opposite ways because the incumbent differs:
+
+| | stay | switch | |
+|---|---|---|---|
+| sonnet → haiku | $0.0535 | $0.0661 | holds, and records `predicted_model: claude-haiku-4-5` beside the sonnet it served |
+| opus → haiku | $0.0891 | $0.0661 | switches |
+
+Both numbers come from the real price table and the shipped seeds, so a change
+to either flips an assertion.
+
+**Mutation-tested, and one mutation got past the unit tests entirely.** Six,
+each a bug that would not crash: rules that never fire, a cost-gated escalation,
+an inverted EV comparison, a hold that forgets its target, a match dimension
+that treats "absent" as "matches", and `no_rule` collapsed back into
+`default_tier`. Five were caught by both the unit suite and the check script.
+The sixth — dropping `predicted` from a hold — broke **no unit test at all** and
+was caught only end-to-end. That is the R4 lesson arriving in a new shape: a
+column whose whole purpose is to be read after the fact has no in-process
+reader to notice it is empty, so nothing in the library was looking. There is
+now a unit test for the three states it has, and re-running that mutation
+catches it.
+
+Eight things the milestone turned up that the design did not say.
+
+- **§2 and §8 disagree about an unavailable probe, and only on one branch.** §8
+  says *"treat as warm and hold"*; §2 says *"escalation is never cost-gated —
+  that is the product's quality claim"*. Read literally the first refuses an
+  escalation when Redis is down, which would mean a `coding:plan` turn silently
+  staying on Haiku because of a blip in a table that has nothing to say about
+  escalations. Resolved in favour of §2: an unavailable probe is treated as
+  warm, which is to say it takes the *rank* branch normally and only blocks the
+  downgrade, where `read₀ + write₀` is exactly the number that went missing.
+  `warmth_unavailable` is recorded on that hold, because `inherited` would make
+  an outage look like ordinary hysteresis.
+- **§2's formula multiplies by a number the design never names.** `Σᵢ outᵢ` is
+  in both sides of the comparison and is where most of a downgrade's saving
+  comes from — the cache-read terms nearly cancel, the output terms do not. It
+  is now `output_tokens_per_call`, seeded and refreshed exactly as
+  `horizon_calls` is. The seed is the **mean** of captured output tokens rather
+  than the median, and the two differ by more than a factor of two (346 against
+  164 over 406 priced rows): the formula sums over a horizon, and a sum of draws
+  converges on the mean. Seeding it from the median would have under-priced both
+  sides of every comparison.
+- **The rebuild is priced at the 5-minute cache-write rate, which is a
+  measurement rather than a default.** 2,589 of 2,651 `cache_control`
+  breakpoints in the corpus declare no TTL, which Anthropic reads as five
+  minutes; 62 ask for an hour. The 2.3% tail is under-priced by the ratio
+  between the two write rates, which biases those toward switching. `Anchors`
+  already carries the per-anchor TTL if that stops being a rounding error.
+- **The pin read came back to the deciding path, and is now free.** R3 kept it
+  off because a seam had nothing to hold against; R4 made it lazy for the
+  classifier's fall-through alone, on the grounds that a Redis round trip does
+  not belong on the request a developer is watching for a first token. §2
+  removes the option — the downgrade branch prices staying against switching,
+  and staying *is* the pin. So the pin read and the probe now run concurrently
+  with the classifier, which was already going to block for ~900ms. Two round
+  trips behind a call that dominates them both is a better answer than laziness
+  was, and it is why `dispatch_ms` on the routed path is unchanged at 2–3ms.
+- **`predicted_model` is load-bearing in a way §12 did not say.** §12 calls it
+  *"what the router would have chosen, for R5's shadow and for any later
+  holdout"*, which reads optional once the rules are live. It is not: a hold
+  records `inherited`, which is the same value an ordinary mid-turn
+  continuation records, and correctly so — a hold *is* serving the lineage's
+  decision. So without this column an EV hold and a continuation are the same
+  row, and R6's whole question has no answer. Migration 011 carries it, with a
+  partial index on the disagreement.
+- **`route_reason` alone stops meaning "this turn decided".** A steady-state
+  session converges: once the lineage is on the tier its asks classify to,
+  every subsequent ask matches a rule naming the tier it is already on, and §2's
+  middle branch holds. Those rows read `inherited` with a populated `task_type`
+  and a `classifier_ms`, which is a *third* thing that column now covers
+  alongside continuations and EV holds. `turn_kind` and `predicted_model`
+  beside it are what separate the three, and any query that counted decisions by
+  `route_reason` needs revisiting.
+- **"Most specific match wins" is first match in file order, and the reason it
+  is sufficient is now enforced rather than observed.** §7 argued the two
+  dimensions are disjoint in practice. That holds only while no rule can match
+  everything, so a `match:` naming neither dimension is refused at load —
+  otherwise one catch-all rule would shadow the rest of the list and file order
+  would start arbitrating collisions the design says cannot occur. A stated
+  dimension must also be *present* on the turn, not merely un-contradicted by
+  it; the mutation that got that backwards sent every developer ask to the
+  security monitor's tier.
+- **`quota_probe` is still unsettled and is now absent from the shipped rules
+  rather than pending.** §7 records the question — if rate-limit headers are
+  per-model, routing the probe changes what it measures — and the SQL that
+  settles it. Leaving it out of the rules means it falls to `default_tier`,
+  which is the safe direction while the question is open.
+
+**On the shipped config R5 is the first milestone that changes a bill.** R2, R3
+and R4 each cost something and saved nothing, because `default_tier` is `t3` and
+every decision was Opus. From R5 a security monitor runs on Haiku, an explore
+turn runs on Haiku where the arithmetic says the rebuild pays back, and a plan
+turn still runs on Opus. The queries that say whether that is working:
+
+```sql
+-- the rules, firing. A `task_type` beside `default_tier` means they are not.
+select route_reason, route_tier, count(*)
+from requests where route_reason is not null
+group by 1, 2 order by 3 desc;
+
+-- what holding cost: every turn the arithmetic decided not to move.
+select task_type, route_model, predicted_model, count(*)
+from requests
+where predicted_model is distinct from route_model and predicted_model is not null
+group by 1, 2, 3 order by 4 desc;
+```
 
 **Three things R4 hands to this milestone, written down here so they are not
 rediscovered.**
@@ -1233,7 +1393,15 @@ rediscovered.**
   response, so this is expected to be sufficient; it is recorded so that if it
   turns out not to be, the reason is already on the page.
 
-### R6 — turn shadow off, one rule at a time
+### R6 — one rule at a time
+
+**Renamed from "turn shadow off", because R5 turned it off.** What is left is
+the other half of that sentence and the half the exit criterion always
+described: the ability to move one rule at a time and to revert one without
+reverting the router. R5 ships the rules as a list an operator edits, which is
+most of the mechanism; what it does not have is a per-rule enable flag or a
+record of *which* rule fired, so "revert one rule" is currently a config edit
+and "per rule" is not yet a `group by`.
 
 *Exit*: realized cost per session against the shadow-predicted figure, per rule,
 with the ability to revert a single rule without reverting the router.
@@ -1268,8 +1436,14 @@ migration that adds columns nothing fills.
   decided on, and re-labelling it later would answer a question about a turn
   that is over. `classifier_status = 'timeout'` is the one value only the
   request path can produce.
-- `predicted_model` — what the router would have chosen, for R5's shadow and for
-  any later holdout
+- `predicted_model` — what the **rules** named, before the escalate-or-hold
+  comparison. **Landed in 011.** Equal to `route_model` when the choice was
+  applied, different when something held the lineage where it was, null when the
+  request took no decision of its own. It reads optional and is not: a hold
+  records `route_reason = 'inherited'`, the same value an ordinary continuation
+  records — correctly, since a hold *is* serving the lineage's decision — so
+  this is the only column in which an EV hold exists at all. Also what a later
+  holdout arm would read.
 - `pin_hit` — so `pin_missed` frequency is a query rather than a guess.
   **Landed in 009, and nullable on purpose**: true found a pin, false is a real
   miss, and null means the table did not answer. Collapsing null into false
@@ -1301,3 +1475,216 @@ migration that adds columns nothing fills.
 `model_requested` keeps `tuneloop-auto`, what the client actually sent. The
 decision is recorded beside it. Overwriting it with the routed model would make
 the capture data unable to answer how often the router was even consulted.
+
+## 13. Findings from ongoing testing
+
+Dogfooding sessions run after R4 deployed, recorded here rather than folded into
+the milestone sections above, because these are observations about what traffic
+did and the milestones are claims about what was built. Where one of these
+changes a milestone's status, it says so.
+
+Unless stated otherwise the window is **2026-09-14 22:00Z – 2026-09-15 06:00Z**,
+which holds 72 successful classifications and 14 failures. Two caveats bound
+everything below: the window straddles a `classify` deploy at 00:36:52Z (43
+classifications before, 29 after), and every classified row in it is
+`claude-cli` — no Codex or opencode turn was classified, so none of the
+distribution figures say anything about the other two wires.
+
+### R1's subagent gap is closed by traffic
+
+R1 recorded that `Turn::Subagent` never occurs in the corpus, so the §9 `pins()`
+correction — the centrepiece of that milestone — was "exercised **only by
+constructed tests**, never by traffic". One Codex session
+(`01a0a3a2-c8c2`, 68 requests) now exercises it:
+
+| lineage | requests | spawn | continuations | pin hit | pin miss |
+| --- | --- | --- | --- | --- | --- |
+| main (`agent_id` null) | 15 | — | 13 (+2 user) | 14 | 1 |
+| `01a0a3a3-2d3e` | 11 | 1 | 10 | 10 | 1 |
+| `01a0a3a4-52c8` | 8 | 1 | 7 | 7 | 1 |
+| `01a0a3a8-46ca` | 19 | 1 | 18 | 18 | 1 |
+| `01a0a3a8-540f` | 15 | 1 | 14 | 14 | 1 |
+
+Four spawns, 49 subagent continuations, **49/49 found their own lineage's pin**,
+and each spawn recorded a miss.
+
+**The misses carry the evidence, not the hits.** Everything here served on
+`gpt-5.6-sol`, so `pin_hit` alone cannot separate a correct key from a collapsed
+one — R1's own "almost tautological" caveat applies unchanged. What is not
+tautological is that each spawn *missed* while other pins were live: the
+`01a0a3a3-2d3e` spawn at 05:56:15Z missed four seconds after the main thread
+pinned at 05:56:11Z, and the `01a0a3a8-540f` spawn at 06:01:53Z missed with two
+live pins already in the table. A key that collapsed a subagent into its parent
+would have reported those as hits.
+
+`agent_name` is **null on all four spawns**, which strengthens 009's reasoning
+rather than merely confirming it. That migration rejected `agent_name` because
+the corpus showed it naming a subagent *kind* rather than an instance; on this
+traffic it is not populated at all, so a key built on it would have collapsed all
+five lineages into one. The kind is present in the body — the spawn payloads
+open `Message Type: NEW_TASK Task name: /root/codex_specific` — but nothing
+lifts it onto the row, and nothing should until a consumer needs it.
+
+### Concurrency holds; one case is still not in traffic
+
+The last two spawns are genuinely concurrent, not merely adjacent:
+
+```
+01a0a3a8-46ca   06:01:50Z → 06:04:00Z
+01a0a3a8-540f   06:01:53Z → 06:03:45Z     overlap 06:01:53Z–06:03:45Z
+```
+
+Their calls interleave for most of two minutes, with the main thread active
+across both, and all three lineages kept their own decisions. The first two
+spawns in the same session (`2d3e`, `52c8`) did not overlap — 05:56:15–05:57:16
+then 05:57:30–05:58:18 — so the concurrency evidence rests on the second pair.
+
+**R1's specific outstanding case is still open.** It asks for two concurrent
+spawns *of one kind*, because that is what `agent_name` keying would have
+merged. These two are different kinds (`/root/codex_specific` and
+`/root/opencode_specific`), so they would have stayed apart under either
+derivation. Since the key is a per-spawn `thread_id`, same-kind spawns should
+behave identically and the risk is now small — but it is reasoning, and
+`concurrent_subagents_of_one_kind_keep_separate_decisions` in `shadow.rs` is
+still the only thing that checks it.
+
+### An eighth harness prompt, undetected
+
+`HarnessPrompt::ALL` (`turn.rs:230`) has seven variants. Claude Code sends an
+eighth that none of them match:
+
+> The user stepped away and is coming back. Recap in under 40 words, 1-2 plain
+> sentences, no markdown. […]
+
+The nearest variant, `ActivitySummary`, matches on `ACTIVITY_SUMMARY_OPENING`
+= `"Describe your most recent action"` (`turn.rs:760`) — a different prompt for a
+different purpose. So the recap lands as `turn_kind = 'user'`: it takes a fresh
+routing decision instead of inheriting, pays the full request-path classifier,
+and enters the distribution as developer intent. It appeared four times in the
+window and drew two different labels.
+
+This is the same failure class `ActivitySummary`'s own doc comment
+(`turn.rs:199-207`) was written to record — 36 of the first 108 shadow-classified
+turns, 76% of `coding:explore`, "exactly the shape of error that would have been
+invisible had the classifier been wired to route on its first day." The
+classifier is now wired to route. Detection should carry
+`has_own_lineage = false`, as `ActivitySummary` does, since the recap is sent on
+the developer's own conversation and reads their prefix.
+
+Worth stating on its own: **all 72 classified rows in the window carry
+`turn_kind = 'user'` and `harness_prompt_kind` null.** Every one is believed to
+be a person asking, and at least four demonstrably are not.
+
+### `other` is mostly not a developer ask
+
+`other` is 14 rows, 19.4% of the window. Thirteen were read by hand:
+
+| what it actually is | n |
+| --- | --- |
+| `<agent-message from="…">` — another agent's notification | 4 |
+| the "user stepped away / recap" harness prompt above | 3 |
+| long agent bootstrap prompts (`You are the inference agent for…`) | 2 |
+| a person typing | 4 |
+
+So the bucket is not measuring unclassifiable developer intent. Nine of thirteen
+are machine-generated asks, and the bucket is absorbing a job nobody assigned
+it. Two consequences for R5: a rule keyed on `other` is mostly routing agent
+traffic, and the true "no confident label" rate for human asks is far below 19%
+and currently unmeasurable.
+
+`turn.rs:296` already says the ask is "what a person (or a dispatching agent)
+actually wrote", so an agent-message is arguably in scope by intent — but it
+takes a fresh decision today, and whether it should is undecided rather than
+decided.
+
+### The classifier is not stable on identical input
+
+Over a 65-row pass taken part-way through the window (the live sessions were
+still adding rows), 54 distinct asks; 5 were sent more than once; **2 of those 5
+drew inconsistent labels.** The sharpest:
+
+```
+SFT bootstrap prompt, session 302d6c01, byte-identical, over 90 minutes
+  22:09Z → coding:explore
+  22:39Z → coding:explore
+  23:09Z → coding:plan
+  23:39Z → other
+```
+
+The recap prompt split `other` ×3 / `writing:doc` ×1. For contrast the
+agent-message (×4) and `implement @docs/auto-routing.md…` (×2) were stable, so
+this is not uniform noise: it is instability on long, ambiguous asks and
+stability on short imperative ones — and long ambiguous asks are exactly where a
+tier decision is worth the most.
+
+**This is the finding that should gate R5.** A rule keyed on `task_type`
+inherits this variance directly: the same turn routes to different tiers on
+different calls. The pin currently hides it, because only the turn that decides
+re-rolls and its continuations inherit — so the symptom is not a visible error
+but occasional unexplained tier changes between turns. Label stability should be
+measured deliberately (one ask, N times) before any rule depends on it; 2-of-5
+on accidental repeats is a floor, not an estimate.
+
+### A refused routed request records nothing
+
+A Codex session pointed at `tuneloop-auto` failed with a clear, correct message:
+the tiers currently name Anthropic-native models, the caller had no subscription
+credential to forward, and `credential_plan` (`app.rs:969`) returned the 403 that
+says so. The routing worked. The record did not.
+
+```rust
+// app.rs:305-308
+let plan = match credential_plan(&resolved, key.client_credential_available, &inbound_headers) {
+    Ok(plan) => plan,
+    Err(response) => return response,
+};
+```
+
+That `return` bypasses every `capture.submit` on the path. By the time it fires,
+`in_flight` is fully populated — `record_route` ran at `app.rs:221`, so the
+decision is *in hand* — and is then dropped. `sign_bedrock` two lines later has
+the same shape. Searching all harnesses over the three hours around the attempt
+found no row: no `tuneloop-auto` from Codex, no 4xx, no `error_kind`.
+
+§8 argues that "a routing decision that fails silently is worse than one that
+fails loudly, because the symptom is a bill rather than an error". This failure
+is quieter than that: not a bill, nothing. `route_reason` has
+`target_unresolvable` for exactly this case and no row ever arrives to carry it,
+so a misconfigured tier list cannot be counted, alerted on, or found afterwards
+— and unlike the loud client-side error, it is invisible to whoever owns the
+config rather than to whoever ran the session.
+
+### The request-path classifier cost, measured
+
+R2 reported 0ms dispatch and called it a floor rather than the cost §4 argues
+about, because no R2 request parsed a body. R4 makes it measurable. On the auto
+session's user turns, `dispatch_ms` tracks `classifier_ms` almost exactly —
+786/785, 865/864 — averaging **825ms**, while continuations and harness calls on
+the same session average 0.4ms and 0.2ms.
+
+So the parse is ~1ms and the classifier is the entire cost. It lands on 7% of
+routed requests, which is the branch table working; the latency is real and
+arrives immediately after the developer presses enter. The comparison that fixes
+the attribution: every *other* session on the gateway shows 0–3ms dispatch on
+rows where the classifier ran, because there it runs in the capture task. Cost
+is ~$0.0027 per classified turn on `bedrock-claude-haiku-4-5`, negligible beside
+the turn it routes.
+
+### Smaller notes
+
+- **Three of ten task types never fire.** No `coding:debug`, `coding:testing` or
+  `writing:email` in 72 classifications. Zero debug across that many coding
+  turns is not a true rate; it is being absorbed, most likely into `explore` and
+  `implement`, which means a rule on either also routes debugging.
+- **14 classifier failures, all one incident.** Every one a Bedrock 503
+  (`"Bedrock is unable to process your request."`) inside 00:48Z–01:21Z, across
+  three sessions, none before or since. Bursty upstream unavailability rather
+  than a background rate — but on the request path each is a silent fallback to
+  `default_tier`.
+- **The classifier works on the Responses wire.** Four Codex spawns classified
+  `ok`, so `pieces_responses` handles real Codex bodies, including classifying
+  the spawn itself as §9 intends. None of them were *routed*, so this says
+  nothing yet about Codex on `tuneloop-auto`.
+- **Every auto request so far has served Opus.** `default_tier` is t3 and
+  nothing else can be chosen yet, so no cost comparison is available and none
+  should be quoted.

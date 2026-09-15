@@ -148,7 +148,7 @@ async fn main() -> anyhow::Result<()> {
 
     let spool_dir =
         std::env::var("ROUTER_SPOOL_DIR").unwrap_or_else(|_| DEFAULT_SPOOL_DIR.to_string());
-    let (capture, _writer) = capture::start(&spool_dir, prefix_table, pin_table.clone())
+    let (capture, _writer) = capture::start(&spool_dir, prefix_table.clone(), pin_table.clone())
         .with_context(|| format!("opening the capture spool at {spool_dir}"))?;
 
     // The writer is optional. Without a database the gateway still captures
@@ -222,6 +222,11 @@ async fn main() -> anyhow::Result<()> {
         // it, which is where §8 requires the write to be -- after a dispatch
         // that actually succeeded.
         pins: pin_table,
+        // And the same prefix table, split the same way. The capture task
+        // writes an entry from `message_start`; R5 makes the request path a
+        // reader of it, because §2 prices a downgrade against the incumbent's
+        // live cache and cannot ask that question after the fact.
+        prefixes: prefix_table,
         classifier,
         client,
         keys,

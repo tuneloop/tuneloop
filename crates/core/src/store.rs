@@ -47,6 +47,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "010_route",
         include_str!("../../../migrations/010_route.sql"),
     ),
+    (
+        "011_predicted",
+        include_str!("../../../migrations/011_predicted.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -250,6 +254,7 @@ impl Store {
         all.push(&record.route_tier);
         all.push(&record.route_model);
         all.push(&record.route_reason);
+        all.push(&record.predicted_model);
         all.push(&record.task_type);
         all.push(&record.classifier_status);
         all.push(&record.classifier_error);
@@ -377,7 +382,7 @@ insert into requests (
     cost_basis,
     turn_kind, harness_prompt_kind, cache_warmth, cache_prefix_tokens,
     turn_id, pin_hit, pin_model,
-    route_tier, route_model, route_reason,
+    route_tier, route_model, route_reason, predicted_model,
     -- Written here only when the **request path** classified this turn. Left
     -- null otherwise, which is exactly what schedules the row for the offline
     -- worker: its claim predicate is `classifier_status is null`. The worker
@@ -401,8 +406,8 @@ insert into requests (
     $45, $46, $47, $48,
     $49, $50, $51,
     $52, $53, $54,
-    $55, $56, $57, $58,
-    $59, $60, $61
+    $55, $56, $57, $58, $59,
+    $60, $61, $62
 )
 on conflict (id) do nothing
 ";
