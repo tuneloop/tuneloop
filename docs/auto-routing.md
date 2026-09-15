@@ -352,6 +352,15 @@ The invariant behind the `pins?` column, which §9 derives:
 
 > **A request pins iff its routing decision is stored under its own pin key.**
 
+**R4 makes that column decide something else too: a request classifies iff it
+pins.** The `action` column above says an own-lineage harness call routes by
+rules, and rules read a `task_type` — but it does not get one, and §11's R4
+entry has the argument. The short form is that §3's pin value is
+`{model, task_type}`, so a decision stored under nobody's own key has nowhere
+to put a label; that these outnumber real asks four to one; and that their tier
+is already deterministic from `harness_prompt_kind`, which is a string match
+rather than a model call. R5 gives them a rule keyed on that instead.
+
 **The harness split is the expensive one to get wrong**, and both reference
 gateways get it wrong. `HarnessPrompt::has_own_lineage()` (`turn.rs:142-170`)
 already encodes it:
@@ -403,12 +412,27 @@ Three constraints carry over:
 - **`Timings::classified`** (`capture.rs:221`) is the hook, already plumbed
   through `Captured`, the record, the store, migration 004 and the CLI, and
   called by nothing. Its comment says so: *"Written by `model: auto` handling,
-  which does not exist yet."*
+  which does not exist yet."* **R4 calls it**, and the thing to know about the
+  resulting column is that `classifier_ms` is a *part* of `dispatch_ms` rather
+  than a sibling of it: the call happens before dispatch, so its wait is inside
+  the window `dispatch_ms` measures. That nesting is what makes one row answer
+  "what did routing cost" — and reporting the two as siblings would
+  double-count and break the identity below.
 - **`Timings::start()` has to move up.** It sits at `app.rs:598` inside `relay`,
   after `proxy` resolves the model at `app.rs:508`. Classification precedes
   resolution, so the clock has to start in `proxy` or `dispatch_ms` will not
   bracket the work it exists to measure. Preserve the asserted identity
   `dispatch_ms + upstream_ttft_ms == ttft_ms` (`capture.rs:741-747`).
+
+**It takes the deadline from config, and the default is the budget's ceiling
+rather than a margin over the measured p90.** `classifier.timeout_ms`, seeded at
+1200ms. The two are different statements: a deadline set from the observed
+distribution drifts with it and quietly absorbs a regression, while one set at
+the budget says that a classification slower than the design assumed is not
+worth a developer's wait. When it starts firing, the thing to change is the
+model or the prompt, and the `classifier_timeout` rate is what says so. The
+worker keeps its own far looser bound — a queue row that takes three seconds
+costs nobody a pause.
 
 **The queue worker stays.** It classifies *named* traffic, which is where the
 task_type distribution comes from — and the brief's step 1 ("for each user
@@ -439,6 +463,10 @@ routing:
       options: [{model: bedrock-claude-opus-5}]
 
   rules:                      # most specific match wins
+    # R5. A harness call that reads a prefix of its own decides, and never gets
+    # a `task_type` (§5, §6), so it matches on what the harness told us instead.
+    - match: {harness_prompt: [security_monitor, conversation_title]}
+      tier: t1
     - match: {task_type: [coding:explore, writing:summary, other]}
       tier: t1
     - match: {task_type: [coding:implement, coding:debug, coding:testing]}
@@ -446,6 +474,79 @@ routing:
     - match: {task_type: [coding:plan, coding:review]}
       tier: t3
 ```
+
+### `harness_prompt` is a second match dimension, not a second mechanism
+
+R4 settled that an own-lineage harness call decides without a classifier, which
+leaves it with no `task_type` and therefore no rule it can match — so on R5's
+rules it would land on `default_tier`. On the shipped config that is Opus, for
+the one class `turn.rs:188` says belongs on the cheapest tier always, and on
+**34% of captured requests**. That is the largest single thing R5 has to get
+right, and it is invisible until R5: while `default_tier` is `t3` every
+decision is Opus anyway.
+
+The fix is one extra field on `Match`, and deliberately **not** a parallel
+`harness:` block. The rules list already means "when the turn looks like this,
+use that tier"; a second mechanism would need its own precedence rule and give
+an operator a second place to look. §10 already has `predicted_complexity`,
+`domain` and `repo` queued to join `Match`, so this is that shape arriving
+early rather than a new concept.
+
+**The four own-lineage kinds do not want the same answer, which is why this is
+config rather than a default in code:**
+
+| kind | what is known | tier |
+|---|---|---|
+| `security_monitor` | 125KB identical system prompt; one cache build pays for hundreds of calls | cheapest, stated at `turn.rs:188` |
+| `conversation_title` | naming a conversation for the session list | cheapest |
+| `quota_probe` | one token, exists only to read rate-limit headers | **unsettled** — see below |
+| `harness_thread` | Codex's own turn; *"what it is for — compaction, review, something else — is deliberately not recorded"* | **no rule** |
+
+`harness_thread` is left to fall through on purpose, and that is not an
+omission: §8 makes `default_tier` the *safe* tier for "we could not tell", and
+a compaction turn is exactly where guessing cheap is expensive — it writes the
+summary the rest of the session runs on. Hardcoding "harness → cheapest" in
+code would get it wrong, and would be the same move the design already refuses:
+*"both reference gateways send housekeeping to the cheapest tier
+unconditionally. On this traffic that is right for one class and wrong for the
+other."*
+
+Note how little this costs to be right about: `security_monitor` alone is 434
+of the 483 own-lineage rows in the replay corpus, so one rule covers almost all
+of it.
+
+Two things R5 has to build alongside the field:
+
+- **The names are validated at load**, like `effort:` and for the same reason.
+  `security_moniter` would otherwise parse, match nothing, route nothing and
+  look configured — the `NormalizationNotes` failure exactly. This needs
+  `HarnessPrompt::ALL` and `HarnessPrompt::parse` mirroring
+  `TaskType::ALL`/`parse` (`classify.rs:46-76`); neither exists today.
+- **"Most specific match wins" has to be defined**, which this section has
+  asserted since R2 without saying what it means. The useful observation is
+  that the two dimensions are **disjoint in practice** — a harness turn has no
+  `task_type` and a classified turn has no `harness_prompt` — so they cannot
+  collide yet. First match in file order is sufficient, and the reason it is
+  sufficient should be written down rather than a specificity lattice invented
+  for a collision that cannot occur.
+
+**A separate question this turned up, recorded rather than folded in.**
+`quota_probe` reads rate-limit headers off its response. If those headers are
+per-model rather than account-wide, then *routing the probe changes what it
+measures*: the client reads one model's limits and applies them to a session
+running on another. `has_own_lineage()` returns true for it on cache grounds —
+*"reads nothing at all, so there is no lineage to fork"* — which is right on its
+own terms, but `inherits()` derives a **routing** answer from that **cache**
+answer, and for this one kind the two come apart. It is checkable rather than
+arguable, because `anthropic_limits` is captured per row:
+
+```sql
+select model_upstream, anthropic_limits from requests
+where harness_prompt_kind = 'quota_probe' and anthropic_limits is not null;
+```
+
+If they differ by model, `quota_probe` belongs in `inherits()` and not in this
+table at all.
 
 - Models are **gateway model ids**, resolved through the registry, so credential,
   region, transport and price list are decided in one place.
@@ -513,6 +614,13 @@ means it for a turn that was *classified* and matched nothing. Spending it now
 would make R5's arrival invisible, because every row would already claim the
 rules had been consulted. A decision taken with no classifier records
 `default_tier`, which is what actually happened.
+
+**R4 keeps it back for a sharper reason.** Every deciding turn is now
+classified, so "decided with no label" is no longer the case being described —
+and a labelled decision still records `default_tier`, because the rules have not
+been *consulted*. That is exactly the distinction R5 adds, and from R4 it is
+visible on the row: a populated `task_type` beside a `route_reason` that does not
+mention it.
 
 **A pin that is unreadable and a pin that is absent are both `pin_missed`,**
 and one more case joins them: a pinned model belonging to no tier (§3's orphan
@@ -976,7 +1084,7 @@ behaviour a developer could notice is an improvement — a session switched from
 a named model to `tuneloop-auto` mid-turn now finishes that turn on the model
 it started on, rather than jumping to the default tier.
 
-### R4 — the classifier on the request path
+### R4 — the classifier on the request path ✅
 
 `core::classify` called in-process with a deadline and fall-through;
 `Timings::classified` wired; `classifier_status` written so the queue worker
@@ -988,6 +1096,98 @@ extended to cover it; the timeout fall-through exercised by forcing one.
 Mutation-test it the way the latency check already is — a timing or fall-through
 bug does not crash, so only a test that can tell the two apart stands between us
 and a flattering number.
+
+**Met in mechanism, with the p50/p90 half deferred to the cluster for the same
+reason R3's usage assertion was.** `scripts/latency-check.py` now runs two slow
+upstreams — the provider stalling 400ms before its first byte, and a Bedrock
+classifier mock stalling a known amount before its tool call — and asserts where
+each landed. Forty-one checks: `classifier_ms` carries the classifier's stall,
+`dispatch_ms` *contains* it rather than sitting beside it, the upstream's share
+is untouched, the identity `dispatch + upstream == ttft` still holds with a
+blocking call in the way, `task_type` and `classifier_status` land on the row,
+and the classifier's own spend is priced rather than silently zero. The mock's
+stall is fabricated, so **the real p50/p90 against 908/981ms is a cluster
+observation** and is not claimed here; what the script can prove is that the
+wait is measured where it happens and charged to the right column.
+
+**The timeout fall-through is forced, not waited for.** One gateway process
+exercises both cases against its real configured deadline, because the mock
+reads the rendered prompt and stalls past the deadline only for an ask carrying
+a marker. So the fast turn classifies and decides, and the slow one holds
+`claude-haiku-4-5` — the model its lineage was already on, which the check
+arranges to differ from the default tier, since with one reachable model a
+fall-through that decided blind would pass every assertion.
+
+**Mutation-tested, and the first version of one check could not fail.** Four
+mutations, each caught by exactly one name: a fall-through that takes the
+default tier instead of holding, a dropped `timings.classified` call, a
+classifier wired to `decides()` rather than `pins()`, and the same wiring
+dropped entirely. The fourth is the one worth recording. The script's original
+"a continuation paid for no classification" assertion was guaranteed by
+`route_auto` returning early on `inherits()`, *before* the branch that guard is
+on — so it passed under a mutation that removed the guard, and tested nothing
+about it. The fix was a security-monitor step: an own-lineage harness call is
+the only class that reaches the decision branch and still must not classify.
+This is PLAN.md §1a's lesson arriving again — check that a matcher can ever see
+what it claims to test.
+
+Four things the milestone turned up that the design did not say:
+
+- **§5 and §6 disagreed about which deciding turns classify, and R4 had to
+  settle it.** The branch table says an own-lineage harness call "routes by
+  rules", and the rules match on `task_type` — so on that reading a security
+  monitor needs a classification. §6's queue predicate is `turn_kind in
+  ('user','subagent')`, which says it does not. The rule R4 implements is **a
+  request classifies iff it pins**, and the two coincide for a reason rather
+  than by coincidence: §3's pin value is `{model, task_type}`, so a decision
+  stored under nobody's own key has nowhere to put a label and nothing later
+  that would read one. `turn.rs:163-168` had already written down the cost of
+  the other answer — *"routing them as developer asks would send a classifier
+  call after each one and let a title-generation prompt decide what the next
+  hour of work runs on"* — and these outnumber real asks four to one on
+  captured traffic. Their tier is deterministic from `harness_prompt_kind`, a
+  string match rather than a Haiku call, so R5 gives them a rule of their own.
+- **The deciding path needed a pin read after all, and only on failure.** R3
+  established that a seam reads no pin, because it had nothing to hold against
+  until R5 and a Redis round trip on the request a developer is watching is the
+  one place not to spend one. §8's fall-through *is* an inherit, so it needs the
+  pin — which is why the read is now lazy: it happens after a deadline has
+  already been spent, where a round trip is not what anyone will notice. A
+  classification that succeeds still reads nothing.
+- **`no_rule` stays unspent, and now for a sharper reason.** R3 kept it back
+  because no turn had been classified; R4 classifies every deciding turn and
+  still records `default_tier`, because the rules have not been *consulted*.
+  That distinction is the whole of what R5 adds, and it is now visible as a
+  `task_type` populated beside a `route_reason` that does not mention it.
+- **The evidence table is not written from the request path, and that is a
+  named gap rather than an oversight.** The worker appends every prompt and
+  response to `classifications` because `task_type` has no ground truth. The
+  prompt is a pure function of the request body and headers — `classify::extract`
+  takes nothing else, and both are captured — so it is reconstructible; the
+  response JSON is not, and that is what is lost. Writing ~12KB of prompt into
+  every routed turn's spool record to keep a debugging aid would be the wrong
+  trade. **R5 is where this has to be revisited**, since its exit criterion asks
+  for a hand-labelled sample and agreement with `classify-turns.ts`, and both
+  need the label and the body rather than the response.
+
+**On the shipped config R4 costs money and latency and saves nothing**, which is
+the same shape as R2 and R3 but is worth stating more plainly because this is
+the first milestone where the cost is real. `default_tier` is `t3`, so every
+decision is still Opus; what changed is that each deciding turn now pays for a
+Haiku call and waits for it. At the measured 908ms p50 in front of a 1,563ms p50
+TTFT that is a ~58% increase at the most visible moment in a session, for no
+saving until the rules land. The number to watch before R5 is the
+`classifier_timeout` rate, which is what says whether the 1200ms deadline is set
+anywhere near right:
+
+```sql
+select route_reason, classifier_status, count(*), percentile_cont(0.5)
+         within group (order by classifier_ms) as p50,
+       percentile_cont(0.9) within group (order by classifier_ms) as p90
+from requests
+where classifier_ms is not null and classifier_model is not null
+group by 1, 2 order by 3 desc;
+```
 
 ### R5 — tiers, rules and EV, computed in shadow
 
@@ -1001,6 +1201,37 @@ debug turn", so `task_type` has no ground truth. A hand-labelled sample taken
 *before* any prompt tuning, or agreement with `classify-turns.ts` on shared
 sessions, is what turns a well-formed distribution into a validated one — and
 that distinction should survive into whatever the launch post says.
+
+**Three things R4 hands to this milestone, written down here so they are not
+rediscovered.**
+
+- **`harness_prompt` as a match dimension, and the exit criterion that can fail
+  on it.** R4 settled that an own-lineage harness call decides without a
+  classifier, so it reaches R5 with no `task_type` and no rule it can match —
+  landing on `default_tier`, which is Opus, on 34% of captured requests, for
+  the class `turn.rs:188` says belongs on the cheapest tier always. §7 has the
+  shape, which kinds get a rule, and why `harness_thread` deliberately does
+  not. *Exit*: with tiers that genuinely differ, a `security_monitor` call
+  reaches the upstream on t1 and a `harness_thread` on `default_tier` — asserted
+  against the mock the way `scripts/routing-check.py` asserts R3's table.
+  **This has to be checked on tiers that differ, or it cannot fail**: on the
+  shipped config every decision is Opus, so a rule that never fires is
+  indistinguishable from one that does. That is the same trap R3's exit
+  criterion fell into, and it is now the second time.
+- **`no_rule` gets spent here, and `default_tier` stops meaning two things.**
+  R3 and R4 both kept the name back so that R5's arrival would be visible. From
+  R5 a decision that was classified and matched nothing records `no_rule`, and
+  `default_tier` narrows to a decision taken with no label to match on at all.
+  A row carrying a `task_type` and a `route_reason` of `default_tier` is the
+  signal that the rules are not yet live; when that combination disappears,
+  they are.
+- **The evidence gap R4 left.** The request path writes the label, the status
+  and the cost, but not the `classifications` row the worker writes — the
+  prompt is reconstructible from the captured body and headers, the response
+  JSON is not. R5's hand-labelled sample and its agreement check against
+  `classify-turns.ts` both need the label and the body rather than the
+  response, so this is expected to be sufficient; it is recorded so that if it
+  turns out not to be, the reason is already on the page.
 
 ### R6 — turn shadow off, one rule at a time
 
@@ -1024,6 +1255,19 @@ migration that adds columns nothing fills.
   the milestone that can produce it. This is also the column that closes 009's
   own caveat, where a null `pin_hit` could not distinguish a Redis failure from
   a row that carried no decision at all.
+- `task_type` and the six `classifier_*` columns — **written by the gateway from
+  R4**, on the turns its own classifier labelled, into the same columns
+  migration 007 gave the worker. Sharing them is deliberate: the distribution is
+  one query over both producers, and `classifier_model` says which one wrote a
+  row. What must *not* be shared is the work, and `classifier_status` is what
+  prevents it — the worker claims on `classifier_status is null and turn_kind in
+  ('user','subagent')`, which a routed turn the gateway already labelled matches
+  on every field but that one. Without it every auto turn would be classified
+  twice and billed twice, silently, since both answers are usually the same
+  label. A *failure* writes a status too, for the same reason: the row has been
+  decided on, and re-labelling it later would answer a question about a turn
+  that is over. `classifier_status = 'timeout'` is the one value only the
+  request path can produce.
 - `predicted_model` — what the router would have chosen, for R5's shadow and for
   any later holdout
 - `pin_hit` — so `pin_missed` frequency is a query rather than a guess.

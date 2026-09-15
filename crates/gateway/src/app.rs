@@ -14,7 +14,7 @@ use tuneloop_core::cache::CacheScope;
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::pin::{PinKey, PinTable};
-use tuneloop_core::routing::{Basis, PinLookup, Route, RouteReason, Routing};
+use tuneloop_core::routing::{Basis, Classification, PinLookup, Route, RouteReason, Routing};
 use tuneloop_core::turn::Turn;
 use tuneloop_core::{peek, Registry, Resolved};
 
@@ -41,6 +41,11 @@ pub struct AppState {
     /// across the seam, so that the read happens where it is acted on and the
     /// write happens where §8 requires it — after a dispatch that succeeded.
     pub pins: Arc<dyn PinTable>,
+    /// What kind of work a turn is asking for, answered before it dispatches.
+    /// `None` is a gateway with no `classifier:` section, or one that routes
+    /// nothing — either way, R3's behaviour: every decision is the default
+    /// tier and no call is made.
+    pub classifier: Option<Arc<crate::classifier::Classifier>>,
     pub client: TransportClient,
     pub keys: KeySet,
     /// The recorder. `None` disables capture entirely.
@@ -587,10 +592,21 @@ async fn proxy(
     // Named traffic takes no branch at all: `routes` is false for every id that
     // is not the configured one, which is the verbatim guarantee stated as a
     // return type. Nothing below runs -- no parse, no pin read, no decision.
+    let mut timings = timings;
     let mut route = match state.routing.as_deref() {
-        Some(routing) if routing.routes(&model) => {
-            Some(route_auto(routing, &*state.pins, &mut in_flight, wire, &headers, &body).await)
-        }
+        Some(routing) if routing.routes(&model) => Some(
+            route_auto(
+                routing,
+                &*state.pins,
+                state.classifier.as_deref(),
+                &mut in_flight,
+                &mut timings,
+                wire,
+                &headers,
+                &body,
+            )
+            .await,
+        ),
         _ => None,
     };
     let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
@@ -613,9 +629,12 @@ async fn proxy(
                     "the model this lineage was running on no longer resolves; \
                      falling back to the default tier"
                 );
+                // The default tier, reached without classifying: this is a
+                // conversation already in flight whose pinned model was retired
+                // underneath it, so there is nothing here a label would change.
                 *held = Route {
                     reason: RouteReason::TargetUnresolvable,
-                    ..routing.resolve(Basis::Own)
+                    ..routing.resolve(Basis::Own(Classification::NotAttempted))
                 };
                 resolution = state.registry.resolve(&held.model, protocol);
             }
@@ -656,41 +675,94 @@ async fn proxy(
 /// if that measurement ever demands one, and not before.
 ///
 /// The pin is read **only where it is going to be used**, which is the
-/// inheriting half. A seam has nothing to hold its decision against until R5
-/// brings the expected-value arithmetic, and reading a value nothing consults
-/// would put a Redis round trip on the one request in the turn a developer is
-/// watching for its first token.
+/// inheriting half and, since R4, the classifier's fall-through. A seam that
+/// gets its label has nothing to hold its decision against until R5 brings the
+/// expected-value arithmetic, and reading a value nothing consults would put a
+/// Redis round trip on the one request in the turn a developer is watching for
+/// its first token. A seam whose classifier failed is the opposite case: it has
+/// already spent the deadline, and the pin is the only thing that can stop it
+/// deciding blind.
+#[allow(clippy::too_many_arguments)]
 async fn route_auto(
     routing: &Routing,
     pins: &dyn PinTable,
+    classifier: Option<&crate::classifier::Classifier>,
     in_flight: &mut InFlight,
+    timings: &mut Timings,
     wire: Wire,
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Route {
-    let turn = match serde_json::from_slice::<serde_json::Value>(body) {
-        Ok(value) => {
-            tuneloop_core::turn::read_of(
-                wire,
-                |name| headers.get(name).and_then(|value| value.to_str().ok()),
-                &value,
-            )
-            .turn
-        }
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    // Parsed once, and read twice: turn detection needs it, and so does the
+    // classifier's extractor. §4's accepted cost is one parse per routed
+    // request, not one per reader.
+    let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let turn = match &parsed {
+        Some(value) => tuneloop_core::turn::read_of(wire, header, value).turn,
         // Not the same as a continuation, and the distinction is the whole
         // reason `Turn::Indeterminate` exists: a continuation is a positive
         // finding about a request we understood.
-        Err(_) => Turn::Indeterminate,
+        None => Turn::Indeterminate,
     };
 
-    if !turn.inherits() {
-        return routing.resolve(Basis::Own);
+    if turn.inherits() {
+        let pin = read_pin(pins, in_flight).await;
+        return routing.resolve(match turn {
+            Turn::Indeterminate => Basis::Indeterminate(pin),
+            _ => Basis::Inherited(pin),
+        });
     }
-    let pin = read_pin(pins, in_flight).await;
-    routing.resolve(match turn {
-        Turn::Indeterminate => Basis::Indeterminate(pin),
-        _ => Basis::Inherited(pin),
-    })
+
+    // **A request classifies iff it pins**, which is `User | Subagent`, and the
+    // two coincide for a reason rather than by accident: §3's pin value is
+    // `{model, task_type}`, so a decision stored under nobody's own key has
+    // nowhere to put a label and nothing later that would read one.
+    //
+    // The excluded case is an own-lineage harness call, which decides but does
+    // not pin. `turn.rs` states the cost of getting that wrong: *"routing them
+    // as developer asks would send a classifier call after each one and let a
+    // title-generation prompt decide what the next hour of work runs on."* On
+    // captured traffic they outnumber real asks four to one, and their tier is
+    // already deterministic from `harness_prompt_kind` — a string match, not a
+    // Haiku call. So they take the default tier here and get a rule of their
+    // own in R5.
+    let classification = match (classifier, parsed.as_ref()) {
+        (Some(classifier), Some(value)) if turn.pins() => {
+            let outcome = classifier.classify(wire, header, value).await;
+            // Recorded before the branch, so a fall-through is measured rather
+            // than inferred from the absence of a label. On a timeout this is
+            // the deadline, which is the number that says whether the deadline
+            // is anywhere near right.
+            timings.classified(outcome.took);
+            let classification = match outcome.task_type {
+                Some(task_type) => Classification::Labelled(task_type),
+                // §8: hold. Both fall-throughs need the pin, and this is the
+                // only place on the deciding path that reads one — after a
+                // deadline has already been spent, where a Redis round trip is
+                // not the thing anyone will notice.
+                None => {
+                    let pin = read_pin(pins, in_flight).await;
+                    tracing::warn!(
+                        status = outcome.status,
+                        error = outcome.error.as_deref().unwrap_or("-"),
+                        took_ms = outcome.took.as_millis() as u64,
+                        "classifier did not answer; holding this lineage's decision"
+                    );
+                    if outcome.timed_out() {
+                        Classification::TimedOut(pin)
+                    } else {
+                        Classification::Failed(pin)
+                    }
+                }
+            };
+            in_flight.classified = Some(outcome);
+            classification
+        }
+        _ => Classification::NotAttempted,
+    };
+
+    routing.resolve(Basis::Own(classification))
 }
 
 /// Ask the pin table what this lineage is running on, and record the answer.
@@ -1255,6 +1327,7 @@ fn requested_model(body: &Bytes) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn takes_the_model_from_the_cheap_scan() {
@@ -1492,20 +1565,71 @@ mod tests {
         (pins, session)
     }
 
+    /// Route a request with **no classifier configured** — R3's behaviour, and
+    /// still the behaviour of any gateway with no `classifier:` section.
     async fn routed(body: &str, headers: &HeaderMap) -> (Route, Option<PinLookup>) {
+        let (route, pin, _) = routed_with(None, body, headers).await;
+        (route, pin)
+    }
+
+    async fn routed_with(
+        classifier: Option<&crate::classifier::Classifier>,
+        body: &str,
+        headers: &HeaderMap,
+    ) -> (Route, Option<PinLookup>, InFlight) {
         let routing = branch_tiers();
         let (pins, _) = held_on_haiku().await;
         let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", headers);
+        let mut timings = Timings::start();
         let route = route_auto(
             &routing,
             &pins,
+            classifier,
             &mut flight,
+            &mut timings,
             Wire::AnthropicMessages,
             headers,
             &Bytes::from(body.to_string()),
         )
         .await;
-        (route, flight.pin_read)
+        (route, flight.pin_read.clone(), flight)
+    }
+
+    /// A classifier pointed at an upstream that accepts the connection and then
+    /// says nothing, so the deadline is the only thing that can end the call.
+    ///
+    /// A refused connection would fail fast and exercise the `upstream` arm
+    /// instead — which takes the same routing branch and is a different fact,
+    /// so getting the double wrong would test the wrong row of §8.
+    async fn silent_classifier(deadline: Duration) -> crate::classifier::Classifier {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let resolved = Resolved {
+            provider_id: "bedrock".to_string(),
+            wire: Wire::AnthropicMessages,
+            transport: Transport::Bedrock,
+            base_url: format!("http://127.0.0.1:{port}"),
+            credential: Credential::BedrockBearer("bedrock-key".to_string()),
+            price_list: "anthropic".to_string(),
+            billing: Billing::Metered,
+            missing_credential_env: None,
+            allow_client_credential: false,
+            upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
+            translate: None,
+        };
+        crate::classifier::Classifier::new(
+            crate::client::build(),
+            "bedrock-claude-haiku-4-5",
+            &resolved,
+            deadline,
+        )
+        .expect("a bedrock provider with a bearer token")
     }
 
     fn ask(text: &str) -> String {
@@ -1613,6 +1737,130 @@ mod tests {
         assert_eq!(route.model, "claude-opus-5");
         assert_eq!(route.reason, RouteReason::PinMissed);
         assert_eq!(pin, Some(PinLookup::Missing));
+    }
+
+    // --- R4: the classifier on the request path ---------------------------
+
+    /// §8's fall-through, end to end. A developer's ask is entitled to a
+    /// decision; the classifier does not answer; it **holds** the model the
+    /// lineage was already on rather than deciding blind.
+    ///
+    /// Without the classifier this same request takes `claude-opus-5` (the test
+    /// above), so the two differ in exactly the way that makes this observable
+    /// — and a fall-through wired to "default tier anyway" would pass a laxer
+    /// check while sending every conversation to Opus the moment the classifier
+    /// went down.
+    #[tokio::test]
+    async fn a_developers_ask_whose_classifier_times_out_holds_rather_than_deciding() {
+        let (_, session) = held_on_haiku().await;
+        let classifier = silent_classifier(Duration::from_millis(250)).await;
+        let (route, pin, flight) =
+            routed_with(Some(&classifier), &ask("add a retry"), &session).await;
+
+        assert_eq!(
+            route.model, "claude-haiku-4-5",
+            "it must hold what the turn's lineage was running on"
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.reason, RouteReason::ClassifierTimeout);
+        assert_eq!(
+            pin,
+            Some(PinLookup::Found("claude-haiku-4-5".to_string())),
+            "the deciding path reads the pin only on the fall-through -- and here it had to"
+        );
+
+        let outcome = flight.classified.expect("a classification was attempted");
+        assert_eq!(outcome.status, "timeout");
+        assert_eq!(outcome.task_type, None);
+        assert!(
+            outcome.cost_usd.is_none(),
+            "nothing was billed for an answer that never came"
+        );
+    }
+
+    /// The same failure on a lineage with nothing to hold. It lands on the
+    /// default tier — and keeps the classifier's reason rather than
+    /// `pin_missed`, because that the classifier timed out has no other column
+    /// and that there was no pin is exactly `pin_hit`.
+    #[tokio::test]
+    async fn a_classifier_fall_through_with_no_pin_takes_the_default_and_still_says_why() {
+        let classifier = silent_classifier(Duration::from_millis(250)).await;
+        let (route, pin, _) =
+            routed_with(Some(&classifier), &ask("add a retry"), &HeaderMap::new()).await;
+        assert_eq!(route.model, "claude-opus-5");
+        assert_eq!(route.reason, RouteReason::ClassifierTimeout);
+        assert_eq!(pin, Some(PinLookup::Missing));
+    }
+
+    /// **A request classifies iff it pins.** A continuation is mid-turn and
+    /// serves on a decision already taken, so asking what kind of work it is
+    /// would buy nothing and cost a developer the deadline on every call of a
+    /// tool loop — which is most of the traffic.
+    #[tokio::test]
+    async fn a_continuation_never_pays_for_a_classification() {
+        let (_, session) = held_on_haiku().await;
+        let classifier = silent_classifier(Duration::from_millis(250)).await;
+        let tool_result = r#"{"model":"tuneloop-auto","messages":[
+             {"role":"user","content":[{"type":"text","text":"go"}]},
+             {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"bash","input":{}}]},
+             {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
+
+        let started = Instant::now();
+        let (route, _, flight) = routed_with(Some(&classifier), tool_result, &session).await;
+
+        assert_eq!(route.reason, RouteReason::Inherited);
+        assert_eq!(flight.classified, None, "nothing was asked");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "it returned without waiting on the deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The other exclusion, and the expensive one. An own-lineage harness call
+    /// **decides** but does not pin, so it gets no classifier call — `turn.rs`
+    /// states the cost: *"routing them as developer asks would send a
+    /// classifier call after each one and let a title-generation prompt decide
+    /// what the next hour of work runs on."* They outnumber real asks four to
+    /// one on captured traffic, and their tier is already deterministic from
+    /// `harness_prompt_kind`.
+    #[tokio::test]
+    async fn an_own_lineage_harness_call_decides_without_paying_the_classifier() {
+        let (_, session) = held_on_haiku().await;
+        let classifier = silent_classifier(Duration::from_millis(250)).await;
+        let monitor = r#"{"model":"tuneloop-auto","max_tokens":8192,
+            "system":[{"type":"text","text":"You are a security monitor for autonomous AI coding agents.\n"}],
+            "messages":[{"role":"user","content":"<transcript></transcript>"}]}"#;
+
+        let started = Instant::now();
+        let (route, _, flight) = routed_with(Some(&classifier), monitor, &session).await;
+
+        assert_eq!(route.model, "claude-opus-5");
+        assert_eq!(
+            route.reason,
+            RouteReason::DefaultTier,
+            "it decides -- and with no rules yet that is the default tier"
+        );
+        assert_eq!(flight.classified, None, "and it decides without a label");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "it must not have waited on the deadline: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A gateway with `routing:` and no `classifier:` is R3 exactly. Worth
+    /// pinning because it is the configuration every existing deployment is in,
+    /// and "the classifier became mandatory" would be a silent outage on the
+    /// first routed turn rather than a startup failure.
+    #[tokio::test]
+    async fn a_gateway_with_no_classifier_still_decides() {
+        let (_, session) = held_on_haiku().await;
+        let (route, pin, flight) = routed_with(None, &ask("add a retry"), &session).await;
+        assert_eq!(route.model, "claude-opus-5");
+        assert_eq!(route.reason, RouteReason::DefaultTier);
+        assert_eq!(pin, None, "and it still spends no Redis round trip");
+        assert_eq!(flight.classified, None);
     }
 
     #[test]

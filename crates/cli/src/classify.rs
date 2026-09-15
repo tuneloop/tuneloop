@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tuneloop_core::blob::{BlobRef, BlobStore};
 use tuneloop_core::classify::{self, TaskType};
-use tuneloop_core::config::{Credential, Transport, Wire};
+use tuneloop_core::config::Wire;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
 use tuneloop_core::store::Store;
@@ -114,6 +114,12 @@ pub struct Worker<B: BlobStore> {
     blobs: B,
     client: crate::http::Client,
     resolved: Resolved,
+    /// Where the call goes and what authenticates it, decided once at startup.
+    /// Shared with the request-path classifier so that "Bedrock only, bearer
+    /// only" is stated in one place rather than checked in two — the gateway
+    /// grew a second caller at R4, and two copies of that rule is how one of
+    /// them ends up supporting a transport the other does not.
+    endpoint: classify::Endpoint,
     /// The gateway model id, recorded as-is so a re-pointed config shows up as
     /// a change in the column rather than being folded into the upstream name.
     model_id: String,
@@ -127,39 +133,15 @@ impl<B: BlobStore> Worker<B> {
         resolved: Resolved,
         model_id: String,
     ) -> Result<Self> {
-        // Bedrock only, for now. The classifier body is an Anthropic Messages
-        // body either way, but the URL and the auth differ per transport, and
-        // guessing at an untested one would fail on the first call rather than
-        // at startup.
-        anyhow::ensure!(
-            resolved.transport == Transport::Bedrock,
-            "the classifier model `{model_id}` resolves to a `{:?}` transport; only bedrock is implemented",
-            resolved.transport
-        );
+        let endpoint = classify::Endpoint::resolve(&model_id, &resolved)?;
         Ok(Self {
             store,
             blobs,
             client,
             resolved,
+            endpoint,
             model_id,
         })
-    }
-
-    /// Which price list to look this model up in.
-    ///
-    /// A Bedrock provider prices under the literal `bedrock` key rather than
-    /// under its `price_list`, because `price_for` uses that key to recognise
-    /// an inference-profile id and unwrap it to the vendor and model it is
-    /// really charging for. Handing it the wire's list instead looks up
-    /// `us.anthropic.claude-haiku-4-5-20251001-v1:0` in the `anthropic` table,
-    /// which holds `claude-haiku-4-5` — no exact hit, no date-stripped hit and
-    /// no prefix hit, so it silently returns no price at all. This is the same
-    /// rule `InFlight::price_key` applies on the request path.
-    fn price_key(&self) -> &str {
-        match self.resolved.transport {
-            Transport::Bedrock => "bedrock",
-            _ => &self.resolved.price_list,
-        }
     }
 
     /// Hand back rows a previous run claimed and did not finish.
@@ -275,7 +257,7 @@ impl<B: BlobStore> Worker<B> {
         // provider's list and the upstream id, so the classifier's own spend is
         // measured the way everything else is.
         let cost = cost_of(
-            self.price_key(),
+            classify::price_key(&self.resolved),
             &self.resolved.upstream_model,
             Tokens {
                 input: usage.input_tokens,
@@ -307,18 +289,11 @@ impl<B: BlobStore> Worker<B> {
     /// 1:1 rather than exponential, so it would not blow up; it would simply
     /// never stop.
     async fn invoke(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
-        let path = tuneloop_core::bedrock::upstream_path(&self.resolved.upstream_model, false);
-        let url = format!("{}{path}", self.resolved.base_url);
-
-        let Credential::BedrockBearer(token) = &self.resolved.credential else {
-            anyhow::bail!(
-                "provider `{}` has no Bedrock API key; SigV4 for the classifier is not implemented",
-                self.resolved.provider_id
-            );
-        };
-
         let payload = serde_json::to_vec(body)?;
-        let response = self.client.post_json(&url, token, payload).await?;
+        let response = self
+            .client
+            .post_json(&self.endpoint.url, &self.endpoint.bearer, payload)
+            .await?;
         Ok(response)
     }
 

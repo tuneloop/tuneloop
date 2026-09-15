@@ -1,0 +1,505 @@
+//! The classifier, on the request path, with a deadline.
+//!
+//! **Why this exists when a worker already does it.** The queue worker labels
+//! *named* traffic after the fact, which is where the `task_type` distribution
+//! comes from and what feeds the model-mix audit. It cannot route anything: a
+//! label that arrives a second after the response is a fact about history. To
+//! decide what a turn runs on, the label has to be in hand before the turn is
+//! dispatched — so the same `core::classify` library is called here, in-process,
+//! on the body already parsed for `turn::read_of`.
+//!
+//! **It blocks, and that is the expensive choice this design makes on purpose.**
+//! Measured off the path at p50 908ms / p90 981ms, in front of an Opus turn at
+//! 1,563ms p50 TTFT, which is a ~58% increase at the most visible moment in a
+//! developer's session. The alternative that costs nothing — deciding a turn
+//! late, and applying the label to the *next* ask — gets `plan → implement`
+//! exactly wrong, because that rule is about a transition: by the time the label
+//! for "plan this" arrives, the developer has already said "now implement it".
+//! So it blocks, it is measured in production (`classifier_ms`), and §8 bounds
+//! the damage when it is slow.
+//!
+//! Three constraints carry over from the worker, and all three are load-bearing:
+//!
+//! - **It must not recurse.** The call goes to the provider directly rather than
+//!   through this gateway's own inbound route. [`classify::Endpoint`] is where
+//!   that is enforced for both callers.
+//! - **A failure is never fatal.** Every path through [`Classifier::classify`]
+//!   returns an [`Outcome`], never an error: the caller has a developer waiting
+//!   and §8's answer to every one of these is to hold, not to fail.
+//! - **The deadline is the promise.** `tokio::time::timeout` wraps the whole
+//!   call, so a provider that accepts the connection and never answers costs
+//!   the configured wait and nothing more.
+//!
+//! What is deliberately *not* here is the `classifications` evidence table the
+//! worker writes. That table exists because `task_type` has no ground truth and
+//! a re-run after an extractor change is only interpretable if the previous
+//! prompt survives it — but the prompt is a pure function of the request body
+//! and headers ([`classify::extract`]), and this gateway captures both. So the
+//! prompt is reconstructible and only the response JSON is lost, which is a
+//! debugging aid rather than evidence. Writing ~12KB of prompt into every routed
+//! turn's spool record to keep it would be the wrong trade; §11 records it as a
+//! gap rather than pretending it is not one.
+
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tuneloop_core::classify::{self, ClassifyError, Endpoint, TaskType};
+use tuneloop_core::config::Wire;
+use tuneloop_core::pricing::{cost_of, Tokens};
+use tuneloop_core::registry::Resolved;
+
+use crate::client::TransportClient;
+
+/// What one classification produced, however it went.
+///
+/// Every field lands on the capture record, and the ones that are `None` on a
+/// failure are `None` because there is genuinely nothing to say — not because
+/// the failure path was written in a hurry. `status` always says which case
+/// this was, which is what keeps a timeout, an upstream error and a body we
+/// could not read from collapsing into one "the classifier did not work".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    pub task_type: Option<TaskType>,
+    /// Which gateway model id answered — or was asked and did not. Carried on
+    /// the outcome rather than read off the gateway's config when the record is
+    /// built, so that a row always names the model that actually produced its
+    /// label, even across a config reload.
+    pub model: String,
+    /// The `classifier_status` column, sharing its vocabulary with the worker's
+    /// so that one query covers both producers — plus `timeout`, which only a
+    /// deadline can produce and so only this caller ever writes.
+    pub status: &'static str,
+    pub error: Option<String>,
+    /// How long the call blocked for. Present even on a timeout, where it is
+    /// the deadline: "we waited this long and gave up" is the number that says
+    /// whether the deadline is set anywhere near right.
+    pub took: Duration,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+impl Outcome {
+    fn failed(model: &str, status: &'static str, error: String, took: Duration) -> Self {
+        Self {
+            task_type: None,
+            model: model.to_string(),
+            status,
+            error: Some(error),
+            took,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: None,
+        }
+    }
+
+    /// Whether this ran out of time, as opposed to answering badly. §8 gives
+    /// the two different `route_reason` values because they call for different
+    /// fixes — a deadline to move, versus a prompt or a provider to look at.
+    pub fn timed_out(&self) -> bool {
+        self.status == TIMEOUT
+    }
+}
+
+/// `classifier_status` values this caller can write. `ok`, `upstream` and
+/// `parse` are the worker's own spellings, reused rather than renamed so that
+/// the distribution is one query over both.
+const OK: &str = "ok";
+const TIMEOUT: &str = "timeout";
+const UPSTREAM: &str = "upstream";
+const PARSE: &str = "parse";
+const NOT_EXTRACTABLE: &str = "not_extractable";
+
+/// The classifier, resolved once at startup.
+///
+/// Holds a `Resolved` rather than a provider id so that nothing on the request
+/// path has to consult the registry: the credential, the URL and the price list
+/// are all decided before the process listens, which is also what turns a
+/// mis-configured classifier into a startup failure instead of a developer's
+/// first turn timing out.
+pub struct Classifier {
+    client: TransportClient,
+    endpoint: Endpoint,
+    /// The gateway model id, recorded as-is so a re-pointed config shows up as
+    /// a change in `classifier_model` rather than being folded into the
+    /// upstream name.
+    model_id: String,
+    upstream_model: String,
+    price_key: String,
+    deadline: Duration,
+}
+
+impl Classifier {
+    /// Build one, or say why this config cannot have one.
+    ///
+    /// Called from `main` only when the gateway both routes and has a
+    /// `classifier:` section, which is what keeps this from becoming a new
+    /// startup failure for a deployment that configured a classifier for the
+    /// *worker* and does no routing at all.
+    pub fn new(
+        client: TransportClient,
+        model_id: &str,
+        resolved: &Resolved,
+        deadline: Duration,
+    ) -> Result<Self, classify::EndpointError> {
+        Ok(Self {
+            client,
+            endpoint: Endpoint::resolve(model_id, resolved)?,
+            model_id: model_id.to_string(),
+            upstream_model: resolved.upstream_model.clone(),
+            price_key: classify::price_key(resolved).to_string(),
+            deadline,
+        })
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Label one turn, or say why not. Never fails.
+    ///
+    /// Takes the **already parsed** body. `route_auto` parses it to tell a seam
+    /// from a continuation, and §4's whole argument is about the cost of that
+    /// parse on 100% of routed traffic — paying for it twice on the turns that
+    /// also classify would be the same mistake told twice.
+    pub async fn classify<'a>(
+        &self,
+        wire: Wire,
+        header: impl Fn(&str) -> Option<&'a str>,
+        body: &Value,
+    ) -> Outcome {
+        let started = Instant::now();
+
+        let Some(context) = classify::extract(wire, header, body) else {
+            // Turn detection called this a turn start and the extractor found
+            // no ask in it. That is two readers of one body disagreeing, which
+            // is worth its own status: it is not an upstream problem and no
+            // retry will help, but it is also not a turn with nothing in it —
+            // `turn::read_of` already said otherwise.
+            return Outcome::failed(
+                &self.model_id,
+                NOT_EXTRACTABLE,
+                "no ask survived extraction, though turn detection read this as a turn start"
+                    .to_string(),
+                started.elapsed(),
+            );
+        };
+
+        let invoke = classify::invoke_body(&context);
+        let payload = match serde_json::to_vec(&invoke) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return Outcome::failed(&self.model_id, PARSE, error.to_string(), started.elapsed())
+            }
+        };
+
+        let response = match tokio::time::timeout(self.deadline, self.invoke(payload)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                return Outcome::failed(
+                    &self.model_id,
+                    UPSTREAM,
+                    error.to_string(),
+                    started.elapsed(),
+                )
+            }
+            // The deadline, reported as the elapsed time rather than as the
+            // configured one. They are the same number to within scheduler
+            // jitter, and measuring it keeps this honest if they ever stop
+            // being: a `classifier_ms` well past the deadline would mean the
+            // timeout is not doing what this module claims.
+            Err(_) => {
+                return Outcome::failed(
+                    &self.model_id,
+                    TIMEOUT,
+                    format!("no answer within {}ms", self.deadline.as_millis()),
+                    started.elapsed(),
+                )
+            }
+        };
+
+        let took = started.elapsed();
+        let task_type = match classify::task_type_of(&response) {
+            Ok(task_type) => task_type,
+            // `NoToolCall` and `OffEnum`. Both are refusals rather than
+            // coercions — a label outside the enum recorded as `other` would be
+            // indistinguishable from a legitimate `other`, which is the one
+            // thing that would make this column untrustworthy without looking
+            // broken.
+            Err(error @ (ClassifyError::NoToolCall | ClassifyError::OffEnum(_))) => {
+                return Outcome::failed(&self.model_id, PARSE, error.to_string(), took)
+            }
+        };
+
+        let usage = classify::usage_of(&response);
+        // Priced through the same table as served traffic. The classifier's own
+        // spend is the easiest cost in this system to forget, and it is charged
+        // per routed turn rather than per session.
+        let cost = cost_of(
+            &self.price_key,
+            &self.upstream_model,
+            Tokens {
+                input: usage.input_tokens,
+                output: usage.output_tokens,
+                ..Default::default()
+            },
+            // The provider reported usage, this is our own credential, and the
+            // charge is metered rather than a subscription.
+            true,
+            false,
+            false,
+        );
+
+        Outcome {
+            task_type: Some(task_type),
+            model: self.model_id.clone(),
+            status: OK,
+            error: None,
+            took,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cost_usd: cost.usd,
+        }
+    }
+
+    /// One non-streaming Bedrock `InvokeModel` call.
+    async fn invoke(&self, payload: Vec<u8>) -> anyhow::Result<Value> {
+        let mut authorization =
+            http::HeaderValue::from_str(&format!("Bearer {}", self.endpoint.bearer))
+                .map_err(|_| anyhow::anyhow!("the Bedrock API key is not a valid header value"))?;
+        authorization.set_sensitive(true);
+
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(&self.endpoint.url)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::AUTHORIZATION, authorization)
+            .body(http_body_util::Full::new(bytes::Bytes::from(payload)))?;
+
+        let response = self.client.request(request).await?;
+        let status = response.status();
+        let body = {
+            use http_body_util::BodyExt;
+            response.into_body().collect().await?.to_bytes()
+        };
+
+        if !status.is_success() {
+            // The upstream's own words. What Bedrock returns names the field it
+            // objected to, and that is the whole diagnostic.
+            anyhow::bail!("{status}: {}", String::from_utf8_lossy(&body).trim());
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tuneloop_core::config::{Billing, Credential, Transport};
+
+    fn bedrock() -> Resolved {
+        Resolved {
+            provider_id: "bedrock".to_string(),
+            wire: Wire::AnthropicMessages,
+            transport: Transport::Bedrock,
+            base_url: "https://bedrock-runtime.us-east-1.amazonaws.com".to_string(),
+            credential: Credential::BedrockBearer("bedrock-key".to_string()),
+            price_list: "anthropic".to_string(),
+            billing: Billing::Metered,
+            missing_credential_env: None,
+            allow_client_credential: false,
+            upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
+            translate: None,
+        }
+    }
+
+    fn classifier(resolved: &Resolved) -> Classifier {
+        Classifier::new(
+            crate::client::build(),
+            "bedrock-claude-haiku-4-5",
+            resolved,
+            Duration::from_millis(1_200),
+        )
+        .expect("a bedrock provider with a bearer token")
+    }
+
+    /// The trap this pins, and it is the same one `cli/classify.rs` documents:
+    /// a Bedrock provider's `price_list` resolves to the *wire's* list
+    /// (`anthropic`), but an inference-profile id only unwraps to its vendor
+    /// under the literal `bedrock` key. Look it up under the wrong one and
+    /// there is no error — just no price, and a classifier whose cost silently
+    /// reads zero on every routed turn.
+    #[test]
+    fn a_bedrock_classifier_prices_under_the_bedrock_key() {
+        assert_eq!(classifier(&bedrock()).price_key, "bedrock");
+    }
+
+    /// Bedrock takes the model from the URL, so the endpoint has to carry it.
+    /// A classifier pointed at the wrong path answers 404 on every turn, which
+    /// would read as "the classifier is down" rather than as a config error.
+    #[test]
+    fn the_endpoint_names_the_upstream_model_and_the_non_streaming_call() {
+        let endpoint = Endpoint::resolve("bedrock-claude-haiku-4-5", &bedrock()).unwrap();
+        assert!(
+            endpoint.url.starts_with("https://bedrock-runtime."),
+            "{endpoint:?}"
+        );
+        assert!(
+            endpoint.url.contains("us.anthropic.claude-haiku-4-5"),
+            "{endpoint:?}"
+        );
+        assert!(
+            endpoint.url.ends_with("/invoke"),
+            "a streaming path would hand back frames nothing here decodes: {endpoint:?}"
+        );
+    }
+
+    /// Refused at construction, which is the earliest anything can say so —
+    /// and `main` builds this before the listener binds, so an unsupported
+    /// transport stops the process rather than failing the first developer ask
+    /// that needed a decision.
+    #[test]
+    fn a_non_bedrock_classifier_is_refused_where_it_is_built() {
+        let mut http = bedrock();
+        http.transport = Transport::Http;
+        http.credential = Credential::ApiKey("sk-test".to_string());
+        let built = Classifier::new(
+            crate::client::build(),
+            "claude-haiku-4-5",
+            &http,
+            Duration::from_millis(1_200),
+        );
+        assert!(
+            matches!(
+                built.as_ref().err(),
+                Some(classify::EndpointError::UnsupportedTransport { .. })
+            ),
+            "only bedrock is implemented: {:?}",
+            built.as_ref().err()
+        );
+    }
+
+    #[test]
+    fn a_bedrock_provider_with_no_bearer_token_is_refused_too() {
+        let mut aws = bedrock();
+        aws.credential = Credential::Aws {
+            access_key: "AKIA".to_string(),
+            secret_key: "secret".to_string(),
+            session_token: None,
+            region: "us-east-1".to_string(),
+        };
+        let built = Classifier::new(
+            crate::client::build(),
+            "bedrock-claude-haiku-4-5",
+            &aws,
+            Duration::from_millis(1_200),
+        );
+        assert!(
+            matches!(
+                built.as_ref().err(),
+                Some(classify::EndpointError::NoBearerToken { .. })
+            ),
+            "SigV4 for the classifier is not implemented: {:?}",
+            built.as_ref().err()
+        );
+    }
+
+    /// A body turn detection called a turn start and the extractor found no ask
+    /// in. It must not reach the upstream at all, and it must not be reported
+    /// as an upstream failure: no retry helps, and counting it as one would
+    /// make a prompt-shape problem look like a provider problem.
+    #[tokio::test]
+    async fn a_body_with_no_ask_never_reaches_the_upstream() {
+        // `base_url` is unroutable on purpose: if this made a call, the test
+        // would either hang to the deadline or report `upstream`.
+        let mut nowhere = bedrock();
+        nowhere.base_url = "http://127.0.0.1:1".to_string();
+        let outcome = classifier(&nowhere)
+            .classify(
+                Wire::AnthropicMessages,
+                |_| None,
+                &serde_json::json!({ "messages": [] }),
+            )
+            .await;
+        assert_eq!(outcome.status, NOT_EXTRACTABLE);
+        assert_eq!(outcome.task_type, None);
+        assert!(!outcome.timed_out());
+        assert!(
+            outcome.took < Duration::from_millis(500),
+            "it returned without waiting on anything: {:?}",
+            outcome.took
+        );
+    }
+
+    /// The deadline, exercised rather than asserted from the constant. A
+    /// fall-through bug does not crash and does not look wrong — it just
+    /// reports a flattering number — so the only thing between us and that is a
+    /// test that makes the upstream refuse to answer.
+    #[tokio::test]
+    async fn an_upstream_that_never_answers_costs_the_deadline_and_no_more() {
+        // A listener that accepts and then says nothing, which is the shape a
+        // timeout has to survive: a refused connection fails fast and would
+        // exercise the `upstream` arm instead.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let mut silent = bedrock();
+        silent.base_url = format!("http://127.0.0.1:{port}");
+        let deadline = Duration::from_millis(300);
+        let classifier = Classifier::new(
+            crate::client::build(),
+            "bedrock-claude-haiku-4-5",
+            &silent,
+            deadline,
+        )
+        .unwrap();
+
+        let outcome = classifier
+            .classify(
+                Wire::AnthropicMessages,
+                |_| None,
+                &serde_json::json!({
+                    "messages": [{ "role": "user", "content": "plan the migration" }]
+                }),
+            )
+            .await;
+
+        assert_eq!(outcome.status, TIMEOUT);
+        assert!(outcome.timed_out());
+        assert_eq!(outcome.task_type, None);
+        assert!(outcome.error.unwrap().contains("300ms"));
+        assert!(
+            outcome.took >= deadline && outcome.took < deadline * 4,
+            "it waited the deadline and then stopped: {:?}",
+            outcome.took
+        );
+    }
+
+    /// An upstream that refuses is an `upstream` failure, not a timeout. The
+    /// two take the same routing branch and must not be counted together: one
+    /// says move the deadline, the other says look at the provider.
+    #[tokio::test]
+    async fn an_upstream_that_refuses_is_not_recorded_as_a_timeout() {
+        let mut refused = bedrock();
+        // Port 1 on loopback: nothing listens, so the connect fails outright.
+        refused.base_url = "http://127.0.0.1:1".to_string();
+        let outcome = classifier(&refused)
+            .classify(
+                Wire::AnthropicMessages,
+                |_| None,
+                &serde_json::json!({
+                    "messages": [{ "role": "user", "content": "plan the migration" }]
+                }),
+            )
+            .await;
+        assert_eq!(outcome.status, UPSTREAM);
+        assert!(!outcome.timed_out());
+        assert!(outcome.cost_usd.is_none());
+    }
+}

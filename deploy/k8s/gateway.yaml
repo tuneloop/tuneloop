@@ -7,12 +7,21 @@ data:
   # This is a hand-maintained copy of the repo's router.config.yaml, not a
   # generated one, so the two drift unless a change is made in both places.
   router.config.yaml: |
-    # Which model answers classification calls, for the `classify` worker
-    # below. A gateway model id, so it resolves through the same registry the
-    # request path uses and the credential, region and price list are the
-    # configured ones. The gateway itself never reads this.
+    # Which model answers classification calls. A gateway model id, so it
+    # resolves through the same registry the request path uses and the
+    # credential, region and price list are the configured ones.
+    #
+    # Read by both workloads, on different traffic: the `classify` worker below
+    # labels named turns off the request path, and the gateway labels the
+    # `tuneloop-auto` turns that take a routing decision, in process and before
+    # dispatch. Neither redoes the other's work -- the gateway writes
+    # `classifier_status`, and the worker claims only rows where that is null.
     classifier:
       model: bedrock-claude-haiku-4-5
+      # What the request path waits before holding what the lineage was already
+      # on. The top of the 700-1200ms budget for a Haiku classification; the
+      # `classifier_timeout` rate is what says whether it is set right.
+      timeout_ms: 1200
 
     # What `model: tuneloop-auto` resolves to. As of R2 the choosing is not
     # implemented: every routed request goes to `default_tier`, and the tiers

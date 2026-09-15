@@ -92,6 +92,14 @@ pub struct InFlight {
     /// Systematically generous, and in exactly the place the number is used to
     /// judge the router.
     pub pin_read: Option<tuneloop_core::routing::PinLookup>,
+    /// What the request-path classifier produced, when one ran.
+    ///
+    /// `None` is every request that never asked: named traffic, a continuation,
+    /// a harness prompt, a gateway with no `classifier:` section. That absence
+    /// is what the offline queue selects on — `classifier_status is null` — so
+    /// leaving it unset is not merely tidy, it is what schedules the row for
+    /// the worker instead.
+    pub classified: Option<crate::classifier::Outcome>,
     pub upstream_url: String,
     pub stream: bool,
     /// Which wire shape arrived. Decides how the request body is measured and
@@ -196,6 +204,7 @@ impl InFlight {
             route_model: None,
             route_reason: None,
             pin_read: None,
+            classified: None,
             upstream_url: String::new(),
             stream: false,
             wire: Wire::AnthropicMessages,
@@ -271,11 +280,14 @@ impl Timings {
 
     /// How long the routing classifier blocked for. Absent on a named model.
     ///
-    /// Written by `model: auto` handling, which does not exist yet. The column
-    /// lands now anyway, because the number it feeds -- the gap between the two
-    /// latency figures the product publishes -- is unrecoverable after the
-    /// fact: unlike a wire field, a duration we did not measure is simply gone.
-    #[allow(dead_code)]
+    /// This is a *part* of `dispatch_ms` rather than a sibling of it, and the
+    /// nesting is the point: the classifier runs before the upstream call, so
+    /// its wait falls inside the window `dispatch_ms` measures. That is what
+    /// makes "what does routing cost" answerable on one row — `dispatch_ms` is
+    /// the whole of it and this is the share the classifier took.
+    ///
+    /// Recorded on a timeout too, where it is the deadline. A fall-through that
+    /// reported nothing would make the expensive case the invisible one.
     pub fn classified(&mut self, took: Duration) {
         self.classifier = Some(took);
     }
@@ -532,7 +544,36 @@ fn really_aborted(captured: &Captured, stop_reason: &Option<String>) -> bool {
     captured.client_aborted && stop_reason.is_none()
 }
 
+/// Assemble the record, then write the classifier columns onto it.
+///
+/// Filled here rather than in each of the two assemblers below, for the reason
+/// this codebase keeps running into: two lists that must agree are two lists
+/// that will eventually not. Both assemblers leave these `None` — which is not
+/// a derivation and so cannot drift — and the single derivation lives at the
+/// one call site both shapes pass through.
 fn build_record(captured: &Captured) -> CaptureRecord {
+    let mut record = assemble(captured);
+    let in_flight = &captured.in_flight;
+
+    // Absent on every request that never asked: named traffic, a continuation,
+    // a harness prompt, a gateway with no `classifier:` section. That absence
+    // is load-bearing rather than merely tidy -- the offline worker claims rows
+    // where `classifier_status is null`, so leaving these unset is what hands
+    // the row over, and setting them is what stops one turn being labelled and
+    // billed twice.
+    if let Some(outcome) = &in_flight.classified {
+        record.task_type = outcome.task_type.map(|t| t.as_str().to_string());
+        record.classifier_status = Some(outcome.status.to_string());
+        record.classifier_error = outcome.error.clone();
+        record.classifier_model = Some(outcome.model.clone());
+        record.classifier_input_tokens = Some(outcome.input_tokens);
+        record.classifier_output_tokens = Some(outcome.output_tokens);
+        record.classifier_cost_usd = outcome.cost_usd;
+    }
+    record
+}
+
+fn assemble(captured: &Captured) -> CaptureRecord {
     let in_flight = &captured.in_flight;
     let request_body = &in_flight.request_body;
     let shape = Shape::from_request(request_body, in_flight.wire);
@@ -609,7 +650,15 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         credential_mode: in_flight.credential_mode.to_string(),
         cost,
         anthropic_limits,
-        // Filled by the routing shadow after this record is built.
+        // Filled by `build_record` (the classifier columns) and by the routing
+        // shadow (the rest), both after this record is built.
+        task_type: None,
+        classifier_status: None,
+        classifier_error: None,
+        classifier_model: None,
+        classifier_input_tokens: None,
+        classifier_output_tokens: None,
+        classifier_cost_usd: None,
         turn_kind: None,
         harness_prompt_kind: None,
         turn_id: None,
@@ -831,7 +880,15 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         credential_mode: in_flight.credential_mode.to_string(),
         cost,
         anthropic_limits,
-        // Filled by the routing shadow after this record is built.
+        // Filled by `build_record` (the classifier columns) and by the routing
+        // shadow (the rest), both after this record is built.
+        task_type: None,
+        classifier_status: None,
+        classifier_error: None,
+        classifier_model: None,
+        classifier_input_tokens: None,
+        classifier_output_tokens: None,
+        classifier_cost_usd: None,
         turn_kind: None,
         harness_prompt_kind: None,
         turn_id: None,

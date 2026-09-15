@@ -665,6 +665,47 @@ pub struct CaptureRecord {
     /// several of them are failures wearing a successful response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_reason: Option<String>,
+
+    /// What the classifier called this turn, when the **request path** ran one.
+    ///
+    /// Shares its column with the offline worker's answer, which is deliberate:
+    /// the distribution is one query over both producers, and `classifier_model`
+    /// beside it says which one wrote the row. What must not be shared is the
+    /// *work* — see [`CaptureRecord::classifier_status`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_type: Option<String>,
+    /// How the classification went, and **the reason the queue worker does not
+    /// redo it.**
+    ///
+    /// The worker claims on `classifier_status is null and turn_kind in
+    /// ('user','subagent')`. A routed turn the gateway already labelled matches
+    /// that predicate on every field but this one, so without it every auto
+    /// turn would be classified twice and billed twice — silently, since both
+    /// answers are usually the same label.
+    ///
+    /// Values are the worker's own — `ok`, `not_extractable`, `upstream`,
+    /// `parse` — plus `timeout`, which only a deadline produces and so only the
+    /// request path ever writes. A failure writes a status too: the row has
+    /// been decided on and re-labelling it later would answer a question about
+    /// a turn that is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_status: Option<String>,
+    /// The upstream's own words when the status is a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_error: Option<String>,
+    /// The gateway model id that answered, so a re-pointed config shows up as
+    /// a change here rather than being folded into an upstream name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_output_tokens: Option<u64>,
+    /// What the label cost. Charged per routed turn rather than per session,
+    /// which makes it the easiest spend in this system to forget — and it has
+    /// to be netted off any savings figure before that figure is quoted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_cost_usd: Option<f64>,
 }
 
 fn default_credential_mode() -> String {

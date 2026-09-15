@@ -4,19 +4,25 @@
 //! [`Routing::model_id`] gets one chosen from a configured tier list — and the
 //! whole of the choosing is the design document's §2.
 //!
-//! **R3 builds the first half of it: which requests decide at all.** A coding
+//! **R3 built the first half of it: which requests decide at all.** A coding
 //! agent turns one developer ask into a long run of API calls, and only the ask
 //! is the router's to decide. Everything after it serves on what that decision
-//! picked, which is what [`Basis`] carries. The *second* half — a classifier, a
-//! tier the rules pick out, and the expected-value arithmetic that prices a
-//! downgrade — is R4 and R5, so every decision taken here is still
-//! [`Routing::default_tier`].
+//! picked, which is what [`Basis`] carries.
 //!
-//! That ordering is deliberate and it is why this is worth a milestone of its
+//! That ordering is deliberate and it is why it was worth a milestone of its
 //! own. With one tier in play, inheriting and deciding land on the same model,
-//! so the only thing R3 can get wrong is *which requests are allowed to
+//! so the only thing R3 could get wrong is *which requests are allowed to
 //! decide* — and that question is separable, testable, and the one both
 //! reference gateways get wrong (§5).
+//!
+//! **R4 adds what a deciding request knows about itself**, which is
+//! [`Classification`]: a `task_type` from a blocking classifier call, or one of
+//! §8's two fall-throughs when that call does not answer. The label is recorded
+//! and deliberately not spent — every decision here is still
+//! [`Routing::default_tier`], because the rules that would read it and the
+//! expected-value arithmetic that prices a downgrade are R5. A `task_type`
+//! populated beside a `route_reason` of `default_tier` is what that looks like
+//! on a row, and it is how R5's arrival stays visible.
 //!
 //! The tiers and rules parse now rather than later because a config file is
 //! the slowest thing in this system to change: it lives in the repo, in a
@@ -173,6 +179,29 @@ pub enum RouteReason {
     /// the registry before the process listens, and a pin may name anything a
     /// client once asked for.
     TargetUnresolvable,
+    /// This request was the router's to decide and the classifier did not
+    /// answer within its deadline, so it holds what the lineage was already
+    /// running on rather than deciding blind.
+    ///
+    /// **The fall-through is an inherit, not the default tier**, and §8 is
+    /// deliberate about that: unknown must default to *hold*. The default tier
+    /// arrives only when there was nothing to hold — which is recorded here
+    /// rather than as [`RouteReason::PinMissed`] for the same reason
+    /// [`RouteReason::Indeterminate`] wins over it. "How often did the
+    /// classifier run out of time" is answerable nowhere else in this column,
+    /// while "was there a decision in hand" is exactly `pin_hit`, recorded
+    /// beside it and not lossy.
+    ClassifierTimeout,
+    /// The same fall-through, because the classifier answered with something
+    /// unusable rather than late: an upstream error, a response with no tool
+    /// call, a label outside the enum, or a body the extractor could not read
+    /// as a conversation.
+    ///
+    /// Separate from [`RouteReason::ClassifierTimeout`] because the two are
+    /// different facts about the system and call for different fixes — a
+    /// deadline to move against a budget, versus a prompt or a provider to
+    /// look at. `classifier_status` on the same row narrows it further.
+    ClassifierError,
 }
 
 impl RouteReason {
@@ -184,6 +213,8 @@ impl RouteReason {
             RouteReason::PinUnavailable => "pin_unavailable",
             RouteReason::Indeterminate => "indeterminate",
             RouteReason::TargetUnresolvable => "target_unresolvable",
+            RouteReason::ClassifierTimeout => "classifier_timeout",
+            RouteReason::ClassifierError => "classifier_error",
         }
     }
 }
@@ -222,8 +253,43 @@ pub enum Basis {
     /// not tell" is a fact about the router rather than about the turn.
     Indeterminate(PinLookup),
     /// Takes a decision of its own: a developer ask, a subagent spawn, or a
-    /// harness call that reads a cache prefix of its own.
-    Own,
+    /// harness call that reads a cache prefix of its own — carrying what the
+    /// classifier managed to say about it.
+    Own(Classification),
+}
+
+/// What the classifier said about a request that decides for itself.
+///
+/// Two of these four are not classifications at all but fall-throughs, and they
+/// carry a [`PinLookup`] because §8 makes the fall-through an *inherit*: a
+/// decision we could not take is a decision not to move. Folding them in here
+/// rather than leaving the caller to patch a reason onto a [`Route`] is what
+/// keeps [`Routing::resolve`] total over a closed type — the property that
+/// makes §5's table walkable in a test.
+///
+/// The classifier runs on exactly the turns that [`crate::turn::Turn::pins`],
+/// which is why the label has somewhere to live: §3's pin value is
+/// `{model, task_type}`. A request whose decision is not stored under its own
+/// key has nowhere to put a label and no use for one — and `turn.rs` says why
+/// it must not ask for one anyway, since *"routing them as developer asks would
+/// send a classifier call after each one and let a title-generation prompt
+/// decide what the next hour of work runs on."*
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Classification {
+    /// The classifier answered. R4 records the label and still takes the
+    /// default tier, because the rules that would read it are R5's: spending
+    /// `no_rule` here would make R5's arrival invisible, since every row would
+    /// already claim the rules had been consulted.
+    Labelled(crate::classify::TaskType),
+    /// Nothing was asked. A gateway with no `classifier:` section, an
+    /// own-lineage harness call, or any deployment still on R3's behaviour.
+    /// Indistinguishable from [`Classification::Labelled`] in R4's routing and
+    /// told apart by `task_type` on the row.
+    NotAttempted,
+    /// It ran and did not answer in time. Hold.
+    TimedOut(PinLookup),
+    /// It ran and gave back nothing usable. Hold.
+    Failed(PinLookup),
 }
 
 /// What the router decided, before the registry is asked about it.
@@ -377,12 +443,27 @@ impl Routing {
     /// is called, and arrives as a [`Basis`]. What is left is a table, which is
     /// the part worth being able to walk exhaustively in a test.
     ///
-    /// Note what is *not* here: no rules and no expected-value arithmetic, so
-    /// [`Basis::Own`] resolves to the default tier however much the config has
-    /// to say. R4 gives it a `task_type` and R5 gives it somewhere to send one.
+    /// Note what is *not* here: no rules and no expected-value arithmetic, so a
+    /// [`Basis::Own`] that was classified resolves to the default tier however
+    /// much the config has to say. R4 gives it a `task_type`; R5 gives that
+    /// label somewhere to go.
     pub fn resolve(&self, basis: Basis) -> Route {
         match basis {
-            Basis::Own => self.default_route(RouteReason::DefaultTier),
+            // Labelled and unlabelled land together on purpose. The label is
+            // recorded and not yet acted on, so a router that started reading
+            // the rules early would show up as a *tier* change here rather than
+            // as a reason nobody could account for.
+            Basis::Own(Classification::Labelled(_) | Classification::NotAttempted) => {
+                self.default_route(RouteReason::DefaultTier)
+            }
+            // §8's fall-throughs. Both are an inherit wearing their own reason,
+            // for the reason the `Indeterminate` arm below states: the fact
+            // that the classifier failed has no other column, and the fact that
+            // there was no pin has `pin_hit`.
+            Basis::Own(Classification::TimedOut(pin)) => {
+                self.held(pin, RouteReason::ClassifierTimeout)
+            }
+            Basis::Own(Classification::Failed(pin)) => self.held(pin, RouteReason::ClassifierError),
             Basis::Inherited(pin) => self.inherit(pin),
             Basis::Indeterminate(pin) => {
                 // Two of §8's rows apply at once here — "body unparseable" and,
@@ -396,11 +477,22 @@ impl Routing {
                 // decision in hand" is answered exactly by `pin_hit`, which is
                 // recorded beside this and is not lossy. So the row keeps the
                 // fact that has no other home.
-                let mut route = self.inherit(pin);
-                route.reason = RouteReason::Indeterminate;
-                route
+                self.held(pin, RouteReason::Indeterminate)
             }
         }
+    }
+
+    /// Serve what the lineage was already running on, and record *why* we are
+    /// not deciding rather than that we inherited.
+    ///
+    /// The three callers — an unreadable body and the two classifier
+    /// fall-throughs — all share one shape: a request that was entitled to a
+    /// decision, could not take one, and holds. Each keeps its own reason
+    /// because each is the only column that can answer for it.
+    fn held(&self, pin: PinLookup, reason: RouteReason) -> Route {
+        let mut route = self.inherit(pin);
+        route.reason = reason;
+        route
     }
 
     /// Serve what the lineage is already running on, or fall back and say so.
@@ -642,24 +734,40 @@ tiers:
         assert!(routing.routes("tuneloop-auto"));
     }
 
+    /// A decision with no classifier behind it — R3's behaviour, and every
+    /// gateway with no `classifier:` section.
+    fn decided() -> Basis {
+        Basis::Own(Classification::NotAttempted)
+    }
+
     #[test]
     fn a_request_that_decides_for_itself_takes_the_default_tier() {
-        let route = routing(TIERS).resolve(Basis::Own);
+        let route = routing(TIERS).resolve(decided());
         assert_eq!(route.tier, "t3");
         assert_eq!(route.model, "bedrock-claude-opus-5");
         assert_eq!(route.reason, RouteReason::DefaultTier);
     }
 
-    /// R3's whole behaviour, stated once: the rules parse and decide nothing.
+    /// R4's whole behaviour, stated once: the label is taken and not yet spent.
     /// When R5 makes this fail, the rules have started working.
     #[test]
-    fn the_rules_are_parsed_and_not_yet_consulted() {
+    fn a_classified_turn_is_labelled_and_still_takes_the_default_tier() {
         let routing = routing(TIERS);
         assert_eq!(routing.rules.len(), 2);
+        // `coding:explore` names t1 in TIERS, so a router that had started
+        // reading the rules would send this to `bedrock-claude-haiku-4-5`.
+        let route = routing.resolve(Basis::Own(Classification::Labelled(
+            crate::classify::TaskType::CodingExplore,
+        )));
         assert_eq!(
-            routing.resolve(Basis::Own).tier,
-            routing.default_tier,
-            "R3 decides everything onto the default tier, rules or no rules"
+            route.tier, "t3",
+            "R4 classifies and records; R5 is what gives the label somewhere to go"
+        );
+        assert_eq!(
+            route.reason,
+            RouteReason::DefaultTier,
+            "not `no_rule`, which §8 reserves for a turn that was classified and \
+             matched nothing -- spending it now would make R5 invisible"
         );
     }
 
@@ -726,6 +834,56 @@ tiers:
         assert_eq!(nothing.reason, RouteReason::Indeterminate);
     }
 
+    /// §8's two fall-throughs. A turn entitled to a decision that could not get
+    /// one **holds** rather than deciding blind, because unknown must default
+    /// to hold — the same rule that makes an unavailable probe read warm. The
+    /// alternative is not merely wrong on one request: a classifier that is
+    /// down sends every fresh ask to the default tier at once, which is exactly
+    /// the class of failure §8 is built around.
+    #[test]
+    fn a_classifier_that_does_not_answer_holds_rather_than_deciding_blind() {
+        let routing = routing(TIERS);
+
+        for (classification, expected) in [
+            (
+                Classification::TimedOut(PinLookup::Found("bedrock-claude-haiku-4-5".to_string())),
+                RouteReason::ClassifierTimeout,
+            ),
+            (
+                Classification::Failed(PinLookup::Found("bedrock-claude-haiku-4-5".to_string())),
+                RouteReason::ClassifierError,
+            ),
+        ] {
+            let route = routing.resolve(Basis::Own(classification.clone()));
+            assert_eq!(
+                route.model, "bedrock-claude-haiku-4-5",
+                "{classification:?} must hold what the lineage was running on"
+            );
+            assert_eq!(route.tier, "t1");
+            assert_eq!(route.reason, expected);
+        }
+    }
+
+    /// …and only where there was something to hold. With no pin the fall-through
+    /// lands on the default tier, and the reason stays the classifier's rather
+    /// than becoming `pin_missed`: that the classifier failed has no other
+    /// column, and that there was no decision in hand is exactly `pin_hit`.
+    #[test]
+    fn a_classifier_fall_through_with_no_pin_takes_the_default_and_still_says_why() {
+        let routing = routing(TIERS);
+
+        let timed_out = routing.resolve(Basis::Own(Classification::TimedOut(PinLookup::Missing)));
+        assert_eq!(timed_out.tier, "t3");
+        assert_eq!(timed_out.model, "bedrock-claude-opus-5");
+        assert_eq!(timed_out.reason, RouteReason::ClassifierTimeout);
+
+        // Redis down *and* the classifier down. Still the classifier's reason;
+        // `pin_hit` is null on this row, which is the other half of the story.
+        let blind = routing.resolve(Basis::Own(Classification::Failed(PinLookup::Unavailable)));
+        assert_eq!(blind.tier, "t3");
+        assert_eq!(blind.reason, RouteReason::ClassifierError);
+    }
+
     /// A pin naming a model outside the ladder is a miss, not a tier we invent.
     ///
     /// Reachable without any config edit: R1 writes pins for **named** traffic
@@ -750,7 +908,12 @@ tiers:
     fn every_fallback_lands_on_the_configured_default_not_the_first_tier() {
         let routing = routing(TIERS);
         for basis in [
-            Basis::Own,
+            decided(),
+            Basis::Own(Classification::Labelled(
+                crate::classify::TaskType::CodingExplore,
+            )),
+            Basis::Own(Classification::TimedOut(PinLookup::Missing)),
+            Basis::Own(Classification::Failed(PinLookup::Unavailable)),
             Basis::Inherited(PinLookup::Missing),
             Basis::Inherited(PinLookup::Unavailable),
             Basis::Indeterminate(PinLookup::Missing),
@@ -763,7 +926,7 @@ tiers:
         }
     }
 
-    /// Each row of §8 that R3 can produce has a name of its own, and they are
+    /// Each row of §8 that R4 can produce has a name of its own, and they are
     /// all different. A reason reused across two conditions is a column that
     /// cannot answer the question it exists for.
     #[test]
@@ -775,6 +938,8 @@ tiers:
             RouteReason::PinUnavailable,
             RouteReason::Indeterminate,
             RouteReason::TargetUnresolvable,
+            RouteReason::ClassifierTimeout,
+            RouteReason::ClassifierError,
         ]
         .iter()
         .map(|reason| reason.as_str())
