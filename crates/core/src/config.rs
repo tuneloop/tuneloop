@@ -757,6 +757,47 @@ mod tests {
     /// `timeout_ms` diverged, the same way the old version of
     /// `the_cluster_configmap_carries_the_same_routing_section` kept passing
     /// while `rules:` and the EV tuning fields drifted underneath it.
+    /// The strongest form of the same check: the ConfigMap's copy and the repo
+    /// file are the *same text*, not merely the same in the sections someone
+    /// remembered to compare.
+    ///
+    /// The section-by-section tests below predate this and are kept, because
+    /// when they fail they say which section moved. This one says only "they
+    /// differ", and catches everything they do not -- the `providers:` list
+    /// among them, which is where a model's declared capabilities live. A wrong
+    /// one there is not cosmetic: `supports_native_structured_output` has no
+    /// remedy, so a stale copy would route a structured-output request up a tier
+    /// on the cluster while every test here passed.
+    #[test]
+    fn the_cluster_configmap_is_the_repo_file_verbatim() {
+        let manifest = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/k8s/gateway.yaml"
+        ))
+        .unwrap();
+        let embedded = serde_yaml::Deserializer::from_str(&manifest)
+            .filter_map(|doc| serde_yaml::Value::deserialize(doc).ok())
+            .find(|value| value["metadata"]["name"].as_str() == Some("router-config"))
+            .and_then(|value| {
+                value["data"]["router.config.yaml"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .expect("a router-config ConfigMap carrying router.config.yaml");
+
+        assert_eq!(
+            embedded.trim_end(),
+            std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../router.config.yaml"
+            ))
+            .unwrap()
+            .trim_end(),
+            "deploy/k8s/gateway.yaml's embedded copy has drifted from router.config.yaml -- \
+             re-embed the repo file, indented four spaces, under `router.config.yaml: |`"
+        );
+    }
+
     #[test]
     fn the_cluster_configmap_names_the_same_classifier_model() {
         let cluster = cluster_config().classifier;

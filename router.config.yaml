@@ -188,20 +188,40 @@ providers:
       # 5 context window" and "Correct the window for a gateway or custom
       # model ID" in the model-config docs. Haiku 4.5 has no 1M variant, so
       # it's left off.
+      #
+      # `supports_native_structured_output` below is Bedrock's own restriction,
+      # not the model's: the same Claude reached through api.anthropic.com is
+      # not annotated, because this is a statement about what the *host*
+      # accepts. AWS documents structured outputs as working on "Claude Sonnet
+      # 4.5, Claude Haiku 4.5, Claude Opus 4.5, and Claude Opus 4.6", and
+      # LiteLLM's model map agrees with that list on every id here but one.
+      #
+      # Where they disagree, nothing is written. A wrong `false` is not a
+      # cosmetic error -- structured output is the one refusal with no remedy,
+      # so it makes the model ineligible and sends the request up a tier.
       - id: bedrock-claude-haiku-4-5
         upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
+        supports_native_structured_output: true
       - id: bedrock-claude-sonnet-5
         upstream_id: us.anthropic.claude-sonnet-5
         context_1m: true
+        supports_native_structured_output: false
       - id: bedrock-claude-opus-5
         upstream_id: us.anthropic.claude-opus-5
         context_1m: true
+        supports_native_structured_output: false
+      # Deliberately unannotated. AWS's list stops at Opus 4.6 and so omits
+      # this, but LiteLLM's map marks it supported -- the list reads as stale
+      # rather than exclusive. Absent is permissive, which is what it does
+      # today, so leaving it is the change that cannot be wrong in the
+      # direction that costs a tier.
       - id: bedrock-claude-opus-4-8
         upstream_id: us.anthropic.claude-opus-4-8
         context_1m: true
       - id: bedrock-claude-fable-5-1
         upstream_id: us.anthropic.claude-fable-5-1
         context_1m: true
+        supports_native_structured_output: false
   - id: openai
     wire: openai_responses
     base_url: https://api.openai.com
