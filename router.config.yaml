@@ -142,7 +142,26 @@ providers:
       # client's model picker offers.
       - claude-opus-5
       - claude-sonnet-5
-      - claude-haiku-4-5
+      # The only model here that declares a restriction, and the only one that
+      # needs to: every upstream 400 the cluster returned in the 24 hours to
+      # 2026-09-15 -- all 21 -- was this model refusing one of the three below,
+      # against zero on Sonnet or Opus. Absent is permissive, so every other
+      # entry declares nothing and routes exactly as it always has.
+      #
+      # Measured rather than copied from a vendor table: of the captured bodies,
+      # every one carrying `thinking: {type: adaptive}`, `output_config.effort`
+      # or a mid-conversation `role: system` was refused, and every one carrying
+      # none of them was served.
+      - id: claude-haiku-4-5
+        supports_adaptive_thinking: false
+        supports_output_config: false
+        supports_mid_conversation_system: false
+        # The *other* slot of `output_config`, and the opposite answer. The one
+        # captured body that sent `format` without `effort` was served -- those
+        # are the conversation-title calls the rules deliberately send to t1, so
+        # dropping the whole container to be rid of `effort` would break the
+        # feature the call exists for.
+        supports_native_structured_output: true
       - claude-fable-5-1
       # A routing catch-all for anything not listed above. Never advertised:
       # a client would send the pattern back verbatim.

@@ -17,7 +17,6 @@ use serde::Deserialize;
 
 use crate::capability::Capabilities;
 use crate::registry::Registry;
-use crate::translate::Effort;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -670,6 +669,7 @@ fn resolve_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translate::Effort;
 
     #[test]
     fn a_config_with_no_classifier_still_loads() {
@@ -798,6 +798,7 @@ mod tests {
                 incumbent: crate::routing::Incumbent::None,
             },
             &crate::routing::unpriced,
+            &crate::capability::Demands::default(),
         );
         assert_eq!(route.tier, routing.default_tier);
         registry
