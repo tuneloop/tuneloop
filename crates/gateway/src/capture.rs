@@ -85,6 +85,15 @@ pub struct InFlight {
     /// was, which `route_reason` cannot show: a hold records `inherited`, the
     /// same value an ordinary continuation records.
     pub predicted_model: Option<String>,
+    /// What an option answered when it refused and another served instead: one
+    /// of `health::worth_avoiding`'s four. `None` on every request that did not
+    /// fail over.
+    ///
+    /// Beside `predicted_model` -- which a fallback sets to the option it
+    /// stepped over -- this is what keeps a failover legible. Without it the
+    /// row cannot be told from one that was routed to the sibling in the first
+    /// place, and a rate limit cannot be told from an outage.
+    pub failover_status: Option<u16>,
     /// What the pin table said when the **request path** asked, and `None` when
     /// it never asked — which from R5 means a named request only: §2's
     /// comparison needs the incumbent on every deciding turn, so the read is
@@ -213,6 +222,7 @@ impl InFlight {
             route_model: None,
             route_reason: None,
             predicted_model: None,
+            failover_status: None,
             pin_read: None,
             classified: None,
             upstream_url: String::new(),
@@ -270,6 +280,7 @@ pub struct Timings {
     started: Instant,
     dispatched_at: Option<Instant>,
     classifier: Option<Duration>,
+    failover: Option<Duration>,
 }
 
 impl Timings {
@@ -278,6 +289,7 @@ impl Timings {
             started: Instant::now(),
             dispatched_at: None,
             classifier: None,
+            failover: None,
         }
     }
 
@@ -300,6 +312,42 @@ impl Timings {
     /// reported nothing would make the expensive case the invisible one.
     pub fn classified(&mut self, took: Duration) {
         self.classifier = Some(took);
+    }
+
+    /// An option refused and another is about to take its place on the wire.
+    ///
+    /// Two things at once, and they have to happen together. The mark is
+    /// **cleared**, so that `upstream_ttft_ms` measures the attempt that
+    /// actually answered rather than the one that did not; and what the refused
+    /// attempt cost is remembered, so that clearing the mark does not simply
+    /// lose it.
+    ///
+    /// Which leaves the refused round trip inside `dispatch_ms`, exactly where
+    /// [`Self::classified`] puts the classifier's wait and for the same reason:
+    /// it happened before the serving request reached the wire. Any other
+    /// arrangement breaks `dispatch_ms + upstream_ttft_ms == ttft_ms`, or keeps
+    /// it by charging the model that answered for the time the model that
+    /// refused took -- which is the reading that would send someone hunting a
+    /// latency regression in the wrong provider.
+    ///
+    /// This is the *only* thing that moves the mark. `dispatched` still takes
+    /// the first write, so a transport-level retry inside `forward` cannot
+    /// restart the clock; a failover is a different event and says so.
+    pub fn redispatched(&mut self) {
+        let Some(at) = self.dispatched_at.take() else {
+            return;
+        };
+        self.failover = Some(self.failover.unwrap_or_default() + at.elapsed());
+    }
+
+    /// What the attempts that refused cost, and `None` when none did.
+    ///
+    /// A share of `dispatch_ms`, never a sibling of it. Null rather than zero
+    /// on the ordinary request, for `a_request_that_never_reached_an_upstream`'s
+    /// reason: a percentile that averaged in a zero for every request that
+    /// never failed over would report the failover as free.
+    pub fn failover_ms(&self) -> Option<u64> {
+        self.failover.map(|d| d.as_millis() as u64)
     }
 
     /// Everything before the upstream saw the request. `None` only when we
@@ -380,6 +428,11 @@ pub struct Captured {
     pub dispatch_ms: Option<u64>,
     pub upstream_ttft_ms: Option<u64>,
     pub classifier_ms: Option<u64>,
+    /// What the attempt that refused cost, straight off [`Timings`] like every
+    /// other duration here. `None` on every request that did not fail over.
+    /// Its companion, *what* refused, is on `InFlight` beside the other columns
+    /// the request path fills in.
+    pub failover_ms: Option<u64>,
     /// Wall-clock time of the first upstream byte. Carried through the channel
     /// rather than re-derived in the writer, which drains in completion order
     /// and so has no way to recover when anything happened.
@@ -703,6 +756,8 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         dispatch_ms: captured.dispatch_ms,
         upstream_ttft_ms: captured.upstream_ttft_ms,
         classifier_ms: captured.classifier_ms,
+        failover_ms: captured.failover_ms,
+        failover_status: in_flight.failover_status,
         request_bytes: request_body.len() as u64,
         response_bytes: captured.response_body.len() as u64,
         response_truncated: captured.response_truncated,
@@ -855,6 +910,7 @@ impl Drop for CaptureBody {
             dispatch_ms: state.timings.dispatch_ms(),
             upstream_ttft_ms: state.timings.upstream_ttft_ms(state.first_byte_at),
             classifier_ms: state.timings.classifier_ms(),
+            failover_ms: state.timings.failover_ms(),
             first_byte_at_ms,
             // Dropped before the stream ended: the client went away.
             client_aborted: !state.finished,
@@ -934,6 +990,8 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         dispatch_ms: captured.dispatch_ms,
         upstream_ttft_ms: captured.upstream_ttft_ms,
         classifier_ms: captured.classifier_ms,
+        failover_ms: captured.failover_ms,
+        failover_status: in_flight.failover_status,
         request_bytes: in_flight.request_body.len() as u64,
         response_bytes: captured.response_body.len() as u64,
         response_truncated: captured.response_truncated,
@@ -1029,6 +1087,7 @@ mod tests {
             started: t0,
             dispatched_at: Some(at(t0, 4)),
             classifier: None,
+            failover: None,
         };
         let first_byte = Some(at(t0, 600));
 
@@ -1063,6 +1122,7 @@ mod tests {
             started: t0,
             dispatched_at: Some(t0 + Duration::from_micros(900)),
             classifier: None,
+            failover: None,
         };
         let first_byte = Some(t0 + Duration::from_micros(401_500));
 
@@ -1085,6 +1145,7 @@ mod tests {
             started: t0,
             dispatched_at: None,
             classifier: None,
+            failover: None,
         };
         // Null rather than zero: we did not dispatch in 0ms, we never
         // dispatched, and a percentile that averaged in a zero would understate
@@ -1107,6 +1168,71 @@ mod tests {
         assert_eq!(timings.dispatch_ms(), first);
     }
 
+    /// The latency identity is what forces the shape of a failover. The
+    /// attempt that refused happened *before* the serving request reached the
+    /// wire, so its round trip belongs inside `dispatch_ms` -- the same nesting
+    /// `classifier_ms` has -- and not inside the upstream's share, where it
+    /// would read as the model that actually answered being slow.
+    #[test]
+    fn a_refused_attempt_is_charged_to_dispatch_and_not_to_the_upstream() {
+        let mut timings = Timings::start();
+        timings.dispatched();
+        std::thread::sleep(Duration::from_millis(20));
+
+        timings.redispatched();
+        let failover = timings
+            .failover_ms()
+            .expect("the refused attempt cost something");
+        assert!(failover >= 20, "{failover}ms");
+        // Nothing is on the wire again yet, and saying otherwise would hand the
+        // second attempt the first one's clock.
+        assert_eq!(timings.dispatch_ms(), None);
+
+        timings.dispatched();
+        let dispatch = timings
+            .dispatch_ms()
+            .expect("the second attempt dispatched");
+        assert!(dispatch >= failover, "{dispatch}ms against {failover}ms");
+    }
+
+    #[test]
+    fn a_request_that_never_failed_over_reports_no_failover() {
+        let mut timings = Timings::start();
+        timings.dispatched();
+        assert_eq!(timings.failover_ms(), None);
+    }
+
+    /// Two refusals before one answers. Both round trips were paid for, so both
+    /// are in the number -- otherwise the column would report the cost of the
+    /// last mistake rather than the cost of the failover.
+    #[test]
+    fn a_second_refusal_adds_to_the_first_rather_than_replacing_it() {
+        let mut timings = Timings::start();
+        timings.dispatched();
+        std::thread::sleep(Duration::from_millis(15));
+        timings.redispatched();
+        let one = timings.failover_ms().unwrap();
+
+        timings.dispatched();
+        std::thread::sleep(Duration::from_millis(15));
+        timings.redispatched();
+        assert!(
+            timings.failover_ms().unwrap() >= one + 15,
+            "{:?}",
+            timings.failover_ms()
+        );
+    }
+
+    /// `redispatched` is the only thing that moves the mark, so a caller that
+    /// never dispatched cannot invent a failover out of nothing.
+    #[test]
+    fn redispatching_without_a_dispatch_is_nothing_at_all() {
+        let mut timings = Timings::start();
+        timings.redispatched();
+        assert_eq!(timings.failover_ms(), None);
+        assert_eq!(timings.dispatch_ms(), None);
+    }
+
     #[test]
     fn a_first_byte_before_dispatch_reads_zero_rather_than_panicking() {
         let t0 = Instant::now();
@@ -1114,6 +1240,7 @@ mod tests {
             started: t0,
             dispatched_at: Some(at(t0, 10)),
             classifier: None,
+            failover: None,
         };
         // Not reachable through the normal path, but `Instant` subtraction
         // panics on underflow in debug and one malformed timing must not take
@@ -1232,6 +1359,7 @@ mod tests {
             dispatch_ms: Some(4),
             upstream_ttft_ms: Some(596),
             classifier_ms: None,
+            failover_ms: None,
             first_byte_at_ms: Some(in_flight_received_at + 600),
             client_aborted: false,
         }
@@ -1305,6 +1433,7 @@ mod tests {
             dispatch_ms: Some(3),
             upstream_ttft_ms: Some(297),
             classifier_ms: None,
+            failover_ms: None,
             first_byte_at_ms: Some(in_flight_received_at + 300),
             client_aborted: false,
         }

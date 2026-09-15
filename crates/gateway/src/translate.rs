@@ -273,6 +273,7 @@ impl Drop for TranslatedBody {
             dispatch_ms: state.timings.dispatch_ms(),
             upstream_ttft_ms: state.timings.upstream_ttft_ms(state.first_byte_at),
             classifier_ms: state.timings.classifier_ms(),
+            failover_ms: state.timings.failover_ms(),
             first_byte_at_ms,
             client_aborted: !state.finished,
         });

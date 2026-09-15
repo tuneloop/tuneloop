@@ -564,6 +564,28 @@ pub struct CaptureRecord {
     /// rather than estimated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_ms: Option<u64>,
+    /// What an attempt that refused cost, before another option served.
+    ///
+    /// A *share* of `dispatch_ms`, exactly as `classifier_ms` is: the refused
+    /// round trip happened before the serving request reached the wire, so
+    /// charging it anywhere else would either break
+    /// `dispatch_ms + upstream_ttft_ms == ttft_ms` or keep it by reporting the
+    /// model that answered as the slow one.
+    ///
+    /// Absent on every request that did not fail over, which is nearly all of
+    /// them — the health memo means the *first* request to find an option down
+    /// pays for the discovery and the rest route around it at decision time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_ms: Option<u64>,
+    /// What the attempt that refused answered: one of `health::worth_avoiding`'s
+    /// four, or 502 for an upstream never reached.
+    ///
+    /// Beside `predicted_model`, which names *which* option refused, this is
+    /// what keeps a failover from being indistinguishable from a request routed
+    /// to the sibling in the first place. A rate limit and an outage call for
+    /// different actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_status: Option<u16>,
     pub request_bytes: u64,
     pub response_bytes: u64,
     /// The response exceeded the capture cap and was recorded short.

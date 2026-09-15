@@ -1507,7 +1507,18 @@ impl Routing {
     /// cooldown moves at decision time rather than spending a round trip to be
     /// told what the memo already knew, and R9's retry would land it on this
     /// same option anyway.
-    fn divert(&self, route: Route, models: &dyn Models, demands: &Demands) -> Route {
+    ///
+    /// Two callers, one rule. [`Routing::resolve`] calls it *before* dispatch,
+    /// on what the memo already knows; the gateway calls it *after* an attempt
+    /// refused, having just written what it learned into the same memo. Both ask
+    /// the identical question — is this model servable, and does its tier offer
+    /// one that is — so a retry can never land back on the option that just
+    /// answered 429, and neither caller needs its own notion of "down".
+    ///
+    /// It stays a pure function of the memo for that reason: the gateway marks
+    /// the failure first and then asks, rather than passing "and also avoid this
+    /// one" as an argument that the decision-time path would have no meaning for.
+    pub fn divert(&self, route: Route, models: &dyn Models, demands: &Demands) -> Route {
         if self.is_servable(models, &route.model) {
             return route;
         }

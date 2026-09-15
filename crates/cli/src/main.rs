@@ -555,14 +555,30 @@ fn show(
             _ => format!("{dispatch}ms gateway"),
         };
         println!(
-            "  overhead    {ours}  ({}ms to dispatch{}{})",
+            "  overhead    {ours}  ({}ms to dispatch{}{}{})",
             dispatch,
             r.upstream_ttft_ms
                 .map(|ms| format!(", {ms}ms upstream"))
                 .unwrap_or_default(),
             r.classifier_ms
                 .map(|ms| format!(", {ms}ms classifier"))
+                .unwrap_or_default(),
+            // Named here as a share of dispatch, beside the classifier's wait,
+            // because that is exactly what it is. Without it this row looks like
+            // a gateway that took two seconds to hand a request over.
+            r.failover_ms
+                .map(|ms| format!(", {ms}ms failover"))
                 .unwrap_or_default()
+        );
+    }
+    // Who refused, and with what. The row names the model that *answered*, so
+    // this is the only place the attempt that did not appears -- and `route`
+    // above already prints `fell_back_in_tier` beside the option stepped over.
+    if let Some(status) = r.failover_status {
+        println!(
+            "  failover    {} refused with {status}; served by {}",
+            r.predicted_model.as_deref().unwrap_or("a tier option"),
+            r.route_model.as_deref().unwrap_or(&r.model_upstream),
         );
     }
     println!(
@@ -712,6 +728,13 @@ fn latency(frames: &[Frame], by: &str) -> Result<()> {
         classifier: Vec<u64>,
         unmeasured: u64,
     }
+    // Reported under the table rather than as a seventh column. A failover is
+    // meant to be rare -- the memo sends the request after it around at decision
+    // time -- so a percentile over these would be `-` on nearly every row, which
+    // is a lot of width to spend on saying nothing. But when one does happen it
+    // lands inside `dispatch`, where it reads as unexplained gateway overhead;
+    // leaving it unnamed is the silent failure §8 rules out.
+    let mut failovers: Vec<u64> = Vec::new();
 
     let mut rows: BTreeMap<String, Row> = BTreeMap::new();
     for frame in frames {
@@ -731,7 +754,11 @@ fn latency(frames: &[Frame], by: &str) -> Result<()> {
         if let Some(ms) = r.classifier_ms {
             row.classifier.push(ms);
         }
+        if let Some(ms) = r.failover_ms {
+            failovers.push(ms);
+        }
     }
+    failovers.sort_unstable();
     for row in rows.values_mut() {
         row.gateway.sort_unstable();
         row.dispatch.sort_unstable();
@@ -773,6 +800,15 @@ fn latency(frames: &[Frame], by: &str) -> Result<()> {
     }
     if unmeasured > 0 {
         println!("\n{unmeasured} requests captured before timings were split, and excluded.");
+    }
+    if !failovers.is_empty() {
+        println!(
+            "\n{} of these fell back within their tier, spending {}/{}ms (p50/p90) on the \
+             option that refused. That time is inside DISPATCH.",
+            failovers.len(),
+            pct(&failovers, 0.5),
+            pct(&failovers, 0.9),
+        );
     }
     println!("\nGATEWAY is ttft minus upstream: what this proxy added.");
     Ok(())

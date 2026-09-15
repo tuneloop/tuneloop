@@ -486,25 +486,35 @@ def main():
         ]
         run(steps)
 
-        # R8. Nothing above this line has ever seen an upstream refuse, so the
-        # memo is empty and every decision so far was taken on configuration
-        # alone. From here haiku answers 429 to everything, and the only
-        # difference between the two steps below is that the first one is what
-        # teaches the gateway.
+        # R7/R8/R9, in the only order that can tell them apart. Nothing above
+        # this line has ever seen an upstream refuse, so the memo is empty and
+        # every decision so far was taken on configuration alone.
         #
-        # R8 has no retry -- the client's own backoff is the second attempt --
-        # so the first of these comes back 429 and that is correct. What it must
-        # also do is leave a row naming the option that refused, which is the
-        # whole of R7, and mark it down, which is the whole of R8.
+        # Three steps, each one a different claim:
+        #
+        #   t1 fell over  haiku 429s, the request is retried on its sibling and
+        #                 the client never sees the refusal (R9's retry). Two
+        #                 upstream calls, one row.
+        #   t1 avoided    the memo learned from that, so this one goes straight
+        #                 to the sibling. One upstream call -- §3.2's saving,
+        #                 and the reason the memo exists rather than the retry
+        #                 alone.
+        #   t1 exhausted  with the sibling refusing too there is nothing left to
+        #                 fall back onto, so the 429 reaches the client and
+        #                 leaves a row naming the option that refused, which is
+        #                 the whole of R7. One hop is still one hop: two calls,
+        #                 not a walk down the tier.
+        cold = len(RECEIVED)
         RATE_LIMITED.add("claude-haiku-4-5")
-        avoidance = [
-            ("t1 refused", monitor(), MESSAGES),
-            ("t1 avoided", monitor(), MESSAGES),
-        ]
-        trips_before = len(RECEIVED)
-        run(avoidance)
-        trips = len(RECEIVED) - trips_before
-        steps += avoidance
+        recovered = [("t1 fell over", monitor(), MESSAGES),
+                     ("t1 avoided", monitor(), MESSAGES)]
+        run(recovered)
+        # Now both options refuse, and the tier has nowhere left to go.
+        RATE_LIMITED.add("claude-haiku-4-5-20251001")
+        exhausted = [("t1 exhausted", monitor(), MESSAGES)]
+        run(exhausted)
+        hops = [model for _, model in RECEIVED[cold:]]
+        steps += recovered + exhausted
 
         out = subprocess.run(
             [os.path.join(BIN, "router"), "--spool", spool, "tail", "-n", "40", "--json"],
@@ -521,11 +531,17 @@ def main():
         # gateway that "supported" the routed id by forwarding the string would
         # look identical from the client's side, since the mock answers
         # anything. Only the name that arrived here tells the two apart.
-        served = dict(zip(labels, (model for _, model in RECEIVED)))
+        #
+        # One call per step, which is what makes the positional pairing sound --
+        # and is true only up to `cold`. From there a step can put two calls on
+        # the wire, so the R9 phase reads `hops` instead, in order.
+        served = dict(zip(labels, (model for _, model in RECEIVED[:cold])))
 
         print("\n── the session, as the upstream saw it ────────────")
-        for label in labels:
+        for label in labels[:cold]:
             print("     {:<20} -> {}".format(label, served[label]))
+        for label, hop in zip(["t1 fell over", "", "t1 avoided", "t1 exhausted", ""], hops):
+            print("     {:<20} -> {}".format(label, hop))
 
         print("\n── what inherits ─────────────────────────────────")
         failures += [not check(
@@ -688,46 +704,87 @@ def main():
             row["explore ask held"].get("cache_warmth") == "warm",
             str(row["explore ask held"].get("cache_warmth")))]
 
-        print("\n── R8: an option that refused is routed around ───")
-        # R7's half, and the prerequisite for everything below it: a refused
-        # routed request used to return early and leave nothing behind, so the
-        # failure class this feature targets was the one class with no rows.
+        print("\n── R9: an option that refuses is retried, then avoided ──")
+        # The whole sequence in one assertion, because the *shape* is the claim
+        # and any of the three steps taking a different number of calls would be
+        # a different feature. Read down: two calls (refused, retried), one call
+        # (avoided at decision time), two calls (retried once more and out).
         failures += [not check(
-            "a refusal reaches the client rather than being hidden",
-            REFUSED.get("t1 refused") == 429, str(REFUSED.get("t1 refused")))]
+            "one hop on the way out, one call once the memo knows, never a walk",
+            hops == ["claude-haiku-4-5", "claude-haiku-4-5-20251001",
+                     "claude-haiku-4-5-20251001",
+                     "claude-haiku-4-5-20251001", "claude-haiku-4-5"],
+            " ".join(hops))]
+        # R9's point, stated from the only side that matters: the developer's
+        # turn did not fail. Under R8 this was a 429 and the client's own backoff
+        # was the second attempt -- which on Claude Code means a visible stall
+        # and, because the retry lands on a fresh decision, no guarantee it goes
+        # anywhere better.
         failures += [not check(
-            "and leaves a row naming the option that refused",
-            row["t1 refused"].get("status") == 429
-            and row["t1 refused"].get("route_model") == "claude-haiku-4-5",
-            "{} / {}".format(row["t1 refused"].get("status"),
-                             row["t1 refused"].get("route_model")))]
-        # The ground truth again: the mock saw the dated alias, which only the
-        # backup id resolves to. A gateway that had merely relabelled the row
-        # would look identical from here.
+            "the client never sees the refusal it was retried out of",
+            "t1 fell over" not in REFUSED and row["t1 fell over"].get("status") == 200,
+            "{} / {}".format(REFUSED.get("t1 fell over"),
+                             row["t1 fell over"].get("status")))]
+        # One client request, one row (§4.4) -- and this is the row, naming the
+        # model that answered. `len(rows) == len(steps)` above is the other half
+        # of that claim: three steps left three rows, not five.
         failures += [not check(
-            "the next decision serves on the sibling, in the same tier",
-            served["t1 avoided"] == "claude-haiku-4-5-20251001"
-            and row["t1 avoided"].get("route_tier") == "t1"
-            and row["t1 avoided"].get("route_model") == "claude-haiku-4-5-backup",
-            "{} / {} / {}".format(served["t1 avoided"],
-                                  row["t1 avoided"].get("route_tier"),
-                                  row["t1 avoided"].get("route_model")))]
-        # §8: a routing decision that fails silently is worse than one that
-        # fails loudly. Without these two columns the row is indistinguishable
-        # from a config where the backup was simply the cheaper option.
+            "the row names the sibling that served, in the same tier",
+            row["t1 fell over"].get("route_tier") == "t1"
+            and row["t1 fell over"].get("route_model") == "claude-haiku-4-5-backup",
+            "{} / {}".format(row["t1 fell over"].get("route_tier"),
+                             row["t1 fell over"].get("route_model")))]
+        # §8: a routing decision that fails silently is worse than one that fails
+        # loudly. Without these columns a successful failover is indistinguishable
+        # from a config where the backup was simply the cheaper option -- the
+        # feature would hide exactly the outage it exists to survive.
         failures += [not check(
-            "and says it fell back, naming what it stepped over",
-            row["t1 avoided"].get("route_reason") == "fell_back_in_tier"
-            and row["t1 avoided"].get("predicted_model") == "claude-haiku-4-5",
-            "{} / {}".format(row["t1 avoided"].get("route_reason"),
-                             row["t1 avoided"].get("predicted_model")))]
+            "and says what it stepped over, what that answered, and what it cost",
+            row["t1 fell over"].get("route_reason") == "fell_back_in_tier"
+            and row["t1 fell over"].get("predicted_model") == "claude-haiku-4-5"
+            and row["t1 fell over"].get("failover_status") == 429
+            and row["t1 fell over"].get("failover_ms") is not None,
+            "{} / {} / {} / {}ms".format(row["t1 fell over"].get("route_reason"),
+                                         row["t1 fell over"].get("predicted_model"),
+                                         row["t1 fell over"].get("failover_status"),
+                                         row["t1 fell over"].get("failover_ms")))]
+        # The retry is charged to the gateway, where the classifier's wait
+        # already goes, so `dispatch_ms + upstream_ttft_ms = ttft_ms` survives a
+        # failover. Charging it to the upstream instead would keep the identity
+        # and report the model that *answered* as slow.
+        failures += [not check(
+            "the refused round trip is inside dispatch, not the upstream's time",
+            row["t1 fell over"].get("failover_ms") is not None
+            and row["t1 fell over"].get("dispatch_ms") is not None
+            and row["t1 fell over"]["dispatch_ms"] >= row["t1 fell over"]["failover_ms"],
+            "dispatch {}ms >= failover {}ms".format(row["t1 fell over"].get("dispatch_ms"),
+                                                    row["t1 fell over"].get("failover_ms")))]
         # The reason the memo exists rather than the retry alone (§3.2). One
         # request pays for the discovery; every request after it avoids the
-        # option at decision time, for free. Two steps, two upstream calls: the
-        # second never tried haiku at all.
+        # option at decision time, for free -- and leaves a clean row, with no
+        # failover columns on it, because nothing was refused.
         failures += [not check(
-            "avoided at decision time, not by a wasted round trip",
-            trips == 2, "{} upstream calls for 2 steps".format(trips))]
+            "the next one is avoided at decision time, with no round trip spent",
+            row["t1 avoided"].get("route_model") == "claude-haiku-4-5-backup"
+            and row["t1 avoided"].get("route_reason") == "fell_back_in_tier"
+            and row["t1 avoided"].get("failover_ms") is None
+            and row["t1 avoided"].get("failover_status") is None,
+            "{} / {} / {}".format(row["t1 avoided"].get("route_reason"),
+                                  row["t1 avoided"].get("failover_ms"),
+                                  row["t1 avoided"].get("failover_status")))]
+        # R7's half, and the prerequisite for everything above it: a refused
+        # routed request used to return early and leave nothing behind, so the
+        # one failure class this feature targets was the one class with no rows.
+        # It is reached here only once the tier has genuinely run out.
+        failures += [not check(
+            "a refusal with nowhere left to go reaches the client",
+            REFUSED.get("t1 exhausted") == 429, str(REFUSED.get("t1 exhausted")))]
+        failures += [not check(
+            "and leaves a row naming the option that refused",
+            row["t1 exhausted"].get("status") == 429
+            and row["t1 exhausted"].get("route_model") == "claude-haiku-4-5",
+            "{} / {}".format(row["t1 exhausted"].get("status"),
+                             row["t1 exhausted"].get("route_model")))]
 
         print("\n── the pin says what the request path found ──────")
         # Not what the capture task finds later, asking about the same instant

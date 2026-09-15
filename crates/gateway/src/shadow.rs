@@ -236,9 +236,45 @@ impl RoutingShadow {
             // cache is live. Letting the security monitor refresh would keep a
             // decision alive on a conversation that had gone quiet.
             if let Some(pin) = existing.as_ref().and_then(Option::as_ref) {
+                // Refreshed onto the model this gateway *decided*, not onto the
+                // one the pin named. On every ordinary turn those are the same
+                // string -- the decision came from the pin -- and the two cases
+                // where they differ are both cases where the pin is the thing
+                // that is now wrong.
+                //
+                // A turn that failed over (R9) ran on the sibling, and it is the
+                // sibling that holds the warm prefix: this conversation's 39k
+                // tokens were just written there. Refreshing the old name would
+                // send the next turn back at the option that refused, to be
+                // diverted at decision time and pay the rebuild a second time --
+                // and again every turn until the cooldown lapses, at which point
+                // it would go back and find out whether the outage was over by
+                // spending a live request on it.
+                //
+                // The other is `target_unresolvable`: a pinned model retired
+                // underneath a running conversation. The pin already failed to
+                // resolve once; keeping it means failing to resolve on every
+                // remaining turn of the lineage.
+                //
+                // `route_model`, not `gateway_model`, and the difference is the
+                // whole safety of this: a **named** request has no decision to
+                // follow. It shares this key -- a suggestion call rides the
+                // developer's session -- and it was served on whatever the client
+                // typed, so writing that here would let any harness call on the
+                // lineage overwrite the developer's model with its own cheap one.
+                // That is `pins()`'s exclusion, and it must hold on the refresh
+                // path too. Same rule as `mark_health`: an observation about a
+                // model the client chose is not evidence this router may act on.
+                let pin = Pin {
+                    model: in_flight
+                        .route_model
+                        .clone()
+                        .unwrap_or_else(|| pin.model.clone()),
+                    ..pin.clone()
+                };
                 if let Err(error) = self
                     .pins
-                    .write(&key, pin, pin_ttl_ms(&anchors), captured.observed_at_ms())
+                    .write(&key, &pin, pin_ttl_ms(&anchors), captured.observed_at_ms())
                     .await
                 {
                     tracing::warn!(%error, "pin table unavailable on refresh; decision may expire early");
@@ -372,6 +408,7 @@ mod tests {
             dispatch_ms: Some(1),
             upstream_ttft_ms: Some(took_ms),
             classifier_ms: None,
+            failover_ms: None,
             first_byte_at_ms: Some(first_byte_at_ms),
             client_aborted: false,
         }
@@ -803,6 +840,57 @@ mod tests {
             at_eight.pin_model.as_deref(),
             Some("claude-opus-5"),
             "the turn is still running on a warm prefix, so the decision must still hold"
+        );
+    }
+
+    /// R9's other half. The retry gets *this* turn an answer; the pin is what
+    /// decides where the rest of the conversation goes.
+    ///
+    /// A continuation whose pinned model refused was served by a sibling, and
+    /// the 39k-token prefix now lives on the sibling. Refreshing the pin as read
+    /// would aim the next turn back at the option that just refused — diverted
+    /// at decision time, so no round trip is wasted, but landing on the sibling
+    /// with a pin that still names the wrong model and a fresh prefix rebuild
+    /// every single turn. §3.2's saving, collected and then thrown away.
+    #[tokio::test]
+    async fn a_continuation_that_failed_over_pins_the_model_that_answered() {
+        const MINUTE: u64 = 60_000;
+        let shadow = shadow();
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let opening = in_flight_from(&ask("rewrite the migration"), &session);
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+
+        // The continuation: pinned to opus-5, refused by it, served by the
+        // sibling its tier fell back to.
+        let mut mid = in_flight_from(&tool_result(), &session);
+        mid.received_at_ms = start + MINUTE;
+        mid.model_requested = Some("tuneloop-auto".to_string());
+        mid.model_upstream = "claude-opus-5-20260401".to_string();
+        mid.route_model = Some("claude-opus-5-backup".to_string());
+        mid.failover_status = Some(429);
+        let at_one = shadow
+            .decide(&exchange(mid, 200, 500), &usage(0, 41_928))
+            .await;
+        assert_eq!(
+            at_one.pin_model.as_deref(),
+            Some("claude-opus-5"),
+            "read before written: this turn was decided on the old pin"
+        );
+
+        // The turn after it reads what the failover left behind.
+        let mut late = in_flight_from(&tool_result(), &session);
+        late.received_at_ms = start + 2 * MINUTE;
+        let at_two = shadow
+            .decide(&exchange(late, 200, 500), &usage(41_928, 200))
+            .await;
+        assert_eq!(
+            at_two.pin_model.as_deref(),
+            Some("claude-opus-5-backup"),
+            "the prefix is warm on the sibling, so that is where the lineage has to follow"
         );
     }
 
