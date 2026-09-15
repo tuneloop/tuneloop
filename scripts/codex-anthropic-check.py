@@ -228,10 +228,24 @@ def main():
                                    {}).get("type") == "string")]
         failures += [not check("foreign reasoning did not travel",
                                "gAAAAAB" not in json.dumps(body))]
+        # `tool_choice` is deliberately absent from this list. It was on it when
+        # this check was written and the adapter dropped the field; `3bf10b3`
+        # started carrying it, and the next assertion is the one that matters --
+        # a *leak* is the OpenAI spelling arriving unconverted, not the key
+        # existing. The list below is the adapter's own drop list, verbatim
+        # (`translate.rs`, the `for field in [...]` beside `mark_anthropic_cache_points`):
+        # fields with no Anthropic counterpart at all.
+        leaked = [k for k in ("store", "previous_response_id", "include",
+                              "prompt_cache_key", "parallel_tool_calls", "text",
+                              "client_metadata") if k in body]
         failures += [not check("no OpenAI-only fields leaked upstream",
-                               not any(k in body for k in
-                                       ("store", "include", "prompt_cache_key", "text",
-                                        "tool_choice", "previous_response_id")))]
+                               not leaked, str(leaked))]
+        # Codex sends the bare string `"auto"`; Anthropic only understands the
+        # object. Forwarding the string would 400, and dropping it would let a
+        # model that was told it may answer directly call a tool anyway.
+        failures += [not check("tool_choice re-spelled into Anthropic's shape",
+                               body.get("tool_choice") == {"type": "auto"},
+                               json.dumps(body.get("tool_choice")))]
 
         print("── what the Codex client received ─────────────────")
         kinds = [l[len("event: "):] for l in sse.splitlines() if l.startswith("event: ")]

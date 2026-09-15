@@ -228,8 +228,16 @@ def main():
                                    for c in i.get("content", [])))]
         failures += [not check("signed thinking did not travel",
                                "EqQBCgIYAhIM" not in json.dumps(body))]
-        failures += [not check("a token budget was not guessed into an effort level",
-                               "reasoning" not in body)]
+        # This asserted the opposite until `3bf10b3`: a budget was dropped rather
+        # than guessed at, on the grounds that the two units do not convert. They
+        # do not convert exactly, but dropping it loses the whole intent -- a
+        # client asking for 10k tokens of thought got a model that did none --
+        # and "guess" overstates it. `Effort::from_thinking_budget` is a fixed
+        # ladder with a stated floor per rung, and 10,000 is in the band from
+        # 8,192 up, so `xhigh` is the only answer it can give.
+        failures += [not check("a token budget arrives as the effort rung it means",
+                               body.get("reasoning") == {"effort": "xhigh"},
+                               json.dumps(body.get("reasoning")))]
         failures += [not check("tools carried their schema",
                                body["tools"][0]["type"] == "function"
                                and body["tools"][0]["parameters"]["properties"]["path"]["type"]
