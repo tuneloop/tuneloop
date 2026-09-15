@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::{DefaultBodyLimit, FromRef, OriginalUri, State};
+use axum::extract::{DefaultBodyLimit, FromRef, OriginalUri, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
@@ -15,14 +15,13 @@ use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::pin::{PinKey, PinTable};
 use tuneloop_core::routing::{
-    Basis, Classification, Incumbent, ModelFacts, PinLookup, Probe, Route, RouteReason,
-    Routing,
+    Basis, Classification, Incumbent, ModelFacts, PinLookup, Probe, Route, RouteReason, Routing,
 };
 use tuneloop_core::turn::Turn;
 use tuneloop_core::{peek, Registry, Resolved};
 
 use crate::auth::{ApiKey, KeySet, GATEWAY_KEY_HEADER};
-use crate::capture::{Capture, CaptureBody, Captured, InFlight, Timings};
+use crate::capture::{now_ms, Capture, CaptureBody, Captured, InFlight, Timings};
 use crate::client::TransportClient;
 use crate::error::{bad_request, forbidden, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
@@ -77,6 +76,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/responses", post(responses))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
+        .route("/v1/route", get(route))
         .fallback(catch_all)
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
         // that routinely, so this would fail on roughly request one.
@@ -126,6 +126,107 @@ async fn models(State(state): State<AppState>, _key: ApiKey) -> Response {
         "data": entries,
         "object": "list",
         "has_more": false,
+    }))
+    .into_response()
+}
+
+/// What the statusline asks about: one lineage, named by the caller.
+#[derive(serde::Deserialize)]
+struct RouteQuery {
+    session_id: String,
+}
+
+/// `GET /v1/route?session_id=…` — what this lineage is running on.
+///
+/// A read path over state that already exists, not a new fact: the pin is
+/// written by the capture task after a dispatch that succeeded, and this is the
+/// only way the machine running the harness can reach it. Redis and Postgres
+/// are headless inside the cluster, so HTTP to the gateway is the whole of the
+/// path.
+///
+/// **It answers "what the next call inherits", not "what just served."** The
+/// capture task writes the pin after the response, so there is a window in
+/// which this returns the previous decision. That is a lag of one turn, and it
+/// is why the rendered line is captioned as a standing state rather than as a
+/// receipt.
+///
+/// One key, no scan. [`PinTable`] offers only `read` and `write`, and this adds
+/// nothing: the gateway is single-tenant with a shared key set, so any valid key
+/// could otherwise enumerate what everyone on the team is running. "You can
+/// check a session you are in" and "you can list the team's sessions" are
+/// different capabilities, and only the first is wanted here.
+async fn route(
+    State(state): State<AppState>,
+    Query(params): Query<RouteQuery>,
+    _key: ApiKey,
+) -> Response {
+    if params.session_id.is_empty() {
+        // `Lineage::read` would fold this into the anonymous lineage — the one
+        // bucket every client that states no identity shares — and answering
+        // from it would show a developer a decision some smoke test took.
+        return bad_request("`session_id` must name a session");
+    }
+
+    // Main thread only, which is what `agent_id: None` says. Every harness
+    // leaves it unset on the developer's own thread, so v1 needs no parameter;
+    // an optional `agent_id` later is additive and needs no new capability.
+    let lineage = tuneloop_core::lineage::Lineage {
+        session_id: Some(params.session_id),
+        agent_id: None,
+    };
+    let key = PinKey::new(CacheScope::SELF_HOSTED, &lineage);
+
+    let pin = match state.pins.read(&key, now_ms()).await {
+        Ok(Some(pin)) => pin,
+        // A miss is an answer. The pin expiring *means* the next request
+        // decides afresh, so naming the last model we happened to remember
+        // would be the one dishonest thing this endpoint could do.
+        Ok(None) => return route_state("no_decision"),
+        Err(error) => {
+            // Distinct from a miss for the reason `PinTable::read` gives: "we
+            // don't know" and "there is nothing" are different lines.
+            tracing::warn!(%error, "pin table unavailable on read; reporting no answer");
+            return route_state("unavailable");
+        }
+    };
+
+    // Derived here, never stored. A tier is a config fact, and a pin outliving
+    // a config edit would name a tier that no longer means what it did.
+    //
+    // `rank` and `of` travel together because rank is *config order, not
+    // price* — so the caller colours by position against the ladder it is
+    // actually on, rather than by a `t1`/`t3` string whose meaning it would
+    // have to know. A gateway configured with four tiers must not have its most
+    // expensive one painted as cheap.
+    let tier = state.routing.as_ref().and_then(|routing| {
+        let tier = routing.tier_of(&pin.model)?;
+        Some(serde_json::json!({
+            "id": tier.id,
+            "rank": routing.rank(&tier.id)?,
+            "of": routing.tiers.len(),
+        }))
+    });
+
+    axum::Json(serde_json::json!({
+        "model": pin.model,
+        "task_type": pin.task_type,
+        // `null` rather than absent: a model in no tier is the honest answer
+        // (`tier_of` says so), and the renderer must show a line with no tier
+        // rather than invent a rank for it.
+        "tier": tier,
+        "state": "pinned",
+    }))
+    .into_response()
+}
+
+/// The shapes with nothing to report. Every field the pinned case carries is
+/// present and null, so a reader never has to tell "absent" from "unset".
+fn route_state(state: &str) -> Response {
+    axum::Json(serde_json::json!({
+        "model": serde_json::Value::Null,
+        "task_type": serde_json::Value::Null,
+        "tier": serde_json::Value::Null,
+        "state": state,
     }))
     .into_response()
 }
@@ -206,8 +307,9 @@ async fn count_tokens(
     let route = match state.routing.as_deref() {
         Some(routing) if routing.routes(&model) => {
             let pin = read_pin(&*state.pins, &mut in_flight).await;
-            let models =
-                |gateway_model: &str| model_facts(&state.registry, Wire::AnthropicMessages, gateway_model);
+            let models = |gateway_model: &str| {
+                model_facts(&state.registry, Wire::AnthropicMessages, gateway_model)
+            };
             Some(routing.resolve(Basis::Inherited(pin), &models))
         }
         _ => None,
@@ -322,6 +424,9 @@ async fn bedrock_count_tokens(
         body,
     };
 
+    // Read before `in_flight` is moved into the capture record below.
+    let served = ServedBy::of(&in_flight);
+
     match forward::forward(&state.client, outbound, &mut timings).await {
         Ok(relayed) => match relayed {
             Relay::Failed {
@@ -350,7 +455,7 @@ async fn bedrock_count_tokens(
                         client_aborted: false,
                     });
                 }
-                build_response(status, &headers, axum::body::Body::from(body))
+                build_response(status, &headers, axum::body::Body::from(body), &served)
             }
             Relay::Stream {
                 status,
@@ -427,7 +532,12 @@ async fn bedrock_count_tokens(
                     });
                 }
 
-                build_response(status, &headers, axum::body::Body::from(normalized))
+                build_response(
+                    status,
+                    &headers,
+                    axum::body::Body::from(normalized),
+                    &served,
+                )
             }
         },
         Err(error) => {
@@ -774,7 +884,16 @@ async fn route_auto(
     let now_ms = in_flight.received_at_ms;
     let (classified, (pin, incumbent)) = tokio::join!(
         classify_turn(classifier, wire, header, parsed.as_ref()),
-        incumbent_of(pins, prefixes, registry, protocol, &lineage, now_ms, parsed.as_ref(), wire),
+        incumbent_of(
+            pins,
+            prefixes,
+            registry,
+            protocol,
+            &lineage,
+            now_ms,
+            parsed.as_ref(),
+            wire
+        ),
     );
 
     // Recorded from the request path's own read, not the writer's later one:
@@ -1165,6 +1284,11 @@ async fn relay(
         body,
     };
 
+    // The decision is settled by here — `record_route` and the classifier both
+    // ran upstream of this — and `in_flight` is moved into the capture record
+    // on the streaming path, so this is read while it is still ours.
+    let served = ServedBy::of(&in_flight);
+
     let relayed = match forward::forward(&state.client, outbound, &mut timings).await {
         Ok(relayed) => relayed,
         Err(error) => {
@@ -1239,7 +1363,7 @@ async fn relay(
                     client_aborted: false,
                 });
             }
-            build_response(status, &headers, axum::body::Body::from(body))
+            build_response(status, &headers, axum::body::Body::from(body), &served)
         }
         Relay::Stream {
             status,
@@ -1324,7 +1448,7 @@ async fn relay(
                     None => axum::body::Body::new(body),
                 }
             };
-            build_response(status, &headers, out)
+            build_response(status, &headers, out, &served)
         }
     }
 }
@@ -1450,10 +1574,77 @@ fn request_id(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-fn build_response(status: StatusCode, upstream: &HeaderMap, body: axum::body::Body) -> Response {
+/// The gateway model id that served a request, on the response itself.
+pub const ROUTE_MODEL_HEADER: &str = "x-tuneloop-route-model";
+/// What the request-path classifier called the ask, on the response itself.
+pub const TASK_TYPE_HEADER: &str = "x-tuneloop-task-type";
+
+/// What served this request, for the two headers above.
+///
+/// Every client that is not Claude Code sees response headers, and a header is
+/// the freshest possible signal: it describes the request it is attached to,
+/// with none of `GET /v1/route`'s one-turn lag and no round trip. Claude Code's
+/// statusline never sees one, which is why the endpoint exists at all — this is
+/// the thing Codex, opencode and a shell script should read instead.
+///
+/// Both fields come from the same two facts the pin stores, so the header and
+/// the endpoint are two readings of one decision rather than two decisions.
+/// They are produced by different halves of the request/capture split, which is
+/// what makes an agreement test between them a real check.
+struct ServedBy {
+    /// The routed model where one was chosen, and the client's own name
+    /// otherwise — never `tuneloop-auto`, which is what was *asked for*.
+    model: String,
+    /// `None` on named traffic, on a continuation, and on any turn whose
+    /// classifier did not answer. Absent rather than guessed.
+    task_type: Option<String>,
+}
+
+impl ServedBy {
+    /// Read before `in_flight` is moved into the capture record, which is the
+    /// only ordering constraint here.
+    fn of(in_flight: &InFlight) -> Self {
+        Self {
+            model: in_flight.gateway_model(),
+            task_type: in_flight
+                .classified
+                .as_ref()
+                .and_then(|outcome| outcome.task_type)
+                .map(|task_type| task_type.as_str().to_string()),
+        }
+    }
+
+    /// A value that will not go into a header is dropped rather than escaped.
+    /// Gateway model ids and the classifier's enum are both ASCII, so this is a
+    /// guard against a future id rather than a case anything reaches today —
+    /// and a response that loses a display header is better than one that
+    /// fails to send.
+    fn apply(&self, headers: &mut HeaderMap) {
+        let mut set = |name: &'static str, value: &str| {
+            if let Ok(value) = http::HeaderValue::from_str(value) {
+                headers.insert(name, value);
+            }
+        };
+        set(ROUTE_MODEL_HEADER, &self.model);
+        if let Some(task_type) = &self.task_type {
+            set(TASK_TYPE_HEADER, task_type);
+        }
+    }
+}
+
+fn build_response(
+    status: StatusCode,
+    upstream: &HeaderMap,
+    body: axum::body::Body,
+    served: &ServedBy,
+) -> Response {
     let mut response = Response::new(body);
     *response.status_mut() = status;
+    // `downstream_headers` is a filter over the *upstream's* headers and
+    // replaces the map wholesale, so ours are added after it here rather than
+    // at each of the four call sites — where the next one added would forget.
     *response.headers_mut() = downstream_headers(upstream);
+    served.apply(response.headers_mut());
     response
 }
 
@@ -2090,5 +2281,352 @@ providers:
         let plan = credential_plan(&resolved, true, &HeaderMap::new())
             .expect("attaching nothing is the right answer here");
         assert!(matches!(plan, CredentialPlan::Provider(Credential::None)));
+    }
+
+    // --- `GET /v1/route`, the statusline's read path -----------------------
+    //
+    // These go through `router()` rather than calling the handler, because the
+    // property §7 says must not regress -- that the endpoint refuses a caller
+    // with no credential -- lives in the handler's *signature*. A test that
+    // hands a constructed `ApiKey` to the function cannot fail when someone
+    // deletes the argument.
+
+    const TEST_KEY: &str = "tl_sk_statusline";
+
+    fn statusline_app(pins: Arc<dyn PinTable>, routing: Option<Routing>) -> Router {
+        router(AppState {
+            registry: Arc::new(branch_registry()),
+            routing: routing.map(Arc::new),
+            pins,
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            classifier: None,
+            client: crate::client::build(),
+            keys: KeySet::from_raw_keys([TEST_KEY]),
+            capture: None,
+        })
+    }
+
+    /// A GET with the gateway key in its own header — `CONNECT.md`'s form.
+    async fn get_route(app: Router, query: &str) -> (StatusCode, serde_json::Value) {
+        get_route_with(app, query, &[(GATEWAY_KEY_HEADER, TEST_KEY)]).await
+    }
+
+    async fn get_route_with(
+        app: Router,
+        query: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+
+        let mut request = http::Request::builder().uri(format!("/v1/route?{query}"));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = app
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .expect("the router answers");
+
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("a body")
+            .to_bytes();
+        // A body that is not JSON is a failure worth seeing in full, since the
+        // script's `jq` would render it as a blank line rather than an error.
+        let json = serde_json::from_slice(&body).unwrap_or_else(|error| {
+            panic!("{error}: {}", String::from_utf8_lossy(&body));
+        });
+        (status, json)
+    }
+
+    /// The drift test, and the reason this one writes its pin the long way
+    /// round: the pin is written through `InFlight`'s own lineage — exactly
+    /// what the proxy path does — and read back through the endpoint's
+    /// `?session_id=`. A change to either the tenant constant or the lineage
+    /// key spelling breaks this and nothing else in the suite.
+    #[tokio::test]
+    async fn a_pinned_session_names_what_the_next_call_inherits() {
+        let (pins, _) = held_on_haiku().await;
+        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+
+        let (status, body) = get_route(app, "session_id=sess-a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["state"], "pinned");
+        assert_eq!(body["model"], "claude-haiku-4-5");
+        // `held_on_haiku` pins the cheap tier, so rank is the bottom of the
+        // ladder and `of` is what the colour is computed against.
+        assert_eq!(body["tier"]["id"], "t1");
+        assert_eq!(body["tier"]["rank"], 0);
+        assert_eq!(body["tier"]["of"], 2);
+    }
+
+    /// `task_type` is the half that never crosses the wire (§3.2), so the
+    /// endpoint is the only thing that can carry it. Worth its own assertion
+    /// rather than riding on the model's.
+    #[tokio::test]
+    async fn the_task_type_survives_the_colon_it_contains() {
+        let pins = tuneloop_core::pin::LocalPins::new();
+        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &session_header("sess-b"));
+        pins.write(
+            &PinKey::new(CacheScope::SELF_HOSTED, &flight.lineage),
+            &tuneloop_core::pin::Pin {
+                model: "claude-opus-5".to_string(),
+                task_type: Some("coding:plan".to_string()),
+            },
+            5 * 60 * 1000,
+            flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+
+        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+        let (_, body) = get_route(app, "session_id=sess-b").await;
+        assert_eq!(body["model"], "claude-opus-5");
+        assert_eq!(body["task_type"], "coding:plan");
+    }
+
+    /// A miss is not a failure: the pin expiring *means* the next request
+    /// decides afresh (§3.4). What must not happen is a stale model presented
+    /// as current, so `model` is absent rather than left over.
+    #[tokio::test]
+    async fn a_lineage_holding_no_decision_says_so_rather_than_naming_a_model() {
+        let app = statusline_app(
+            Arc::new(tuneloop_core::pin::LocalPins::new()),
+            Some(branch_tiers()),
+        );
+
+        let (status, body) = get_route(app, "session_id=sess-unknown").await;
+        assert_eq!(status, StatusCode::OK, "a miss is an answer, not an error");
+        assert_eq!(body["state"], "no_decision");
+        assert!(body["model"].is_null(), "{body}");
+        assert!(body["tier"].is_null());
+    }
+
+    /// The distinction `pin.rs:122-128` exists for, carried through to the
+    /// renderer: "we don't know" and "there is nothing" are different lines.
+    #[tokio::test]
+    async fn a_table_that_does_not_answer_is_not_a_miss() {
+        struct Broken;
+        #[async_trait::async_trait]
+        impl PinTable for Broken {
+            async fn read(
+                &self,
+                _: &PinKey,
+                _: u64,
+            ) -> Result<Option<tuneloop_core::pin::Pin>, tuneloop_core::cache::TableError>
+            {
+                Err(tuneloop_core::cache::TableError("no route to host".into()))
+            }
+            async fn write(
+                &self,
+                _: &PinKey,
+                _: &tuneloop_core::pin::Pin,
+                _: u64,
+                _: u64,
+            ) -> Result<(), tuneloop_core::cache::TableError> {
+                unreachable!("the endpoint never writes")
+            }
+        }
+
+        let app = statusline_app(Arc::new(Broken), Some(branch_tiers()));
+        let (status, body) = get_route(app, "session_id=sess-a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["state"], "unavailable",
+            "a Redis blip must be distinguishable from a lineage that has \
+             genuinely decided nothing"
+        );
+    }
+
+    /// §3.3: `tier_of` returning `None` is the honest answer for a model no
+    /// tier holds, and must render as a line with no tier rather than an
+    /// invented rank — which is also what a gateway with no `routing:` section
+    /// returns for every model.
+    #[tokio::test]
+    async fn a_model_in_no_tier_carries_no_tier_rather_than_a_fabricated_rank() {
+        for routing in [Some(branch_tiers()), None] {
+            let pins = tuneloop_core::pin::LocalPins::new();
+            let flight =
+                InFlight::begin("tl_ab", "POST", "/v1/messages", &session_header("sess-c"));
+            pins.write(
+                &PinKey::new(CacheScope::SELF_HOSTED, &flight.lineage),
+                &tuneloop_core::pin::Pin {
+                    model: "gpt-6-astra".to_string(),
+                    task_type: Some("coding:implement".to_string()),
+                },
+                5 * 60 * 1000,
+                flight.received_at_ms,
+            )
+            .await
+            .unwrap();
+
+            let app = statusline_app(Arc::new(pins), routing);
+            let (_, body) = get_route(app, "session_id=sess-c").await;
+            assert_eq!(body["state"], "pinned");
+            assert_eq!(body["model"], "gpt-6-astra");
+            assert!(
+                body["tier"].is_null(),
+                "a model in no tier has no rank to colour by: {body}"
+            );
+        }
+    }
+
+    /// The one property that must not regress. The endpoint reads state the
+    /// proxy path otherwise never exposes, so an unauthenticated caller
+    /// reaching it is a different class of bug from a wrong line.
+    #[tokio::test]
+    async fn the_endpoint_refuses_a_caller_with_no_credential() {
+        let (pins, _) = held_on_haiku().await;
+        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+
+        let (status, _) = get_route_with(app, "session_id=sess-a", &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_endpoint_refuses_a_key_it_does_not_know() {
+        let (pins, _) = held_on_haiku().await;
+        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+
+        let (status, _) = get_route_with(
+            app,
+            "session_id=sess-a",
+            &[(GATEWAY_KEY_HEADER, "tl_sk_nope")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// All three presentation forms, because the script replays whatever
+    /// `ANTHROPIC_CUSTOM_HEADERS` holds and `.claude.env.example` uses the
+    /// `Authorization` form (§3.6).
+    #[tokio::test]
+    async fn the_endpoint_accepts_every_form_the_gateway_key_arrives_in() {
+        for (name, value) in [
+            (GATEWAY_KEY_HEADER, TEST_KEY.to_string()),
+            ("x-api-key", TEST_KEY.to_string()),
+            ("authorization", format!("Bearer {TEST_KEY}")),
+        ] {
+            let (pins, _) = held_on_haiku().await;
+            let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+            let (status, body) = get_route_with(app, "session_id=sess-a", &[(name, &value)]).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(body["model"], "claude-haiku-4-5", "{name}");
+        }
+    }
+
+    /// `CONNECT.md:25`'s two-header form, which the script passes through
+    /// verbatim. `x-tuneloop-repo` is not a header this route knows, and it
+    /// must ride along ignored rather than refuse the request.
+    #[tokio::test]
+    async fn a_header_this_route_does_not_know_rides_along_ignored() {
+        let (pins, _) = held_on_haiku().await;
+        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+
+        let (status, _) = get_route_with(
+            app,
+            "session_id=sess-a",
+            &[
+                (GATEWAY_KEY_HEADER, TEST_KEY),
+                ("x-tuneloop-repo", "router"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// An empty `session_id` is not a session. `Lineage::read` would fold it
+    /// into the anonymous lineage — the one shared bucket every client with no
+    /// headers writes to — and answering from it would show one developer a
+    /// decision taken by a smoke test.
+    #[tokio::test]
+    async fn a_blank_session_id_is_refused_rather_than_read_as_the_anonymous_lineage() {
+        let (pins, _) = held_on_haiku().await;
+        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+
+        let (status, _) = get_route(app, "session_id=").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    fn session_header(session: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", session.parse().unwrap());
+        headers
+    }
+
+    // --- the response headers, for every client that is not Claude Code -----
+
+    /// The point of the header: a routed response says what *served*, where
+    /// the body and the transcript say what was asked for. Pinning this to
+    /// `gateway_model()` rather than `model_requested` is the whole feature —
+    /// the latter is `tuneloop-auto` on every routed request.
+    #[tokio::test]
+    async fn a_routed_response_names_the_model_that_served_not_the_one_asked_for() {
+        let mut flight =
+            InFlight::begin("tl_ab", "POST", "/v1/messages", &session_header("sess-a"));
+        flight.model_requested = Some("tuneloop-auto".to_string());
+        flight.record_route(Some(Route {
+            tier: "t3".to_string(),
+            model: "claude-opus-5".to_string(),
+            predicted: Some("claude-opus-5".to_string()),
+            reason: RouteReason::DefaultTier,
+        }));
+
+        let response = build_response(
+            StatusCode::OK,
+            &HeaderMap::new(),
+            axum::body::Body::empty(),
+            &ServedBy::of(&flight),
+        );
+        assert_eq!(
+            response.headers().get(ROUTE_MODEL_HEADER).unwrap(),
+            "claude-opus-5"
+        );
+    }
+
+    /// `downstream_headers` replaces the map wholesale. If ours were added at a
+    /// call site rather than inside `build_response`, this is what would catch
+    /// it — the upstream's own headers must survive alongside, not instead.
+    #[tokio::test]
+    async fn the_route_header_survives_the_downstream_filter() {
+        let mut upstream = HeaderMap::new();
+        upstream.insert("content-type", "application/json".parse().unwrap());
+
+        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        let response = build_response(
+            StatusCode::OK,
+            &upstream,
+            axum::body::Body::empty(),
+            &ServedBy::of(&flight),
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .map(|v| v.to_str().unwrap()),
+            Some("application/json"),
+            "the upstream's headers must survive alongside ours"
+        );
+        assert!(response.headers().contains_key(ROUTE_MODEL_HEADER));
+    }
+
+    /// Absent rather than empty. A client reading `x-tuneloop-task-type: ""`
+    /// would have to know that the empty string means "never classified",
+    /// which is exactly the kind of thing `Pin`'s own encoding refuses to do.
+    #[tokio::test]
+    async fn a_turn_nothing_classified_sends_no_task_type_header() {
+        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        assert!(ServedBy::of(&flight).task_type.is_none());
+
+        let response = build_response(
+            StatusCode::OK,
+            &HeaderMap::new(),
+            axum::body::Body::empty(),
+            &ServedBy::of(&flight),
+        );
+        assert!(!response.headers().contains_key(TASK_TYPE_HEADER));
     }
 }
