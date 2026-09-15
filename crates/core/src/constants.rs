@@ -24,3 +24,19 @@ pub const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
 /// How long a verified gateway key stays trusted in memory before re-checking.
 pub const DEFAULT_KEY_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// How long a tier option stays avoided after it failed in a way worth avoiding.
+///
+/// Milliseconds rather than a `Duration` because it is configured, serialised
+/// and compared against `observed_at_ms` — the same units the pin TTL and the
+/// warmth table already speak.
+///
+/// Sixty seconds is a judgement rather than a measurement, and the two failures
+/// we have measured bracket it: auto-routing.md §13's Bedrock 503s came in a
+/// 33-minute burst, so a cooldown this short re-probes many times inside one
+/// incident; Anthropic's own `anthropic-ratelimit-*` reset lands within the
+/// same second as the request, so a longer one would keep avoiding a model that
+/// recovered immediately. Re-probing is the cheaper mistake — it costs one
+/// request's round trip, where over-avoiding costs a prompt-cache rebuild on
+/// every request until it lapses.
+pub const DEFAULT_HEALTH_COOLDOWN_MS: u64 = 60_000;

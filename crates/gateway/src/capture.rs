@@ -24,6 +24,7 @@ use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tuneloop_core::cache::PrefixTable;
 use tuneloop_core::config::Wire;
+use tuneloop_core::health::{worth_avoiding, Health, LocalHealth};
 use tuneloop_core::lineage::Lineage;
 use tuneloop_core::openai;
 use tuneloop_core::pin::PinTable;
@@ -431,6 +432,8 @@ pub fn start(
     spool_dir: impl Into<std::path::PathBuf>,
     prefix_table: Arc<dyn PrefixTable>,
     pin_table: Arc<dyn PinTable>,
+    health: Arc<LocalHealth>,
+    cooldown_ms: u64,
 ) -> std::io::Result<(Capture, tokio::task::JoinHandle<()>)> {
     let spool = Spool::open(spool_dir)?;
     let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_DEPTH);
@@ -438,7 +441,7 @@ pub fn start(
         tx,
         dropped: Arc::new(AtomicU64::new(0)),
     };
-    let task = tokio::spawn(run(spool, rx, prefix_table, pin_table));
+    let task = tokio::spawn(run(spool, rx, prefix_table, pin_table, health, cooldown_ms));
     Ok((capture, task))
 }
 
@@ -467,6 +470,8 @@ async fn run(
     mut rx: Receiver<Captured>,
     prefix_table: Arc<dyn PrefixTable>,
     pin_table: Arc<dyn PinTable>,
+    health: Arc<LocalHealth>,
+    cooldown_ms: u64,
 ) {
     tracing::info!(dir = %spool.dir().display(), "capture spool open");
     // The routing decision, in shadow. It lives here rather than on the
@@ -475,6 +480,12 @@ async fn run(
     let shadow = crate::shadow::RoutingShadow::new(prefix_table, pin_table);
     while let Some(captured) = rx.recv().await {
         let mut record = build_record(&captured);
+        mark_health(
+            record.route_model.as_deref(),
+            record.status,
+            &health,
+            cooldown_ms,
+        );
         let decision = shadow.decide(&captured, &record.usage).await;
         record.turn_kind = decision.turn_kind;
         record.harness_prompt_kind = decision.harness_prompt_kind;
@@ -491,6 +502,39 @@ async fn run(
             tracing::error!(id = %record.id, %error, "failed to append to the spool");
         }
     }
+}
+
+/// Note a routed request that failed in a way a sibling option could have
+/// answered, so the next decision avoids this one.
+///
+/// Here rather than on the request path for the same reason the pin write is:
+/// this runs after the client has its answer, so an observation costs a live
+/// request nothing. And it reads the **finished record** rather than the
+/// in-flight state, which is what makes it a single rule — a refusal before
+/// dispatch (R7) and an upstream 429 arrive at this line in exactly the same
+/// shape, and both are equally worth avoiding.
+///
+/// Scoped to routed traffic by `route_model`. A named request that 429s says
+/// nothing this gateway may act on: the client asked for that model by name and
+/// the verbatim guarantee means there is no sibling to move it to, so marking
+/// would only make a *routed* request avoid a model on someone else's evidence.
+fn mark_health(
+    route_model: Option<&str>,
+    status: u16,
+    health: &LocalHealth,
+    cooldown_ms: u64,
+) -> bool {
+    let Some(model) = route_model.filter(|_| worth_avoiding(status)) else {
+        return false;
+    };
+    tracing::info!(
+        %model,
+        status,
+        cooldown_ms,
+        "marking a tier option down; later requests will route around it"
+    );
+    health.mark_down(model, now_ms(), cooldown_ms);
+    true
 }
 
 /// Price a finished exchange, and read whatever rate-limit state came back.
@@ -944,6 +988,38 @@ mod tests {
     /// A synthetic timeline, so the arithmetic is tested rather than the clock.
     fn at(t0: Instant, ms: u64) -> Instant {
         t0 + Duration::from_millis(ms)
+    }
+
+    /// The writer's half of the memo: what makes a routed request's failure
+    /// change where the *next* one goes.
+    #[test]
+    fn a_routed_failure_a_sibling_could_answer_marks_the_model_down() {
+        let health = LocalHealth::new();
+        assert!(mark_health(Some("claude-opus-5"), 429, &health, 60_000));
+        assert!(health.is_down("claude-opus-5", now_ms()));
+    }
+
+    #[test]
+    fn a_routed_failure_the_sibling_would_repeat_marks_nothing() {
+        // A 400 fails identically on the sibling, having paid a prompt-cache
+        // rebuild first, and a 403 is an operator error that routing around
+        // would hide. §3.6.
+        let health = LocalHealth::new();
+        for status in [200, 400, 403, 500] {
+            assert!(!mark_health(Some("claude-opus-5"), status, &health, 60_000));
+        }
+        assert!(!health.is_down("claude-opus-5", now_ms()));
+    }
+
+    /// The verbatim guarantee reaches this far. A client that named a model has
+    /// no sibling to be moved to, so its 429 is not evidence this gateway may
+    /// act on -- acting on it would make *routed* traffic avoid a model on
+    /// someone else's behalf.
+    #[test]
+    fn a_named_request_failing_marks_nothing() {
+        let health = LocalHealth::new();
+        assert!(!mark_health(None, 429, &health, 60_000));
+        assert!(health.down(now_ms()).is_empty());
     }
 
     #[test]

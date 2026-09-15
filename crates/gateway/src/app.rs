@@ -14,6 +14,7 @@ use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable};
 use tuneloop_core::capability::{Capabilities, Demands};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
+use tuneloop_core::health::{Health, LocalHealth};
 use tuneloop_core::pin::{PinKey, PinTable};
 use tuneloop_core::routing::{
     Basis, Classification, Incumbent, ModelFacts, Models, PinLookup, Probe, Route, RouteReason,
@@ -60,6 +61,14 @@ pub struct AppState {
     pub keys: KeySet,
     /// The recorder. `None` disables capture entirely.
     pub capture: Option<Capture>,
+    /// Which tier options are believed unable to serve right now.
+    ///
+    /// In-process rather than shared, unlike the two tables above, and
+    /// `tier-fallback.md` §3.12 is why: a pin is per-lineage and must survive a
+    /// pod moving, while this is a handful of model ids that every pod would
+    /// converge on within one request. Keeping it local is what keeps the
+    /// inheriting path free of a third round trip.
+    pub health: Arc<LocalHealth>,
 }
 
 impl FromRef<AppState> for KeySet {
@@ -309,10 +318,11 @@ async fn count_tokens(
     let route = match state.routing.as_deref() {
         Some(routing) if routing.routes(&model) => {
             let pin = read_pin(&*state.pins, &mut in_flight).await;
-            let models = RegistryModels {
-                registry: &state.registry,
-                protocol: Wire::AnthropicMessages,
-            };
+            let models = RegistryModels::new(
+                &state.registry,
+                Wire::AnthropicMessages,
+                state.health.as_ref(),
+            );
             Some(routing.resolve(Basis::Inherited(pin), &models, &Demands::default()))
         }
         _ => None,
@@ -725,6 +735,7 @@ async fn proxy(
                 &state.registry,
                 &*state.pins,
                 &*state.prefixes,
+                state.health.as_ref(),
                 state.classifier.as_deref(),
                 &mut in_flight,
                 &mut timings,
@@ -762,10 +773,7 @@ async fn proxy(
                 // underneath it, so there is nothing here a label would change.
                 // `Incumbent::None` is the literal truth -- the thing it was
                 // running on is exactly what stopped resolving.
-                let models = RegistryModels {
-                    registry: &state.registry,
-                    protocol,
-                };
+                let models = RegistryModels::new(&state.registry, protocol, state.health.as_ref());
                 *held = Route {
                     reason: RouteReason::TargetUnresolvable,
                     ..routing.resolve(
@@ -852,6 +860,7 @@ async fn route_auto(
     registry: &Registry,
     pins: &dyn PinTable,
     prefixes: &dyn PrefixTable,
+    health: &dyn Health,
     classifier: Option<&crate::classifier::Classifier>,
     in_flight: &mut InFlight,
     timings: &mut Timings,
@@ -882,7 +891,7 @@ async fn route_auto(
 
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
-    let models = RegistryModels { registry, protocol };
+    let models = RegistryModels::new(registry, protocol, health);
 
     if turn.inherits() {
         let pin = read_pin(pins, in_flight).await;
@@ -1022,11 +1031,33 @@ fn reshape(registry: &Registry, gateway_model: &str, body: Bytes) -> Bytes {
 struct RegistryModels<'a> {
     registry: &'a Registry,
     protocol: Wire,
+    /// The memo, and the instant to read it as of.
+    ///
+    /// One timestamp taken per request rather than a clock read per option, so
+    /// that a tier cannot answer inconsistently about itself: with a cooldown
+    /// expiring mid-walk, the head could read down and a later option read up
+    /// against a later `now`, and the decision would depend on which order the
+    /// options happened to be visited in.
+    health: &'a dyn Health,
+    now_ms: u64,
+}
+
+impl<'a> RegistryModels<'a> {
+    fn new(registry: &'a Registry, protocol: Wire, health: &'a dyn Health) -> Self {
+        Self {
+            registry,
+            protocol,
+            health,
+            now_ms: crate::capture::now_ms(),
+        }
+    }
 }
 
 impl Models for RegistryModels<'_> {
     fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
-        model_facts(self.registry, self.protocol, gateway_model)
+        let mut facts = model_facts(self.registry, self.protocol, gateway_model)?;
+        facts.down = self.health.is_down(gateway_model, self.now_ms);
+        Some(facts)
     }
 
     fn capabilities(&self, gateway_model: &str) -> Capabilities {
@@ -1048,6 +1079,10 @@ fn model_facts(registry: &Registry, protocol: Wire, gateway_model: &str) -> Opti
             &resolved.upstream_model,
         ),
         unavailable: resolved.missing_credential_env.is_some(),
+        // Filled in by `RegistryModels`, which is the only thing that holds a
+        // memo to ask. Left false here so that the registry's answer stays a
+        // statement about configuration alone.
+        down: false,
     })
 }
 
@@ -2062,6 +2097,7 @@ mod tests {
                 client: crate::client::build(),
                 keys: KeySet::from_raw_keys([TEST_KEY]),
                 capture: Some(capture),
+                health: Arc::new(LocalHealth::new()),
             },
             rx,
         )
@@ -2271,6 +2307,7 @@ mod tests {
             horizon_calls: 3,
             output_tokens_per_call: 350,
             switch_threshold_usd: 0.0,
+            health_cooldown_ms: 60_000,
             tiers: vec![tier("t1", "claude-haiku-4-5"), tier("t3", "claude-opus-5")],
             // No rules, which is what makes these tests about §5's table rather
             // than about §2's: every decision lands on `default_tier`, so the
@@ -2346,6 +2383,7 @@ providers:
             &branch_registry(),
             &pins,
             &prefixes,
+            &tuneloop_core::health::AlwaysUp,
             classifier,
             &mut flight,
             &mut timings,
@@ -2691,6 +2729,7 @@ providers:
             client: crate::client::build(),
             keys: KeySet::from_raw_keys([TEST_KEY]),
             capture: None,
+            health: Arc::new(LocalHealth::new()),
         })
     }
 

@@ -7,6 +7,7 @@ pub mod classify;
 pub mod config;
 pub mod constants;
 pub mod eventstream;
+pub mod health;
 pub mod keys;
 pub mod lineage;
 pub mod openai;

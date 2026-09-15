@@ -110,6 +110,18 @@ pub struct Routing {
     /// damp churn once there is a churn rate to look at.
     #[serde(default)]
     pub switch_threshold_usd: f64,
+    /// How long an option stays avoided once something marked it down, in
+    /// milliseconds.
+    ///
+    /// A static configured value rather than one derived from the upstream's
+    /// own rate-limit headers, and that is a decision rather than laziness:
+    /// only one provider sends `anthropic-ratelimit-*` at all, and the incident
+    /// this whole feature is built for — auto-routing.md §13's fourteen Bedrock
+    /// 503s — carries no such header. A mechanism that works for one provider
+    /// and silently does nothing for the rest is worse than a number an
+    /// operator can read.
+    #[serde(default = "default_health_cooldown_ms")]
+    pub health_cooldown_ms: u64,
     /// Ordered, cheapest first. The order *is* the rank: `rules` name a tier by
     /// id, and escalation is a comparison of positions in this list.
     pub tiers: Vec<Tier>,
@@ -146,6 +158,10 @@ fn default_horizon_calls() -> u32 {
 /// refreshed from capture the same way the horizon is.
 fn default_output_tokens_per_call() -> u64 {
     350
+}
+
+fn default_health_cooldown_ms() -> u64 {
+    crate::constants::DEFAULT_HEALTH_COOLDOWN_MS
 }
 
 /// One rung of the ladder.
@@ -386,9 +402,48 @@ pub enum RouteReason {
     /// *safe* tier rather than the cheap one, and a request we know the cheap
     /// tier refuses is exactly what it is for.
     TierIncapable,
+    /// An option in the chosen tier could not be served, and a later option in
+    /// the same tier served instead.
+    ///
+    /// §3.1 is the whole reason this variant exists. auto-routing.md §8 holds
+    /// that a routing decision failing silently is worse than one failing
+    /// loudly, because the symptom is a bill rather than an error — and a
+    /// fallback is by construction a silent substitution. So it is never silent
+    /// in the data: this reason says an option was stepped over, and
+    /// `predicted_model` beside it names which one.
+    ///
+    /// **Says nothing about *why* the option could not be served.** A cooldown
+    /// after a 429, a missing credential, an id no provider resolves: all three
+    /// land here, because from the row's point of view they are the same event
+    /// — the tier answered with something other than its first choice. What
+    /// separates them is `error_kind` on the attempt that failed, which is a
+    /// row of its own once R7 records refusals.
+    ///
+    /// It replaces only the reasons that say *which tier*
+    /// ([`RouteReason::yields_to_fallback`]), never the ones that say what went
+    /// wrong with the router.
+    FellBackInTier,
 }
 
 impl RouteReason {
+    /// Whether a within-tier fallback may take this reason's place on the row.
+    ///
+    /// The column holds one value and a fallback is not always the scarcer
+    /// fact. `rule_matched` yields because the tier is recorded beside it and
+    /// the rule that chose it is in the config, so nothing is lost that cannot
+    /// be recovered. `pin_unavailable` does not yield, because "Redis was down"
+    /// is answerable nowhere else — and a fallback is still legible there from
+    /// `predicted_model`, which those reasons otherwise never set.
+    fn yields_to_fallback(self) -> bool {
+        matches!(
+            self,
+            RouteReason::DefaultTier
+                | RouteReason::RuleMatched
+                | RouteReason::NoRule
+                | RouteReason::Inherited
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             RouteReason::DefaultTier => "default_tier",
@@ -404,12 +459,13 @@ impl RouteReason {
             RouteReason::WarmthUnavailable => "warmth_unavailable",
             RouteReason::TargetUnavailable => "target_unavailable",
             RouteReason::TierIncapable => "tier_incapable",
+            RouteReason::FellBackInTier => "fell_back_in_tier",
         }
     }
 
     /// Every reason, so that "are they all distinct" is a test rather than a
     /// hope and a report can enumerate the column.
-    pub const ALL: [RouteReason; 13] = [
+    pub const ALL: [RouteReason; 14] = [
         RouteReason::DefaultTier,
         RouteReason::RuleMatched,
         RouteReason::NoRule,
@@ -423,6 +479,7 @@ impl RouteReason {
         RouteReason::ClassifierError,
         RouteReason::WarmthUnavailable,
         RouteReason::TierIncapable,
+        RouteReason::FellBackInTier,
     ];
 }
 
@@ -567,6 +624,15 @@ pub struct ModelFacts {
     /// The provider resolves and is missing the credential it asked for, so
     /// the model cannot actually be served (§8, `target_unavailable`).
     pub unavailable: bool,
+    /// Something recently failed on this model in a way worth avoiding, and the
+    /// cooldown has not lapsed. See [`crate::health`].
+    ///
+    /// Its own field rather than folded into `unavailable`, because the two are
+    /// different facts with different right answers: this one is a guess that
+    /// expires and the other is a configuration an operator has to go and fix.
+    /// Collapsing them would make a rate limit look like a missing credential
+    /// in the only column that could tell them apart.
+    pub down: bool,
 }
 
 /// How [`Routing::resolve`] asks about a model it is thinking of routing to.
@@ -697,6 +763,25 @@ pub enum RoutingError {
     )]
     ModelIdIsAProviderModel(String),
     #[error(
+        "routing: model `{model}` is in both tier `{first}` and tier `{second}`. A model \
+         belongs to the first tier that lists it, and that tier's position is its rank -- so \
+         the duplicate does not add a fallback, it makes every request on this model read as \
+         `{first}`, turns `{second}` into an escalation, and escalation is never cost-gated. \
+         The conversation snaps between the two, paying a prompt-cache rebuild each way. List \
+         it once, and put the fallback in the same tier's `options`"
+    )]
+    ModelInTwoTiers {
+        model: String,
+        first: String,
+        second: String,
+    },
+    #[error(
+        "routing: tier `{tier}` lists model `{model}` twice. The second entry can never be \
+         reached: whatever made the first unservable makes this one unservable too, so a typo \
+         here silently shortens the fallback list to one"
+    )]
+    DuplicateTierOption { tier: String, model: String },
+    #[error(
         "routing: tier `{tier}` names model `{model}`, which this gateway cannot serve to a \
          {wire} client: {source}"
     )]
@@ -725,6 +810,11 @@ impl Routing {
         }
 
         let mut seen = std::collections::HashSet::new();
+        // §3.8: where each model was first listed, so a second listing can name
+        // both tiers in the error. An operator who wrote the duplicate on
+        // purpose -- as a fallback -- needs to be told where the other one is,
+        // because the fix is to move it rather than to delete it.
+        let mut listed: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         for tier in &self.tiers {
             if !seen.insert(tier.id.as_str()) {
                 return Err(RoutingError::DuplicateTier(tier.id.clone()));
@@ -738,6 +828,22 @@ impl Routing {
                         tier: tier.id.clone(),
                         effort: effort.clone(),
                     });
+                }
+                match listed.insert(option.model.as_str(), tier.id.as_str()) {
+                    None => {}
+                    Some(first) if first == tier.id => {
+                        return Err(RoutingError::DuplicateTierOption {
+                            tier: tier.id.clone(),
+                            model: option.model.clone(),
+                        });
+                    }
+                    Some(first) => {
+                        return Err(RoutingError::ModelInTwoTiers {
+                            model: option.model.clone(),
+                            first: first.to_string(),
+                            second: tier.id.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -846,13 +952,23 @@ impl Routing {
     /// arithmetic, which is the part worth being able to walk exhaustively in
     /// a test.
     pub fn resolve(&self, basis: Basis, models: &dyn Models, demands: &Demands) -> Route {
+        let route = self.decide_route(basis, models, demands);
+        // Last, and on every branch. Most of the table holds rather than
+        // chooses -- a pin, an EV hold, a classifier fall-through -- so a
+        // fallback wired only into tier selection would leave every
+        // continuation to discover the failure itself, which is most of the
+        // traffic in a tool loop and the case §3.2 says the memo is *for*.
+        self.divert(route, models, demands)
+    }
+
+    fn decide_route(&self, basis: Basis, models: &dyn Models, demands: &Demands) -> Route {
         match basis {
             // Routed by rules on the kind the harness named, and pinning
             // nothing. No incumbent is read for it and none is wanted: it does
             // not share the developer's cache, so there is nothing of theirs
             // for it to hold or to break.
             Basis::Harness(prompt) => {
-                let target = self.by_rules(None, Some(prompt), models, demands);
+                let (target, _) = self.by_rules(None, Some(prompt), models, demands);
                 self.applied(target, models, None, demands)
             }
             Basis::Decides {
@@ -921,8 +1037,8 @@ impl Routing {
             }
         };
 
-        let target = self.by_rules(task, None, models, demands);
-        if target.reason != RouteReason::RuleMatched {
+        let (target, matched) = self.by_rules(task, None, models, demands);
+        if !matched {
             // **Nothing chose a tier, so nothing is asking us to move.** This
             // is §8's rule everywhere else in this function -- unknown defaults
             // to hold -- arriving at the one branch that used to ignore it, and
@@ -949,13 +1065,21 @@ impl Routing {
 
     /// The rules, in file order, first match wins. See [`Routing::rules`] for
     /// why that is the whole of "most specific match wins".
+    ///
+    /// Returns **whether a rule matched** alongside the route, rather than
+    /// leaving the caller to read that back off `reason == rule_matched`, which
+    /// is what it used to do. A within-tier fallback overwrites the reason, so
+    /// the old test quietly became "no rule matched" for every request that
+    /// stepped over a rate-limited option — sending it to `hold_or_default` and
+    /// undoing the rule that had in fact matched. The two facts are separate
+    /// and are now returned separately.
     fn by_rules(
         &self,
         task: Option<TaskType>,
         prompt: Option<HarnessPrompt>,
         models: &dyn Models,
         demands: &Demands,
-    ) -> Route {
+    ) -> (Route, bool) {
         for rule in &self.rules {
             if !rule.matches.reads(task, prompt) {
                 continue;
@@ -964,7 +1088,10 @@ impl Routing {
             // branch -- but it is a fallback rather than an `expect`, because
             // this is the request path.
             if let Some(tier) = self.tier(&rule.tier) {
-                return self.route_to(tier, RouteReason::RuleMatched, models, demands);
+                return (
+                    self.route_to(tier, RouteReason::RuleMatched, models, demands),
+                    true,
+                );
             }
         }
         // Nothing matched, and *which* nothing decides the name. A turn that
@@ -985,8 +1112,14 @@ impl Routing {
         // so this is a prediction like any other -- and it has to be recorded
         // as one, or a lineage held against the default tier would look like a
         // request that never decided.
-        route.predicted = Some(route.model.clone());
-        route
+        //
+        // `get_or_insert` rather than an assignment, because `default_route`
+        // sets this when it stepped over an option that could not be served,
+        // and that answer is the more specific one: what the rules came to is
+        // this tier, and which of its options was skipped is recoverable
+        // nowhere else.
+        route.predicted.get_or_insert_with(|| route.model.clone());
+        (route, false)
     }
 
     /// §2's escalate-or-hold, and the expected-value arithmetic on the one
@@ -1239,8 +1372,7 @@ impl Routing {
     /// and the failure would be a panic in the middle of a developer's session.
     fn default_route(&self, reason: RouteReason, models: &dyn Models, demands: &Demands) -> Route {
         match self.tier(&self.default_tier) {
-            Some(tier) => Route {
-                tier: tier.id.clone(),
+            Some(tier) => {
                 // Prefer an option that serves the request, and fall back to the
                 // first regardless. **This is the terminus and must not recurse**
                 // — there is no safer tier to escalate to from the safe one, so
@@ -1248,13 +1380,22 @@ impl Routing {
                 // allowed to fail upstream. Being refused by the provider is a
                 // worse outcome than being served, and a better one than a
                 // gateway with no model to name.
-                model: self
-                    .pick(tier, models, demands)
-                    .or_else(|| tier.options.first().map(|option| option.model.clone()))
-                    .unwrap_or_default(),
-                reason,
-                predicted: None,
-            },
+                let pick = self.pick(tier, models, demands);
+                let stepped_over = pick.as_ref().and_then(|pick| pick.stepped_over.clone());
+                let route = Route {
+                    model: pick
+                        .map(|pick| pick.model)
+                        .or_else(|| tier.options.first().map(|option| option.model.clone()))
+                        .unwrap_or_default(),
+                    tier: tier.id.clone(),
+                    reason,
+                    predicted: None,
+                };
+                match stepped_over {
+                    Some(head) => fell_back(route, head),
+                    None => route,
+                }
+            }
             None => Route {
                 tier: self.default_tier.clone(),
                 model: String::new(),
@@ -1286,7 +1427,20 @@ impl Routing {
         self.tier_of(model).and_then(|tier| self.rank(&tier.id))
     }
 
-    /// The first option in this tier that can serve this request.
+    /// Whether this model can be served right now: it resolves, its provider
+    /// has the credential it asked for, and nothing recently failed on it.
+    ///
+    /// The three are one question at the point of choosing and three different
+    /// questions at the point of fixing, which is why [`ModelFacts`] keeps them
+    /// apart and only this collapses them.
+    fn is_servable(&self, models: &dyn Models, model: &str) -> bool {
+        models
+            .look_up(model)
+            .is_some_and(|facts| !facts.unavailable && !facts.down)
+    }
+
+    /// The option in this tier that serves this request, and what it stepped
+    /// over to get there.
     ///
     /// **Filtering only ever removes**, which is what lets this land without
     /// settling the question `options` has been waiting on: choosing *among*
@@ -1294,23 +1448,98 @@ impl Routing {
     /// choose. One survivor needs no choice; several keep the existing "take the
     /// first", so a tier whose options all serve behaves exactly as it did.
     ///
+    /// Two axes, in this order of preference: **servable** beats capable,
+    /// because a model that declines part of a request still answers and one
+    /// that is rate-limited answers nothing; and *serves as sent* beats *serves
+    /// remedied*, because the cheapest remedy is the one not applied.
+    ///
+    /// The last two passes drop the servability requirement entirely, and that
+    /// is deliberate: the memo is a guess, and a guess that every option in a
+    /// tier is down must not be able to refuse to serve. When nothing is
+    /// believed up, this answers exactly what it answered before health
+    /// existed, and the retry deals with what actually happens.
+    ///
     /// `None` means every option declined something this request carries — not
     /// that the tier is empty, which `check` refuses at load.
-    fn pick(&self, tier: &Tier, models: &dyn Models, demands: &Demands) -> Option<String> {
-        let serves_as_sent =
-            |option: &&TierOption| models.capabilities(&option.model).serves(demands);
+    fn pick(&self, tier: &Tier, models: &dyn Models, demands: &Demands) -> Option<Pick> {
+        let as_sent = |option: &&TierOption| models.capabilities(&option.model).serves(demands);
         // Eligible means *serves after the remedies we are willing to apply*,
         // not *natively compatible* -- otherwise a model is passed over for a
         // difference we know how to reconcile, and the request pays a tier for
-        // it. A model that needs no reshaping is still preferred, because the
-        // cheapest remedy is the one not applied.
-        let serves_remedied =
+        // it.
+        let remedied =
             |option: &&TierOption| models.capabilities(&option.model).plan(demands).is_some();
-        tier.options
+        let up = |option: &&TierOption| self.is_servable(models, &option.model);
+
+        let chosen = tier
+            .options
             .iter()
-            .find(serves_as_sent)
-            .or_else(|| tier.options.iter().find(serves_remedied))
-            .map(|option| option.model.clone())
+            .find(|option| up(option) && as_sent(option))
+            .or_else(|| {
+                tier.options
+                    .iter()
+                    .find(|option| up(option) && remedied(option))
+            })
+            .or_else(|| tier.options.iter().find(&as_sent))
+            .or_else(|| tier.options.iter().find(&remedied))?;
+
+        // What the tier would have answered with had everything been up. Only
+        // a step-over for *servability* is reported: one taken for capability
+        // is a fact about the request rather than about the upstream, it is
+        // already this tier's own business, and calling it a fallback would put
+        // a reliability event on the row every time a client asked for a schema.
+        let head = tier.options.first()?;
+        let stepped_over = (chosen.model != head.model && !self.is_servable(models, &head.model))
+            .then(|| head.model.clone());
+        Some(Pick {
+            model: chosen.model.clone(),
+            stepped_over,
+        })
+    }
+
+    /// Move a decided route off a model that cannot be served, if its own tier
+    /// offers one that can.
+    ///
+    /// The paths that reach here without having chosen — a pin, an expected-value
+    /// hold, a classifier fall-through — never consult [`Routing::pick`], because
+    /// their whole job is to keep serving what is already running. That is where
+    /// §3.2's saving is actually collected: a continuation whose model is in
+    /// cooldown moves at decision time rather than spending a round trip to be
+    /// told what the memo already knew, and R9's retry would land it on this
+    /// same option anyway.
+    fn divert(&self, route: Route, models: &dyn Models, demands: &Demands) -> Route {
+        if self.is_servable(models, &route.model) {
+            return route;
+        }
+        let Some(tier) = self.tier(&route.tier) else {
+            return route;
+        };
+        match self.pick(tier, models, demands) {
+            Some(pick) if pick.model != route.model => {
+                let Route {
+                    tier,
+                    model,
+                    reason,
+                    ..
+                } = route;
+                let serving = Route {
+                    tier,
+                    model: pick.model,
+                    reason,
+                    // Overwritten by `fell_back`, and on the one path that
+                    // carried something here -- an EV hold, whose `predicted`
+                    // is the target it declined to move to -- being overwritten
+                    // is right: a counterfactual naming a model in another tier
+                    // would read as the option we stepped over, which it is not.
+                    predicted: None,
+                };
+                fell_back(serving, model)
+            }
+            // Nothing better here, so serve what was decided and let it fail
+            // upstream. A tier with one option is the common case and must come
+            // out of this untouched.
+            _ => route,
+        }
     }
 
     /// R2 takes the first option and so does R5. Choosing among several — by
@@ -1323,22 +1552,53 @@ impl Routing {
         models: &dyn Models,
         demands: &Demands,
     ) -> Route {
-        let Some(model) = self.pick(tier, models, demands) else {
+        let Some(pick) = self.pick(tier, models, demands) else {
             // Nothing here serves this request. §8 makes `default_tier` the safe
             // tier rather than the cheap one, and a request we know this tier
             // refuses is exactly what a safe tier is for.
             return self.default_route(RouteReason::TierIncapable, models, demands);
         };
-        Route {
+        let route = Route {
             tier: tier.id.clone(),
-            predicted: Some(model.clone()),
-            model,
+            predicted: Some(pick.model.clone()),
+            model: pick.model,
             reason,
+        };
+        match pick.stepped_over {
+            Some(head) => fell_back(route, head),
+            None => route,
         }
     }
 
     fn tier(&self, id: &str) -> Option<&Tier> {
         self.tiers.iter().find(|tier| tier.id == id)
+    }
+}
+
+/// What a tier answered with, and what it had to step over to answer.
+struct Pick {
+    model: String,
+    /// The option ahead of it that cannot be served right now, or `None` when
+    /// this is the tier's own first choice. See [`Routing::pick`] for why a
+    /// step-over taken for *capability* is not reported here.
+    stepped_over: Option<String>,
+}
+
+/// Record that `route.model` is serving in place of `instead_of`.
+///
+/// §3.1's two obligations discharged in the one place they can be discharged
+/// together, so they cannot drift: `predicted_model` names what should have
+/// served, and the reason says that something stepped over it. A fallback is a
+/// silent substitution by construction; this is what makes it loud in the data.
+fn fell_back(route: Route, instead_of: String) -> Route {
+    Route {
+        reason: if route.reason.yields_to_fallback() {
+            RouteReason::FellBackInTier
+        } else {
+            route.reason
+        },
+        predicted: Some(instead_of),
+        ..route
     }
 }
 
@@ -1358,6 +1618,7 @@ pub fn unpriced(_gateway_model: &str) -> Option<ModelFacts> {
     Some(ModelFacts {
         price: None,
         unavailable: false,
+        down: false,
     })
 }
 
@@ -1532,6 +1793,287 @@ rules:
         assert_eq!(route.model, "bedrock-claude-opus-5");
     }
 
+    // --- health ------------------------------------------------------------
+
+    /// Two options in every tier, which is the shape this milestone exists for.
+    /// `t2` is the default so that a fallback *within* the default tier is
+    /// reachable without a rule.
+    const PAIRS: &str = r#"
+model_id: tuneloop-auto
+default_tier: t2
+tiers:
+  - id: t1
+    options: [{model: t1-first}, {model: t1-second}]
+  - id: t2
+    options: [{model: t2-first}, {model: t2-second}]
+rules:
+  - match: {task_type: [coding:explore]}
+    tier: t1
+"#;
+
+    /// A [`Models`] where the named models are in cooldown, and every other id
+    /// resolves, is credentialed and is up.
+    struct Memo(&'static [&'static str]);
+
+    impl Models for Memo {
+        fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
+            Some(ModelFacts {
+                price: None,
+                unavailable: false,
+                down: self.0.contains(&gateway_model),
+            })
+        }
+    }
+
+    /// §7's table: (first healthy / first down / both down), with no incumbent.
+    #[test]
+    fn a_fresh_ask_walks_past_an_option_in_cooldown() {
+        let table = [
+            (
+                &[][..],
+                "t1-first",
+                RouteReason::RuleMatched,
+                "t1-first",
+                "nothing down takes the head, exactly as before the memo existed",
+            ),
+            (
+                &["t1-first"][..],
+                "t1-second",
+                RouteReason::FellBackInTier,
+                "t1-first",
+                "§3.1: the substitution is silent in the response and must not \
+                 be silent in the data",
+            ),
+            (
+                &["t1-first", "t1-second"][..],
+                "t1-first",
+                RouteReason::RuleMatched,
+                "t1-first",
+                "out of answers, so send it anyway: the memo is a guess, and a \
+                 guess that a whole tier is down must not be able to refuse to \
+                 serve",
+            ),
+        ];
+        for (down, model, reason, predicted, why) in table {
+            let route = routing(PAIRS).resolve(
+                asked(TaskType::CodingExplore, Incumbent::None),
+                &Memo(down),
+                &nothing(),
+            );
+            assert_eq!(route.tier, "t1", "{down:?}: {why}");
+            assert_eq!(route.model, model, "{down:?}: {why}");
+            assert_eq!(route.reason, reason, "{down:?}: {why}");
+            assert_eq!(
+                route.predicted.as_deref(),
+                Some(predicted),
+                "{down:?}: {why}"
+            );
+        }
+    }
+
+    /// The same table with an incumbent, which takes a different branch
+    /// entirely: `arbitrate` holds what is running and never consults `pick`,
+    /// so a fallback built only into tier selection would miss every
+    /// continuation — which is most of the traffic in a tool loop.
+    #[test]
+    fn a_hold_moves_off_a_model_in_cooldown() {
+        let table = [
+            (&[][..], "t1-first", RouteReason::Inherited),
+            (&["t1-first"][..], "t1-second", RouteReason::FellBackInTier),
+            (
+                &["t1-first", "t1-second"][..],
+                "t1-first",
+                RouteReason::Inherited,
+            ),
+        ];
+        for (down, model, reason) in table {
+            let route = routing(PAIRS).resolve(
+                asked(TaskType::CodingExplore, warm("t1-first", 40_000)),
+                &Memo(down),
+                &nothing(),
+            );
+            assert_eq!(route.tier, "t1", "{down:?}");
+            assert_eq!(route.model, model, "{down:?}");
+            assert_eq!(route.reason, reason, "{down:?}");
+        }
+    }
+
+    /// §3.2, and the reason the memo matters more than the retry: without this
+    /// the continuation spends a round trip discovering what we already know,
+    /// and R9 lands it here anyway — one wasted trip per request, for the whole
+    /// cooldown.
+    #[test]
+    fn a_continuation_moves_off_a_pinned_model_in_cooldown() {
+        let route = routing(PAIRS).resolve(
+            Basis::Inherited(PinLookup::Found("t1-first".to_string())),
+            &Memo(&["t1-first"]),
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "t1-second");
+        assert_eq!(route.reason, RouteReason::FellBackInTier);
+        assert_eq!(
+            route.predicted.as_deref(),
+            Some("t1-first"),
+            "the pin is what would have served, so it is what `predicted_model` \
+             has to name"
+        );
+    }
+
+    #[test]
+    fn a_continuation_on_a_healthy_pin_is_untouched() {
+        let route = routing(PAIRS).resolve(
+            Basis::Inherited(PinLookup::Found("t1-first".to_string())),
+            &Memo(&["t1-second"]),
+            &nothing(),
+        );
+        assert_eq!(route.model, "t1-first");
+        assert_eq!(route.reason, RouteReason::Inherited);
+        assert_eq!(route.predicted, None);
+    }
+
+    /// The reason column holds one value, and which one survives is a real
+    /// choice. `pin_unavailable` is the scarcer fact — that a fallback happened
+    /// is still legible from `predicted_model`, while "Redis was down" is
+    /// answerable nowhere else in the row.
+    #[test]
+    fn a_fallback_does_not_overwrite_what_went_wrong_with_the_router() {
+        let route = routing(PAIRS).resolve(
+            Basis::Inherited(PinLookup::Unavailable),
+            &Memo(&["t2-first"]),
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t2");
+        assert_eq!(route.model, "t2-second");
+        assert_eq!(route.reason, RouteReason::PinUnavailable);
+        assert_eq!(route.predicted.as_deref(), Some("t2-first"));
+    }
+
+    /// §3.11: the option list is where `target_unavailable` gets a second
+    /// chance. Before this a missing credential went straight to the default
+    /// tier — which on the shipped config is the dearest one, so the gateway
+    /// paid a tier for a variable the operator forgot to set.
+    #[test]
+    fn a_missing_credential_takes_the_sibling_rather_than_a_dearer_tier() {
+        struct NoCredential;
+        impl Models for NoCredential {
+            fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
+                Some(ModelFacts {
+                    price: None,
+                    unavailable: gateway_model == "t1-first",
+                    down: false,
+                })
+            }
+        }
+        let route = routing(PAIRS).resolve(
+            asked(TaskType::CodingExplore, Incumbent::None),
+            &NoCredential,
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "t1-second");
+        assert_eq!(route.reason, RouteReason::FellBackInTier);
+        assert_eq!(route.predicted.as_deref(), Some("t1-first"));
+    }
+
+    /// Health is transient and a missing credential is not, so they must not
+    /// collapse into one field — an operator has something to go and fix in
+    /// exactly one of the two cases.
+    #[test]
+    fn being_in_cooldown_is_not_the_same_fact_as_being_unavailable() {
+        let facts = ModelFacts {
+            price: None,
+            unavailable: false,
+            down: true,
+        };
+        assert!(facts.down && !facts.unavailable);
+    }
+
+    /// Filtering removes; it does not reorder. A step-over for *capability* is
+    /// a fact about the request rather than about the upstream, so it keeps
+    /// saying `tier_incapable`'s story and does not claim a fallback happened.
+    #[test]
+    fn a_capability_step_over_is_not_reported_as_a_fallback() {
+        let route = routing(PAIRS).resolve(
+            asked(TaskType::CodingExplore, Incumbent::None),
+            &refuses_system("t1-first"),
+            &carries_system(),
+        );
+        assert_eq!(route.model, "t1-second");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+        assert_eq!(route.predicted.as_deref(), Some("t1-second"));
+    }
+
+    /// The cooldown is configured rather than derived. §3: only one provider
+    /// sends `anthropic-ratelimit-*` at all, and the §13 incident this feature
+    /// is built for — fourteen Bedrock 503s — carries no such header.
+    #[test]
+    fn the_cooldown_is_seeded_and_configurable() {
+        assert_eq!(
+            routing(PAIRS).health_cooldown_ms,
+            crate::constants::DEFAULT_HEALTH_COOLDOWN_MS
+        );
+        assert_eq!(
+            routing(&format!("{PAIRS}\nhealth_cooldown_ms: 5000")).health_cooldown_ms,
+            5_000
+        );
+    }
+
+    // --- a tier list that would corrupt rank -------------------------------
+
+    /// §3.8. `tier_of` is first-tier-wins and `rank_of` reads through it, so a
+    /// duplicate does not merely repeat: the lineage reads as the cheaper tier,
+    /// the dearer tier reads as an escalation, escalation is never cost-gated,
+    /// and the conversation snaps back and forth paying a prefix rebuild each
+    /// way. Refuse at load, which is the convention `effort:` already set.
+    #[test]
+    fn a_model_in_two_tiers_is_a_config_error() {
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: cheap}, {model: shared}]
+  - id: t2
+    options: [{model: shared}]
+"#,
+        );
+        assert!(
+            matches!(
+                error,
+                RoutingError::ModelInTwoTiers { ref model, ref first, ref second }
+                    if model == "shared" && first == "t1" && second == "t2"
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("rank"), "{error}");
+    }
+
+    /// A typo that silently shortens the fallback list: the second entry can
+    /// never be reached, because whatever made the first unservable makes this
+    /// one unservable too.
+    #[test]
+    fn a_model_listed_twice_in_one_tier_is_a_config_error() {
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: same}, {model: same}]
+"#,
+        );
+        assert!(
+            matches!(
+                error,
+                RoutingError::DuplicateTierOption { ref tier, ref model }
+                    if tier == "t1" && model == "same"
+            ),
+            "{error:?}"
+        );
+    }
+
     const TIERS: &str = r#"
 model_id: tuneloop-auto
 default_tier: t3
@@ -1583,6 +2125,7 @@ rules:
         Some(ModelFacts {
             price: Some(price),
             unavailable: false,
+            down: false,
         })
     }
 
@@ -2453,6 +2996,7 @@ rules:
             Some(ModelFacts {
                 price: Some(price(1.0, 5.0)),
                 unavailable: true,
+                down: false,
             })
         };
         let route = routing(TIERS).resolve(
