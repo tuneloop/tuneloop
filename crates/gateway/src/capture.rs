@@ -442,6 +442,21 @@ pub fn start(
     Ok((capture, task))
 }
 
+/// A recorder holding the channel open, with the receiving end handed back.
+///
+/// So that a test can assert on what a request path *submitted* rather than on
+/// what it returned to the client. The two differ in exactly the case §3.7 is
+/// about: a refusal the client sees and the data does not.
+#[cfg(test)]
+pub fn for_test() -> (Capture, Receiver<Captured>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_DEPTH);
+    let capture = Capture {
+        tx,
+        dropped: Arc::new(AtomicU64::new(0)),
+    };
+    (capture, rx)
+}
+
 /// Drain the channel into the spool.
 ///
 /// Parsing lives here rather than on the request path: this is where a body

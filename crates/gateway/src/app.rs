@@ -1218,40 +1218,117 @@ fn credential_plan<'a>(
     Ok(CredentialPlan::Provider(&resolved.credential))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn relay(
-    state: &AppState,
-    resolved: &Resolved,
-    mut in_flight: InFlight,
+/// Everything about the inbound request that building an outbound needs.
+///
+/// A struct rather than four more parameters because [`outbound_for`] is called
+/// once per *attempt*: these four are identical on every one of them, and the
+/// thing that differs between attempts is `resolved`. Keeping them together is
+/// what makes that read at the call site.
+struct Inbound<'a> {
+    method: &'a Method,
+    uri: &'a http::Uri,
+    headers: &'a HeaderMap,
     client_credential_available: bool,
-    method: Method,
-    inbound_uri: &http::Uri,
-    inbound_headers: HeaderMap,
-    body: Bytes,
-    mut timings: Timings,
-) -> Response {
-    // The client's own bytes, before any conversion. What we store, and what
-    // `Shape` is measured from.
-    //
-    // The rule is: capture whatever we did not generate. On the way back that
-    // means the provider's bytes, because the client's view is derived from
-    // them; on the way out it means the client's, because the provider's view
-    // is derived from *these*. Storing a body we wrote would record our own
-    // output as if it were evidence -- and measuring it with the inbound
-    // reader, as this did, silently reported zero messages and no images for
-    // every translated turn.
-    let client_body = body.clone();
+}
+
+/// A request the gateway refused before any upstream saw it.
+///
+/// §3.7: every one of these used to be a bare `return` out of `relay`, upstream
+/// of every `capture.submit` — so a routed request the gateway itself declined
+/// recorded **nothing**. That is auto-routing.md §13's "a refused routed request
+/// records nothing", and it makes the failure class this feature exists to act
+/// on the one class the data cannot count. `check_servable` proves every tier
+/// option *resolves*; it proves nothing about whether its credential is there at
+/// request time, which is exactly the case a fallback is for.
+struct Refusal {
+    /// What the client is told — byte for byte what each early return sent
+    /// before this type existed.
+    response: Response,
+    /// What the row calls it. Named per refusal rather than shared, because
+    /// "this provider has no credential" and "this pair has no adapter" are
+    /// different facts calling for different fixes, and a single
+    /// `refused_before_dispatch` would put them in one bucket.
+    kind: &'static str,
+    status: u16,
+}
+
+impl Refusal {
+    /// The status is read back off the response rather than passed beside it,
+    /// so the row and the client can never disagree about what happened.
+    fn new(response: Response, kind: &'static str) -> Self {
+        Self {
+            status: response.status().as_u16(),
+            response,
+            kind,
+        }
+    }
+}
+
+/// Everything between a resolved model and a request on the wire: the body
+/// rewrite, the URI, the credential plan, the headers, and Bedrock's signature.
+///
+/// Lifted out of `relay` to do two jobs at once (§4.3). It is the **single
+/// funnel** that makes the refusals above recordable instead of silent; and it
+/// is re-callable per attempt, which is what a failover needs, because almost
+/// nothing here survives a change of model. §3.9: `sign_bedrock` signs a
+/// SHA-256 of the exact body against a path that embeds the model, so a reused
+/// signature 403s; `upstream_headers` attaches the credential in the shape the
+/// *wire* wants; and `response_wire`/`custom_tools` are set from the
+/// translation and must be reset — including back to `None` when the fallback
+/// is same-wire and the first attempt was not.
+///
+/// Everything that names the provider is therefore assigned **before** the
+/// first fallible step, so that a refusal row still says what it was refused
+/// for. A row that recorded the refusal without the provider would be §3.11's
+/// case — a tier failing over from a subscription to an AWS bill — with the
+/// half that moves the money missing.
+// A `Response` is a chunky `Err` for the same reason `credential_plan`'s is:
+// this is the request path, the caller either returns it or records it and
+// returns it, and boxing first would allocate on the way to an error that is
+// already the slow case.
+#[allow(clippy::result_large_err)]
+fn outbound_for(
+    resolved: &Resolved,
+    client_body: &Bytes,
+    inbound: &Inbound,
+    in_flight: &mut InFlight,
+) -> Result<Outbound, Refusal> {
     // The whole path *and query* the client sent, not a route constant: a
     // dropped query string is invisible until an upstream behaves oddly.
-    let path_and_query = inbound_uri
+    let path_and_query = inbound
+        .uri
         .path_and_query()
         .map(|pq| pq.as_str())
-        .unwrap_or(inbound_uri.path());
+        .unwrap_or(inbound.uri.path());
 
     // Two paths cannot relay bytes. Bedrock, because the body is signed and
     // the response arrives as binary frames; and a translated request, because
     // the upstream does not speak the protocol the client used.
     let bedrock = resolved.transport == Transport::Bedrock;
+
+    in_flight.provider_id = resolved.provider_id.clone();
+    in_flight.upstream_wire = resolved.price_list.clone();
+    in_flight.subscription = resolved.billing == Billing::Subscription;
+    in_flight.transport = resolved.transport.to_string();
+    in_flight.model_upstream = resolved.upstream_model.clone();
+    // A refcount bump, not a copy: the recorder and the upstream share bytes.
+    //
+    // The client's own bytes, before any conversion. What we store, and what
+    // `Shape` is measured from. The rule is: capture whatever we did not
+    // generate. On the way back that means the provider's bytes, because the
+    // client's view is derived from them; on the way out it means the client's,
+    // because the provider's view is derived from *these*. Storing a body we
+    // wrote would record our own output as if it were evidence -- and measuring
+    // it with the inbound reader, as this did, silently reported zero messages
+    // and no images for every translated turn.
+    in_flight.request_body = client_body.clone();
+    // Reset rather than assigned-if-set (§3.9). These three are the fields a
+    // previous attempt can leave behind: a same-wire fallback after a
+    // translated first attempt must go back to `None`, or the response path
+    // encodes a conversion that is not happening.
+    in_flight.response_wire = None;
+    in_flight.custom_tools = Vec::new();
+    in_flight.credential_mode = "provider";
 
     // Whatever this request becomes, it must name the *upstream's* model rather
     // than ours whenever `upstream_id` renamed it. Each branch below discharges
@@ -1261,7 +1338,7 @@ async fn relay(
     // bytes and so has to rewrite the one field. Missing it in the third is why
     // a renamed model reached the provider under the gateway's own id.
     let (path_and_query, body, wants_stream) = if let Some(conversion) = resolved.translate {
-        match translate::request(&body, conversion, &resolved.upstream_model) {
+        match translate::request(client_body, conversion, &resolved.upstream_model) {
             Ok(translated) => {
                 if !translated.dropped.is_empty() {
                     // A capability the upstream is not being told about. Visible
@@ -1275,10 +1352,13 @@ async fn relay(
                 // Codex always streams, so refusing plainly beats handing a
                 // client an Anthropic JSON body it cannot read.
                 if !translated.stream {
-                    return not_implemented(
-                        "this gateway can only translate streaming requests between protocols; \
-                         send `stream: true`",
-                    );
+                    return Err(Refusal::new(
+                        not_implemented(
+                            "this gateway can only translate streaming requests between \
+                             protocols; send `stream: true`",
+                        ),
+                        "translation_needs_stream",
+                    ));
                 }
                 in_flight.response_wire = Some(conversion.to);
                 in_flight.custom_tools = translated.custom_tools;
@@ -1300,7 +1380,12 @@ async fn relay(
                             Bytes::from(transformed.body),
                             transformed.stream,
                         ),
-                        Err(error) => return bad_request(&error.to_string()),
+                        Err(error) => {
+                            return Err(Refusal::new(
+                                bad_request(&error.to_string()),
+                                "bedrock_transform",
+                            ))
+                        }
                     }
                 } else {
                     (
@@ -1310,10 +1395,15 @@ async fn relay(
                     )
                 }
             }
-            Err(error) => return bad_request(&error.to_string()),
+            Err(error) => {
+                return Err(Refusal::new(
+                    bad_request(&error.to_string()),
+                    "translation_failed",
+                ))
+            }
         }
     } else if bedrock {
-        match bedrock_req::transform_request(&body) {
+        match bedrock_req::transform_request(client_body) {
             Ok(transformed) => {
                 if !transformed.dropped.is_empty() {
                     // The client asked for something it is not getting. Visible
@@ -1326,7 +1416,12 @@ async fn relay(
                 let path = bedrock_req::upstream_path(&resolved.upstream_model, transformed.stream);
                 (path, Bytes::from(transformed.body), transformed.stream)
             }
-            Err(error) => return bad_request(&error.to_string()),
+            Err(error) => {
+                return Err(Refusal::new(
+                    bad_request(&error.to_string()),
+                    "bedrock_transform",
+                ))
+            }
         }
     } else {
         // A same-wire HTTP relay forwards the client's bytes, so a provider
@@ -1334,8 +1429,12 @@ async fn relay(
         // `upstream_id` otherwise resolves, records, and never reaches the
         // wire. Unchanged is the overwhelmingly common answer and keeps the
         // byte relay intact.
-        match peek::rewrite_model(&body, &resolved.upstream_model, DEFAULT_PEEK_LIMIT_BYTES) {
-            peek::Rewrite::Unchanged => (path_and_query.to_string(), body, false),
+        match peek::rewrite_model(
+            client_body,
+            &resolved.upstream_model,
+            DEFAULT_PEEK_LIMIT_BYTES,
+        ) {
+            peek::Rewrite::Unchanged => (path_and_query.to_string(), client_body.clone(), false),
             peek::Rewrite::Rewritten(rewritten) => {
                 (path_and_query.to_string(), Bytes::from(rewritten), false)
             }
@@ -1344,44 +1443,117 @@ async fn relay(
 
     let uri = match Outbound::uri_for(&resolved.base_url, &path_and_query) {
         Ok(uri) => uri,
-        Err(error) => return upstream_unreachable(&error.to_string()),
+        Err(error) => {
+            return Err(Refusal::new(
+                upstream_unreachable(&error.to_string()),
+                "bad_upstream_url",
+            ))
+        }
     };
 
-    let plan = match credential_plan(resolved, client_credential_available, &inbound_headers) {
+    let plan = match credential_plan(
+        resolved,
+        inbound.client_credential_available,
+        inbound.headers,
+    ) {
         Ok(plan) => plan,
-        Err(response) => return response,
+        Err(response) => return Err(Refusal::new(response, "credential_refused")),
     };
     if matches!(plan, CredentialPlan::ForwardClient) {
         in_flight.credential_mode = "client";
     }
 
     in_flight.event_stream = bedrock && wants_stream;
-    in_flight.provider_id = resolved.provider_id.clone();
-    in_flight.upstream_wire = resolved.price_list.clone();
-    in_flight.subscription = resolved.billing == Billing::Subscription;
-    in_flight.transport = resolved.transport.to_string();
-    in_flight.model_upstream = resolved.upstream_model.clone();
     in_flight.upstream_url = uri.to_string();
-    // A refcount bump, not a copy: the recorder and the upstream share bytes.
-    in_flight.request_body = client_body;
 
-    let mut headers = upstream_headers(&inbound_headers, plan, resolved.wire);
+    let mut headers = upstream_headers(inbound.headers, plan, resolved.wire);
     if bedrock {
         if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, &path_and_query, &body) {
-            return response;
+            return Err(Refusal::new(response, "bedrock_signing"));
         }
     }
 
-    let outbound = Outbound {
-        method,
+    Ok(Outbound {
+        method: inbound.method.clone(),
         uri,
         headers,
         body,
+    })
+}
+
+/// Record a request the gateway refused, and hand back what the client is told.
+///
+/// `dispatch_ms` is `None` on every row this writes, and that is the row's
+/// signature rather than a gap in it: nothing was ever put on the wire.
+fn refused(
+    capture: Option<&Capture>,
+    in_flight: InFlight,
+    refusal: Refusal,
+    timings: &Timings,
+) -> Response {
+    tracing::warn!(
+        id = %in_flight.id,
+        provider = %in_flight.provider_id,
+        model = %in_flight.model_upstream,
+        key = %in_flight.key_prefix,
+        status = refusal.status,
+        kind = refusal.kind,
+        "refused before dispatch"
+    );
+    if let Some(capture) = capture {
+        capture.submit(Captured {
+            in_flight,
+            status: refusal.status,
+            error_kind: Some(refusal.kind.to_string()),
+            upstream_request_id: None,
+            response_body: Bytes::new(),
+            response_headers: Default::default(),
+            response_truncated: false,
+            ttft_ms: None,
+            duration_ms: timings.duration_ms(Instant::now()),
+            dispatch_ms: timings.dispatch_ms(),
+            upstream_ttft_ms: None,
+            classifier_ms: timings.classifier_ms(),
+            first_byte_at_ms: None,
+            client_aborted: false,
+        });
+    }
+    refusal.response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay(
+    state: &AppState,
+    resolved: &Resolved,
+    mut in_flight: InFlight,
+    client_credential_available: bool,
+    method: Method,
+    inbound_uri: &http::Uri,
+    inbound_headers: HeaderMap,
+    body: Bytes,
+    mut timings: Timings,
+) -> Response {
+    let inbound = Inbound {
+        method: &method,
+        uri: inbound_uri,
+        headers: &inbound_headers,
+        client_credential_available,
+    };
+    let outbound = match outbound_for(resolved, &body, &inbound, &mut in_flight) {
+        Ok(outbound) => outbound,
+        Err(refusal) => {
+            return refused(state.capture.as_ref(), in_flight, refusal, &timings);
+        }
     };
 
+    // Read while `in_flight` is still ours: it is moved into the capture record
+    // on the streaming path below, and both of these are needed after that.
+    // `event_stream` is exactly the `bedrock && wants_stream` the response path
+    // used to recompute, now that the request half has moved out of this
+    // function.
+    let event_stream = in_flight.event_stream;
     // The decision is settled by here — `record_route` and the classifier both
-    // ran upstream of this — and `in_flight` is moved into the capture record
-    // on the streaming path, so this is read while it is still ours.
+    // ran upstream of this.
     let served = ServedBy::of(&in_flight);
 
     let relayed = match forward::forward(&state.client, outbound, &mut timings).await {
@@ -1491,9 +1663,24 @@ async fn relay(
             // provider's own bytes in a format it cannot read -- which looks
             // like a corrupt stream rather than an unsupported route.
             if resolved.translate.is_some() && encoder.is_none() {
-                return not_implemented(
-                    "this gateway can route this conversion but cannot encode the response for \
-                     it; the pair has no adapter",
+                // Recorded like the pre-dispatch refusals above, though it is
+                // not one: the upstream answered and the client is still handed
+                // an error. It reached this far without a row for the same
+                // reason they did -- `in_flight` is moved into the response body
+                // on the line after next, so the only `submit` on this path is
+                // one the stream makes later, and a `return` here made the whole
+                // request vanish.
+                return refused(
+                    state.capture.as_ref(),
+                    in_flight,
+                    Refusal::new(
+                        not_implemented(
+                            "this gateway can route this conversion but cannot encode the \
+                             response for it; the pair has no adapter",
+                        ),
+                        "no_response_encoder",
+                    ),
+                    &timings,
                 );
             }
 
@@ -1504,7 +1691,7 @@ async fn relay(
                     body,
                     encoder,
                     // Bedrock answers a translated request in frames, not SSE.
-                    if bedrock && wants_stream {
+                    if event_stream {
                         Some(tuneloop_core::eventstream::EventStreamDecoder::new())
                     } else {
                         None
@@ -1516,7 +1703,7 @@ async fn relay(
                     stored_headers(&headers),
                     timings,
                 ))
-            } else if bedrock && wants_stream {
+            } else if event_stream {
                 // Frames in, SSE out. The client cannot read what Bedrock sent.
                 axum::body::Body::new(crate::bedrock::BedrockBody::new(
                     body,
@@ -1859,6 +2046,112 @@ mod tests {
             .err()
             .expect("a provider with no credential must refuse");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A gateway that records, with the recorder's receiving end handed back so
+    /// a test can read what the request path submitted.
+    fn recording_state() -> (AppState, tokio::sync::mpsc::Receiver<Captured>) {
+        let (capture, rx) = crate::capture::for_test();
+        (
+            AppState {
+                registry: Arc::new(branch_registry()),
+                routing: Some(Arc::new(branch_tiers())),
+                pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+                prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+                classifier: None,
+                client: crate::client::build(),
+                keys: KeySet::from_raw_keys([TEST_KEY]),
+                capture: Some(capture),
+            },
+            rx,
+        )
+    }
+
+    /// An `InFlight` carrying a routing decision, as `proxy` would hand one to
+    /// `relay`. The decision is what makes this §3.7's case rather than a
+    /// named request's: a refused *routed* request is the one the fallback
+    /// feature needs to be able to count.
+    fn routed_flight() -> InFlight {
+        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        flight.model_requested = Some("tuneloop-auto".to_string());
+        flight.record_route(Some(Route {
+            tier: "t3".to_string(),
+            model: "claude-opus-5".to_string(),
+            reason: RouteReason::DefaultTier,
+            predicted: Some("claude-opus-5".to_string()),
+        }));
+        flight
+    }
+
+    /// §3.7, and R7's whole claim. `check_servable` proves every tier option
+    /// *resolves*; it proves nothing about whether the credential is there when
+    /// the request arrives. Before this, that refusal produced a 403 for the
+    /// client and no row at all — so the one failure class tier fallback exists
+    /// to act on was the one the capture data could not count.
+    #[tokio::test]
+    async fn a_routed_request_refused_for_its_credential_still_records_a_row() {
+        let (state, mut rx) = recording_state();
+        let mut resolved = provider(false, Credential::None);
+        resolved.missing_credential_env = Some("ANTHROPIC_API_KEY".to_string());
+
+        let response = relay(
+            &state,
+            &resolved,
+            routed_flight(),
+            false,
+            Method::POST,
+            &"/v1/messages".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"claude-opus-5"}"#),
+            Timings::start(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let row = rx.try_recv().expect("a refused request must record a row");
+        assert_eq!(row.status, 403);
+        assert_eq!(row.error_kind.as_deref(), Some("credential_refused"));
+        // The row has to name what it was refused *for*, or §3.11's case — a
+        // tier failing over from a subscription onto an AWS bill — is recorded
+        // without the half that moves the money.
+        assert_eq!(row.in_flight.provider_id, "anthropic");
+        assert_eq!(row.in_flight.model_upstream, "claude-opus-5");
+        assert_eq!(row.in_flight.route_model.as_deref(), Some("claude-opus-5"));
+        // Nothing reached the wire, which is this row's signature rather than a
+        // gap in it.
+        assert_eq!(row.dispatch_ms, None);
+    }
+
+    /// The same funnel, on the refusal that has nothing to do with credentials:
+    /// a Codex-shaped request that did not ask to stream. It answered 501 and
+    /// recorded nothing for exactly the same reason.
+    #[tokio::test]
+    async fn a_translated_request_that_will_not_stream_records_its_refusal() {
+        let (state, mut rx) = recording_state();
+        let mut resolved = provider(false, Credential::ApiKey("k".to_string()));
+        resolved.translate = Some(tuneloop_core::translate::Translation::new(
+            Wire::OpenaiResponses,
+            Wire::AnthropicMessages,
+        ));
+
+        let response = relay(
+            &state,
+            &resolved,
+            routed_flight(),
+            false,
+            Method::POST,
+            &"/v1/responses".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::from_static(br#"{"model":"claude-opus-5","input":"hi","stream":false}"#),
+            Timings::start(),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let row = rx.try_recv().expect("a refused request must record a row");
+        assert_eq!(row.error_kind.as_deref(), Some("translation_needs_stream"));
+        assert_eq!(row.dispatch_ms, None);
     }
 
     fn provider(allow_client_credential: bool, credential: Credential) -> Resolved {
