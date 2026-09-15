@@ -38,6 +38,13 @@ pub fn install_crypto_provider() {
 }
 
 pub fn build() -> TransportClient {
+    // Idempotent, and here rather than only in `main` because a client built
+    // without it does not fail — it *panics* on the first TLS handshake, which
+    // in a test means a confusing crash inside rustls and in any future caller
+    // means a panic on the request path. The one line that makes it
+    // unconditional is worth more than the convention that callers remember.
+    install_crypto_provider();
+
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);

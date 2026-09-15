@@ -10,11 +10,29 @@
 # structured answer in roughly 700-1200ms, against the 1.5s an Opus turn takes
 # to reach its first token.
 #
-# The gateway never reads this. Classification runs as a worker against the
-# Postgres queue, not on the request path -- see crates/cli/src/classify.rs for
-# why the capture task cannot host it.
+# Read by both, and they classify different traffic. The worker labels *named*
+# traffic off the request path, against the Postgres queue -- see
+# crates/cli/src/classify.rs for why the capture task cannot host it. The
+# gateway labels the `tuneloop-auto` turns that take a routing decision, in
+# process and before dispatch, because a label that arrives after the response
+# is a fact about history and cannot route anything.
+#
+# Neither redoes the other's work: the gateway writes `classifier_status` on
+# rows it labelled, and the worker claims only rows where that is null.
 classifier:
   model: bedrock-claude-haiku-4-5
+  # How long the request path waits before giving up and holding whatever the
+  # lineage was already running on (§8). The top of the design's 700-1200ms
+  # budget for a Haiku classification, rather than a margin over the measured
+  # p90 of 981ms: a deadline set from the observed distribution drifts with it
+  # and quietly absorbs a regression, while one set at the budget says that a
+  # classification slower than the design assumed is not worth a developer's
+  # wait. When this starts firing, the thing to change is the model or the
+  # prompt -- and the `classifier_timeout` rate is what says so.
+  #
+  # The worker has no such bound. A queue row that takes three seconds costs
+  # nobody a pause; this call sits in front of a first token.
+  timeout_ms: 1200
 
 # What `model: tuneloop-auto` resolves to.
 #

@@ -4,6 +4,7 @@ mod app;
 mod auth;
 mod bedrock;
 mod capture;
+mod classifier;
 mod client;
 mod error;
 mod forward;
@@ -88,6 +89,48 @@ async fn main() -> anyhow::Result<()> {
         None => tracing::info!("no `routing:` section: every request is served the model it names"),
     }
 
+    let client = client::build();
+    client::prewarm(&client, &base_urls).await;
+
+    // The request-path classifier, built only when this gateway does both. A
+    // `classifier:` section alone belongs to the offline worker and must not
+    // start failing a gateway that never routes; `routing:` alone is R3's
+    // behaviour, where every decision is the default tier and no call is made.
+    //
+    // Resolved here rather than on the first request that needs a label,
+    // because the alternative is a developer's ask discovering that the
+    // classifier provider has no usable credential — 900ms of deadline, a
+    // fall-through, and nothing anywhere saying why.
+    let classifier = match (&routing, &config.classifier) {
+        (Some(_), Some(configured)) => {
+            let resolved = registry
+                .resolve(
+                    &configured.model,
+                    tuneloop_core::config::Wire::AnthropicMessages,
+                )
+                .with_context(|| {
+                    format!("resolving the classifier model `{}`", configured.model)
+                })?;
+            let deadline = std::time::Duration::from_millis(configured.timeout_ms);
+            let classifier =
+                classifier::Classifier::new(client.clone(), &configured.model, &resolved, deadline)
+                    .context("building the request-path classifier")?;
+            tracing::info!(
+                model = %classifier.model_id(),
+                deadline_ms = configured.timeout_ms,
+                "classifier on the request path"
+            );
+            Some(Arc::new(classifier))
+        }
+        (Some(_), None) => {
+            tracing::info!(
+                "no `classifier:` section: routed turns take the default tier without a label"
+            );
+            None
+        }
+        (None, _) => None,
+    };
+
     // Keys come from the database when there is one, with ROUTER_API_KEYS as an
     // additive escape hatch for CI and first boot. Refusing to start with none
     // is deliberate: an unauthenticated proxy holding provider credentials is
@@ -99,9 +142,6 @@ async fn main() -> anyhow::Result<()> {
             .filter(|key| !key.trim().is_empty())
             .collect::<Vec<_>>(),
     );
-
-    let client = client::build();
-    client::prewarm(&client, &base_urls).await;
 
     let prefix_table = open_prefix_table().await?;
     let pin_table = open_pin_table().await?;
@@ -182,6 +222,7 @@ async fn main() -> anyhow::Result<()> {
         // it, which is where §8 requires the write to be -- after a dispatch
         // that actually succeeded.
         pins: pin_table,
+        classifier,
         client,
         keys,
         capture: Some(capture),

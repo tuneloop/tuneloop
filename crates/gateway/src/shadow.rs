@@ -190,8 +190,22 @@ impl RoutingShadow {
                 // into a silent miss on every continuation of the turn the pin
                 // exists to hold together.
                 model: in_flight.gateway_model(),
-                // No classifier on this path until R4.
-                task_type: None,
+                // What the request path's classifier called this ask, when one
+                // ran — which is exactly the set of turns that pin, because
+                // `pins()` and "classifies" are the same predicate (§9's
+                // invariant, and the reason this field exists at all).
+                //
+                // Null on named traffic and on any routed turn whose classifier
+                // did not answer. Deliberately *not* backfilled from the
+                // offline worker's later label: this field is what the decision
+                // was taken on, and a value nothing acted on would make a
+                // `plan → implement` comparison in R5 read against a label that
+                // arrived after the fact.
+                task_type: in_flight
+                    .classified
+                    .as_ref()
+                    .and_then(|outcome| outcome.task_type)
+                    .map(|task_type| task_type.as_str().to_string()),
             };
             if let Err(error) = self
                 .pins

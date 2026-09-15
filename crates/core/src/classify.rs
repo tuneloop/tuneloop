@@ -24,7 +24,8 @@
 
 use serde_json::{json, Value};
 
-use crate::config::Wire;
+use crate::config::{Credential, Transport, Wire};
+use crate::registry::Resolved;
 use crate::turn::{is_synthetic, strip_reminders};
 
 /// The enum from `classify-turns.ts`, in its order. Ported exactly.
@@ -693,6 +694,87 @@ pub fn invoke_body(context: &TurnContext) -> Value {
         }],
         "tool_choice": { "type": "tool", "name": TOOL_NAME },
     })
+}
+
+/// Where a classification call goes, and what authenticates it.
+///
+/// One place knows that this is Bedrock-only, and the reason it is one place is
+/// that there are now two callers: the queue worker in `cli/classify.rs` and the
+/// request path. The body [`invoke_body`] builds is an Anthropic Messages body
+/// whatever the transport, but the URL and the credential are not — and the
+/// failure of guessing at an untested transport is a call that fails on the
+/// first request rather than at startup, which on the request path means a
+/// developer's turn rather than a log line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    /// The full URL of the non-streaming `InvokeModel` call.
+    pub url: String,
+    /// The Bedrock API key, as a bearer token.
+    pub bearer: String,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum EndpointError {
+    #[error(
+        "the classifier model `{model}` resolves to a `{transport}` transport; only bedrock is \
+         implemented. The classifier body is an Anthropic Messages body on any transport, but \
+         the URL and the auth are not"
+    )]
+    UnsupportedTransport { model: String, transport: String },
+    #[error(
+        "provider `{provider}` serves the classifier model `{model}` but has no Bedrock API key; \
+         SigV4 for the classifier is not implemented"
+    )]
+    NoBearerToken { provider: String, model: String },
+}
+
+impl Endpoint {
+    /// Resolve a classifier call against the provider the registry picked.
+    ///
+    /// Deliberately **not** this gateway's own inbound route, which would be
+    /// the tempting shortcut since the credentials are already configured. A
+    /// classification arriving as a captured request satisfies the offline
+    /// queue's own predicate and schedules another; on the request path it
+    /// would be worse still, a live relay calling itself. Both callers reach
+    /// the provider directly, which is what makes the recursion unavailable
+    /// rather than merely avoided.
+    pub fn resolve(model_id: &str, resolved: &Resolved) -> Result<Self, EndpointError> {
+        if resolved.transport != Transport::Bedrock {
+            return Err(EndpointError::UnsupportedTransport {
+                model: model_id.to_string(),
+                transport: resolved.transport.to_string(),
+            });
+        }
+        let Credential::BedrockBearer(token) = &resolved.credential else {
+            return Err(EndpointError::NoBearerToken {
+                provider: resolved.provider_id.clone(),
+                model: model_id.to_string(),
+            });
+        };
+        let path = crate::bedrock::upstream_path(&resolved.upstream_model, false);
+        Ok(Endpoint {
+            url: format!("{}{path}", resolved.base_url),
+            bearer: token.clone(),
+        })
+    }
+}
+
+/// Which price list a classifier call bills against.
+///
+/// A Bedrock provider prices under the literal `bedrock` key rather than under
+/// its `price_list`, because `price_for` uses that key to recognise an
+/// inference-profile id and unwrap it to the vendor and model it is really
+/// charging for. Handing it the wire's list instead looks up
+/// `us.anthropic.claude-haiku-4-5-20251001-v1:0` in the `anthropic` table, which
+/// holds `claude-haiku-4-5` — no exact hit, no date-stripped hit and no prefix
+/// hit, so it silently returns no price at all. The same rule
+/// `InFlight::price_key` applies on the request path, stated once for both
+/// classifier callers.
+pub fn price_key(resolved: &Resolved) -> &str {
+    match resolved.transport {
+        Transport::Bedrock => "bedrock",
+        _ => &resolved.price_list,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

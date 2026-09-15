@@ -344,6 +344,29 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Classifier {
     pub model: String,
+    /// How long the request path waits for a label before giving up and
+    /// holding what the lineage was already running on (§8).
+    ///
+    /// Read only by the gateway; the offline worker has its own, far looser
+    /// bound, because a queue row that takes three seconds costs nobody a
+    /// pause. Here the call sits in front of a developer's first token, so the
+    /// deadline is the promise and the classification is the best effort.
+    #[serde(default = "default_classifier_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+/// The top of §4's 700–1200ms budget for a Haiku classification, which is the
+/// figure the design reasons about and the launch post quotes against.
+///
+/// Deliberately the budget's ceiling rather than a margin over the measured
+/// p90 of 981ms. The two say different things: a deadline set from the
+/// observed distribution drifts with it and quietly absorbs a regression,
+/// while a deadline set at the budget is a statement that a classification
+/// slower than the design assumed is not worth a developer's wait. When this
+/// starts firing, the number to change is the model or the prompt, and the
+/// fall-through rate is what says so.
+fn default_classifier_timeout_ms() -> u64 {
+    1_200
 }
 
 /// A resolved credential. `Debug` prints placeholders, never material.
@@ -639,9 +662,32 @@ mod tests {
         assert_eq!(
             config.classifier,
             Some(Classifier {
-                model: "bedrock-claude-haiku-4-5".into()
+                model: "bedrock-claude-haiku-4-5".into(),
+                timeout_ms: 1_200,
             })
         );
+    }
+
+    /// The deadline is seeded rather than required, for the same reason the
+    /// horizon is: a config written before this field existed still has to
+    /// boot, and a gateway that refused one would turn a new field into a
+    /// deployment incident. A wrong seed is visible in the fall-through rate;
+    /// an absent one would be a startup failure nobody could act on.
+    #[test]
+    fn the_classifier_deadline_has_a_seed_and_can_be_stated() {
+        let seeded = Config::from_yaml(
+            &format!("classifier:\n  model: bedrock-claude-haiku-4-5\n{SAMPLE}"),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(seeded.classifier.unwrap().timeout_ms, 1_200);
+
+        let stated = Config::from_yaml(
+            &format!("classifier:\n  model: bedrock-claude-haiku-4-5\n  timeout_ms: 400\n{SAMPLE}"),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(stated.classifier.unwrap().timeout_ms, 400);
     }
 
     /// The ConfigMap in `deploy/k8s/gateway.yaml` is a hand-maintained copy of
@@ -698,7 +744,9 @@ mod tests {
             routing.routes(&routing.model_id),
             "the configured id must route"
         );
-        let route = routing.resolve(crate::routing::Basis::Own);
+        let route = routing.resolve(crate::routing::Basis::Own(
+            crate::routing::Classification::NotAttempted,
+        ));
         assert_eq!(route.tier, routing.default_tier);
         registry
             .resolve(&route.model, Wire::AnthropicMessages)
