@@ -15,6 +15,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::capability::Capabilities;
 use crate::registry::Registry;
 
 #[derive(Debug, thiserror::Error)]
@@ -216,6 +217,14 @@ pub enum ModelSpec {
         /// model that actually has a native 1M context window upstream.
         #[serde(default)]
         context_1m: bool,
+        /// What this model declines to serve. See [`crate::capability`] for the
+        /// polarity: absent is permissive, and only an explicit `false`
+        /// restricts, so a model entry without these behaves as it always did.
+        ///
+        /// Flattened rather than nested under a `capabilities:` key so the file
+        /// reads as one fact per line, the way `context_1m` above already does.
+        #[serde(flatten, default)]
+        capabilities: Capabilities,
     },
 }
 
@@ -241,6 +250,20 @@ impl ModelSpec {
         match self {
             ModelSpec::Bare(_) => false,
             ModelSpec::Mapped { context_1m, .. } => *context_1m,
+        }
+    }
+
+    /// What this model declines to serve.
+    ///
+    /// A bare entry — a plain name, and every glob — has nowhere to write a
+    /// restriction and therefore declares none. That is a real gap rather than
+    /// an oversight: `claude-*` and `o*` stay permissive, so a model reached
+    /// only through a glob is never filtered. Giving one a restriction means
+    /// naming it explicitly.
+    pub fn capabilities(&self) -> Capabilities {
+        match self {
+            ModelSpec::Bare(_) => Capabilities::default(),
+            ModelSpec::Mapped { capabilities, .. } => capabilities.clone(),
         }
     }
 }
@@ -646,6 +669,7 @@ fn resolve_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translate::Effort;
 
     #[test]
     fn a_config_with_no_classifier_still_loads() {
@@ -733,6 +757,47 @@ mod tests {
     /// `timeout_ms` diverged, the same way the old version of
     /// `the_cluster_configmap_carries_the_same_routing_section` kept passing
     /// while `rules:` and the EV tuning fields drifted underneath it.
+    /// The strongest form of the same check: the ConfigMap's copy and the repo
+    /// file are the *same text*, not merely the same in the sections someone
+    /// remembered to compare.
+    ///
+    /// The section-by-section tests below predate this and are kept, because
+    /// when they fail they say which section moved. This one says only "they
+    /// differ", and catches everything they do not -- the `providers:` list
+    /// among them, which is where a model's declared capabilities live. A wrong
+    /// one there is not cosmetic: `supports_native_structured_output` has no
+    /// remedy, so a stale copy would route a structured-output request up a tier
+    /// on the cluster while every test here passed.
+    #[test]
+    fn the_cluster_configmap_is_the_repo_file_verbatim() {
+        let manifest = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/k8s/gateway.yaml"
+        ))
+        .unwrap();
+        let embedded = serde_yaml::Deserializer::from_str(&manifest)
+            .filter_map(|doc| serde_yaml::Value::deserialize(doc).ok())
+            .find(|value| value["metadata"]["name"].as_str() == Some("router-config"))
+            .and_then(|value| {
+                value["data"]["router.config.yaml"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .expect("a router-config ConfigMap carrying router.config.yaml");
+
+        assert_eq!(
+            embedded.trim_end(),
+            std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../router.config.yaml"
+            ))
+            .unwrap()
+            .trim_end(),
+            "deploy/k8s/gateway.yaml's embedded copy has drifted from router.config.yaml -- \
+             re-embed the repo file, indented four spaces, under `router.config.yaml: |`"
+        );
+    }
+
     #[test]
     fn the_cluster_configmap_names_the_same_classifier_model() {
         let cluster = cluster_config().classifier;
@@ -774,6 +839,7 @@ mod tests {
                 incumbent: crate::routing::Incumbent::None,
             },
             &crate::routing::unpriced,
+            &crate::capability::Demands::default(),
         );
         assert_eq!(route.tier, routing.default_tier);
         registry
@@ -928,6 +994,63 @@ providers:
             cfg.providers[1].models[0].upstream_template(),
             Some("glm-5.2-turbo")
         );
+    }
+
+    #[test]
+    fn capability_flags_survive_the_untagged_flatten() {
+        // `ModelSpec` is an untagged enum and `Capabilities` is flattened into
+        // its mapped arm. Both of those use serde's buffering deserializer, and
+        // the combination is quietly fragile -- a mapped entry that fails to
+        // deserialize does not error, it falls through to `Bare` and the flags
+        // vanish. So this asserts the fields arrive rather than trusting it.
+        let yaml = r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    models:
+      - id: claude-haiku-4-5
+        supports_adaptive_thinking: false
+        supports_output_config: false
+        supports_native_structured_output: true
+        supports_mid_conversation_system: false
+        reasoning_effort_levels: [none, low, medium, high]
+      - id: bedrock-claude-opus-5
+        upstream_id: us.anthropic.claude-opus-5
+        context_1m: true
+      - claude-opus-5
+"#;
+        let cfg = Config::from_yaml(yaml, "test").expect("parses");
+        let models = &cfg.providers[0].models;
+
+        let haiku = models[0].capabilities();
+        assert_eq!(models[0].pattern(), "claude-haiku-4-5");
+        assert_eq!(haiku.supports_adaptive_thinking, Some(false));
+        assert_eq!(haiku.supports_output_config, Some(false));
+        assert_eq!(haiku.supports_native_structured_output, Some(true));
+        assert_eq!(haiku.supports_mid_conversation_system, Some(false));
+        assert_eq!(
+            haiku.reasoning_effort_levels,
+            Some(vec![
+                Effort::None,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High
+            ])
+        );
+
+        // A mapped entry that declares no capabilities still parses, still
+        // carries its other fields, and restricts nothing.
+        assert!(models[1].context_1m());
+        assert_eq!(
+            models[1].upstream_template(),
+            Some("us.anthropic.claude-opus-5")
+        );
+        assert_eq!(models[1].capabilities(), Capabilities::default());
+
+        // And a bare entry has nowhere to put one.
+        assert_eq!(models[2].capabilities(), Capabilities::default());
     }
 
     #[test]

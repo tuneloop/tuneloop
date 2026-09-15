@@ -11,11 +11,13 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable};
+use tuneloop_core::capability::{Capabilities, Demands};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::pin::{PinKey, PinTable};
 use tuneloop_core::routing::{
-    Basis, Classification, Incumbent, ModelFacts, PinLookup, Probe, Route, RouteReason, Routing,
+    Basis, Classification, Incumbent, ModelFacts, Models, PinLookup, Probe, Route, RouteReason,
+    Routing,
 };
 use tuneloop_core::turn::Turn;
 use tuneloop_core::{peek, Registry, Resolved};
@@ -307,10 +309,11 @@ async fn count_tokens(
     let route = match state.routing.as_deref() {
         Some(routing) if routing.routes(&model) => {
             let pin = read_pin(&*state.pins, &mut in_flight).await;
-            let models = |gateway_model: &str| {
-                model_facts(&state.registry, Wire::AnthropicMessages, gateway_model)
+            let models = RegistryModels {
+                registry: &state.registry,
+                protocol: Wire::AnthropicMessages,
             };
-            Some(routing.resolve(Basis::Inherited(pin), &models))
+            Some(routing.resolve(Basis::Inherited(pin), &models, &Demands::default()))
         }
         _ => None,
     };
@@ -759,8 +762,10 @@ async fn proxy(
                 // underneath it, so there is nothing here a label would change.
                 // `Incumbent::None` is the literal truth -- the thing it was
                 // running on is exactly what stopped resolving.
-                let models =
-                    |gateway_model: &str| model_facts(&state.registry, protocol, gateway_model);
+                let models = RegistryModels {
+                    registry: &state.registry,
+                    protocol,
+                };
                 *held = Route {
                     reason: RouteReason::TargetUnresolvable,
                     ..routing.resolve(
@@ -769,6 +774,7 @@ async fn proxy(
                             incumbent: Incumbent::None,
                         },
                         &models,
+                        &Demands::default(),
                     )
                 };
                 resolution = state.registry.resolve(&held.model, protocol);
@@ -779,6 +785,23 @@ async fn proxy(
     let resolved = match resolution {
         Ok(resolved) => resolved,
         Err(error) => return not_found(&error.to_string()),
+    };
+
+    // Reshape the body so the model just chosen will accept it.
+    //
+    // Routing already declined every option it could not reconcile, so anything
+    // left here is a difference it knows how to close -- restating reasoning in
+    // the legacy vocabulary, lowering an effort rung, converting a
+    // mid-conversation `system` turn where it stands. A request needing none of
+    // that is untouched and keeps the verbatim byte relay.
+    //
+    // The parse is a second one, and it is bought rather than assumed: a model
+    // that declares nothing cannot refuse anything, so `declares_nothing`
+    // short-circuits before any body is read. Only traffic aimed at an annotated
+    // model pays, and only that traffic was 400ing.
+    let body = match route.as_ref() {
+        Some(route) => reshape(&state.registry, &route.model, body),
+        None => body,
     };
 
     in_flight.record_route(route);
@@ -850,9 +873,16 @@ async fn route_auto(
         None => Turn::Indeterminate,
     };
 
+    // What this request needs of whatever serves it -- the fourth reader of the
+    // parse above, and the reason routing can refuse a tier target without ever
+    // touching the body again. An unparseable body demands nothing, which is the
+    // permissive answer and matches what `Turn::Indeterminate` already does with
+    // everything else it could not read.
+    let demands = parsed.as_ref().map(Demands::of).unwrap_or_default();
+
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
-    let models = |gateway_model: &str| model_facts(registry, protocol, gateway_model);
+    let models = RegistryModels { registry, protocol };
 
     if turn.inherits() {
         let pin = read_pin(pins, in_flight).await;
@@ -862,6 +892,7 @@ async fn route_auto(
                 _ => Basis::Inherited(pin),
             },
             &models,
+            &demands,
         );
     }
 
@@ -875,7 +906,7 @@ async fn route_auto(
     // prefix of its own, so the developer's cache is not evidence about it and
     // it has nothing of theirs to break.
     if let Turn::Harness(prompt) = turn {
-        return routing.resolve(Basis::Harness(prompt), &models);
+        return routing.resolve(Basis::Harness(prompt), &models, &demands);
     }
 
     // What is left is `User | Subagent` -- exactly `Turn::pins()`, and exactly
@@ -936,7 +967,71 @@ async fn route_auto(
             incumbent,
         },
         &models,
+        &demands,
     )
+}
+
+/// Apply whatever the chosen model needs before the body goes upstream.
+///
+/// Returns the original bytes unless a remedy actually fired, so the common case
+/// costs one capability lookup and no allocation.
+fn reshape(registry: &Registry, gateway_model: &str, body: Bytes) -> Bytes {
+    let capabilities = registry.capabilities(gateway_model);
+    if capabilities.declares_nothing() {
+        return body;
+    }
+    let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let Some(plan) = capabilities.plan(&Demands::of(&parsed)) else {
+        // Routing should not have chosen a model with an unremediable gap, so
+        // this is a disagreement between the two rather than a live case. Send
+        // what the client sent and let the upstream be the authority, which is
+        // the same answer every other unreadable-body path gives.
+        return body;
+    };
+    if plan.is_empty() {
+        return body;
+    }
+    let applied = plan.apply(&mut parsed);
+    match serde_json::to_vec(&parsed) {
+        Ok(rewritten) => {
+            // Logged and not yet a column, which is the same place a
+            // cross-wire translation's `dropped` list sits today. It belongs on
+            // the row -- "how often is a body reshaped, and into what" is an
+            // aggregate question -- and that is a capture change rather than a
+            // routing one.
+            tracing::debug!(
+                model = gateway_model,
+                ?applied,
+                "reshaped the body for the target model"
+            );
+            Bytes::from(rewritten)
+        }
+        Err(_) => body,
+    }
+}
+
+/// The registry, answering the two questions routing asks about a candidate.
+///
+/// A struct rather than the closure this used to be, because [`Models`] now has
+/// a second method and a closure can only supply the first -- and the default
+/// for the one it cannot supply is "declares nothing", which is permissive. A
+/// closure here would therefore compile, route, and silently never filter
+/// anything, which is the exact failure this whole change exists to remove.
+struct RegistryModels<'a> {
+    registry: &'a Registry,
+    protocol: Wire,
+}
+
+impl Models for RegistryModels<'_> {
+    fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
+        model_facts(self.registry, self.protocol, gateway_model)
+    }
+
+    fn capabilities(&self, gateway_model: &str) -> Capabilities {
+        self.registry.capabilities(gateway_model)
+    }
 }
 
 /// What only the registry and the price table can say about a candidate model.

@@ -1004,7 +1004,11 @@ mod tests {
 
         let names: std::collections::HashSet<&str> =
             HarnessPrompt::ALL.iter().map(|p| p.as_str()).collect();
-        assert_eq!(names.len(), HarnessPrompt::ALL.len(), "two kinds share a name");
+        assert_eq!(
+            names.len(),
+            HarnessPrompt::ALL.len(),
+            "two kinds share a name"
+        );
 
         // The typo §7 names. It has to be `None` rather than anything, because
         // the whole point of validating at load is that this cannot be written

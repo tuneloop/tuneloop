@@ -1,0 +1,871 @@
+//! What a model declines to serve, and what a request is asking for.
+//!
+//! Every upstream 400 the cluster returned in a 24-hour window — all 21 — was a
+//! tier target refusing a feature the request carried, and every one of them was
+//! on the cheapest tier. The tier list names models as interchangeable options
+//! and nothing asked whether the chosen one could serve the body. This module is
+//! that question, split in two halves: [`Capabilities`] is what a model config
+//! declares it will not do, and [`Demands`] is what one request needs.
+//!
+//! ## Polarity, and there is one rule
+//!
+//! `None` means **nothing was declared**, which is permissive. Only an explicit
+//! `Some(false)` ever removes a model from consideration. So a model entry with
+//! no capability fields behaves exactly as it did before this module existed,
+//! and the config annotates *restrictions* rather than models.
+//!
+//! The accepted cost is that this fails open: a newly added model with an
+//! undeclared restriction gets a 400 until someone writes the flag down. That is
+//! the right trade while one model is annotated. LiteLLM's answer once it is not
+//! is a pattern→capability layer so a *family* is declared once; when a second
+//! and third model need the same three lines, build that instead of copying rows.
+//!
+//! This is deliberately unlike LiteLLM, whose polarity is inconsistent enough to
+//! be its own bug surface: `_supports_factory` fails closed, its
+//! `_is_explicitly_disabled_factory` twin fails open, and one flag
+//! (`supports_none_reasoning_effort`) is opt-out on OpenAI and opt-in on Azure.
+//!
+//! ## `output_config` is two slots, not one
+//!
+//! The field carries `effort` (reasoning) and `format` (structured output), and
+//! on `claude-haiku-4-5` they behave *oppositely*: of the captured corpus, every
+//! body carrying `effort` was refused and the one carrying `format` alone was
+//! served. They are separate capabilities here for that reason, and a remedy
+//! that removes one must leave the other in place — the `format` bodies are
+//! Claude Code's conversation-title calls, which [`crate::turn`] already reads
+//! and which the routing rules deliberately send to the cheapest tier.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::translate::Effort;
+
+/// What a model will not do, as its config declares it.
+///
+/// Field names are LiteLLM's. Not because their data is authoritative — their
+/// entry for `claude-haiku-4-5` omits two of the three flags that actually
+/// matter here — but because a gateway chained in front of or behind one should
+/// not invent a second vocabulary for the same facts, which is the same reason
+/// [`Effort::from_thinking_budget`] buckets on their thresholds.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct Capabilities {
+    /// `thinking: {"type": "adaptive"}`.
+    pub supports_adaptive_thinking: Option<bool>,
+    /// The `effort` slot of `output_config`.
+    pub supports_output_config: Option<bool>,
+    /// The `format` slot of `output_config`. Orthogonal to the one above, and
+    /// LiteLLM's map holds both counterexamples: their `claude-haiku-4-5` takes
+    /// `format` and not `effort`, their `claude-sonnet-5` the reverse.
+    pub supports_native_structured_output: Option<bool>,
+    /// A `role: "system"` message after the conversation has started.
+    pub supports_mid_conversation_system: Option<bool>,
+    /// Which rungs the `effort` slot accepts, when it accepts any.
+    ///
+    /// A set rather than the five booleans LiteLLM spells this with, because
+    /// they superseded those with a list of their own once it was clear the
+    /// booleans could not say "medium but not max" without five more of them.
+    pub reasoning_effort_levels: Option<Vec<Effort>>,
+}
+
+/// What one request needs of whatever serves it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Demands {
+    pub adaptive_thinking: bool,
+    /// From `output_config.effort`. `None` covers both "absent" and a label we
+    /// do not know, and the second is deliberate: an unrecognised rung is not
+    /// evidence that the model refuses it.
+    pub effort: Option<Effort>,
+    /// `output_config.format` is present.
+    pub structured_output: bool,
+    /// A `system` message after the leading run.
+    pub mid_conversation_system: bool,
+    /// One of those sits between an assistant `tool_use` and the `tool_result`
+    /// answering it, where converting it to a user turn would separate the two.
+    ///
+    /// No captured body has this shape -- every mid-conversation `system` in the
+    /// corpus is preceded by a `user` turn and followed by an `assistant` one --
+    /// so rather than port LiteLLM's reordering for a case we have never seen,
+    /// this refuses the remedy and lets the request escalate a tier. Handling
+    /// the shape we have and declining the shape we have not is the honest
+    /// trade; a silently mis-ordered body would be the other kind of bug.
+    pub system_splits_a_tool_pair: bool,
+    /// `max_tokens`, because a legacy thinking budget has to fit inside it.
+    pub max_tokens: Option<u64>,
+}
+
+/// One thing a model was asked for and does not do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unmet {
+    AdaptiveThinking,
+    /// The `effort` slot at all.
+    EffortUnsupported,
+    /// The slot, but not at this rung.
+    EffortLevel(Effort),
+    StructuredOutput,
+    MidConversationSystem,
+}
+
+impl Demands {
+    /// Read a request body.
+    ///
+    /// Takes the parsed `Value` rather than bytes because the only caller that
+    /// needs this has already paid for the parse — `route_auto` states the
+    /// accepted cost as one parse per routed request and reads it three times
+    /// over; this is the fourth reader, not a fifth parse.
+    pub fn of(body: &Value) -> Self {
+        let output_config = body.get("output_config");
+        Demands {
+            adaptive_thinking: body
+                .get("thinking")
+                .and_then(|thinking| thinking.get("type"))
+                .and_then(Value::as_str)
+                == Some("adaptive"),
+            effort: output_config
+                .and_then(|config| config.get("effort"))
+                .and_then(Value::as_str)
+                .and_then(Effort::from_label),
+            structured_output: output_config
+                .and_then(|config| config.get("format"))
+                .is_some(),
+            mid_conversation_system: mid_conversation_system(body),
+            system_splits_a_tool_pair: system_splits_a_tool_pair(body),
+            max_tokens: body.get("max_tokens").and_then(Value::as_u64),
+        }
+    }
+}
+
+/// Whether a `system` entry sits between an assistant `tool_use` and the
+/// `tool_result` that answers it.
+fn system_splits_a_tool_pair(body: &Value) -> bool {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let has_block = |message: &Value, kind: &str| {
+        message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block.get("type").and_then(Value::as_str) == Some(kind))
+            })
+    };
+    messages.windows(3).any(|window| {
+        window[1].get("role").and_then(Value::as_str) == Some("system")
+            && has_block(&window[0], "tool_use")
+            && has_block(&window[2], "tool_result")
+    })
+}
+
+/// Whether a `system` message appears after the conversation has started.
+///
+/// The leading run is skipped, and the distinction is not pedantry: a *leading*
+/// system entry is rejected by every model and has to be hoisted into the
+/// top-level `system` field, which is a different problem with a different fix.
+/// What is at issue here is one arriving mid-conversation, which some models
+/// take in place and others refuse. Claude Code emits exactly that shape — its
+/// bodies open with a `user` message and put the expansion after it.
+fn mid_conversation_system(body: &Value) -> bool {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    messages
+        .iter()
+        .map(|message| message.get("role").and_then(Value::as_str))
+        .skip_while(|role| *role == Some("system"))
+        .any(|role| role == Some("system"))
+}
+
+impl Capabilities {
+    /// Everything this request asks for that this model declines.
+    ///
+    /// Empty means it serves the body as sent. The list is not truncated at the
+    /// first finding on purpose: the upstream reports whichever incompatibility
+    /// it validated first, so a body that carries three of these comes back
+    /// naming one, and fixing only what the error said earns a new error.
+    pub fn unmet(&self, demands: &Demands) -> Vec<Unmet> {
+        let declines = |flag: Option<bool>| flag == Some(false);
+        let mut unmet = Vec::new();
+
+        if demands.adaptive_thinking && declines(self.supports_adaptive_thinking) {
+            unmet.push(Unmet::AdaptiveThinking);
+        }
+
+        if let Some(effort) = demands.effort {
+            if declines(self.supports_output_config) {
+                unmet.push(Unmet::EffortUnsupported);
+            } else if let Some(levels) = &self.reasoning_effort_levels {
+                // An empty list is a declaration that no rung is accepted, not
+                // an absent one -- `None` is how "not declared" is said here.
+                if !levels.contains(&effort) {
+                    unmet.push(Unmet::EffortLevel(effort));
+                }
+            }
+        }
+
+        if demands.structured_output && declines(self.supports_native_structured_output) {
+            unmet.push(Unmet::StructuredOutput);
+        }
+
+        if demands.mid_conversation_system && declines(self.supports_mid_conversation_system) {
+            unmet.push(Unmet::MidConversationSystem);
+        }
+
+        unmet
+    }
+
+    /// Whether anything is declared here at all.
+    ///
+    /// A model that declares nothing cannot refuse anything, so a caller can
+    /// skip building [`Demands`] for it entirely — which is what keeps the
+    /// request path for every un-annotated model exactly as cheap as it was.
+    pub fn declares_nothing(&self) -> bool {
+        *self == Capabilities::default()
+    }
+
+    /// Whether this model serves the request exactly as sent.
+    pub fn serves(&self, demands: &Demands) -> bool {
+        self.unmet(demands).is_empty()
+    }
+
+    /// What it would take for this model to serve the request.
+    ///
+    /// `Some(empty)` is "as sent". `Some(remedies)` is "after these". `None` is
+    /// a gap with no remedy, which is what makes the model ineligible.
+    ///
+    /// **A remedy is a property of the gap, not of the model.** The config says
+    /// only what a model will not do; what to do about each refusal is decided
+    /// here, once, for every model that refuses the same thing.
+    pub fn plan(&self, demands: &Demands) -> Option<Plan> {
+        let unmet = self.unmet(demands);
+        if unmet.is_empty() {
+            return Some(Plan::default());
+        }
+
+        let mut remedies = Vec::new();
+        // Both reasoning gaps end in the same rewrite, so they are collected and
+        // emitted once: a body carrying adaptive thinking *and* an effort would
+        // otherwise get two conflicting `thinking` blocks written over each
+        // other, and which one survived would depend on iteration order.
+        let mut restate_reasoning = false;
+
+        for gap in unmet {
+            match gap {
+                Unmet::AdaptiveThinking | Unmet::EffortUnsupported => restate_reasoning = true,
+                Unmet::EffortLevel(wanted) => {
+                    // Lower the rung rather than abandon the vocabulary. This
+                    // keeps adaptive thinking *and* `output_config.format`,
+                    // which the fold below gives up -- so it is tried first
+                    // wherever the model takes the slot at all.
+                    remedies.push(Remedy::ClampEffort(self.highest_rung_under(wanted)?));
+                }
+                Unmet::MidConversationSystem => {
+                    if demands.system_splits_a_tool_pair {
+                        return None;
+                    }
+                    remedies.push(Remedy::SystemAsUserTurn);
+                }
+                // The schema is the request. There is no smaller version of it
+                // to send, and inlining it into the prompt as LiteLLM does on
+                // Bedrock Invoke is unenforced -- a caller that asked for a
+                // guarantee would get prose back and no way to tell.
+                Unmet::StructuredOutput => return None,
+            }
+        }
+
+        if restate_reasoning {
+            remedies.push(self.restated_reasoning(demands)?);
+        }
+        Some(Plan { remedies })
+    }
+
+    /// The dearest rung this model declares that is no dearer than `wanted`.
+    fn highest_rung_under(&self, wanted: Effort) -> Option<Effort> {
+        self.reasoning_effort_levels
+            .as_ref()?
+            .iter()
+            .copied()
+            .filter(|rung| *rung <= wanted)
+            .max()
+    }
+
+    /// The reasoning request restated in the vocabulary this model does speak.
+    ///
+    /// `output_config.effort` says how hard to think; legacy `thinking` says the
+    /// same thing as a token budget, which is why this is a translation rather
+    /// than a loss. An adaptive request that names no effort has no number to
+    /// carry across, and takes the middle rung -- the same default LiteLLM uses
+    /// when it downgrades an adaptive model.
+    fn restated_reasoning(&self, demands: &Demands) -> Option<Remedy> {
+        let effort = demands.effort.unwrap_or(Effort::Medium);
+        let Some(wanted) = effort.to_thinking_budget() else {
+            // `effort: none` means do not think, which legacy states as a type
+            // rather than as a number.
+            return Some(Remedy::DisableThinking);
+        };
+        // Anthropic's floor. A budget under it is refused outright, so a rung
+        // that maps below it is raised rather than sent and rejected.
+        const MIN_BUDGET: u64 = 1024;
+        let budget = wanted.max(MIN_BUDGET);
+        match demands.max_tokens {
+            // The budget is part of `max_tokens`, not additional to it, so it
+            // has to leave room for an answer. Nothing to shrink into here: a
+            // ceiling this low cannot carry a thinking block at all, and
+            // emitting an invalid pair would trade a 400 we predicted for one
+            // we caused.
+            Some(max) if max <= MIN_BUDGET => None,
+            Some(max) => Some(Remedy::LegacyThinking(budget.min(max - 1))),
+            None => Some(Remedy::LegacyThinking(budget)),
+        }
+    }
+}
+
+/// A change that makes a model able to serve a request it would otherwise
+/// refuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remedy {
+    /// Restate reasoning as legacy `thinking: {type: enabled, budget_tokens}`
+    /// and take `effort` out of `output_config`.
+    LegacyThinking(u64),
+    /// The same move for `effort: none`, which legacy says as a type.
+    DisableThinking,
+    /// Lower `output_config.effort` to a rung this model accepts, touching that
+    /// one key.
+    ClampEffort(Effort),
+    /// Convert each mid-conversation `system` entry to a `user` turn, in place.
+    SystemAsUserTurn,
+}
+
+/// The remedies one request needs before one model will serve it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub remedies: Vec<Remedy>,
+}
+
+impl Plan {
+    /// Nothing to do: the body goes upstream as the client sent it.
+    pub fn is_empty(&self) -> bool {
+        self.remedies.is_empty()
+    }
+
+    /// Rewrite the body so the chosen model will serve it.
+    ///
+    /// Returns what was changed, for the record rather than for the client --
+    /// the same reason [`crate::translate::Translated::dropped`] exists, so a
+    /// capability going missing shows up in a query rather than nowhere.
+    ///
+    /// Mutates in place, and the caller reserialises only if this returns a
+    /// non-empty list: a request needing nothing keeps the verbatim-forward path
+    /// and never pays for a parse it did not already owe.
+    pub fn apply(&self, body: &mut Value) -> Vec<&'static str> {
+        let mut applied = Vec::new();
+        for remedy in &self.remedies {
+            match remedy {
+                Remedy::LegacyThinking(budget) => {
+                    set(
+                        body,
+                        "thinking",
+                        json!({"type": "enabled", "budget_tokens": budget}),
+                    );
+                    take_effort(body);
+                    applied.push("output_config.effort->thinking.budget_tokens");
+                }
+                Remedy::DisableThinking => {
+                    set(body, "thinking", json!({"type": "disabled"}));
+                    take_effort(body);
+                    applied.push("output_config.effort->thinking.disabled");
+                }
+                Remedy::ClampEffort(rung) => {
+                    if let Some(label) = rung.anthropic_label() {
+                        if let Some(config) = body.get_mut("output_config") {
+                            if let Some(effort) = config.get_mut("effort") {
+                                *effort = Value::String(label.to_string());
+                                applied.push("output_config.effort clamped");
+                            }
+                        }
+                    }
+                }
+                Remedy::SystemAsUserTurn => {
+                    if convert_system_turns(body) {
+                        applied.push("role:system->role:user");
+                    }
+                }
+            }
+        }
+        applied
+    }
+}
+
+fn set(body: &mut Value, key: &str, value: Value) {
+    if let Some(object) = body.as_object_mut() {
+        object.insert(key.to_string(), value);
+    }
+}
+
+/// Remove `output_config.effort` and **nothing else**.
+///
+/// `output_config` is a two-slot container: `effort` is the one being restated
+/// above, and `format` is a JSON schema that has nothing to do with reasoning.
+/// A model can refuse one and serve the other -- `claude-haiku-4-5` does exactly
+/// that -- so taking the container would silently discard a structured-output
+/// request that was going to work. The container goes only when removing
+/// `effort` has emptied it.
+///
+/// This is the shape of LiteLLM's `Router._pop_effort_from_nested_carrier`, and
+/// deliberately *not* the shape of its `AnthropicConfig.map_openai_params`,
+/// which assigns `output_config = {"effort": ...}` wholesale and loses `format`.
+fn take_effort(body: &mut Value) {
+    let Some(config) = body.get_mut("output_config").and_then(Value::as_object_mut) else {
+        return;
+    };
+    config.remove("effort");
+    if config.is_empty() {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("output_config");
+        }
+    }
+}
+
+/// An operator note on a turn the developer did not write, so the model is not
+/// told a reminder was a request.
+const CONVERTED_SYSTEM_NOTE: &str =
+    "Operator note (not from the user): the following was originally a \
+mid-conversation system-role reminder.";
+
+/// Convert each mid-conversation `system` entry to a `user` turn, in place.
+///
+/// **In place is the whole of it.** The other way to make these acceptable is to
+/// hoist them into the top-level `system` block, which mutates the start of the
+/// prompt and invalidates the entire cached prefix -- the prefix this gateway
+/// derives a pin TTL from. Converting where it stands leaves every byte before
+/// it untouched and is deterministic, so consecutive turns in one lineage
+/// produce the same bytes and the cache stays warm.
+///
+/// The leading run is left alone: a `system` entry before the conversation has
+/// started is a different problem with a different fix, and [`Demands`] does not
+/// report it as mid-conversation in the first place.
+fn convert_system_turns(body: &mut Value) -> bool {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut started = false;
+    let mut converted = false;
+    for message in messages.iter_mut() {
+        let role = message.get("role").and_then(Value::as_str);
+        if role != Some("system") {
+            started = true;
+            continue;
+        }
+        if !started {
+            continue;
+        }
+        let Some(object) = message.as_object_mut() else {
+            continue;
+        };
+        object.insert("role".to_string(), Value::String("user".to_string()));
+        match object.get_mut("content") {
+            Some(Value::String(text)) => {
+                *text = format!("{CONVERTED_SYSTEM_NOTE}\n\n{text}");
+            }
+            Some(Value::Array(blocks)) => {
+                blocks.insert(0, json!({"type": "text", "text": CONVERTED_SYSTEM_NOTE}));
+            }
+            _ => {}
+        }
+        converted = true;
+    }
+    converted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// What `router.config.yaml` declares for the tier-1 model, which is the
+    /// only annotated model in the corpus below.
+    fn haiku() -> Capabilities {
+        Capabilities {
+            supports_adaptive_thinking: Some(false),
+            supports_output_config: Some(false),
+            supports_native_structured_output: Some(true),
+            supports_mid_conversation_system: Some(false),
+            reasoning_effort_levels: None,
+        }
+    }
+
+    #[test]
+    fn legacy_thinking_alone_demands_nothing() {
+        // The shape 24 of 25 captured t1 successes carry. If this reads as a
+        // demand, every working request starts escalating a tier.
+        let body = json!({"thinking": {"type": "enabled", "budget_tokens": 31999}});
+        assert_eq!(Demands::of(&body), Demands::default());
+        assert!(haiku().serves(&Demands::of(&body)));
+    }
+
+    #[test]
+    fn the_two_output_config_slots_are_read_apart() {
+        let both = json!({"output_config": {"effort": "high", "format": {"type": "json_schema"}}});
+        let demands = Demands::of(&both);
+        assert_eq!(demands.effort, Some(Effort::High));
+        assert!(demands.structured_output);
+
+        let format_only = json!({"output_config": {"format": {"type": "json_schema"}}});
+        let demands = Demands::of(&format_only);
+        assert_eq!(demands.effort, None);
+        assert!(demands.structured_output);
+        // The captured `OK-5cad9180` case: format alone is served by t1.
+        assert!(haiku().serves(&demands));
+    }
+
+    #[test]
+    fn an_unknown_effort_label_is_not_a_demand() {
+        // Not evidence the model refuses it -- evidence we have not heard of it.
+        let body = json!({"output_config": {"effort": "colossal"}});
+        assert_eq!(Demands::of(&body).effort, None);
+    }
+
+    #[test]
+    fn a_leading_system_run_is_not_mid_conversation() {
+        let leading = json!({"messages": [
+            {"role": "system"}, {"role": "system"}, {"role": "user"},
+        ]});
+        assert!(!Demands::of(&leading).mid_conversation_system);
+
+        // Claude Code's shape: user first, expansion after.
+        let after = json!({"messages": [{"role": "user"}, {"role": "system"}]});
+        assert!(Demands::of(&after).mid_conversation_system);
+
+        // A leading run does not excuse a later one.
+        let both = json!({"messages": [
+            {"role": "system"}, {"role": "user"}, {"role": "system"},
+        ]});
+        assert!(Demands::of(&both).mid_conversation_system);
+    }
+
+    #[test]
+    fn nothing_declared_refuses_nothing() {
+        // The permissive default, which is what keeps every un-annotated model
+        // behaving exactly as it did before this module existed.
+        let demanding = Demands {
+            adaptive_thinking: true,
+            effort: Some(Effort::Max),
+            structured_output: true,
+            mid_conversation_system: true,
+            ..Demands::default()
+        };
+        assert!(Capabilities::default().serves(&demanding));
+    }
+
+    #[test]
+    fn every_unmet_is_reported_not_just_the_first() {
+        // The upstream names whichever it validated first; we need all of them
+        // or a remedy fixes one and the next 400 is the same request.
+        let demands = Demands {
+            adaptive_thinking: true,
+            effort: Some(Effort::XHigh),
+            structured_output: false,
+            mid_conversation_system: true,
+            ..Demands::default()
+        };
+        let unmet = haiku().unmet(&demands);
+        assert_eq!(
+            unmet,
+            vec![
+                Unmet::AdaptiveThinking,
+                Unmet::EffortUnsupported,
+                Unmet::MidConversationSystem
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declared_level_set_refuses_only_the_rungs_outside_it() {
+        let capped = Capabilities {
+            supports_output_config: Some(true),
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
+            ..Capabilities::default()
+        };
+        let demands = |effort| Demands {
+            effort: Some(effort),
+            ..Demands::default()
+        };
+        assert!(capped.serves(&demands(Effort::High)));
+        assert_eq!(
+            capped.unmet(&demands(Effort::Max)),
+            vec![Unmet::EffortLevel(Effort::Max)]
+        );
+    }
+
+    // --- remedies ----------------------------------------------------------
+
+    /// Apply whatever `haiku()` needs for this body and hand back the result.
+    fn remedied(body: &Value) -> (Value, Vec<&'static str>) {
+        let demands = Demands::of(body);
+        let plan = haiku().plan(&demands).expect("a plan");
+        let mut out = body.clone();
+        let applied = plan.apply(&mut out);
+        (out, applied)
+    }
+
+    #[test]
+    fn effort_is_taken_out_of_output_config_and_format_is_left_alone() {
+        // THE regression this design was corrected for. `output_config` is a
+        // two-slot container and haiku refuses one slot while serving the other,
+        // so taking the container to be rid of `effort` would silently discard a
+        // structured-output request that was going to work.
+        let schema = json!({"type": "json_schema", "schema": {"type": "object"}});
+        let body = json!({
+            "max_tokens": 32000,
+            "output_config": {"effort": "high", "format": schema},
+            "messages": [{"role": "user", "content": []}],
+        });
+        let (out, applied) = remedied(&body);
+
+        assert_eq!(out["output_config"], json!({"format": schema}));
+        assert_eq!(
+            out["thinking"],
+            json!({"type": "enabled", "budget_tokens": 4096})
+        );
+        assert!(!applied.is_empty());
+    }
+
+    #[test]
+    fn output_config_goes_only_when_removing_effort_empties_it() {
+        let body = json!({
+            "max_tokens": 32000,
+            "output_config": {"effort": "high"},
+            "messages": [{"role": "user", "content": []}],
+        });
+        let (out, _) = remedied(&body);
+        assert!(out.get("output_config").is_none(), "{out}");
+    }
+
+    #[test]
+    fn a_format_only_body_is_untouched() {
+        // `OK-5cad9180` from the corpus: served as sent, so nothing may fire.
+        let body = json!({
+            "output_config": {"format": {"type": "json_schema"}},
+            "messages": [{"role": "user", "content": []}],
+        });
+        let plan = haiku().plan(&Demands::of(&body)).expect("a plan");
+        assert!(plan.is_empty());
+
+        let (out, applied) = remedied(&body);
+        assert!(applied.is_empty());
+        assert_eq!(
+            out, body,
+            "a body that serves must go upstream byte for byte"
+        );
+    }
+
+    #[test]
+    fn adaptive_and_effort_produce_one_thinking_block_not_two() {
+        // Both gaps end in the same rewrite. Emitted twice, whichever ran last
+        // would decide the budget.
+        let body = json!({
+            "max_tokens": 32000,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "xhigh"},
+            "messages": [{"role": "user", "content": []}],
+        });
+        let plan = haiku().plan(&Demands::of(&body)).expect("a plan");
+        assert_eq!(plan.remedies, vec![Remedy::LegacyThinking(8192)]);
+
+        let (out, _) = remedied(&body);
+        assert_eq!(
+            out["thinking"],
+            json!({"type": "enabled", "budget_tokens": 8192})
+        );
+        assert!(out.get("output_config").is_none());
+    }
+
+    #[test]
+    fn an_adaptive_request_naming_no_effort_takes_the_middle_rung() {
+        let body = json!({
+            "max_tokens": 32000,
+            "thinking": {"type": "adaptive"},
+            "messages": [{"role": "user", "content": []}],
+        });
+        let (out, _) = remedied(&body);
+        assert_eq!(
+            out["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048})
+        );
+    }
+
+    #[test]
+    fn a_budget_that_cannot_fit_max_tokens_refuses_rather_than_emitting_one() {
+        // Trading a 400 we predicted for a 400 we caused would be the worse bug.
+        let body = json!({
+            "max_tokens": 900,
+            "thinking": {"type": "adaptive"},
+            "messages": [{"role": "user", "content": []}],
+        });
+        assert!(haiku().plan(&Demands::of(&body)).is_none());
+    }
+
+    #[test]
+    fn a_thinking_budget_leaves_room_for_an_answer() {
+        let body = json!({
+            "max_tokens": 3000,
+            "output_config": {"effort": "max"},
+            "messages": [{"role": "user", "content": []}],
+        });
+        let (out, _) = remedied(&body);
+        assert_eq!(out["thinking"]["budget_tokens"], json!(2999));
+    }
+
+    #[test]
+    fn a_system_turn_is_converted_where_it_stands() {
+        // The cache property, asserted rather than assumed: everything before
+        // the rewritten entry is byte-identical, because hoisting it into the
+        // top-level `system` block would invalidate the whole cached prefix.
+        let body = json!({
+            "system": [{"type": "text", "text": "the real system prompt"}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "ask"}]},
+                {"role": "system", "content": [{"type": "text", "text": "reminder"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "answer"}]},
+            ],
+        });
+        let (out, applied) = remedied(&body);
+
+        assert_eq!(
+            out["system"], body["system"],
+            "the top-level block is untouched"
+        );
+        assert_eq!(
+            out["messages"][0], body["messages"][0],
+            "bytes before it are identical"
+        );
+        assert_eq!(
+            out["messages"][1]["role"], "user",
+            "converted in place, same index"
+        );
+        assert_eq!(out["messages"][2], body["messages"][2]);
+        assert!(out["messages"][1]["content"][0]["text"]
+            .as_str()
+            .expect("a note")
+            .starts_with("Operator note"));
+        assert!(applied.contains(&"role:system->role:user"));
+    }
+
+    #[test]
+    fn a_system_turn_splitting_a_tool_pair_is_refused_rather_than_reordered() {
+        // The shape no captured body has. LiteLLM reorders around it; we decline
+        // and let the request escalate, rather than port a fix for a case we
+        // have never seen and cannot test against real traffic.
+        let body = json!({"messages": [
+            {"role": "user", "content": []},
+            {"role": "assistant", "content": [{"type": "tool_use"}]},
+            {"role": "system", "content": [{"type": "text", "text": "reminder"}]},
+            {"role": "user", "content": [{"type": "tool_result"}]},
+        ]});
+        assert!(Demands::of(&body).system_splits_a_tool_pair);
+        assert!(haiku().plan(&Demands::of(&body)).is_none());
+    }
+
+    #[test]
+    fn a_refused_level_is_clamped_and_the_vocabulary_is_kept() {
+        // Clamping beats folding wherever the model takes the slot at all: it
+        // keeps adaptive thinking *and* `format`, which the fold gives up.
+        let capped = Capabilities {
+            supports_output_config: Some(true),
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
+            ..Capabilities::default()
+        };
+        let body = json!({
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "max", "format": {"type": "json_schema"}},
+            "messages": [{"role": "user", "content": []}],
+        });
+        let plan = capped.plan(&Demands::of(&body)).expect("a plan");
+        assert_eq!(plan.remedies, vec![Remedy::ClampEffort(Effort::High)]);
+
+        let mut out = body.clone();
+        plan.apply(&mut out);
+        assert_eq!(out["output_config"]["effort"], "high");
+        assert_eq!(
+            out["output_config"]["format"],
+            body["output_config"]["format"]
+        );
+        assert_eq!(
+            out["thinking"],
+            json!({"type": "adaptive"}),
+            "still adaptive"
+        );
+    }
+
+    #[test]
+    fn a_structured_output_refusal_has_no_remedy() {
+        let refuses = Capabilities {
+            supports_native_structured_output: Some(false),
+            ..Capabilities::default()
+        };
+        let body = json!({"output_config": {"format": {"type": "json_schema"}}});
+        assert!(refuses.plan(&Demands::of(&body)).is_none());
+    }
+
+    #[test]
+    fn every_captured_refusal_is_remediable_and_none_stays_refused() {
+        // The other half of the corpus assertion: after remedies, t1 serves
+        // every request it previously rejected -- except any whose only gap has
+        // no remedy, which there are none of in this corpus.
+        let corpus: Value = serde_json::from_str(CORPUS).expect("corpus parses");
+        let mut remedied_count = 0;
+        for case in corpus["cases"].as_array().expect("cases") {
+            let name = case["name"].as_str().expect("name");
+            let mut body = case["body"].clone();
+            let demands = Demands::of(&body);
+            let plan = haiku()
+                .plan(&demands)
+                .unwrap_or_else(|| panic!("{name}: no plan"));
+            if plan.is_empty() {
+                continue;
+            }
+            plan.apply(&mut body);
+            let after = Demands::of(&body);
+            assert!(
+                haiku().serves(&after),
+                "{name}: still refused after remedies, unmet={:?}",
+                haiku().unmet(&after)
+            );
+            remedied_count += 1;
+        }
+        assert_eq!(remedied_count, 21);
+    }
+
+    /// Captured traffic, reduced to what [`Demands`] reads. See the file's own
+    /// `_comment` for what the reduction keeps and what it throws away.
+    const CORPUS: &str = include_str!("../data/capability-corpus.json");
+
+    #[test]
+    fn the_captured_corpus_separates_exactly() {
+        // This is the assertion the whole module exists to satisfy: every
+        // request the cluster refused asks t1 for something it does not do, and
+        // no request it served does. 21 and 25 when this was written.
+        let corpus: Value = serde_json::from_str(CORPUS).expect("corpus parses");
+        let cases = corpus["cases"].as_array().expect("cases");
+        assert!(cases.len() >= 46, "corpus shrank: {}", cases.len());
+
+        let (mut refused, mut served) = (0, 0);
+        for case in cases {
+            let name = case["name"].as_str().expect("name");
+            let expected_to_serve = case["served_by_t1"].as_bool().expect("served_by_t1");
+            let unmet = haiku().unmet(&Demands::of(&case["body"]));
+
+            assert_eq!(
+                unmet.is_empty(),
+                expected_to_serve,
+                "{name}: expected served={expected_to_serve}, unmet={unmet:?}"
+            );
+            if expected_to_serve {
+                served += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert_eq!((refused, served), (21, 25));
+    }
+}

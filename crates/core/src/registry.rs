@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use regex::Regex;
 
+use crate::capability::Capabilities;
 use crate::config::{Billing, Credential, ResolvedProvider, Transport, Wire};
 use crate::translate::{adapter_exists, Translation};
 
@@ -88,6 +89,14 @@ pub struct Registry {
     providers: Vec<ResolvedProvider>,
     /// Exact model name -> (provider index, upstream template, advertise as `[1m]`).
     exact: HashMap<String, (usize, Option<String>, bool)>,
+    /// What a model declines to serve, by exact id.
+    ///
+    /// A separate map rather than a fourth slot on `exact` because only an
+    /// exact entry can carry one: a glob is a `ModelSpec::Bare` and has nowhere
+    /// to write a restriction, so `claude-*` and `o*` declare nothing and are
+    /// therefore permissive. See `crate::capability` for why absent is
+    /// permissive rather than unknown-and-refused.
+    capabilities: HashMap<String, Capabilities>,
     /// Wildcard patterns, most specific first.
     patterns: Vec<Pattern>,
     /// The id that means "route this", when routing is configured.
@@ -101,6 +110,7 @@ pub struct Registry {
 impl Registry {
     pub fn build(providers: Vec<ResolvedProvider>) -> Result<Self, ResolveError> {
         let mut exact = HashMap::new();
+        let mut capabilities: HashMap<String, Capabilities> = HashMap::new();
         let mut patterns = Vec::new();
 
         for (index, provider) in providers.iter().enumerate() {
@@ -125,6 +135,12 @@ impl Registry {
                 } else {
                     // First writer wins, so an earlier provider in the file
                     // takes precedence for a name two providers both claim.
+                    // First writer wins here too, so the capability entry and
+                    // the resolution entry cannot disagree about which
+                    // provider's declaration applies.
+                    if !exact.contains_key(pattern) {
+                        capabilities.insert(pattern.to_string(), spec.capabilities());
+                    }
                     exact.entry(pattern.to_string()).or_insert((
                         index,
                         template,
@@ -139,6 +155,7 @@ impl Registry {
         Ok(Self {
             providers,
             exact,
+            capabilities,
             patterns,
             routed: None,
         })
@@ -223,6 +240,14 @@ impl Registry {
         names
     }
 
+    /// What this model declines to serve, as its config declared it.
+    ///
+    /// An id nothing declared for — including anything reached through a glob —
+    /// comes back declaring nothing, which restricts nothing.
+    pub fn capabilities(&self, model: &str) -> Capabilities {
+        self.capabilities.get(model).cloned().unwrap_or_default()
+    }
+
     /// Resolve a requested model name: exact, then the most specific glob.
     ///
     /// The caller's wire plays no part in *which* provider serves a name. It
@@ -295,7 +320,6 @@ impl Registry {
     /// bare id -- an unstripped suffix silently missing the exact match and
     /// falling through to the wire's default provider would route a
     /// Bedrock-picked model straight past Bedrock.
-
     fn build_with(
         &self,
         index: usize,

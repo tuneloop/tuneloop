@@ -27,6 +27,7 @@
 //!   OpenAI, and is in fact bound to the originating organization's key. It is
 //!   dropped rather than forwarded as bytes Anthropic would reject.
 
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::config::Wire;
@@ -134,8 +135,21 @@ pub struct Translated {
 /// single ladder is what lets a conversion carry the intent rather than drop
 /// it -- and a dropped effort is not a neutral loss: it silently hands the
 /// upstream its own default, which is a different request than the client made.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Effort {
+/// **The declaration order is the ladder**, and `Max` sits above `XHigh`.
+///
+/// That is settled from this file rather than chosen: [`Effort::from_thinking_budget`]
+/// puts `Max` in a higher band than `XHigh` (16,384 against 8,192), and
+/// [`Effort::openai_label`] clamps `Max` *down* to `xhigh` for a vocabulary that
+/// has no `max`. Both only make sense one way round.
+///
+/// It is worth writing down because LiteLLM disagrees with itself here: its
+/// Bedrock effort ceiling orders `low < medium < high < max < xhigh`
+/// (`bedrock/common_utils.py:82-88`), the opposite pair. We align to their
+/// *budget thresholds* deliberately (see `from_thinking_budget`) and not to that
+/// table — so adopting a ceiling value from it verbatim would invert two rungs.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
     None,
     Minimal,
     Low,
@@ -146,7 +160,7 @@ enum Effort {
 }
 
 impl Effort {
-    fn from_label(label: &str) -> Option<Self> {
+    pub fn from_label(label: &str) -> Option<Self> {
         Some(match label {
             "none" => Effort::None,
             "minimal" => Effort::Minimal,
@@ -161,7 +175,7 @@ impl Effort {
 
     /// Bucketed on the thresholds LiteLLM publishes, so a gateway chained in
     /// front of or behind one lands on the same label for the same budget.
-    fn from_thinking_budget(budget: u64) -> Self {
+    pub fn from_thinking_budget(budget: u64) -> Self {
         match budget {
             b if b >= 16384 => Effort::Max,
             b if b >= 8192 => Effort::XHigh,
@@ -170,6 +184,24 @@ impl Effort {
             b if b >= 1024 => Effort::Low,
             _ => Effort::Minimal,
         }
+    }
+
+    /// The budget that means this rung — the floor of its band above, so the
+    /// round trip through [`Effort::from_thinking_budget`] returns the same rung.
+    ///
+    /// `None` has no budget: Anthropic says "do not think" with
+    /// `thinking: {type: "disabled"}` rather than with a number, which is the
+    /// same asymmetry [`Effort::anthropic_label`] already carries.
+    pub fn to_thinking_budget(self) -> Option<u64> {
+        Some(match self {
+            Effort::None => return None,
+            Effort::Minimal => 512,
+            Effort::Low => 1024,
+            Effort::Medium => 2048,
+            Effort::High => 4096,
+            Effort::XHigh => 8192,
+            Effort::Max => 16384,
+        })
     }
 
     /// OpenAI's vocabulary. It has no `max`, so that clamps to the level below.
@@ -187,7 +219,7 @@ impl Effort {
     /// Anthropic's vocabulary. It has no `minimal`, and not thinking at all is
     /// said with `thinking: {type: "disabled"}` rather than an effort label --
     /// which is why this returns `None` for `Effort::None`.
-    fn anthropic_label(self) -> Option<&'static str> {
+    pub fn anthropic_label(self) -> Option<&'static str> {
         Some(match self {
             Effort::None => return None,
             Effort::Minimal | Effort::Low => "low",
@@ -1607,7 +1639,7 @@ impl ResponsesEncoder {
         {
             let call_id = call_id.to_string();
             let name = name.to_string();
-            let freeform = self.custom_tools.iter().any(|tool| *tool == name);
+            let freeform = self.custom_tools.contains(&name);
             let item_id = if freeform {
                 format!("ctc_{call_id}")
             } else {
@@ -3544,9 +3576,7 @@ pub fn anthropic_to_responses(
                             "output": tool_result_text(block.get("content")),
                         })),
                         Some("thinking") | Some("redacted_thinking") => {
-                            if !dropped.iter().any(|d| d == "thinking_blocks") {
-                                dropped.push("thinking_blocks".to_string());
-                            }
+                            note_once("thinking_blocks", &mut dropped)
                         }
                         _ => {}
                     }

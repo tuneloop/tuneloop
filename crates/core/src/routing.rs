@@ -51,6 +51,7 @@
 use serde::Deserialize;
 
 use crate::cache::Warmth;
+use crate::capability::{Capabilities, Demands};
 use crate::classify::TaskType;
 use crate::config::Wire;
 use crate::pricing::ModelPrice;
@@ -370,6 +371,21 @@ pub enum RouteReason {
     /// provider serves at all. Both are §8 rows and both hold; they differ in
     /// what an operator has to go and fix.
     TargetUnavailable,
+    /// Every option in the tier a rule named declines something this request
+    /// carries, so the request took `default_tier` instead.
+    ///
+    /// A third way for a tier to be unusable, alongside the two above, and the
+    /// only one that is a fact about the *request* rather than about the
+    /// gateway's configuration: the same tier serves the next turn perfectly
+    /// well if that turn asks for less. It exists because the alternative is
+    /// invisible — before this, a request the target could not serve was routed
+    /// there anyway and came back a 400 that no column distinguished from a
+    /// provider having a bad afternoon.
+    ///
+    /// Takes `default_tier` rather than holding, because §8 makes that the
+    /// *safe* tier rather than the cheap one, and a request we know the cheap
+    /// tier refuses is exactly what it is for.
+    TierIncapable,
 }
 
 impl RouteReason {
@@ -387,12 +403,13 @@ impl RouteReason {
             RouteReason::ClassifierError => "classifier_error",
             RouteReason::WarmthUnavailable => "warmth_unavailable",
             RouteReason::TargetUnavailable => "target_unavailable",
+            RouteReason::TierIncapable => "tier_incapable",
         }
     }
 
     /// Every reason, so that "are they all distinct" is a test rather than a
     /// hope and a report can enumerate the column.
-    pub const ALL: [RouteReason; 12] = [
+    pub const ALL: [RouteReason; 13] = [
         RouteReason::DefaultTier,
         RouteReason::RuleMatched,
         RouteReason::NoRule,
@@ -405,6 +422,7 @@ impl RouteReason {
         RouteReason::ClassifierTimeout,
         RouteReason::ClassifierError,
         RouteReason::WarmthUnavailable,
+        RouteReason::TierIncapable,
     ];
 }
 
@@ -557,6 +575,18 @@ pub struct ModelFacts {
 /// id* — §8's `target_unresolvable`.
 pub trait Models {
     fn look_up(&self, gateway_model: &str) -> Option<ModelFacts>;
+
+    /// What this model declines to serve.
+    ///
+    /// Separate from [`ModelFacts`] rather than a field on it, because that type
+    /// is `Copy` and [`Capabilities`] holds a list. Defaulted to "declares
+    /// nothing", which is the permissive answer and therefore the same
+    /// behaviour every caller had before capabilities existed — see
+    /// [`crate::capability`] for why absent is permissive.
+    fn capabilities(&self, gateway_model: &str) -> Capabilities {
+        let _ = gateway_model;
+        Capabilities::default()
+    }
 }
 
 impl<F: Fn(&str) -> Option<ModelFacts>> Models for F {
@@ -815,21 +845,21 @@ impl Routing {
     /// or an answer from `models`. What is left is a table and some
     /// arithmetic, which is the part worth being able to walk exhaustively in
     /// a test.
-    pub fn resolve(&self, basis: Basis, models: &dyn Models) -> Route {
+    pub fn resolve(&self, basis: Basis, models: &dyn Models, demands: &Demands) -> Route {
         match basis {
             // Routed by rules on the kind the harness named, and pinning
             // nothing. No incumbent is read for it and none is wanted: it does
             // not share the developer's cache, so there is nothing of theirs
             // for it to hold or to break.
             Basis::Harness(prompt) => {
-                let target = self.by_rules(None, Some(prompt));
-                self.applied(target, models, None)
+                let target = self.by_rules(None, Some(prompt), models, demands);
+                self.applied(target, models, None, demands)
             }
             Basis::Decides {
                 classification,
                 incumbent,
-            } => self.decide(classification, incumbent, models),
-            Basis::Inherited(pin) => self.inherit(pin),
+            } => self.decide(classification, incumbent, models, demands),
+            Basis::Inherited(pin) => self.inherit(pin, models, demands),
             Basis::Indeterminate(pin) => {
                 // Two of §8's rows apply at once here — "body unparseable" and,
                 // where there was nothing to inherit, "pin absent" — and this
@@ -842,7 +872,7 @@ impl Routing {
                 // decision in hand" is answered exactly by `pin_hit`, which is
                 // recorded beside this and is not lossy. So the row keeps the
                 // fact that has no other home.
-                self.held(pin, RouteReason::Indeterminate)
+                self.held(pin, RouteReason::Indeterminate, models, demands)
             }
         }
     }
@@ -860,6 +890,7 @@ impl Routing {
         classification: Classification,
         incumbent: Incumbent,
         models: &dyn Models,
+        demands: &Demands,
     ) -> Route {
         let task = match classification {
             Classification::Labelled(task) => Some(task),
@@ -873,14 +904,24 @@ impl Routing {
             // unavailable probe read warm. A classifier that is down would
             // otherwise send every fresh ask to the default tier at once.
             Classification::TimedOut => {
-                return self.hold_or_default(incumbent, RouteReason::ClassifierTimeout);
+                return self.hold_or_default(
+                    incumbent,
+                    RouteReason::ClassifierTimeout,
+                    models,
+                    demands,
+                );
             }
             Classification::Failed => {
-                return self.hold_or_default(incumbent, RouteReason::ClassifierError);
+                return self.hold_or_default(
+                    incumbent,
+                    RouteReason::ClassifierError,
+                    models,
+                    demands,
+                );
             }
         };
 
-        let target = self.by_rules(task, None);
+        let target = self.by_rules(task, None, models, demands);
         if target.reason != RouteReason::RuleMatched {
             // **Nothing chose a tier, so nothing is asking us to move.** This
             // is §8's rule everywhere else in this function -- unknown defaults
@@ -895,7 +936,7 @@ impl Routing {
             // shipped config no longer names it: the classifier says `other`
             // when there is not enough in the turn to tell, which is a
             // statement about our confidence and not about the work.
-            let mut held = self.hold_or_default(incumbent, target.reason);
+            let mut held = self.hold_or_default(incumbent, target.reason, models, demands);
             // The counterfactual still records where the rules came out, so
             // `predicted_model != route_model` keeps meaning "something held
             // this" whether the something was the arithmetic or the absence of
@@ -903,12 +944,18 @@ impl Routing {
             held.predicted = target.predicted;
             return held;
         }
-        self.arbitrate(target, incumbent, models)
+        self.arbitrate(target, incumbent, models, demands)
     }
 
     /// The rules, in file order, first match wins. See [`Routing::rules`] for
     /// why that is the whole of "most specific match wins".
-    fn by_rules(&self, task: Option<TaskType>, prompt: Option<HarnessPrompt>) -> Route {
+    fn by_rules(
+        &self,
+        task: Option<TaskType>,
+        prompt: Option<HarnessPrompt>,
+        models: &dyn Models,
+        demands: &Demands,
+    ) -> Route {
         for rule in &self.rules {
             if !rule.matches.reads(task, prompt) {
                 continue;
@@ -917,7 +964,7 @@ impl Routing {
             // branch -- but it is a fallback rather than an `expect`, because
             // this is the request path.
             if let Some(tier) = self.tier(&rule.tier) {
-                return self.route_to(tier, RouteReason::RuleMatched);
+                return self.route_to(tier, RouteReason::RuleMatched, models, demands);
             }
         }
         // Nothing matched, and *which* nothing decides the name. A turn that
@@ -925,11 +972,15 @@ impl Routing {
         // one that arrived with nothing is `default_tier`. R3 and R4 held that
         // distinction back so R5's arrival would be visible on the row.
         let had_something_to_match_on = task.is_some() || prompt.is_some();
-        let mut route = self.default_route(if had_something_to_match_on {
-            RouteReason::NoRule
-        } else {
-            RouteReason::DefaultTier
-        });
+        let mut route = self.default_route(
+            if had_something_to_match_on {
+                RouteReason::NoRule
+            } else {
+                RouteReason::DefaultTier
+            },
+            models,
+            demands,
+        );
         // The rules *were* consulted and the default tier is what they came to,
         // so this is a prediction like any other -- and it has to be recorded
         // as one, or a lineage held against the default tier would look like a
@@ -949,16 +1000,22 @@ impl Routing {
     /// if rank(target) == rank(current) -> hold
     /// if rank(target) < rank(current)  -> apply(target) iff EV is positive
     /// ```
-    fn arbitrate(&self, target: Route, incumbent: Incumbent, models: &dyn Models) -> Route {
+    fn arbitrate(
+        &self,
+        target: Route,
+        incumbent: Incumbent,
+        models: &dyn Models,
+        demands: &Demands,
+    ) -> Route {
         let Incumbent::Running { model, warmth } = incumbent else {
-            return self.applied(target, models, None);
+            return self.applied(target, models, None, demands);
         };
         // §3's orphan rule, one level up from `inherit`: a pinned model with no
         // place in the ladder has no rank, and rank is what every comparison
         // below is made of. Nothing to hold against, so the target applies.
         let (Some(current), Some(current_rank)) = (self.tier_of(&model), self.rank_of(&model))
         else {
-            return self.applied(target, models, None);
+            return self.applied(target, models, None, demands);
         };
         let hold = Route {
             tier: current.id.clone(),
@@ -977,7 +1034,7 @@ impl Routing {
         // thing §2 does with an incumbent.
         let tokens = match warmth {
             Probe::Known(Warmth::Cold | Warmth::Unmarked) => {
-                return self.applied(target, models, Some(hold));
+                return self.applied(target, models, Some(hold), demands);
             }
             Probe::Known(Warmth::Warm { tokens }) => Some(tokens),
             // Treated as warm -- see `Probe::Unavailable`. Note that this does
@@ -990,7 +1047,7 @@ impl Routing {
         // claim, and it is the one branch that does not care what the cache is
         // worth or whether we could find out.
         if target_rank > current_rank {
-            return self.applied(target, models, Some(hold));
+            return self.applied(target, models, Some(hold), demands);
         }
         if target_rank == current_rank {
             return hold;
@@ -1020,7 +1077,7 @@ impl Routing {
             .expected_value(from, to, tokens)
             .favours_switching(self.switch_threshold_usd)
         {
-            self.applied(target, models, Some(hold))
+            self.applied(target, models, Some(hold), demands)
         } else {
             hold
         }
@@ -1077,7 +1134,13 @@ impl Routing {
     /// developer whose conversation is already running. Where there is no
     /// incumbent to hold on, the default tier is the fallback — it is the one
     /// set of models `check_servable` proved before the process listened.
-    fn applied(&self, target: Route, models: &dyn Models, hold: Option<Route>) -> Route {
+    fn applied(
+        &self,
+        target: Route,
+        models: &dyn Models,
+        hold: Option<Route>,
+        demands: &Demands,
+    ) -> Route {
         let reason = match models.look_up(&target.model) {
             Some(facts) if !facts.unavailable => return target,
             Some(_) => RouteReason::TargetUnavailable,
@@ -1085,7 +1148,7 @@ impl Routing {
         };
         match hold {
             Some(hold) => Route { reason, ..hold },
-            None => self.default_route(reason),
+            None => self.default_route(reason, models, demands),
         }
     }
 
@@ -1097,7 +1160,13 @@ impl Routing {
     /// theirs rather than becoming `pin_missed`, because "how often did the
     /// classifier run out of time" is answerable nowhere else in this column,
     /// while "was there a decision in hand" is exactly `pin_hit`.
-    fn hold_or_default(&self, incumbent: Incumbent, reason: RouteReason) -> Route {
+    fn hold_or_default(
+        &self,
+        incumbent: Incumbent,
+        reason: RouteReason,
+        models: &dyn Models,
+        demands: &Demands,
+    ) -> Route {
         match incumbent {
             Incumbent::Running { model, .. } => match self.tier_of(&model) {
                 Some(tier) => Route {
@@ -1109,9 +1178,9 @@ impl Routing {
                     predicted: None,
                 },
                 // §3's orphan rule again: no rank, so nothing to hold.
-                None => self.default_route(reason),
+                None => self.default_route(reason, models, demands),
             },
-            Incumbent::None => self.default_route(reason),
+            Incumbent::None => self.default_route(reason, models, demands),
         }
     }
 
@@ -1122,18 +1191,28 @@ impl Routing {
     /// not be read — share one shape: a request that was entitled to a
     /// decision, could not take one, and holds. Each keeps its own reason
     /// because each is the only column that can answer for it.
-    fn held(&self, pin: PinLookup, reason: RouteReason) -> Route {
-        let mut route = self.inherit(pin);
+    fn held(
+        &self,
+        pin: PinLookup,
+        reason: RouteReason,
+        models: &dyn Models,
+        demands: &Demands,
+    ) -> Route {
+        let mut route = self.inherit(pin, models, demands);
         route.reason = reason;
         route
     }
 
     /// Serve what the lineage is already running on, or fall back and say so.
-    fn inherit(&self, pin: PinLookup) -> Route {
+    fn inherit(&self, pin: PinLookup, models: &dyn Models, demands: &Demands) -> Route {
         let model = match pin {
             PinLookup::Found(model) => model,
-            PinLookup::Missing => return self.default_route(RouteReason::PinMissed),
-            PinLookup::Unavailable => return self.default_route(RouteReason::PinUnavailable),
+            PinLookup::Missing => {
+                return self.default_route(RouteReason::PinMissed, models, demands)
+            }
+            PinLookup::Unavailable => {
+                return self.default_route(RouteReason::PinUnavailable, models, demands)
+            }
         };
         // §3: the tier is not stored, it is the model looked up in the tier
         // list. A pinned model that belongs to no tier has no rank, and a rank
@@ -1148,7 +1227,7 @@ impl Routing {
                 reason: RouteReason::Inherited,
                 predicted: None,
             },
-            None => self.default_route(RouteReason::PinMissed),
+            None => self.default_route(RouteReason::PinMissed, models, demands),
         }
     }
 
@@ -1158,14 +1237,20 @@ impl Routing {
     /// at least one option, so the fallbacks below are unreachable — but they
     /// are a fallback rather than an `expect`, because this is the request path
     /// and the failure would be a panic in the middle of a developer's session.
-    fn default_route(&self, reason: RouteReason) -> Route {
+    fn default_route(&self, reason: RouteReason, models: &dyn Models, demands: &Demands) -> Route {
         match self.tier(&self.default_tier) {
             Some(tier) => Route {
                 tier: tier.id.clone(),
-                model: tier
-                    .options
-                    .first()
-                    .map(|option| option.model.clone())
+                // Prefer an option that serves the request, and fall back to the
+                // first regardless. **This is the terminus and must not recurse**
+                // — there is no safer tier to escalate to from the safe one, so
+                // a request the default tier also declines is sent anyway and
+                // allowed to fail upstream. Being refused by the provider is a
+                // worse outcome than being served, and a better one than a
+                // gateway with no model to name.
+                model: self
+                    .pick(tier, models, demands)
+                    .or_else(|| tier.options.first().map(|option| option.model.clone()))
                     .unwrap_or_default(),
                 reason,
                 predicted: None,
@@ -1201,14 +1286,49 @@ impl Routing {
         self.tier_of(model).and_then(|tier| self.rank(&tier.id))
     }
 
-    /// R2 takes the first option and so does R5. Choosing among several — by
-    /// price, by availability, by family affinity — is still open.
-    fn route_to(&self, tier: &Tier, reason: RouteReason) -> Route {
-        let model = tier
-            .options
-            .first()
+    /// The first option in this tier that can serve this request.
+    ///
+    /// **Filtering only ever removes**, which is what lets this land without
+    /// settling the question `options` has been waiting on: choosing *among*
+    /// several still needs the family concept §10 holds back, and this does not
+    /// choose. One survivor needs no choice; several keep the existing "take the
+    /// first", so a tier whose options all serve behaves exactly as it did.
+    ///
+    /// `None` means every option declined something this request carries — not
+    /// that the tier is empty, which `check` refuses at load.
+    fn pick(&self, tier: &Tier, models: &dyn Models, demands: &Demands) -> Option<String> {
+        let serves_as_sent =
+            |option: &&TierOption| models.capabilities(&option.model).serves(demands);
+        // Eligible means *serves after the remedies we are willing to apply*,
+        // not *natively compatible* -- otherwise a model is passed over for a
+        // difference we know how to reconcile, and the request pays a tier for
+        // it. A model that needs no reshaping is still preferred, because the
+        // cheapest remedy is the one not applied.
+        let serves_remedied =
+            |option: &&TierOption| models.capabilities(&option.model).plan(demands).is_some();
+        tier.options
+            .iter()
+            .find(serves_as_sent)
+            .or_else(|| tier.options.iter().find(serves_remedied))
             .map(|option| option.model.clone())
-            .unwrap_or_default();
+    }
+
+    /// R2 takes the first option and so does R5. Choosing among several — by
+    /// price, by availability, by family affinity — is still open; declining the
+    /// ones that cannot serve the request is not choosing, and is done here.
+    fn route_to(
+        &self,
+        tier: &Tier,
+        reason: RouteReason,
+        models: &dyn Models,
+        demands: &Demands,
+    ) -> Route {
+        let Some(model) = self.pick(tier, models, demands) else {
+            // Nothing here serves this request. §8 makes `default_tier` the safe
+            // tier rather than the cheap one, and a request we know this tier
+            // refuses is exactly what a safe tier is for.
+            return self.default_route(RouteReason::TierIncapable, models, demands);
+        };
         Route {
             tier: tier.id.clone(),
             predicted: Some(model.clone()),
@@ -1227,7 +1347,6 @@ fn names<'a>(all: impl Iterator<Item = &'a str>) -> String {
     all.collect::<Vec<_>>().join(", ")
 }
 
-
 /// A [`Models`] that says every id resolves, every one is servable, and none
 /// has a price.
 ///
@@ -1245,6 +1364,173 @@ pub fn unpriced(_gateway_model: &str) -> Option<ModelFacts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translate::Effort;
+
+    /// A request that asks for nothing unusual, which is what every test here
+    /// predates capabilities by assuming. Named rather than inlined so the
+    /// handful that *do* care read differently from the ones that do not.
+    fn nothing() -> Demands {
+        Demands::default()
+    }
+
+    /// A [`Models`] where one named model declares a restriction and every
+    /// other declares nothing.
+    struct Declares {
+        model: &'static str,
+        capabilities: Capabilities,
+    }
+
+    impl Models for Declares {
+        fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
+            unpriced(gateway_model)
+        }
+
+        fn capabilities(&self, gateway_model: &str) -> Capabilities {
+            if gateway_model == self.model {
+                self.capabilities.clone()
+            } else {
+                Capabilities::default()
+            }
+        }
+    }
+
+    /// Refuses a mid-conversation system message and nothing else.
+    fn refuses_system(model: &'static str) -> Declares {
+        Declares {
+            model,
+            capabilities: Capabilities {
+                supports_mid_conversation_system: Some(false),
+                ..Capabilities::default()
+            },
+        }
+    }
+
+    /// The shape 15 of the 21 captured failures carry.
+    fn carries_system() -> Demands {
+        Demands {
+            mid_conversation_system: true,
+            ..Demands::default()
+        }
+    }
+
+    // --- capability filtering ----------------------------------------------
+
+    #[test]
+    fn a_tier_whose_only_option_cannot_be_remedied_falls_to_the_default_tier() {
+        // Structured output is the gap with no remedy -- the schema *is* the
+        // request and there is no smaller version of it to send -- so this is
+        // the case that still costs a tier. Before capabilities it routed to
+        // haiku and came back a 400 no column distinguished from a provider
+        // having a bad afternoon.
+        let refuses_schema = Declares {
+            model: "bedrock-claude-haiku-4-5",
+            capabilities: Capabilities {
+                supports_native_structured_output: Some(false),
+                ..Capabilities::default()
+            },
+        };
+        let route = routing(TIERS).resolve(
+            asked(TaskType::Other, Incumbent::None),
+            &refuses_schema,
+            &Demands {
+                structured_output: true,
+                ..Demands::default()
+            },
+        );
+        assert_eq!(route.tier, "t3");
+        assert_eq!(route.model, "bedrock-claude-opus-5");
+        assert_eq!(route.reason, RouteReason::TierIncapable);
+    }
+
+    #[test]
+    fn a_refusal_we_can_reshape_keeps_the_cheaper_tier() {
+        // The whole point of remedies. haiku refuses a mid-conversation system
+        // message and we know how to convert one, so the request stays on t1
+        // instead of paying for Opus over a difference we can reconcile.
+        let route = routing(TIERS).resolve(
+            asked(TaskType::Other, Incumbent::None),
+            &refuses_system("bedrock-claude-haiku-4-5"),
+            &carries_system(),
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "bedrock-claude-haiku-4-5");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+    }
+
+    #[test]
+    fn the_same_tier_still_serves_a_request_that_asks_for_less() {
+        // The point of the reason being about the *request*: nothing is wrong
+        // with the tier, and the next turn lands on it as usual.
+        let route = routing(TIERS).resolve(
+            asked(TaskType::Other, Incumbent::None),
+            &refuses_system("bedrock-claude-haiku-4-5"),
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "bedrock-claude-haiku-4-5");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+    }
+
+    #[test]
+    fn a_later_option_serves_when_the_first_refuses() {
+        // Filtering removes; it does not reorder. The second option is reached
+        // only because the first is gone, so a tier whose options all serve
+        // still takes the first.
+        const TWO: &str = r#"
+model_id: tuneloop-auto
+default_tier: t3
+tiers:
+  - id: t1
+    options: [{model: picky}, {model: obliging}]
+  - id: t3
+    options: [{model: bedrock-claude-opus-5}]
+rules:
+  - match: {task_type: [other]}
+    tier: t1
+"#;
+        let route = routing(TWO).resolve(
+            asked(TaskType::Other, Incumbent::None),
+            &refuses_system("picky"),
+            &carries_system(),
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "obliging");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+    }
+
+    #[test]
+    fn a_model_declaring_nothing_is_never_filtered() {
+        // The permissive default, at the routing layer rather than the unit
+        // one: an un-annotated gateway routes exactly as it did before.
+        let route = routing(TIERS).resolve(
+            asked(TaskType::Other, Incumbent::None),
+            &unpriced,
+            &Demands {
+                adaptive_thinking: true,
+                effort: Some(Effort::Max),
+                structured_output: true,
+                mid_conversation_system: true,
+                ..Demands::default()
+            },
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+    }
+
+    #[test]
+    fn the_default_tier_refusing_is_served_anyway_rather_than_looping() {
+        // The terminus. There is no safer tier to escalate to from the safe
+        // one, so the request goes and is allowed to fail upstream -- a worse
+        // outcome than being served, a better one than a gateway with no model
+        // to name.
+        let route = routing(TIERS).resolve(
+            asked(TaskType::CodingPlan, Incumbent::None),
+            &refuses_system("bedrock-claude-opus-5"),
+            &carries_system(),
+        );
+        assert_eq!(route.tier, "t3");
+        assert_eq!(route.model, "bedrock-claude-opus-5");
+    }
 
     const TIERS: &str = r#"
 model_id: tuneloop-auto
@@ -1341,7 +1627,10 @@ rules:
         assert_eq!(routing.rules[0].tier, "t1");
         assert_eq!(
             routing.rules[0].matches.harness_prompt,
-            vec!["security_monitor".to_string(), "conversation_title".to_string()]
+            vec![
+                "security_monitor".to_string(),
+                "conversation_title".to_string()
+            ]
         );
         assert_eq!(
             routing.rules[1].matches.task_type,
@@ -1512,7 +1801,10 @@ rules:
     tier: t1
 "#,
         );
-        assert!(matches!(error, RoutingError::EmptyMatch { index: 0 }), "{error:?}");
+        assert!(
+            matches!(error, RoutingError::EmptyMatch { index: 0 }),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -1579,7 +1871,7 @@ tiers:
             (TaskType::CodingImplement, "t2", "bedrock-claude-sonnet-5"),
             (TaskType::CodingPlan, "t3", "bedrock-claude-opus-5"),
         ] {
-            let route = routing.resolve(asked(task, Incumbent::None), &priced);
+            let route = routing.resolve(asked(task, Incumbent::None), &priced, &nothing());
             assert_eq!(route.tier, tier, "{task:?}");
             assert_eq!(route.model, model, "{task:?}");
             assert_eq!(route.reason, RouteReason::RuleMatched, "{task:?}");
@@ -1593,7 +1885,11 @@ tiers:
     fn a_classified_turn_matching_no_rule_says_no_rule() {
         let routing = routing(TIERS);
         // `coding:debug` is in no rule in TIERS.
-        let route = routing.resolve(asked(TaskType::CodingDebug, Incumbent::None), &priced);
+        let route = routing.resolve(
+            asked(TaskType::CodingDebug, Incumbent::None),
+            &priced,
+            &nothing(),
+        );
         assert_eq!(route.tier, "t3", "the default tier is the safe tier");
         assert_eq!(
             route.reason,
@@ -1620,6 +1916,7 @@ tiers:
                 warm("bedrock-claude-haiku-4-5", 100_000),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(
             route.model, "bedrock-claude-haiku-4-5",
@@ -1642,6 +1939,7 @@ tiers:
                 warm("bedrock-claude-haiku-4-5", 100_000),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(unlabelled.model, "bedrock-claude-haiku-4-5");
         assert_eq!(unlabelled.reason, RouteReason::DefaultTier);
@@ -1672,14 +1970,14 @@ rules:
             TaskType::WritingEmail,
             TaskType::WritingSummary,
         ] {
-            let route = routing.resolve(asked(task, Incumbent::None), &unpriced);
+            let route = routing.resolve(asked(task, Incumbent::None), &unpriced, &nothing());
             assert_eq!(route.tier, "t1", "{task:?}");
         }
         // …and it stops at the prefix. `coding:*` labels and `other` are not
         // writing, and a glob that leaked past its family would be worse than
         // no glob at all.
         for task in [TaskType::CodingPlan, TaskType::Other] {
-            let route = routing.resolve(asked(task, Incumbent::None), &unpriced);
+            let route = routing.resolve(asked(task, Incumbent::None), &unpriced, &nothing());
             assert_eq!(route.tier, "t3", "{task:?} was caught by writing:*");
         }
     }
@@ -1726,7 +2024,10 @@ rules:
     tier: t1
 "#,
         );
-        assert!(matches!(error, RoutingError::EmptyMatch { index: 0 }), "{error:?}");
+        assert!(
+            matches!(error, RoutingError::EmptyMatch { index: 0 }),
+            "{error:?}"
+        );
     }
 
     /// …and the other half of that distinction, which is the whole of what §8
@@ -1737,6 +2038,7 @@ rules:
         let route = routing(TIERS).resolve(
             decides(Classification::NotAttempted, Incumbent::None),
             &priced,
+            &nothing(),
         );
         assert_eq!(route.tier, "t3");
         assert_eq!(route.reason, RouteReason::DefaultTier);
@@ -1753,7 +2055,7 @@ rules:
             HarnessPrompt::SecurityMonitor,
             HarnessPrompt::ConversationTitle,
         ] {
-            let route = routing.resolve(Basis::Harness(prompt), &priced);
+            let route = routing.resolve(Basis::Harness(prompt), &priced, &nothing());
             assert_eq!(route.tier, "t1", "{prompt:?}");
             assert_eq!(route.model, "bedrock-claude-haiku-4-5", "{prompt:?}");
             assert_eq!(route.reason, RouteReason::RuleMatched, "{prompt:?}");
@@ -1766,7 +2068,11 @@ rules:
     /// exactly where it is expensive. `default_tier` is the *safe* tier.
     #[test]
     fn a_harness_thread_falls_through_to_the_safe_tier() {
-        let route = routing(TIERS).resolve(Basis::Harness(HarnessPrompt::HarnessThread), &priced);
+        let route = routing(TIERS).resolve(
+            Basis::Harness(HarnessPrompt::HarnessThread),
+            &priced,
+            &nothing(),
+        );
         assert_eq!(route.tier, "t3");
         assert_eq!(
             route.reason,
@@ -1786,7 +2092,11 @@ rules:
         // TIERS' first rule is a `harness_prompt` rule naming t1. A classified
         // developer ask has no harness kind, so it must fall past it -- if an
         // absent dimension counted as a match, every ask would take t1.
-        let ask = routing.resolve(asked(TaskType::CodingPlan, Incumbent::None), &priced);
+        let ask = routing.resolve(
+            asked(TaskType::CodingPlan, Incumbent::None),
+            &priced,
+            &nothing(),
+        );
         assert_eq!(
             ask.tier, "t3",
             "a harness rule fired for a developer ask; file order is now arbitrating"
@@ -1794,7 +2104,11 @@ rules:
 
         // And the reverse: `security_monitor` must not be caught by a
         // `task_type` rule merely because it carries no task type.
-        let monitor = routing.resolve(Basis::Harness(HarnessPrompt::SecurityMonitor), &priced);
+        let monitor = routing.resolve(
+            Basis::Harness(HarnessPrompt::SecurityMonitor),
+            &priced,
+            &nothing(),
+        );
         assert_eq!(monitor.tier, "t1");
     }
 
@@ -1818,7 +2132,11 @@ rules:
     tier: t3
 "#,
         );
-        let route = routing.resolve(asked(TaskType::CodingPlan, Incumbent::None), &unpriced);
+        let route = routing.resolve(
+            asked(TaskType::CodingPlan, Incumbent::None),
+            &unpriced,
+            &nothing(),
+        );
         assert_eq!(route.tier, "t1", "the second rule won");
     }
 
@@ -1837,6 +2155,7 @@ rules:
                 warm("bedrock-claude-haiku-4-5", 200_000),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(route.tier, "t3");
         assert_eq!(route.reason, RouteReason::RuleMatched);
@@ -1854,6 +2173,7 @@ rules:
                 warm("bedrock-claude-sonnet-5", 100_000),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(route.model, "bedrock-claude-sonnet-5");
         assert_eq!(route.reason, RouteReason::Inherited);
@@ -1866,10 +2186,7 @@ rules:
     #[test]
     fn a_cold_or_unmarked_incumbent_makes_the_move_free() {
         let routing = routing(TIERS);
-        for warmth in [
-            Probe::Known(Warmth::Cold),
-            Probe::Known(Warmth::Unmarked),
-        ] {
+        for warmth in [Probe::Known(Warmth::Cold), Probe::Known(Warmth::Unmarked)] {
             let route = routing.resolve(
                 asked(
                     TaskType::CodingExplore,
@@ -1879,6 +2196,7 @@ rules:
                 // arithmetic it would have to hold, and the assertion below
                 // would fail.
                 &unpriced,
+                &nothing(),
             );
             assert_eq!(route.tier, "t1", "{warmth:?}");
             assert_eq!(route.reason, RouteReason::RuleMatched, "{warmth:?}");
@@ -1901,6 +2219,7 @@ rules:
                 warm("bedrock-claude-sonnet-5", 100_000),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(
             held.model, "bedrock-claude-sonnet-5",
@@ -1915,6 +2234,7 @@ rules:
                 warm("bedrock-claude-sonnet-5", 100_000),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(moved.model, "bedrock-claude-haiku-4-5", "twenty calls do");
         assert_eq!(moved.reason, RouteReason::RuleMatched);
@@ -1924,17 +2244,20 @@ rules:
     #[test]
     fn a_threshold_above_the_saving_holds() {
         let base = format!("{TIERS}\nhorizon_calls: 20");
-        let ev = routing(&base)
-            .expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000);
+        let ev = routing(&base).expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000);
         assert!(ev.saving_usd() > 0.0, "{ev:?}");
 
-        let damped = routing(&format!("{base}\nswitch_threshold_usd: {}", ev.saving_usd() + 1.0));
+        let damped = routing(&format!(
+            "{base}\nswitch_threshold_usd: {}",
+            ev.saving_usd() + 1.0
+        ));
         let route = damped.resolve(
             asked(
                 TaskType::CodingExplore,
                 warm("bedrock-claude-sonnet-5", 100_000),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(route.model, "bedrock-claude-sonnet-5");
         assert_eq!(route.reason, RouteReason::Inherited);
@@ -1952,6 +2275,7 @@ rules:
                 running("bedrock-claude-opus-5", Probe::Unavailable),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(route.model, "bedrock-claude-opus-5");
         assert_eq!(route.reason, RouteReason::WarmthUnavailable);
@@ -1968,6 +2292,7 @@ rules:
                 running("bedrock-claude-haiku-4-5", Probe::Unavailable),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(route.tier, "t3");
         assert_eq!(route.reason, RouteReason::RuleMatched);
@@ -1984,6 +2309,7 @@ rules:
                 warm("bedrock-claude-opus-5", 100_000),
             ),
             &unpriced,
+            &nothing(),
         );
         assert_eq!(route.model, "bedrock-claude-opus-5");
         assert_eq!(route.reason, RouteReason::Inherited);
@@ -1998,6 +2324,7 @@ rules:
         let route = routing(TIERS).resolve(
             asked(TaskType::CodingExplore, Incumbent::None),
             &unpriced,
+            &nothing(),
         );
         assert_eq!(route.tier, "t1");
         assert_eq!(route.reason, RouteReason::RuleMatched);
@@ -2012,8 +2339,12 @@ rules:
         let route = routing(TIERS).resolve(
             asked(TaskType::CodingExplore, warm("gpt-5.6-sol", 100_000)),
             &priced,
+            &nothing(),
         );
-        assert_eq!(route.tier, "t1", "nothing to hold against, so the rule applies");
+        assert_eq!(
+            route.tier, "t1",
+            "nothing to hold against, so the rule applies"
+        );
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
@@ -2031,7 +2362,11 @@ rules:
         let routing = routing(TIERS);
 
         // Applied: the rules chose and the choice stuck, so the two agree.
-        let moved = routing.resolve(asked(TaskType::CodingPlan, Incumbent::None), &priced);
+        let moved = routing.resolve(
+            asked(TaskType::CodingPlan, Incumbent::None),
+            &priced,
+            &nothing(),
+        );
         assert_eq!(moved.predicted.as_deref(), Some("bedrock-claude-opus-5"));
         assert_eq!(moved.predicted.as_deref(), Some(moved.model.as_str()));
 
@@ -2044,6 +2379,7 @@ rules:
                 warm("bedrock-claude-sonnet-5", 100_000),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(equal.reason, RouteReason::Inherited);
         assert_eq!(equal.predicted.as_deref(), Some("bedrock-claude-sonnet-5"));
@@ -2057,6 +2393,7 @@ rules:
                 warm("bedrock-claude-sonnet-5", 100_000),
             ),
             &priced,
+            &nothing(),
         );
         assert_eq!(held.model, "bedrock-claude-sonnet-5");
         assert_eq!(held.reason, RouteReason::Inherited);
@@ -2072,10 +2409,15 @@ rules:
             found("bedrock-claude-haiku-4-5"),
             Basis::Inherited(PinLookup::Missing),
             Basis::Indeterminate(PinLookup::Missing),
-            decides(Classification::TimedOut, warm("bedrock-claude-haiku-4-5", 100)),
+            decides(
+                Classification::TimedOut,
+                warm("bedrock-claude-haiku-4-5", 100),
+            ),
         ] {
             assert_eq!(
-                routing.resolve(basis.clone(), &priced).predicted,
+                routing
+                    .resolve(basis.clone(), &priced, &nothing())
+                    .predicted,
                 None,
                 "{basis:?} consulted no rule and must predict nothing"
             );
@@ -2097,6 +2439,7 @@ rules:
                 warm("bedrock-claude-haiku-4-5", 50_000),
             ),
             &nothing_resolves,
+            &nothing(),
         );
         assert_eq!(route.model, "bedrock-claude-haiku-4-5");
         assert_eq!(route.reason, RouteReason::TargetUnresolvable);
@@ -2118,6 +2461,7 @@ rules:
                 warm("bedrock-claude-haiku-4-5", 50_000),
             ),
             &no_credential,
+            &nothing(),
         );
         assert_eq!(route.model, "bedrock-claude-haiku-4-5");
         assert_eq!(route.reason, RouteReason::TargetUnavailable);
@@ -2131,6 +2475,7 @@ rules:
         let route = routing(TIERS).resolve(
             asked(TaskType::CodingExplore, Incumbent::None),
             &nothing_resolves,
+            &nothing(),
         );
         assert_eq!(route.tier, "t3");
         assert_eq!(route.reason, RouteReason::TargetUnresolvable);
@@ -2147,9 +2492,13 @@ rules:
     /// than from anything the pin stored (§3).
     #[test]
     fn an_inheriting_request_serves_on_the_decision_already_taken() {
-        let route = routing(TIERS).resolve(found("bedrock-claude-haiku-4-5"), &unpriced);
+        let route =
+            routing(TIERS).resolve(found("bedrock-claude-haiku-4-5"), &unpriced, &nothing());
         assert_eq!(route.model, "bedrock-claude-haiku-4-5");
-        assert_eq!(route.tier, "t1", "the rank is the model's place in the list");
+        assert_eq!(
+            route.tier, "t1",
+            "the rank is the model's place in the list"
+        );
         assert_eq!(route.reason, RouteReason::Inherited);
     }
 
@@ -2160,11 +2509,15 @@ rules:
     fn a_missing_and_an_unavailable_pin_are_told_apart() {
         let routing = routing(TIERS);
 
-        let missed = routing.resolve(Basis::Inherited(PinLookup::Missing), &unpriced);
+        let missed = routing.resolve(Basis::Inherited(PinLookup::Missing), &unpriced, &nothing());
         assert_eq!(missed.tier, "t3");
         assert_eq!(missed.reason, RouteReason::PinMissed);
 
-        let blind = routing.resolve(Basis::Inherited(PinLookup::Unavailable), &unpriced);
+        let blind = routing.resolve(
+            Basis::Inherited(PinLookup::Unavailable),
+            &unpriced,
+            &nothing(),
+        );
         assert_eq!(blind.tier, "t3");
         assert_eq!(blind.reason, RouteReason::PinUnavailable);
     }
@@ -2181,11 +2534,16 @@ rules:
         let held = routing.resolve(
             Basis::Indeterminate(PinLookup::Found("bedrock-claude-haiku-4-5".to_string())),
             &unpriced,
+            &nothing(),
         );
         assert_eq!(held.model, "bedrock-claude-haiku-4-5");
         assert_eq!(held.reason, RouteReason::Indeterminate);
 
-        let nothing = routing.resolve(Basis::Indeterminate(PinLookup::Missing), &unpriced);
+        let nothing = routing.resolve(
+            Basis::Indeterminate(PinLookup::Missing),
+            &unpriced,
+            &nothing(),
+        );
         assert_eq!(nothing.tier, "t3");
         assert_eq!(nothing.reason, RouteReason::Indeterminate);
     }
@@ -2206,6 +2564,7 @@ rules:
             let route = routing.resolve(
                 decides(classification, warm("bedrock-claude-haiku-4-5", 100_000)),
                 &priced,
+                &nothing(),
             );
             assert_eq!(
                 route.model, "bedrock-claude-haiku-4-5",
@@ -2228,12 +2587,17 @@ rules:
         let timed_out = routing.resolve(
             decides(Classification::TimedOut, Incumbent::None),
             &priced,
+            &nothing(),
         );
         assert_eq!(timed_out.tier, "t3");
         assert_eq!(timed_out.model, "bedrock-claude-opus-5");
         assert_eq!(timed_out.reason, RouteReason::ClassifierTimeout);
 
-        let blind = routing.resolve(decides(Classification::Failed, Incumbent::None), &priced);
+        let blind = routing.resolve(
+            decides(Classification::Failed, Incumbent::None),
+            &priced,
+            &nothing(),
+        );
         assert_eq!(blind.tier, "t3");
         assert_eq!(blind.reason, RouteReason::ClassifierError);
     }
@@ -2241,7 +2605,7 @@ rules:
     /// A pin naming a model outside the ladder is a miss, not a tier we invent.
     #[test]
     fn a_pinned_model_belonging_to_no_tier_is_a_miss() {
-        let route = routing(TIERS).resolve(found("gpt-5.6-sol"), &unpriced);
+        let route = routing(TIERS).resolve(found("gpt-5.6-sol"), &unpriced, &nothing());
         assert_eq!(route.tier, "t3", "the default tier, not an invented one");
         assert_eq!(route.model, "bedrock-claude-opus-5");
         assert_eq!(route.reason, RouteReason::PinMissed);
@@ -2266,7 +2630,7 @@ rules:
             Basis::Indeterminate(PinLookup::Unavailable),
             found("gpt-5.6-sol"),
         ] {
-            let route = routing.resolve(basis.clone(), &unpriced);
+            let route = routing.resolve(basis.clone(), &unpriced, &nothing());
             assert_eq!(route.tier, "t3", "{basis:?} did not land on default_tier");
             assert_eq!(route.model, "bedrock-claude-opus-5", "{basis:?}");
         }
@@ -2311,7 +2675,10 @@ rules:
         let routing = routing(&format!("{TIERS}\nhorizon_calls: 2"));
         let small = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 1_000);
         let large = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 10_000_000);
-        assert!(small.saving_usd() > 0.0, "a small prefix is cheap to rebuild");
+        assert!(
+            small.saving_usd() > 0.0,
+            "a small prefix is cheap to rebuild"
+        );
         assert!(large.saving_usd() < 0.0, "a huge one is not: {large:?}");
     }
 
@@ -2325,10 +2692,16 @@ rules:
         let ev = zero.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000);
         assert_eq!(
             ev,
-            routing(&format!("{TIERS}\nhorizon_calls: 1"))
-                .expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000)
+            routing(&format!("{TIERS}\nhorizon_calls: 1")).expected_value(
+                price(3.0, 15.0),
+                price(1.0, 5.0),
+                100_000
+            )
         );
-        assert!(ev.saving_usd() < 0.0, "one call cannot pay back a 100k rebuild");
+        assert!(
+            ev.saving_usd() < 0.0,
+            "one call cannot pay back a 100k rebuild"
+        );
     }
 
     // --- the registry ------------------------------------------------------

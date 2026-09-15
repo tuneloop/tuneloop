@@ -182,7 +182,7 @@ impl BlobStore for S3BlobStore {
             .body(compressed.into())
             .send()
             .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         Ok(reference)
     }
@@ -196,13 +196,13 @@ impl BlobStore for S3BlobStore {
             .key(&key)
             .send()
             .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         let compressed = resp
             .body
             .collect()
             .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
+            .map_err(|e| std::io::Error::other(e.to_string()))?
             .into_bytes();
 
         Ok(Bytes::from(zstd::decode_all(&compressed[..])?))
