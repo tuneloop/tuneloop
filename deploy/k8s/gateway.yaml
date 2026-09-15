@@ -7,43 +7,92 @@ data:
   # This is a hand-maintained copy of the repo's router.config.yaml, not a
   # generated one, so the two drift unless a change is made in both places.
   router.config.yaml: |
-    # Which model answers classification calls. A gateway model id, so it
-    # resolves through the same registry the request path uses and the
-    # credential, region and price list are the configured ones.
+    # Which model answers classification calls (`router classify`).
     #
-    # Read by both workloads, on different traffic: the `classify` worker below
-    # labels named turns off the request path, and the gateway labels the
-    # `tuneloop-auto` turns that take a routing decision, in process and before
-    # dispatch. Neither redoes the other's work -- the gateway writes
-    # `classifier_status`, and the worker claims only rows where that is null.
+    # Named as a gateway model id so it resolves through the same registry the
+    # request path uses: one place decides the credential, region, transport and
+    # price list, and a re-pointed provider cannot leave the classifier calling a
+    # model nobody else is.
+    #
+    # Bedrock rather than the Anthropic API because the cluster's credential is
+    # already there, and Haiku because §4's latency budget assumes it -- a
+    # structured answer in roughly 700-1200ms, against the 1.5s an Opus turn takes
+    # to reach its first token.
+    #
+    # Read by both, and they classify different traffic. The worker labels *named*
+    # traffic off the request path, against the Postgres queue -- see
+    # crates/cli/src/classify.rs for why the capture task cannot host it. The
+    # gateway labels the `tuneloop-auto` turns that take a routing decision, in
+    # process and before dispatch, because a label that arrives after the response
+    # is a fact about history and cannot route anything.
+    #
+    # Neither redoes the other's work: the gateway writes `classifier_status` on
+    # rows it labelled, and the worker claims only rows where that is null.
     classifier:
       model: bedrock-claude-haiku-4-5
-      # What the request path waits before holding what the lineage was already
-      # on. The top of the 700-1200ms budget for a Haiku classification; the
-      # `classifier_timeout` rate is what says whether it is set right.
+      # How long the request path waits before giving up and holding whatever the
+      # lineage was already running on (§8). The top of the design's 700-1200ms
+      # budget for a Haiku classification, rather than a margin over the measured
+      # p90 of 981ms: a deadline set from the observed distribution drifts with it
+      # and quietly absorbs a regression, while one set at the budget says that a
+      # classification slower than the design assumed is not worth a developer's
+      # wait. When this starts firing, the thing to change is the model or the
+      # prompt -- and the `classifier_timeout` rate is what says so.
+      #
+      # The worker has no such bound. A queue row that takes three seconds costs
+      # nobody a pause; this call sits in front of a first token.
       timeout_ms: 1200
 
-    # What `model: tuneloop-auto` resolves to. As of R2 the choosing is not
-    # implemented: every routed request goes to `default_tier`, and the tiers
-    # and rules below are parsed, validated at startup, and read by nothing.
+    # What `model: tuneloop-auto` resolves to.
     #
-    # The gateway refuses to start if any tier names a model it cannot serve,
-    # so a typo here is a CrashLoopBackOff with the model id in the log rather
-    # than a 404 to whoever is mid-session.
+    # A client that names a model gets that model, byte for byte. A client that
+    # names `tuneloop-auto` gets one chosen from the tiers below -- and as of R2
+    # the choosing is not implemented: every routed request goes to `default_tier`,
+    # so this section's job today is to put the id on the request path and make the
+    # file read the way it will finally read.
     #
-    # Anthropic-API ids while we dogfood, so a caller on a claude.ai
-    # subscription keeps their own billing -- that provider forwards the
-    # caller's credential and the `bedrock-*` aliases do not.
+    # `tuneloop-auto` is not a provider model and must not become one. It is
+    # intercepted before the registry is asked, and appears in `GET /v1/models`
+    # without ever being resolvable as a model itself.
     #
-    # The consequence: a caller who brings none falls back to
-    # ANTHROPIC_API_KEY, and with that secret empty this provider is
-    # subscription-only and answers 403. Existing provider policy rather than
-    # anything routing introduces -- a named `claude-opus-5` behaves
-    # identically -- but routed traffic inherits it too.
+    # It will NOT show up in Claude Code's `/model` picker, which keeps only ids
+    # containing `claude` or `anthropic`. `claude --model tuneloop-auto` and a
+    # settings default both send the string regardless; the consequence to know is
+    # that opening the picker mid-session cannot get you back to it.
     routing:
       model_id: tuneloop-auto
       default_tier: t3
+      # How many API calls one decision is expected to govern. Seeded from the
+      # cluster's measured median (3, against the replay corpus's 6). Note the
+      # short one is the conservative one: fewer calls means less to amortise a
+      # cache rebuild over, so fewer switches are worth taking.
       horizon_calls: 3
+
+      # What one of those calls emits. §2's arithmetic prices output on both sides,
+      # so the difference between staying and switching is mostly this number times
+      # the gap in output rates. Seeded from the *mean* of 406 priced captured rows
+      # (346) rather than the median (164): the formula sums over a horizon, and a
+      # sum of draws converges on the mean.
+      output_tokens_per_call: 350
+
+      # How much cheaper a switch has to be before it is worth taking, in dollars
+      # over the whole horizon. Zero is the neutral reading of §2's `> threshold`;
+      # raise it to damp churn once there is a churn rate to look at.
+      switch_threshold_usd: 0.0
+
+      # Ordered, cheapest first. The order is the rank: escalation compares
+      # positions in this list, which is why ids rather than models are what the
+      # rules below name.
+      #
+      # One model per tier for now; `options` is a list because choosing among
+      # them -- by price, by availability, by what is up -- needs the `family`
+      # concept §10 still holds back. R5 takes the first, as every milestone has.
+      #
+      # Anthropic-API ids rather than the `bedrock-` aliases while we dogfood,
+      # because that provider forwards a caller's own credential: a developer on a
+      # claude.ai subscription who switches to `tuneloop-auto` keeps paying the way
+      # they already were. The `bedrock-*` aliases accept no client credential, so
+      # the same edit would quietly move that spend onto the org's AWS account.
       tiers:
         - id: t1
           options: [{model: claude-haiku-4-5}]
@@ -51,8 +100,37 @@ data:
           options: [{model: claude-sonnet-5}]
         - id: t3
           options: [{model: claude-opus-5}]
+
+      # First match in file order wins, which is what "most specific match wins"
+      # comes to once you ask what could collide: the two dimensions are disjoint
+      # in practice, because a harness turn is never classified and a classified
+      # turn carries no harness kind. Every name here is validated at load.
       rules:
-        - match: {task_type: [coding:explore, writing:summary, other]}
+        # An own-lineage harness call decides without a classifier (§6), so it
+        # arrives with no `task_type` and nothing a task rule could read. Without
+        # this rule it would land on `default_tier` -- Opus -- on 34% of captured
+        # requests, for the class that belongs on the cheapest tier always.
+        #
+        # `security_monitor` alone is 434 of the 483 own-lineage rows in the replay
+        # corpus: one rule covers almost all of it. It reads a 125KB system prompt
+        # that is identical every time, so one cache build pays for hundreds of
+        # calls.
+        #
+        # `harness_thread` is deliberately absent. It is Codex's own turn and the
+        # harness does not say what for -- compaction, review, something else -- and
+        # a compaction turn is exactly where guessing cheap is expensive, because it
+        # writes the summary the rest of the session runs on. It falls through to
+        # `default_tier`, which §8 makes the *safe* tier rather than the cheap one.
+        # `quota_probe` is absent too, pending the check in §7: if rate-limit
+        # headers turn out to be per-model, routing the probe changes what it
+        # measures.
+        - match: {harness_prompt: [security_monitor, conversation_title]}
+          tier: t1
+        # `writing:*` rather than the three names: the classifier's enum can grow,
+        # and the failure of forgetting to add one here is silent -- an unlisted
+        # label matches no rule. Validated at load against what the enum can
+        # actually emit, so a typo in the prefix is still a boot failure.
+        - match: {task_type: [coding:explore, "writing:*"]}
           tier: t1
         - match: {task_type: [coding:implement, coding:debug, coding:testing]}
           tier: t2
@@ -64,13 +142,19 @@ data:
         wire: anthropic_messages
         allow_client_credential: true
         base_url: https://api.anthropic.com
-        # Optional: empty the secret to make this subscription-only.
+        # Optional. With a key set, it is the fallback for callers who bring none;
+        # empty or unset, this provider serves subscription callers only and the
+        # gateway 403s anyone else rather than billing the org account.
         api_key_env: ANTHROPIC_API_KEY
         models:
+          # Concrete names are what GET /v1/models advertises, so these are what a
+          # client's model picker offers.
           - claude-opus-5
           - claude-sonnet-5
           - claude-haiku-4-5
           - claude-fable-5-1
+          # A routing catch-all for anything not listed above. Never advertised:
+          # a client would send the pattern back verbatim.
           - "claude-*"
       - id: bedrock
         wire: anthropic_messages
@@ -78,6 +162,22 @@ data:
         region: us-east-1
         bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
         models:
+          # Names carry `claude` because the Claude Code picker only surfaces
+          # models it recognises as Claude ones. The `bedrock-` prefix keeps them
+          # clear of the `claude-*` wildcard above, which anchors at the start.
+          #
+          # Inference-profile ids, not bare model ids: Bedrock refuses on-demand
+          # invocation of a bare id. The `us.` prefix is the cross-region profile;
+          # a `global.` variant also exists. Note the newer models carry no date
+          # suffix -- `aws bedrock list-inference-profiles` is the source of truth.
+          #
+          # `context_1m: true` on Sonnet 5, Opus 5, Opus 4.8, and Fable 5.1:
+          # those run with a 1M-token context window by default on the real API,
+          # but Claude Code can't verify that behind a gateway and sizes an id it
+          # doesn't recognize at 200K unless the id carries `[1m]` -- see "Sonnet
+          # 5 context window" and "Correct the window for a gateway or custom
+          # model ID" in the model-config docs. Haiku 4.5 has no 1M variant, so
+          # it's left off.
           - id: bedrock-claude-haiku-4-5
             upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
           - id: bedrock-claude-sonnet-5
@@ -97,23 +197,46 @@ data:
         base_url: https://api.openai.com
         api_key_env: OPENAI_API_KEY
         models:
+          # Codex has no gateway model discovery: `model` comes from
+          # ~/.codex/config.toml or `codex -m`, so these names are what you type
+          # there rather than what a picker offers. Listed to match what the Codex
+          # picker actually shows, in its order.
           - gpt-6-astra
           - gpt-5.6-sol
           - gpt-5.6-terra
           - gpt-5.6-luna
           - gpt-5.5
           - gpt-5.2
+          # Catch-all. Never advertised, and it is what makes the legacy models
+          # (`gpt-5.3-codex` and friends, reachable with `codex -m`) still route.
           - "gpt-*"
           - "o*"
       - id: opencode-go
-        # An OpenCode Go subscription. Anthropic-format endpoint, its own price
-        # list, and flat-rate billing -- see docs/opencode-go-provider.md.
+        # An OpenCode Go subscription: one monthly plan, many open coding models,
+        # behind an endpoint that speaks Anthropic Messages natively. Structurally
+        # the z.ai case -- a third-party host serving someone else's wire format.
         wire: anthropic_messages
         base_url: https://opencode.ai/zen/go
         api_key_env: OPENCODE_GO_API_KEY
+        # Not everyone running this gateway has a Go subscription, and one person
+        # missing a personal plan should not stop it serving Bedrock and Anthropic.
+        # The provider stays routable either way: without the key its models 403
+        # naming the variable, rather than falling through to the wire default and
+        # reaching the org's Anthropic account.
         optional: true
+        # A flat monthly plan, not metered credit: a priced turn here is what it
+        # consumed of the subscription, not money owed. Recorded as `cost_basis`
+        # so a spend total does not silently add the two together.
         billing: subscription
+        # Not billed at Anthropic's rates, which is the whole reason this field
+        # exists. Without it a DeepSeek turn would price as Claude and over-report
+        # by more than an order of magnitude. See crates/core/data/models.json.
         price_list: opencode-go
+        # Deliberately not `allow_client_credential`. On this provider that would
+        # forward whatever the caller happens to be carrying in `Authorization` --
+        # for a Claude Code user on a subscription, their Anthropic OAuth token --
+        # to opencode.ai. The caller's credential is provider-agnostic; the flag is
+        # only safe where the credential belongs to the upstream receiving it.
         models:
           # Verified one by one against the live endpoint: these 13 are the models
           # OpenCode Go actually serves over the Anthropic Messages API. The other
@@ -530,3 +653,4 @@ metadata:
   # For IRSA: annotate with the IAM role ARN that grants S3 access.
   # annotations:
   #   eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/tuneloop-gateway
+

@@ -690,36 +690,58 @@ mod tests {
         assert_eq!(stated.classifier.unwrap().timeout_ms, 400);
     }
 
-    /// The ConfigMap in `deploy/k8s/gateway.yaml` is a hand-maintained copy of
-    /// `router.config.yaml`, so the two drift unless both are edited. This
-    /// caught exactly that: the `classifier:` section was added to the repo
-    /// file and the cluster's copy did not have it, which would have started a
-    /// worker that fails on its first line with "no `classifier:` section".
+    /// Parses `deploy/k8s/gateway.yaml`'s `router-config` ConfigMap into the
+    /// same [`Config`] the gateway loads at boot, so the two files can be
+    /// compared structurally instead of by grepping for substrings.
     ///
-    /// It checks the classifier model specifically rather than diffing the
-    /// whole document, because the two are allowed to differ elsewhere -- the
-    /// cluster copy trims comments and carries deployment-specific notes.
-    #[test]
-    fn the_cluster_configmap_names_the_same_classifier_model() {
+    /// The manifest is a multi-document stream -- the ConfigMap, the
+    /// Deployment, the Service -- so this walks every document rather than
+    /// assuming the ConfigMap is first.
+    fn cluster_config() -> Config {
         let manifest = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../deploy/k8s/gateway.yaml"
         ))
         .unwrap();
-        let repo = Config::from_yaml(
-            &std::fs::read_to_string(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../router.config.yaml"
-            ))
-            .unwrap(),
-            "router.config.yaml",
-        )
-        .unwrap();
-        let model = repo.classifier.expect("a classifier section").model;
-        assert!(
-            manifest.contains(&format!("model: {model}")),
-            "deploy/k8s/gateway.yaml's ConfigMap does not name `{model}`: the worker would \
-             start and fail on a config it cannot find"
+        for doc in serde_yaml::Deserializer::from_str(&manifest) {
+            let value = serde_yaml::Value::deserialize(doc).unwrap();
+            if value.get("kind").and_then(|k| k.as_str()) != Some("ConfigMap") {
+                continue;
+            }
+            if value["metadata"]["name"].as_str() != Some("router-config") {
+                continue;
+            }
+            let text = value["data"]["router.config.yaml"]
+                .as_str()
+                .expect("the router-config ConfigMap has a router.config.yaml key")
+                .to_string();
+            return Config::from_yaml(&text, "deploy/k8s/gateway.yaml").unwrap();
+        }
+        panic!("deploy/k8s/gateway.yaml has no ConfigMap named router-config");
+    }
+
+    /// The ConfigMap in `deploy/k8s/gateway.yaml` is a hand-maintained copy of
+    /// `router.config.yaml`, so the two drift unless both are edited. This
+    /// caught exactly that once: the `classifier:` section was added to the
+    /// repo file and the cluster's copy did not have it, which would have
+    /// started a worker that fails on its first line with "no `classifier:`
+    /// section".
+    ///
+    /// Compared structurally (`Classifier` derives `PartialEq`) rather than by
+    /// a substring `contains` check on the model name. A substring check only
+    /// catches drift in the one string it names -- it would pass unchanged if
+    /// `timeout_ms` diverged, the same way the old version of
+    /// `the_cluster_configmap_carries_the_same_routing_section` kept passing
+    /// while `rules:` and the EV tuning fields drifted underneath it.
+    #[test]
+    fn the_cluster_configmap_names_the_same_classifier_model() {
+        let cluster = cluster_config().classifier;
+        let repo = shipped().classifier;
+        assert_eq!(
+            cluster, repo,
+            "deploy/k8s/gateway.yaml's `classifier:` section does not match \
+             router.config.yaml -- hand-copy the repo file's classifier section into the \
+             ConfigMap"
         );
     }
 
@@ -786,35 +808,25 @@ mod tests {
     /// section a developer's session actually routes on. A cluster copy without
     /// `routing:` serves `tuneloop-auto` as an unknown model -- a 404 per
     /// request, to a client that was working a minute earlier.
+    ///
+    /// **This used to check `model_id`, `default_tier` and the tier model
+    /// names by `contains`, and nothing else.** `routing:` derives
+    /// `PartialEq` specifically so a config test could compare the whole
+    /// section (see its doc comment) -- the substring version never did, and
+    /// the gap was real: `rules:` (the `security_monitor`/`conversation_title`
+    /// harness rule) and the EV tuning fields (`output_tokens_per_call`,
+    /// `switch_threshold_usd`) drifted out of the cluster's copy for three
+    /// milestones, and this test kept passing every time because none of the
+    /// changes touched a string it looked for.
     #[test]
     fn the_cluster_configmap_carries_the_same_routing_section() {
-        let manifest = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../deploy/k8s/gateway.yaml"
-        ))
-        .unwrap();
-        let routing = shipped().routing.expect("a routing section");
-
-        assert!(
-            manifest.contains(&format!("model_id: {}", routing.model_id)),
-            "deploy/k8s/gateway.yaml's ConfigMap does not name `{}`: the cluster would 404 \
-             every routed request",
-            routing.model_id
+        let cluster = cluster_config().routing.expect("a routing section");
+        let repo = shipped().routing.expect("a routing section");
+        assert_eq!(
+            cluster, repo,
+            "deploy/k8s/gateway.yaml's `routing:` section does not match router.config.yaml \
+             -- hand-copy the repo file's routing section into the ConfigMap"
         );
-        assert!(
-            manifest.contains(&format!("default_tier: {}", routing.default_tier)),
-            "the cluster routes everything to its default tier, and it is not this one"
-        );
-        for tier in &routing.tiers {
-            for option in &tier.options {
-                assert!(
-                    manifest.contains(&option.model),
-                    "tier `{}` names `{}`, which the cluster's copy does not configure",
-                    tier.id,
-                    option.model
-                );
-            }
-        }
     }
 
     fn shipped() -> Config {
