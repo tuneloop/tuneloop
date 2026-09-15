@@ -92,6 +92,36 @@ pub struct Turn {
     pub assistant_text: String,
     /// Tools used during this turn, deduplicated, first use first.
     pub tool_names: Vec<String>,
+    /// A file this turn's ask named with `@`, expanded inline by the harness.
+    ///
+    /// Not in `classify-turns.ts`, which reads a session store where the
+    /// expansion never happened. Here the ask arrives with the file already
+    /// pasted into the body, in a place the extractor was throwing away — see
+    /// [`Reference`].
+    pub reference: Option<Reference>,
+}
+
+/// A file an ask named with `@`, and the harness expanded inline.
+///
+/// Claude Code puts the expansion in a `role: "system"` message, which
+/// [`pieces_anthropic`] skips for good reason, so an ask like
+/// `implement @docs/statusline.md` reached the classifier as nothing but a
+/// filename. Captured 2026-09-15: that exact ask, 29 characters after reminders
+/// were stripped, was labelled `writing:doc` — against a 40,874-character spec
+/// for a bash script — and pinned an implementation session to the cheapest
+/// tier for ~70 continuations.
+///
+/// The name is the only thing left to classify on, and for an `@docs/*.md` ask
+/// every content-bearing token in it names a document. This carries the thing
+/// named alongside the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    /// The path as the ask wrote it, not the absolute path it expanded to: it
+    /// is what the developer typed, it is the same on every machine, and it
+    /// keeps a home directory out of a prompt that gets stored.
+    pub path: String,
+    /// The file's text, bounded by [`MAX_REFERENCE`].
+    pub excerpt: String,
 }
 
 /// The turn to classify, with every turn that precedes it.
@@ -124,6 +154,15 @@ const MAX_USER_TEXT: usize = 1_500;
 
 /// `MAX_ASSISTANT_TEXT` in `classify-turns.ts`.
 const MAX_ASSISTANT_TEXT: usize = 800;
+
+/// How much of an `@`-mentioned file survives.
+///
+/// The same budget as a context turn's user text, and for the same reason: a
+/// reference is context, not the ask. It only has to settle *what kind of thing
+/// this is* — a title and an opening paragraph do that — and the expansions are
+/// large enough that a generous bound would crowd out the conversation the
+/// reference exists to explain. The captured case ran 40,874 characters.
+const MAX_REFERENCE: usize = 1_500;
 
 /// Every real ask in one message, in order.
 ///
@@ -158,6 +197,72 @@ fn asks_in(message: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The `@`-mentioned paths in one ask, in the order written.
+///
+/// Split on whitespace rather than matched with a pattern over path characters:
+/// a mention is a token someone typed, so the token boundary is the real one,
+/// and trailing prose punctuation comes off the end rather than into the path.
+/// An email address is not a mention because its token does not *start* with
+/// `@` — `bbhat@relvy.ai` is one token, and `strip_prefix` declines it.
+fn mentions_in(ask: &str) -> Vec<&str> {
+    ask.split_whitespace()
+        .filter_map(|token| token.strip_prefix('@'))
+        .map(|path| path.trim_end_matches([',', ';', ':', '!', '?', ')', ']', '}', '"', '\'']))
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+/// Whether `candidate` names the file `mention` refers to.
+///
+/// The harness expands `@docs/statusline.md` to an absolute path, so this is a
+/// suffix test — but a suffix test alone would let `@ne.md` name
+/// `.../statusline.md`, so the match has to land on a path boundary.
+fn names_same_file(candidate: &str, mention: &str) -> bool {
+    match candidate.strip_suffix(mention) {
+        Some(head) => head.is_empty() || head.ends_with('/'),
+        None => false,
+    }
+}
+
+/// The `@`-mention expansion in a `role: "system"` message, if it holds one.
+///
+/// **Detection never reads the harness's wording.** The message qualifies
+/// because it contains a path *the ask already named*, which is what keeps this
+/// from being another [`repo_of`]-style dependency on a Claude Code prose string
+/// that can change in any release. It is also what keeps the tool listing out:
+/// nothing references it, so nothing pulls it in.
+///
+/// Only the cosmetic trim below looks at wording, and it falls back to keeping
+/// the text whole — so a reworded harness costs a few characters of prompt
+/// rather than the reference itself.
+fn reference_in(message: &Value, mentioned: &[String]) -> Option<Reference> {
+    let text = text_of(message);
+    if text.is_empty() {
+        return None;
+    }
+
+    // Path characters, so `{"file_path":"/repo/docs/spec.md"}` yields the path
+    // as one token whatever quoting or punctuation surrounds it.
+    let mention = mentioned.iter().find(|mention| {
+        text.split(|c: char| !(c.is_alphanumeric() || "._/-~".contains(c)))
+            .any(|token| names_same_file(token, mention))
+    })?;
+
+    const RESULT_MARKER: &str = "Result of calling the";
+    let excerpt = match text
+        .find(RESULT_MARKER)
+        .and_then(|start| text[start..].find('\n').map(|end| start + end + 1))
+    {
+        Some(after) => &text[after..],
+        None => text.as_str(),
+    };
+
+    Some(Reference {
+        path: mention.clone(),
+        excerpt: excerpt.trim().to_string(),
+    })
+}
+
 /// One piece of a conversation, in the order it happened, with the wire's
 /// spelling already gone.
 ///
@@ -175,6 +280,9 @@ enum Piece {
     Assistant(String),
     /// One tool call.
     Tool(String),
+    /// An `@`-mentioned file, expanded by the harness. Belongs to the turn
+    /// whose ask named it, which is the turn open when it arrives.
+    Reference(Reference),
 }
 
 /// Pull the turn and its context out of a captured request body.
@@ -215,6 +323,12 @@ pub fn extract<'a>(
         };
         turn.user_text = truncate(&turn.user_text, max);
         turn.assistant_text = truncate(&turn.assistant_text, MAX_ASSISTANT_TEXT);
+        // Bounded on every turn, not only the classified one: a reference on an
+        // earlier turn is rendered into that turn's chunk and has to be the
+        // same bytes however many turns follow it.
+        if let Some(reference) = turn.reference.as_mut() {
+            reference.excerpt = truncate(&reference.excerpt, MAX_REFERENCE);
+        }
     }
 
     Some(TurnContext {
@@ -247,6 +361,14 @@ fn fold(pieces: Vec<Piece>) -> Vec<Turn> {
                     if !turn.tool_names.contains(&name) {
                         turn.tool_names.push(name);
                     }
+                }
+            }
+            Piece::Reference(reference) => {
+                if let Some(turn) = turns.last_mut() {
+                    // First wins. An ask naming several files would otherwise
+                    // grow the prompt without bound, and the one it led with is
+                    // the one it is most likely about.
+                    turn.reference.get_or_insert(reference);
                 }
             }
         }
@@ -289,6 +411,10 @@ fn pieces_anthropic(body: &Value) -> Vec<Piece> {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return pieces;
     };
+    // Paths the open turn's ask named with `@`, so the expansion that follows
+    // can be recognised as that ask's own context. Cleared when the assistant
+    // replies: an expansion after that belongs to a later turn.
+    let mut mentioned: Vec<String> = Vec::new();
     for message in messages {
         match message.get("role").and_then(Value::as_str) {
             Some("user") => {
@@ -297,9 +423,13 @@ fn pieces_anthropic(body: &Value) -> Vec<Piece> {
                 if has_tool_result(message) {
                     continue;
                 }
-                pieces.extend(asks_in(message).into_iter().map(Piece::Ask));
+                for ask in asks_in(message) {
+                    mentioned.extend(mentions_in(&ask).into_iter().map(str::to_string));
+                    pieces.push(Piece::Ask(ask));
+                }
             }
             Some("assistant") => {
+                mentioned.clear();
                 pieces.push(Piece::Assistant(text_of(message)));
                 pieces.extend(
                     blocks_of(message)
@@ -311,8 +441,15 @@ fn pieces_anthropic(body: &Value) -> Vec<Piece> {
             }
             // `system`, and anything new. The mid-conversation-system beta puts
             // one at the tail of 39.7% of captured requests, and reading it as
-            // the ask classifies the harness's tool listing.
-            _ => {}
+            // the ask classifies the harness's tool listing — so this is still
+            // never an ask. It becomes *context* only when the open ask named a
+            // file in it, which is the one case where it is not the harness
+            // talking to itself. See [`reference_in`].
+            _ => {
+                if let Some(reference) = reference_in(message, &mentioned) {
+                    pieces.push(Piece::Reference(reference));
+                }
+            }
         }
     }
     pieces
@@ -628,6 +765,14 @@ pub fn turn_chunks(context: &TurnContext) -> Vec<String> {
         }
 
         lines.push(format!("[User]: {}", turn.user_text));
+        // On the turn that named the file, never only on the last turn: chunk k
+        // has to stay a function of turns `0..=k` or every cached prefix misses.
+        if let Some(reference) = &turn.reference {
+            lines.push(format!(
+                "[Referenced file] {}: {}",
+                reference.path, reference.excerpt
+            ));
+        }
         chunks.push(lines.join("\n"));
     }
 
@@ -890,6 +1035,111 @@ mod tests {
             ]
         });
         assert_eq!(ask(&anthropic_of(&body).unwrap()), "fix the flaky test");
+    }
+
+    /// A `role: "system"` message carrying an `@`-mention expansion, shaped as
+    /// Claude Code writes one.
+    fn read_result(path: &str, contents: &str) -> Value {
+        json!({ "role": "system", "content": [{ "type": "text", "text": format!(
+            "Called the Read tool with the following input: {{\"file_path\":\"{path}\"}}\n\
+             Result of calling the Read tool:\n{contents}"
+        ) }] })
+    }
+
+    #[test]
+    fn an_at_mentioned_file_becomes_context_for_the_ask_that_named_it() {
+        // Captured 2026-09-15: `implement @docs/statusline.md` reached the
+        // classifier as those 29 characters and nothing else, because the
+        // 40,874-character spec it names sat in a role=system message. It came
+        // back `writing:doc` -- a fair answer to the question it was asked --
+        // and pinned an implementation session to the cheapest tier.
+        let body = json!({
+            "messages": [
+                user("implement @docs/statusline.md"),
+                read_result(
+                    "/Users/dev/tuneloop-router/docs/statusline.md",
+                    "# Statusline\n\nA bash script that reads the gateway's pin.",
+                ),
+            ]
+        });
+        let context = anthropic_of(&body).unwrap();
+
+        assert_eq!(ask(&context), "implement @docs/statusline.md");
+        let reference = context.turns[0]
+            .reference
+            .as_ref()
+            .expect("the expansion is context for the ask that named it");
+        assert_eq!(reference.path, "docs/statusline.md");
+        assert!(reference.excerpt.contains("A bash script"));
+        // The harness's own framing is not the file.
+        assert!(!reference.excerpt.contains("Called the Read tool"));
+        assert!(user_prompt(&context).contains("A bash script"));
+    }
+
+    #[test]
+    fn a_system_message_the_ask_did_not_name_is_still_not_context() {
+        // The gate is that the ask named the path. Without it the harness's
+        // tool listing -- on 39.7% of captured requests -- would be pulled in
+        // as though the developer had asked about it.
+        let body = json!({
+            "messages": [
+                user("fix the flaky test"),
+                { "role": "system", "content": [{ "type": "text", "text": "Available tools: Read, Bash" }] },
+            ]
+        });
+        let context = anthropic_of(&body).unwrap();
+
+        assert!(context.turns[0].reference.is_none());
+        assert!(!user_prompt(&context).contains("Available tools"));
+    }
+
+    #[test]
+    fn a_near_miss_path_is_not_a_match() {
+        // Suffix alone would make `@ne.md` name `statusline.md`.
+        let body = json!({
+            "messages": [
+                user("implement @ne.md"),
+                read_result("/Users/dev/repo/docs/statusline.md", "# Statusline"),
+            ]
+        });
+        assert!(anthropic_of(&body).unwrap().turns[0].reference.is_none());
+    }
+
+    #[test]
+    fn a_reference_excerpt_is_bounded() {
+        // A 40KB expansion is ordinary, and it is context rather than the ask.
+        let body = json!({
+            "messages": [
+                user("implement @docs/big.md"),
+                read_result("/repo/docs/big.md", &"x".repeat(MAX_REFERENCE * 2)),
+            ]
+        });
+        let context = anthropic_of(&body).unwrap();
+        let reference = context.turns[0].reference.as_ref().expect("a reference");
+        assert_eq!(reference.excerpt.chars().count(), MAX_REFERENCE);
+    }
+
+    #[test]
+    fn a_reference_on_an_earlier_turn_keeps_the_chunks_a_prefix() {
+        // The reference belongs to the turn whose ask named it, never to
+        // whichever turn happens to be last -- otherwise chunk k would change
+        // as turns are appended and every cached prefix would miss.
+        let mut context = asked(Some("r"), &["a", "b", "c"]);
+        context.turns[0].reference = Some(Reference {
+            path: "docs/spec.md".into(),
+            excerpt: "# Spec".into(),
+        });
+
+        let all = turn_chunks(&context);
+        for n in 1..=context.turns.len() {
+            let mut shorter = context.clone();
+            shorter.turns.truncate(n);
+            assert_eq!(
+                turn_chunks(&shorter),
+                all[..n],
+                "chunks for {n} turns diverge once a reference is attached"
+            );
+        }
     }
 
     #[test]
@@ -1212,11 +1462,13 @@ mod tests {
                     user_text: "what's this repo about?".into(),
                     assistant_text: "A Rust gateway.".into(),
                     tool_names: vec!["Bash".into()],
+                    reference: None,
                 },
                 Turn {
                     user_text: "what have I committed today?".into(),
                     assistant_text: String::new(),
                     tool_names: vec![],
+                    reference: None,
                 },
             ],
         };
