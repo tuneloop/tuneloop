@@ -787,6 +787,23 @@ async fn proxy(
         Err(error) => return not_found(&error.to_string()),
     };
 
+    // Reshape the body so the model just chosen will accept it.
+    //
+    // Routing already declined every option it could not reconcile, so anything
+    // left here is a difference it knows how to close -- restating reasoning in
+    // the legacy vocabulary, lowering an effort rung, converting a
+    // mid-conversation `system` turn where it stands. A request needing none of
+    // that is untouched and keeps the verbatim byte relay.
+    //
+    // The parse is a second one, and it is bought rather than assumed: a model
+    // that declares nothing cannot refuse anything, so `declares_nothing`
+    // short-circuits before any body is read. Only traffic aimed at an annotated
+    // model pays, and only that traffic was 400ing.
+    let body = match route.as_ref() {
+        Some(route) => reshape(&state.registry, &route.model, body),
+        None => body,
+    };
+
     in_flight.record_route(route);
 
     relay(
@@ -952,6 +969,47 @@ async fn route_auto(
         &models,
         &demands,
     )
+}
+
+/// Apply whatever the chosen model needs before the body goes upstream.
+///
+/// Returns the original bytes unless a remedy actually fired, so the common case
+/// costs one capability lookup and no allocation.
+fn reshape(registry: &Registry, gateway_model: &str, body: Bytes) -> Bytes {
+    let capabilities = registry.capabilities(gateway_model);
+    if capabilities.declares_nothing() {
+        return body;
+    }
+    let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let Some(plan) = capabilities.plan(&Demands::of(&parsed)) else {
+        // Routing should not have chosen a model with an unremediable gap, so
+        // this is a disagreement between the two rather than a live case. Send
+        // what the client sent and let the upstream be the authority, which is
+        // the same answer every other unreadable-body path gives.
+        return body;
+    };
+    if plan.is_empty() {
+        return body;
+    }
+    let applied = plan.apply(&mut parsed);
+    match serde_json::to_vec(&parsed) {
+        Ok(rewritten) => {
+            // Logged and not yet a column, which is the same place a
+            // cross-wire translation's `dropped` list sits today. It belongs on
+            // the row -- "how often is a body reshaped, and into what" is an
+            // aggregate question -- and that is a capture change rather than a
+            // routing one.
+            tracing::debug!(
+                model = gateway_model,
+                ?applied,
+                "reshaped the body for the target model"
+            );
+            Bytes::from(rewritten)
+        }
+        Err(_) => body,
+    }
 }
 
 /// The registry, answering the two questions routing asks about a candidate.

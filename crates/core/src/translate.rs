@@ -219,7 +219,7 @@ impl Effort {
     /// Anthropic's vocabulary. It has no `minimal`, and not thinking at all is
     /// said with `thinking: {type: "disabled"}` rather than an effort label --
     /// which is why this returns `None` for `Effort::None`.
-    fn anthropic_label(self) -> Option<&'static str> {
+    pub fn anthropic_label(self) -> Option<&'static str> {
         Some(match self {
             Effort::None => return None,
             Effort::Minimal | Effort::Low => "low",

@@ -1297,9 +1297,19 @@ impl Routing {
     /// `None` means every option declined something this request carries — not
     /// that the tier is empty, which `check` refuses at load.
     fn pick(&self, tier: &Tier, models: &dyn Models, demands: &Demands) -> Option<String> {
+        let serves_as_sent =
+            |option: &&TierOption| models.capabilities(&option.model).serves(demands);
+        // Eligible means *serves after the remedies we are willing to apply*,
+        // not *natively compatible* -- otherwise a model is passed over for a
+        // difference we know how to reconcile, and the request pays a tier for
+        // it. A model that needs no reshaping is still preferred, because the
+        // cheapest remedy is the one not applied.
+        let serves_remedied =
+            |option: &&TierOption| models.capabilities(&option.model).plan(demands).is_some();
         tier.options
             .iter()
-            .find(|option| models.capabilities(&option.model).serves(demands))
+            .find(serves_as_sent)
+            .or_else(|| tier.options.iter().find(serves_remedied))
             .map(|option| option.model.clone())
     }
 
@@ -1406,18 +1416,45 @@ mod tests {
     // --- capability filtering ----------------------------------------------
 
     #[test]
-    fn a_tier_whose_only_option_refuses_falls_to_the_default_tier() {
-        // `other` matches the t1 rule. Before capabilities this routed to
-        // haiku and came back a 400 that no column distinguished from a
-        // provider having a bad afternoon.
+    fn a_tier_whose_only_option_cannot_be_remedied_falls_to_the_default_tier() {
+        // Structured output is the gap with no remedy -- the schema *is* the
+        // request and there is no smaller version of it to send -- so this is
+        // the case that still costs a tier. Before capabilities it routed to
+        // haiku and came back a 400 no column distinguished from a provider
+        // having a bad afternoon.
+        let refuses_schema = Declares {
+            model: "bedrock-claude-haiku-4-5",
+            capabilities: Capabilities {
+                supports_native_structured_output: Some(false),
+                ..Capabilities::default()
+            },
+        };
+        let route = routing(TIERS).resolve(
+            asked(TaskType::Other, Incumbent::None),
+            &refuses_schema,
+            &Demands {
+                structured_output: true,
+                ..Demands::default()
+            },
+        );
+        assert_eq!(route.tier, "t3");
+        assert_eq!(route.model, "bedrock-claude-opus-5");
+        assert_eq!(route.reason, RouteReason::TierIncapable);
+    }
+
+    #[test]
+    fn a_refusal_we_can_reshape_keeps_the_cheaper_tier() {
+        // The whole point of remedies. haiku refuses a mid-conversation system
+        // message and we know how to convert one, so the request stays on t1
+        // instead of paying for Opus over a difference we can reconcile.
         let route = routing(TIERS).resolve(
             asked(TaskType::Other, Incumbent::None),
             &refuses_system("bedrock-claude-haiku-4-5"),
             &carries_system(),
         );
-        assert_eq!(route.tier, "t3");
-        assert_eq!(route.model, "bedrock-claude-opus-5");
-        assert_eq!(route.reason, RouteReason::TierIncapable);
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "bedrock-claude-haiku-4-5");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
     #[test]
@@ -1473,6 +1510,7 @@ rules:
                 effort: Some(Effort::Max),
                 structured_output: true,
                 mid_conversation_system: true,
+                ..Demands::default()
             },
         );
         assert_eq!(route.tier, "t1");
