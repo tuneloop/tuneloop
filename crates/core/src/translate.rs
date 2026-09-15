@@ -1639,7 +1639,7 @@ impl ResponsesEncoder {
         {
             let call_id = call_id.to_string();
             let name = name.to_string();
-            let freeform = self.custom_tools.iter().any(|tool| *tool == name);
+            let freeform = self.custom_tools.contains(&name);
             let item_id = if freeform {
                 format!("ctc_{call_id}")
             } else {
@@ -3576,9 +3576,7 @@ pub fn anthropic_to_responses(
                             "output": tool_result_text(block.get("content")),
                         })),
                         Some("thinking") | Some("redacted_thinking") => {
-                            if !dropped.iter().any(|d| d == "thinking_blocks") {
-                                dropped.push("thinking_blocks".to_string());
-                            }
+                            note_once("thinking_blocks", &mut dropped)
                         }
                         _ => {}
                     }
