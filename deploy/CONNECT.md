@@ -62,6 +62,36 @@ Open the model picker with `/model` — the Bedrock models show up as:
 - `bedrock-claude-opus-4-8`
 - `bedrock-claude-fable-5-1`
 
+### Statusline: what model actually served
+
+When auto-routing is selected, Claude Code's one-line statusline shows `tuneloop-auto`
+but cannot show what the router chose. The statusline script reads the gateway's
+decision and displays the model, task type, and tier, so you can see what actually served
+without waiting for the transcript:
+
+```
+◆ auto → bedrock-claude-opus-5 · t3 · coding:plan
+```
+
+Copy the script and name it in Claude Code settings:
+
+```bash
+cp deploy/statusline.sh ~/.claude/statusline-tuneloop.sh
+```
+
+Then in Claude Code's `settings.json`:
+
+```json
+{
+  "statusLine": "~/.claude/statusline-tuneloop.sh"
+}
+```
+
+That's it — it inherits the same `ANTHROPIC_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS`
+you already have for the gateway. No new environment variables to set. The script
+reads your current decision from the gateway's `/v1/route` endpoint and caches it
+locally so the statusline stays under 10ms.
+
 ---
 
 ## Codex

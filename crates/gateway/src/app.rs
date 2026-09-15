@@ -3,16 +3,18 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::{DefaultBodyLimit, FromRef, OriginalUri, State};
+use axum::extract::{DefaultBodyLimit, FromRef, OriginalUri, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
+use serde::Deserialize;
 use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
+use tuneloop_core::lineage::Lineage;
 use tuneloop_core::pin::{PinKey, PinTable};
 use tuneloop_core::routing::{
     Basis, Classification, Incumbent, ModelFacts, PinLookup, Probe, Route, RouteReason,
@@ -22,7 +24,7 @@ use tuneloop_core::turn::Turn;
 use tuneloop_core::{peek, Registry, Resolved};
 
 use crate::auth::{ApiKey, KeySet, GATEWAY_KEY_HEADER};
-use crate::capture::{Capture, CaptureBody, Captured, InFlight, Timings};
+use crate::capture::{now_ms, Capture, CaptureBody, Captured, InFlight, Timings};
 use crate::client::TransportClient;
 use crate::error::{bad_request, forbidden, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
@@ -77,6 +79,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/responses", post(responses))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
+        .route("/v1/route", get(route))
         .fallback(catch_all)
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
         // that routinely, so this would fail on roughly request one.
@@ -127,6 +130,102 @@ async fn models(State(state): State<AppState>, _key: ApiKey) -> Response {
         "object": "list",
         "has_more": false,
     }))
+    .into_response()
+}
+
+/// Query parameters for the route endpoint.
+#[derive(Debug, Deserialize)]
+struct RouteQuery {
+    session_id: String,
+}
+
+/// The state of a routing decision.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RouteState {
+    Pinned,
+    NoDecision,
+    Unavailable,
+}
+
+/// Information about the tier a model is in.
+#[derive(Debug, serde::Serialize)]
+struct TierInfo {
+    id: String,
+    rank: usize,
+    of: usize,
+}
+
+/// Response from the route endpoint.
+#[derive(Debug, serde::Serialize)]
+struct RouteResponse {
+    model: String,
+    task_type: Option<String>,
+    tier: Option<TierInfo>,
+    state: RouteState,
+}
+
+/// `GET /v1/route?session_id=…` — the routing decision for a session.
+///
+/// Returns the model and task type that the router has pinned for this
+/// session's lineage, along with the tier it sits in and its rank.
+async fn route(
+    State(state): State<AppState>,
+    Query(params): Query<RouteQuery>,
+    _key: ApiKey,
+) -> Response {
+    // Build the lineage from the session_id (no agent_id for main thread).
+    let lineage = Lineage {
+        session_id: Some(params.session_id),
+        agent_id: None,
+    };
+
+    // Read the pin from the table.
+    let key = PinKey::new(CacheScope::SELF_HOSTED, &lineage);
+    let now_ms = now_ms();
+
+    let (pin, state_enum) = match state.pins.read(&key, now_ms).await {
+        Ok(Some(pin)) => (pin, RouteState::Pinned),
+        Ok(None) => {
+            // No decision held yet, or pin expired.
+            return axum::Json(RouteResponse {
+                model: String::new(),
+                task_type: None,
+                tier: None,
+                state: RouteState::NoDecision,
+            })
+            .into_response();
+        }
+        Err(error) => {
+            // Table error — distinct from a miss.
+            tracing::warn!(%error, "pin table unavailable on read");
+            return axum::Json(RouteResponse {
+                model: String::new(),
+                task_type: None,
+                tier: None,
+                state: RouteState::Unavailable,
+            })
+            .into_response();
+        }
+    };
+
+    // Derive the tier at read time from the current routing config.
+    let tier = state.routing.as_ref().and_then(|routing| {
+        routing.tier_of(&pin.model).and_then(|tier_obj| {
+            routing.rank(&tier_obj.id).map(|rank| TierInfo {
+                id: tier_obj.id.clone(),
+                rank,
+                of: routing.tiers.len(),
+            })
+        })
+    });
+
+    axum::Json(RouteResponse {
+        model: pin.model,
+        task_type: pin.task_type,
+        tier,
+        state: state_enum,
+    })
     .into_response()
 }
 
@@ -2091,4 +2190,5 @@ providers:
             .expect("attaching nothing is the right answer here");
         assert!(matches!(plan, CredentialPlan::Provider(Credential::None)));
     }
+
 }
