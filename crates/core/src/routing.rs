@@ -1227,7 +1227,6 @@ fn names<'a>(all: impl Iterator<Item = &'a str>) -> String {
     all.collect::<Vec<_>>().join(", ")
 }
 
-
 /// A [`Models`] that says every id resolves, every one is servable, and none
 /// has a price.
 ///
@@ -1341,7 +1340,10 @@ rules:
         assert_eq!(routing.rules[0].tier, "t1");
         assert_eq!(
             routing.rules[0].matches.harness_prompt,
-            vec!["security_monitor".to_string(), "conversation_title".to_string()]
+            vec![
+                "security_monitor".to_string(),
+                "conversation_title".to_string()
+            ]
         );
         assert_eq!(
             routing.rules[1].matches.task_type,
@@ -1512,7 +1514,10 @@ rules:
     tier: t1
 "#,
         );
-        assert!(matches!(error, RoutingError::EmptyMatch { index: 0 }), "{error:?}");
+        assert!(
+            matches!(error, RoutingError::EmptyMatch { index: 0 }),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -1726,7 +1731,10 @@ rules:
     tier: t1
 "#,
         );
-        assert!(matches!(error, RoutingError::EmptyMatch { index: 0 }), "{error:?}");
+        assert!(
+            matches!(error, RoutingError::EmptyMatch { index: 0 }),
+            "{error:?}"
+        );
     }
 
     /// …and the other half of that distinction, which is the whole of what §8
@@ -1866,10 +1874,7 @@ rules:
     #[test]
     fn a_cold_or_unmarked_incumbent_makes_the_move_free() {
         let routing = routing(TIERS);
-        for warmth in [
-            Probe::Known(Warmth::Cold),
-            Probe::Known(Warmth::Unmarked),
-        ] {
+        for warmth in [Probe::Known(Warmth::Cold), Probe::Known(Warmth::Unmarked)] {
             let route = routing.resolve(
                 asked(
                     TaskType::CodingExplore,
@@ -1924,11 +1929,13 @@ rules:
     #[test]
     fn a_threshold_above_the_saving_holds() {
         let base = format!("{TIERS}\nhorizon_calls: 20");
-        let ev = routing(&base)
-            .expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000);
+        let ev = routing(&base).expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000);
         assert!(ev.saving_usd() > 0.0, "{ev:?}");
 
-        let damped = routing(&format!("{base}\nswitch_threshold_usd: {}", ev.saving_usd() + 1.0));
+        let damped = routing(&format!(
+            "{base}\nswitch_threshold_usd: {}",
+            ev.saving_usd() + 1.0
+        ));
         let route = damped.resolve(
             asked(
                 TaskType::CodingExplore,
@@ -1995,10 +2002,8 @@ rules:
     /// miss from a Redis blip.
     #[test]
     fn a_decision_with_no_incumbent_just_applies_the_rule() {
-        let route = routing(TIERS).resolve(
-            asked(TaskType::CodingExplore, Incumbent::None),
-            &unpriced,
-        );
+        let route =
+            routing(TIERS).resolve(asked(TaskType::CodingExplore, Incumbent::None), &unpriced);
         assert_eq!(route.tier, "t1");
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
@@ -2013,7 +2018,10 @@ rules:
             asked(TaskType::CodingExplore, warm("gpt-5.6-sol", 100_000)),
             &priced,
         );
-        assert_eq!(route.tier, "t1", "nothing to hold against, so the rule applies");
+        assert_eq!(
+            route.tier, "t1",
+            "nothing to hold against, so the rule applies"
+        );
         assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
@@ -2072,7 +2080,10 @@ rules:
             found("bedrock-claude-haiku-4-5"),
             Basis::Inherited(PinLookup::Missing),
             Basis::Indeterminate(PinLookup::Missing),
-            decides(Classification::TimedOut, warm("bedrock-claude-haiku-4-5", 100)),
+            decides(
+                Classification::TimedOut,
+                warm("bedrock-claude-haiku-4-5", 100),
+            ),
         ] {
             assert_eq!(
                 routing.resolve(basis.clone(), &priced).predicted,
@@ -2149,7 +2160,10 @@ rules:
     fn an_inheriting_request_serves_on_the_decision_already_taken() {
         let route = routing(TIERS).resolve(found("bedrock-claude-haiku-4-5"), &unpriced);
         assert_eq!(route.model, "bedrock-claude-haiku-4-5");
-        assert_eq!(route.tier, "t1", "the rank is the model's place in the list");
+        assert_eq!(
+            route.tier, "t1",
+            "the rank is the model's place in the list"
+        );
         assert_eq!(route.reason, RouteReason::Inherited);
     }
 
@@ -2225,10 +2239,8 @@ rules:
     fn a_classifier_fall_through_with_no_pin_takes_the_default_and_still_says_why() {
         let routing = routing(TIERS);
 
-        let timed_out = routing.resolve(
-            decides(Classification::TimedOut, Incumbent::None),
-            &priced,
-        );
+        let timed_out =
+            routing.resolve(decides(Classification::TimedOut, Incumbent::None), &priced);
         assert_eq!(timed_out.tier, "t3");
         assert_eq!(timed_out.model, "bedrock-claude-opus-5");
         assert_eq!(timed_out.reason, RouteReason::ClassifierTimeout);
@@ -2311,7 +2323,10 @@ rules:
         let routing = routing(&format!("{TIERS}\nhorizon_calls: 2"));
         let small = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 1_000);
         let large = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 10_000_000);
-        assert!(small.saving_usd() > 0.0, "a small prefix is cheap to rebuild");
+        assert!(
+            small.saving_usd() > 0.0,
+            "a small prefix is cheap to rebuild"
+        );
         assert!(large.saving_usd() < 0.0, "a huge one is not: {large:?}");
     }
 
@@ -2325,10 +2340,16 @@ rules:
         let ev = zero.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000);
         assert_eq!(
             ev,
-            routing(&format!("{TIERS}\nhorizon_calls: 1"))
-                .expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000)
+            routing(&format!("{TIERS}\nhorizon_calls: 1")).expected_value(
+                price(3.0, 15.0),
+                price(1.0, 5.0),
+                100_000
+            )
         );
-        assert!(ev.saving_usd() < 0.0, "one call cannot pay back a 100k rebuild");
+        assert!(
+            ev.saving_usd() < 0.0,
+            "one call cannot pay back a 100k rebuild"
+        );
     }
 
     // --- the registry ------------------------------------------------------
