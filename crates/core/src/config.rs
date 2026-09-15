@@ -15,7 +15,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::capability::Capabilities;
 use crate::registry::Registry;
+use crate::translate::Effort;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -216,6 +218,14 @@ pub enum ModelSpec {
         /// model that actually has a native 1M context window upstream.
         #[serde(default)]
         context_1m: bool,
+        /// What this model declines to serve. See [`crate::capability`] for the
+        /// polarity: absent is permissive, and only an explicit `false`
+        /// restricts, so a model entry without these behaves as it always did.
+        ///
+        /// Flattened rather than nested under a `capabilities:` key so the file
+        /// reads as one fact per line, the way `context_1m` above already does.
+        #[serde(flatten, default)]
+        capabilities: Capabilities,
     },
 }
 
@@ -241,6 +251,20 @@ impl ModelSpec {
         match self {
             ModelSpec::Bare(_) => false,
             ModelSpec::Mapped { context_1m, .. } => *context_1m,
+        }
+    }
+
+    /// What this model declines to serve.
+    ///
+    /// A bare entry — a plain name, and every glob — has nowhere to write a
+    /// restriction and therefore declares none. That is a real gap rather than
+    /// an oversight: `claude-*` and `o*` stay permissive, so a model reached
+    /// only through a glob is never filtered. Giving one a restriction means
+    /// naming it explicitly.
+    pub fn capabilities(&self) -> Capabilities {
+        match self {
+            ModelSpec::Bare(_) => Capabilities::default(),
+            ModelSpec::Mapped { capabilities, .. } => capabilities.clone(),
         }
     }
 }
@@ -928,6 +952,63 @@ providers:
             cfg.providers[1].models[0].upstream_template(),
             Some("glm-5.2-turbo")
         );
+    }
+
+    #[test]
+    fn capability_flags_survive_the_untagged_flatten() {
+        // `ModelSpec` is an untagged enum and `Capabilities` is flattened into
+        // its mapped arm. Both of those use serde's buffering deserializer, and
+        // the combination is quietly fragile -- a mapped entry that fails to
+        // deserialize does not error, it falls through to `Bare` and the flags
+        // vanish. So this asserts the fields arrive rather than trusting it.
+        let yaml = r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    models:
+      - id: claude-haiku-4-5
+        supports_adaptive_thinking: false
+        supports_output_config: false
+        supports_native_structured_output: true
+        supports_mid_conversation_system: false
+        reasoning_effort_levels: [none, low, medium, high]
+      - id: bedrock-claude-opus-5
+        upstream_id: us.anthropic.claude-opus-5
+        context_1m: true
+      - claude-opus-5
+"#;
+        let cfg = Config::from_yaml(yaml, "test").expect("parses");
+        let models = &cfg.providers[0].models;
+
+        let haiku = models[0].capabilities();
+        assert_eq!(models[0].pattern(), "claude-haiku-4-5");
+        assert_eq!(haiku.supports_adaptive_thinking, Some(false));
+        assert_eq!(haiku.supports_output_config, Some(false));
+        assert_eq!(haiku.supports_native_structured_output, Some(true));
+        assert_eq!(haiku.supports_mid_conversation_system, Some(false));
+        assert_eq!(
+            haiku.reasoning_effort_levels,
+            Some(vec![
+                Effort::None,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High
+            ])
+        );
+
+        // A mapped entry that declares no capabilities still parses, still
+        // carries its other fields, and restricts nothing.
+        assert!(models[1].context_1m());
+        assert_eq!(
+            models[1].upstream_template(),
+            Some("us.anthropic.claude-opus-5")
+        );
+        assert_eq!(models[1].capabilities(), Capabilities::default());
+
+        // And a bare entry has nowhere to put one.
+        assert_eq!(models[2].capabilities(), Capabilities::default());
     }
 
     #[test]
