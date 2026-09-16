@@ -11,7 +11,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable};
-use tuneloop_core::capability::{Capabilities, Demands};
+use tuneloop_core::capability::{tokens_from_bytes, Capabilities, Demands};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::health::{
@@ -345,14 +345,29 @@ async fn count_tokens(
 
     let route = match state.routing.as_deref() {
         Some(routing) if routing.routes(&model) => {
-            let pin = read_pin(&*state.pins, &mut in_flight).await;
+            let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
             let models = RegistryModels::new(
                 &state.registry,
                 Wire::AnthropicMessages,
                 state.health.as_ref(),
                 caller_of(&key, &headers),
             );
-            Some(routing.resolve(Basis::Inherited(pin), &models, &Demands::default()))
+            // Sized, though nothing else here reads the body. It has to be: the
+            // answer this endpoint gives is what the client compacts on, so
+            // counting against a model that could not have held the
+            // conversation is the one wrong answer that matters -- and it is
+            // free, because both numbers are already in hand. The body is the
+            // whole conversation, and the pin carries the last exact count.
+            //
+            // Only the size, and deliberately no `Demands::of`: that would be
+            // the full parse this endpoint exists without, on a request Claude
+            // Code sends several of per turn.
+            let mut demands = Demands::default();
+            demands.sized_at_least(tokens_from_bytes(body.len()));
+            if let Some(tokens) = sized {
+                demands.sized_at_least(tokens);
+            }
+            Some(routing.resolve(Basis::Inherited(pin), &models, &demands))
         }
         _ => None,
     };
@@ -1075,14 +1090,31 @@ async fn route_auto(
     // touching the body again. An unparseable body demands nothing, which is the
     // permissive answer and matches what `Turn::Indeterminate` already does with
     // everything else it could not read.
-    let demands = parsed.as_ref().map(Demands::of).unwrap_or_default();
+    let mut demands = parsed.as_ref().map(Demands::of).unwrap_or_default();
+    // How large the conversation is, from the two things that can answer it.
+    //
+    // This one is the floor and costs nothing: the body is the whole
+    // conversation and is already in hand, so its length over four is a
+    // measurement no parse and no round trip had to produce. It is a floor
+    // rather than the answer because bytes are not tokens -- an image is a few
+    // hundred tokens of a megabyte, and prose is closer to three.
+    //
+    // The exact number comes from the pin below, where the provider's own count
+    // of the last turn is recorded. Neither replaces the other: the pin knows
+    // what the bytes cannot, and the bytes know about everything that has
+    // arrived since the last answer, which in a tool loop is most of the growth.
+    // `sized_at_least` takes the larger, so whichever has seen more wins.
+    demands.sized_at_least(tokens_from_bytes(body.len()));
 
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
     let models = RegistryModels::new(registry, protocol, health, caller);
 
     if turn.inherits() {
-        let pin = read_pin(pins, in_flight).await;
+        let (pin, sized) = read_pin(pins, in_flight).await;
+        if let Some(tokens) = sized {
+            demands.sized_at_least(tokens);
+        }
         let basis = match turn {
             Turn::Indeterminate => Basis::Indeterminate(pin),
             _ => Basis::Inherited(pin),
@@ -1110,7 +1142,7 @@ async fn route_auto(
     // the turns §3's `{model, task_type}` has somewhere to put a label.
     let lineage = in_flight.lineage.clone();
     let now_ms = in_flight.received_at_ms;
-    let (classified, (pin, incumbent)) = tokio::join!(
+    let (classified, (pin, incumbent, sized)) = tokio::join!(
         classify_turn(classifier, wire, header, parsed.as_ref()),
         incumbent_of(
             pins,
@@ -1128,6 +1160,14 @@ async fn route_auto(
     // `pin_hit` is the number the router is judged by, and a writer draining
     // behind the request can see a write the request path missed.
     in_flight.pin_read = Some(pin);
+
+    // A developer's next message lands on a lineage that has been running for
+    // an hour, so this branch needs the recorded size as much as the inheriting
+    // one does -- more, in fact, since this is the branch that is free to pick
+    // a cheaper tier and would otherwise pick one that cannot hold the session.
+    if let Some(tokens) = sized {
+        demands.sized_at_least(tokens);
+    }
 
     let classification = match classified {
         Some(outcome) => {
@@ -1369,22 +1409,25 @@ async fn incumbent_of(
     now_ms: u64,
     parsed: Option<&serde_json::Value>,
     wire: Wire,
-) -> (PinLookup, Incumbent) {
+) -> (PinLookup, Incumbent, Option<u64>) {
     let key = PinKey::new(CacheScope::SELF_HOSTED, lineage);
-    let pin = match pins.read(&key, now_ms).await {
-        Ok(Some(pin)) => PinLookup::Found(pin.model),
-        Ok(None) => PinLookup::Missing,
+    // The size travels beside the lookup rather than inside it: `PinLookup` is
+    // the branch table's input and answers *what is this lineage running on*,
+    // which a number about the conversation's size is no part of.
+    let (pin, sized) = match pins.read(&key, now_ms).await {
+        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
+        Ok(None) => (PinLookup::Missing, None),
         Err(error) => {
             // Degraded, not failed. §8 is explicit that this must not be read
             // as a miss on the inheriting path; on this one the two happen to
             // agree, because neither leaves anything to hold against.
             tracing::warn!(%error, "pin table unavailable on read; deciding with no incumbent");
-            PinLookup::Unavailable
+            (PinLookup::Unavailable, None)
         }
     };
 
     let (PinLookup::Found(model), Some(value)) = (&pin, parsed) else {
-        return (pin, Incumbent::None);
+        return (pin, Incumbent::None, sized);
     };
 
     // The incumbent has to resolve before it can be probed, because the scope
@@ -1392,7 +1435,7 @@ async fn incumbent_of(
     // longer serves has nothing to probe and nothing to hold: `arbitrate`
     // reaches the same place through §3's orphan rule.
     let Ok(resolved) = registry.resolve(model, protocol) else {
-        return (pin.clone(), Incumbent::None);
+        return (pin.clone(), Incumbent::None, sized);
     };
     let scope = CacheScope::new(
         CacheScope::SELF_HOSTED,
@@ -1413,31 +1456,38 @@ async fn incumbent_of(
             model: model.clone(),
             warmth,
         },
+        sized,
     )
 }
 
-/// Ask the pin table what this lineage is running on, and record the answer.
+/// Ask the pin table what this lineage is running on and how large it was, and
+/// record the first.
 ///
 /// The recording is not incidental. `pin_hit` and `pin_model` are how the
 /// router is judged, and they have to be what the request path *found* -- not
 /// what the capture task finds later, asking about the same instant from the
 /// other side of a queue. See [`InFlight::pin_read`].
-async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> PinLookup {
+///
+/// The size comes back beside the lookup rather than in it, for the reason
+/// [`incumbent_of`] gives: [`PinLookup`] is what the branch table decides on,
+/// and how big the conversation is decides nothing there -- it is a demand,
+/// and it reaches the decision the way every other demand does.
+async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, Option<u64>) {
     let key = PinKey::new(CacheScope::SELF_HOSTED, &in_flight.lineage);
-    let lookup = match pins.read(&key, in_flight.received_at_ms).await {
-        Ok(Some(pin)) => PinLookup::Found(pin.model),
-        Ok(None) => PinLookup::Missing,
+    let (lookup, sized) = match pins.read(&key, in_flight.received_at_ms).await {
+        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
+        Ok(None) => (PinLookup::Missing, None),
         Err(error) => {
             // Degraded, not failed. A Redis blip must not take a developer's
             // session with it, and §8 is explicit that this must not be read as
             // a miss: a miss is an instruction to take the default tier, and
             // obeying it here would move every in-flight conversation at once.
             tracing::warn!(%error, "pin table unavailable on read; serving the default tier");
-            PinLookup::Unavailable
+            (PinLookup::Unavailable, None)
         }
     };
     in_flight.pin_read = Some(lookup.clone());
-    lookup
+    (lookup, sized)
 }
 
 /// Decide how the upstream request gets its credential, or refuse to send it.
@@ -2801,6 +2851,14 @@ providers:
     /// A lineage already running on the cheap tier, so anything that decides
     /// afresh visibly moves to `claude-opus-5`.
     async fn held_on_haiku() -> (tuneloop_core::pin::LocalPins, HeaderMap) {
+        held_on_haiku_at(None).await
+    }
+
+    /// The same, with a size the last answer reported -- the number a
+    /// continuation is measured against before its own body is parsed.
+    async fn held_on_haiku_at(
+        context_tokens: Option<u64>,
+    ) -> (tuneloop_core::pin::LocalPins, HeaderMap) {
         let session = {
             let mut headers = HeaderMap::new();
             headers.insert("x-claude-code-session-id", "sess-a".parse().unwrap());
@@ -2814,6 +2872,7 @@ providers:
                 model: "claude-haiku-4-5".to_string(),
                 task_type: None,
                 complexity: None,
+                context_tokens,
             },
             5 * 60 * 1000,
             flight.received_at_ms,
@@ -2859,6 +2918,228 @@ providers:
         // The demands come back beside the route for the failover path's sake;
         // nothing here asks what the request needed, only where it went.
         (route.0, flight.pin_read.clone(), flight)
+    }
+
+    // --- context windows ---------------------------------------------------
+
+    /// `claude-haiku-4-5` holds 20K and `claude-opus-5` says nothing, which is
+    /// §5's polarity: undeclared is unbounded. The number is small so that a
+    /// test can overflow it with a body it can afford to build -- the reserve
+    /// is 8K, so anything past 12K tokens of conversation stops fitting.
+    fn windowed_registry() -> Registry {
+        let providers = tuneloop_core::config::Config::from_yaml(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models:
+      - id: claude-haiku-4-5
+        max_input_tokens: 20000
+      - claude-opus-5
+"#,
+            "test",
+        )
+        .expect("parses")
+        .resolve(&|_| Some("test-credential".to_string()))
+        .expect("resolves");
+        Registry::build(providers).expect("builds")
+    }
+
+    async fn routed_against(
+        pins: &tuneloop_core::pin::LocalPins,
+        headers: &HeaderMap,
+        body: &str,
+    ) -> (Route, Demands) {
+        let prefixes = tuneloop_core::cache::LocalTable::default();
+        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", headers);
+        let mut timings = Timings::start();
+        route_auto(
+            &branch_tiers(),
+            &windowed_registry(),
+            pins,
+            &prefixes,
+            &tuneloop_core::health::AlwaysUp,
+            None,
+            None,
+            &mut flight,
+            &mut timings,
+            Wire::AnthropicMessages,
+            Wire::AnthropicMessages,
+            headers,
+            &Bytes::from(body.to_string()),
+        )
+        .await
+    }
+
+    /// A continuation whose body says almost nothing: two lines of JSON, and a
+    /// conversation of 50K tokens behind it that only the last answer's usage
+    /// ever measured. Without the pin carrying that number the router sees a
+    /// tiny request, holds the pin, and hands the turn to a model that cannot
+    /// read it.
+    #[tokio::test]
+    async fn a_continuation_is_measured_against_the_size_the_pin_recorded() {
+        let (pins, headers) = held_on_haiku_at(Some(50_000)).await;
+        let (route, demands) = routed_against(&pins, &headers, &continuation("ok")).await;
+        assert!(
+            demands.context_tokens >= 50_000,
+            "the recorded size has to reach the demands: {demands:?}"
+        );
+        assert_eq!(route.model, "claude-opus-5");
+        assert_eq!(route.tier, "t3");
+        assert_eq!(route.reason, RouteReason::TierIncapable);
+        assert_eq!(
+            route.predicted.as_deref(),
+            Some("claude-haiku-4-5"),
+            "the move rebuilds a prompt cache and must not be silent"
+        );
+    }
+
+    /// And the same lineage while it still fits, which is the traffic this must
+    /// not disturb.
+    #[tokio::test]
+    async fn a_continuation_that_still_fits_holds_its_pin() {
+        let (pins, headers) = held_on_haiku_at(Some(9_000)).await;
+        let (route, _) = routed_against(&pins, &headers, &continuation("ok")).await;
+        assert_eq!(route.model, "claude-haiku-4-5");
+        assert_eq!(route.reason, RouteReason::Inherited);
+    }
+
+    /// The floor, for everything the pin cannot answer: a first turn, a lineage
+    /// whose provider reported nothing, and -- the case that actually matters --
+    /// the growth since the last answer, which is a tool result the size on the
+    /// pin predates. Bytes over four, and the body is already in hand.
+    #[tokio::test]
+    async fn a_body_too_large_to_fit_is_measured_without_any_pin() {
+        let (pins, headers) = held_on_haiku_at(None).await;
+        let (route, demands) =
+            routed_against(&pins, &headers, &continuation(&"x".repeat(60_000))).await;
+        assert!(
+            demands.context_tokens > 12_000,
+            "60KB of body is past haiku's 20K window once the answer is \
+             reserved for: {demands:?}"
+        );
+        assert_eq!(route.model, "claude-opus-5");
+        assert_eq!(route.reason, RouteReason::TierIncapable);
+    }
+
+    /// A short body is not evidence that the conversation is short, so the two
+    /// sources are a maximum rather than a preference: whichever says *larger*
+    /// is the one that has seen more of the conversation.
+    #[tokio::test]
+    async fn the_byte_floor_never_lowers_a_recorded_size() {
+        let (pins, headers) = held_on_haiku_at(Some(50_000)).await;
+        let (_, demands) = routed_against(&pins, &headers, &continuation("ok")).await;
+        assert_eq!(demands.context_tokens, 50_000);
+    }
+
+    /// §5 leans on `count_tokens` being routed like everything else, and it is
+    /// the one endpoint where a wrong answer is not merely a wrong model: the
+    /// client sizes its own context from this number and decides when to
+    /// compact on it. So it has to be measured too — against a body it never
+    /// parses, from the two numbers already in hand.
+    ///
+    /// End to end rather than against `route_auto`, because this endpoint has
+    /// its own copy of the decision and the risk is precisely that the two
+    /// drift.
+    #[tokio::test]
+    async fn count_tokens_is_measured_against_the_conversation_it_carries() {
+        // An upstream that answers every count with the same number and
+        // remembers which model was asked.
+        let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let seen = asked.clone();
+        let stub = Router::new().route(
+            "/v1/messages/count_tokens",
+            post(|body: Bytes| async move {
+                let model = requested_model(&body).unwrap_or_default();
+                seen.lock().unwrap().push(model);
+                axum::Json(serde_json::json!({"input_tokens": 1}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let counted = |pins: Arc<dyn PinTable>, body: String| {
+            let providers = tuneloop_core::config::Config::from_yaml(
+                &format!(
+                    r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: http://127.0.0.1:{port}
+    models:
+      - id: claude-haiku-4-5
+        max_input_tokens: 20000
+      - claude-opus-5
+"#
+                ),
+                "test",
+            )
+            .expect("parses")
+            .resolve(&|_| Some("test-credential".to_string()))
+            .expect("resolves");
+            let app = router(AppState {
+                registry: Arc::new(Registry::build(providers).expect("builds")),
+                routing: Some(Arc::new(branch_tiers())),
+                pins,
+                prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+                classifier: None,
+                client: crate::client::build(),
+                keys: KeySet::from_raw_keys([TEST_KEY]),
+                capture: None,
+                health: Arc::new(LocalHealth::new()),
+            });
+            async move {
+                use tower::ServiceExt;
+                let request = http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages/count_tokens")
+                    .header(GATEWAY_KEY_HEADER, TEST_KEY)
+                    .header("x-claude-code-session-id", "sess-a")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        let (small, _) = held_on_haiku_at(Some(9_000)).await;
+        let status = counted(Arc::new(small), continuation("ok")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (large, _) = held_on_haiku_at(Some(400_000)).await;
+        let status = counted(Arc::new(large), continuation("ok")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // And the floor, for the lineage whose last answer reported nothing.
+        let (silent, _) = held_on_haiku_at(None).await;
+        let status = counted(Arc::new(silent), continuation(&"x".repeat(60_000))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        server.abort();
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            [
+                "claude-haiku-4-5".to_string(),
+                // Counted against the model that is actually going to serve,
+                // which is the only answer the client can act on.
+                "claude-opus-5".to_string(),
+                "claude-opus-5".to_string(),
+            ]
+        );
+    }
+
+    /// A tool result coming back, which is what makes this a continuation
+    /// rather than a developer ask -- so it inherits the pin instead of
+    /// deciding, and takes the branch these tests are about.
+    fn continuation(result: &str) -> String {
+        format!(
+            r#"{{"model":"tuneloop-auto","max_tokens":1024,
+            "messages":[{{"role":"user","content":[{{"type":"text","text":"go"}}]}},
+                        {{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"bash","input":{{}}}}]}},
+                        {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"{result}"}}]}}]}}"#
+        )
     }
 
     /// A classifier pointed at an upstream that accepts the connection and then
@@ -3268,6 +3549,7 @@ providers:
                 model: "claude-opus-5".to_string(),
                 task_type: Some("coding:plan".to_string()),
                 complexity: Some("substantial".to_string()),
+                context_tokens: Some(41_928),
             },
             5 * 60 * 1000,
             flight.received_at_ms,
@@ -3351,6 +3633,7 @@ providers:
                     model: "gpt-6-astra".to_string(),
                     task_type: Some("coding:implement".to_string()),
                     complexity: Some("routine".to_string()),
+                    context_tokens: None,
                 },
                 5 * 60 * 1000,
                 flight.received_at_ms,

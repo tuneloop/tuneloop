@@ -225,6 +225,13 @@ data:
             supports_adaptive_thinking: false
             supports_output_config: false
             supports_mid_conversation_system: false
+            # The one model in the tier list whose window is not 1M, and it has no
+            # 1M variant to be moved to. Declared here rather than defaulted
+            # everywhere for the reason the flags above are: absent is permissive,
+            # so Sonnet, Opus and Fable stay silent and unbounded. A session past
+            # this routed to t1 is a guaranteed upstream 400, and the router now
+            # escalates out of the tier instead -- see `docs/context-windows.md`.
+            max_input_tokens: 200000
             # The *other* slot of `output_config`, and the opposite answer. The one
             # captured body that sent `format` without `effort` was served -- those
             # are the conversation-title calls the rules deliberately send to t1, so
@@ -271,6 +278,11 @@ data:
           - id: bedrock-claude-haiku-4-5
             upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
             supports_native_structured_output: true
+            # The same 200K as the direct entry: this is the model's window, not the
+            # provider's. `context_1m` above is a different fact -- what `GET
+            # /v1/models` advertises to the client -- and the two Bedrock entries
+            # that carry it are the 1M models, which stay silent here.
+            max_input_tokens: 200000
           - id: bedrock-claude-sonnet-5
             upstream_id: us.anthropic.claude-sonnet-5
             context_1m: true

@@ -214,6 +214,9 @@ impl RoutingShadow {
                     .as_ref()
                     .and_then(|outcome| outcome.complexity)
                     .map(|complexity| complexity.as_str().to_string()),
+                // How much conversation the provider just read, for the next
+                // turn to be measured against before its own body is parsed.
+                context_tokens: context_tokens(usage),
             };
             if let Err(error) = self
                 .pins
@@ -278,6 +281,15 @@ impl RoutingShadow {
                         .route_model
                         .clone()
                         .unwrap_or_else(|| pin.model.clone()),
+                    // Re-measured on every turn that inherits, and the half
+                    // that makes the window check mean anything: a size written
+                    // once at the seam ages out in seconds, because an agentic
+                    // turn grows by a tool result at a time. A turn that
+                    // reported nothing keeps the last number rather than
+                    // erasing it -- absent means *unmeasured*, and forgetting a
+                    // measurement we have would drop the lineage back to its
+                    // byte floor mid-conversation.
+                    context_tokens: context_tokens(usage).or(pin.context_tokens),
                     ..pin.clone()
                 };
                 if let Err(error) = self
@@ -350,6 +362,28 @@ fn carries_a_decision(captured: &Captured) -> bool {
         && (200..300).contains(&captured.status)
 }
 
+/// How much conversation the provider just read, in tokens.
+///
+/// Everything it had to look at: the tokens it counted fresh, plus the ones it
+/// took from its cache, plus the ones it wrote into it. `input_tokens` alone
+/// excludes the cached parts, which are *most* of an agentic conversation — a
+/// warm turn reports a few hundred against a prefix of forty thousand — so a
+/// lineage measured that way would sail past its window reporting almost
+/// nothing.
+///
+/// `None` when nothing was reported, which is not a conversation of zero
+/// tokens: see [`Pin::context_tokens`]. That is a real case rather than a
+/// defensive one — a provider we have no usage parser for reports
+/// [`UsageSource::Absent`], and the request's own byte count is then the only
+/// measurement there is.
+fn context_tokens(usage: &Usage) -> Option<u64> {
+    let total = usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(usage.cache_creation_tokens);
+    (total > 0).then_some(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,7 +395,13 @@ mod tests {
 
     /// A shadow over tables of its own, so no test can see another's entries.
     fn shadow() -> RoutingShadow {
-        RoutingShadow::new(Arc::new(LocalTable::default()), Arc::new(LocalPins::new()))
+        shadow_over(Arc::new(LocalPins::new()))
+    }
+
+    /// The same, keeping a handle on the pin table — for the fields
+    /// [`ShadowDecision`] does not surface and the next *request* reads.
+    fn shadow_over(pins: Arc<LocalPins>) -> RoutingShadow {
+        RoutingShadow::new(Arc::new(LocalTable::default()), pins)
     }
 
     fn in_flight(body: &str) -> InFlight {
@@ -602,6 +642,113 @@ mod tests {
             Some("claude-opus-5"),
             "the pin names the model that actually served the turn's opening"
         );
+    }
+
+    // --- the recorded size -------------------------------------------------
+
+    /// Everything the provider had to read, which is the number a window is
+    /// compared against: the tokens it counted fresh plus the ones it took from
+    /// its cache. Reading only `input_tokens` would measure a warm turn at a
+    /// fraction of its real size — cache reads are most of an agentic
+    /// conversation — and a lineage would sail past its window reporting 1,200.
+    fn reported(input: u64, cache_read: u64, cache_creation: u64) -> Usage {
+        Usage {
+            source: UsageSource::Reported,
+            input_tokens: input,
+            cache_read_tokens: cache_read,
+            cache_creation_tokens: cache_creation,
+            ..Usage::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_size_the_provider_reported_is_written_onto_the_pin() {
+        let pins = Arc::new(LocalPins::new());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let opening = in_flight_from(&ask("plan the migration"), &session);
+        let key = PinKey::new(CacheScope::SELF_HOSTED, &opening.lineage);
+        let at = opening.received_at_ms;
+
+        shadow_over(pins.clone())
+            .decide(&exchange(opening, 200, 500), &reported(1_200, 0, 41_928))
+            .await;
+
+        let pin = pins.read(&key, at + 1).await.unwrap().expect("a decision");
+        assert_eq!(
+            pin.context_tokens,
+            Some(43_128),
+            "what the provider actually read: counted fresh plus written to cache"
+        );
+    }
+
+    /// The refresh carries it too, and that is the half that makes the check
+    /// mean anything. A size written once at the seam ages out immediately —
+    /// an agentic turn grows by a tool result every few seconds — so a lineage
+    /// measured on its opening would cross its window without the number ever
+    /// moving.
+    #[tokio::test]
+    async fn a_continuation_refreshes_the_size_as_well_as_the_model() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let opening = in_flight_from(&ask("plan the migration"), &session);
+        let key = PinKey::new(CacheScope::SELF_HOSTED, &opening.lineage);
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &reported(1_200, 0, 41_928))
+            .await;
+
+        let mut next = in_flight_from(&tool_result(), &session);
+        next.received_at_ms = start + 5_000;
+        shadow
+            .decide(&exchange(next, 200, 500), &reported(900, 41_928, 12_000))
+            .await;
+
+        let pin = pins
+            .read(&key, start + 6_000)
+            .await
+            .unwrap()
+            .expect("a decision");
+        assert_eq!(pin.context_tokens, Some(54_828));
+        assert_eq!(
+            pin.model, "claude-opus-5",
+            "and the model it refreshes is still the one that served"
+        );
+    }
+
+    /// **The latest count, not the largest.** Compaction genuinely shrinks a
+    /// conversation, and a running maximum would hold a lineage on a large
+    /// model for an hour after the thing that needed it was summarised away.
+    ///
+    /// The ratchet is not weakened by this: what stays put is the *model*, and
+    /// a continuation holds its pin whatever the size says. This is only about
+    /// not lying about how big the conversation is.
+    #[tokio::test]
+    async fn a_compaction_lowers_the_recorded_size() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let opening = in_flight_from(&ask("plan the migration"), &session);
+        let key = PinKey::new(CacheScope::SELF_HOSTED, &opening.lineage);
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &reported(0, 180_000, 20_000))
+            .await;
+
+        let mut compacted = in_flight_from(&tool_result(), &session);
+        compacted.received_at_ms = start + 5_000;
+        shadow
+            .decide(&exchange(compacted, 200, 500), &reported(0, 0, 30_000))
+            .await;
+
+        let pin = pins
+            .read(&key, start + 6_000)
+            .await
+            .unwrap()
+            .expect("a decision");
+        assert_eq!(pin.context_tokens, Some(30_000));
     }
 
     /// A routed turn pins the model that answered, not the id that asked.

@@ -148,6 +148,7 @@ mod redis_backed {
             model: model.to_string(),
             task_type: Some("coding:plan".to_string()),
             complexity: Some("routine".to_string()),
+            context_tokens: Some(184_320),
         }
     }
 
