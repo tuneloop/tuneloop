@@ -7,4 +7,5 @@ router.config.local.yaml
 deploy/k8s/secrets.yaml
 .claude.env
 .codex.env
+.claude
 .DS_Store
