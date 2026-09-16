@@ -18,6 +18,8 @@ use anyhow::{bail, Context};
 use tuneloop_core::blob::{AnyBlobStore, LocalFs, S3BlobStore};
 use tuneloop_core::cache::{LocalTable, PrefixTable};
 use tuneloop_core::cache_redis::RedisTable;
+use tuneloop_core::constants::DEFAULT_HEALTH_COOLDOWN_MS;
+use tuneloop_core::health::LocalHealth;
 use tuneloop_core::pin::{LocalPins, PinTable};
 use tuneloop_core::pin_redis::RedisPins;
 use tuneloop_core::store::Store;
@@ -148,8 +150,24 @@ async fn main() -> anyhow::Result<()> {
 
     let spool_dir =
         std::env::var("ROUTER_SPOOL_DIR").unwrap_or_else(|_| DEFAULT_SPOOL_DIR.to_string());
-    let (capture, _writer) = capture::start(&spool_dir, prefix_table.clone(), pin_table.clone())
-        .with_context(|| format!("opening the capture spool at {spool_dir}"))?;
+    let health = Arc::new(LocalHealth::new());
+    // A gateway with no `routing:` section never reads the memo, so the value
+    // it would have read is immaterial -- but taking the configured one here
+    // keeps the number an operator sets and the number the writer uses the same
+    // one, rather than two that agree until someone edits the file.
+    let cooldown_ms = routing
+        .as_deref()
+        .map_or(DEFAULT_HEALTH_COOLDOWN_MS, |routing| {
+            routing.health_cooldown_ms
+        });
+    let (capture, _writer) = capture::start(
+        &spool_dir,
+        prefix_table.clone(),
+        pin_table.clone(),
+        health.clone(),
+        cooldown_ms,
+    )
+    .with_context(|| format!("opening the capture spool at {spool_dir}"))?;
 
     // The writer is optional. Without a database the gateway still captures
     // everything -- the spool is the durable store, and Postgres is the
@@ -231,6 +249,12 @@ async fn main() -> anyhow::Result<()> {
         client,
         keys,
         capture: Some(capture),
+        // In-process, and shared with the capture task the same way -- but for
+        // the opposite reason to the two tables above. Those are shared because
+        // they must outlive the pod; this one is deliberately not, because a
+        // handful of model ids and an expiry each is not worth a round trip on
+        // the path §4 guards most jealously. See `tier-fallback.md` §3.12.
+        health,
     };
 
     let bind = std::env::var("ROUTER_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());

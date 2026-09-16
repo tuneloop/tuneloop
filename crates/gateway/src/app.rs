@@ -14,6 +14,7 @@ use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable};
 use tuneloop_core::capability::{Capabilities, Demands};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
+use tuneloop_core::health::{cooldown_ms, worth_avoiding, Health, LocalHealth};
 use tuneloop_core::pin::{PinKey, PinTable};
 use tuneloop_core::routing::{
     Basis, Classification, Incumbent, ModelFacts, Models, PinLookup, Probe, Route, RouteReason,
@@ -29,7 +30,7 @@ use crate::error::{bad_request, forbidden, not_found, not_implemented, upstream_
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use tuneloop_core::config::{Billing, Credential, Transport};
-use tuneloop_core::record::redact_headers;
+use tuneloop_core::record::{anthropic_limits_from, redact_headers, AnthropicLimits};
 use tuneloop_core::translate::{self, Encoder};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
@@ -60,6 +61,14 @@ pub struct AppState {
     pub keys: KeySet,
     /// The recorder. `None` disables capture entirely.
     pub capture: Option<Capture>,
+    /// Which tier options are believed unable to serve right now.
+    ///
+    /// In-process rather than shared, unlike the two tables above, and
+    /// `tier-fallback.md` §3.12 is why: a pin is per-lineage and must survive a
+    /// pod moving, while this is a handful of model ids that every pod would
+    /// converge on within one request. Keeping it local is what keeps the
+    /// inheriting path free of a third round trip.
+    pub health: Arc<LocalHealth>,
 }
 
 impl FromRef<AppState> for KeySet {
@@ -92,10 +101,24 @@ pub fn router(state: AppState) -> Router {
 /// will see it rather than left in a log line someone has to go looking for.
 async fn healthz(State(state): State<AppState>) -> Response {
     let dropped = state.capture.as_ref().map(|c| c.dropped()).unwrap_or(0);
+    // Which tier options are currently being routed around, and until when.
+    //
+    // Not part of `status`: an option in cooldown is this gateway working, not
+    // failing. But it is the first thing to look at when traffic has moved off
+    // the model someone expected, and since a cooldown can now be hours long --
+    // a subscription window states its own reset -- "wait a minute and try
+    // again" stopped being a reliable way to find out.
+    let down: Vec<_> = state
+        .health
+        .down(now_ms())
+        .into_iter()
+        .map(|(model, until_ms)| serde_json::json!({ "model": model, "until_ms": until_ms }))
+        .collect();
     axum::Json(serde_json::json!({
         "status": if dropped == 0 { "ok" } else { "degraded" },
         "capture": if state.capture.is_some() { "on" } else { "off" },
         "traces_dropped": dropped,
+        "models_down": down,
     }))
     .into_response()
 }
@@ -309,10 +332,11 @@ async fn count_tokens(
     let route = match state.routing.as_deref() {
         Some(routing) if routing.routes(&model) => {
             let pin = read_pin(&*state.pins, &mut in_flight).await;
-            let models = RegistryModels {
-                registry: &state.registry,
-                protocol: Wire::AnthropicMessages,
-            };
+            let models = RegistryModels::new(
+                &state.registry,
+                Wire::AnthropicMessages,
+                state.health.as_ref(),
+            );
             Some(routing.resolve(Basis::Inherited(pin), &models, &Demands::default()))
         }
         _ => None,
@@ -326,18 +350,29 @@ async fn count_tokens(
     in_flight.record_route(route);
 
     if resolved.transport != Transport::Bedrock {
-        return relay(
+        let attempt = relay(
             &state,
             &resolved,
             in_flight,
             key.client_credential_available,
-            Method::POST,
+            &Method::POST,
             &uri,
-            headers,
+            &headers,
             body,
             timings,
         )
         .await;
+        // **This one never fails over** (§4.2), and answering the refusal here
+        // is how that is enforced rather than remembered. Claude Code calls
+        // this constantly and sizes its context window from the answer, so a
+        // failover would pay a prompt-cache rebuild on a request nobody is
+        // served from -- and would count tokens against a model that is not
+        // going to answer the turn. `carries_a_decision` already excludes it
+        // from pinning for the same reason.
+        return match attempt {
+            Attempt::Done(response) => response,
+            Attempt::Refused(refused) => refused_upstream(state.capture.as_ref(), *refused),
+        };
     }
 
     bedrock_count_tokens(state, key, resolved, in_flight, headers, body, timings).await
@@ -451,6 +486,7 @@ async fn bedrock_count_tokens(
                         dispatch_ms: timings.dispatch_ms(),
                         upstream_ttft_ms: None,
                         classifier_ms: timings.classifier_ms(),
+                        failover_ms: timings.failover_ms(),
                         // No first byte was ever measured here, same as
                         // `ttft_ms` above: this path either failed or drained a
                         // small JSON body whole.
@@ -499,6 +535,7 @@ async fn bedrock_count_tokens(
                             dispatch_ms: timings.dispatch_ms(),
                             upstream_ttft_ms: None,
                             classifier_ms: timings.classifier_ms(),
+                            failover_ms: timings.failover_ms(),
                             // No first byte was ever measured here, same as
                             // `ttft_ms` above: this path either failed or
                             // drained a small JSON body whole.
@@ -527,6 +564,7 @@ async fn bedrock_count_tokens(
                         dispatch_ms: timings.dispatch_ms(),
                         upstream_ttft_ms: None,
                         classifier_ms: timings.classifier_ms(),
+                        failover_ms: timings.failover_ms(),
                         // No first byte was ever measured here, same as
                         // `ttft_ms` above: this path either failed or drained a
                         // small JSON body whole.
@@ -564,6 +602,7 @@ async fn bedrock_count_tokens(
                     dispatch_ms: timings.dispatch_ms(),
                     upstream_ttft_ms: None,
                     classifier_ms: timings.classifier_ms(),
+                    failover_ms: timings.failover_ms(),
                     // No first byte was ever measured here, same as `ttft_ms`
                     // above: this path either failed or drained a small JSON
                     // body whole.
@@ -718,13 +757,19 @@ async fn proxy(
     // is not the configured one, which is the verbatim guarantee stated as a
     // return type. Nothing below runs -- no parse, no pin read, no decision.
     let mut timings = timings;
-    let mut route = match state.routing.as_deref() {
-        Some(routing) if routing.routes(&model) => Some(
-            route_auto(
+    // `demands` comes back beside the route because a failover needs it and
+    // cannot recompute it: by the time an option refuses, `body` has been
+    // reshaped for the model that refused, so asking *that* what the request
+    // needs would report the remedy rather than the requirement -- and could
+    // pick a sibling that 400s on the thing the first model was reshaped for.
+    let (mut route, demands) = match state.routing.as_deref() {
+        Some(routing) if routing.routes(&model) => {
+            let (route, demands) = route_auto(
                 routing,
                 &state.registry,
                 &*state.pins,
                 &*state.prefixes,
+                state.health.as_ref(),
                 state.classifier.as_deref(),
                 &mut in_flight,
                 &mut timings,
@@ -733,9 +778,10 @@ async fn proxy(
                 &headers,
                 &body,
             )
-            .await,
-        ),
-        _ => None,
+            .await;
+            (Some(route), demands)
+        }
+        _ => (None, Demands::default()),
     };
     let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
     let mut resolution = state.registry.resolve(serving, protocol);
@@ -762,10 +808,7 @@ async fn proxy(
                 // underneath it, so there is nothing here a label would change.
                 // `Incumbent::None` is the literal truth -- the thing it was
                 // running on is exactly what stopped resolving.
-                let models = RegistryModels {
-                    registry: &state.registry,
-                    protocol,
-                };
+                let models = RegistryModels::new(&state.registry, protocol, state.health.as_ref());
                 *held = Route {
                     reason: RouteReason::TargetUnresolvable,
                     ..routing.resolve(
@@ -799,25 +842,141 @@ async fn proxy(
     // that declares nothing cannot refuse anything, so `declares_nothing`
     // short-circuits before any body is read. Only traffic aimed at an annotated
     // model pays, and only that traffic was 400ing.
+    //
+    // The client's own bytes are kept, because a second attempt reshapes *these*
+    // rather than the ones the first model was handed. Remedies are per-model --
+    // reasoning restated in the legacy vocabulary, an effort rung lowered -- and
+    // stacking one model's on top of another's would send the sibling a body
+    // remedied for a stranger. `Bytes` is refcounted, so keeping it is a clone
+    // of a pointer.
+    let client_body = body.clone();
     let body = match route.as_ref() {
         Some(route) => reshape(&state.registry, &route.model, body),
         None => body,
     };
 
-    in_flight.record_route(route);
+    in_flight.record_route(route.clone());
 
-    relay(
+    let attempt = relay(
         &state,
         &resolved,
         in_flight,
         key.client_credential_available,
-        method,
+        &method,
         uri,
-        headers,
+        &headers,
         body,
         timings,
     )
+    .await;
+
+    let refused = match attempt {
+        Attempt::Done(response) => return response,
+        Attempt::Refused(refused) => *refused,
+    };
+
+    // Everything below is R9, and every exit from it is `refused_upstream` --
+    // the client gets exactly the answer it got before this milestone unless a
+    // sibling actually served.
+    let (Some(routing), Some(route)) = (state.routing.as_deref(), route) else {
+        // Named traffic, or no routing at all. The verbatim guarantee: the
+        // client asked for a model by name and there is no sibling it consented
+        // to, so the refusal is the answer.
+        return refused_upstream(state.capture.as_ref(), refused);
+    };
+
+    // Mark **before** asking where to go, and mark here rather than leaving it
+    // to the capture writer.
+    //
+    // The writer's `mark_health` reads the finished row, and on a successful
+    // failover that row says status 200 on the *sibling* -- the refusal is a
+    // pair of columns on it, not its status. So the observation would be lost
+    // precisely when it was earned, and the request after this one would walk
+    // into the same 429 to learn what this one already knows. §3.12 wants the
+    // memo synchronous for exactly this reason.
+    //
+    // Marking first is also what makes the next line correct without a second
+    // notion of "down": `divert` asks `is_servable`, which asks the memo, so the
+    // model that just refused is already excluded by the time it is consulted.
+    let refused_model = refused.captured.in_flight.gateway_model();
+    // The refusal's own headers, when it had any: a subscription 429 names the
+    // epoch its binding window rolls, and avoiding the model for sixty seconds
+    // would re-probe an exhausted five-hour window three hundred times. An R7
+    // refusal generated here carries no upstream headers, reads as `None`, and
+    // lands on the configured value — as does every Bedrock 503.
+    let now = now_ms();
+    let cooldown = cooldown_ms(
+        anthropic_limits_from(&refused.captured.response_headers)
+            .as_ref()
+            .and_then(AnthropicLimits::recovers_at_ms),
+        now,
+        routing.health_cooldown_ms,
+    );
+    state.health.mark_down(&refused_model, now, cooldown);
+    tracing::info!(
+        model = %refused_model,
+        status = refused.status,
+        cooldown_ms = cooldown,
+        "a tier option refused; looking for a sibling in its own tier"
+    );
+
+    let models = RegistryModels::new(&state.registry, protocol, state.health.as_ref());
+    let next = routing.divert(route, &models, &demands);
+    if next.model == refused_model {
+        // A one-option tier, or one whose every other option the memo also has
+        // down. Nothing was tried twice and nothing was hidden: the row is the
+        // refusal, as it was before R9.
+        return refused_upstream(state.capture.as_ref(), refused);
+    }
+
+    let resolved = match state.registry.resolve(&next.model, protocol) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            // `check_models` proves every tier option against this registry
+            // before the process listens, so this is unreachable short of a
+            // registry edit between startup and now. Give the client the
+            // upstream's own refusal rather than a 404 about a model it never
+            // named.
+            tracing::warn!(model = %next.model, %error, "the fallback option does not resolve");
+            return refused_upstream(state.capture.as_ref(), refused);
+        }
+    };
+
+    // Past every give-up path, so the first attempt's row can finally be taken
+    // apart: `in_flight` carries the request's identity onto the second attempt
+    // and the rest of that `Captured` -- the refusal's status, its empty body --
+    // is deliberately dropped. One client request, one row (§4.4).
+    //
+    // Charge the round trip that refused to `dispatch_ms`, where the classifier's
+    // wait already goes. It happened before the serving request reached the wire,
+    // so `dispatch_ms + upstream_ttft_ms = ttft_ms` survives a failover.
+    let mut in_flight = refused.captured.in_flight;
+    let mut timings = refused.timings;
+    timings.redispatched();
+    in_flight.failover_status = Some(refused.status);
+    in_flight.record_route(Some(next.clone()));
+
+    // One hop, not a walk (§4.4). A second refusal is recorded and returned: if
+    // two options in a tier are both refusing, the memo now has both of them and
+    // the next request routes around the pair at decision time, which is the
+    // cheap place to spend that knowledge rather than a third round trip on this
+    // client's clock.
+    match relay(
+        &state,
+        &resolved,
+        in_flight,
+        key.client_credential_available,
+        &method,
+        uri,
+        &headers,
+        reshape(&state.registry, &next.model, client_body),
+        timings,
+    )
     .await
+    {
+        Attempt::Done(response) => response,
+        Attempt::Refused(again) => refused_upstream(state.capture.as_ref(), *again),
+    }
 }
 
 /// What a `tuneloop-auto` request is served on — §5's branch table and §2's
@@ -852,6 +1011,7 @@ async fn route_auto(
     registry: &Registry,
     pins: &dyn PinTable,
     prefixes: &dyn PrefixTable,
+    health: &dyn Health,
     classifier: Option<&crate::classifier::Classifier>,
     in_flight: &mut InFlight,
     timings: &mut Timings,
@@ -859,7 +1019,7 @@ async fn route_auto(
     protocol: Wire,
     headers: &HeaderMap,
     body: &Bytes,
-) -> Route {
+) -> (Route, Demands) {
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     // Parsed once, and read three times: turn detection needs it, the
     // classifier's extractor needs it, and so do the anchors the probe walks.
@@ -882,18 +1042,15 @@ async fn route_auto(
 
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
-    let models = RegistryModels { registry, protocol };
+    let models = RegistryModels::new(registry, protocol, health);
 
     if turn.inherits() {
         let pin = read_pin(pins, in_flight).await;
-        return routing.resolve(
-            match turn {
-                Turn::Indeterminate => Basis::Indeterminate(pin),
-                _ => Basis::Inherited(pin),
-            },
-            &models,
-            &demands,
-        );
+        let basis = match turn {
+            Turn::Indeterminate => Basis::Indeterminate(pin),
+            _ => Basis::Inherited(pin),
+        };
+        return (routing.resolve(basis, &models, &demands), demands);
     }
 
     // An own-lineage harness call. §2 says *route by rules, do not pin*, and
@@ -906,7 +1063,10 @@ async fn route_auto(
     // prefix of its own, so the developer's cache is not evidence about it and
     // it has nothing of theirs to break.
     if let Turn::Harness(prompt) = turn {
-        return routing.resolve(Basis::Harness(prompt), &models, &demands);
+        return (
+            routing.resolve(Basis::Harness(prompt), &models, &demands),
+            demands,
+        );
     }
 
     // What is left is `User | Subagent` -- exactly `Turn::pins()`, and exactly
@@ -961,14 +1121,15 @@ async fn route_auto(
         None => Classification::NotAttempted,
     };
 
-    routing.resolve(
+    let route = routing.resolve(
         Basis::Decides {
             classification,
             incumbent,
         },
         &models,
         &demands,
-    )
+    );
+    (route, demands)
 }
 
 /// Apply whatever the chosen model needs before the body goes upstream.
@@ -1022,11 +1183,33 @@ fn reshape(registry: &Registry, gateway_model: &str, body: Bytes) -> Bytes {
 struct RegistryModels<'a> {
     registry: &'a Registry,
     protocol: Wire,
+    /// The memo, and the instant to read it as of.
+    ///
+    /// One timestamp taken per request rather than a clock read per option, so
+    /// that a tier cannot answer inconsistently about itself: with a cooldown
+    /// expiring mid-walk, the head could read down and a later option read up
+    /// against a later `now`, and the decision would depend on which order the
+    /// options happened to be visited in.
+    health: &'a dyn Health,
+    now_ms: u64,
+}
+
+impl<'a> RegistryModels<'a> {
+    fn new(registry: &'a Registry, protocol: Wire, health: &'a dyn Health) -> Self {
+        Self {
+            registry,
+            protocol,
+            health,
+            now_ms: crate::capture::now_ms(),
+        }
+    }
 }
 
 impl Models for RegistryModels<'_> {
     fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
-        model_facts(self.registry, self.protocol, gateway_model)
+        let mut facts = model_facts(self.registry, self.protocol, gateway_model)?;
+        facts.down = self.health.is_down(gateway_model, self.now_ms);
+        Some(facts)
     }
 
     fn capabilities(&self, gateway_model: &str) -> Capabilities {
@@ -1048,6 +1231,10 @@ fn model_facts(registry: &Registry, protocol: Wire, gateway_model: &str) -> Opti
             &resolved.upstream_model,
         ),
         unavailable: resolved.missing_credential_env.is_some(),
+        // Filled in by `RegistryModels`, which is the only thing that holds a
+        // memo to ask. Left false here so that the registry's answer stays a
+        // statement about configuration alone.
+        down: false,
     })
 }
 
@@ -1218,40 +1405,117 @@ fn credential_plan<'a>(
     Ok(CredentialPlan::Provider(&resolved.credential))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn relay(
-    state: &AppState,
-    resolved: &Resolved,
-    mut in_flight: InFlight,
+/// Everything about the inbound request that building an outbound needs.
+///
+/// A struct rather than four more parameters because [`outbound_for`] is called
+/// once per *attempt*: these four are identical on every one of them, and the
+/// thing that differs between attempts is `resolved`. Keeping them together is
+/// what makes that read at the call site.
+struct Inbound<'a> {
+    method: &'a Method,
+    uri: &'a http::Uri,
+    headers: &'a HeaderMap,
     client_credential_available: bool,
-    method: Method,
-    inbound_uri: &http::Uri,
-    inbound_headers: HeaderMap,
-    body: Bytes,
-    mut timings: Timings,
-) -> Response {
-    // The client's own bytes, before any conversion. What we store, and what
-    // `Shape` is measured from.
-    //
-    // The rule is: capture whatever we did not generate. On the way back that
-    // means the provider's bytes, because the client's view is derived from
-    // them; on the way out it means the client's, because the provider's view
-    // is derived from *these*. Storing a body we wrote would record our own
-    // output as if it were evidence -- and measuring it with the inbound
-    // reader, as this did, silently reported zero messages and no images for
-    // every translated turn.
-    let client_body = body.clone();
+}
+
+/// A request the gateway refused before any upstream saw it.
+///
+/// §3.7: every one of these used to be a bare `return` out of `relay`, upstream
+/// of every `capture.submit` — so a routed request the gateway itself declined
+/// recorded **nothing**. That is auto-routing.md §13's "a refused routed request
+/// records nothing", and it makes the failure class this feature exists to act
+/// on the one class the data cannot count. `check_servable` proves every tier
+/// option *resolves*; it proves nothing about whether its credential is there at
+/// request time, which is exactly the case a fallback is for.
+struct Refusal {
+    /// What the client is told — byte for byte what each early return sent
+    /// before this type existed.
+    response: Response,
+    /// What the row calls it. Named per refusal rather than shared, because
+    /// "this provider has no credential" and "this pair has no adapter" are
+    /// different facts calling for different fixes, and a single
+    /// `refused_before_dispatch` would put them in one bucket.
+    kind: &'static str,
+    status: u16,
+}
+
+impl Refusal {
+    /// The status is read back off the response rather than passed beside it,
+    /// so the row and the client can never disagree about what happened.
+    fn new(response: Response, kind: &'static str) -> Self {
+        Self {
+            status: response.status().as_u16(),
+            response,
+            kind,
+        }
+    }
+}
+
+/// Everything between a resolved model and a request on the wire: the body
+/// rewrite, the URI, the credential plan, the headers, and Bedrock's signature.
+///
+/// Lifted out of `relay` to do two jobs at once (§4.3). It is the **single
+/// funnel** that makes the refusals above recordable instead of silent; and it
+/// is re-callable per attempt, which is what a failover needs, because almost
+/// nothing here survives a change of model. §3.9: `sign_bedrock` signs a
+/// SHA-256 of the exact body against a path that embeds the model, so a reused
+/// signature 403s; `upstream_headers` attaches the credential in the shape the
+/// *wire* wants; and `response_wire`/`custom_tools` are set from the
+/// translation and must be reset — including back to `None` when the fallback
+/// is same-wire and the first attempt was not.
+///
+/// Everything that names the provider is therefore assigned **before** the
+/// first fallible step, so that a refusal row still says what it was refused
+/// for. A row that recorded the refusal without the provider would be §3.11's
+/// case — a tier failing over from a subscription to an AWS bill — with the
+/// half that moves the money missing.
+// A `Response` is a chunky `Err` for the same reason `credential_plan`'s is:
+// this is the request path, the caller either returns it or records it and
+// returns it, and boxing first would allocate on the way to an error that is
+// already the slow case.
+#[allow(clippy::result_large_err)]
+fn outbound_for(
+    resolved: &Resolved,
+    client_body: &Bytes,
+    inbound: &Inbound,
+    in_flight: &mut InFlight,
+) -> Result<Outbound, Refusal> {
     // The whole path *and query* the client sent, not a route constant: a
     // dropped query string is invisible until an upstream behaves oddly.
-    let path_and_query = inbound_uri
+    let path_and_query = inbound
+        .uri
         .path_and_query()
         .map(|pq| pq.as_str())
-        .unwrap_or(inbound_uri.path());
+        .unwrap_or(inbound.uri.path());
 
     // Two paths cannot relay bytes. Bedrock, because the body is signed and
     // the response arrives as binary frames; and a translated request, because
     // the upstream does not speak the protocol the client used.
     let bedrock = resolved.transport == Transport::Bedrock;
+
+    in_flight.provider_id = resolved.provider_id.clone();
+    in_flight.upstream_wire = resolved.price_list.clone();
+    in_flight.subscription = resolved.billing == Billing::Subscription;
+    in_flight.transport = resolved.transport.to_string();
+    in_flight.model_upstream = resolved.upstream_model.clone();
+    // A refcount bump, not a copy: the recorder and the upstream share bytes.
+    //
+    // The client's own bytes, before any conversion. What we store, and what
+    // `Shape` is measured from. The rule is: capture whatever we did not
+    // generate. On the way back that means the provider's bytes, because the
+    // client's view is derived from them; on the way out it means the client's,
+    // because the provider's view is derived from *these*. Storing a body we
+    // wrote would record our own output as if it were evidence -- and measuring
+    // it with the inbound reader, as this did, silently reported zero messages
+    // and no images for every translated turn.
+    in_flight.request_body = client_body.clone();
+    // Reset rather than assigned-if-set (§3.9). These three are the fields a
+    // previous attempt can leave behind: a same-wire fallback after a
+    // translated first attempt must go back to `None`, or the response path
+    // encodes a conversion that is not happening.
+    in_flight.response_wire = None;
+    in_flight.custom_tools = Vec::new();
+    in_flight.credential_mode = "provider";
 
     // Whatever this request becomes, it must name the *upstream's* model rather
     // than ours whenever `upstream_id` renamed it. Each branch below discharges
@@ -1261,7 +1525,7 @@ async fn relay(
     // bytes and so has to rewrite the one field. Missing it in the third is why
     // a renamed model reached the provider under the gateway's own id.
     let (path_and_query, body, wants_stream) = if let Some(conversion) = resolved.translate {
-        match translate::request(&body, conversion, &resolved.upstream_model) {
+        match translate::request(client_body, conversion, &resolved.upstream_model) {
             Ok(translated) => {
                 if !translated.dropped.is_empty() {
                     // A capability the upstream is not being told about. Visible
@@ -1275,10 +1539,13 @@ async fn relay(
                 // Codex always streams, so refusing plainly beats handing a
                 // client an Anthropic JSON body it cannot read.
                 if !translated.stream {
-                    return not_implemented(
-                        "this gateway can only translate streaming requests between protocols; \
-                         send `stream: true`",
-                    );
+                    return Err(Refusal::new(
+                        not_implemented(
+                            "this gateway can only translate streaming requests between \
+                             protocols; send `stream: true`",
+                        ),
+                        "translation_needs_stream",
+                    ));
                 }
                 in_flight.response_wire = Some(conversion.to);
                 in_flight.custom_tools = translated.custom_tools;
@@ -1300,7 +1567,12 @@ async fn relay(
                             Bytes::from(transformed.body),
                             transformed.stream,
                         ),
-                        Err(error) => return bad_request(&error.to_string()),
+                        Err(error) => {
+                            return Err(Refusal::new(
+                                bad_request(&error.to_string()),
+                                "bedrock_transform",
+                            ))
+                        }
                     }
                 } else {
                     (
@@ -1310,10 +1582,15 @@ async fn relay(
                     )
                 }
             }
-            Err(error) => return bad_request(&error.to_string()),
+            Err(error) => {
+                return Err(Refusal::new(
+                    bad_request(&error.to_string()),
+                    "translation_failed",
+                ))
+            }
         }
     } else if bedrock {
-        match bedrock_req::transform_request(&body) {
+        match bedrock_req::transform_request(client_body) {
             Ok(transformed) => {
                 if !transformed.dropped.is_empty() {
                     // The client asked for something it is not getting. Visible
@@ -1326,7 +1603,12 @@ async fn relay(
                 let path = bedrock_req::upstream_path(&resolved.upstream_model, transformed.stream);
                 (path, Bytes::from(transformed.body), transformed.stream)
             }
-            Err(error) => return bad_request(&error.to_string()),
+            Err(error) => {
+                return Err(Refusal::new(
+                    bad_request(&error.to_string()),
+                    "bedrock_transform",
+                ))
+            }
         }
     } else {
         // A same-wire HTTP relay forwards the client's bytes, so a provider
@@ -1334,8 +1616,12 @@ async fn relay(
         // `upstream_id` otherwise resolves, records, and never reaches the
         // wire. Unchanged is the overwhelmingly common answer and keeps the
         // byte relay intact.
-        match peek::rewrite_model(&body, &resolved.upstream_model, DEFAULT_PEEK_LIMIT_BYTES) {
-            peek::Rewrite::Unchanged => (path_and_query.to_string(), body, false),
+        match peek::rewrite_model(
+            client_body,
+            &resolved.upstream_model,
+            DEFAULT_PEEK_LIMIT_BYTES,
+        ) {
+            peek::Rewrite::Unchanged => (path_and_query.to_string(), client_body.clone(), false),
             peek::Rewrite::Rewritten(rewritten) => {
                 (path_and_query.to_string(), Bytes::from(rewritten), false)
             }
@@ -1344,44 +1630,191 @@ async fn relay(
 
     let uri = match Outbound::uri_for(&resolved.base_url, &path_and_query) {
         Ok(uri) => uri,
-        Err(error) => return upstream_unreachable(&error.to_string()),
+        Err(error) => {
+            return Err(Refusal::new(
+                upstream_unreachable(&error.to_string()),
+                "bad_upstream_url",
+            ))
+        }
     };
 
-    let plan = match credential_plan(resolved, client_credential_available, &inbound_headers) {
+    let plan = match credential_plan(
+        resolved,
+        inbound.client_credential_available,
+        inbound.headers,
+    ) {
         Ok(plan) => plan,
-        Err(response) => return response,
+        Err(response) => return Err(Refusal::new(response, "credential_refused")),
     };
     if matches!(plan, CredentialPlan::ForwardClient) {
         in_flight.credential_mode = "client";
     }
 
     in_flight.event_stream = bedrock && wants_stream;
-    in_flight.provider_id = resolved.provider_id.clone();
-    in_flight.upstream_wire = resolved.price_list.clone();
-    in_flight.subscription = resolved.billing == Billing::Subscription;
-    in_flight.transport = resolved.transport.to_string();
-    in_flight.model_upstream = resolved.upstream_model.clone();
     in_flight.upstream_url = uri.to_string();
-    // A refcount bump, not a copy: the recorder and the upstream share bytes.
-    in_flight.request_body = client_body;
 
-    let mut headers = upstream_headers(&inbound_headers, plan, resolved.wire);
+    let mut headers = upstream_headers(inbound.headers, plan, resolved.wire);
     if bedrock {
         if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, &path_and_query, &body) {
-            return response;
+            return Err(Refusal::new(response, "bedrock_signing"));
         }
     }
 
-    let outbound = Outbound {
-        method,
+    Ok(Outbound {
+        method: inbound.method.clone(),
         uri,
         headers,
         body,
+    })
+}
+
+/// Record a request the gateway refused, and hand back what the client is told.
+///
+/// `dispatch_ms` is `None` on every row this writes, and that is the row's
+/// signature rather than a gap in it: nothing was ever put on the wire.
+fn refused(
+    capture: Option<&Capture>,
+    in_flight: InFlight,
+    refusal: Refusal,
+    timings: &Timings,
+) -> Response {
+    tracing::warn!(
+        id = %in_flight.id,
+        provider = %in_flight.provider_id,
+        model = %in_flight.model_upstream,
+        key = %in_flight.key_prefix,
+        status = refusal.status,
+        kind = refusal.kind,
+        "refused before dispatch"
+    );
+    if let Some(capture) = capture {
+        capture.submit(Captured {
+            in_flight,
+            status: refusal.status,
+            error_kind: Some(refusal.kind.to_string()),
+            upstream_request_id: None,
+            response_body: Bytes::new(),
+            response_headers: Default::default(),
+            response_truncated: false,
+            ttft_ms: None,
+            duration_ms: timings.duration_ms(Instant::now()),
+            dispatch_ms: timings.dispatch_ms(),
+            upstream_ttft_ms: None,
+            classifier_ms: timings.classifier_ms(),
+            failover_ms: timings.failover_ms(),
+            first_byte_at_ms: None,
+            client_aborted: false,
+        });
+    }
+    refusal.response
+}
+
+/// What one attempt at an upstream came to, as its caller sees it.
+///
+/// `relay` answers the client and records the row itself in every case but one:
+/// an upstream that refused in a way a sibling could plausibly answer. That one
+/// is handed back **unrecorded and unsent**, because a failover has to leave
+/// *one* row — naming the model that served, with what the refused attempt cost
+/// attributed on it (§4.4, `012_failover.sql`). Two half-rows would make "what
+/// did this request cost" a join, and would double-count routed traffic in
+/// every query that already exists the moment a provider had a bad hour.
+///
+/// Returned by `relay` rather than handled inside it because the retry belongs
+/// in `proxy` (§4.2). `count_tokens` calls `relay` directly and must never fail
+/// over — Claude Code calls it constantly, it carries the whole conversation,
+/// and `carries_a_decision` already excludes it from pinning for the same
+/// reason. A loop inside `relay` would hand it failover for free; a flag
+/// parameter would hand it failover the first time someone forgot. A return
+/// type the caller has to answer for cannot be forgotten.
+enum Attempt {
+    /// Answered and recorded. Nothing left to decide.
+    Done(Response),
+    /// An option refused. Nothing recorded, nothing sent.
+    Refused(Box<Refused>),
+}
+
+/// An attempt that refused, with everything needed either to try a sibling or
+/// to give up and record it as the plain upstream error it is.
+struct Refused {
+    /// What the client is told when there is nothing to fall back onto —
+    /// byte for byte what this path sent before R9, so a one-option tier
+    /// behaves exactly as it did.
+    response: Response,
+    /// The row, built but not submitted. Its `in_flight` is what a second
+    /// attempt reuses: `outbound_for` resets every field that names a provider
+    /// (§3.9), so it carries the request's identity forward without carrying
+    /// the refused attempt's provider with it.
+    captured: Captured,
+    /// Carried separately because [`Timings`] is `Copy`: `relay` marked its own
+    /// copy as dispatched, and only by handing it back can `proxy` charge the
+    /// refused round trip to `dispatch_ms` rather than losing it.
+    timings: Timings,
+    /// What the option answered. `502` where nothing was reached at all.
+    status: u16,
+}
+
+/// Record a refusal there was no answer to, and return it to the client.
+///
+/// The giving-up half of [`Attempt::Refused`], and the only place the failed
+/// attempt becomes a row of its own — which is right, because in this case it
+/// *is* the request: nothing else served.
+fn refused_upstream(capture: Option<&Capture>, refused: Refused) -> Response {
+    if let Some(capture) = capture {
+        capture.submit(refused.captured);
+    }
+    refused.response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay(
+    state: &AppState,
+    resolved: &Resolved,
+    mut in_flight: InFlight,
+    client_credential_available: bool,
+    method: &Method,
+    inbound_uri: &http::Uri,
+    // Borrowed, not owned, so that `proxy` can call this twice without cloning
+    // a header map on every request to pay for the rare one that fails over.
+    // Nothing here ever needed them by value: `Inbound` takes references and
+    // `outbound_headers` builds its own map from them.
+    inbound_headers: &HeaderMap,
+    body: Bytes,
+    mut timings: Timings,
+) -> Attempt {
+    let inbound = Inbound {
+        method,
+        uri: inbound_uri,
+        headers: inbound_headers,
+        client_credential_available,
+    };
+    let outbound = match outbound_for(resolved, &body, &inbound, &mut in_flight) {
+        Ok(outbound) => outbound,
+        Err(refusal) => {
+            // Not handed back for a retry, though §4.3 leaves room for it. The
+            // one pre-dispatch refusal a sibling could answer is a missing
+            // credential, and routing already declines that option before the
+            // request gets here: `ModelFacts::unavailable` is read from
+            // `missing_credential_env` at request time, not at startup. What is
+            // left — no adapter for the pair, no response encoder, a URI that
+            // will not build — is a permanent fact about *this* model and
+            // wire, and the memo's cooldown would misreport it as transient.
+            return Attempt::Done(refused(
+                state.capture.as_ref(),
+                in_flight,
+                refusal,
+                &timings,
+            ));
+        }
     };
 
+    // Read while `in_flight` is still ours: it is moved into the capture record
+    // on the streaming path below, and both of these are needed after that.
+    // `event_stream` is exactly the `bedrock && wants_stream` the response path
+    // used to recompute, now that the request half has moved out of this
+    // function.
+    let event_stream = in_flight.event_stream;
     // The decision is settled by here — `record_route` and the classifier both
-    // ran upstream of this — and `in_flight` is moved into the capture record
-    // on the streaming path, so this is read while it is still ours.
+    // ran upstream of this.
     let served = ServedBy::of(&in_flight);
 
     let relayed = match forward::forward(&state.client, outbound, &mut timings).await {
@@ -1393,8 +1826,13 @@ async fn relay(
                 %error,
                 "upstream call failed"
             );
-            if let Some(capture) = &state.capture {
-                capture.submit(Captured {
+            // §13's shape, and `worth_avoiding` accepts it: we never reached an
+            // upstream, which is not the model's fault in any strict sense, but
+            // a sibling on another provider is exactly the thing that would
+            // have answered.
+            return Attempt::Refused(Box::new(Refused {
+                response: upstream_unreachable(&error.to_string()),
+                captured: Captured {
                     in_flight,
                     status: 502,
                     error_kind: Some("upstream_unreachable".to_string()),
@@ -1407,14 +1845,16 @@ async fn relay(
                     dispatch_ms: timings.dispatch_ms(),
                     upstream_ttft_ms: None,
                     classifier_ms: timings.classifier_ms(),
+                    failover_ms: timings.failover_ms(),
                     // No first byte was ever measured here, same as `ttft_ms`
                     // above: this path either failed or drained a small JSON
                     // body whole.
                     first_byte_at_ms: None,
                     client_aborted: false,
-                });
-            }
-            return upstream_unreachable(&error.to_string());
+                },
+                timings,
+                status: 502,
+            }));
         }
     };
 
@@ -1428,7 +1868,7 @@ async fn relay(
         "relayed"
     );
 
-    match relayed {
+    Attempt::Done(match relayed {
         // Errors pass through verbatim: Claude Code has its own backoff for
         // 429 and 529, and reshaping those would interfere with retry logic we
         // do not own.
@@ -1437,28 +1877,48 @@ async fn relay(
             headers,
             body,
         } => {
-            if let Some(capture) = &state.capture {
-                capture.submit(Captured {
-                    in_flight,
+            let captured = Captured {
+                in_flight,
+                status: status.as_u16(),
+                error_kind: Some("upstream_error".to_string()),
+                upstream_request_id: request_id(&headers),
+                response_body: body.clone(),
+                response_headers: stored_headers(&headers),
+                response_truncated: false,
+                ttft_ms: None,
+                duration_ms: timings.duration_ms(Instant::now()),
+                dispatch_ms: timings.dispatch_ms(),
+                upstream_ttft_ms: None,
+                classifier_ms: timings.classifier_ms(),
+                failover_ms: timings.failover_ms(),
+                // No first byte was ever measured here, same as `ttft_ms`
+                // above: this path either failed or drained a small JSON
+                // body whole.
+                first_byte_at_ms: None,
+                client_aborted: false,
+            };
+            let response = build_response(status, &headers, axum::body::Body::from(body), &served);
+            // This arm is the only one that *can* be retried, and only for the
+            // statuses §3.6 names. `Relay::Failed` has already drained the body
+            // whole, so nothing is committed to the client and there is a real
+            // choice left to make -- which is exactly what `Relay::Stream` is
+            // not: that one is live `Incoming`, and by the time anything could
+            // go wrong the first bytes are gone.
+            //
+            // The same predicate the memo is written from, so "what we retry
+            // onto a sibling" and "what we avoid next time" cannot drift.
+            if worth_avoiding(status.as_u16()) {
+                return Attempt::Refused(Box::new(Refused {
+                    response,
+                    captured,
+                    timings,
                     status: status.as_u16(),
-                    error_kind: Some("upstream_error".to_string()),
-                    upstream_request_id: request_id(&headers),
-                    response_body: body.clone(),
-                    response_headers: stored_headers(&headers),
-                    response_truncated: false,
-                    ttft_ms: None,
-                    duration_ms: timings.duration_ms(Instant::now()),
-                    dispatch_ms: timings.dispatch_ms(),
-                    upstream_ttft_ms: None,
-                    classifier_ms: timings.classifier_ms(),
-                    // No first byte was ever measured here, same as `ttft_ms`
-                    // above: this path either failed or drained a small JSON
-                    // body whole.
-                    first_byte_at_ms: None,
-                    client_aborted: false,
-                });
+                }));
             }
-            build_response(status, &headers, axum::body::Body::from(body), &served)
+            if let Some(capture) = &state.capture {
+                capture.submit(captured);
+            }
+            response
         }
         Relay::Stream {
             status,
@@ -1491,10 +1951,25 @@ async fn relay(
             // provider's own bytes in a format it cannot read -- which looks
             // like a corrupt stream rather than an unsupported route.
             if resolved.translate.is_some() && encoder.is_none() {
-                return not_implemented(
-                    "this gateway can route this conversion but cannot encode the response for \
-                     it; the pair has no adapter",
-                );
+                // Recorded like the pre-dispatch refusals above, though it is
+                // not one: the upstream answered and the client is still handed
+                // an error. It reached this far without a row for the same
+                // reason they did -- `in_flight` is moved into the response body
+                // on the line after next, so the only `submit` on this path is
+                // one the stream makes later, and a `return` here made the whole
+                // request vanish.
+                return Attempt::Done(refused(
+                    state.capture.as_ref(),
+                    in_flight,
+                    Refusal::new(
+                        not_implemented(
+                            "this gateway can route this conversion but cannot encode the \
+                             response for it; the pair has no adapter",
+                        ),
+                        "no_response_encoder",
+                    ),
+                    &timings,
+                ));
             }
 
             let out = if let Some(encoder) = encoder {
@@ -1504,7 +1979,7 @@ async fn relay(
                     body,
                     encoder,
                     // Bedrock answers a translated request in frames, not SSE.
-                    if bedrock && wants_stream {
+                    if event_stream {
                         Some(tuneloop_core::eventstream::EventStreamDecoder::new())
                     } else {
                         None
@@ -1516,7 +1991,7 @@ async fn relay(
                     stored_headers(&headers),
                     timings,
                 ))
-            } else if bedrock && wants_stream {
+            } else if event_stream {
                 // Frames in, SSE out. The client cannot read what Bedrock sent.
                 axum::body::Body::new(crate::bedrock::BedrockBody::new(
                     body,
@@ -1545,7 +2020,7 @@ async fn relay(
             };
             build_response(status, &headers, out, &served)
         }
-    }
+    })
 }
 
 /// Whether the upstream is sending server-sent events.
@@ -1861,6 +2336,134 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
+    /// A gateway that records, with the recorder's receiving end handed back so
+    /// a test can read what the request path submitted.
+    fn recording_state() -> (AppState, tokio::sync::mpsc::Receiver<Captured>) {
+        let (capture, rx) = crate::capture::for_test();
+        (
+            AppState {
+                registry: Arc::new(branch_registry()),
+                routing: Some(Arc::new(branch_tiers())),
+                pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+                prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+                classifier: None,
+                client: crate::client::build(),
+                keys: KeySet::from_raw_keys([TEST_KEY]),
+                capture: Some(capture),
+                health: Arc::new(LocalHealth::new()),
+            },
+            rx,
+        )
+    }
+
+    /// An `InFlight` carrying a routing decision, as `proxy` would hand one to
+    /// `relay`. The decision is what makes this §3.7's case rather than a
+    /// named request's: a refused *routed* request is the one the fallback
+    /// feature needs to be able to count.
+    fn routed_flight() -> InFlight {
+        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        flight.model_requested = Some("tuneloop-auto".to_string());
+        flight.record_route(Some(Route {
+            tier: "t3".to_string(),
+            model: "claude-opus-5".to_string(),
+            reason: RouteReason::DefaultTier,
+            predicted: Some("claude-opus-5".to_string()),
+        }));
+        flight
+    }
+
+    /// Unwrap an attempt that must have been answered where it happened.
+    ///
+    /// Reaching for this rather than a bare `match` is itself the assertion. A
+    /// pre-dispatch refusal is a permanent fact about a (model, wire) pair — no
+    /// adapter, no response encoder, a URI that will not build — and handing one
+    /// back for a retry would have the memo record it as a transient outage and
+    /// R9 fail over on it once every cooldown, forever.
+    fn answered(attempt: Attempt) -> Response {
+        match attempt {
+            Attempt::Done(response) => response,
+            Attempt::Refused(refused) => panic!(
+                "a refusal that happened before dispatch was handed back for a retry (status {})",
+                refused.status
+            ),
+        }
+    }
+
+    /// §3.7, and R7's whole claim. `check_servable` proves every tier option
+    /// *resolves*; it proves nothing about whether the credential is there when
+    /// the request arrives. Before this, that refusal produced a 403 for the
+    /// client and no row at all — so the one failure class tier fallback exists
+    /// to act on was the one the capture data could not count.
+    #[tokio::test]
+    async fn a_routed_request_refused_for_its_credential_still_records_a_row() {
+        let (state, mut rx) = recording_state();
+        let mut resolved = provider(false, Credential::None);
+        resolved.missing_credential_env = Some("ANTHROPIC_API_KEY".to_string());
+
+        let response = answered(
+            relay(
+                &state,
+                &resolved,
+                routed_flight(),
+                false,
+                &Method::POST,
+                &"/v1/messages".parse().unwrap(),
+                &HeaderMap::new(),
+                Bytes::from_static(br#"{"model":"claude-opus-5"}"#),
+                Timings::start(),
+            )
+            .await,
+        );
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let row = rx.try_recv().expect("a refused request must record a row");
+        assert_eq!(row.status, 403);
+        assert_eq!(row.error_kind.as_deref(), Some("credential_refused"));
+        // The row has to name what it was refused *for*, or §3.11's case — a
+        // tier failing over from a subscription onto an AWS bill — is recorded
+        // without the half that moves the money.
+        assert_eq!(row.in_flight.provider_id, "anthropic");
+        assert_eq!(row.in_flight.model_upstream, "claude-opus-5");
+        assert_eq!(row.in_flight.route_model.as_deref(), Some("claude-opus-5"));
+        // Nothing reached the wire, which is this row's signature rather than a
+        // gap in it.
+        assert_eq!(row.dispatch_ms, None);
+    }
+
+    /// The same funnel, on the refusal that has nothing to do with credentials:
+    /// a Codex-shaped request that did not ask to stream. It answered 501 and
+    /// recorded nothing for exactly the same reason.
+    #[tokio::test]
+    async fn a_translated_request_that_will_not_stream_records_its_refusal() {
+        let (state, mut rx) = recording_state();
+        let mut resolved = provider(false, Credential::ApiKey("k".to_string()));
+        resolved.translate = Some(tuneloop_core::translate::Translation::new(
+            Wire::OpenaiResponses,
+            Wire::AnthropicMessages,
+        ));
+
+        let response = answered(
+            relay(
+                &state,
+                &resolved,
+                routed_flight(),
+                false,
+                &Method::POST,
+                &"/v1/responses".parse().unwrap(),
+                &HeaderMap::new(),
+                Bytes::from_static(br#"{"model":"claude-opus-5","input":"hi","stream":false}"#),
+                Timings::start(),
+            )
+            .await,
+        );
+
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        let row = rx.try_recv().expect("a refused request must record a row");
+        assert_eq!(row.error_kind.as_deref(), Some("translation_needs_stream"));
+        assert_eq!(row.dispatch_ms, None);
+    }
+
     fn provider(allow_client_credential: bool, credential: Credential) -> Resolved {
         Resolved {
             provider_id: "anthropic".to_string(),
@@ -1978,6 +2581,7 @@ mod tests {
             horizon_calls: 3,
             output_tokens_per_call: 350,
             switch_threshold_usd: 0.0,
+            health_cooldown_ms: 60_000,
             tiers: vec![tier("t1", "claude-haiku-4-5"), tier("t3", "claude-opus-5")],
             // No rules, which is what makes these tests about §5's table rather
             // than about §2's: every decision lands on `default_tier`, so the
@@ -2053,6 +2657,7 @@ providers:
             &branch_registry(),
             &pins,
             &prefixes,
+            &tuneloop_core::health::AlwaysUp,
             classifier,
             &mut flight,
             &mut timings,
@@ -2062,7 +2667,9 @@ providers:
             &Bytes::from(body.to_string()),
         )
         .await;
-        (route, flight.pin_read.clone(), flight)
+        // The demands come back beside the route for the failover path's sake;
+        // nothing here asks what the request needed, only where it went.
+        (route.0, flight.pin_read.clone(), flight)
     }
 
     /// A classifier pointed at an upstream that accepts the connection and then
@@ -2398,6 +3005,7 @@ providers:
             client: crate::client::build(),
             keys: KeySet::from_raw_keys([TEST_KEY]),
             capture: None,
+            health: Arc::new(LocalHealth::new()),
         })
     }
 

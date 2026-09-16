@@ -71,26 +71,86 @@ routing:
   # raise it to damp churn once there is a churn rate to look at.
   switch_threshold_usd: 0.0
 
+  # How long an option stays avoided after it failed in a way a sibling could
+  # have answered -- a 429, a 529, a 503, or an upstream we could not reach.
+  # Nothing else counts: a 400 fails the same way on the sibling and a 401 is a
+  # misconfiguration that routing around would hide.
+  #
+  # A static value rather than one read off `anthropic-ratelimit-*`, because
+  # only one provider sends those headers at all and the incident this is built
+  # for -- fourteen Bedrock 503s inside one 33-minute window -- carries none.
+  # Re-probing early is the cheaper mistake: it costs one round trip, where
+  # over-avoiding costs a prompt-cache rebuild on every request until it lapses.
+  health_cooldown_ms: 60000
+
   # Ordered, cheapest first. The order is the rank: escalation compares
   # positions in this list, which is why ids rather than models are what the
   # rules below name.
   #
-  # One model per tier for now; `options` is a list because choosing among
-  # them -- by price, by availability, by what is up -- needs the `family`
-  # concept §10 still holds back. R5 takes the first, as every milestone has.
+  # `options` is a fallback list, in order. When the first cannot be served the
+  # next one serves instead, the lineage follows it for the rest of the turn,
+  # and the row records `fell_back_in_tier` with `predicted_model` naming what
+  # was stepped over. Three things to know before adding a second option:
   #
-  # Anthropic-API ids rather than the `bedrock-` aliases while we dogfood,
-  # because that provider forwards a caller's own credential: a developer on a
-  # claude.ai subscription who switches to `tuneloop-auto` keeps paying the way
-  # they already were. The `bedrock-*` aliases accept no client credential, so
-  # the same edit would quietly move that spend onto the org's AWS account.
+  #   1. It costs a prompt-cache rebuild. The cache key includes the provider
+  #      and the upstream model, so a fallback rebuilds the prefix from scratch
+  #      -- measured at 39,233 tokens written against a warm 38.8k read. It is
+  #      worth it to keep a turn alive and is not worth it casually.
+  #
+  #   2. A sibling only helps if it has its own rate limit, and whether it does
+  #      depends on how the request is billed. Measured against 4,742 captured
+  #      rows carrying Anthropic's own limit headers:
+  #        - API-key traffic is limited per *bucket*, and a bucket is roughly a
+  #          model family. Two different families on one key are genuinely
+  #          independent -- opus-5 and fable-5-1 reported 12M and 4.8M token
+  #          ceilings 94 seconds apart on the same credential. Two members of
+  #          one family may share a ceiling, so they are not a fallback pair.
+  #        - Subscription traffic (`allow_client_credential`) is limited
+  #          account-wide: the 5-hour and 7-day windows are one pool across
+  #          every model. Over one window, haiku burned 5% of opus's tokens and
+  #          reported 0.43 utilisation against opus's 0.44. For real quota
+  #          exhaustion only another account or another provider helps -- though
+  #          a sibling still carries the transient 429s, which is what all 31
+  #          captured ones turned out to be.
+  #
+  #   3. A cross-family option can change the *answer*, not just who serves it.
+  #      Thinking-block signatures and OpenAI reasoning ciphertext do not
+  #      survive the conversion, so a mid-turn failover across families drops
+  #      reasoning state silently. Same-family or same-vendor options are the
+  #      conservative choice.
+  #
+  # A model may appear in only one tier, and only once within it -- both are
+  # refused at load. A model in two tiers corrupts its rank, which is what
+  # escalation compares; put the fallback in the same tier's `options` instead.
+  #
+  # Each tier heads with the Anthropic-API id and falls back to the Bedrock
+  # alias for the same model. Same family, so point 3 does not bite: a failover
+  # here keeps thinking-block signatures intact.
+  #
+  # The cost is point 2's, and it is paid deliberately. `anthropic` forwards a
+  # caller's own credential; the `bedrock-*` aliases accept none. So a developer
+  # on a claude.ai subscription who gets diverted here bills that turn to the
+  # org's AWS account instead of their subscription. Routing cannot avoid this
+  # by being cleverer -- it has no notion of which credential paid, and
+  # `is_servable` is not the place to teach it one.
+  #
+  # We take the trade because the same measurement says nothing else would
+  # work: subscription limits are account-wide, so when a window is genuinely
+  # exhausted, another provider is the only sibling with anywhere to go. The
+  # spend is findable afterwards -- `credential_mode` is on every row, which
+  # makes this a reporting question rather than a silent one.
+  #
+  # t1's pair is whole. On t2 and t3 the Bedrock alias declares
+  # `supports_native_structured_output: false`, so `pick` rules it out for
+  # structured-output traffic and those requests stay on the primary and fail
+  # the way they do today. The fallback is real for everything else.
   tiers:
     - id: t1
-      options: [{model: claude-haiku-4-5}]
+      options: [{model: claude-haiku-4-5}, {model: bedrock-claude-haiku-4-5}]
     - id: t2
-      options: [{model: claude-sonnet-5}]
+      options: [{model: claude-sonnet-5}, {model: bedrock-claude-sonnet-5}]
     - id: t3
-      options: [{model: claude-opus-5}]
+      options: [{model: claude-opus-5}, {model: bedrock-claude-opus-5}]
 
   # First match in file order wins, which is what "most specific match wins"
   # comes to once you ask what could collide: the two dimensions are disjoint
@@ -239,8 +299,14 @@ providers:
       - gpt-5.2
       # Catch-all. Never advertised, and it is what makes the legacy models
       # (`gpt-5.3-codex` and friends, reachable with `codex -m`) still route.
+      #
+      # `codex-*` is the same case for the Codex-native models, which carry no
+      # `gpt-` prefix for the pattern above to catch them by. No collision with
+      # `o*`: the registry scores a match by its count of literal characters, so
+      # even where two patterns both matched the more specific one would win.
       - "gpt-*"
       - "o*"
+      - "codex-*"
   - id: opencode-go
     # An OpenCode Go subscription: one monthly plan, many open coding models,
     # behind an endpoint that speaks Anthropic Messages natively. Structurally

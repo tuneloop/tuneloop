@@ -304,6 +304,11 @@ Each independently shippable and observable, smallest first.
 - **R9 — in-gateway retry.** The pre-first-byte hop, the per-attempt rebuild
   helper, the capture attribution, the pin rewrite in `shadow.rs`'s `inherits()`
   branch. This is the half that removes the client's `retry-after` wait.
+- **R10 — let the refusal set its own cooldown.** Added after R9 shipped; see
+  §9. `AnthropicLimits::recovers_at_ms` and `health::cooldown_ms` turn the
+  configured value into a floor rather than an answer, capped at a day. Also
+  puts the memo on `/healthz`, which `LocalHealth::down`'s doc had claimed since
+  R8 without it being true.
 
 ## 6. Files
 
@@ -355,3 +360,45 @@ configure. If they are **per-model**, a same-provider sibling is enough.
 every row and nothing but `cli/src/main.rs:584` reads them. So this is a query
 against data already on disk, not an experiment — and worth running before R8,
 because it changes what the shipped `router.config.yaml` example should say.
+
+## 9. What R8's cooldown got wrong
+
+`DEFAULT_HEALTH_COOLDOWN_MS` is sixty seconds, and §3.12 defended it partly like
+this: *Anthropic's own `anthropic-ratelimit-*` reset lands within the same second
+as the request, so a longer one would keep avoiding a model that recovered
+immediately.*
+
+That is true of `anthropic-ratelimit-tokens-reset`, the **API key** shape — a
+continuously refilling token bucket. It is false for the other shape this
+gateway sees. A **subscription** reports `-unified-5h-reset` and `-7d-reset`,
+epochs hours or days out, and §8's own measurement had already established that
+those windows are account-wide. The rationale reasoned about one shape and
+applied its conclusion to both.
+
+The cost is not catastrophic and is worth stating honestly: a sixty-second
+cooldown against an exhausted five-hour window means roughly one request a
+minute walks back into the 429, pays a failover hop, and lands on the sibling
+anyway — about three hundred requests paying a doubled TTFT to rediscover a fact
+that was in the first refusal's headers.
+
+The headers were already parsed. `anthropic_limits_from` has read all of them
+since R1, and `router show` prints them; nothing consulted them when *deciding*.
+R10 is that wire, and it is deliberately narrow:
+
+- **Subscription only.** The API-key reset is the case the flat sixty seconds
+  already handles correctly, and declining it keeps an RFC-3339 parser out of a
+  crate with no other use for one.
+- **A floor, never a ceiling.** A stated reset may only lengthen the cooldown.
+  A header claiming recovery in ten seconds would otherwise shorten an
+  operator's deliberate number on the say-so of the party that just refused us.
+- **Capped at a day.** The 7-day window is the only stated reset that can exceed
+  it, and parking a model for a week on one misread header is the mistake worth
+  refusing outright. A cooldown *configured* above the cap is honoured as
+  written — the cap guards against a header we misread, not an operator who
+  meant it.
+- **`binding_window` is trusted rather than re-derived** from the two `*_status`
+  fields. It is the upstream naming which window is about to bite; a value we do
+  not recognise yields `None` and falls back to the configured cooldown.
+
+Every failure carrying no such header — which is every Bedrock 503, the incident
+this whole feature was built for — lands exactly where it did before.

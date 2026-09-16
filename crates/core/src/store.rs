@@ -51,6 +51,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "011_predicted",
         include_str!("../../../migrations/011_predicted.sql"),
     ),
+    (
+        "012_failover",
+        include_str!("../../../migrations/012_failover.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -177,6 +181,8 @@ impl Store {
         let dispatch = record.dispatch_ms.map(|v| v as i64);
         let upstream_ttft = record.upstream_ttft_ms.map(|v| v as i64);
         let classifier = record.classifier_ms.map(|v| v as i64);
+        let failover = record.failover_ms.map(|v| v as i64);
+        let failover_status = record.failover_status.map(|v| v as i32);
         let classifier_input = record.classifier_input_tokens.map(|v| v as i64);
         let classifier_output = record.classifier_output_tokens.map(|v| v as i64);
         let cost_absent = record.cost.absent.map(|reason| {
@@ -262,6 +268,8 @@ impl Store {
         all.push(&classifier_input);
         all.push(&classifier_output);
         all.push(&record.classifier_cost_usd);
+        all.push(&failover);
+        all.push(&failover_status);
 
         let written =
             self.client
@@ -389,7 +397,8 @@ insert into requests (
     -- then fills these same columns by `update`, so one row is never written
     -- twice and one query covers both producers.
     task_type, classifier_status, classifier_error, classifier_model,
-    classifier_input_tokens, classifier_output_tokens, classifier_cost_usd
+    classifier_input_tokens, classifier_output_tokens, classifier_cost_usd,
+    failover_ms, failover_status
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -407,7 +416,8 @@ insert into requests (
     $49, $50, $51,
     $52, $53, $54,
     $55, $56, $57, $58, $59,
-    $60, $61, $62
+    $60, $61, $62,
+    $63, $64
 )
 on conflict (id) do nothing
 ";

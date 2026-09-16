@@ -65,6 +65,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -108,6 +109,19 @@ for _i in range(300):
          "content": "crates/core/src/store.rs:236: migration applied"}]})
 
 RECEIVED = []
+
+# Which upstream model names the mock refuses with a 429, and the status each
+# refused request came back to the client as.
+#
+# Empty until the R8 phase turns it on. Several of the steps above route to
+# haiku on purpose -- the rule, and the downgrade that pays back -- so refusing
+# it from the start would measure the fallback instead of them.
+RATE_LIMITED = set()
+# Models whose 429 states when its window rolls, as epoch seconds. A refusal
+# that names one must outlive the configured cooldown; one that names nothing
+# -- every Bedrock 503 -- must land on it exactly as before.
+RESET_STATED = {}
+REFUSED = {}
 
 # Every classifier call the gateway made, as its mock saw it. A classification
 # that had gone through the gateway instead of straight to its provider would
@@ -171,6 +185,30 @@ class MockAnthropic(BaseHTTPRequestHandler):
             RECEIVED.append((self.path, json.loads(raw).get("model")))
         except ValueError:
             RECEIVED.append((self.path, None))
+
+        # The §3.6 shape: the model is up, it simply will not take this request
+        # right now, and a sibling would. Sent as a real Anthropic error body so
+        # the gateway sees what an upstream rate limit actually looks like.
+        if RECEIVED[-1][1] in RATE_LIMITED:
+            payload = json.dumps({"type": "error", "error": {
+                "type": "rate_limit_error",
+                "message": "mock upstream: this model is rate limited"}}).encode()
+            self.send_response(429)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            # A subscription refusal names the epoch its binding window rolls.
+            # The gateway reads that instead of the configured sixty seconds --
+            # a five-hour window avoided a minute at a time is re-probed three
+            # hundred times to relearn what this one header already said.
+            reset = RESET_STATED.get(RECEIVED[-1][1])
+            if reset is not None:
+                self.send_header("anthropic-ratelimit-unified-5h-status", "rejected")
+                self.send_header("anthropic-ratelimit-unified-5h-reset", str(reset))
+                self.send_header(
+                    "anthropic-ratelimit-unified-representative-claim", "five_hour")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
 
         if self.path.endswith("/count_tokens"):
             payload = json.dumps({"input_tokens": 41928}).encode()
@@ -244,6 +282,20 @@ def ask(text):
     return [{"role": "user", "content": [{"type": "text", "text": text}]}]
 
 
+def monitor():
+    """The security monitor's own call: its own system prompt, no `task_type`.
+
+    A `harness_prompt` rule sends it to t1 with no classifier involved, and it
+    decides afresh every time rather than inheriting -- which is why the R8
+    phase below uses it. The fallback has to be observable on a request that
+    takes a decision, and this is the cheapest one that does.
+    """
+    return {"model": "tuneloop-auto", "max_tokens": 8192, "stream": True,
+            "system": [{"type": "text", "text":
+                        "You are a security monitor for autonomous AI coding agents.\n"}],
+            "messages": [{"role": "user", "content": "<transcript></transcript>"}]}
+
+
 def tool_result():
     return [
         {"role": "user", "content": [{"type": "text", "text": "go"}]},
@@ -266,9 +318,16 @@ routing:
   default_tier: t3
   horizon_calls: 3
   output_tokens_per_call: 350
+  # Stated rather than defaulted, because the R8 phase below rests on it: the
+  # two steps there are half a second apart, so both fall inside one cooldown
+  # and the second never re-probes. This is the shipped seed.
+  health_cooldown_ms: 60000
   tiers:
+    # Two options, because the fallback is only observable on a tier that has
+    # somewhere to fall back *to* -- the same "it has to be able to fail"
+    # problem the pin and the rules each hit above.
     - id: t1
-      options: [{{model: claude-haiku-4-5}}]
+      options: [{{model: claude-haiku-4-5}}, {{model: claude-haiku-4-5-backup}}]
     - id: t2
       options: [{{model: claude-sonnet-5}}]
     - id: t3
@@ -293,6 +352,13 @@ providers:
       - claude-haiku-4-5
       - claude-sonnet-5
       - claude-opus-5
+      # The sibling t1 falls back onto. A distinct gateway id *and* a distinct
+      # upstream name, so the mock can refuse one while answering the other and
+      # the row still says which served. The dated alias prices identically to
+      # the undated one (`pricing.rs` resolves both), which is what keeps the EV
+      # arithmetic above reading the same numbers.
+      - id: claude-haiku-4-5-backup
+        upstream_id: claude-haiku-4-5-20251001
   # The classifier's own provider, on its own port. Bedrock because that is the
   # only transport the classifier implements.
   - id: bedrock
@@ -320,6 +386,25 @@ CODEX_METADATA = json.dumps({
     "thread_source": "system",
     "turn_id": "01a0840e-7620-7c31-9d33-2f7e6a3b1c40",
 })
+
+
+def run(steps):
+    """Send each step in order, recording a refusal rather than raising on it.
+
+    The sleep is the capture task: the pin, the prefix entry and -- from R8 --
+    the health memo are all written there, after the response has been drained,
+    so the next request has to arrive after the drain. Within a real lineage
+    that is free, since an agent's next call waits for the previous answer, but
+    a script can outrun it.
+    """
+    for label, payload, path in steps:
+        extra = {"x-codex-turn-metadata": CODEX_METADATA} if path == RESPONSES else None
+        try:
+            post(payload, path=path, extra_headers=extra)
+        except urllib.error.HTTPError as refusal:
+            refusal.read()
+            REFUSED[label] = refusal.code
+        time.sleep(0.5)
 
 
 def main():
@@ -384,11 +469,7 @@ def main():
             ("suggestion", turn("tuneloop-auto", ask(
                 "[SUGGESTION MODE: Suggest what the user might naturally type next.]")), MESSAGES),
             ("count_tokens", turn("tuneloop-auto", tool_result(), stream=False), COUNT),
-            ("security monitor", {
-                "model": "tuneloop-auto", "max_tokens": 8192, "stream": True,
-                "system": [{"type": "text", "text":
-                            "You are a security monitor for autonomous AI coding agents.\n"}],
-                "messages": [{"role": "user", "content": "<transcript></transcript>"}]}, MESSAGES),
+            ("security monitor", monitor(), MESSAGES),
             # Codex's own turn. §7 leaves it without a rule on purpose: the
             # harness does not say what it is for, and a compaction turn is
             # exactly where guessing cheap is expensive, because it writes the
@@ -417,10 +498,48 @@ def main():
             # verbatim path for a cold start and call it the cost of routing.
             ("named again", turn("claude-sonnet-5", tool_result()), MESSAGES),
         ]
-        for _, payload, path in steps:
-            extra = {"x-codex-turn-metadata": CODEX_METADATA} if path == RESPONSES else None
-            post(payload, path=path, extra_headers=extra)
-            time.sleep(0.5)
+        run(steps)
+
+        # R7/R8/R9, in the only order that can tell them apart. Nothing above
+        # this line has ever seen an upstream refuse, so the memo is empty and
+        # every decision so far was taken on configuration alone.
+        #
+        # Three steps, each one a different claim:
+        #
+        #   t1 fell over  haiku 429s, the request is retried on its sibling and
+        #                 the client never sees the refusal (R9's retry). Two
+        #                 upstream calls, one row.
+        #   t1 avoided    the memo learned from that, so this one goes straight
+        #                 to the sibling. One upstream call -- §3.2's saving,
+        #                 and the reason the memo exists rather than the retry
+        #                 alone.
+        #   t1 exhausted  with the sibling refusing too there is nothing left to
+        #                 fall back onto, so the 429 reaches the client and
+        #                 leaves a row naming the option that refused, which is
+        #                 the whole of R7. One hop is still one hop: two calls,
+        #                 not a walk down the tier.
+        cold = len(RECEIVED)
+        RATE_LIMITED.add("claude-haiku-4-5")
+        recovered = [("t1 fell over", monitor(), MESSAGES),
+                     ("t1 avoided", monitor(), MESSAGES)]
+        run(recovered)
+        # Now both options refuse, and the tier has nowhere left to go. The
+        # sibling's refusal states its reset; haiku's above did not -- so one
+        # memo ends up holding two cooldowns that differ by two orders of
+        # magnitude, which is the whole of R10.
+        stated_reset = int(time.time()) + 5 * 3600
+        RESET_STATED["claude-haiku-4-5-20251001"] = stated_reset
+        RATE_LIMITED.add("claude-haiku-4-5-20251001")
+        exhausted = [("t1 exhausted", monitor(), MESSAGES)]
+        run(exhausted)
+        # Read while the cooldowns are still live, since that is the only time
+        # the memo has anything to say.
+        with urllib.request.urlopen(
+                "http://127.0.0.1:{}/healthz".format(PORT), timeout=2) as resp:
+            memo = json.load(resp)
+        down = {e["model"]: e["until_ms"] for e in memo.get("models_down", [])}
+        hops = [model for _, model in RECEIVED[cold:]]
+        steps += recovered + exhausted
 
         out = subprocess.run(
             [os.path.join(BIN, "router"), "--spool", spool, "tail", "-n", "40", "--json"],
@@ -437,11 +556,17 @@ def main():
         # gateway that "supported" the routed id by forwarding the string would
         # look identical from the client's side, since the mock answers
         # anything. Only the name that arrived here tells the two apart.
-        served = dict(zip(labels, (model for _, model in RECEIVED)))
+        #
+        # One call per step, which is what makes the positional pairing sound --
+        # and is true only up to `cold`. From there a step can put two calls on
+        # the wire, so the R9 phase reads `hops` instead, in order.
+        served = dict(zip(labels, (model for _, model in RECEIVED[:cold])))
 
         print("\n── the session, as the upstream saw it ────────────")
-        for label in labels:
+        for label in labels[:cold]:
             print("     {:<20} -> {}".format(label, served[label]))
+        for label, hop in zip(["t1 fell over", "", "t1 avoided", "t1 exhausted", ""], hops):
+            print("     {:<20} -> {}".format(label, hop))
 
         print("\n── what inherits ─────────────────────────────────")
         failures += [not check(
@@ -603,6 +728,112 @@ def main():
             "the held turn really was warm, or it proved nothing",
             row["explore ask held"].get("cache_warmth") == "warm",
             str(row["explore ask held"].get("cache_warmth")))]
+
+        print("\n── R9: an option that refuses is retried, then avoided ──")
+        # The whole sequence in one assertion, because the *shape* is the claim
+        # and any of the three steps taking a different number of calls would be
+        # a different feature. Read down: two calls (refused, retried), one call
+        # (avoided at decision time), two calls (retried once more and out).
+        failures += [not check(
+            "one hop on the way out, one call once the memo knows, never a walk",
+            hops == ["claude-haiku-4-5", "claude-haiku-4-5-20251001",
+                     "claude-haiku-4-5-20251001",
+                     "claude-haiku-4-5-20251001", "claude-haiku-4-5"],
+            " ".join(hops))]
+        # R9's point, stated from the only side that matters: the developer's
+        # turn did not fail. Under R8 this was a 429 and the client's own backoff
+        # was the second attempt -- which on Claude Code means a visible stall
+        # and, because the retry lands on a fresh decision, no guarantee it goes
+        # anywhere better.
+        failures += [not check(
+            "the client never sees the refusal it was retried out of",
+            "t1 fell over" not in REFUSED and row["t1 fell over"].get("status") == 200,
+            "{} / {}".format(REFUSED.get("t1 fell over"),
+                             row["t1 fell over"].get("status")))]
+        # One client request, one row (§4.4) -- and this is the row, naming the
+        # model that answered. `len(rows) == len(steps)` above is the other half
+        # of that claim: three steps left three rows, not five.
+        failures += [not check(
+            "the row names the sibling that served, in the same tier",
+            row["t1 fell over"].get("route_tier") == "t1"
+            and row["t1 fell over"].get("route_model") == "claude-haiku-4-5-backup",
+            "{} / {}".format(row["t1 fell over"].get("route_tier"),
+                             row["t1 fell over"].get("route_model")))]
+        # §8: a routing decision that fails silently is worse than one that fails
+        # loudly. Without these columns a successful failover is indistinguishable
+        # from a config where the backup was simply the cheaper option -- the
+        # feature would hide exactly the outage it exists to survive.
+        failures += [not check(
+            "and says what it stepped over, what that answered, and what it cost",
+            row["t1 fell over"].get("route_reason") == "fell_back_in_tier"
+            and row["t1 fell over"].get("predicted_model") == "claude-haiku-4-5"
+            and row["t1 fell over"].get("failover_status") == 429
+            and row["t1 fell over"].get("failover_ms") is not None,
+            "{} / {} / {} / {}ms".format(row["t1 fell over"].get("route_reason"),
+                                         row["t1 fell over"].get("predicted_model"),
+                                         row["t1 fell over"].get("failover_status"),
+                                         row["t1 fell over"].get("failover_ms")))]
+        # The retry is charged to the gateway, where the classifier's wait
+        # already goes, so `dispatch_ms + upstream_ttft_ms = ttft_ms` survives a
+        # failover. Charging it to the upstream instead would keep the identity
+        # and report the model that *answered* as slow.
+        failures += [not check(
+            "the refused round trip is inside dispatch, not the upstream's time",
+            row["t1 fell over"].get("failover_ms") is not None
+            and row["t1 fell over"].get("dispatch_ms") is not None
+            and row["t1 fell over"]["dispatch_ms"] >= row["t1 fell over"]["failover_ms"],
+            "dispatch {}ms >= failover {}ms".format(row["t1 fell over"].get("dispatch_ms"),
+                                                    row["t1 fell over"].get("failover_ms")))]
+        # The reason the memo exists rather than the retry alone (§3.2). One
+        # request pays for the discovery; every request after it avoids the
+        # option at decision time, for free -- and leaves a clean row, with no
+        # failover columns on it, because nothing was refused.
+        failures += [not check(
+            "the next one is avoided at decision time, with no round trip spent",
+            row["t1 avoided"].get("route_model") == "claude-haiku-4-5-backup"
+            and row["t1 avoided"].get("route_reason") == "fell_back_in_tier"
+            and row["t1 avoided"].get("failover_ms") is None
+            and row["t1 avoided"].get("failover_status") is None,
+            "{} / {} / {}".format(row["t1 avoided"].get("route_reason"),
+                                  row["t1 avoided"].get("failover_ms"),
+                                  row["t1 avoided"].get("failover_status")))]
+
+        # R10. Both models are in the same memo, marked seconds apart, and the
+        # cooldowns differ by two orders of magnitude -- because one refusal
+        # said when it recovers and the other did not. A gateway that ignored
+        # the header would show both at ~60s, which is the failure this catches.
+        print("\n── R10: a refusal that states its reset is avoided until then ──")
+        for model, until in sorted(down.items()):
+            print("     {:<32} {:>6}s".format(model, (until - int(time.time() * 1000)) // 1000))
+        failures += [not check(
+            "the stated reset outlives the configured cooldown",
+            # Keyed on the *gateway* id, not the upstream name the mock
+            # refuses by: the memo is consulted by `is_servable` during a
+            # routing decision, which only ever speaks gateway ids.
+            "claude-haiku-4-5-backup" in down
+            and abs(down["claude-haiku-4-5-backup"] - stated_reset * 1000) < 5_000,
+            "{} vs stated {}".format(down.get("claude-haiku-4-5-backup"), stated_reset * 1000))]
+        # The other half, and the one that matters more: a refusal carrying no
+        # such header -- every Bedrock 503, which is the incident this whole
+        # feature was built for -- still lands on the configured sixty seconds.
+        haiku_cooldown = down.get("claude-haiku-4-5", 0) - int(time.time() * 1000)
+        failures += [not check(
+            "a refusal that stated nothing keeps the configured cooldown",
+            0 < haiku_cooldown <= 60_000,
+            "{}ms remaining".format(haiku_cooldown))]
+        # R7's half, and the prerequisite for everything above it: a refused
+        # routed request used to return early and leave nothing behind, so the
+        # one failure class this feature targets was the one class with no rows.
+        # It is reached here only once the tier has genuinely run out.
+        failures += [not check(
+            "a refusal with nowhere left to go reaches the client",
+            REFUSED.get("t1 exhausted") == 429, str(REFUSED.get("t1 exhausted")))]
+        failures += [not check(
+            "and leaves a row naming the option that refused",
+            row["t1 exhausted"].get("status") == 429
+            and row["t1 exhausted"].get("route_model") == "claude-haiku-4-5",
+            "{} / {}".format(row["t1 exhausted"].get("status"),
+                             row["t1 exhausted"].get("route_model")))]
 
         print("\n── the pin says what the request path found ──────")
         # Not what the capture task finds later, asking about the same instant
