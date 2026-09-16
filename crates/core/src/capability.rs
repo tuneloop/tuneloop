@@ -65,6 +65,26 @@ pub struct Capabilities {
     /// they superseded those with a list of their own once it was clear the
     /// booleans could not say "medium but not max" without five more of them.
     pub reasoning_effort_levels: Option<Vec<Effort>>,
+    /// How much conversation this model can hold, in tokens.
+    ///
+    /// The one field here that is a number rather than a boolean, and it asks
+    /// the same question: what will this model decline to serve. Haiku 4.5 is
+    /// 200K and has no 1M variant, so a session past that routed to t1 is a
+    /// guaranteed upstream 400.
+    ///
+    /// **Absent is unbounded**, which is the module's one polarity rule applied
+    /// to a number -- and context-windows.md §5 records it as a decision rather
+    /// than a default, because it is precisely LiteLLM's fail-open
+    /// (`router.py:11813`, an unmapped model treated as having no limit) that
+    /// this file's doc criticises them for. It is taken knowingly: the config
+    /// annotates restrictions, a wrong `Some` is unrecoverable in the direction
+    /// §2 cares about, and today exactly one model in the ladder has a window
+    /// smaller than the rest.
+    ///
+    /// The name is LiteLLM's, like the rest of these. Note that the comparison
+    /// is not: [`Capabilities::unmet`] reserves the answer out of this number,
+    /// because Anthropic's window covers input and output together.
+    pub max_input_tokens: Option<u64>,
 }
 
 /// What one request needs of whatever serves it.
@@ -89,8 +109,25 @@ pub struct Demands {
     /// the shape we have and declining the shape we have not is the honest
     /// trade; a silently mis-ordered body would be the other kind of bug.
     pub system_splits_a_tool_pair: bool,
-    /// `max_tokens`, because a legacy thinking budget has to fit inside it.
+    /// `max_tokens`, because a legacy thinking budget has to fit inside it —
+    /// and because the answer it asks for has to fit in the window beside the
+    /// conversation. See [`Demands::output_reserve`].
     pub max_tokens: Option<u64>,
+    /// How large the conversation is, in tokens.
+    ///
+    /// Not read from the body, which is why it is not set by [`Demands::of`]:
+    /// the authoritative number is the **previous turn's provider-reported
+    /// usage**, carried on this lineage's pin, and the request body can only
+    /// give a floor. The caller raises this with
+    /// [`Demands::sized_at_least`] for each signal it has; zero is a request
+    /// nothing has measured, which every window holds.
+    ///
+    /// context-windows.md §4 is why this is not an estimate. Both reference
+    /// gateways re-derive size from the raw body on every call and never look
+    /// at what the provider reported — LiteLLM counts Claude 3+ with an OpenAI
+    /// BPE, and Weave runs two different divisors because each was tuned to fix
+    /// an opposite production incident. The usage is exact and already in hand.
+    pub context_tokens: u64,
 }
 
 /// One thing a model was asked for and does not do.
@@ -103,6 +140,16 @@ pub enum Unmet {
     EffortLevel(Effort),
     StructuredOutput,
     MidConversationSystem,
+    /// The conversation does not fit, with the answer reserved for.
+    ///
+    /// Carries both numbers because this is the one gap whose severity is a
+    /// matter of degree: "over by 4K" and "over by 800K" want different things
+    /// from whoever reads the log line, and neither is recoverable from the
+    /// variant alone.
+    ContextWindow {
+        needs: u64,
+        window: u64,
+    },
 }
 
 impl Demands {
@@ -130,8 +177,55 @@ impl Demands {
             mid_conversation_system: mid_conversation_system(body),
             system_splits_a_tool_pair: system_splits_a_tool_pair(body),
             max_tokens: body.get("max_tokens").and_then(Value::as_u64),
+            // Not in the body. See the field.
+            context_tokens: 0,
         }
     }
+
+    /// Record a measurement of how big this conversation is.
+    ///
+    /// **Raises, never lowers**, so the order the signals arrive in cannot
+    /// change the answer and a caller cannot undo a larger measurement with a
+    /// smaller one. §4's two signals are a provider-reported usage and a
+    /// byte-count floor, and taking the max of whatever is in hand is the
+    /// conservative direction: over-measuring costs a tier, under-measuring
+    /// costs the upstream 400 this whole feature exists to avoid.
+    pub fn sized_at_least(&mut self, tokens: u64) {
+        self.context_tokens = self.context_tokens.max(tokens);
+    }
+
+    /// How much of the window has to be left for the answer.
+    ///
+    /// Weave's `max(8_000, requested max_tokens)`, and derived rather than
+    /// stored so it cannot drift from the `max_tokens` sitting beside it.
+    /// LiteLLM reserves nothing at all (`router.py:11947`), which is a genuine
+    /// bug rather than a simplification: Claude Code sends large `max_tokens`,
+    /// so a conversation 30K under a 200K window still does not fit.
+    ///
+    /// This reserve **is** the safety margin. There is no separate percentage
+    /// buffer on top of it.
+    pub fn output_reserve(&self) -> u64 {
+        self.max_tokens.unwrap_or(0).max(DEFAULT_OUTPUT_RESERVE)
+    }
+}
+
+/// What to leave for an answer when the request did not say.
+///
+/// Weave's number. A request naming no `max_tokens` still gets one from the
+/// provider's own default, so reserving zero would put the boundary in a place
+/// no real request sits at.
+const DEFAULT_OUTPUT_RESERVE: u64 = 8_000;
+
+/// A conversation's size in tokens, from the size of the body carrying it.
+///
+/// Weave's divisor (`features.go`), and carried here with its known
+/// imprecision: it over-counts base64 thought-signatures and under-counts a
+/// dense body — the two production incidents that left that file running ÷6 and
+/// ÷4 in different places. It is a **floor**, used where nothing better exists:
+/// the first turn of a lineage, or one whose pin holds no measurement yet.
+/// Everywhere else §4's provider-reported usage is larger and wins.
+pub fn tokens_from_bytes(len: usize) -> u64 {
+    (len as u64) / 4
 }
 
 /// Whether a `system` entry sits between an assistant `tool_use` and the
@@ -211,6 +305,17 @@ impl Capabilities {
             unmet.push(Unmet::MidConversationSystem);
         }
 
+        // The window, with the answer reserved out of it. `max_input_tokens` is
+        // LiteLLM's name for the number and deliberately not their comparison:
+        // theirs is `input_tokens > max_input_tokens`, which lets a request
+        // through that fits only if the model says nothing back.
+        if let Some(window) = self.max_input_tokens {
+            let needs = demands.context_tokens.saturating_add(demands.output_reserve());
+            if needs > window {
+                unmet.push(Unmet::ContextWindow { needs, window });
+            }
+        }
+
         unmet
     }
 
@@ -270,6 +375,13 @@ impl Capabilities {
                 // Bedrock Invoke is unenforced -- a caller that asked for a
                 // guarantee would get prose back and no way to tell.
                 Unmet::StructuredOutput => return None,
+                // The only remedy is rewriting the conversation -- compaction,
+                // summarisation, truncation -- which context-windows.md §8 puts
+                // out of scope deliberately: it interacts with the prompt cache
+                // on every turn, it is a much larger decision than routing, and
+                // the client already does it. Routing to a model that fits is
+                // the cheaper correct answer and forecloses none of that.
+                Unmet::ContextWindow { .. } => return None,
             }
         }
 
@@ -491,6 +603,7 @@ mod tests {
             supports_native_structured_output: Some(true),
             supports_mid_conversation_system: Some(false),
             reasoning_effort_levels: None,
+            max_input_tokens: None,
         }
     }
 
@@ -595,6 +708,112 @@ mod tests {
             capped.unmet(&demands(Effort::Max)),
             vec![Unmet::EffortLevel(Effort::Max)]
         );
+    }
+
+    // --- context windows ---------------------------------------------------
+
+    /// A 200K model, which is what `router.config.yaml` declares for t1.
+    fn small() -> Capabilities {
+        Capabilities {
+            max_input_tokens: Some(200_000),
+            ..haiku()
+        }
+    }
+
+    /// A conversation of `tokens`, asking for `max_tokens` back.
+    fn sized(tokens: u64, max_tokens: Option<u64>) -> Demands {
+        Demands {
+            context_tokens: tokens,
+            max_tokens,
+            ..Demands::default()
+        }
+    }
+
+    #[test]
+    fn a_conversation_that_fits_asks_nothing_of_the_window() {
+        assert!(small().serves(&sized(40_000, Some(32_000))));
+    }
+
+    #[test]
+    fn a_conversation_larger_than_the_window_is_refused() {
+        assert_eq!(
+            small().unmet(&sized(400_000, None)),
+            vec![Unmet::ContextWindow {
+                needs: 408_000,
+                window: 200_000
+            }]
+        );
+    }
+
+    #[test]
+    fn the_answer_is_reserved_out_of_the_window() {
+        // LiteLLM's omission is a genuine bug -- `input_tokens > max_input_tokens`
+        // subtracts nothing -- and Claude Code sends large `max_tokens`, so this
+        // is not a rounding detail. 190K fits; 190K plus the 32K it asked to be
+        // written back does not.
+        assert!(small().serves(&sized(190_000, Some(4_000))));
+        assert!(!small().serves(&sized(190_000, Some(32_000))));
+    }
+
+    #[test]
+    fn a_request_naming_no_max_tokens_still_reserves_the_default() {
+        // Weave's `max(8_000, requested)`. Nothing asked for, so something has
+        // to be assumed, and assuming zero puts the boundary in the wrong place.
+        assert!(small().serves(&sized(191_000, None)));
+        assert!(!small().serves(&sized(193_000, None)));
+    }
+
+    #[test]
+    fn an_undeclared_window_is_unbounded() {
+        // §5's polarity decision, asserted rather than assumed: this module has
+        // one rule -- absent is permissive -- and a window is not an exception
+        // to it. The cost is LiteLLM's fail-open, taken knowingly.
+        assert!(Capabilities::default().serves(&sized(5_000_000, Some(64_000))));
+    }
+
+    #[test]
+    fn an_overflow_has_no_remedy() {
+        // Like `StructuredOutput`: the only remedy is rewriting the
+        // conversation, which context-windows.md §8 puts out of scope. `None`
+        // is what makes the model ineligible and sends the turn up a tier.
+        assert!(small().plan(&sized(400_000, None)).is_none());
+    }
+
+    #[test]
+    fn an_overflow_is_reported_beside_the_other_gaps_not_instead_of_them() {
+        let demands = Demands {
+            adaptive_thinking: true,
+            ..sized(400_000, None)
+        };
+        assert_eq!(
+            small().unmet(&demands),
+            vec![
+                Unmet::AdaptiveThinking,
+                Unmet::ContextWindow {
+                    needs: 408_000,
+                    window: 200_000
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_size_only_ever_rises() {
+        // The two signals are a floor and a measurement, and §4 takes the max
+        // of whatever is in hand -- which is the conservative direction.
+        let mut demands = sized(0, None);
+        demands.sized_at_least(40_000);
+        demands.sized_at_least(120_000);
+        demands.sized_at_least(38_000);
+        assert_eq!(demands.context_tokens, 120_000);
+    }
+
+    #[test]
+    fn bytes_are_a_floor() {
+        // Weave's divisor, chosen for the same reason and with the same known
+        // imprecision. It is not a substitute for reported usage -- §4 -- and
+        // the only thing available on a lineage's first turn.
+        assert_eq!(tokens_from_bytes(400_000), 100_000);
     }
 
     // --- remedies ----------------------------------------------------------

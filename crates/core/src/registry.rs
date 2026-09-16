@@ -213,16 +213,26 @@ impl Registry {
     /// Claude Code, which can't otherwise verify 1M support behind a gateway,
     /// sizes its context-window accounting correctly; `resolve` strips the
     /// suffix again before matching, so routing is unaffected either way.
-    /// The routed id is appended after them, when one is configured. It is the
-    /// only entry here that no provider serves, and it is last rather than
-    /// sorted in so the list still reads as "the models, and then the router".
+    /// The routed id is appended after them, when one is configured — **both
+    /// spellings of it**, bare and `[1m]`. They are the only entries here that
+    /// no provider serves, and they are last rather than sorted in so the list
+    /// still reads as "the models, and then the router".
     ///
-    /// Deliberately **without** a `[1m]` suffix, whatever the tier models
-    /// carry. Claude Code sizes its context accounting from the id alone, and
-    /// a routed request's real window is whatever the tier it lands on has —
-    /// which can change per turn. Under-claiming makes the client compact
-    /// earlier than it needs to; over-claiming makes it overrun a window the
-    /// model does not have, and only one of those is recoverable.
+    /// The suffix is not a second router with a different policy, and it could
+    /// not be: Claude Code strips it before dispatch, so both spellings arrive
+    /// as the same id and nothing downstream can tell them apart. What differs
+    /// is entirely client-side — the id is the only channel a gateway has into
+    /// Claude Code's context accounting, since it reads this endpoint for the
+    /// `id` and ignores any window we report beside it.
+    ///
+    /// So the two ids are two answers to *how much should the client hold back
+    /// for*, and the developer picks one. Bare under-claims for a session that
+    /// will outgrow t1 and makes it compact earlier than it needs to; `[1m]`
+    /// over-claims for a session that stays small. Neither is wrong, because
+    /// what makes `[1m]` safe to offer is not the id at all — it is the per-turn
+    /// window filter, which refuses to hand any session a model that cannot
+    /// hold it. Advertising both without that filter would be a promise we
+    /// could not keep.
     pub fn advertised_models(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .exact
@@ -236,7 +246,11 @@ impl Registry {
             })
             .collect();
         names.sort();
-        names.extend(self.routed.clone());
+        names.extend(
+            self.routed
+                .iter()
+                .flat_map(|routed| [routed.clone(), format!("{routed}[1m]")]),
+        );
         names
     }
 
@@ -346,7 +360,7 @@ impl Registry {
 /// Strip a trailing `[1m]` (any casing), the marker Claude Code appends to a
 /// model id to select its 1M-context variant. It is a client-side hint, not
 /// part of any provider's real model name.
-fn strip_1m_suffix(model: &str) -> &str {
+pub(crate) fn strip_1m_suffix(model: &str) -> &str {
     model
         .len()
         .checked_sub(4)
@@ -911,8 +925,8 @@ providers:
         let routing = registry(TWO_PROVIDERS).advertising(Some("tuneloop-auto".into()));
         let advertised = routing.advertised_models();
         assert_eq!(
-            advertised.last().map(String::as_str),
-            Some("tuneloop-auto"),
+            advertised.iter().rev().take(2).collect::<Vec<_>>(),
+            ["tuneloop-auto[1m]", "tuneloop-auto"],
             "last, so the list reads as the models and then the router: {advertised:?}"
         );
         assert!(
@@ -926,6 +940,25 @@ providers:
             !routing.configures_model("tuneloop-auto"),
             "advertising it must not make it a provider's model"
         );
+    }
+
+    /// §7: both spellings are served, and the suffix is a statement to the
+    /// client about its own accounting rather than anything the router acts on
+    /// -- Claude Code strips it before dispatch, so both arrive here identical.
+    /// Advertising only the bare id left a developer wanting the 1M behaviour
+    /// no id to select; advertising only the suffixed one would claim 1M for
+    /// sessions that never asked for it.
+    #[test]
+    fn both_spellings_of_the_routed_id_are_advertised() {
+        let routing = registry(TWO_PROVIDERS).advertising(Some("tuneloop-auto".into()));
+        let advertised = routing.advertised_models();
+        for id in ["tuneloop-auto", "tuneloop-auto[1m]"] {
+            assert!(advertised.contains(&id.to_string()), "{id}: {advertised:?}");
+            assert!(
+                routing.resolve(id, Wire::AnthropicMessages).is_err(),
+                "{id} is advertised and is still not a model"
+            );
+        }
     }
 
     #[test]

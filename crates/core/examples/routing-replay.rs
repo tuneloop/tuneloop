@@ -213,6 +213,14 @@ fn main() {
                     model: row.upstream_model.clone(),
                     task_type: None,
                     complexity: None,
+                    // Left unrecorded rather than approximated. A row carries
+                    // `cache_read` and `cache_creation` but not `input_tokens`,
+                    // so the sum the gateway writes cannot be reconstructed
+                    // here — and nothing in this harness scores sizes, so a
+                    // floor built from two thirds of the number would only be a
+                    // number that looks answered. Recording it would mean
+                    // adding the column to the extract first.
+                    context_tokens: None,
                 },
                 pin_ttl_ms(&anchors),
                 // `message_start`, the clock R0 moved observations to, so the

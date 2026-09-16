@@ -515,8 +515,8 @@ pub enum RouteReason {
     /// provider serves at all. Both are §8 rows and both hold; they differ in
     /// what an operator has to go and fix.
     TargetUnavailable,
-    /// Every option in the tier a rule named declines something this request
-    /// carries, so the request took `default_tier` instead.
+    /// Every option in the tier this request would otherwise have taken
+    /// declines something it carries, so it took `default_tier` instead.
     ///
     /// A third way for a tier to be unusable, alongside the two above, and the
     /// only one that is a fact about the *request* rather than about the
@@ -525,6 +525,14 @@ pub enum RouteReason {
     /// invisible — before this, a request the target could not serve was routed
     /// there anyway and came back a 400 that no column distinguished from a
     /// provider having a bad afternoon.
+    ///
+    /// **Both the tier a rule named and the tier a pin is in.** The first comes
+    /// from [`Routing::route_to`] and is a fresh decision; the second from
+    /// [`Routing::divert`] and is a continuation whose lineage outgrew what it
+    /// was running on — a conversation past the pinned model's window is the
+    /// case that produces it. The row reads the same because the fact is the
+    /// same, and `predicted_model` names the model moved off whenever there was
+    /// one.
     ///
     /// Takes `default_tier` rather than holding, because §8 makes that the
     /// *safe* tier rather than the cheap one, and a request we know the cheap
@@ -1156,12 +1164,19 @@ impl Routing {
     /// expressed as a return type: a client that named a model takes a branch
     /// that does nothing at all — no parse, no pin read, no decision.
     ///
-    /// The comparison is exact. A `[1m]` suffix is Claude Code's marker for a
-    /// model's context window and the registry strips it before matching; here
-    /// there is nothing to strip it *for*, since the routed id is not a model
-    /// and its window is whatever the tier's model has.
+    /// A `[1m]` suffix is stripped first, the same way [`crate::registry`] does
+    /// it and for the same reason written down there: Claude Code documents
+    /// stripping the marker itself, and a client that sends it anyway must land
+    /// where the bare id does. Defensive rather than required — without it a
+    /// literal `tuneloop-auto[1m]` misses here, falls through as a named model,
+    /// resolves against no provider, and 404s.
+    ///
+    /// **The suffix is not a tier restriction**, and could not be: both
+    /// spellings arrive identical, so the router never learns which one was
+    /// asked for. What makes the id's promise true is the per-turn window
+    /// filter, which runs on every routed request either way.
     pub fn routes(&self, requested: &str) -> bool {
-        requested == self.model_id
+        crate::registry::strip_1m_suffix(requested) == self.model_id
     }
 
     /// §5's branch table and §2's decision: what a routed request is served on,
@@ -1730,8 +1745,7 @@ impl Routing {
         })
     }
 
-    /// Move a decided route off a model that cannot be served, if its own tier
-    /// offers one that can.
+    /// Move a decided route off a model that cannot serve it, to one that can.
     ///
     /// The paths that reach here without having chosen — a pin, an expected-value
     /// hold, a classifier fall-through — never consult [`Routing::pick`], because
@@ -1751,8 +1765,30 @@ impl Routing {
     /// It stays a pure function of the memo for that reason: the gateway marks
     /// the failure first and then asks, rather than passing "and also avoid this
     /// one" as an argument that the decision-time path would have no meaning for.
+    ///
+    /// # Two kinds of "cannot serve", and two distances to move
+    ///
+    /// **Unservable** is a fact about the upstream — down, uncredentialed,
+    /// unresolvable — and a sibling in the same tier answers it, because the
+    /// tier is a statement about what a turn is worth and nothing about the
+    /// upstream changes that.
+    ///
+    /// **Incapable** is a fact about the request: [`Capabilities::plan`] finds
+    /// no remedy, which today means a schema the model will not emit or a
+    /// conversation its window cannot hold. Then the tier itself may have
+    /// nothing to offer, and this leaves it for `default_tier` — the same
+    /// escalation [`Routing::route_to`] already performs, arrived at from the
+    /// branches that hold rather than choose. Those are most of the traffic in
+    /// a tool loop, and before this a continuation whose pinned model stopped
+    /// fitting was sent anyway and discovered it as a 400.
+    ///
+    /// `default_tier` rather than the next rung because the ladder order is not
+    /// the window order: a tier above may hold another 200K model, and §8 makes
+    /// the default tier the *safe* one. [`Routing::default_route`] is the
+    /// terminus and does not recurse, so a turn nothing can serve is still sent.
     pub fn divert(&self, route: Route, models: &dyn Models, demands: &Demands) -> Route {
-        if self.is_servable(models, &route.model) {
+        let capable = models.capabilities(&route.model).plan(demands).is_some();
+        if capable && self.is_servable(models, &route.model) {
             return route;
         }
         let Some(tier) = self.tier(&route.tier) else {
@@ -1778,6 +1814,23 @@ impl Routing {
                     predicted: None,
                 };
                 fell_back(serving, model)
+            }
+            // Nothing in this tier serves the request at all -- and that is
+            // always about capability, never about health: `pick`'s last two
+            // passes drop the servability requirement, so a tier believed
+            // entirely down still answers with something. A whole tier in
+            // cooldown therefore comes out of this exactly as it did, and only
+            // a request the tier genuinely cannot hold leaves it.
+            None => {
+                let escalated = self.default_route(RouteReason::TierIncapable, models, demands);
+                if escalated.model == route.model {
+                    // The safe tier answered with the model we were already on,
+                    // which is the terminus: send it and let it fail upstream.
+                    // The reason still changes, because "we knew this would not
+                    // fit" is the fact worth having on the row.
+                    return escalated;
+                }
+                fell_back(escalated, route.model)
             }
             // Nothing better here, so serve what was decided and let it fail
             // upstream. A tier with one option is the common case and must come
@@ -2174,6 +2227,188 @@ rules:
         assert_eq!(route.model, "t1-first");
         assert_eq!(route.reason, RouteReason::Inherited);
         assert_eq!(route.predicted, None);
+    }
+
+    // --- context windows ---------------------------------------------------
+
+    /// A `Models` where the named model has a window and everything else is
+    /// unbounded — §5's polarity, at the routing layer.
+    fn holds(model: &'static str, tokens: u64) -> Declares {
+        Declares {
+            model,
+            capabilities: Capabilities {
+                max_input_tokens: Some(tokens),
+                ..Capabilities::default()
+            },
+        }
+    }
+
+    fn sized(tokens: u64) -> Demands {
+        Demands {
+            context_tokens: tokens,
+            ..Demands::default()
+        }
+    }
+
+    /// The decide path already escalates, and §6 says so: `pick` finds nothing
+    /// in the rule's tier and `route_to` goes to `default_tier`. Asserted here
+    /// so that the inherit path below is visibly the *same* answer rather than
+    /// a second mechanism that happens to agree.
+    #[test]
+    fn a_fresh_ask_too_large_for_its_tier_lands_on_the_default_one() {
+        let route = routing(TIERS).resolve(
+            asked(TaskType::Other, Incumbent::None),
+            &holds("bedrock-claude-haiku-4-5", 200_000),
+            &sized(400_000),
+        );
+        assert_eq!(route.tier, "t3");
+        assert_eq!(route.model, "bedrock-claude-opus-5");
+        assert_eq!(route.reason, RouteReason::TierIncapable);
+    }
+
+    /// **The new routing behaviour.** A continuation holds what the lineage is
+    /// running on and never consults `pick`, so before this a turn that grew
+    /// past its pinned model's window was sent anyway and came back a 400.
+    ///
+    /// The target is `default_tier` rather than the next rung, for the reason
+    /// §6 gives: the window ladder is not the price ladder — t2's option is
+    /// 200K too unless it is flagged — so a one-rung hop can land on another
+    /// model that does not fit. The safe tier is also the large-window one.
+    #[test]
+    fn a_continuation_whose_model_stopped_fitting_moves_up() {
+        let route = routing(TIERS).resolve(
+            Basis::Inherited(PinLookup::Found("bedrock-claude-haiku-4-5".to_string())),
+            &holds("bedrock-claude-haiku-4-5", 200_000),
+            &sized(400_000),
+        );
+        assert_eq!(route.tier, "t3");
+        assert_eq!(route.model, "bedrock-claude-opus-5");
+        assert_eq!(
+            route.reason,
+            RouteReason::TierIncapable,
+            "the same reason the decide path records, because it is the same \
+             fact about the request"
+        );
+        assert_eq!(
+            route.predicted.as_deref(),
+            Some("bedrock-claude-haiku-4-5"),
+            "§3.1: the move rebuilds a prompt cache, so it must not be silent \
+             in the data"
+        );
+    }
+
+    /// And the case that must not move, which is most of the traffic: a
+    /// continuation that still fits is untouched, and `[1m]` does not change
+    /// that (§7 — the suffix is not a tier restriction).
+    #[test]
+    fn a_continuation_that_still_fits_is_untouched() {
+        let route = routing(TIERS).resolve(
+            Basis::Inherited(PinLookup::Found("bedrock-claude-haiku-4-5".to_string())),
+            &holds("bedrock-claude-haiku-4-5", 200_000),
+            &sized(40_000),
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "bedrock-claude-haiku-4-5");
+        assert_eq!(route.reason, RouteReason::Inherited);
+        assert_eq!(route.predicted, None);
+    }
+
+    /// §9's first property: a lineage that crosses the boundary moves **once**
+    /// and stays moved. Oscillating at the boundary rebuilds the prompt cache
+    /// every turn — `router.config.yaml` records 39,233 tokens written against
+    /// a warm 38.8K read — which is the failure the references shipped.
+    ///
+    /// The loop is the lineage: each turn inherits what the last one routed to,
+    /// which is what the shadow's pin refresh does for real.
+    #[test]
+    fn a_lineage_that_crosses_the_boundary_moves_once_and_stays_moved() {
+        let routing = routing(TIERS);
+        let models = holds("bedrock-claude-haiku-4-5", 200_000);
+        let mut pinned = "bedrock-claude-haiku-4-5".to_string();
+        let mut moves = 0;
+
+        // The last turn is a compaction: the conversation genuinely shrinks
+        // back under the window, and the lineage must *not* drop back down.
+        // That is what makes this a ratchet rather than a per-turn comparison.
+        for tokens in [40_000, 150_000, 195_000, 260_000, 300_000, 40_000] {
+            let route = routing.resolve(
+                Basis::Inherited(PinLookup::Found(pinned.clone())),
+                &models,
+                &sized(tokens),
+            );
+            if route.model != pinned {
+                moves += 1;
+                pinned = route.model.clone();
+            }
+        }
+
+        assert_eq!(moves, 1, "one crossing, one move");
+        assert_eq!(
+            pinned, "bedrock-claude-opus-5",
+            "and a compaction does not undo it -- the pin holds the model, so \
+             the ratchet is one-way even though the size is not"
+        );
+    }
+
+    /// The terminus, for the window case. §6 records that a gateway-side 413
+    /// would be more useful than a raw upstream 400 and keeps it out of scope;
+    /// what must not happen is this recursing, since `default_route` is where
+    /// escalation stops.
+    #[test]
+    fn a_turn_too_large_for_the_default_tier_is_sent_anyway() {
+        let route = routing(TIERS).resolve(
+            Basis::Inherited(PinLookup::Found("bedrock-claude-opus-5".to_string())),
+            &holds("bedrock-claude-opus-5", 200_000),
+            &sized(400_000),
+        );
+        assert_eq!(route.tier, "t3");
+        assert_eq!(route.model, "bedrock-claude-opus-5");
+        assert_eq!(
+            route.reason,
+            RouteReason::TierIncapable,
+            "it is sent anyway, but the row says we knew it would not fit -- \
+             otherwise the 400 is indistinguishable from a bad afternoon"
+        );
+        assert_eq!(
+            route.predicted, None,
+            "nothing was stepped over: there was nowhere to move to"
+        );
+    }
+
+    /// §7: Claude Code strips the suffix before dispatch, so this is defensive
+    /// — it matters for a client that does not strip. Without it a literal
+    /// `tuneloop-auto[1m]` misses `routes`, falls through as a named model,
+    /// resolves against no provider, and 404s.
+    #[test]
+    fn the_1m_suffix_still_reaches_the_router() {
+        let routing = routing(TIERS);
+        for requested in ["tuneloop-auto", "tuneloop-auto[1m]", "tuneloop-auto[1M]"] {
+            assert!(routing.routes(requested), "{requested}");
+        }
+        for named in ["bedrock-claude-opus-5", "tuneloop-auto-x", "[1m]"] {
+            assert!(!routing.routes(named), "{named}");
+        }
+    }
+
+    /// §9's second property. The suffix is a client-side accounting hint and
+    /// the router never learns which spelling was asked for, so a turn that
+    /// fits has to route identically either way — which is the cheapest way to
+    /// stop `[1m]` quietly becoming a tier restriction it cannot be.
+    #[test]
+    fn a_turn_that_fits_routes_the_same_with_or_without_the_suffix() {
+        let routing = routing(TIERS);
+        let models = holds("bedrock-claude-haiku-4-5", 200_000);
+        let route = |requested: &str| {
+            assert!(routing.routes(requested));
+            routing.resolve(
+                asked(TaskType::Other, Incumbent::None),
+                &models,
+                &sized(40_000),
+            )
+        };
+        let bare = route("tuneloop-auto");
+        assert_eq!(bare.model, "bedrock-claude-haiku-4-5", "t1 is eligible");
+        assert_eq!(route("tuneloop-auto[1m]"), bare);
     }
 
     /// The reason column holds one value, and which one survives is a real
