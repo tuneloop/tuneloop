@@ -319,6 +319,7 @@ mod tests {
             billing: Billing::Metered,
             missing_credential_env: None,
             allow_client_credential: false,
+            strip_path_prefix: None,
             upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
             translate: None,
         }

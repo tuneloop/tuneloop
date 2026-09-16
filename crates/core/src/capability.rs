@@ -310,7 +310,9 @@ impl Capabilities {
         // theirs is `input_tokens > max_input_tokens`, which lets a request
         // through that fits only if the model says nothing back.
         if let Some(window) = self.max_input_tokens {
-            let needs = demands.context_tokens.saturating_add(demands.output_reserve());
+            let needs = demands
+                .context_tokens
+                .saturating_add(demands.output_reserve());
             if needs > window {
                 unmet.push(Unmet::ContextWindow { needs, window });
             }

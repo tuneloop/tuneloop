@@ -311,6 +311,20 @@ pub struct Provider {
     #[serde(default)]
     pub allow_client_credential: bool,
 
+    /// Removed from the client's inbound path before it is joined to
+    /// `base_url`, when present.
+    ///
+    /// The gateway's own routes are fixed to the shape the wire's usual client
+    /// speaks -- Codex always arrives on `/v1/responses`, because that is what
+    /// `wire_api = "responses"` sends regardless of which upstream answers it.
+    /// Most providers share that `/v1` convention, so the client's literal
+    /// path is also the upstream's. A provider that does not -- the ChatGPT
+    /// backend serves `/backend-api/codex/responses`, with no `/v1` -- needs
+    /// that segment stripped, or it is joined onto `base_url` as a path
+    /// component the upstream has never heard of and 404s.
+    #[serde(default)]
+    pub strip_path_prefix: Option<String>,
+
     /// Start without this provider's credential rather than refusing to boot.
     ///
     /// For a provider not everyone running this gateway has an account for --
@@ -441,6 +455,8 @@ pub struct ResolvedProvider {
     pub base_url: String,
     pub credential: Credential,
     pub allow_client_credential: bool,
+    /// See `Provider::strip_path_prefix`.
+    pub strip_path_prefix: Option<String>,
     /// Resolved: the provider's own list if it named one, else the wire's.
     pub price_list: String,
     pub billing: Billing,
@@ -510,6 +526,7 @@ impl Config {
                 base_url,
                 credential,
                 allow_client_credential: provider.allow_client_credential,
+                strip_path_prefix: provider.strip_path_prefix,
                 price_list: provider
                     .price_list
                     .unwrap_or_else(|| provider.wire.price_list().to_string()),
@@ -845,6 +862,58 @@ mod tests {
         registry
             .resolve(&route.model, Wire::AnthropicMessages)
             .unwrap_or_else(|e| panic!("{} does not resolve: {e}", route.model));
+    }
+
+    /// The two OpenAI providers stay apart: one bills us, one bills the caller.
+    ///
+    /// Three separate edits could quietly merge them again, and each one costs
+    /// money or breaks a path rather than failing to boot:
+    ///
+    /// - `allow_client_credential` on the platform provider would *override*
+    ///   the org key rather than back it up (`credential_plan` prefers the
+    ///   caller's whenever one arrived), and every Codex caller now sends a
+    ///   ChatGPT token the platform API rejects for scope.
+    /// - `strip_path_prefix` on the platform provider would build
+    ///   `api.openai.com/responses`, which does not exist. The `/v1` convention
+    ///   is exactly what distinguishes it from the ChatGPT backend.
+    /// - dropping an `upstream_id` would ask OpenAI for a model named
+    ///   `openai-platform-gpt-…`, a name only this gateway has ever used.
+    #[test]
+    fn the_shipped_config_keeps_the_two_openai_paths_apart() {
+        let registry = registry_for(&shipped());
+
+        let platform = registry
+            .resolve("openai-platform-gpt-6-astra", Wire::OpenaiResponses)
+            .expect("the platform id must resolve");
+        assert_eq!(platform.base_url, "https://api.openai.com");
+        assert!(
+            !platform.allow_client_credential,
+            "the platform provider must never see the caller's credential: \
+             forwarding wins over the org key rather than standing in for it"
+        );
+        assert_eq!(
+            platform.strip_path_prefix, None,
+            "the platform API serves `/v1/responses`; stripping would 404 it"
+        );
+        assert_eq!(
+            platform.upstream_model, "gpt-6-astra",
+            "the `openai-platform-` prefix is ours alone and must not reach OpenAI"
+        );
+
+        let subscription = registry
+            .resolve("gpt-6-astra", Wire::OpenaiResponses)
+            .expect("the bare id must resolve");
+        assert_eq!(
+            subscription.base_url,
+            "https://chatgpt.com/backend-api/codex"
+        );
+        assert!(subscription.allow_client_credential);
+        assert_eq!(
+            subscription.strip_path_prefix.as_deref(),
+            Some("/v1"),
+            "Codex sends `/v1/responses`; the ChatGPT backend serves `/responses`"
+        );
+        assert_eq!(subscription.upstream_model, "gpt-6-astra");
     }
 
     /// The routed id is advertised, and is not a model. Both halves matter: a
