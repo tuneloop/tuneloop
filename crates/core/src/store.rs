@@ -59,6 +59,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "013_complexity",
         include_str!("../../../migrations/013_complexity.sql"),
     ),
+    (
+        "014_decision_warmth",
+        include_str!("../../../migrations/014_decision_warmth.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

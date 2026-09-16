@@ -41,7 +41,7 @@ use std::sync::Arc;
 use tuneloop_core::cache::{self, CacheScope, PrefixTable};
 use tuneloop_core::pin::{pin_ttl_ms, Pin, PinKey, PinTable};
 use tuneloop_core::record::Usage;
-use tuneloop_core::routing::PinLookup;
+use tuneloop_core::routing::{PinLookup, Probe};
 use tuneloop_core::turn::{self, Turn};
 
 use crate::capture::Captured;
@@ -297,8 +297,34 @@ impl RoutingShadow {
                 _ => None,
             },
             turn_id: read.turn_id,
-            cache_warmth: warmth.map(|w| w.as_str().to_string()),
-            cache_prefix_tokens: warmth.filter(|w| w.is_warm()).map(|w| w.tokens()),
+            // What the **request path** probed, whenever it asked — the same
+            // rule as `pin_hit` below, for the same reason, and with a sharper
+            // edge. The two reads are not the same question on a routed turn:
+            // `arbitrate` asks what the *incumbent* still holds, and this one
+            // is scoped to `model_upstream`, the model the request was served
+            // on. When the router moved, that is the model it moved *to* —
+            // usually never probed before, so it reads cold, so every move is
+            // recorded as having been free. That is not a noisy measurement of
+            // the decision, it is a different measurement that happens to be
+            // shaped like it.
+            //
+            // For named traffic nothing asks on the path, this read is the
+            // counterfactual the shadow exists to produce, and it is honest.
+            cache_warmth: match &in_flight.warmth_probe {
+                Some(Probe::Known(probed)) => Some(probed.as_str().to_string()),
+                // §8's third state. `arbitrate` treats an unavailable table as
+                // warm so a blip never buys a rebuild, but no *prediction* was
+                // made — and this column is scored against `cache_read_tokens`,
+                // so recording one would enter the table's own outage into its
+                // error rate. Null, exactly as `pin_hit` is.
+                Some(Probe::Unavailable) => None,
+                None => warmth.map(|w| w.as_str().to_string()),
+            },
+            cache_prefix_tokens: match &in_flight.warmth_probe {
+                Some(Probe::Known(probed)) if probed.is_warm() => Some(probed.tokens()),
+                Some(_) => None,
+                None => warmth.filter(|w| w.is_warm()).map(|w| w.tokens()),
+            },
             // What the **request path** found, whenever it asked — and its
             // answer, not this one, is what the client was actually served on.
             //
@@ -354,10 +380,11 @@ fn carries_a_decision(captured: &Captured) -> bool {
 mod tests {
     use super::*;
     use crate::capture::InFlight;
-    use tuneloop_core::cache::LocalTable;
+    use tuneloop_core::cache::{LocalTable, Warmth};
     use tuneloop_core::config::Wire;
     use tuneloop_core::pin::LocalPins;
     use tuneloop_core::record::UsageSource;
+    use tuneloop_core::routing::Probe;
 
     /// A shadow over tables of its own, so no test can see another's entries.
     fn shadow() -> RoutingShadow {
@@ -488,6 +515,46 @@ mod tests {
 
         assert_eq!(got.cache_warmth.as_deref(), Some("warm"));
         assert_eq!(got.cache_prefix_tokens, Some(41_928));
+    }
+
+    /// A routed turn reports what `arbitrate` was told, not what the shadow
+    /// can find afterwards.
+    ///
+    /// The two answers differ on exactly the requests that matter. This body
+    /// has never been seen, so the shadow's own probe — scoped to the model it
+    /// was *served* on — says cold. The request path asked about the incumbent
+    /// it was moving away from and found 47,701 tokens live. Reporting cold
+    /// here would record "the move was free" for a move that was not.
+    #[tokio::test]
+    async fn a_routed_turn_reports_the_probe_the_decision_was_made_on() {
+        let mut flight = in_flight(&ask("now implement it"));
+        flight.warmth_probe = Some(Probe::Known(Warmth::Warm { tokens: 47_701 }));
+
+        let got = shadow()
+            .decide(&exchange(flight, 200, 500), &usage(0, 41_928))
+            .await;
+
+        assert_eq!(got.cache_warmth.as_deref(), Some("warm"));
+        assert_eq!(got.cache_prefix_tokens, Some(47_701));
+    }
+
+    /// §8's third state, kept out of the accuracy figure.
+    ///
+    /// `Probe::Unavailable` is a table that did not answer. `arbitrate` treats
+    /// it as warm so a blip never buys a rebuild, but no prediction was made,
+    /// and scoring one we did not make against `cache_read_tokens` would enter
+    /// the table's own outage into its error rate. Null, like `pin_hit`.
+    #[tokio::test]
+    async fn a_table_that_did_not_answer_records_no_prediction() {
+        let mut flight = in_flight(&ask("now implement it"));
+        flight.warmth_probe = Some(Probe::Unavailable);
+
+        let got = shadow()
+            .decide(&exchange(flight, 200, 500), &usage(0, 41_928))
+            .await;
+
+        assert_eq!(got.cache_warmth, None);
+        assert_eq!(got.cache_prefix_tokens, None);
     }
 
     /// The other half of the clock, and the half the inversion test cannot

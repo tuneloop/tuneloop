@@ -1128,6 +1128,13 @@ async fn route_auto(
     // `pin_hit` is the number the router is judged by, and a writer draining
     // behind the request can see a write the request path missed.
     in_flight.pin_read = Some(pin);
+    // The other half of §2's comparison, recorded for the same reason and in
+    // the same place. `Incumbent::None` never probed — there was nothing to
+    // hold against — so it leaves this unset, and the shadow's counterfactual
+    // is what the column reports.
+    if let Incumbent::Running { warmth, .. } = &incumbent {
+        in_flight.warmth_probe = Some(*warmth);
+    }
 
     let classification = match classified {
         Some(outcome) => {
@@ -3162,6 +3169,42 @@ providers:
              §2's comparison needs it whether or not there is a label"
         );
         assert_eq!(flight.classified, None);
+    }
+
+    /// The incumbent probe is recorded where it happened.
+    ///
+    /// `arbitrate` decides a downgrade on this value and nothing else, so a row
+    /// that does not carry it cannot say whether the decision was right. The
+    /// capture task cannot supply it after the fact: it probes the model the
+    /// request was *served* on, which after a move is the model we moved to,
+    /// and that answer is a different question wearing the same name.
+    ///
+    /// The body declares a breakpoint, so the probe has somewhere to look and
+    /// the empty table genuinely answers `Cold` — a request declaring no
+    /// caching would reach `Unmarked` without consulting the table at all, and
+    /// would pass this test without proving the probe ran.
+    #[tokio::test]
+    async fn the_probe_the_decision_was_made_on_is_recorded() {
+        let (_, session) = held_on_haiku().await;
+        let declares_a_breakpoint = r#"{"model":"tuneloop-auto",
+            "system":[{"type":"text","text":"You are Claude Code.",
+                       "cache_control":{"type":"ephemeral"}}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"add a retry"}]}]}"#;
+
+        let (_, pin, flight) = routed_with(None, declares_a_breakpoint, &session).await;
+
+        assert_eq!(
+            pin,
+            Some(PinLookup::Found("claude-haiku-4-5".to_string())),
+            "the rest of this test is about the incumbent, so there has to be one"
+        );
+        assert_eq!(
+            flight.warmth_probe,
+            Some(Probe::Known(cache::Warmth::Cold)),
+            "the deciding read has to reach the row from here; the writer's \
+             later probe asks about the model that answered, not the one the \
+             decision was weighed against"
+        );
     }
 
     #[test]

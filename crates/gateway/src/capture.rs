@@ -112,6 +112,24 @@ pub struct InFlight {
     /// Systematically generous, and in exactly the place the number is used to
     /// judge the router.
     pub pin_read: Option<tuneloop_core::routing::PinLookup>,
+    /// What the prefix table said about the **incumbent** when the request path
+    /// asked, and `None` when it never asked — named traffic and any turn that
+    /// takes no decision.
+    ///
+    /// The same argument as [`InFlight::pin_read`], for the other half of §2's
+    /// comparison. `cache_warmth` came from `shadow`, which probes from the
+    /// capture task — after the fact, and scoped to `model_upstream`, the model
+    /// the request was *served* on. On a routed turn those are different
+    /// questions: `arbitrate` asks what the model being moved *away from* still
+    /// holds, and the shadow answers for the one it moved *to*, which has
+    /// usually never been asked about before and reads cold almost by
+    /// construction. The column then reports "a move was free" for every move,
+    /// which is unfalsifiable rather than merely imprecise.
+    ///
+    /// So the deciding read is recorded here, where it happened. For named
+    /// traffic nothing asks on this path and the shadow's own probe is the
+    /// honest counterfactual, exactly as it is for the pin.
+    pub warmth_probe: Option<tuneloop_core::routing::Probe>,
     /// What the request-path classifier produced, when one ran.
     ///
     /// `None` is every request that never asked: named traffic, a continuation,
@@ -247,6 +265,7 @@ impl InFlight {
             predicted_model: None,
             failover_status: None,
             pin_read: None,
+            warmth_probe: None,
             classified: None,
             upstream_url: String::new(),
             stream: false,
