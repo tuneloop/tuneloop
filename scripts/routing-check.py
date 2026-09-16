@@ -117,6 +117,10 @@ RECEIVED = []
 # haiku on purpose -- the rule, and the downgrade that pays back -- so refusing
 # it from the start would measure the fallback instead of them.
 RATE_LIMITED = set()
+# Models whose 429 states when its window rolls, as epoch seconds. A refusal
+# that names one must outlive the configured cooldown; one that names nothing
+# -- every Bedrock 503 -- must land on it exactly as before.
+RESET_STATED = {}
 REFUSED = {}
 
 # Every classifier call the gateway made, as its mock saw it. A classification
@@ -192,6 +196,16 @@ class MockAnthropic(BaseHTTPRequestHandler):
             self.send_response(429)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(payload)))
+            # A subscription refusal names the epoch its binding window rolls.
+            # The gateway reads that instead of the configured sixty seconds --
+            # a five-hour window avoided a minute at a time is re-probed three
+            # hundred times to relearn what this one header already said.
+            reset = RESET_STATED.get(RECEIVED[-1][1])
+            if reset is not None:
+                self.send_header("anthropic-ratelimit-unified-5h-status", "rejected")
+                self.send_header("anthropic-ratelimit-unified-5h-reset", str(reset))
+                self.send_header(
+                    "anthropic-ratelimit-unified-representative-claim", "five_hour")
             self.end_headers()
             self.wfile.write(payload)
             return
@@ -509,10 +523,21 @@ def main():
         recovered = [("t1 fell over", monitor(), MESSAGES),
                      ("t1 avoided", monitor(), MESSAGES)]
         run(recovered)
-        # Now both options refuse, and the tier has nowhere left to go.
+        # Now both options refuse, and the tier has nowhere left to go. The
+        # sibling's refusal states its reset; haiku's above did not -- so one
+        # memo ends up holding two cooldowns that differ by two orders of
+        # magnitude, which is the whole of R10.
+        stated_reset = int(time.time()) + 5 * 3600
+        RESET_STATED["claude-haiku-4-5-20251001"] = stated_reset
         RATE_LIMITED.add("claude-haiku-4-5-20251001")
         exhausted = [("t1 exhausted", monitor(), MESSAGES)]
         run(exhausted)
+        # Read while the cooldowns are still live, since that is the only time
+        # the memo has anything to say.
+        with urllib.request.urlopen(
+                "http://127.0.0.1:{}/healthz".format(PORT), timeout=2) as resp:
+            memo = json.load(resp)
+        down = {e["model"]: e["until_ms"] for e in memo.get("models_down", [])}
         hops = [model for _, model in RECEIVED[cold:]]
         steps += recovered + exhausted
 
@@ -772,6 +797,30 @@ def main():
             "{} / {} / {}".format(row["t1 avoided"].get("route_reason"),
                                   row["t1 avoided"].get("failover_ms"),
                                   row["t1 avoided"].get("failover_status")))]
+
+        # R10. Both models are in the same memo, marked seconds apart, and the
+        # cooldowns differ by two orders of magnitude -- because one refusal
+        # said when it recovers and the other did not. A gateway that ignored
+        # the header would show both at ~60s, which is the failure this catches.
+        print("\n── R10: a refusal that states its reset is avoided until then ──")
+        for model, until in sorted(down.items()):
+            print("     {:<32} {:>6}s".format(model, (until - int(time.time() * 1000)) // 1000))
+        failures += [not check(
+            "the stated reset outlives the configured cooldown",
+            # Keyed on the *gateway* id, not the upstream name the mock
+            # refuses by: the memo is consulted by `is_servable` during a
+            # routing decision, which only ever speaks gateway ids.
+            "claude-haiku-4-5-backup" in down
+            and abs(down["claude-haiku-4-5-backup"] - stated_reset * 1000) < 5_000,
+            "{} vs stated {}".format(down.get("claude-haiku-4-5-backup"), stated_reset * 1000))]
+        # The other half, and the one that matters more: a refusal carrying no
+        # such header -- every Bedrock 503, which is the incident this whole
+        # feature was built for -- still lands on the configured sixty seconds.
+        haiku_cooldown = down.get("claude-haiku-4-5", 0) - int(time.time() * 1000)
+        failures += [not check(
+            "a refusal that stated nothing keeps the configured cooldown",
+            0 < haiku_cooldown <= 60_000,
+            "{}ms remaining".format(haiku_cooldown))]
         # R7's half, and the prerequisite for everything above it: a refused
         # routed request used to return early and leave nothing behind, so the
         # one failure class this feature targets was the one class with no rows.

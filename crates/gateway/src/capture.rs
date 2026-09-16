@@ -24,14 +24,15 @@ use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tuneloop_core::cache::PrefixTable;
 use tuneloop_core::config::Wire;
-use tuneloop_core::health::{worth_avoiding, Health, LocalHealth};
+use tuneloop_core::health::{cooldown_ms, worth_avoiding, Health, LocalHealth};
 use tuneloop_core::lineage::Lineage;
 use tuneloop_core::openai;
 use tuneloop_core::pin::PinTable;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::record::{
     anthropic_limits_from, harness_from_user_agent, new_id, redact_headers,
-    summarize_anthropic_sse, CaptureRecord, Shape, StreamSummary, Usage, UsageSource,
+    summarize_anthropic_sse, AnthropicLimits, CaptureRecord, Shape, StreamSummary, Usage,
+    UsageSource,
 };
 use tuneloop_core::spool::Spool;
 
@@ -536,6 +537,10 @@ async fn run(
         mark_health(
             record.route_model.as_deref(),
             record.status,
+            record
+                .anthropic_limits
+                .as_ref()
+                .and_then(AnthropicLimits::recovers_at_ms),
             &health,
             cooldown_ms,
         );
@@ -574,19 +579,28 @@ async fn run(
 fn mark_health(
     route_model: Option<&str>,
     status: u16,
+    recovers_at_ms: Option<u64>,
     health: &LocalHealth,
-    cooldown_ms: u64,
+    configured_ms: u64,
 ) -> bool {
     let Some(model) = route_model.filter(|_| worth_avoiding(status)) else {
         return false;
     };
+    // One `now` for both, so the cooldown that gets logged is the cooldown that
+    // gets stored even if the clock moves between the two lines.
+    let now = now_ms();
+    let cooldown_ms = cooldown_ms(recovers_at_ms, now, configured_ms);
     tracing::info!(
         %model,
         status,
         cooldown_ms,
+        // Whether the upstream told us when it recovers, or we fell back to the
+        // configured guess. The difference is the whole of why a cooldown here
+        // might be hours rather than the minute an operator configured.
+        stated_by_upstream = recovers_at_ms.is_some(),
         "marking a tier option down; later requests will route around it"
     );
-    health.mark_down(model, now_ms(), cooldown_ms);
+    health.mark_down(model, now, cooldown_ms);
     true
 }
 
@@ -1053,7 +1067,13 @@ mod tests {
     #[test]
     fn a_routed_failure_a_sibling_could_answer_marks_the_model_down() {
         let health = LocalHealth::new();
-        assert!(mark_health(Some("claude-opus-5"), 429, &health, 60_000));
+        assert!(mark_health(
+            Some("claude-opus-5"),
+            429,
+            None,
+            &health,
+            60_000
+        ));
         assert!(health.is_down("claude-opus-5", now_ms()));
     }
 
@@ -1064,7 +1084,13 @@ mod tests {
         // would hide. §3.6.
         let health = LocalHealth::new();
         for status in [200, 400, 403, 500] {
-            assert!(!mark_health(Some("claude-opus-5"), status, &health, 60_000));
+            assert!(!mark_health(
+                Some("claude-opus-5"),
+                status,
+                None,
+                &health,
+                60_000
+            ));
         }
         assert!(!health.is_down("claude-opus-5", now_ms()));
     }
@@ -1076,8 +1102,44 @@ mod tests {
     #[test]
     fn a_named_request_failing_marks_nothing() {
         let health = LocalHealth::new();
-        assert!(!mark_health(None, 429, &health, 60_000));
+        assert!(!mark_health(None, 429, None, &health, 60_000));
         assert!(health.down(now_ms()).is_empty());
+    }
+
+    /// A subscription window is hours out, and the sixty-second configured
+    /// value would re-probe it hundreds of times to relearn what this refusal
+    /// already said. The reset it named wins.
+    #[test]
+    fn a_refusal_that_named_its_reset_is_avoided_until_then() {
+        let health = LocalHealth::new();
+        let five_hours = now_ms() + 5 * 60 * 60 * 1_000;
+        assert!(mark_health(
+            Some("claude-opus-5"),
+            429,
+            Some(five_hours),
+            &health,
+            60_000
+        ));
+
+        // Well past the configured cooldown, and still avoided.
+        assert!(health.is_down("claude-opus-5", now_ms() + 60 * 60 * 1_000));
+        assert!(!health.is_down("claude-opus-5", five_hours + 1));
+    }
+
+    /// Bedrock's 503s carry no such header, and are the failure this whole
+    /// feature was built for. They must land exactly where they did before.
+    #[test]
+    fn a_refusal_that_named_nothing_keeps_the_configured_cooldown() {
+        let health = LocalHealth::new();
+        assert!(mark_health(
+            Some("claude-opus-5"),
+            503,
+            None,
+            &health,
+            60_000
+        ));
+        assert!(health.is_down("claude-opus-5", now_ms() + 59_000));
+        assert!(!health.is_down("claude-opus-5", now_ms() + 61_000));
     }
 
     #[test]

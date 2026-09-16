@@ -14,7 +14,7 @@ use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable};
 use tuneloop_core::capability::{Capabilities, Demands};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
-use tuneloop_core::health::{worth_avoiding, Health, LocalHealth};
+use tuneloop_core::health::{cooldown_ms, worth_avoiding, Health, LocalHealth};
 use tuneloop_core::pin::{PinKey, PinTable};
 use tuneloop_core::routing::{
     Basis, Classification, Incumbent, ModelFacts, Models, PinLookup, Probe, Route, RouteReason,
@@ -30,7 +30,7 @@ use crate::error::{bad_request, forbidden, not_found, not_implemented, upstream_
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use tuneloop_core::config::{Billing, Credential, Transport};
-use tuneloop_core::record::redact_headers;
+use tuneloop_core::record::{anthropic_limits_from, redact_headers, AnthropicLimits};
 use tuneloop_core::translate::{self, Encoder};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
@@ -101,10 +101,24 @@ pub fn router(state: AppState) -> Router {
 /// will see it rather than left in a log line someone has to go looking for.
 async fn healthz(State(state): State<AppState>) -> Response {
     let dropped = state.capture.as_ref().map(|c| c.dropped()).unwrap_or(0);
+    // Which tier options are currently being routed around, and until when.
+    //
+    // Not part of `status`: an option in cooldown is this gateway working, not
+    // failing. But it is the first thing to look at when traffic has moved off
+    // the model someone expected, and since a cooldown can now be hours long --
+    // a subscription window states its own reset -- "wait a minute and try
+    // again" stopped being a reliable way to find out.
+    let down: Vec<_> = state
+        .health
+        .down(now_ms())
+        .into_iter()
+        .map(|(model, until_ms)| serde_json::json!({ "model": model, "until_ms": until_ms }))
+        .collect();
     axum::Json(serde_json::json!({
         "status": if dropped == 0 { "ok" } else { "degraded" },
         "capture": if state.capture.is_some() { "on" } else { "off" },
         "traces_dropped": dropped,
+        "models_down": down,
     }))
     .into_response()
 }
@@ -885,12 +899,24 @@ async fn proxy(
     // notion of "down": `divert` asks `is_servable`, which asks the memo, so the
     // model that just refused is already excluded by the time it is consulted.
     let refused_model = refused.captured.in_flight.gateway_model();
-    state
-        .health
-        .mark_down(&refused_model, now_ms(), routing.health_cooldown_ms);
+    // The refusal's own headers, when it had any: a subscription 429 names the
+    // epoch its binding window rolls, and avoiding the model for sixty seconds
+    // would re-probe an exhausted five-hour window three hundred times. An R7
+    // refusal generated here carries no upstream headers, reads as `None`, and
+    // lands on the configured value — as does every Bedrock 503.
+    let now = now_ms();
+    let cooldown = cooldown_ms(
+        anthropic_limits_from(&refused.captured.response_headers)
+            .as_ref()
+            .and_then(AnthropicLimits::recovers_at_ms),
+        now,
+        routing.health_cooldown_ms,
+    );
+    state.health.mark_down(&refused_model, now, cooldown);
     tracing::info!(
         model = %refused_model,
         status = refused.status,
+        cooldown_ms = cooldown,
         "a tier option refused; looking for a sibling in its own tier"
     );
 

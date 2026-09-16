@@ -328,6 +328,54 @@ pub enum AnthropicLimits {
     },
 }
 
+impl AnthropicLimits {
+    /// When the upstream said this credential starts serving again, in epoch
+    /// milliseconds — or `None` if it said nothing this gateway understands.
+    ///
+    /// Read only after a refusal, by the health memo, to length a cooldown that
+    /// would otherwise be a flat configured guess. On a 200 these windows are
+    /// still populated and still describe a future roll, so calling this on a
+    /// successful response would mark a healthy model down.
+    ///
+    /// **The subscription shape answers and the API-key shape does not**, which
+    /// is a measurement rather than an omission. `anthropic-ratelimit-tokens-reset`
+    /// is a continuously refilling bucket that lands within the same second as
+    /// the request — the case `DEFAULT_HEALTH_COOLDOWN_MS` already handles
+    /// correctly, and the one its rationale was written about. The `-unified-`
+    /// windows are the opposite: a 5-hour or 7-day epoch that a sixty-second
+    /// cooldown re-probes hundreds of times. Declining the API-key shape also
+    /// keeps an RFC-3339 parser, and the dependency it needs, out of a crate
+    /// that has no other use for one.
+    ///
+    /// `binding_window` is trusted rather than second-guessed against the two
+    /// `*_status` fields: it is the upstream naming which window is about to
+    /// bite, and reading two statuses to re-derive it would be inventing a rule
+    /// for a disagreement we have never seen. A value we do not recognise
+    /// yields `None` and so falls back to the configured cooldown — absent is
+    /// permissive here, same as everywhere else in this codebase.
+    pub fn recovers_at_ms(&self) -> Option<u64> {
+        let Self::Subscription {
+            binding_window,
+            five_hour_reset,
+            seven_day_reset,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        // `five_hour` is observed, from the live capture in the tests below.
+        // `seven_day` is inferred from the symmetry of every other field in
+        // this variant, and has not been seen: if it is spelled otherwise
+        // upstream, this returns `None` and behaves exactly as it did before.
+        match binding_window.as_deref()? {
+            "five_hour" => *five_hour_reset,
+            "seven_day" => *seven_day_reset,
+            _ => None,
+        }
+        .map(|seconds| seconds.saturating_mul(1_000))
+    }
+}
+
 /// Read Anthropic's rate-limit headers, whichever shape arrived.
 ///
 /// The two are disjoint: a subscription returns `-unified-` headers and no
@@ -1080,5 +1128,50 @@ mod tests {
         assert!(
             anthropic_limits_from(&headers_of(&[("content-type", "application/json")])).is_none()
         );
+    }
+
+    /// The reset epochs are seconds; everything that compares against
+    /// `observed_at_ms` speaks milliseconds, and the boundary is here.
+    fn windows(claim: &str) -> Option<AnthropicLimits> {
+        anthropic_limits_from(&headers_of(&[
+            ("anthropic-ratelimit-unified-5h-status", "rejected"),
+            ("anthropic-ratelimit-unified-5h-reset", "1788802200"),
+            ("anthropic-ratelimit-unified-7d-reset", "1789300000"),
+            ("anthropic-ratelimit-unified-representative-claim", claim),
+        ]))
+    }
+
+    #[test]
+    fn a_refusal_states_when_the_binding_window_resets() {
+        assert_eq!(
+            windows("five_hour").unwrap().recovers_at_ms(),
+            Some(1_788_802_200_000)
+        );
+    }
+
+    #[test]
+    fn the_seven_day_window_is_read_when_it_is_the_one_binding() {
+        assert_eq!(
+            windows("seven_day").unwrap().recovers_at_ms(),
+            Some(1_789_300_000_000)
+        );
+    }
+
+    #[test]
+    fn a_binding_window_we_do_not_recognise_states_nothing() {
+        // Rather than guessing which reset it meant. Saying nothing lands on
+        // the configured cooldown, which is what this did before.
+        assert_eq!(windows("biennial").unwrap().recovers_at_ms(), None);
+        assert_eq!(windows("").unwrap().recovers_at_ms(), None);
+    }
+
+    #[test]
+    fn an_api_key_refusal_states_no_recovery_time() {
+        let key = anthropic_limits_from(&headers_of(&[
+            ("anthropic-ratelimit-tokens-limit", "12000000"),
+            ("anthropic-ratelimit-tokens-reset", "2026-09-16T12:00:00Z"),
+        ]))
+        .unwrap();
+        assert_eq!(key.recovers_at_ms(), None);
     }
 }

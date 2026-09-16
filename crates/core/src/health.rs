@@ -24,6 +24,7 @@
 //! implementation would be a background task refreshing this snapshot rather
 //! than an `await` in front of a developer's first token.
 
+use crate::constants::MAX_HEALTH_COOLDOWN_MS;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -78,6 +79,33 @@ pub fn worth_avoiding(status: u16) -> bool {
         // would have answered.
         | 502
     )
+}
+
+/// How long to avoid a model, given whatever its refusal said about recovery.
+///
+/// `recovers_at_ms` is [`crate::record::AnthropicLimits::recovers_at_ms`] —
+/// present only when the upstream named a window and an epoch we understood.
+///
+/// The configured value becomes a **floor rather than an answer**, which is the
+/// whole change. It stays exactly right for the failure this feature was built
+/// for — auto-routing.md §13's Bedrock 503s carry no such header, so they land
+/// on `None` and behave as they always have — and stops being a guess for the
+/// one case that can state its own recovery time.
+///
+/// Both bounds are one-sided on purpose. A stated reset may only ever *lengthen*
+/// the cooldown: a header claiming recovery in ten seconds would otherwise
+/// shorten an operator's deliberate number on the say-so of the party that just
+/// refused us. And it may lengthen it only as far as [`MAX_HEALTH_COOLDOWN_MS`].
+///
+/// The `max` is applied last so that a configured cooldown above the cap is
+/// honoured. Writing this as a single `clamp` would panic in that case, which
+/// is what `a_configured_cooldown_above_the_cap_is_still_honoured` holds still.
+pub fn cooldown_ms(recovers_at_ms: Option<u64>, now_ms: u64, configured_ms: u64) -> u64 {
+    // Saturating, because a reset in the past — clock skew, or a header read
+    // later than it was written — must read as "states nothing", never wrap
+    // into a cooldown of forever.
+    let stated = recovers_at_ms.map_or(0, |at| at.saturating_sub(now_ms));
+    configured_ms.max(stated.min(MAX_HEALTH_COOLDOWN_MS))
 }
 
 /// A [`Health`] that answers "everything is fine".
@@ -250,5 +278,50 @@ mod tests {
         let health = AlwaysUp;
         health.mark_down("claude-opus-5", 0, MINUTE);
         assert!(!health.is_down("claude-opus-5", 0));
+    }
+
+    const HOUR: u64 = 60 * MINUTE;
+
+    #[test]
+    fn a_stated_reset_lengthens_the_cooldown_past_the_configured_floor() {
+        // The case the flat sixty seconds gets wrong: a subscription window
+        // five hours out, re-probed three hundred times to relearn it.
+        assert_eq!(cooldown_ms(Some(5 * HOUR), 0, MINUTE), 5 * HOUR);
+    }
+
+    #[test]
+    fn a_reset_sooner_than_the_floor_does_not_shorten_it() {
+        // The operator's number is a floor, not a suggestion.
+        assert_eq!(cooldown_ms(Some(10_000), 0, MINUTE), MINUTE);
+    }
+
+    #[test]
+    fn a_reset_a_week_out_is_capped_at_a_day() {
+        assert_eq!(
+            cooldown_ms(Some(7 * 24 * HOUR), 0, MINUTE),
+            MAX_HEALTH_COOLDOWN_MS
+        );
+    }
+
+    #[test]
+    fn a_reset_already_past_falls_back_to_the_floor() {
+        // Clock skew, or a header read later than it was written. Neither may
+        // underflow into a cooldown of forever.
+        assert_eq!(cooldown_ms(Some(1_000), 5_000, MINUTE), MINUTE);
+    }
+
+    #[test]
+    fn a_refusal_that_stated_nothing_uses_the_configured_cooldown() {
+        // Bedrock's 503s, which is every failure this feature was built for.
+        assert_eq!(cooldown_ms(None, 0, MINUTE), MINUTE);
+    }
+
+    #[test]
+    fn a_configured_cooldown_above_the_cap_is_still_honoured() {
+        // The cap guards against a misread header, not against an operator who
+        // meant it. Clamping the two in the other order would panic here.
+        let week = 7 * 24 * HOUR;
+        assert_eq!(cooldown_ms(Some(5 * HOUR), 0, week), week);
+        assert_eq!(cooldown_ms(None, 0, week), week);
     }
 }
