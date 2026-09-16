@@ -643,6 +643,7 @@ DECISION PROCEDURE — apply to every turn, in order:
    - something broken BEFORE this task started, made to work again →
      coding:debug. Diagnosing a reported problem is coding:debug even while
      every turn is a question — the deliverable is the thing working again.
+   - analyzing data from production / elsewhere -> typically coding:debug
    - judgment on written code or a diff → coding:review (judgment on an
      approach not yet built is coding:plan)
    - tests or a verification pass as the ask in itself → coding:testing
@@ -662,8 +663,7 @@ Task boundaries:
   not testing or debug.
 - A skill/slash-command invocation (/…) is a real request — classify by what
   the expanded skill asks for.
-- Machinery with NO work in flight — a lone greeting, pasted output between
-  tasks, a session-continuation summary opening a session — is 'other'. The
+- Harness machinery with NO work in flight is 'other'. The
   same content while a task is in flight belongs to that task (step 1).
 
 - task_type: the USER'S GOAL, not the agent's activity (an implement task
@@ -671,9 +671,8 @@ Task boundaries:
   Values: {values}
 
 Rules:
-1. CAUSAL: classify each turn using only information from that turn and earlier turns. Do not let later turns influence earlier classifications.
-2. "yes", "ok", "continue", "looks good" are continuations, not new work: classify them as the work they continue.
-3. For a subagent entry, classify based on the task it was given."#
+1. "yes", "ok", "continue", "looks good" are continuations, not new work: classify them as the work they continue.
+2. For a subagent entry, classify based on the task it was given."#
     )
 }
 
