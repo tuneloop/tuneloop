@@ -1604,6 +1604,23 @@ impl Refusal {
     }
 }
 
+/// The client's inbound path, with the provider's configured prefix removed
+/// if it is there.
+///
+/// Only the same-wire relay branch of `outbound_for` calls this: translation
+/// and Bedrock already build their own upstream path from the model rather
+/// than reusing the client's, so they have no `/v1` to strip in the first
+/// place. See `Provider::strip_path_prefix` for why a plain relay can need
+/// this at all.
+fn strip_configured_prefix(resolved: &Resolved, path_and_query: &str) -> String {
+    match &resolved.strip_path_prefix {
+        Some(prefix) if path_and_query.starts_with(prefix.as_str()) => {
+            path_and_query[prefix.len()..].to_string()
+        }
+        _ => path_and_query.to_string(),
+    }
+}
+
 /// Everything between a resolved model and a request on the wire: the body
 /// rewrite, the URI, the credential plan, the headers, and Bedrock's signature.
 ///
@@ -1769,15 +1786,14 @@ fn outbound_for(
         // `upstream_id` otherwise resolves, records, and never reaches the
         // wire. Unchanged is the overwhelmingly common answer and keeps the
         // byte relay intact.
+        let upstream_path = strip_configured_prefix(resolved, path_and_query);
         match peek::rewrite_model(
             client_body,
             &resolved.upstream_model,
             DEFAULT_PEEK_LIMIT_BYTES,
         ) {
-            peek::Rewrite::Unchanged => (path_and_query.to_string(), client_body.clone(), false),
-            peek::Rewrite::Rewritten(rewritten) => {
-                (path_and_query.to_string(), Bytes::from(rewritten), false)
-            }
+            peek::Rewrite::Unchanged => (upstream_path, client_body.clone(), false),
+            peek::Rewrite::Rewritten(rewritten) => (upstream_path, Bytes::from(rewritten), false),
         }
     };
 
@@ -2636,9 +2652,45 @@ mod tests {
             billing: Billing::Metered,
             missing_credential_env: None,
             allow_client_credential,
+            strip_path_prefix: None,
             upstream_model: "claude-opus-5".to_string(),
             translate: None,
         }
+    }
+
+    #[test]
+    fn strip_configured_prefix_removes_a_leading_v1_when_configured() {
+        let resolved = Resolved {
+            strip_path_prefix: Some("/v1".to_string()),
+            ..provider(false, Credential::None)
+        };
+        assert_eq!(
+            strip_configured_prefix(&resolved, "/v1/responses"),
+            "/responses"
+        );
+    }
+
+    #[test]
+    fn strip_configured_prefix_leaves_a_path_without_the_prefix_unchanged() {
+        let resolved = Resolved {
+            strip_path_prefix: Some("/v1".to_string()),
+            ..provider(false, Credential::None)
+        };
+        // A path that never had the configured prefix -- stripping it should
+        // never invent bytes that were not there.
+        assert_eq!(
+            strip_configured_prefix(&resolved, "/responses"),
+            "/responses"
+        );
+    }
+
+    #[test]
+    fn strip_configured_prefix_is_a_no_op_when_the_provider_configures_none() {
+        let resolved = provider(false, Credential::None);
+        assert_eq!(
+            strip_configured_prefix(&resolved, "/v1/responses"),
+            "/v1/responses"
+        );
     }
 
     fn with_authorization() -> HeaderMap {
@@ -3174,6 +3226,7 @@ providers:
             billing: Billing::Metered,
             missing_credential_env: None,
             allow_client_credential: false,
+            strip_path_prefix: None,
             upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
             translate: None,
         };

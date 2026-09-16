@@ -133,14 +133,40 @@ model_provider = "tuneloop"
 [model_providers.tuneloop]
 name = "tuneloop"
 base_url = "https://gateway-int.tuneloop.io/v1"
-env_key = "TUNELOOP_API_KEY"
+env_http_headers = { "x-tuneloop-key" = "TUNELOOP_API_KEY" }
 wire_api = "responses"
+stream_idle_timeout_ms = 7200000
+requires_openai_auth = true
 ```
 
-Pick any model from the [models](#complete-list-of-supported-models) list below with:
+### Subscription users
+
+If you have a ChatGPT subscription: you can use the bare OpenAI model ids
+below, and they bill your subscription (same pattern as `claude-*` above).
+
 ```bash
 codex -m gpt-6-astra
 ```
+
+When Codex asks for authentication, choose "Sign in with ChatGPT" and authenticate
+with your paid plan. The gateway forwards your credential to OpenAI, so your
+subscription is what is billed.
+
+### Non-subscription users
+
+If you don't have a ChatGPT subscription: use the `openai-platform-*` model ids
+below instead. They bill the org's OpenAI account. When Codex prompts for
+authentication, you can enter any dummy value (e.g., `dummy`) as an API key and
+press enter — the gateway holds its own platform API key and will ignore what
+you provide.
+
+```bash
+codex -m openai-platform-gpt-6-astra
+```
+
+The authentication prompt appears because `requires_openai_auth = true` tells
+Codex to ask about credentials, even though this path doesn't strictly need it.
+Entering a dummy value is harmless: the gateway will use its own key instead.
 
 ---
 
@@ -294,9 +320,11 @@ Any other `claude-*` id reaches Anthropic too — the four above are what the
 `claude-*` is a routing pattern rather than a model, so asking for it literally
 is refused.
 
-### OpenAI — our API key, use sparingly
+### OpenAI — your own subscription
 
-These bill to our OpenAI account.
+If you have a ChatGPT subscription: the gateway forwards your credential to
+OpenAI and you keep your billing relationship. It holds no OpenAI key of its
+own for this path, so without a subscription these come back as a 403.
 
 - `gpt-6-astra`
 - `gpt-5.6-sol`
@@ -306,7 +334,20 @@ These bill to our OpenAI account.
 - `gpt-5.2`
 
 Legacy ids such as `gpt-5.3-codex` still route via `codex -m` even though they
-are not advertised.
+are not advertised. Any other `gpt-*` id reaches OpenAI too — the six above are
+what the Codex picker offers, but a newer id routes the day OpenAI ships it.
+
+### OpenAI — platform API (org account)
+
+If you don't have a ChatGPT subscription: use these ids instead, and they bill
+the org's OpenAI account.
+
+- `openai-platform-gpt-6-astra`
+- `openai-platform-gpt-5.6-sol`
+- `openai-platform-gpt-5.6-terra`
+- `openai-platform-gpt-5.6-luna`
+- `openai-platform-gpt-5.5`
+- `openai-platform-gpt-5.2`
 
 ### Claude via Bedrock — our API key, and we have credits
 

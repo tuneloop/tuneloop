@@ -62,6 +62,8 @@ pub struct Resolved {
     /// Whether this provider accepts the caller's own credential in place of
     /// ours. See `ResolvedProvider::allow_client_credential`.
     pub allow_client_credential: bool,
+    /// See `ResolvedProvider::strip_path_prefix`.
+    pub strip_path_prefix: Option<String>,
     /// The model name to send upstream. Equal to the requested name unless a
     /// mapping renamed it — which is how `claude-opus-5` becomes a Bedrock
     /// inference-profile id.
@@ -351,6 +353,7 @@ impl Registry {
             billing: provider.billing,
             missing_credential_env: provider.missing_credential_env.clone(),
             allow_client_credential: provider.allow_client_credential,
+            strip_path_prefix: provider.strip_path_prefix.clone(),
             upstream_model,
             translate,
         }

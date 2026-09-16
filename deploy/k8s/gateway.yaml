@@ -303,10 +303,50 @@ data:
             upstream_id: us.anthropic.claude-fable-5-1
             context_1m: true
             supports_native_structured_output: false
-      - id: openai
+      # The platform API, on the org's own key. No `allow_client_credential` and no
+      # `strip_path_prefix` on purpose, and both omissions are load-bearing:
+      #
+      # Forwarding would *win* over the org key rather than stand in for it --
+      # `credential_plan` prefers the caller's credential whenever one arrived --
+      # and every Codex caller now sends a ChatGPT token, which this endpoint
+      # rejects for scope. The whole point of this provider is that it bills us, so
+      # it must never see the caller's.
+      #
+      # And the platform API does use the `/v1` convention the client already
+      # speaks, so the inbound path is the upstream path unchanged. Stripping is for
+      # the ChatGPT backend below, which does not.
+      - id: openai-platform
         wire: openai_responses
         base_url: https://api.openai.com
         api_key_env: OPENAI_API_KEY
+        models:
+          # Codex has no gateway model discovery: `model` comes from
+          # ~/.codex/config.toml or `codex -m`, so these names are what you type
+          # there rather than what a picker offers. Listed to match what the Codex
+          # picker actually shows, in its order.
+          #
+          # Prefixed here because the bare ids belong to the ChatGPT-backend
+          # provider below, and a gateway id can only be claimed once. The prefix is
+          # ours alone -- `upstream_id` puts OpenAI's own name back on the wire,
+          # without which the upstream is asked for a model called
+          # `openai-platform-gpt-6-astra`.
+          - id: openai-platform-gpt-6-astra
+            upstream_id: gpt-6-astra
+          - id: openai-platform-gpt-5.6-sol
+            upstream_id: gpt-5.6-sol
+          - id: openai-platform-gpt-5.6-terra
+            upstream_id: gpt-5.6-terra
+          - id: openai-platform-gpt-5.6-luna
+            upstream_id: gpt-5.6-luna
+          - id: openai-platform-gpt-5.5
+            upstream_id: gpt-5.5
+          - id: openai-platform-gpt-5.2
+            upstream_id: gpt-5.2
+      - id: openai
+        wire: openai_responses
+        allow_client_credential: true
+        strip_path_prefix: /v1
+        base_url: https://chatgpt.com/backend-api/codex
         models:
           # Codex has no gateway model discovery: `model` comes from
           # ~/.codex/config.toml or `codex -m`, so these names are what you type
