@@ -506,6 +506,18 @@ fn pieces_anthropic(body: &Value) -> Vec<Piece> {
             }
         }
     }
+    // Plan mode's handoff, which the `user` arm above has just skipped as a
+    // tool result -- correctly, since that is what it is on the wire. It is
+    // appended rather than matched in the loop because only the *trailing*
+    // approval is an ask: every turn after the handoff still carries this
+    // message in its history, and reading it wherever it appears would
+    // classify the rest of the session on the plan instead of on what was
+    // typed. [`crate::turn::trailing_approved_plan`] answers that same
+    // question for routing, so the boundary cannot be one thing here and
+    // another there.
+    if let Some(plan) = crate::turn::trailing_approved_plan(body) {
+        pieces.push(Piece::Ask(strip_reminders(&plan)));
+    }
     pieces
 }
 
@@ -1144,6 +1156,64 @@ mod tests {
             ]
         });
         assert_eq!(ask(&anthropic_of(&body).unwrap()), "fix the flaky test");
+    }
+
+    /// Plan mode's handoff, shaped as Claude Code writes it: the harness
+    /// answering its own `ExitPlanMode` call, with no user message anywhere.
+    fn plan_approval(id: &str, plan: &str) -> Vec<Value> {
+        vec![
+            json!({ "role": "assistant", "content": [
+                { "type": "tool_use", "id": id, "name": "ExitPlanMode", "input": {} }] }),
+            json!({ "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": id, "content": format!(
+                    "User has approved your plan. You can now start coding.\n\n## Approved Plan:\n{plan}"
+                ) }] }),
+        ]
+    }
+
+    #[test]
+    fn an_approved_plan_is_the_ask_it_starts() {
+        // The turn where a session stops planning and starts implementing.
+        // `has_tool_result` skipped it -- correctly for every other tool
+        // result -- so even once `turn.rs` called this a turn start the
+        // classifier was handed an empty ask and the approved plan, sitting
+        // right there, never reached it.
+        let mut messages = vec![user("give me a plan")];
+        messages.extend(plan_approval(
+            "p1",
+            "# Add predicted_complexity\n\nPort the enum.",
+        ));
+        let body = json!({ "messages": messages });
+        let context = anthropic_of(&body).unwrap();
+        let got = ask(&context);
+        assert!(got.contains("Add predicted_complexity"), "got: {got}");
+        assert!(got.contains("Port the enum"), "got: {got}");
+    }
+
+    #[test]
+    fn an_approved_plan_further_back_is_not_the_ask() {
+        // Every later turn of the session still carries the approval in its
+        // history. Reading it as an ask wherever it appears would classify the
+        // rest of the session on the plan rather than on what was just typed.
+        let mut messages = vec![user("give me a plan")];
+        messages.extend(plan_approval("p1", "# Add predicted_complexity"));
+        messages.push(json!({ "role": "assistant", "content": [
+            { "type": "text", "text": "Done." }] }));
+        messages.push(user("now revert it"));
+        let body = json!({ "messages": messages });
+        assert_eq!(ask(&anthropic_of(&body).unwrap()), "now revert it");
+    }
+
+    #[test]
+    fn an_ordinary_tool_result_is_still_not_an_ask() {
+        let body = json!({ "messages": [
+            user("fix the build"),
+            { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "t1", "name": "Bash", "input": {} }] },
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "t1", "content": "error[E0425]" }] },
+        ]});
+        assert_eq!(ask(&anthropic_of(&body).unwrap()), "fix the build");
     }
 
     /// A `role: "system"` message carrying an `@`-mention expansion, shaped as
