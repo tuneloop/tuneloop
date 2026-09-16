@@ -17,10 +17,11 @@
 //!
 //! What does *not* transfer is that processor's `extractTurns`, which walks a
 //! session store's event log. Here the whole conversation is in the request
-//! body we are already holding, which also makes the prompt's first rule —
-//! *"CAUSAL: classify each turn using only information from that turn and
-//! earlier turns"* — free rather than something to be careful about: a request
-//! body cannot contain a turn that has not happened.
+//! body we are already holding, which is also why this prompt carries no
+//! equivalent of that processor's causality rule: both the inline path and the
+//! offline worker classify from a single request body, and a request body
+//! cannot contain a turn that has not happened. The constraint is structural
+//! rather than something the prompt has to ask for.
 
 use serde_json::{json, Value};
 
@@ -1496,12 +1497,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_prompt_keeps_the_causal_rule() {
-        // The one rule that makes an offline prompt safe to run inline.
-        assert!(system_prompt().contains("CAUSAL"));
-    }
-
     /// A context of plain asks and nothing else.
     fn asked(repo: Option<&str>, texts: &[&str]) -> TurnContext {
         TurnContext {
@@ -1605,7 +1600,7 @@ mod tests {
         let system = system_prompt();
         assert!(system.contains("classify the TASK, not the message"));
         assert!(system.contains("a question inside an implementation is"));
-        assert!(system.contains("Machinery with NO work in flight"));
+        assert!(system.contains("machinery with NO work in flight"));
         // The fields we do not ask for must not be described.
         assert!(!system.contains("predicted_complexity"));
         assert!(!system.contains("steering"));
