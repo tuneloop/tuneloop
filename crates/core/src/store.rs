@@ -63,6 +63,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "014_decision_warmth",
         include_str!("../../../migrations/014_decision_warmth.sql"),
     ),
+    (
+        "015_prefix_tokens_per_key",
+        include_str!("../../../migrations/015_prefix_tokens_per_key.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

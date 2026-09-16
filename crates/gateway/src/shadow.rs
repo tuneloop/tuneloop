@@ -454,27 +454,42 @@ mod tests {
         exchange(in_flight(body), 200, 500)
     }
 
-    /// The same conversation, continuing: a `tool_result` coming back. Same
-    /// anchors as [`ask`], so it probes the prefix the opening left behind.
-    fn tool_result() -> String {
-        r#"{"model":"claude-opus-5",
-            "system":[{"type":"text","text":"billing"},
-                      {"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],
-            "messages":[{"role":"user","content":[{"type":"text","text":"go"}]},
-                        {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"bash","input":{}}]},
-                        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#
-            .to_string()
-    }
-
-    /// A trimmed Claude Code body: the breakpoint on the second system block,
-    /// and an ask that is not a tool result.
-    fn ask(text: &str) -> String {
+    /// The fixed part of every body here: a system prompt with the breakpoint
+    /// Claude Code never moves.
+    fn turn(messages: &str) -> String {
         format!(
             r#"{{"model":"claude-opus-5",
                 "system":[{{"type":"text","text":"billing"}},
                           {{"type":"text","text":"You are Claude Code.","cache_control":{{"type":"ephemeral"}}}}],
-                "messages":[{{"role":"user","content":[{{"type":"text","text":"{text}"}}]}}]}}"#
+                "messages":[{messages}]}}"#
         )
+    }
+
+    /// A trimmed Claude Code body: the fixed system breakpoint, and the sliding
+    /// one on the last message — which is where Claude Code always puts it, and
+    /// the only place a token count is stored.
+    fn ask(text: &str) -> String {
+        turn(&format!(
+            r#"{{"role":"user","content":[{{"type":"text","text":"{text}","cache_control":{{"type":"ephemeral"}}}}]}}"#
+        ))
+    }
+
+    /// The same conversation, continuing: a `tool_result` coming back, with the
+    /// sliding breakpoint moved to it.
+    ///
+    /// The prefix through `ask(text)` is still in here — unmarked now, which is
+    /// exactly the re-spelling the walk has to see through — so this turn
+    /// probes and finds what that one left behind.
+    fn tool_result_after(text: &str) -> String {
+        turn(&format!(
+            r#"{{"role":"user","content":[{{"type":"text","text":"{text}"}}]}},
+               {{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"bash","input":{{}}}}]}},
+               {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok","cache_control":{{"type":"ephemeral"}}}}]}}"#
+        ))
+    }
+
+    fn tool_result() -> String {
+        tool_result_after("go")
     }
 
     #[tokio::test]
@@ -504,10 +519,13 @@ mod tests {
         let shadow = shadow();
 
         // Answered 500ms in, so the entry is dated from there.
-        let first = served(&ask("first"));
+        let first = served(&ask("go"));
         shadow.decide(&first, &usage(0, 41_928)).await;
 
-        let mut second = in_flight(&ask("second"));
+        // The conversation *continues* — it does not start over. The tip moved
+        // to the tool result, so reading warm means the walk reached back to
+        // the breakpoint the opening left.
+        let mut second = in_flight(&tool_result());
         second.received_at_ms = first.in_flight.received_at_ms + 1_000;
         let got = shadow
             .decide(&exchange(second, 200, 500), &usage(41_928, 200))
@@ -578,15 +596,11 @@ mod tests {
             .decide(&exchange(slow, 200, 4 * MINUTE), &usage(0, 41_928))
             .await;
 
-        let mut next = in_flight(&ask("now run it"));
+        let mut next = in_flight(&tool_result_after("rewrite the migration"));
         next.received_at_ms = start + 6 * MINUTE;
-        let ex = exchange(next, 200, 500);
-        eprintln!(
-            "DBG start={start} observed_first={} probe_at={}",
-            start + 4 * MINUTE,
-            ex.in_flight.received_at_ms
-        );
-        let got = shadow.decide(&ex, &usage(41_928, 200)).await;
+        let got = shadow
+            .decide(&exchange(next, 200, 500), &usage(41_928, 200))
+            .await;
 
         assert_eq!(
             got.cache_warmth.as_deref(),

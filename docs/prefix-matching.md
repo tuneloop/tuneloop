@@ -194,11 +194,16 @@ unrelated number.
 positions per **content block**, with runs collapsed. For the shapes Claude
 Code sends these are not equivalent:
 
-| shape | positions | segments today |
-|---|---|---|
-| user `[{text}]` | 1 | 1 |
-| results `[{tool_result} × N]` | 1 (run) | 1 |
-| assistant `[{text},{tool_use},{tool_use}]` | 2 | **1** |
+| shape | positions | segments today | seen in corpus |
+|---|---|---|---|
+| user `[{text}]` | 1 | 1 | 9× |
+| results `[{tool_result} × N]` | 1 (run) | 1 | yes |
+| assistant `[{thinking},{tool_use}]` | 2 | **1** | 23× |
+| assistant `[{text},{tool_use},{tool_use}]` | 2 | **1** | never |
+
+*(Corpus column added after §9's pass. The row this section was written around
+does not occur; the mismatch is real anyway, and `[{thinking},{tool_use}]` is
+its most common form by a wide margin.)*
 
 Segments undercount positions, so a 20-segment walk reaches further back than
 the provider's 20-position window and would report a match at a position
@@ -216,6 +221,10 @@ boundary is the end of the message. Where the breakpoint is not on the final
 block, the digest covers bytes the provider's entry does not. Per-block
 segmentation removes the discrepancy by construction.
 
+This section originally called that case "benign only if the final block".
+§9's pass says otherwise: **4 of 21** message breakpoints in the corpus sit on
+a non-final block. It is not a corner.
+
 ### 4.6 `hash_into` already skips `cache_control`, and must keep doing so
 
 ```rust
@@ -230,6 +239,43 @@ if the marker were hashed, a message shedding its `cache_control` would change
 every cumulative digest after it and nothing would match across turns. It is
 already content-only; the plan does not touch it, and a test should say why it
 must not be touched.
+
+> **Correction from §9's pass: necessary, but not sufficient.**
+>
+> Skipping the key is not enough, because Claude Code does not merely add and
+> remove `cache_control` — it changes the **shape of the content** around it.
+> A message the sliding breakpoint sits on goes out as a one-element array:
+>
+> ```json
+> {"role":"user","content":[{"text":"…","cache_control":{"type":"ephemeral"}}]}
+> ```
+>
+> often with **no `type` key at all**. The same message, once the breakpoint has
+> moved past it, goes out as a bare string:
+>
+> ```json
+> {"role":"user","content":"…"}
+> ```
+>
+> Skipping `cache_control` leaves `[{"text":"…"}]` against `"…"` — different
+> bytes, different digest, for a message that did not change. Every cumulative
+> digest after it moves, and the walkback misses on exactly the turns it exists
+> to serve.
+>
+> Anthropic canonicalises these, and their own numbers prove it: turn `40003`
+> reported `cache_read` **43,109**, to the token the `cache_write` **43,109**
+> that turn `40001` had left at that very breakpoint — across a re-spelling of
+> the marked message. Modelling the walkback in Python went from 7 hit / 2 miss
+> to **9 hit / 0 miss** once canonicalisation was applied.
+>
+> So §5 must fold all three spellings — bare string, `{"type":"text","text"}`,
+> and untyped `{"text"}` — onto identical bytes before hashing. Without it P3
+> reports cold on every user-ask turn, which is every turn a developer takes.
+>
+> **A consequence to hash for.** Per-block hashing drops the message wrapper,
+> and with it `role` — so `user:"a", assistant:"b"` and `assistant:"a",
+> user:"b"` collide, which is a false warm. The role must be hashed before each
+> message's first block.
 
 ### 4.7 One `MGET`, because this runs in front of a first token
 
@@ -366,3 +412,44 @@ One captured body from prod settles all of it:
 
 A blob fetch and a `jq` pass answer all three. Nothing in §5 should be written
 before then.
+
+### 9.1 Results of that pass
+
+Done against **11 captured bodies** from session `b56338bf` — opus and sonnet,
+2 to 18 messages, up to 152KB. It changed four things in this document and
+found one the document had not imagined.
+
+| § | what it said | what the corpus says |
+|---|---|---|
+| 2.2 | 4 breakpoints: 2 fixed + 2 sliding | **3–4**: 2 fixed + **1–2** sliding, and the TTL is **`1h`**, not the 5m default |
+| 4.5 | `[{text},{tool_use},{tool_use}]` | never occurs; real shapes are `[{thinking},{tool_use}]` ×23 and `[{text}×4]` ×9 |
+| 4.5 | non-final-block breakpoints are a corner | **4 of 21** message breakpoints sit on a non-final block |
+| 4.6 | skipping `cache_control` is what makes matching work | **insufficient** — the content shape changes too; see the correction in §4.6 |
+
+The fourth is the one that mattered: without canonicalising the three spellings
+of a text block, the walkback misses on every user-ask turn. It is not visible
+from the API docs, only from the bodies.
+
+### 9.2 What the built implementation measures
+
+P1's exit criterion held as a genuine before/after check. Baseline anchors were
+recorded before any edit (`07bc22cf1438ce02`, `49beccd8d8adbfe2` on opus;
+`75a64aeb89ae4322` on sonnet; median probe 2). After the change, tools- and
+system-only bodies reproduce **byte-identical** digests at the surviving
+anchors, with `STORE 0` confirming §4.4.
+
+P4's re-measurement, over the same 11 bodies:
+
+- probe width **median 20, max 38** — matching §4.7's "roughly 20–40" estimate
+  and an independent Python model of the walk;
+- store count **1** per request, as §4.2 requires;
+- turn N finds what turn N-1 stored **9 times out of 9**, at candidate rank 1
+  to 4.
+
+That last line is the one to keep. The old read path also answered warm nearly
+every turn — the fixed system digests are identical turn after turn — so the
+change is not warm-where-it-was-cold. It is a *correct size* where the old one
+reported the whole request's cached total. See migration 015.
+
+`cargo run -p tuneloop-core --example prefix-anchors -- <bodies>` reproduces
+all of it.

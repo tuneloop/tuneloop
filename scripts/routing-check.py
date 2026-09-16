@@ -134,6 +134,15 @@ CLASSIFIER_CALLS = []
 # is that the label is what moved the request.
 PLAN_MARKER = "PLANNING-PHASE"
 
+# `classify.rs` renders one chunk per turn and ends the prompt with "Classify
+# the LAST turn only", so a marker left behind by turn 3 is still in the prompt
+# turn 7 sends. Reading the whole prompt would make this mock answer `plan`
+# forever once a plan ask has gone past -- which is what it did, until the
+# fixtures below started appending turns the way a real session does. Split on
+# the last turn's `[User]:` line so the mock obeys the instruction the prompt
+# carries.
+TURN_TEXT = "[User]: "
+
 # The other half of the classifier's answer, fixed rather than keyed off the
 # ask: no rule here matches on complexity, so this exists to make the response
 # well-formed and to give the column something to assert on.
@@ -162,7 +171,8 @@ class MockBedrockClassifier(BaseHTTPRequestHandler):
             prompt = ""
         CLASSIFIER_CALLS.append((self.path, prompt))
 
-        label = "coding:plan" if PLAN_MARKER in prompt else "coding:explore"
+        last_turn = prompt.rsplit(TURN_TEXT, 1)[-1]
+        label = "coding:plan" if PLAN_MARKER in last_turn else "coding:explore"
         payload = json.dumps({
             "content": [
                 {"type": "tool_use", "name": "classify_turn",
@@ -288,8 +298,43 @@ def turn(model, messages, stream=True):
     return body
 
 
+# One growing session, because that is the only shape in which warmth means
+# anything. Claude Code slides its breakpoint onto the newest block and lets
+# the previous one shed its marker; the provider still holds an entry at that
+# older position, and walking back from the new tip is what finds it.
+#
+# Built as a fresh one-message body per turn instead -- which this used to do --
+# every turn's tip is a position nothing has ever written, and every warmth
+# assertion below reads cold by construction rather than by fault.
+CONVERSATION = []
+
+
+def marked(block):
+    return dict(block, cache_control={"type": "ephemeral"})
+
+
+def _shed(messages):
+    """The breakpoint has moved on, so the blocks it used to sit on go out
+    without it -- exactly as Claude Code sends them."""
+    out = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            content = [{k: v for k, v in b.items() if k != "cache_control"}
+                       for b in content]
+        out.append(dict(message, content=content))
+    return out
+
+
+def _advance(new_messages):
+    global CONVERSATION
+    CONVERSATION = _shed(CONVERSATION) + new_messages
+    return list(CONVERSATION)
+
+
 def ask(text):
-    return [{"role": "user", "content": [{"type": "text", "text": text}]}]
+    return _advance(
+        [{"role": "user", "content": [marked({"type": "text", "text": text})]}])
 
 
 def monitor():
@@ -307,13 +352,13 @@ def monitor():
 
 
 def tool_result():
-    return [
-        {"role": "user", "content": [{"type": "text", "text": "go"}]},
+    """The tool loop the ask before it set off, continuing the same session."""
+    return _advance([
         {"role": "assistant", "content": [
             {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]},
         {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
-    ]
+            marked({"type": "tool_result", "tool_use_id": "t1", "content": "ok"})]},
+    ])
 
 
 # The horizon and the output figure are the shipped seeds, restated rather than
