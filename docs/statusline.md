@@ -8,6 +8,8 @@ statusline is the closest prior art and answers a narrower question than this on
 implementation departed from the design below. The design text is left as it
 was written, so the reasoning can still be read against the result. It depends
 on auto-routing's R0–R5, which are done, and on nothing in tier-fallback.
+**S4 — `predicted_complexity` joined the line** once auto-routing R6 gave the
+pin a second label; see the note at the end of §5.
 
 ## 1. What this is
 
@@ -15,7 +17,7 @@ A Claude Code statusline that names the model auto-routing chose, the task type
 it was classified as, and the tier that pair sits in:
 
 ```
-◆ auto → bedrock-claude-opus-5 · t3 · coding:plan
+◆ auto → bedrock-claude-opus-5 · t3 · coding:plan/substantial
 ```
 
 with the tier coloured by rank, so relative spend is legible without reading it.
@@ -325,6 +327,7 @@ differently too.
 {
   "model": "bedrock-claude-opus-5",
   "task_type": "coding:plan",
+  "predicted_complexity": "substantial",
   "tier": { "id": "t3", "rank": 2, "of": 3 },
   "state": "pinned"
 }
@@ -356,8 +359,8 @@ Each rung is a shorter true statement, and the bottom rung is still not blank:
 
 | Condition | Line |
 |---|---|
-| Pin read | `◆ auto → bedrock-claude-opus-5 · t3 · coding:plan` |
-| Model in no tier | `◆ auto → gpt-6-astra · coding:plan` |
+| Pin read | `◆ auto → bedrock-claude-opus-5 · t3 · coding:plan/substantial` |
+| Model in no tier | `◆ auto → gpt-6-astra · coding:plan/substantial` |
 | No classifier label yet | `◆ auto → claude-haiku-4-5 · t1` |
 | `no_decision` (§3.4) | `◆ auto · no decision held` |
 | `unavailable`, or curl failed | `◆ auto · ?` |
@@ -381,6 +384,14 @@ depends on tier-fallback and the two can be built in either order.
   `x-tuneloop-task-type` at the `build_response` seam, plus §7's agreement
   check. Emitted on every response, named traffic included: the header answers
   "what served", which is a question named traffic has an answer to.
+- **S4 — `predicted_complexity` on the line.** *Done.* auto-routing R6 gave the
+  classifier a second field and the pin a second label (`pin.rs`'s `v2:`
+  encoding); the endpoint already returned it (§4.2). The script joins it to
+  the task type with `/` rather than another `·` — `coding:plan/substantial` —
+  because the two come from one classifier call (`classify.rs`'s `Labels`) and
+  are either both present or both absent, never one without the other. No new
+  response header: S3 shipped before R6, and widening it is a smaller, separate
+  change than this one.
 
 ### What the implementation did differently, and why
 
@@ -463,7 +474,8 @@ No migration, no new crate, no change to `core`. `tier_of` and `rank`
 - **`route_reason` on the line.** §8's taxonomy would explain *why* this model —
   `inherited`, `rule_matched`, `pin_missed`, `default_tier`. It is genuinely the
   most interesting field and it is not in the pin, which stores only `{model,
-  task_type}`. Adding it means widening what the capture task writes, which is a
-  change to `pin.rs`'s encoding and its `task_type`-contains-a-colon discipline
-  (`pin.rs:168-173`). Worth doing, and worth doing deliberately rather than as a
+  task_type, complexity}` (§5's S4). Adding it means widening what the capture
+  task writes, which is a change to `pin.rs`'s encoding and its
+  `task_type`-contains-a-colon discipline (`pin.rs:168-173`). Worth doing, and
+  worth doing deliberately rather than as a
   rider on a display feature.

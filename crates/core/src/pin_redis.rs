@@ -147,6 +147,7 @@ mod redis_backed {
         Pin {
             model: model.to_string(),
             task_type: Some("coding:plan".to_string()),
+            complexity: Some("routine".to_string()),
         }
     }
 

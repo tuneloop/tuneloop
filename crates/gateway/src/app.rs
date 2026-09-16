@@ -235,6 +235,7 @@ async fn route(
     axum::Json(serde_json::json!({
         "model": pin.model,
         "task_type": pin.task_type,
+        "predicted_complexity": pin.complexity,
         // `null` rather than absent: a model in no tier is the honest answer
         // (`tier_of` says so), and the renderer must show a line with no tier
         // rather than invent a rank for it.
@@ -250,6 +251,7 @@ fn route_state(state: &str) -> Response {
     axum::Json(serde_json::json!({
         "model": serde_json::Value::Null,
         "task_type": serde_json::Value::Null,
+        "predicted_complexity": serde_json::Value::Null,
         "tier": serde_json::Value::Null,
         "state": state,
     }))
@@ -1099,8 +1101,11 @@ async fn route_auto(
             // the deadline, which is the number that says whether the deadline
             // is anywhere near right.
             timings.classified(outcome.took);
-            let classification = match outcome.task_type {
-                Some(task_type) => Classification::Labelled(task_type),
+            // Both fields or neither: `labels_of` reads one tool call and
+            // refuses a half-answer, so `zip` is matching the shape the
+            // classifier already guarantees rather than tolerating a new case.
+            let classification = match outcome.task_type.zip(outcome.complexity) {
+                Some((task, complexity)) => Classification::Labelled { task, complexity },
                 None => {
                     tracing::warn!(
                         status = outcome.status,
@@ -2626,6 +2631,7 @@ providers:
             &tuneloop_core::pin::Pin {
                 model: "claude-haiku-4-5".to_string(),
                 task_type: None,
+                complexity: None,
             },
             5 * 60 * 1000,
             flight.received_at_ms,
@@ -3078,6 +3084,7 @@ providers:
             &tuneloop_core::pin::Pin {
                 model: "claude-opus-5".to_string(),
                 task_type: Some("coding:plan".to_string()),
+                complexity: Some("substantial".to_string()),
             },
             5 * 60 * 1000,
             flight.received_at_ms,
@@ -3089,6 +3096,7 @@ providers:
         let (_, body) = get_route(app, "session_id=sess-b").await;
         assert_eq!(body["model"], "claude-opus-5");
         assert_eq!(body["task_type"], "coding:plan");
+        assert_eq!(body["predicted_complexity"], "substantial");
     }
 
     /// A miss is not a failure: the pin expiring *means* the next request
@@ -3159,6 +3167,7 @@ providers:
                 &tuneloop_core::pin::Pin {
                     model: "gpt-6-astra".to_string(),
                     task_type: Some("coding:implement".to_string()),
+                    complexity: Some("routine".to_string()),
                 },
                 5 * 60 * 1000,
                 flight.received_at_ms,

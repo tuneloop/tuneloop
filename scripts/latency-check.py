@@ -114,7 +114,11 @@ class SlowBedrockClassifier(BaseHTTPRequestHandler):
         payload = json.dumps({
             "content": [
                 {"type": "tool_use", "name": "classify_turn",
-                 "input": {"task_type": "coding:plan"}},
+                 # Both fields: the tool schema marks them required, so a mock
+                 # answering with `task_type` alone is a `parse` failure rather
+                 # than a label.
+                 "input": {"task_type": "coding:plan",
+                           "predicted_complexity": "substantial"}},
             ],
             "usage": {"input_tokens": 1200, "output_tokens": 9},
         }).encode()
@@ -511,8 +515,11 @@ providers:
                 routed.get("upstream_ttft_ms"), UPSTREAM_STALL_MS))]
 
         failures += [not check(
-            "the label reached the row",
-            routed.get("task_type") == "coding:plan", str(routed.get("task_type")))]
+            "the label reached the row, both halves of it",
+            routed.get("task_type") == "coding:plan"
+            and routed.get("predicted_complexity") == "substantial",
+            "{} / {}".format(routed.get("task_type"),
+                             routed.get("predicted_complexity")))]
         failures += [not check(
             "and the row says the classifier succeeded, so the queue skips it",
             routed.get("classifier_status") == "ok", str(routed.get("classifier_status")))]
@@ -562,8 +569,11 @@ providers:
             slow.get("classifier_status") == "timeout",
             str(slow.get("classifier_status")))]
         failures += [not check(
-            "no label was invented for it",
-            slow.get("task_type") is None, str(slow.get("task_type")))]
+            "no label was invented for it, in either field",
+            slow.get("task_type") is None
+            and slow.get("predicted_complexity") is None,
+            "{} / {}".format(slow.get("task_type"),
+                             slow.get("predicted_complexity")))]
         # The deadline is the promise. Waiting past it would mean the timeout is
         # not doing what it claims, which is the whole point of this case.
         slow_ms = slow.get("classifier_ms")

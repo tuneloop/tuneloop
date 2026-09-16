@@ -55,6 +55,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "012_failover",
         include_str!("../../../migrations/012_failover.sql"),
     ),
+    (
+        "013_complexity",
+        include_str!("../../../migrations/013_complexity.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -262,6 +266,7 @@ impl Store {
         all.push(&record.route_reason);
         all.push(&record.predicted_model);
         all.push(&record.task_type);
+        all.push(&record.predicted_complexity);
         all.push(&record.classifier_status);
         all.push(&record.classifier_error);
         all.push(&record.classifier_model);
@@ -396,7 +401,7 @@ insert into requests (
     -- worker: its claim predicate is `classifier_status is null`. The worker
     -- then fills these same columns by `update`, so one row is never written
     -- twice and one query covers both producers.
-    task_type, classifier_status, classifier_error, classifier_model,
+    task_type, predicted_complexity, classifier_status, classifier_error, classifier_model,
     classifier_input_tokens, classifier_output_tokens, classifier_cost_usd,
     failover_ms, failover_status
 ) values (
@@ -415,9 +420,9 @@ insert into requests (
     $45, $46, $47, $48,
     $49, $50, $51,
     $52, $53, $54,
-    $55, $56, $57, $58, $59,
-    $60, $61, $62,
-    $63, $64
+    $55, $56, $57, $58, $59, $60,
+    $61, $62, $63,
+    $64, $65
 )
 on conflict (id) do nothing
 ";

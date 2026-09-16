@@ -1,11 +1,14 @@
 //! What kind of work a turn is asking for.
 //!
-//! One field, `task_type`, from one call. PLAN.md §4's argument for taking
-//! `predicted_complexity` and `steering` in the same call still stands and this
-//! deliberately does not take them yet: §3's algorithm is defined on
-//! `task_type` alone, and the prompt in `classify-turns.ts` has been
-//! benchmarked on that field by itself. Adding the other two is a schema change
-//! and a re-benchmark, not a code change here.
+//! Two fields, `task_type` and `predicted_complexity`, from one call — PLAN.md
+//! §4's "classify all three fields, route on one", one field short. `steering`
+//! is still not taken: unlike complexity it would reach *into* §3's algorithm
+//! rather than widening the config, because a turn that corrects the agent is an
+//! escalation signal and escalation is `arbitrate`'s business, not a rule's.
+//!
+//! Complexity widens what [`crate::routing::Match`] can express and changes
+//! nothing about how a tier is chosen once a rule has named one. §3's algorithm
+//! is still defined on `task_type` alone.
 //!
 //! **The prompt is ported nearly verbatim** from `tuneloop-enterprise`'s
 //! `processors/classify-turns.ts`, and the enum is ported exactly. That is not
@@ -76,6 +79,56 @@ impl TaskType {
     pub fn parse(text: &str) -> Option<TaskType> {
         TaskType::ALL.into_iter().find(|t| t.as_str() == text)
     }
+}
+
+/// `COMPLEXITIES` from `classify-turns.ts`, in its order. Ported exactly.
+///
+/// How big the task a turn advances looked *when it was asked*, with no
+/// hindsight — which is what makes it a routing input at all. A field that could
+/// only be filled in once the work was done would be a fact about history, the
+/// same objection [`crate::classify`]'s module doc raises against classifying
+/// after the response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Complexity {
+    Trivial,
+    Routine,
+    Substantial,
+    OpenEnded,
+}
+
+impl Complexity {
+    pub const ALL: [Complexity; 4] = [
+        Complexity::Trivial,
+        Complexity::Routine,
+        Complexity::Substantial,
+        Complexity::OpenEnded,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Complexity::Trivial => "trivial",
+            Complexity::Routine => "routine",
+            Complexity::Substantial => "substantial",
+            Complexity::OpenEnded => "open-ended",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Complexity> {
+        Complexity::ALL.into_iter().find(|c| c.as_str() == text)
+    }
+}
+
+/// What one call answers: both fields, or neither.
+///
+/// Read together rather than by two extractors, so a response cannot be half
+/// read. The two fields come from one tool call and describe one turn; a
+/// `task_type` recorded beside a `predicted_complexity` that failed to parse
+/// would be a row whose two halves came from different readings of the same
+/// answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Labels {
+    pub task_type: TaskType,
+    pub complexity: Complexity,
 }
 
 /// One turn: what was asked, and what the agent did about it.
@@ -604,17 +657,25 @@ fn truncate(text: &str, max: usize) -> String {
 /// which is the class 30% of our classified asks fall into: agent-to-agent
 /// reports and continuation summaries that read as exploration.
 ///
-/// Three removals, each because the field is not asked for: the
-/// `predicted_complexity`, `steering` and `confidence` bullets, the
-/// steering-only rule 2, and the clause in step 1 carrying complexity forward
-/// alongside type. Rule 3 keeps our wording rather than the processor's —
-/// "classify based on the task it was given" describes the prompt a subagent
-/// actually receives here, since subagents share the main turn shape rather
-/// than getting `buildSubagentPrompt`.
+/// What is left out, and only what is not asked for: the `steering` and
+/// `confidence` bullets, and the processor's rule 2, which is about steering
+/// alone. R6 restored the `predicted_complexity` bullet and the clause in step 1
+/// carrying complexity forward with type, so the two removals above are now the
+/// only difference in the policy itself.
+///
+/// Rule 3 keeps our wording rather than the processor's — "classify based on the
+/// task it was given" describes the prompt a subagent actually receives here,
+/// since subagents share the main turn shape rather than getting
+/// `buildSubagentPrompt`.
 pub fn system_prompt() -> String {
     let values = TaskType::ALL
         .iter()
         .map(|t| t.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let complexities = Complexity::ALL
+        .iter()
+        .map(|c| c.as_str())
         .collect::<Vec<_>>()
         .join(", ");
     format!(
@@ -631,9 +692,9 @@ DECISION PROCEDURE — apply to every turn, in order:
    — follow-up questions ("wdym?", "didn't understand, explain"),
    refinements ("also handle the empty case"), corrections ("no — use the
    other field"), pasted terminal/tool output, progress steps ("now do step
-   3") — it keeps the in-flight task's type. Decide this BEFORE reading the
-   turn's surface form: a question inside an implementation is
-   coding:implement, not coding:explore.
+   3") — it keeps the in-flight task's type AND complexity. Decide this
+   BEFORE reading the turn's surface form: a question inside an
+   implementation is coding:implement, not coding:explore.
 2. Only when the turn starts something new, classify by the DELIVERABLE the
    user wants:
    - an answer about how things currently work → coding:explore
@@ -670,6 +731,17 @@ Task boundaries:
 - task_type: the USER'S GOAL, not the agent's activity (an implement task
   where the agent reads code all turn is still coding:implement).
   Values: {values}
+
+- predicted_complexity: how big the TASK this turn advances looked WHEN IT
+  WAS ASKED — no hindsight. Complexity belongs to the task, so every turn
+  inside it inherits it: "do phase 5 now" inside a multi-phase build is
+  substantial, because the task is the build, not the phase.
+  Values: {complexities}
+  - trivial: one-liner; no thought required (typo, rename, bump a constant)
+  - routine: clear scope, known shape, one or two files
+  - substantial: multi-file, design decisions needed, but bounded
+  - open-ended: ambiguous scope, exploratory, will iterate
+  Unsure between two levels? Pick the LOWER one.
 
 Rules:
 1. "yes", "ok", "continue", "looks good" are continuations, not new work: classify them as the work they continue.
@@ -781,8 +853,11 @@ pub fn turn_chunks(context: &TurnContext) -> Vec<String> {
 
 const TOOL_NAME: &str = "classify_turn";
 
-/// Enough for one forced tool call and nothing else.
-const MAX_TOKENS: u64 = 64;
+/// Enough for one forced tool call and nothing else. Two enum values rather
+/// than one since R6, and doubled rather than nudged: the cost of being wrong
+/// is a truncated tool call, which reads as [`ClassifyError::NoToolCall`] and
+/// holds the lineage, and 64 output tokens is not a number worth economising.
+const MAX_TOKENS: u64 = 128;
 
 /// The body for a Bedrock `InvokeModel` call.
 ///
@@ -827,8 +902,17 @@ pub fn invoke_body(context: &TurnContext) -> Value {
                         "type": "string",
                         "enum": TaskType::ALL.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
                     },
+                    "predicted_complexity": {
+                        "type": "string",
+                        "enum": Complexity::ALL.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                    },
                 },
-                "required": ["task_type"],
+                // Both required. An optional second field would make "the model
+                // declined to say" and "we forgot to ask" the same state, and
+                // the whole reason this is read as one [`Labels`] is that a
+                // half-answered call is not a thing the row should be able to
+                // represent.
+                "required": ["task_type", "predicted_complexity"],
                 // Without this the enum above is advice. The processor added it
                 // after seeing models return `writing:review` and `coding:edit`
                 // in production. We refuse an off-enum label rather than
@@ -931,6 +1015,10 @@ pub enum ClassifyError {
     /// `other` so that if it ever happens it is visible instead of blended into
     /// a legitimate answer.
     OffEnum(String),
+    /// The same, for `predicted_complexity`. A separate variant rather than a
+    /// field on [`ClassifyError::OffEnum`] because the message is the whole
+    /// diagnostic and "which field" is the first thing to know.
+    OffEnumComplexity(String),
 }
 
 impl std::fmt::Display for ClassifyError {
@@ -939,6 +1027,9 @@ impl std::fmt::Display for ClassifyError {
             ClassifyError::NoToolCall => f.write_str("no tool_use block in the response"),
             ClassifyError::OffEnum(value) => {
                 write!(f, "task_type `{value}` is not in the enum")
+            }
+            ClassifyError::OffEnumComplexity(value) => {
+                write!(f, "predicted_complexity `{value}` is not in the enum")
             }
         }
     }
@@ -951,8 +1042,13 @@ pub struct ClassifierUsage {
     pub output_tokens: u64,
 }
 
-/// Read the label out of an Anthropic Messages response.
-pub fn task_type_of(response: &Value) -> Result<TaskType, ClassifyError> {
+/// Read both labels out of an Anthropic Messages response.
+///
+/// All or nothing, deliberately: see [`Labels`]. A response missing either field
+/// is [`ClassifyError::NoToolCall`] rather than a partial answer, which is the
+/// same treatment a response missing the whole block gets — in both cases the
+/// forced tool call did not produce what it was forced to produce.
+pub fn labels_of(response: &Value) -> Result<Labels, ClassifyError> {
     let block = response
         .get("content")
         .and_then(Value::as_array)
@@ -964,13 +1060,26 @@ pub fn task_type_of(response: &Value) -> Result<TaskType, ClassifyError> {
         })
         .ok_or(ClassifyError::NoToolCall)?;
 
-    let value = block
-        .get("input")
-        .and_then(|i| i.get("task_type"))
-        .and_then(Value::as_str)
-        .ok_or(ClassifyError::NoToolCall)?;
+    let input = block.get("input").ok_or(ClassifyError::NoToolCall)?;
+    let field = |name: &str| {
+        input
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or(ClassifyError::NoToolCall)
+    };
 
-    TaskType::parse(value).ok_or_else(|| ClassifyError::OffEnum(value.to_string()))
+    let task_type = field("task_type")?;
+    let task_type =
+        TaskType::parse(task_type).ok_or_else(|| ClassifyError::OffEnum(task_type.to_string()))?;
+
+    let complexity = field("predicted_complexity")?;
+    let complexity = Complexity::parse(complexity)
+        .ok_or_else(|| ClassifyError::OffEnumComplexity(complexity.to_string()))?;
+
+    Ok(Labels {
+        task_type,
+        complexity,
+    })
 }
 
 pub fn usage_of(response: &Value) -> ClassifierUsage {
@@ -1597,14 +1706,44 @@ mod tests {
         // Version 11's additions, both aimed at errors the shadow corpus
         // showed: `coding:explore` absorbing anything interrogative, and
         // harness machinery reading as real work.
+        //
+        // Phrases short enough to survive a rewrap, which is what asking for a
+        // second field did to the paragraph this used to quote a full line of.
         let system = system_prompt();
         assert!(system.contains("classify the TASK, not the message"));
-        assert!(system.contains("a question inside an implementation is"));
+        assert!(system.contains("implementation is coding:implement"));
         assert!(system.contains("machinery with NO work in flight"));
-        // The fields we do not ask for must not be described.
-        assert!(!system.contains("predicted_complexity"));
+        // Still not asked for, and so still not described: `steering` reaches
+        // into the escalate-or-hold arithmetic rather than widening the config,
+        // and `confidence` has no consumer. See the module doc.
         assert!(!system.contains("steering"));
         assert!(!system.contains("confidence"));
+    }
+
+    /// The second field, ported rather than written: `task_type` has no ground
+    /// truth, so agreement with the offline processor is the only external
+    /// check either label has, and a prompt that has drifted from
+    /// `classify-turns.ts` quietly gives that up.
+    #[test]
+    fn the_prompt_asks_for_complexity_in_the_processors_own_terms() {
+        let system = system_prompt();
+        assert!(system.contains("predicted_complexity"));
+        for complexity in Complexity::ALL {
+            assert!(
+                system.contains(complexity.as_str()),
+                "{} is offered by the schema and undescribed in the prompt",
+                complexity.as_str()
+            );
+        }
+        // The tiebreak. Without it the middle two absorb the ends, and a
+        // distribution with no `trivial` in it is a column nothing can be
+        // routed on.
+        assert!(system.contains("Pick the LOWER one"));
+        // Carried forward with the type, not re-judged per turn: a follow-up
+        // inside an open-ended task is not suddenly trivial because it is
+        // short. This is the clause that keeps the two fields consistent
+        // across a lineage, which is what a pin then holds.
+        assert!(system.contains("type AND complexity"));
     }
 
     #[test]
@@ -1620,28 +1759,52 @@ mod tests {
         let body = invoke_body(&asked(None, &["x"]));
         assert_eq!(body["tool_choice"]["type"], "tool");
         assert_eq!(body["tool_choice"]["name"], TOOL_NAME);
-        let enumerated = body["tools"][0]["input_schema"]["properties"]["task_type"]["enum"]
-            .as_array()
-            .unwrap()
-            .len();
-        assert_eq!(enumerated, TaskType::ALL.len());
+        let properties = &body["tools"][0]["input_schema"]["properties"];
+        assert_eq!(
+            properties["task_type"]["enum"].as_array().unwrap().len(),
+            TaskType::ALL.len()
+        );
+        assert_eq!(
+            properties["predicted_complexity"]["enum"]
+                .as_array()
+                .unwrap()
+                .len(),
+            Complexity::ALL.len()
+        );
+        // Both required, so a half-answer is a parse failure rather than a
+        // label routed on a pair the model never gave.
+        assert_eq!(
+            body["tools"][0]["input_schema"]["required"],
+            json!(["task_type", "predicted_complexity"])
+        );
     }
 
     fn tool_response(task_type: &str) -> Value {
+        labelled(task_type, "routine")
+    }
+
+    fn labelled(task_type: &str, complexity: &str) -> Value {
         json!({
             "content": [
                 { "type": "text", "text": "" },
-                { "type": "tool_use", "name": TOOL_NAME, "input": { "task_type": task_type } },
+                {
+                    "type": "tool_use",
+                    "name": TOOL_NAME,
+                    "input": { "task_type": task_type, "predicted_complexity": complexity },
+                },
             ],
             "usage": { "input_tokens": 1200, "output_tokens": 9 },
         })
     }
 
     #[test]
-    fn the_label_is_read_out_of_the_tool_call() {
+    fn both_labels_are_read_out_of_the_tool_call() {
         assert_eq!(
-            task_type_of(&tool_response("coding:debug")),
-            Ok(TaskType::CodingDebug)
+            labels_of(&labelled("coding:debug", "substantial")),
+            Ok(Labels {
+                task_type: TaskType::CodingDebug,
+                complexity: Complexity::Substantial,
+            })
         );
     }
 
@@ -1649,17 +1812,36 @@ mod tests {
     fn an_off_enum_label_is_an_error_rather_than_other() {
         // Coercing to `other` would make a schema violation indistinguishable
         // from a legitimate `other`, which is the one thing that would make
-        // this column untrustworthy without looking broken.
+        // this column untrustworthy without looking broken. The same reasoning
+        // covers complexity, where the nearest legitimate value would be the
+        // one a rule is most likely to read.
         assert_eq!(
-            task_type_of(&tool_response("coding:refactor")),
+            labels_of(&labelled("coding:refactor", "routine")),
             Err(ClassifyError::OffEnum("coding:refactor".into()))
         );
+        assert_eq!(
+            labels_of(&labelled("coding:debug", "moderate")),
+            Err(ClassifyError::OffEnumComplexity("moderate".into()))
+        );
+    }
+
+    /// One field is not half an answer. A turn labelled on `task_type` alone
+    /// would route on a pair the model never gave, so it takes the same
+    /// hold-the-lineage path an unreadable response takes.
+    #[test]
+    fn a_missing_field_is_an_error_rather_than_half_a_label() {
+        let response = json!({
+            "content": [
+                { "type": "tool_use", "name": TOOL_NAME, "input": { "task_type": "coding:debug" } },
+            ],
+        });
+        assert_eq!(labels_of(&response), Err(ClassifyError::NoToolCall));
     }
 
     #[test]
     fn a_response_with_no_tool_call_is_an_error() {
         let response = json!({ "content": [{ "type": "text", "text": "coding:plan" }] });
-        assert_eq!(task_type_of(&response), Err(ClassifyError::NoToolCall));
+        assert_eq!(labels_of(&response), Err(ClassifyError::NoToolCall));
     }
 
     #[test]

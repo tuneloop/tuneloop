@@ -212,6 +212,7 @@ fn main() {
                     // this whole exercise is scored against.
                     model: row.upstream_model.clone(),
                     task_type: None,
+                    complexity: None,
                 },
                 pin_ttl_ms(&anchors),
                 // `message_start`, the clock R0 moved observations to, so the

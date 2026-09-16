@@ -753,6 +753,19 @@ pub struct CaptureRecord {
     /// *work* — see [`CaptureRecord::classifier_status`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_type: Option<String>,
+    /// How big the classifier judged this turn to be, from the same call.
+    ///
+    /// Named for the offline processor's own field rather than shortened to
+    /// `complexity`, so that a label written here and one written by
+    /// `classify-turns` are comparable without a mapping. Note it has nothing to
+    /// do with `predicted_model` above, which is a routing term; the collision
+    /// is the price of that fidelity.
+    ///
+    /// Null for every row written before this shipped, and there is no backfill:
+    /// the queue claims on `classifier_status is null`, so a turn already
+    /// labelled is never revisited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_complexity: Option<String>,
     /// How the classification went, and **the reason the queue worker does not
     /// redo it.**
     ///

@@ -257,6 +257,7 @@ mod tests {
             id: id.to_string(),
             received_at_ms: millis,
             key_prefix: "tl_sk_abcdef".into(),
+            predicted_complexity: None,
             failover_ms: None,
             failover_status: None,
             inbound_protocol: "anthropic".into(),
