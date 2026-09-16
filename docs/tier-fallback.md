@@ -185,13 +185,18 @@ compelling use of the feature, and one that must be visible. `credential_mode`
 is already a column (`app.rs:1140-1142`), so it is, as long as §3.7 is fixed and
 refused attempts get rows.
 
-### 3.12 Health is global and small — unlike the pin
+### 3.12 Health is small and in-process — unlike the pin
 
 A pin is per-lineage and must be shared across pods, hence Redis. Health is a
 handful of model ids and a timestamp each. It can be an in-process snapshot,
 keeping the inherit path free of a new Redis round trip — which auto-routing.md
 §4 guards jealously. `replicas: 1` today, and the cache table already set the
 precedent of going in-process first and Redis later.
+
+This heading said *global* until R11, and the word was doing real work: the
+entries were keyed on the model id alone, with neither the credential nor the
+tenant this paragraph's own comparison — the pin — already carries. §10 is why
+that was wrong and what the key is now. Small and in-process both survive it.
 
 ## 4. Approach
 
@@ -309,16 +314,22 @@ Each independently shippable and observable, smallest first.
   configured value into a floor rather than an answer, capped at a day. Also
   puts the memo on `/healthz`, which `LocalHealth::down`'s doc had claimed since
   R8 without it being true.
+- **R11 — key the memo on the credential, not just the model.** Added after R10
+  shipped; see §10. An entry becomes *(tenant, credential, model)*, where the
+  credential is the caller's key prefix when the request forwards their own
+  `Authorization` and a shared slot when the gateway's own credential serves.
+  The tenant is `SELF_HOSTED` at every callsite, carried for the reason
+  `PinKey` carries it.
 
 ## 6. Files
 
 | File | Change |
 |---|---|
 | `crates/core/src/routing.rs` | `first_servable`; `applied` walks the tier; `route_to`/`default_route` stop calling `.first()`; new `RouteReason` variant; `check` rejects a model in two tiers and a duplicate within one; health on `ModelFacts`; cooldown config field |
-| `crates/gateway/src/app.rs` | `outbound_for` helper, replacing the early returns in `relay` (R7); the retry loop in `proxy` and the memo writes (R9) |
+| `crates/gateway/src/app.rs` | `outbound_for` helper, replacing the early returns in `relay` (R7); the retry loop in `proxy` and the memo writes (R9); `caller_of`/`health_scope_for` and the `caller` on `RegistryModels` (R11) |
 | `crates/gateway/src/shadow.rs` | `inherits()` branch writes the served model, not the pin as read (R9) |
-| `crates/gateway/src/capture.rs` | failover timing; attribution for the failed attempt |
-| `crates/core/src/health.rs` (new) | the memo type and trait, shaped like `pin.rs`'s `PinTable` |
+| `crates/gateway/src/capture.rs` | failover timing; attribution for the failed attempt; `InFlight::health_scope` reading `credential_mode` (R11) |
+| `crates/core/src/health.rs` (new) | the memo type and trait, shaped like `pin.rs`'s `PinTable`; `CredentialScope` and the `(tenant, credential, model)` `HealthKey` (R11) |
 | `crates/core/src/constants.rs` | `DEFAULT_` cooldown, beside `DEFAULT_KEY_CACHE_TTL` |
 | `router.config.yaml` + `deploy/k8s/gateway.yaml` + `scripts/routing-check.py` | the cooldown field and multi-option tiers, kept in sync |
 | `migrations/` | only if attribution needs a column; `011_predicted.sql` is still untracked, so the next number may shift |
@@ -342,6 +353,11 @@ Each independently shippable and observable, smallest first.
   nests inside `dispatch_ms` rather than sitting beside it.
 - **Build release first** — `cargo test` does not refresh the binaries the check
   scripts exec, and a stale one reads as a real regression.
+- **Two callers, one model (R11)** — the test that had to fail first: two key
+  prefixes against a tier whose first option forwards the caller's credential,
+  a subscription 429 on one, and the other still routed to that first option.
+  Paired with its opposite, so the fix cannot be "never share": a refusal on the
+  gateway's own credential is still seen by every caller at decision time.
 
 ## 8. One thing worth measuring before R8
 
@@ -402,3 +418,75 @@ R10 is that wire, and it is deliberately narrow:
 
 Every failure carrying no such header — which is every Bedrock 503, the incident
 this whole feature was built for — lands exactly where it did before.
+
+## 10. What the memo's key got wrong
+
+R8 keyed an entry on the gateway model id alone, and §3.12 called that global.
+The word is right only if every entry is a fact about the *model*. It is not.
+
+`allow_client_credential` exists, `credential_plan` forwards the caller's own
+`Authorization` upstream when it is set, and §3.11 is built on that: several
+developers bill separate Anthropic subscriptions through one gateway. A 429 on
+that path is a fact about **one account**, and §9 already established that the
+window behind it is account-wide. Marking the model down marked it down for
+everyone.
+
+`CacheScope` had already reached the opposite conclusion about the same traffic
+— it is keyed on tenant precisely so one caller's prefix is not another's — and
+the memo is the thing whose whole job is to keep §3.2's rebuild from being paid.
+It was causing it instead: every other caller failed over, rebuilt 39,233
+tokens, and did so because someone else was out of quota.
+
+R10 widened the blast radius rather than opening it. Before it, a
+misattributed cooldown expired in sixty seconds. After it, `cooldown_ms` reads
+`recovers_at_ms` out of *the refusing caller's own* `-unified-5h-reset` — so one
+developer's personal five-hour window parks the model for every caller, capped
+only by R10's day. The more accurately the cooldown described that one account,
+the more expensive sharing it became.
+
+The key is now `(credential, model)`:
+
+- **Shared is still the default, and still the point.** When the gateway's own
+  credential serves, a 429 genuinely is everyone's and pooling it is the entire
+  §3.2 saving. Scoping unconditionally on the key prefix would have thrown that
+  away to fix the other half.
+- **Per option, not per request.** §3.11's mixed tier wants *different* scopes
+  down one tier: the subscription leg is the caller's, the Bedrock leg is the
+  org's. The scope is computed per model as the tier is walked, not once for the
+  request.
+- **Both sides derive it, and must agree.** The write side reads
+  `credential_mode` — what the dispatch actually did. The decision side runs
+  before dispatch and cannot, so it re-derives from `allow_client_credential`
+  plus whether the caller brought an `Authorization` at all, which is
+  `credential_plan`'s own `ForwardClient` predicate. If those two ever disagree,
+  a caller marks an entry they will never read.
+- **`/healthz` reports `shared`, not who.** The endpoint is unauthenticated.
+  That a model is down for a single account is the operator's business; *which
+  developer is out of quota* is not something to hand to whoever reaches the
+  port.
+- **The tenant is in the key, and is one constant today.** `CacheScope`
+  partitions on tenant and this table has to partition the same way, so the key
+  is `(tenant, credential, model)` — `HealthKey::new`, taking the tenant the way
+  `PinKey::new` does, with `CacheScope::SELF_HOSTED` at both callsites. Nothing
+  in the running gateway can produce a second one: every production `CacheScope`
+  and `PinKey` passes the same constant, and the key that authenticates a
+  request carries no account.
+
+  It is a parameter rather than an assumption because of what `Shared` is
+  *claiming*. Not *no account is involved* — *the one account involved is the
+  same for every caller*, which holds only while the gateway's own credential is
+  per-provider config (`credential_plan` returns `Provider(&resolved.credential)`,
+  with no caller and no tenant in the derivation). Let a tenant supply their own
+  key in config rather than per-request and `Shared` stops meaning
+  deployment-wide — the same bug one level up, on the arm that looks safest. The
+  caller arm never needed this: a key prefix belongs to one key and cannot span
+  tenants, so it is already the narrower identity.
+
+  The tenant's test is written now rather than later, and deliberately asserts
+  on two `Shared` entries, which is the exact pair that aliases if the tenant is
+  ever dropped from the key. It should be passing on the day someone first
+  passes a real tenant, not written by whoever notices it was missing.
+
+A model down for everyone still looks exactly as it did — one entry, shared,
+reported the same way. What changed is that a subscription refusal no longer
+claims to be one.

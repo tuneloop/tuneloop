@@ -8,6 +8,16 @@
 //! rate-limited option pays for the discovery and every request after it avoids
 //! the option at decision time, for free.
 //!
+//! ## What an entry is about
+//!
+//! Not a model — a *credential* against a model. See [`CredentialScope`]: this
+//! gateway forwards the caller's own `Authorization` for
+//! `allow_client_credential` providers, so a 429 there is one developer's
+//! subscription window and nobody else's. "Every request after it" above means
+//! every request that would be served by the same credential, which is all of
+//! them when the gateway's own key is what pays and exactly one caller's when it
+//! is not.
+//!
 //! ## Why this is not a table
 //!
 //! A pin is per-lineage and must be shared across pods, hence Redis. Health is a
@@ -28,6 +38,117 @@ use crate::constants::MAX_HEALTH_COOLDOWN_MS;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
+/// Whose credential a health observation belongs to.
+///
+/// A 429 is a fact about *a credential* against a model, never about the model
+/// alone, and this gateway serves both shapes at once. `allow_client_credential`
+/// providers forward the caller's own `Authorization` upstream, so two
+/// developers on one gateway bill two different Anthropic subscriptions — and
+/// `router.config.yaml` records that a subscription's 5-hour and 7-day windows
+/// are one pool *per account*. One developer exhausting their window says
+/// nothing whatsoever about another's.
+///
+/// Keying the memo on the model alone therefore made one caller's quota
+/// exhaustion move everybody's traffic, at the price [`crate::cache::CacheScope`]
+/// exists to avoid — a full prefix rebuild, 39,233 tokens, paid by developers
+/// who had not touched the limit. [`crate::record::AnthropicLimits::recovers_at_ms`]
+/// sharpened it: the cooldown is read off the refusing caller's *own*
+/// subscription headers, so a personal five-hour window could park a model for
+/// every caller for as long as [`MAX_HEALTH_COOLDOWN_MS`].
+///
+/// This is the same argument `CacheScope` makes for the tenant — *without it one
+/// tenant's routing decision is a function of another tenant's traffic* — and it
+/// resolves the same way: a real identity where the credential is the caller's,
+/// one shared constant where it is the gateway's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialScope<'a> {
+    /// The gateway's own credential served, so every caller shares the answer.
+    ///
+    /// This is the case [`crate::health`]'s cheapness argument is about and it
+    /// must stay shared: one request discovers the refusal and every request
+    /// after it routes around the model for free. Partitioning here would make
+    /// each caller rediscover the same 429 and pay the same rebuild.
+    ///
+    /// What makes that sound is that there is exactly **one** such credential
+    /// per provider, deployment-wide: `credential_plan` hands back
+    /// `CredentialPlan::Provider(&resolved.credential)`, resolved from provider
+    /// config and the environment with no caller and no tenant in the
+    /// derivation. Note what this variant is asserting — not *nobody's account
+    /// is involved*, but *the one account involved is the same for every
+    /// caller*.
+    ///
+    /// So *shared* is shared *within a tenant*, which is why the tenant is a
+    /// separate part of [`HealthKey`] rather than folded in here. The two are
+    /// orthogonal: the tenant says whose deployment the traffic belongs to, and
+    /// this says whose account a refusal was about inside it. The day provider
+    /// credentials become per-tenant — a tenant supplying their own key in
+    /// config rather than per-request — this variant stops meaning
+    /// *deployment-wide*, and the key already holds the part that keeps those
+    /// tenants apart.
+    Shared,
+    /// The caller forwarded their own credential, so the refusal is about their
+    /// account and must not move anyone else's traffic.
+    ///
+    /// Carries the gateway key prefix — already what identifies a caller in the
+    /// logs and on every captured row, so this introduces no new identity and
+    /// no new secret.
+    Caller(&'a str),
+}
+
+/// Where one belief about one model is stored: `(tenant, credential, model)`.
+///
+/// A named type rather than three parameters on every method, for the reason
+/// [`crate::pin::PinKey`] is one: two of the three parts are bare strings, and
+/// only the type stops a caller passing a tenant where a model id belongs.
+///
+/// Separate owned fields rather than one concatenated string, because a caller
+/// named `a` against model `bc` must not collide with `ab` against `c`. The pin
+/// and the cache scope buy that with length prefixes since their keys have to
+/// reach Redis as strings; this table is in-process, so it can have the
+/// collision be unrepresentable instead. A shared implementation later — see
+/// the module doc for why it would be a refreshed snapshot rather than an
+/// `await` — is where the length-prefixed encoding would have to appear, and
+/// [`crate::pin::PinKey::new`] is the discipline to copy when it does.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HealthKey {
+    tenant: String,
+    /// `None` is [`CredentialScope::Shared`].
+    caller: Option<String>,
+    model: String,
+}
+
+impl HealthKey {
+    /// `tenant` is [`crate::cache::CacheScope::SELF_HOSTED`] everywhere today,
+    /// exactly as it is for [`crate::pin::PinKey`] and every `CacheScope`: this
+    /// gateway serves one credential-owning account, so the partition does
+    /// nothing and is meant to. It is a parameter rather than an assumption
+    /// because of what [`CredentialScope::Shared`] is *claiming* — that the one
+    /// account behind a shared entry is the same for every caller. That claim
+    /// holds while the gateway's own credential is per-provider config; it
+    /// stops holding the day a tenant supplies their own, and on that day this
+    /// key already has the part that keeps the two apart.
+    ///
+    /// `gateway_model` is the **gateway** id, not the upstream one: two tiers
+    /// may reach the same upstream model through different providers, and it is
+    /// the option the router chose between that is being avoided.
+    pub fn new(tenant: &str, credential: CredentialScope<'_>, gateway_model: &str) -> Self {
+        Self {
+            tenant: tenant.to_string(),
+            caller: credential.caller().map(str::to_string),
+            model: gateway_model.to_string(),
+        }
+    }
+}
+
+impl CredentialScope<'_> {
+    fn caller(&self) -> Option<&str> {
+        match self {
+            Self::Shared => None,
+            Self::Caller(prefix) => Some(prefix),
+        }
+    }
+}
+
 /// What the gateway currently believes about a model's ability to serve.
 ///
 /// Transient, and that is what separates it from [`crate::routing::ModelFacts::unavailable`]:
@@ -36,17 +157,24 @@ use std::sync::{Arc, RwLock};
 /// apart is exactly what the new [`crate::routing::RouteReason`] has to report,
 /// so they are never folded into one field.
 pub trait Health: Send + Sync {
-    /// Whether this **gateway** model id is in cooldown as of `now_ms`.
+    /// Whether `key` is in cooldown as of `now_ms`.
     ///
     /// Read on the decision path, so it must not block. See the module doc.
-    fn is_down(&self, gateway_model: &str, now_ms: u64) -> bool;
+    ///
+    /// The key has to be built the same way here as at the mark, or an
+    /// observation lands in a partition nobody consults. The tenant is one
+    /// constant today; the credential is the part with two answers, and both
+    /// sides derive it from whether the request forwards the caller's
+    /// credential *for this model* — see [`CredentialScope`] and the gateway's
+    /// `health_scope`.
+    fn is_down(&self, key: &HealthKey, now_ms: u64) -> bool;
 
-    /// Mark it unable to serve for `cooldown_ms` from `now_ms`.
+    /// Mark `key` unable to serve for `cooldown_ms` from `now_ms`.
     ///
     /// Called from the capture side of the failure arms, from the same
     /// predicate that decides whether to retry — so that "what we retried on"
     /// and "what we avoid next time" can never drift apart.
-    fn mark_down(&self, gateway_model: &str, now_ms: u64, cooldown_ms: u64);
+    fn mark_down(&self, key: &HealthKey, now_ms: u64, cooldown_ms: u64);
 }
 
 /// Whether an outcome says the **model** cannot serve right now, rather than
@@ -117,17 +245,28 @@ pub fn cooldown_ms(recovers_at_ms: Option<u64>, now_ms: u64, configured_ms: u64)
 pub struct AlwaysUp;
 
 impl Health for AlwaysUp {
-    fn is_down(&self, _gateway_model: &str, _now_ms: u64) -> bool {
+    fn is_down(&self, _key: &HealthKey, _now_ms: u64) -> bool {
         false
     }
 
-    fn mark_down(&self, _gateway_model: &str, _now_ms: u64, _cooldown_ms: u64) {}
+    fn mark_down(&self, _key: &HealthKey, _now_ms: u64, _cooldown_ms: u64) {}
 }
 
-/// The in-process memo: model id → the instant it may be tried again.
+/// One model being routed around, as `/healthz` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownModel {
+    pub model: String,
+    pub until_ms: u64,
+    /// Whether this cooldown is on the gateway's own credential, and so applies
+    /// to every caller. `false` is one caller's own subscription, which moves
+    /// nobody else's traffic — see [`CredentialScope`].
+    pub shared: bool,
+}
+
+/// The in-process memo: (credential, model) → the instant it may be tried again.
 #[derive(Clone, Default)]
 pub struct LocalHealth {
-    down_until_ms: Arc<RwLock<HashMap<String, u64>>>,
+    down_until_ms: Arc<RwLock<HashMap<HealthKey, u64>>>,
 }
 
 impl LocalHealth {
@@ -137,18 +276,34 @@ impl LocalHealth {
 
     /// What is currently in cooldown, newest expiry first — for `/healthz` and
     /// for a test that wants to assert on the memo rather than through it.
-    pub fn down(&self, now_ms: u64) -> Vec<(String, u64)> {
+    ///
+    /// Deliberately carries `shared` rather than the caller prefix itself.
+    /// `/healthz` is unauthenticated, and "key prefix `tl_sk_abcd` is out of
+    /// quota" is not a fact this gateway should hand to anyone who can reach
+    /// the port. `shared` is the part an operator debugging moved traffic
+    /// actually needs: whether the cooldown is on the gateway's own credential
+    /// and therefore applies to everybody.
+    pub fn down(&self, now_ms: u64) -> Vec<DownModel> {
         let mut out: Vec<_> = self
             .read()
             .iter()
             .filter(|(_, &until)| until > now_ms)
-            .map(|(model, &until)| (model.clone(), until))
+            .map(|(key, &until)| DownModel {
+                model: key.model.clone(),
+                until_ms: until,
+                shared: key.caller.is_none(),
+            })
             .collect();
-        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.sort_by(|a, b| {
+            b.until_ms
+                .cmp(&a.until_ms)
+                .then_with(|| a.model.cmp(&b.model))
+                .then_with(|| b.shared.cmp(&a.shared))
+        });
         out
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, u64>> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<HealthKey, u64>> {
         // A poisoned lock here means a panic while holding it, which for a
         // `HashMap<String, u64>` cannot leave a value half-written. Recovering
         // beats propagating a panic into the request path over a memo whose
@@ -160,17 +315,20 @@ impl LocalHealth {
 }
 
 impl Health for LocalHealth {
-    fn is_down(&self, gateway_model: &str, now_ms: u64) -> bool {
+    fn is_down(&self, key: &HealthKey, now_ms: u64) -> bool {
         // Expiry is read rather than swept. A lapsed entry is the same answer as
         // an absent one, and sweeping would need a writer on the read path --
-        // which is the one path this type exists to keep cheap. The map is
-        // bounded by the number of configured tier options, so nothing grows.
-        self.read()
-            .get(gateway_model)
-            .is_some_and(|&until| until > now_ms)
+        // which is the one path this type exists to keep cheap.
+        //
+        // The map is now bounded by (configured tier options x callers holding
+        // their own credential) rather than by tier options alone. Still small
+        // for the deployment this serves, and still bounded by configuration
+        // rather than by traffic, because a caller has to hold a gateway key to
+        // appear here at all.
+        self.read().get(key).is_some_and(|&until| until > now_ms)
     }
 
-    fn mark_down(&self, gateway_model: &str, now_ms: u64, cooldown_ms: u64) {
+    fn mark_down(&self, key: &HealthKey, now_ms: u64, cooldown_ms: u64) {
         let until = now_ms.saturating_add(cooldown_ms);
         let mut map = self
             .down_until_ms
@@ -179,7 +337,7 @@ impl Health for LocalHealth {
         // The later expiry wins, so a second failure during a cooldown extends
         // it rather than shortening it. Taking the newest write instead would
         // let a stale-but-later-arriving mark cut a live cooldown short.
-        let entry = map.entry(gateway_model.to_string()).or_insert(until);
+        let entry = map.entry(key.clone()).or_insert(until);
         *entry = (*entry).max(until);
     }
 }
@@ -189,30 +347,126 @@ mod tests {
     use super::*;
 
     const MINUTE: u64 = 60_000;
+    const HOUR: u64 = 60 * MINUTE;
+
+    /// The gateway's own credential, which is what most of these are about.
+    const SHARED: CredentialScope<'static> = CredentialScope::Shared;
+
+    /// The one tenant a self-hosted deployment has. Spelled out rather than
+    /// imported so a test that wants two of them can just pass another string.
+    const TENANT: &str = crate::cache::CacheScope::SELF_HOSTED;
+
+    /// Most tests here vary the credential, not the tenant.
+    fn key(credential: CredentialScope<'_>, model: &str) -> HealthKey {
+        HealthKey::new(TENANT, credential, model)
+    }
 
     #[test]
     fn a_model_nobody_marked_is_up() {
         let health = LocalHealth::new();
-        assert!(!health.is_down("claude-opus-5", 0));
+        assert!(!health.is_down(&key(SHARED, "claude-opus-5"), 0));
     }
 
     #[test]
     fn a_marked_model_is_down_until_its_cooldown_lapses() {
         let health = LocalHealth::new();
-        health.mark_down("claude-opus-5", 1_000, MINUTE);
+        health.mark_down(&key(SHARED, "claude-opus-5"), 1_000, MINUTE);
 
-        assert!(health.is_down("claude-opus-5", 1_000));
-        assert!(health.is_down("claude-opus-5", 1_000 + MINUTE - 1));
+        assert!(health.is_down(&key(SHARED, "claude-opus-5"), 1_000));
+        assert!(health.is_down(&key(SHARED, "claude-opus-5"), 1_000 + MINUTE - 1));
         // The boundary is exclusive: at the expiry instant it is available
         // again, which is what "down *until*" means.
-        assert!(!health.is_down("claude-opus-5", 1_000 + MINUTE));
+        assert!(!health.is_down(&key(SHARED, "claude-opus-5"), 1_000 + MINUTE));
     }
 
     #[test]
     fn one_model_going_down_says_nothing_about_its_sibling() {
         let health = LocalHealth::new();
-        health.mark_down("claude-opus-5", 0, MINUTE);
-        assert!(!health.is_down("claude-sonnet-5", 0));
+        health.mark_down(&key(SHARED, "claude-opus-5"), 0, MINUTE);
+        assert!(!health.is_down(&key(SHARED, "claude-sonnet-5"), 0));
+    }
+
+    /// The whole point of [`CredentialScope`]. One developer's subscription
+    /// hitting its 5-hour ceiling is a fact about their account, and the
+    /// cooldown it earns is read off *their* headers — so applying it to anyone
+    /// else charges a prefix rebuild to a caller who never hit a limit, for as
+    /// long as that stranger's window.
+    #[test]
+    fn one_callers_exhausted_subscription_says_nothing_about_anothers() {
+        let health = LocalHealth::new();
+        let five_hours = 5 * HOUR;
+        health.mark_down(
+            &key(CredentialScope::Caller("tl_sk_alpha"), "claude-opus-5"),
+            0,
+            five_hours,
+        );
+
+        assert!(health.is_down(
+            &key(CredentialScope::Caller("tl_sk_alpha"), "claude-opus-5"),
+            MINUTE
+        ));
+        assert!(!health.is_down(
+            &key(CredentialScope::Caller("tl_sk_beta"), "claude-opus-5"),
+            MINUTE
+        ));
+    }
+
+    /// The other half, and the reason this is a scope rather than a per-caller
+    /// partition: when the gateway's own key is what refused, every caller
+    /// shares the answer. That is the saving §3.2 is about — one request pays
+    /// the discovery and the rest route around for free — and partitioning it
+    /// would make each caller rediscover the same 429.
+    #[test]
+    fn a_refusal_on_the_gateways_own_credential_is_shared_by_every_caller() {
+        let health = LocalHealth::new();
+        health.mark_down(&key(SHARED, "claude-opus-5"), 0, MINUTE);
+
+        assert!(health.is_down(&key(SHARED, "claude-opus-5"), 0));
+        // A caller whose own credential is not in play reads the shared scope,
+        // because that is the credential their request would be served with.
+        assert!(!health.is_down(
+            &key(CredentialScope::Caller("tl_sk_alpha"), "claude-opus-5"),
+            0
+        ));
+    }
+
+    /// A caller's cooldown and the gateway's own are independent entries for
+    /// one model, and neither may be read for the other.
+    #[test]
+    fn a_callers_cooldown_and_the_shared_one_do_not_alias() {
+        let health = LocalHealth::new();
+        health.mark_down(
+            &key(CredentialScope::Caller("tl_sk_alpha"), "claude-opus-5"),
+            0,
+            5 * HOUR,
+        );
+        health.mark_down(&key(SHARED, "claude-opus-5"), 0, MINUTE);
+
+        // The shared entry lapses on its own minute, untouched by the caller's
+        // five hours sitting beside it.
+        assert!(!health.is_down(&key(SHARED, "claude-opus-5"), MINUTE));
+        assert!(health.is_down(
+            &key(CredentialScope::Caller("tl_sk_alpha"), "claude-opus-5"),
+            MINUTE
+        ));
+    }
+
+    /// The tenant is one constant today, so nothing in the running gateway can
+    /// reach this — which is the point of testing it here rather than through
+    /// the gateway. `CacheScope` partitions on tenant and this table has to
+    /// partition the same way, and the assertion that says so should already be
+    /// passing on the day someone passes a second tenant rather than being
+    /// written by whoever first notices it was missing.
+    ///
+    /// Note which entry is shared: both are [`CredentialScope::Shared`], which
+    /// is exactly the pair that aliases if the tenant is dropped from the key.
+    #[test]
+    fn one_tenants_shared_cooldown_is_not_anothers() {
+        let health = LocalHealth::new();
+        health.mark_down(&HealthKey::new("acme", SHARED, "claude-opus-5"), 0, HOUR);
+
+        assert!(health.is_down(&HealthKey::new("acme", SHARED, "claude-opus-5"), MINUTE));
+        assert!(!health.is_down(&HealthKey::new("globex", SHARED, "claude-opus-5"), MINUTE));
     }
 
     /// A second failure inside a cooldown must not shorten it. Marking at
@@ -222,10 +476,10 @@ mod tests {
     #[test]
     fn a_second_failure_extends_the_cooldown() {
         let health = LocalHealth::new();
-        health.mark_down("claude-opus-5", 0, MINUTE);
-        health.mark_down("claude-opus-5", 30_000, MINUTE);
-        assert!(health.is_down("claude-opus-5", 89_000));
-        assert!(!health.is_down("claude-opus-5", 90_000));
+        health.mark_down(&key(SHARED, "claude-opus-5"), 0, MINUTE);
+        health.mark_down(&key(SHARED, "claude-opus-5"), 30_000, MINUTE);
+        assert!(health.is_down(&key(SHARED, "claude-opus-5"), 89_000));
+        assert!(!health.is_down(&key(SHARED, "claude-opus-5"), 90_000));
     }
 
     /// Two failures recorded out of order. The capture side writes these, and it
@@ -234,30 +488,69 @@ mod tests {
     #[test]
     fn a_late_arriving_older_mark_does_not_cut_a_cooldown_short() {
         let health = LocalHealth::new();
-        health.mark_down("claude-opus-5", 30_000, MINUTE);
-        health.mark_down("claude-opus-5", 0, MINUTE);
-        assert!(health.is_down("claude-opus-5", 89_000));
+        health.mark_down(&key(SHARED, "claude-opus-5"), 30_000, MINUTE);
+        health.mark_down(&key(SHARED, "claude-opus-5"), 0, MINUTE);
+        assert!(health.is_down(&key(SHARED, "claude-opus-5"), 89_000));
     }
 
     #[test]
     fn the_report_lists_only_what_is_still_in_cooldown() {
         let health = LocalHealth::new();
-        health.mark_down("claude-opus-5", 0, MINUTE);
-        health.mark_down("claude-haiku-4-5", 0, 2 * MINUTE);
+        health.mark_down(&key(SHARED, "claude-opus-5"), 0, MINUTE);
+        health.mark_down(&key(SHARED, "claude-haiku-4-5"), 0, 2 * MINUTE);
+
+        let shared = |model: &str, until_ms: u64| DownModel {
+            model: model.to_string(),
+            until_ms,
+            shared: true,
+        };
+
+        assert_eq!(
+            health.down(0),
+            vec![
+                shared("claude-haiku-4-5", 2 * MINUTE),
+                shared("claude-opus-5", MINUTE),
+            ]
+        );
+        assert_eq!(
+            health.down(MINUTE),
+            vec![shared("claude-haiku-4-5", 2 * MINUTE)]
+        );
+        assert!(health.down(2 * MINUTE).is_empty());
+    }
+
+    /// `/healthz` is unauthenticated, so the report says *that* a caller is in
+    /// cooldown without saying which one. An operator reading it still learns
+    /// the thing they came for — whether the model is being routed around for
+    /// everybody or for one account.
+    #[test]
+    fn the_report_distinguishes_a_shared_cooldown_without_naming_a_caller() {
+        let health = LocalHealth::new();
+        health.mark_down(
+            &key(CredentialScope::Caller("tl_sk_alpha"), "claude-opus-5"),
+            0,
+            MINUTE,
+        );
+        health.mark_down(&key(SHARED, "claude-haiku-4-5"), 0, 2 * MINUTE);
 
         let down = health.down(0);
         assert_eq!(
             down,
             vec![
-                ("claude-haiku-4-5".to_string(), 2 * MINUTE),
-                ("claude-opus-5".to_string(), MINUTE),
+                DownModel {
+                    model: "claude-haiku-4-5".to_string(),
+                    until_ms: 2 * MINUTE,
+                    shared: true,
+                },
+                DownModel {
+                    model: "claude-opus-5".to_string(),
+                    until_ms: MINUTE,
+                    shared: false,
+                },
             ]
         );
-        assert_eq!(
-            health.down(MINUTE),
-            vec![("claude-haiku-4-5".to_string(), 2 * MINUTE)]
-        );
-        assert!(health.down(2 * MINUTE).is_empty());
+        // The prefix appears nowhere in what an unauthenticated caller can read.
+        assert!(!format!("{down:?}").contains("tl_sk_alpha"));
     }
 
     /// §3.6's taxonomy, both halves. The refusals matter more than the
@@ -276,11 +569,9 @@ mod tests {
     #[test]
     fn the_always_up_memo_never_reports_anything_down() {
         let health = AlwaysUp;
-        health.mark_down("claude-opus-5", 0, MINUTE);
-        assert!(!health.is_down("claude-opus-5", 0));
+        health.mark_down(&key(SHARED, "claude-opus-5"), 0, MINUTE);
+        assert!(!health.is_down(&key(SHARED, "claude-opus-5"), 0));
     }
-
-    const HOUR: u64 = 60 * MINUTE;
 
     #[test]
     fn a_stated_reset_lengthens_the_cooldown_past_the_configured_floor() {
