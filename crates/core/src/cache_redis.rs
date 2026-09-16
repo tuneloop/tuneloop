@@ -318,13 +318,36 @@ mod redis_backed {
         CacheScope::new(&format!("{name}-{unique}"), "anthropic", "claude-opus-5")
     }
 
-    fn claude_code(ask: &str) -> Anchors {
+    /// One turn of a Claude Code session, spelled the way Claude Code spells
+    /// it: a fixed breakpoint on the system prompt, and a sliding one on the
+    /// last message — which is the only place a count gets stored.
+    ///
+    /// Earlier messages go out as bare strings, the marked one as a
+    /// one-element content array. That difference is the client's, not the
+    /// conversation's, and `cache::anchors` has to hash through it.
+    fn session(turns: &[&str]) -> Anchors {
+        let last = turns.len() - 1;
+        let messages = turns
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let role = if index % 2 == 0 { "user" } else { "assistant" };
+                if index == last {
+                    format!(
+                        r#"{{"role":"{role}","content":[{{"text":"{text}","cache_control":{{"type":"ephemeral"}}}}]}}"#
+                    )
+                } else {
+                    format!(r#"{{"role":"{role}","content":"{text}"}}"#)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         anchors(
             format!(
                 r#"{{"model":"claude-opus-5",
                     "system":[{{"type":"text","text":"billing"}},
                               {{"type":"text","text":"You are Claude Code.","cache_control":{{"type":"ephemeral"}}}}],
-                    "messages":[{{"role":"user","content":[{{"type":"text","text":"{ask}"}}]}}]}}"#
+                    "messages":[{messages}]}}"#
             )
             .as_bytes(),
             Wire::AnthropicMessages,
@@ -336,25 +359,24 @@ mod redis_backed {
     async fn a_prefix_written_here_reads_warm_from_here() {
         let table = table().await;
         let scope = fresh_scope("round-trip");
-        let anchors = claude_code("first");
+        let first = session(&["first"]);
 
         assert_eq!(
-            table.probe(scope, &anchors, 0).await.unwrap(),
+            table.probe(scope, &first, 0).await.unwrap(),
             Warmth::Cold,
             "nothing has been written for this scope"
         );
 
-        table
-            .observe(scope, &anchors, 41_928, MINUTE)
-            .await
-            .unwrap();
+        table.observe(scope, &first, 41_928, MINUTE).await.unwrap();
         assert_eq!(
             table
-                .probe(scope, &claude_code("second"), 2 * MINUTE)
+                .probe(scope, &session(&["first", "sure", "second"]), 2 * MINUTE)
                 .await
                 .unwrap(),
             Warmth::Warm { tokens: 41_928 },
-            "a new ask does not move the anchor, so the next turn finds it"
+            "the tip moved on with the ask, so the next turn has to walk back \
+             to the breakpoint this one left — and read the count for that \
+             prefix, not for the turn that wrote it"
         );
     }
 
@@ -366,7 +388,7 @@ mod redis_backed {
     async fn a_probe_cannot_find_an_entry_written_after_it() {
         let table = table().await;
         let scope = fresh_scope("inversion");
-        let anchors = claude_code("hello");
+        let anchors = session(&["hello"]);
 
         table
             .observe(scope, &anchors, 41_928, 13 * MINUTE)
@@ -390,7 +412,7 @@ mod redis_backed {
     async fn an_older_observation_does_not_overwrite_a_newer_one() {
         let table = table().await;
         let scope = fresh_scope("out-of-order");
-        let anchors = claude_code("hello");
+        let anchors = session(&["hello"]);
 
         table
             .observe(scope, &anchors, 41_928, 10 * MINUTE)
@@ -414,7 +436,7 @@ mod redis_backed {
     async fn a_response_that_cached_nothing_leaves_nothing_behind() {
         let table = table().await;
         let scope = fresh_scope("zero");
-        let anchors = claude_code("hello");
+        let anchors = session(&["hello"]);
 
         table.observe(scope, &anchors, 0, MINUTE).await.unwrap();
         assert_eq!(
@@ -427,7 +449,7 @@ mod redis_backed {
     #[ignore = "needs a redis server; see the module doc"]
     async fn one_tenant_never_reads_anothers_cache() {
         let table = table().await;
-        let anchors = claude_code("hello");
+        let anchors = session(&["hello"]);
         let (acme, globex) = (fresh_scope("acme"), fresh_scope("globex"));
 
         table.observe(acme, &anchors, 41_928, MINUTE).await.unwrap();
@@ -465,6 +487,12 @@ mod redis_backed {
 
     /// The property that makes the trait worth having: ask both backends the
     /// same sequence and get the same answers out.
+    ///
+    /// The session *grows*, which is the part worth having out of process. Each
+    /// turn's tip is a key neither backend has seen, so a warm answer can only
+    /// come from walking back to an earlier turn's — and the two reach it by
+    /// different means, one `MGET` over the whole candidate list against a map
+    /// lookup per digest. They have to land on the same entry.
     #[tokio::test]
     #[ignore = "needs a redis server; see the module doc"]
     async fn redis_and_memory_answer_a_session_identically() {
@@ -481,8 +509,10 @@ mod redis_backed {
             (30 * MINUTE, 30 * MINUTE + 400, 45_000),
         ];
 
+        let mut turns: Vec<&str> = Vec::new();
         for (turn, (arrived, answered, tokens)) in timeline.into_iter().enumerate() {
-            let anchors = claude_code("hello");
+            turns.extend(["and then?", "here you go"]);
+            let anchors = session(&turns);
             let from_redis = redis.probe(scope, &anchors, arrived).await.unwrap();
             let from_memory = local.probe(scope, &anchors, arrived).await.unwrap();
             assert_eq!(
@@ -506,7 +536,7 @@ mod redis_backed {
     #[test]
     fn the_in_memory_structure_is_still_usable_on_its_own() {
         let mut table = ShadowTable::new(8);
-        let anchors = claude_code("hello");
+        let anchors = session(&["hello"]);
         let scope = fresh_scope("bare");
         table.observe(scope, &anchors, 41_928, 0);
         assert!(table.probe(scope, &anchors, MINUTE).is_warm());

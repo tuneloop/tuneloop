@@ -184,12 +184,7 @@ pub trait PinTable: Send + Sync {
 /// expired inside one would change the model mid-turn. Five minutes is the
 /// provider's own shortest cache lifetime rather than a number chosen here.
 pub fn pin_ttl_ms(anchors: &Anchors) -> u64 {
-    anchors
-        .stores()
-        .map(|(_, ttl_ms)| ttl_ms)
-        .max()
-        .unwrap_or(MIN_PIN_TTL_MS)
-        .max(MIN_PIN_TTL_MS)
+    anchors.longest_ttl_ms().max(MIN_PIN_TTL_MS)
 }
 
 /// The shortest lifetime any provider gives a cached prefix, and so the
@@ -837,6 +832,13 @@ mod tests {
 
     /// An hour breakpoint anywhere in the request sets the pin's lifetime: the
     /// pin has to outlive the longest thing a re-decision could throw away.
+    ///
+    /// "Anywhere" is the word doing the work, and this test earned it. The
+    /// lifetime used to be read off the anchors we *store*; when storing
+    /// narrowed to the tip alone, the 1h system breakpoint below stopped being
+    /// in that set and the answer silently became 5m — a pin expiring with 55
+    /// minutes of live system prompt still cached. See
+    /// [`crate::cache::Anchors::longest_ttl_ms`].
     #[test]
     fn the_longest_prefix_sets_it_rather_than_the_first() {
         let mixed = crate::cache::anchors(

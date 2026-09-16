@@ -36,11 +36,96 @@ PORT = 4337
 # fixtures stay representative of what a harness actually sends.
 SYSTEM_PROMPT = "You are Claude Code, Anthropic's official CLI. " * 200
 MONITOR_PROMPT = "You are a security monitor for autonomous AI coding agents.\n"
-PREFIX_TOKENS = 41928
+
+# What the mock says one position is worth. The system prompt is the bulk of a
+# real prefix, so it carries most of it and each message block adds a little --
+# which is the point: a prefix's size has to *depend on where it ends*, or the
+# per-key token count this check exists to verify cannot be wrong.
+SYSTEM_TOKENS = 41928
+BLOCK_TOKENS = 500
+WINDOW = 20
+RUNS = ("tool_use", "tool_result")
+
+
+def positions(body):
+    """Anthropic's position list: tools, system, then one per content block,
+    with consecutive tool_use and tool_result runs collapsed to one.
+
+    Returns [(text_key, marked, cumulative_tokens)].
+    """
+    flat = []
+    for tool in body.get("tools") or []:
+        flat.append((repr(tool), "tool", "cache_control" in tool, BLOCK_TOKENS))
+    sysv = body.get("system")
+    if isinstance(sysv, str):
+        flat.append((sysv, "text", False, SYSTEM_TOKENS))
+    elif isinstance(sysv, list):
+        for block in sysv:
+            flat.append((block.get("text", ""), block.get("type", "?"),
+                         "cache_control" in block, SYSTEM_TOKENS))
+    for message in body.get("messages") or []:
+        content = message.get("content")
+        role = message.get("role", "")
+        if isinstance(content, str):
+            flat.append((role + ":" + content, "text",
+                         "cache_control" in message, BLOCK_TOKENS))
+        elif isinstance(content, list):
+            for i, block in enumerate(content):
+                key = (role + ":" if i == 0 else "") + json.dumps(
+                    {k: v for k, v in block.items() if k != "cache_control"},
+                    sort_keys=True)
+                flat.append((key, block.get("type", "?"),
+                             "cache_control" in block, BLOCK_TOKENS))
+
+    out, previous = [], None
+    for key, kind, marked, tokens in flat:
+        if kind in RUNS and kind == previous and out:
+            prior_key, prior_marked, prior_tokens = out[-1]
+            out[-1] = (prior_key + key, prior_marked or marked, prior_tokens + tokens)
+        else:
+            running = out[-1][2] if out else 0
+            out.append((key, marked, running + tokens))
+        previous = kind
+
+    # Make each entry's key the cumulative prefix, not just its own block.
+    cumulative, prefix = [], ""
+    for key, marked, tokens in out:
+        prefix += key
+        cumulative.append((hashlib.sha256(prefix.encode()).hexdigest(), marked, tokens))
+    return cumulative
+
+
+def lookup(model, pos, built):
+    """Anthropic's backward walk: from the last breakpoint, back over WINDOW
+    positions, resuming at any earlier breakpoint. Returns the tokens of the
+    first prefix already built, or None.
+
+    This is the mechanism the gateway now emulates, so the mock has to have it.
+    A mock that only ever matched at an exact fixed position would report warm
+    or cold for reasons unrelated to what a provider does, and every assertion
+    below would be measuring the mock.
+    """
+    marks = [i for i, p in enumerate(pos) if p[1]]
+    if not marks:
+        return None
+    seen, start = set(), marks[-1]
+    while True:
+        low = max(0, start - WINDOW + 1)
+        for i in range(min(start, len(pos) - 1), low - 1, -1):
+            if i in seen:
+                continue
+            seen.add(i)
+            if (model, pos[i][0]) in built:
+                return pos[i][2]
+        earlier = [m for m in marks if m < low]
+        if not earlier:
+            return None
+        start = earlier[-1]
 
 
 class CachingAnthropic(BaseHTTPRequestHandler):
-    """Reports cache counts the way Anthropic does: built once, read after."""
+    """Reports cache counts the way Anthropic does: written at the last
+    breakpoint, found by walking backward from it."""
 
     protocol_version = "HTTP/1.1"
     built = set()
@@ -54,25 +139,27 @@ class CachingAnthropic(BaseHTTPRequestHandler):
         if self.path.endswith("/count_tokens"):
             return self.reply({"input_tokens": 100})
 
-        # The cacheable prefix is everything through the marked system block,
-        # which is what the gateway's own anchor covers. Keyed by model as well,
-        # because a provider's cache is per model and a mock that ignored that
-        # would make the model half of the gateway's key untestable.
-        marked = [b for b in body.get("system", []) if isinstance(b, dict)]
-        digest = hashlib.sha256(
-            json.dumps([body.get("model"), [b.get("text") for b in marked]],
-                       sort_keys=True).encode()
-        ).hexdigest()
-        anchored = any(b.get("cache_control") for b in marked)
+        # Keyed by model as well as by prefix, because a provider's cache is
+        # per model and a mock that ignored that would make the model half of
+        # the gateway's key untestable.
+        model = body.get("model")
+        pos = positions(body)
+        marks = [i for i, p in enumerate(pos) if p[1]]
 
         usage = {"input_tokens": 12, "output_tokens": 5,
                  "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
-        if anchored:
-            if digest in CachingAnthropic.built:
-                usage["cache_read_input_tokens"] = PREFIX_TOKENS
+        if marks:
+            tip = pos[marks[-1]]
+            found = lookup(model, pos, CachingAnthropic.built)
+            if found is not None:
+                # Read what was already there, and extend to this breakpoint.
+                usage["cache_read_input_tokens"] = found
+                usage["cache_creation_input_tokens"] = tip[2] - found
             else:
-                usage["cache_creation_input_tokens"] = PREFIX_TOKENS
-                CachingAnthropic.built.add(digest)
+                usage["cache_creation_input_tokens"] = tip[2]
+            # A write happens at every breakpoint the request declares.
+            for i in marks:
+                CachingAnthropic.built.add((model, pos[i][0]))
 
         self.reply({"id": "msg_shadow", "type": "message", "role": "assistant",
                     "model": body.get("model", "claude-haiku-4-5"),
@@ -166,31 +253,63 @@ def main():
 
         base = {"model": "claude-haiku-4-5", "max_tokens": 16, "system": system()}
 
+        # One session, appending -- which is what Claude Code actually sends.
+        # The sliding breakpoint rides the last message and every earlier one
+        # sheds its marker, so each turn's tip is a position no request has
+        # asked about before. A turn reads warm only by walking back.
+        def marked(text, kind="text", **extra):
+            return dict({"type": kind, "text": text,
+                         "cache_control": {"type": "ephemeral"}}, **extra)
+
+        turn_1 = [{"role": "user", "content": [marked("add a retry")]}]
         # 1. A developer's ask on a prefix nobody has built.
-        post(dict(base, messages=[
-            {"role": "user", "content": [{"type": "text", "text": "add a retry"}]}]))
-        # 2. The tool loop the ask set off.
-        post(dict(base, messages=[
+        post(dict(base, messages=turn_1))
+
+        turn_2 = [
             {"role": "user", "content": [{"type": "text", "text": "add a retry"}]},
             {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "t1", "name": "bash", "input": {}}]},
             {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}]))
-        # 3. A second ask, same prefix -- now warm.
-        post(dict(base, messages=[
-            {"role": "user", "content": [{"type": "text", "text": "now ship it"}]}]))
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok",
+                 "cache_control": {"type": "ephemeral"}}]}]
+        # 2. The tool loop the ask set off.
+        post(dict(base, messages=turn_2))
+
+        turn_3 = turn_2[:-1] + [
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+            {"role": "user", "content": [marked("now ship it")]}]
+        # 3. A second ask on the conversation so far -- now warm.
+        post(dict(base, messages=turn_3))
+
         # 4. The security monitor, on a lineage of its own.
         post({"model": "claude-haiku-4-5", "max_tokens": 64,
               "system": system(text=MONITOR_PROMPT),
               "messages": [{"role": "user", "content": "<transcript></transcript>"}]})
         # 5. count_tokens, which carries the whole conversation and is not a turn.
-        post(dict(base, messages=[
-            {"role": "user", "content": [{"type": "text", "text": "add a retry"}]}]),
-            path="/v1/messages/count_tokens")
+        post(dict(base, messages=turn_1), path="/v1/messages/count_tokens")
 
-        # 6. The same prefix under a second gateway name for the same model.
-        post(dict(base, model="shadow-haiku", messages=[
-            {"role": "user", "content": [{"type": "text", "text": "and again"}]}]))
+        # 6. The same conversation under a second gateway name for the same
+        #    model, continuing from turn 3.
+        turn_6 = turn_3[:-1] + [
+            {"role": "user", "content": [{"type": "text", "text": "now ship it"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "shipped"}]},
+            {"role": "user", "content": [marked("and again")]}]
+        post(dict(base, model="shadow-haiku", messages=turn_6))
+
+        # 7. A DIFFERENT session on the same machine: same system prompt, a
+        #    conversation of its own. The system prefix really is warm at the
+        #    provider -- it was built by the session above -- and this request
+        #    must still read cold, because nothing we wrote describes it.
+        #
+        #    This is the case that discriminates. Writing the request's total to
+        #    every anchor, as the table used to, leaves the shared system anchor
+        #    holding the *other* session's conversation length; this request
+        #    matches it and gets priced against a conversation it has no part
+        #    in. Every other check here passes under that bug.
+        post(dict(base, messages=[
+            {"role": "user", "content": [marked("unrelated: fix the flaky test")]}]))
 
         time.sleep(0.6)  # the record is emitted on body drop
 
@@ -198,9 +317,9 @@ def main():
             [os.path.join(BIN, "router"), "--spool", spool, "tail", "-n", "20", "--json"],
             capture_output=True, text=True, check=True)
         records = [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
-        if len(records) < 6:
-            raise SystemExit("expected 6 records, captured {}".format(len(records)))
-        ask, loop, second, monitor, counted, aliased = records[-6:]
+        if len(records) < 7:
+            raise SystemExit("expected 7 records, captured {}".format(len(records)))
+        ask, loop, second, monitor, counted, aliased, stranger = records[-7:]
 
         print("\n── which requests carry a decision ────────────────")
         failures += [not check("a typed ask is the developer's turn",
@@ -226,8 +345,14 @@ def main():
         failures += [not check("the next ask on it reads warm",
                                second.get("cache_warmth") == "warm",
                                str(second.get("cache_warmth")))]
+        # Not "warm" but *how much* -- and to the token. The count is a property
+        # of the key now, so the figure the table hands back has to be the size
+        # of the prefix the provider actually found, not of the request that
+        # last wrote there. Writing one request's total to every anchor passes
+        # the warm/cold check above and fails this one. See migration 015.
         failures += [not check("and predicts the prefix the provider reported",
-                               second.get("cache_prefix_tokens") == PREFIX_TOKENS,
+                               second.get("cache_prefix_tokens")
+                               == second.get("usage", {}).get("cache_read_tokens"),
                                "{} predicted, {} read".format(
                                    second.get("cache_prefix_tokens"),
                                    second.get("usage", {}).get("cache_read_tokens")))]
@@ -245,6 +370,34 @@ def main():
                                    aliased.get("model_upstream"),
                                    aliased.get("cache_warmth")))]
 
+        print("\n── a shared preamble is not a shared conversation ──")
+        # The discriminating case, and the only one here that fails under the
+        # bug migration 015 describes. A second session on the same machine
+        # sends the same system prompt, so the provider genuinely reads warm on
+        # it -- note the observed figure below is non-zero. What this request
+        # must not do is inherit the *other* session's conversation length.
+        #
+        # Under write-to-every-anchor the shared system digest holds that
+        # length, this request matches it, and a downgrade gets priced against
+        # a conversation it has no part in. Under tip-only writing the system
+        # anchor is never written at all, so the answer is cold.
+        failures += [not check("a fresh session is not priced against another's",
+                               stranger.get("cache_warmth") == "cold"
+                               and stranger.get("cache_prefix_tokens") is None,
+                               "{} / {} predicted, provider read {}".format(
+                                   stranger.get("cache_warmth"),
+                                   stranger.get("cache_prefix_tokens"),
+                                   stranger.get("usage", {}).get("cache_read_tokens")))]
+        # And the cost of that: §4.4's deliberate under-report. The provider is
+        # holding the system prefix and we say cold. A false cold buys one
+        # rebuild; a false warm holds a conversation against a prefix that is
+        # not there. This asserts the loss is in the safe direction, so that a
+        # future change moving it to the other one fails here.
+        failures += [not check("  and the miss is an under-report, not an over-",
+                               (stranger.get("cache_prefix_tokens") or 0)
+                               <= stranger.get("usage", {}).get("cache_read_tokens", 0),
+                               "§4.4's accepted coverage loss")]
+
         print("\n── the prediction is scoreable on its own row ─────")
         for name, r in (("first ask", ask), ("second ask", second), ("alias", aliased)):
             observed = r.get("usage", {}).get("cache_read_tokens", 0) > 0
@@ -258,9 +411,9 @@ def main():
         print("\n── nothing was routed differently ─────────────────")
         failures += [not check("every request served the model asked for",
                                all(r.get("model_upstream") == "claude-haiku-4-5"
-                                   for r in records[-6:]), "shadow means shadow")]
+                                   for r in records[-7:]), "shadow means shadow")]
         failures += [not check("no classifier ran",
-                               all(r.get("classifier_ms") is None for r in records[-6:]))]
+                               all(r.get("classifier_ms") is None for r in records[-7:]))]
     finally:
         proc.terminate()
         try:

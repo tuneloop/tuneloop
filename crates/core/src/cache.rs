@@ -46,6 +46,46 @@
 //! that mistake wrote entries for prefixes Anthropic was holding nothing for,
 //! and produced the only false "warm" answers this table has ever given.
 //!
+//! ## How a prefix is found
+//!
+//! A provider does not test the boundaries we happen to care about. Anthropic
+//! walks *backward* from the last breakpoint over roughly 20 positions, and a
+//! position is one content block, with consecutive `tool_use` and consecutive
+//! `tool_result` runs collapsed to one. So the read path emulates that walk
+//! rather than testing for exact matches at a couple of fixed places. An
+//! earlier breakpoint further back resumes the walk with a window of its own,
+//! which is what lets a long conversation still reach its system prompt.
+//!
+//! This costs a wider probe — a median of 20 digests where the old code asked
+//! about 2, measured over the captured corpus — and what it buys is not a
+//! warm/cold answer but a *true* one. Testing two fixed anchors did find the
+//! system prompt, reliably: those digests are identical turn after turn, so the
+//! old read path answered warm nearly every time. What it could never find was
+//! any prefix the conversation had added since, because the tip moves every
+//! turn and nothing ever probed where it had moved to. Warm against the system
+//! prompt while reporting the whole request's cached total as its size is the
+//! failure this replaces — see [`ShadowTable::observe`] and migration 015.
+//!
+//! Replayed over consecutive turns of captured sessions, the walk finds what
+//! the previous turn stored 9 times out of 9, at candidate rank 1 to 4.
+//!
+//! ## Why a text block is canonicalised
+//!
+//! Claude Code spells one message two ways depending on where its sliding
+//! breakpoint is. The message the breakpoint sits on goes out as a one-element
+//! content array — `[{"text": …, "cache_control": …}]`, frequently with no
+//! `type` key at all — and the very same message goes out as a bare string once
+//! the breakpoint has moved past it. Hashing those literally changes the prefix
+//! through that message when nothing about the conversation changed, which
+//! breaks the walk above on exactly the turns it exists for.
+//!
+//! Anthropic evidently canonicalises, and their own numbers say so: a turn
+//! reported `cache_read` of 43,109 against the `cache_write` of 43,109 that the
+//! previous turn had left at that breakpoint, across a re-spelling of it. So
+//! [`hash_content`] folds all three spellings — bare string, typed block,
+//! untyped block — onto identical bytes. Without it the walkback reports cold
+//! on every user-ask turn, which is every turn a developer makes.
+//!
 //! ## Whose cache
 //!
 //! The key names a *cache tenant*, and the tenant is the provider's, not ours:
@@ -114,6 +154,9 @@ pub struct Anchors {
     /// Longest prefix first, so the first live entry found is the best one.
     probe: Vec<u64>,
     store: Vec<Anchor>,
+    /// The longest lifetime any breakpoint in this request declared, whether or
+    /// not it is one we record. See [`Anchors::longest_ttl_ms`].
+    longest_ttl_ms: u64,
 }
 
 impl Anchors {
@@ -125,9 +168,16 @@ impl Anchors {
         self.probe.is_empty() && self.store.is_empty()
     }
 
-    /// How many digests a probe walks. The reason message-tail breakpoints are
-    /// excluded: keeping them took the median from 8 to 53 and changed no
-    /// answer.
+    /// How many digests a probe walks: a median of 20 and a tail of 38 over the
+    /// captured corpus, which is the window doing its job rather than a number
+    /// to tune down.
+    ///
+    /// It used to be 2, and that was not a cheaper way of getting the same
+    /// answer. Those two were the fixed system anchors, which survive
+    /// unchanged from turn to turn — so the old probe kept finding them and
+    /// kept reporting the size of whatever conversation had last written
+    /// there. The extra digests here are the conversation's own positions,
+    /// which is where a turn's real prefix lives.
     pub fn probe_len(&self) -> usize {
         self.probe.len()
     }
@@ -147,14 +197,36 @@ impl Anchors {
     pub fn stores(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.store.iter().map(|a| (a.digest, a.ttl_ms))
     }
+
+    /// How long the longest-lived prefix in this request survives at the
+    /// provider — over every breakpoint the client declared, not just the one
+    /// we record.
+    ///
+    /// The distinction is the whole reason this is a separate field. We store
+    /// at the tip alone, because the tip is the only position whose token count
+    /// the response actually measures. But a pin exists to stop a re-decision
+    /// throwing away something the provider is *holding*, and the provider is
+    /// holding every breakpoint it was given. A Claude Code body marks its
+    /// system prompt for an hour and its last message for five minutes; reading
+    /// the lifetime off the stored set would say five minutes and let the pin
+    /// expire with 55 minutes of cached system prompt still live.
+    pub fn longest_ttl_ms(&self) -> u64 {
+        self.longest_ttl_ms
+    }
 }
 
 /// What the table knows about this request's prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Warmth {
-    /// A live entry. `tokens` is the prefix size the provider last reported
-    /// for it — the volume that has to be rebuilt if this request moves to
+    /// A live entry. `tokens` is the size of **the prefix this key covers** —
+    /// everything from the start of the request up to the breakpoint that was
+    /// found, and so the volume that has to be rebuilt if this request moves to
     /// another model.
+    ///
+    /// A per-key property, not a per-request one. The probe walks backward and
+    /// stops at the first live entry, which may be several positions behind the
+    /// tip; the count it reads out has to describe *that* position, or a
+    /// conversation is priced at a length it does not have.
     ///
     /// It is an observation rather than an estimate: replayed against the next
     /// turn's reported usage it lands within a median 0%.
@@ -405,6 +477,27 @@ impl ShadowTable {
     /// nothing, which is precisely backwards: a build is the most expensive
     /// prefix there is and the one most worth not throwing away.
     ///
+    /// That sum is a property of **one** prefix: the longest one this request
+    /// declared. So it is written at the tip and nowhere else, and
+    /// [`Anchors::stores`] holds at most one anchor. Writing it to every
+    /// breakpoint, as this used to, gave a 40k count to a system prompt worth
+    /// 3k — and since a probe answers with the first live entry it finds, the
+    /// next turn read that inflated figure back out and priced a switch it had
+    /// no business pricing.
+    ///
+    /// A *fixed* tip — one on the system prompt or the tool definitions, with
+    /// no message breakpoint anywhere after it — is not written at all. The sum
+    /// would in fact be accurate for it, since a provider caches up to the last
+    /// breakpoint and no further. But Claude Code does not send that request:
+    /// it always marks a message, so in real traffic the fixed anchors are
+    /// never the tip and this branch is the one nothing exercises. An entry
+    /// written down a path no captured request takes is an entry whose count
+    /// has never been checked against a provider's own number, and this table's
+    /// whole claim is that its figures are observations rather than estimates.
+    /// A probe that finds nothing else reads `Cold`, which understates the
+    /// prefix — the safe direction, costing one rebuild we might have avoided
+    /// rather than holding a conversation against a prefix that is not there.
+    ///
     /// Anthropic reports both in `message_start`, which arrives at first token
     /// rather than at the end of the stream.
     ///
@@ -532,116 +625,228 @@ pub fn anchors(body: &[u8], wire: Wire) -> Anchors {
 /// As [`anchors`], for a caller that has already parsed the body — which the
 /// routing path has, because turn detection parsed it first.
 pub fn anchors_of(value: &serde_json::Value, wire: Wire) -> Anchors {
-    let segments = segments(value, wire);
-    if segments.is_empty() {
+    let blocks = segments(value, wire);
+    if blocks.is_empty() {
         return Anchors::default();
     }
 
-    // Which boundaries are worth a digest, decided before any hashing starts.
+    // One pass over the request, hashing every block in provider order.
     //
-    // On a declared request that is two of a median ten segments, and taking
-    // the snapshot everywhere anyway would be the thing dropping the
-    // message-tail breakpoints was meant to avoid.
-    let wanted: Vec<usize> = match anchoring(wire) {
-        // The provider holds what it was sent, so every boundary is worth
-        // looking at: the entry we want was written at whatever length the
-        // conversation happened to be last turn.
-        Anchoring::Implicit => (0..segments.len()).collect(),
-        Anchoring::Declared => {
-            let declared: Vec<usize> = segments
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.declared)
-                .map(|(i, _)| i)
-                .collect();
-            // Declared, and nothing declared: the client asked for no caching,
-            // so there is neither anything to find nor anything to leave.
-            if declared.is_empty() {
-                return Anchors::default();
-            }
-            // Breakpoints inside the conversation are dropped. Claude Code
-            // declares four — two fixed at the end of the system prompt, two
-            // sliding along the message tail — and the sliding pair sits at a
-            // different place every turn, so an entry stored there is written
-            // once and never looked for again. Dropping them took the median
-            // probe from 53 digests to 2 and changed no warm/cold answer on
-            // any captured request. The fallback is not dead code: it is what
-            // keeps a client that marks *only* the tail from being invisible
-            // to the table entirely.
-            let fixed: Vec<usize> = declared
-                .iter()
-                .copied()
-                .filter(|i| segments[*i].fixed)
-                .collect();
-            if fixed.is_empty() {
-                declared
-            } else {
-                fixed
-            }
-        }
-    };
-
-    // One pass over the request, snapshotting the running digest at each
-    // wanted boundary. `Sha256::clone` copies 100-odd bytes of state, so a
-    // snapshot costs nothing next to hashing the content itself.
+    // Two lists come out of it, and they are no longer the same list. The
+    // provider *writes* only at breakpoints, but it *reads* by walking
+    // backward over positions nobody ever wrote — so the places worth looking
+    // and the places worth recording are different questions with different
+    // answers. `Sha256::clone` copies 100-odd bytes of state, so a snapshot
+    // costs nothing next to hashing the content itself.
     let mut running = Sha256::new();
-    let mut wanted = wanted.into_iter().peekable();
-    let mut anchors = Vec::new();
-    for (index, segment) in segments.iter().enumerate() {
-        hash_into(&mut running, segment.value);
-        if wanted.peek() == Some(&index) {
-            wanted.next();
-            anchors.push(Anchor {
-                digest: truncate(running.clone()),
-                ttl_ms: segment.ttl_ms.unwrap_or(DEFAULT_TTL_MS),
+    let mut positions: Vec<u64> = Vec::new();
+    let mut declared: Vec<Declared> = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if let Some(role) = block.role {
+            hash_role(&mut running, role);
+        }
+        hash_content(&mut running, block.content);
+
+        // A breakpoint snapshots at the block it sits on, which is not always
+        // the end of the position: a run collapses several blocks into one.
+        if let Some(ttl_ms) = block.ttl_ms {
+            declared.push(Declared {
+                anchor: Anchor {
+                    digest: truncate(running.clone()),
+                    ttl_ms,
+                },
+                position: block.position,
+                fixed: block.fixed,
             });
         }
+        let ends_position = blocks
+            .get(index + 1)
+            .is_none_or(|next| next.position != block.position);
+        if ends_position {
+            positions.push(truncate(running.clone()));
+        }
     }
-    // Longest prefix first, so the first live entry a probe finds is the best
-    // one. A conversation whose tail has moved on may still have a shorter
-    // prefix live, and reporting that one under-states what is at stake by
-    // exactly the amount that decides the switch.
-    anchors.reverse();
 
     match anchoring(wire) {
         Anchoring::Implicit => {
-            let tip = Anchor {
-                ttl_ms: IMPLICIT_TTL_MS,
-                ..anchors[0]
-            };
+            // The provider holds everything it was sent, so every boundary is
+            // worth looking at: the entry we want was written at whatever
+            // length the conversation happened to be last turn. One thing to
+            // record — the tip — and the next turn finds it by probing.
+            let mut probe = positions.clone();
+            probe.reverse();
             Anchors {
-                probe: anchors.iter().map(|a| a.digest).collect(),
-                // One thing to record: the provider now holds everything it
-                // was just sent, and the next turn will find it by probing.
-                store: vec![tip],
+                store: positions
+                    .last()
+                    .map(|digest| Anchor {
+                        digest: *digest,
+                        ttl_ms: IMPLICIT_TTL_MS,
+                    })
+                    .into_iter()
+                    .collect(),
+                probe,
+                longest_ttl_ms: IMPLICIT_TTL_MS,
             }
         }
-        // Look and record in exactly the same places, because that is exactly
-        // where the provider will keep something.
-        Anchoring::Declared => Anchors {
-            probe: anchors.iter().map(|a| a.digest).collect(),
-            store: anchors,
-        },
+        Anchoring::Declared => {
+            // Declared, and nothing declared: the client asked for no caching,
+            // so there is neither anything to find nor anything to leave.
+            let Some(tip) = declared.last() else {
+                return Anchors::default();
+            };
+            let marks: Vec<usize> = declared.iter().map(|d| d.position).collect();
+            Anchors {
+                probe: walkback(&positions, &marks, tip.position),
+                // Only the tip carries a measurable token count, and a fixed
+                // tip carries none at all — see [`ShadowTable::observe`].
+                store: if tip.fixed {
+                    Vec::new()
+                } else {
+                    vec![tip.anchor]
+                },
+                // Over every breakpoint, not just the stored one: the pin has
+                // to outlive what the provider holds, not what we record.
+                longest_ttl_ms: declared
+                    .iter()
+                    .map(|d| d.anchor.ttl_ms)
+                    .max()
+                    .unwrap_or_default(),
+            }
+        }
     }
 }
 
-/// One unit of the prefix a provider builds, in the order it builds it.
-struct Segment<'a> {
-    value: &'a serde_json::Value,
-    /// The client marked a breakpoint at the end of this segment.
-    declared: bool,
-    /// This segment sits in the part of the request that does not move with
-    /// the conversation — tools and the system prompt.
+/// A breakpoint the client declared, and where it fell.
+#[derive(Debug, Clone, Copy)]
+struct Declared {
+    anchor: Anchor,
+    position: usize,
     fixed: bool,
-    ttl_ms: Option<u64>,
 }
 
-/// Split a request into the units the provider hashes, in its own order.
+/// How far back the provider looks before giving up, counting the breakpoint
+/// itself as the first position.
+const WINDOW: usize = 20;
+
+/// The candidates a probe walks, in the order Anthropic checks them.
+///
+/// From the tip breakpoint, back one position at a time for up to [`WINDOW`]
+/// of them; on exhaustion, resume from the next explicit breakpoint earlier and
+/// walk its own window; and so on to the front of the request. Every position
+/// is a candidate, not just the declared ones, because the backward walk is
+/// looking for prior *writes* and a previous turn's breakpoint sits at a
+/// position this turn declares nothing at.
+///
+/// Longest prefix first is preserved throughout, which is what lets a probe
+/// stop at the first live entry it finds: cumulative token counts make the
+/// longest match the largest figure, so the first hit is also the best one.
+fn walkback(positions: &[u64], marks: &[usize], tip: usize) -> Vec<u64> {
+    let mut out = Vec::with_capacity(WINDOW);
+    let mut seen = vec![false; positions.len()];
+    let mut start = tip;
+    loop {
+        let low = start.saturating_sub(WINDOW - 1);
+        for index in (low..=start.min(positions.len().saturating_sub(1))).rev() {
+            if !std::mem::replace(&mut seen[index], true) {
+                out.push(positions[index]);
+            }
+        }
+        // Checking stops at the end of a window, or resumes from the next
+        // explicit breakpoint earlier if there is one.
+        match marks.iter().rev().find(|mark| **mark < low) {
+            Some(earlier) => start = *earlier,
+            None => return out,
+        }
+    }
+}
+
+/// One content block of the prefix, in the order the provider hashes it.
+///
+/// A block, not a message. Anthropic counts *positions* per content block with
+/// runs collapsed (§3 of the design), and a message is one position only when
+/// it holds one block. Counting per message undercounts: captured traffic has
+/// assistant turns of `[thinking, tool_use]` and user turns of four
+/// consecutive text blocks, which a per-message walk would score as one
+/// position each. An undercounted walk reaches *further* back than the
+/// provider's own window and reports a match at a position it has already
+/// abandoned — a false warm, which is the one error class this table has none
+/// of.
+struct Block<'a> {
+    content: Content<'a>,
+    /// The run-collapsed position this block belongs to. Consecutive blocks
+    /// share one when they are a run (see [`Blocks::push`]).
+    position: usize,
+    /// The role of the message this block opens, on its first block only.
+    role: Option<&'a str>,
+    /// A breakpoint declared on *this block*, with the lifetime it named.
+    ///
+    /// On the block, not on the message around it. An earlier version
+    /// attributed a breakpoint found anywhere in a message to the message as a
+    /// whole, which put the digest boundary at the end of the message — so
+    /// wherever the marker was not on the final block, the digest covered bytes
+    /// the provider's entry did not. Captured traffic puts it on a non-final
+    /// block in 4 of 21 message breakpoints, so this was not hypothetical.
+    ttl_ms: Option<u64>,
+    /// This block sits in the part of the request that does not move with the
+    /// conversation — tools and the system prompt.
+    fixed: bool,
+}
+
+/// Blocks in provider order, assigning each to a run-collapsed position.
+struct Blocks<'a> {
+    out: Vec<Block<'a>>,
+    position: usize,
+    previous: Option<&'a str>,
+}
+
+/// The block types a consecutive run of collapses into one position (§3), so
+/// that a turn with many parallel tool calls does not push the previous
+/// request's entry out of the twenty-position window on its own.
+const RUNS: [&str; 2] = ["tool_use", "tool_result"];
+
+impl<'a> Blocks<'a> {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            position: 0,
+            previous: None,
+        }
+    }
+
+    fn push(
+        &mut self,
+        content: Content<'a>,
+        kind: Option<&'a str>,
+        role: Option<&'a str>,
+        ttl_ms: Option<u64>,
+        fixed: bool,
+    ) {
+        let runs_on = matches!(kind, Some(kind) if RUNS.contains(&kind)) && kind == self.previous;
+        if !self.out.is_empty() && !runs_on {
+            self.position += 1;
+        }
+        self.previous = kind;
+        self.out.push(Block {
+            content,
+            position: self.position,
+            role,
+            ttl_ms,
+            fixed,
+        });
+    }
+}
+
+/// The `type` of a content block, which is what decides whether it runs on.
+fn kind_of(value: &serde_json::Value) -> Option<&str> {
+    value.get("type")?.as_str()
+}
+
+/// Split a request into the blocks the provider hashes, in its own order.
 ///
 /// Tools, then system, then the conversation. That order is the provider's,
 /// not ours, and getting it wrong would produce digests that never match
 /// anything — a table that is silently always cold.
-fn segments(value: &serde_json::Value, wire: Wire) -> Vec<Segment<'_>> {
+fn segments(value: &serde_json::Value, wire: Wire) -> Vec<Block<'_>> {
     let (system_key, conversation_key) = match wire {
         Wire::AnthropicMessages => ("system", "messages"),
         Wire::OpenaiResponses => ("instructions", "input"),
@@ -649,36 +854,27 @@ fn segments(value: &serde_json::Value, wire: Wire) -> Vec<Segment<'_>> {
         Wire::OpenaiChatCompletions => return Vec::new(),
     };
 
-    let mut out = Vec::new();
+    let mut blocks = Blocks::new();
 
     if let Some(tools) = value.get("tools").and_then(|t| t.as_array()) {
         for tool in tools {
-            let mark = marker(tool);
-            out.push(Segment {
-                value: tool,
-                declared: mark.is_some(),
-                fixed: true,
-                ttl_ms: mark,
-            });
+            blocks.push(Content::Block(tool), None, None, marker(tool), true);
         }
     }
 
     match value.get(system_key) {
-        Some(text @ serde_json::Value::String(_)) => out.push(Segment {
-            value: text,
-            declared: false,
-            fixed: true,
-            ttl_ms: None,
-        }),
-        Some(serde_json::Value::Array(blocks)) => {
-            for block in blocks {
-                let mark = marker(block);
-                out.push(Segment {
-                    value: block,
-                    declared: mark.is_some(),
-                    fixed: true,
-                    ttl_ms: mark,
-                });
+        Some(serde_json::Value::String(text)) => {
+            blocks.push(Content::Text(text), Some(TEXT), None, None, true);
+        }
+        Some(serde_json::Value::Array(items)) => {
+            for block in items {
+                blocks.push(
+                    Content::Block(block),
+                    kind_of(block),
+                    None,
+                    marker(block),
+                    true,
+                );
             }
         }
         _ => {}
@@ -686,32 +882,47 @@ fn segments(value: &serde_json::Value, wire: Wire) -> Vec<Segment<'_>> {
 
     if let Some(items) = value.get(conversation_key).and_then(|m| m.as_array()) {
         for item in items {
-            let mark = marker_within(item);
-            out.push(Segment {
-                value: item,
-                declared: mark.is_some(),
-                fixed: false,
-                ttl_ms: mark,
-            });
+            let role = item.get("role").and_then(serde_json::Value::as_str);
+            match item.get("content") {
+                // A message whose content is a bare string carries any
+                // breakpoint on the message itself, there being no block to
+                // put it on.
+                Some(serde_json::Value::String(text)) => {
+                    blocks.push(Content::Text(text), Some(TEXT), role, marker(item), false);
+                }
+                Some(serde_json::Value::Array(content)) => {
+                    for (index, block) in content.iter().enumerate() {
+                        blocks.push(
+                            Content::Block(block),
+                            kind_of(block),
+                            // The role opens the message, so it is hashed once,
+                            // before the first block.
+                            (index == 0).then_some(role).flatten(),
+                            marker(block),
+                            false,
+                        );
+                    }
+                }
+                // No `content` at all is still one position: an OpenAI
+                // `function_call_output` carries its payload under `output`.
+                _ => blocks.push(
+                    Content::Block(item),
+                    kind_of(item),
+                    role,
+                    marker(item),
+                    false,
+                ),
+            }
         }
     }
 
-    out
+    blocks.out
 }
 
 /// The TTL of a breakpoint declared directly on this value, if there is one.
 fn marker(value: &serde_json::Value) -> Option<u64> {
     let control = value.get("cache_control")?;
     Some(ttl_of(control))
-}
-
-/// A message carries its breakpoint on one of its content blocks rather than
-/// on the message, so the marker has to be looked for one level down.
-fn marker_within(message: &serde_json::Value) -> Option<u64> {
-    if let Some(direct) = marker(message) {
-        return Some(direct);
-    }
-    message.get("content")?.as_array()?.iter().find_map(marker)
 }
 
 fn ttl_of(control: &serde_json::Value) -> u64 {
@@ -722,12 +933,111 @@ fn ttl_of(control: &serde_json::Value) -> u64 {
     }
 }
 
+/// One content block, in the form the provider hashes it.
+///
+/// The two spellings exist because Claude Code uses both for the same text —
+/// see [`hash_text_block`], which is where that is argued.
+#[derive(Debug, Clone, Copy)]
+enum Content<'a> {
+    /// A block as the client sent it.
+    Block(&'a serde_json::Value),
+    /// A bare string standing for `{"type":"text","text":…}`.
+    Text(&'a str),
+}
+
+/// Hash one block, canonicalising the spellings of a text block into one.
+fn hash_content(hasher: &mut Sha256, content: Content<'_>) {
+    match content {
+        Content::Text(text) => hash_text_block(hasher, text),
+        Content::Block(value) => match as_text_block(value) {
+            Some(text) => hash_text_block(hasher, text),
+            None => hash_into(hasher, value),
+        },
+    }
+}
+
+/// The text of a block that is *only* text, or `None` for anything richer.
+///
+/// Deliberately strict. A block carrying anything beyond `type` and `text` —
+/// `citations`, say — is hashed as the object it is, because folding it to its
+/// text would make two different blocks identical, and that is a false warm.
+fn as_text_block(value: &serde_json::Value) -> Option<&str> {
+    let map = value.as_object()?;
+    let text = map.get("text")?.as_str()?;
+    // An absent `type` is a text block: that is one of the three spellings.
+    match map.get("type") {
+        Some(serde_json::Value::String(kind)) if kind == TEXT => {}
+        None => {}
+        _ => return None,
+    }
+    map.keys()
+        .all(|key| matches!(key.as_str(), "text" | "type" | CACHE_CONTROL_KEY))
+        .then_some(text)
+}
+
+/// Write a text block in the one canonical form, whichever way it was spelled.
+///
+/// Claude Code sends the same text three ways, and which one it picks depends
+/// on where a breakpoint is: a message it is *marking* goes out as a
+/// one-element content array, `[{"text":…,"cache_control":…}]`, and the same
+/// message goes out as a bare `"…"` on the next turn once the sliding
+/// breakpoint has moved past it. Captured traffic has this happen to every
+/// message that ever carries a breakpoint.
+///
+/// Hashing those as written makes the prefix through that message change when
+/// nothing about the conversation did, so the entry stored at the breakpoint is
+/// never found again. Anthropic does not have that problem, and the capture
+/// says so rather than the documentation: on the turn after the flip they
+/// reported `cache_read` equal, to the token, to what the previous turn wrote
+/// at that very breakpoint. They canonicalise; matching them is not a liberty.
+///
+/// The bytes are exactly what [`hash_into`] writes for
+/// `{"text":…,"type":"text"}` — `serde_json` orders map keys and `text` sorts
+/// before `type` — so a block already spelled that way hashes as it always did.
+/// That is what keeps the system-prompt anchors, the only ones in the table
+/// today, at the digests they already have.
+fn hash_text_block(hasher: &mut Sha256, text: &str) {
+    hasher.update(b"{");
+    hash_key(hasher, "text");
+    hash_str(hasher, text);
+    hash_key(hasher, "type");
+    hash_str(hasher, TEXT);
+    hasher.update(b"}");
+}
+
+/// The role of the message a block came from, hashed before its first block.
+///
+/// Per-block hashing would otherwise drop it, and a conversation is not the
+/// same conversation with the speakers swapped: without this, one turn's
+/// `user: "ok"` and the next turn's `assistant: "ok"` hash alike, and two
+/// conversations that differ only in who said what collide. A false warm.
+fn hash_role(hasher: &mut Sha256, role: &str) {
+    hasher.update(b"r");
+    hasher.update((role.len() as u64).to_le_bytes());
+    hasher.update(role.as_bytes());
+}
+
+fn hash_key(hasher: &mut Sha256, key: &str) {
+    hasher.update((key.len() as u64).to_le_bytes());
+    hasher.update(key.as_bytes());
+}
+
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    // Length-prefixed so `["ab","c"]` and `["a","bc"]` differ.
+    hasher.update(b"s");
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
 /// Feed one value to the hasher in a canonical form, skipping `cache_control`.
 ///
 /// Stripping the marker is the point. Claude Code moves its two sliding
 /// breakpoints forward every turn, so the *same* system block is marked on one
 /// request and not the next. Hashing the marker along with the content would
 /// make those two blocks different blocks, and every turn would look cold.
+///
+/// Stripping it is necessary and *not* sufficient: the block's own shape moves
+/// with the marker too. See [`hash_text_block`].
 ///
 /// Nothing is allocated: this walks the parsed value and writes into the
 /// hasher directly, rather than re-serialising a stripped copy of a body that
@@ -740,12 +1050,7 @@ fn hash_into(hasher: &mut Sha256, value: &serde_json::Value) {
             hasher.update(b"#");
             hasher.update(n.to_string().as_bytes());
         }
-        serde_json::Value::String(s) => {
-            // Length-prefixed so `["ab","c"]` and `["a","bc"]` differ.
-            hasher.update(b"s");
-            hasher.update((s.len() as u64).to_le_bytes());
-            hasher.update(s.as_bytes());
-        }
+        serde_json::Value::String(s) => hash_str(hasher, s),
         serde_json::Value::Array(items) => {
             hasher.update(b"[");
             for item in items {
@@ -761,8 +1066,7 @@ fn hash_into(hasher: &mut Sha256, value: &serde_json::Value) {
                 if key == CACHE_CONTROL_KEY {
                     continue;
                 }
-                hasher.update((key.len() as u64).to_le_bytes());
-                hasher.update(key.as_bytes());
+                hash_key(hasher, key);
                 hash_into(hasher, child);
             }
             hasher.update(b"}");
@@ -782,6 +1086,9 @@ fn truncate(hasher: Sha256) -> u64 {
 }
 
 const CACHE_CONTROL_KEY: &str = "cache_control";
+/// The one block type that has more than one spelling — see
+/// [`hash_text_block`].
+const TEXT: &str = "text";
 
 /// Anthropic's default breakpoint lifetime.
 const DEFAULT_TTL_MS: u64 = 5 * 60 * 1000;
@@ -832,14 +1139,122 @@ mod tests {
     /// block is marked on one request and unmarked on the next. Hashing the
     /// marker with the content would make those two different blocks, and
     /// every single turn would read cold.
+    ///
+    /// **Do not delete the `cache_control` skip in `hash_into` to make some
+    /// other test pass.** This is the one asserting it, and the failure it
+    /// prevents is silent: the table keeps answering, it just answers `Cold`
+    /// for every request forever, and the only symptom is a bill.
     #[test]
     fn moving_a_breakpoint_does_not_change_the_prefix_it_covers() {
         let marked = anth(&claude_code("hello", true));
         let unmarked = anth(&claude_code("hello", false));
-        assert_eq!(
-            marked.probe, unmarked.probe,
-            "the content is identical; only the marker moved"
+        // Marking the tail adds a candidate at the tail's own position; every
+        // position both requests reach has to hash identically, because the
+        // content there is byte-for-byte the same.
+        assert!(
+            marked.probe.ends_with(&unmarked.probe),
+            "the content is identical; only the marker moved\n \
+             marked:   {:?}\n unmarked: {:?}",
+            marked.probe,
+            unmarked.probe,
         );
+    }
+
+    /// The second half of the same problem, and the one that is *not* fixed by
+    /// stripping the marker — found in captured traffic rather than predicted.
+    ///
+    /// Claude Code spells a message's content two ways depending on where the
+    /// sliding breakpoint is. A message it is marking goes out as a
+    /// one-element content array; once the breakpoint moves past it, the same
+    /// message goes out as a bare string. Hashing those as written changes the
+    /// prefix through that message when nothing about the conversation did,
+    /// and the entry stored at that breakpoint is never found again.
+    ///
+    /// Anthropic canonicalises them — on the turn after a flip they reported
+    /// `cache_read` equal, to the token, to what the previous turn wrote at
+    /// that very breakpoint. See [`hash_text_block`].
+    #[test]
+    fn the_two_spellings_of_a_text_block_hash_alike() {
+        // Turn N: the sliding breakpoint is on this message, so Claude Code
+        // sends it as a one-element content array carrying the marker.
+        let marking = anth(
+            r#"{"system":"s","messages":[
+                 {"role":"user","content":[{"text":"hi","cache_control":{"type":"ephemeral"}}]}]}"#,
+        );
+        // Turn N+1: the breakpoint has moved on, and the very same message
+        // goes out as a bare string instead.
+        let moved_on = anth(
+            r#"{"system":"s","messages":[
+                 {"role":"user","content":"hi"},
+                 {"role":"assistant","content":[{"type":"text","text":"ok","cache_control":{"type":"ephemeral"}}]}]}"#,
+        );
+        assert!(
+            moved_on.probe.contains(&marking.probe[0]),
+            "turn N+1 has to be able to find what turn N left at that breakpoint\n \
+             stored: {:?}\n candidates: {:?}",
+            marking.probe[0],
+            moved_on.probe,
+        );
+    }
+
+    /// The same canonicalisation stated directly: the spelling of a text block
+    /// is not part of what it says. Three spellings, one prefix.
+    ///
+    /// The untyped one is the load-bearing case. A bare string and a `{"type":
+    /// "text"}` block already agree by coincidence — `serde_json` orders object
+    /// keys alphabetically, so `text` precedes `type` and the generic encoding
+    /// lands on the canonical bytes by itself. Claude Code's untyped block does
+    /// not, and it is the one it sends.
+    #[test]
+    fn a_text_block_hashes_the_same_however_it_is_spelled() {
+        // A trailing marked message, so each variant has a tip to walk back
+        // from and the position under test is behind it.
+        let said = |content: &str| {
+            anth(&format!(
+                r#"{{"system":"s","messages":[{{"role":"user","content":{content}}},
+                     {{"role":"user","content":[{{"type":"text","text":"go","cache_control":{{}}}}]}}]}}"#
+            ))
+        };
+        let bare = said(r#""hi""#);
+        let typed = said(r#"[{"type":"text","text":"hi"}]"#);
+        let untyped = said(r#"[{"text":"hi"}]"#);
+
+        assert_eq!(bare.probe, typed.probe);
+        assert_eq!(
+            bare.probe, untyped.probe,
+            "a text block with no `type` is still a text block"
+        );
+    }
+
+    /// The limit of that canonicalisation, and why it is written strictly. A
+    /// block carrying anything beyond `type` and `text` is hashed as the object
+    /// it is: folding it to its text would make two blocks that differ
+    /// identical, which is a false warm rather than a missed saving.
+    #[test]
+    fn a_block_that_is_more_than_its_text_is_not_folded_into_it() {
+        let plain = anth(r#"{"system":[{"type":"text","text":"hi","cache_control":{}}]}"#);
+        let richer =
+            anth(r#"{"system":[{"type":"text","text":"hi","citations":[1],"cache_control":{}}]}"#);
+        assert_ne!(plain.probe, richer.probe);
+    }
+
+    /// Per-block hashing drops the message wrapper, and with it the role, so
+    /// the role is hashed back in ahead of each message's first block. Without
+    /// that, a conversation is the same conversation with the speakers
+    /// swapped — two different histories, one digest, a false warm.
+    #[test]
+    fn who_said_what_is_part_of_the_prefix() {
+        let one = anth(
+            r#"{"system":"s","messages":[{"role":"user","content":"a"},
+                                         {"role":"assistant","content":"b"},
+                                         {"role":"user","content":"c","cache_control":{}}]}"#,
+        );
+        let swapped = anth(
+            r#"{"system":"s","messages":[{"role":"assistant","content":"a"},
+                                         {"role":"user","content":"b"},
+                                         {"role":"user","content":"c","cache_control":{}}]}"#,
+        );
+        assert_ne!(one.probe, swapped.probe);
     }
 
     #[test]
@@ -851,17 +1266,27 @@ mod tests {
         );
     }
 
-    /// The property that makes a lookup across turns possible at all, and the
-    /// one that reads as a bug until it is stated: typing a new ask does not
-    /// move the anchor, because the anchor covers the system prefix and the
-    /// ask lands after it. If it did move, every turn would store an entry
-    /// nothing would ever look for again — which is what the message-tail
-    /// breakpoints do, and why they are dropped.
+    /// Typing a new ask moves the tip and nothing before it.
+    ///
+    /// This used to assert that the whole probe was unchanged, which was true
+    /// only because message breakpoints were dropped: the sole anchor sat in
+    /// the system prompt, ahead of anything the user typed. Now the tip covers
+    /// the ask and so moves with it, while every earlier position — the tools
+    /// and the system prompt, which is where the bulk of the prefix is —
+    /// hashes exactly as before.
     #[test]
-    fn a_new_ask_does_not_move_the_anchor() {
+    fn a_new_ask_moves_the_tip_and_nothing_behind_it() {
+        let hello = anth(&claude_code("hello", true));
+        let other = anth(&claude_code("something else entirely", true));
+        assert_ne!(
+            hello.digests()[0],
+            other.digests()[0],
+            "the tip covers the ask, so a new ask is a new prefix"
+        );
         assert_eq!(
-            anth(&claude_code("hello", true)).probe,
-            anth(&claude_code("something else entirely", true)).probe,
+            hello.digests()[1..],
+            other.digests()[1..],
+            "and everything ahead of it is untouched"
         );
     }
 
@@ -891,16 +1316,24 @@ mod tests {
 
     // --- which boundaries are anchors -------------------------------------
 
-    /// Claude Code declares four breakpoints and only the fixed pair is worth
-    /// keeping: the sliding pair sits at a different place every turn, so an
-    /// entry stored there is written once and never looked for again.
+    /// Probe and store stopped being the same list.
+    ///
+    /// The provider *writes* only at breakpoints, but it *reads* by walking
+    /// backward over positions nobody declared anything at — so there is one
+    /// thing to record and a window's worth of places to look for it. The old
+    /// code kept the two fixed system breakpoints for both jobs.
     #[test]
-    fn only_the_fixed_breakpoints_become_anchors() {
+    fn every_position_is_a_probe_candidate_and_only_the_tip_is_stored() {
         let anchors = anth(&claude_code("hello", true));
         assert_eq!(
             anchors.probe_len(),
-            1,
-            "one marked system block, and the marked message tail dropped"
+            5,
+            "one tool, three system blocks and the marked ask"
+        );
+        assert_eq!(anchors.store.len(), 1, "the tip, and only the tip");
+        assert_eq!(
+            anchors.store[0].digest, anchors.probe[0],
+            "the tip is the longest prefix, so it is what a probe finds first"
         );
     }
 
@@ -912,7 +1345,127 @@ mod tests {
             r#"{"system":"plain",
                 "messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}"#,
         );
-        assert_eq!(anchors.probe_len(), 1);
+        assert_eq!(
+            anchors.probe_len(),
+            2,
+            "the marked ask, and the system ahead of it"
+        );
+        assert_eq!(anchors.store.len(), 1);
+    }
+
+    // --- positions, which is not the same as messages ----------------------
+
+    /// §4.5's table, as assertions. Anthropic counts a position per content
+    /// block and collapses only consecutive runs of `tool_use` and of
+    /// `tool_result`, so a per-message walk undercounts — and an undercounted
+    /// walk reaches further back than the provider's own window, reporting a
+    /// match at a position it has already abandoned.
+    #[test]
+    fn a_run_of_tool_uses_is_one_position_and_a_mixed_message_is_several() {
+        // Three parallel tool calls in one assistant turn: one position, so a
+        // turn that makes many of them does not blow the window on its own.
+        let run = anth(
+            r#"{"system":"s","messages":[
+                 {"role":"assistant","content":[{"type":"tool_use","id":"a"},
+                                                {"type":"tool_use","id":"b"},
+                                                {"type":"tool_use","id":"c"}]},
+                 {"role":"user","content":[{"type":"text","text":"go","cache_control":{}}]}]}"#,
+        );
+        assert_eq!(
+            run.probe_len(),
+            3,
+            "system, the whole tool_use run, the ask"
+        );
+
+        // The shape Claude Code actually sends, which §4.5's table misnames:
+        // thinking then tool_use, and they do not collapse into each other.
+        let mixed = anth(
+            r#"{"system":"s","messages":[
+                 {"role":"assistant","content":[{"type":"thinking","thinking":"x"},
+                                                {"type":"tool_use","id":"a"}]},
+                 {"role":"user","content":[{"type":"text","text":"go","cache_control":{}}]}]}"#,
+        );
+        assert_eq!(mixed.probe_len(), 4, "system, thinking, tool_use, the ask");
+    }
+
+    /// A run collapses across the message boundary too, because the provider
+    /// counts one flat sequence of content blocks rather than messages.
+    #[test]
+    fn a_run_collapses_across_messages() {
+        let split = anth(
+            r#"{"system":"s","messages":[
+                 {"role":"user","content":[{"type":"tool_result","id":"a"}]},
+                 {"role":"user","content":[{"type":"tool_result","id":"b"},
+                                           {"type":"text","text":"go","cache_control":{}}]}]}"#,
+        );
+        assert_eq!(
+            split.probe_len(),
+            3,
+            "system, both tool_results as one position, the ask"
+        );
+    }
+
+    /// The window is finite and that is the point: a position further back
+    /// than the provider looks must read cold even when an entry is sitting
+    /// there, or the table claims a prefix Anthropic has already given up on.
+    /// A false warm holds a conversation on an expensive model against a
+    /// prefix that is not there.
+    #[test]
+    fn a_position_past_the_window_is_not_a_candidate() {
+        // A long conversation with a single breakpoint at the tip, so there is
+        // no earlier breakpoint for the walk to resume from.
+        let turns: String = (0..40)
+            .map(|i| format!(r#"{{"role":"user","content":"turn {i}"}},"#))
+            .collect();
+        let body = format!(
+            r#"{{"system":"s","messages":[{turns}
+                 {{"role":"user","content":[{{"type":"text","text":"now","cache_control":{{}}}}]}}]}}"#
+        );
+        let anchors = anth(&body);
+        assert_eq!(
+            anchors.probe_len(),
+            WINDOW,
+            "the tip and nineteen positions behind it, and no further"
+        );
+
+        // The very first position exists and is live, and must not be found.
+        let front = anth(r#"{"system":"s"}"#);
+        let mut table = ShadowTable::new(64);
+        table.observe(scope("claude-opus-5"), &front, 10_000, 0);
+        assert_eq!(
+            table.probe(scope("claude-opus-5"), &anchors, MINUTE),
+            Warmth::Cold,
+            "41 positions back is outside the walk, entry or no entry"
+        );
+    }
+
+    /// And the resumption rule that keeps the window from being the whole
+    /// story: on exhausting one window the provider picks up at the next
+    /// explicit breakpoint earlier. Claude Code's fixed system pair is exactly
+    /// that, which is why a long conversation still reports its system prefix.
+    #[test]
+    fn an_earlier_breakpoint_resumes_the_walk_past_the_window() {
+        let turns: String = (0..40)
+            .map(|i| format!(r#"{{"role":"user","content":"turn {i}"}},"#))
+            .collect();
+        let body = format!(
+            r#"{{"system":[{{"type":"text","text":"fixed","cache_control":{{}}}}],
+                 "messages":[{turns}
+                   {{"role":"user","content":[{{"type":"text","text":"now","cache_control":{{}}}}]}}]}}"#
+        );
+        let anchors = anth(&body);
+        assert!(
+            anchors.probe_len() > WINDOW,
+            "the tip's window, then the system breakpoint's own: {}",
+            anchors.probe_len()
+        );
+        // The system prefix is reachable again, so a long-running session can
+        // still be told what its shared preamble is worth.
+        let system_only = anth(r#"{"system":[{"type":"text","text":"fixed","cache_control":{}}]}"#);
+        assert!(
+            anchors.probe.contains(&system_only.probe[0]),
+            "the walk resumed at the fixed breakpoint"
+        );
     }
 
     #[test]
@@ -1107,9 +1660,11 @@ mod tests {
         );
     }
 
+    /// Captured Claude Code traffic marks every breakpoint `1h`, so this is
+    /// the common case rather than the exotic one the name suggests.
     #[test]
     fn an_hour_breakpoint_outlives_a_five_minute_one() {
-        let anchors = anth(&claude_code("hello", false).replace(
+        let anchors = anth(&claude_code("hello", true).replace(
             r#""cache_control":{"type":"ephemeral"}"#,
             r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#,
         ));
@@ -1118,6 +1673,83 @@ mod tests {
         assert!(table
             .probe(scope("claude-opus-5"), &anchors, 30 * MINUTE)
             .is_warm());
+    }
+
+    // --- the count, and which anchor carries it ----------------------------
+
+    /// §5.4: one entry, at the tip, carrying the one figure the response hands
+    /// us exactly. `cache_read + cache_creation` is the prefix length through
+    /// the *last* breakpoint in the request, so it describes the tip and
+    /// nothing else — which is the whole of what changed here. It used to be
+    /// written identically to every anchor, where it was an over-count
+    /// everywhere it landed.
+    #[test]
+    fn the_tip_carries_the_count_the_response_reported() {
+        let anchors = anth(&claude_code("hello", true));
+        let (cache_read, cache_creation) = (48_560, 776);
+        let mut table = ShadowTable::new(64);
+        table.observe(
+            scope("claude-opus-5"),
+            &anchors,
+            cache_read + cache_creation,
+            0,
+        );
+        assert_eq!(table.len(), 1, "one key, because one anchor is measurable");
+        assert_eq!(
+            table.probe(scope("claude-opus-5"), &anchors, MINUTE),
+            Warmth::Warm { tokens: 49_336 },
+        );
+    }
+
+    /// §4.4: the fixed system/tools anchor is never the end of what
+    /// `cache_read + cache_creation` measures — that always runs through the
+    /// last *message* breakpoint — so on the only requests where it could be
+    /// the tip, there is no figure for it and none is invented.
+    ///
+    /// Writing nothing under-states the prefix, and that is the safe
+    /// direction: a false cold costs one rebuild we might have avoided, a
+    /// false warm holds a conversation on an expensive model against a prefix
+    /// that is not there. It is a real loss of coverage against the old
+    /// behaviour, and deliberate — the old figure for that anchor was not a
+    /// smaller number than the truth, it was an unrelated one.
+    #[test]
+    fn a_fixed_tip_is_left_unwritten_rather_than_estimated() {
+        // No message breakpoint, so the tip is the marked system block.
+        let anchors = anth(&claude_code("hello", false));
+        assert!(
+            !anchors.probe.is_empty(),
+            "there is still somewhere to look"
+        );
+        assert!(anchors.store.is_empty(), "and nothing measurable to record");
+
+        let mut table = ShadowTable::new(64);
+        table.observe(scope("claude-opus-5"), &anchors, 41_928, 0);
+        assert!(table.is_empty());
+        assert_eq!(
+            table.probe(scope("claude-opus-5"), &anchors, MINUTE),
+            Warmth::Cold,
+            "cold under-states the prefix, which is the direction to be wrong in"
+        );
+    }
+
+    /// The count is a property of the key, so two writers agree on it by
+    /// construction and `WRITE_NEWER`'s remaining job is only to keep an older
+    /// reading from expiring an entry early. Before this change they did not
+    /// agree: a fresh session's 15k overwrote a long session's 200k the moment
+    /// it was a millisecond newer, and the next downgrade was priced against
+    /// somebody else's conversation length.
+    #[test]
+    fn two_sessions_at_one_prefix_agree_on_what_it_is_worth() {
+        let anchors = anth(&claude_code("hello", true));
+        let mut table = ShadowTable::new(64);
+        table.observe(scope("claude-opus-5"), &anchors, 49_336, 0);
+        // A second session reaching the same prefix reports the same figure,
+        // because the figure is the length of that prefix.
+        table.observe(scope("claude-opus-5"), &anchors, 49_336, MINUTE);
+        assert_eq!(
+            table.probe(scope("claude-opus-5"), &anchors, 2 * MINUTE),
+            Warmth::Warm { tokens: 49_336 },
+        );
     }
 
     /// Recording a fresh build as worth nothing is precisely backwards: a
