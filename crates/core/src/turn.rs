@@ -435,7 +435,7 @@ fn trailing_ask(value: &serde_json::Value) -> Option<String> {
         Some(serde_json::Value::String(text)) => Some(text.clone()),
         Some(serde_json::Value::Array(blocks)) => {
             if blocks.iter().any(|b| block_type(b) == Some("tool_result")) {
-                return None;
+                return trailing_approved_plan(value);
             }
             Some(
                 blocks
@@ -453,6 +453,85 @@ fn trailing_ask(value: &serde_json::Value) -> Option<String> {
 fn block_type(block: &serde_json::Value) -> Option<&str> {
     block.get("type").and_then(serde_json::Value::as_str)
 }
+
+/// The approved plan, when this request's trailing message is the handoff out
+/// of plan mode; `None` for every other tool result.
+///
+/// **Accepting a plan sends no user message.** Claude Code answers its own
+/// `ExitPlanMode` call with a tool result carrying the approval and the plan,
+/// and the conversation continues from there. Structurally that is
+/// indistinguishable from a tool result coming back mid-loop, so the boundary
+/// where a session stops planning and starts implementing -- the point where
+/// the work changes most, and the one a router most wants to re-decide at --
+/// was the single turn start this module could not see. Observed 2026-09-16 on
+/// session `99526869`: the plan was approved at 17:30:07 and 192 calls of
+/// implementation, $13.52, served on the tier the *planning* turn chose,
+/// still labelled `coding:plan`.
+///
+/// Matched on the tool's **name**, reached through the id the result answers.
+/// The name is API surface the harness owns and changing it would break its own
+/// clients; the approval prose around it ("User has approved your plan") is
+/// wording, and wording is exactly what drifted when [`requests_a_title`]
+/// stopped matching. Resolving the id rather than scanning the conversation for
+/// the name is what keeps every *later* tool result a continuation -- a scan
+/// would reopen the turn on every call after the handoff, which is re-deciding
+/// mid-turn on the longest turns we serve.
+///
+/// The plan is returned as the ask, and it is better evidence than most typed
+/// asks: it names the work about to start rather than the work just finished.
+/// [`crate::classify`] reads it through this same function, so the two cannot
+/// disagree about which tool result is the boundary.
+pub fn trailing_approved_plan(value: &serde_json::Value) -> Option<String> {
+    let messages = value.get("messages")?.as_array()?;
+    let last = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(serde_json::Value::as_str) != Some("system"))?;
+    if last.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+        return None;
+    }
+    let result = last
+        .get("content")?
+        .as_array()?
+        .iter()
+        .find(|b| block_type(b) == Some("tool_result"))?;
+    let id = result
+        .get("tool_use_id")
+        .and_then(serde_json::Value::as_str)?;
+    let answered = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("assistant"))
+        .flat_map(|m| {
+            m.get("content")
+                .and_then(serde_json::Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        })
+        .find(|b| {
+            block_type(b) == Some("tool_use")
+                && b.get("id").and_then(serde_json::Value::as_str) == Some(id)
+        })?;
+    if answered.get("name").and_then(serde_json::Value::as_str) != Some(EXIT_PLAN_MODE) {
+        return None;
+    }
+    Some(tool_result_text(result))
+}
+
+/// A tool result's content, which arrives as a bare string or as blocks.
+fn tool_result_text(result: &serde_json::Value) -> String {
+    match result.get("content") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The tool Claude Code calls to hand a plan back for approval.
+const EXIT_PLAN_MODE: &str = "ExitPlanMode";
 
 /// A turn start Claude Code produced for itself, or `None` for a real ask.
 ///
@@ -550,22 +629,54 @@ fn trailing_blocks(value: &serde_json::Value) -> Vec<String> {
     }
 }
 
-/// A structured-output request whose schema asks for exactly a title.
+/// A structured-output request whose schema asks for exactly a name for the
+/// conversation.
+///
+/// Matched on the shape of the answer the client needs back rather than on the
+/// prompt asking for it, for the reason the module header gives: the schema is
+/// a property of the request and the wording is a string the client owns. That
+/// held up -- the wording changed underneath us and the shape did not -- but
+/// only after the field the shape is *read* from was widened; see
+/// [`NAME_FIELD`].
+///
+/// The schema must ask for exactly one field. A lone string called `title` or
+/// `name` is a label for the conversation; anything with a second field
+/// alongside is a structured answer that happens to have one. The version of
+/// this that searched the whole `output_config` for a key called `title`
+/// matched those too, because `title` is a JSON Schema annotation keyword that
+/// any schema may carry for documentation -- a false positive in the same
+/// family as the miss above, and the one that sends a real ask to the cheapest
+/// tier.
 fn requests_a_title(value: &serde_json::Value) -> bool {
-    let Some(config) = value.get("output_config") else {
+    let Some(schema) = value.pointer("/output_config/format/schema") else {
         return false;
     };
-    fn mentions_title(value: &serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Object(map) => {
-                map.contains_key("title") || map.values().any(mentions_title)
-            }
-            serde_json::Value::Array(items) => items.iter().any(mentions_title),
-            _ => false,
-        }
-    }
-    mentions_title(config)
+    // `required` when the schema states one and `properties` otherwise: the
+    // `title` variant sent no `required`, so reading only that would drop the
+    // client this was written for while fixing the one that replaced it.
+    let fields: Vec<&str> = match schema.get("required").and_then(serde_json::Value::as_array) {
+        Some(required) => required
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect(),
+        None => match schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+        {
+            Some(properties) => properties.keys().map(String::as_str).collect(),
+            None => return false,
+        },
+    };
+    matches!(fields.as_slice(), [only] if *only == TITLE_FIELD || *only == NAME_FIELD)
 }
+
+/// The field a title request asks for, before and after Claude Code
+/// 2.1.273.d90. The release reworded the prompt to ask for a kebab-case name
+/// and renamed the field with it; both are the same call, and matching only
+/// the older one read the newer as a developer ask -- which then took a
+/// routing decision and pinned it.
+const TITLE_FIELD: &str = "title";
+const NAME_FIELD: &str = "name";
 
 /// The system prompt, block by block rather than joined.
 ///
@@ -953,6 +1064,68 @@ mod tests {
                 "messages":[{"role":"user","content":"<session> what's this repo about? </session>"}]}"#,
         );
         assert_eq!(got.turn, Turn::Harness(HarnessPrompt::ConversationTitle));
+    }
+
+    /// Claude Code 2.1.273.d90 renamed the field it asks for from `title` to
+    /// `name` and reworded the prompt to ask for kebab-case. The call is the
+    /// same call; only the client's word for it moved.
+    #[test]
+    fn a_kebab_case_name_request_is_the_same_title_request() {
+        let got = anthropic(
+            r#"{"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}}},
+                "messages":[{"role":"user","content":"<conversation> add complexity to the classifier </conversation>"}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::ConversationTitle));
+    }
+
+    /// `title` is a JSON Schema annotation keyword, so a schema may carry one
+    /// while asking for something else entirely. Searching the whole config
+    /// for the key finds those too, and reads a structured answer as
+    /// housekeeping -- the opposite of the miss above and just as silent.
+    #[test]
+    fn a_schema_titled_for_documentation_is_not_a_title_request() {
+        let got = anthropic(
+            r#"{"output_config":{"format":{"type":"json_schema","schema":{"type":"object","title":"Review","properties":{"verdict":{"type":"string"}},"required":["verdict"]}}},
+                "messages":[{"role":"user","content":[{"type":"text","text":"review this diff"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
+    }
+
+    /// The plan-mode handoff. Accepting a plan sends no user message at all:
+    /// the approval arrives as `ExitPlanMode`'s tool result, so every
+    /// structural test reads it as mid-turn and the implementation phase
+    /// serves on whatever the *planning* phase was decided onto. Observed
+    /// 2026-09-16 on session `99526869`: 192 calls and $13.52 of
+    /// implementation ran on Opus under a `coding:plan` decision.
+    #[test]
+    fn an_approved_plan_starts_the_implementation_turn() {
+        let got = anthropic(
+            r#"{"messages":[
+                 {"role":"user","content":[{"type":"text","text":"give me a plan"}]},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"p1","name":"ExitPlanMode","input":{}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"p1","content":"User has approved your plan. You can now start coding.\n\n## Approved Plan:\n# Add predicted_complexity to the classifier"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
+        assert!(got.turn.decides());
+        assert!(got.turn.pins());
+    }
+
+    /// The approval is matched by the id it answers, not by "a plan was
+    /// approved somewhere in here". Matching the conversation instead would
+    /// make every tool result after the handoff a fresh turn, which is
+    /// re-deciding mid-turn -- the failure this module exists to prevent, and
+    /// it would fire on every call of the longest turns we serve.
+    #[test]
+    fn a_later_tool_result_does_not_reopen_the_approved_plan() {
+        let got = anthropic(
+            r#"{"messages":[
+                 {"role":"user","content":[{"type":"text","text":"give me a plan"}]},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"p1","name":"ExitPlanMode","input":{}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"p1","content":"User has approved your plan."}]},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Continuation);
     }
 
     #[test]
