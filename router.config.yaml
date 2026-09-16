@@ -299,8 +299,14 @@ providers:
       - gpt-5.2
       # Catch-all. Never advertised, and it is what makes the legacy models
       # (`gpt-5.3-codex` and friends, reachable with `codex -m`) still route.
+      #
+      # `codex-*` is the same case for the Codex-native models, which carry no
+      # `gpt-` prefix for the pattern above to catch them by. No collision with
+      # `o*`: the registry scores a match by its count of literal characters, so
+      # even where two patterns both matched the more specific one would win.
       - "gpt-*"
       - "o*"
+      - "codex-*"
   - id: opencode-go
     # An OpenCode Go subscription: one monthly plan, many open coding models,
     # behind an endpoint that speaks Anthropic Messages natively. Structurally
