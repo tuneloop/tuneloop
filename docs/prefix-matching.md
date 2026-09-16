@@ -162,6 +162,10 @@ There is no local tokenizer and none is wanted. What each response hands us is
 one exact number: `cache_read + cache_creation` is the prefix length through
 the **last** breakpoint in the request.
 
+That sentence holds only for an upstream that accounts for what it *writes* to
+its cache. It is not true of one that reports only what it read, on any wire,
+and §4.9 is what that costs.
+
 That is sufficient, because every breakpoint is the tip on the turn it is
 created. The sliding pair rotates through that role, so each position gets its
 exact figure on the turn it first appears, and later turns that merely match it
@@ -296,6 +300,73 @@ is the same price as a deploy.
 `parse_entry`'s existing tolerance stays as it is — it protects against a value
 shape it cannot read, which is a different concern from a value it can read
 that means something else.
+
+### 4.9 What an anchor is worth is a property of the upstream, not the wire
+
+Everything above was written against Anthropic, and §4.3's "one exact number"
+quietly assumed something Anthropic always does and most upstreams do not:
+report what it *wrote* to cache, not only what it *read*.
+
+An upstream that reports a write figure has told us everything it now holds, so
+`cache_read + cache_creation` is complete and whatever is left in `input_tokens`
+genuinely was not cached. An upstream that reports only a read has told us what
+it *hit*. The rest of what it was sent is being held silently, and recording the
+two counts alone values the entry at the hit instead of the holding.
+
+**This is not the `Anchoring` distinction**, which is the mistake this section
+was first written to describe. Where to store is a wire property — the wire
+decides whether the client marks breakpoints. What the entry is worth is an
+upstream property, and the two vary independently. The 2026-09-11 spool has
+every combination: `grok-4.6`, `glm-5.3`, `mimo-v2.5-pro` and `muse-spark-1.3`
+all report no write figure on **both** `/v1/messages` and `/v1/responses`, while
+`gpt-5.6` reports one on both. Keying the value on the wire would have fixed 11
+of the 40 affected turns and broken 14 that were already exact.
+
+The evidence is that sessions chain: what one turn holds is what the next turn
+reports reading.
+
+| upstream | wire | read | creation | new | recorded | next turn read |
+|---|---|---|---|---|---|---|
+| `gpt-5.6-sol` | responses | 26,903 | 2,784 | 3 | 29,687 | 29,687 |
+| `gpt-5.6-luna` | responses | 27,038 | 64 | 3 | 27,102 | 27,102 |
+| `grok-4.6` | responses | 128 | 0 | 32,956 | **128** | 33,024 |
+| `mimo-v2.5-pro` | messages | 0 | 0 | 28,458 | **nothing** | 28,416 |
+| `glm-5.3` | messages | 50 | 0 | 27,070 | **50** | 27,119 |
+
+Across 14 turns from upstreams that report writes, the next turn's read equals
+`read + creation` to the token — so adding `input_tokens` there would overstate
+every one. Across 20 turns from upstreams that do not, the next turn's read
+instead lands on everything that was sent. The rule is therefore keyed on the
+reporting fact, carried as `Usage::reports_cache_writes`:
+
+```text
+live_tokens = read + creation                  when the upstream reports writes
+            = read + creation + input_tokens   when it does not
+```
+
+The grok row is the one that settles it: 33,024 is 258 × 128, which is the
+33,084 that was sent rounded down to that provider's cache granularity. The
+prefix was held in full and we would have predicted 128 for it — and a
+`Warm { tokens: 128 }` is worse than a `Cold`, because it is not discarded and
+it prices a 33k prefix at nothing, so moving off it looks free.
+
+The `mimo` row is the first turn of a session and does not depend on the
+reporting shape at all: nothing is hit yet, both counts are zero, and `observe`
+drops zero-valued entries (correctly — see §4.4). Under the old value every such
+session was invisible to the table for its first turn and one turn behind after
+that.
+
+Two honest limits. The corrected value is a slight **over**-estimate for
+providers that cache in fixed blocks: we claim 33,084 where 33,024 was held, a
+0.2% bias toward judging the incumbent's prefix worth keeping. And the signal is
+the key's *presence*, so an upstream that starts emitting `cache_write_tokens`
+mid-corpus changes category — `glm-5.3` does this once, on a 530-token first
+turn, where the two rules differ by 530 tokens and nothing downstream notices.
+
+`reports_cache_writes` is `#[serde(default)]` and therefore reads `false` on
+frames captured before it existed. That is wrong for the `gpt-5.6` rows in any
+replay of an old spool, so `examples/spool-cache-usage.rs` recomputes it from
+the upstream's own bytes rather than trusting the stored field.
 
 ## 5. Approach
 

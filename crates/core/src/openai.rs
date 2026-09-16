@@ -358,6 +358,19 @@ fn cache_write_from(usage: &Value, details: &str) -> u64 {
     counter(usage, &[details, "cache_write_tokens"])
 }
 
+/// Whether the upstream reported a cache-write figure at all.
+///
+/// Distinct from that figure being zero, and the distinction is the whole
+/// point: an upstream that accounts for its writes has told us everything it
+/// holds, and one that does not has told us only what it hit. See
+/// [`crate::cache::live_tokens`].
+fn reports_cache_writes(usage: &Value, details: &str) -> bool {
+    usage
+        .get(details)
+        .and_then(|d| d.get("cache_write_tokens"))
+        .is_some()
+}
+
 /// `{input_tokens, output_tokens, input_tokens_details{cached_tokens},
 /// output_tokens_details{reasoning_tokens}}` -> our disjoint `Usage`.
 ///
@@ -385,6 +398,7 @@ fn usage_from_responses_object(usage: &Value) -> Option<Usage> {
         cache_creation_5m: written,
         cache_creation_1h: 0,
         thinking_tokens: counter(usage, &["output_tokens_details", "reasoning_tokens"]),
+        reports_cache_writes: reports_cache_writes(usage, "input_tokens_details"),
     })
 }
 
@@ -403,6 +417,7 @@ fn usage_from_chat_object(usage: &Value) -> Option<Usage> {
         cache_creation_5m: written,
         cache_creation_1h: 0,
         thinking_tokens: counter(usage, &["completion_tokens_details", "reasoning_tokens"]),
+        reports_cache_writes: reports_cache_writes(usage, "prompt_tokens_details"),
     })
 }
 
@@ -455,7 +470,43 @@ mod tests {
             usage.cache_creation_tokens, 0,
             "this response reported no cache write"
         );
+        assert!(
+            !usage.reports_cache_writes,
+            "and the zero above means 'not told', not 'nothing written' -- \
+             which is the difference between recording 900 tokens for this \
+             prefix and recording the 1000 the upstream is really holding"
+        );
         assert_eq!(usage.source, UsageSource::Reported);
+    }
+
+    /// The zero that means "nothing was written" and the zero that means "we
+    /// were not told" are the same number in `cache_creation_tokens`, and
+    /// [`crate::cache::live_tokens`] has to tell them apart. Only the key's
+    /// presence separates them, so it is parsed rather than inferred.
+    #[test]
+    fn an_absent_cache_write_key_is_not_a_zero_one() {
+        let told = usage_from_responses_json(
+            br#"{"usage":{"input_tokens":1000,
+                 "input_tokens_details":{"cached_tokens":900,"cache_write_tokens":0}}}"#,
+        );
+        let not_told = usage_from_responses_json(
+            br#"{"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":900}}}"#,
+        );
+        assert_eq!(told.cache_creation_tokens, not_told.cache_creation_tokens);
+        assert!(told.reports_cache_writes);
+        assert!(!not_told.reports_cache_writes);
+
+        // The same split on the chat-completions spelling. `glm-5.3` and
+        // `kimi-k2.7-code` reach us through it and report no write figure.
+        let chat = usage_from_chat_json(
+            br#"{"usage":{"prompt_tokens":27079,"prompt_tokens_details":{"cached_tokens":50}}}"#,
+        );
+        assert!(!chat.reports_cache_writes);
+        assert_eq!(
+            crate::cache::live_tokens(&chat),
+            27_079,
+            "50 read + 27,029 held silently"
+        );
     }
 
     #[test]
@@ -483,6 +534,7 @@ mod tests {
         assert_eq!(usage.input_tokens, 500);
         assert_eq!(usage.cache_read_tokens, 1200);
         assert_eq!(usage.cache_creation_tokens, 300);
+        assert!(usage.reports_cache_writes);
         assert_eq!(
             usage.cache_creation_5m, 300,
             "one rate, no TTL: the whole count sits in the bucket the price \

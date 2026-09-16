@@ -44,6 +44,17 @@ pub struct Usage {
     /// output, so this is a share of `output_tokens`, not an addition to it.
     #[serde(default)]
     pub thinking_tokens: u64,
+    /// Whether the upstream accounted for what it *wrote* to its cache, rather
+    /// than only what it read.
+    ///
+    /// Not a billing figure — `cache_creation_tokens` already carries the
+    /// amount. This is the narrower fact that the upstream reported the figure
+    /// *at all*, which is the difference between a zero that means "nothing was
+    /// written" and a zero that means "we were not told". Only
+    /// [`crate::cache::live_tokens`] reads it, and §4.9 of
+    /// `docs/prefix-matching.md` is why it has to exist.
+    #[serde(default)]
+    pub reports_cache_writes: bool,
 }
 
 impl Usage {
@@ -78,6 +89,10 @@ impl Usage {
         if other.thinking_tokens > 0 {
             self.thinking_tokens = other.thinking_tokens;
         }
+        // Not `> 0`-guarded like the counts above: this is a claim about the
+        // shape of what arrived, and a stream that carried the key once carried
+        // it. `message_delta` omitting the details object must not retract it.
+        self.reports_cache_writes |= other.reports_cache_writes;
     }
 
     fn from_usage_object(value: &serde_json::Value) -> Option<Usage> {
@@ -102,6 +117,9 @@ impl Usage {
             output_tokens: number("output_tokens"),
             cache_creation_tokens: number("cache_creation_input_tokens"),
             cache_read_tokens: number("cache_read_input_tokens"),
+            // Anthropic's own shape always carries the write count, so a zero
+            // here is the fact that nothing was written.
+            reports_cache_writes: true,
             cache_creation_5m: split("ephemeral_5m_input_tokens"),
             cache_creation_1h: split("ephemeral_1h_input_tokens"),
             thinking_tokens: object

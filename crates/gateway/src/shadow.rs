@@ -145,7 +145,7 @@ impl RoutingShadow {
             .observe(
                 scope,
                 &anchors,
-                usage.cache_read_tokens + usage.cache_creation_tokens,
+                cache::live_tokens(usage),
                 captured.observed_at_ms(),
             )
             .await
