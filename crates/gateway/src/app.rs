@@ -14,7 +14,9 @@ use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable};
 use tuneloop_core::capability::{Capabilities, Demands};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
-use tuneloop_core::health::{cooldown_ms, worth_avoiding, Health, LocalHealth};
+use tuneloop_core::health::{
+    cooldown_ms, worth_avoiding, CredentialScope, Health, HealthKey, LocalHealth,
+};
 use tuneloop_core::pin::{PinKey, PinTable};
 use tuneloop_core::routing::{
     Basis, Classification, Incumbent, ModelFacts, Models, PinLookup, Probe, Route, RouteReason,
@@ -112,7 +114,17 @@ async fn healthz(State(state): State<AppState>) -> Response {
         .health
         .down(now_ms())
         .into_iter()
-        .map(|(model, until_ms)| serde_json::json!({ "model": model, "until_ms": until_ms }))
+        .map(|down| {
+            serde_json::json!({
+                "model": down.model,
+                "until_ms": down.until_ms,
+                // Whether this moves everyone's traffic or one caller's. The
+                // caller is deliberately not named: this endpoint takes no
+                // gateway key, and which developer is out of quota is not a
+                // fact to hand to whoever can reach the port.
+                "shared": down.shared,
+            })
+        })
         .collect();
     axum::Json(serde_json::json!({
         "status": if dropped == 0 { "ok" } else { "degraded" },
@@ -336,6 +348,7 @@ async fn count_tokens(
                 &state.registry,
                 Wire::AnthropicMessages,
                 state.health.as_ref(),
+                caller_of(&key, &headers),
             );
             Some(routing.resolve(Basis::Inherited(pin), &models, &Demands::default()))
         }
@@ -729,6 +742,11 @@ async fn proxy(
     let mut in_flight = InFlight::begin(&key.prefix, method.as_str(), uri.path(), &headers);
     in_flight.wire = wire;
 
+    // Who the health memo's answers are about, for every decision below. Read
+    // once here rather than per option: it is a property of the request, and
+    // only the per-model half of the scope varies.
+    let caller = caller_of(&key, &headers);
+
     let Some(model) = requested_model(&body) else {
         return bad_request("request body is not a JSON object with a top-level `model` string");
     };
@@ -770,6 +788,7 @@ async fn proxy(
                 &*state.pins,
                 &*state.prefixes,
                 state.health.as_ref(),
+                caller,
                 state.classifier.as_deref(),
                 &mut in_flight,
                 &mut timings,
@@ -808,7 +827,8 @@ async fn proxy(
                 // underneath it, so there is nothing here a label would change.
                 // `Incumbent::None` is the literal truth -- the thing it was
                 // running on is exactly what stopped resolving.
-                let models = RegistryModels::new(&state.registry, protocol, state.health.as_ref());
+                let models =
+                    RegistryModels::new(&state.registry, protocol, state.health.as_ref(), caller);
                 *held = Route {
                     reason: RouteReason::TargetUnresolvable,
                     ..routing.resolve(
@@ -912,15 +932,26 @@ async fn proxy(
         now,
         routing.health_cooldown_ms,
     );
-    state.health.mark_down(&refused_model, now, cooldown);
+    // Whose quota this refusal is about. A subscription 429 belongs to the
+    // caller whose credential was forwarded and to nobody else -- and since the
+    // cooldown above is read off *that caller's* headers, an unscoped mark would
+    // park the model for every other developer for as long as a stranger's
+    // five-hour window.
+    let scope = refused.captured.in_flight.health_scope();
+    state.health.mark_down(
+        &HealthKey::new(CacheScope::SELF_HOSTED, scope, &refused_model),
+        now,
+        cooldown,
+    );
     tracing::info!(
         model = %refused_model,
         status = refused.status,
         cooldown_ms = cooldown,
+        shared = matches!(scope, CredentialScope::Shared),
         "a tier option refused; looking for a sibling in its own tier"
     );
 
-    let models = RegistryModels::new(&state.registry, protocol, state.health.as_ref());
+    let models = RegistryModels::new(&state.registry, protocol, state.health.as_ref(), caller);
     let next = routing.divert(route, &models, &demands);
     if next.model == refused_model {
         // A one-option tier, or one whose every other option the memo also has
@@ -1012,6 +1043,10 @@ async fn route_auto(
     pins: &dyn PinTable,
     prefixes: &dyn PrefixTable,
     health: &dyn Health,
+    // The caller's own credential, when they brought one -- see `caller_of`.
+    // The memo's answers are scoped to it, so it has to reach every
+    // `RegistryModels` the decision consults.
+    caller: Option<&str>,
     classifier: Option<&crate::classifier::Classifier>,
     in_flight: &mut InFlight,
     timings: &mut Timings,
@@ -1042,7 +1077,7 @@ async fn route_auto(
 
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
-    let models = RegistryModels::new(registry, protocol, health);
+    let models = RegistryModels::new(registry, protocol, health, caller);
 
     if turn.inherits() {
         let pin = read_pin(pins, in_flight).await;
@@ -1192,23 +1227,45 @@ struct RegistryModels<'a> {
     /// options happened to be visited in.
     health: &'a dyn Health,
     now_ms: u64,
+    /// The caller's own credential, when they brought one. See [`caller_of`].
+    ///
+    /// Held rather than resolved to a scope up front because the scope is
+    /// *per option*: a tier mixing credential modes (§3.11's
+    /// `[claude-opus-5, bedrock-claude-opus-5]`) asks the memo about the
+    /// caller's subscription for the first and about the org's AWS bill for the
+    /// second, and both answers are right.
+    caller: Option<&'a str>,
 }
 
 impl<'a> RegistryModels<'a> {
-    fn new(registry: &'a Registry, protocol: Wire, health: &'a dyn Health) -> Self {
+    fn new(
+        registry: &'a Registry,
+        protocol: Wire,
+        health: &'a dyn Health,
+        caller: Option<&'a str>,
+    ) -> Self {
         Self {
             registry,
             protocol,
             health,
             now_ms: crate::capture::now_ms(),
+            caller,
         }
     }
 }
 
 impl Models for RegistryModels<'_> {
     fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
-        let mut facts = model_facts(self.registry, self.protocol, gateway_model)?;
-        facts.down = self.health.is_down(gateway_model, self.now_ms);
+        let resolved = self.registry.resolve(gateway_model, self.protocol).ok()?;
+        let mut facts = model_facts(&resolved);
+        facts.down = self.health.is_down(
+            &HealthKey::new(
+                CacheScope::SELF_HOSTED,
+                health_scope_for(&resolved, self.caller),
+                gateway_model,
+            ),
+            self.now_ms,
+        );
         Some(facts)
     }
 
@@ -1217,17 +1274,51 @@ impl Models for RegistryModels<'_> {
     }
 }
 
+/// Whose quota a refusal of *this* model would be about.
+///
+/// The decision-path half of the pair whose other half is
+/// `InFlight::health_scope`. It cannot read `credential_mode`, which is only set
+/// once an attempt is built, so it answers the same question from the two
+/// things it does have: whether the provider forwards a caller credential at
+/// all, and whether this caller brought one.
+///
+/// Together those are exactly `credential_plan`'s `ForwardClient` predicate, and
+/// they have to stay that way — a scope derived differently here than at the
+/// mark would file observations where nothing looks for them, and the memo would
+/// silently stop working rather than fail.
+fn health_scope_for<'a>(resolved: &Resolved, caller: Option<&'a str>) -> CredentialScope<'a> {
+    match caller {
+        Some(prefix) if resolved.allow_client_credential => CredentialScope::Caller(prefix),
+        // Either the provider bills the gateway's own account, or the caller
+        // brought nothing and `credential_plan` will fall back to ours. Both are
+        // a credential every caller shares.
+        _ => CredentialScope::Shared,
+    }
+}
+
+/// The caller's own credential, when this request carries one we could forward.
+///
+/// The half of `credential_plan`'s `ForwardClient` predicate that does not
+/// depend on which model is being considered: the gateway key arrived in its
+/// dedicated header, leaving `Authorization` free, and something is in it.
+/// [`health_scope_for`] supplies the per-model half.
+fn caller_of<'a>(key: &'a ApiKey, headers: &HeaderMap) -> Option<&'a str> {
+    (key.client_credential_available && headers.contains_key(http::header::AUTHORIZATION))
+        .then_some(key.prefix.as_str())
+}
+
 /// What only the registry and the price table can say about a candidate model.
 ///
-/// `None` is §8's `target_unresolvable`: nothing here serves that id. A `Some`
-/// carrying `unavailable` is `target_unavailable` -- it resolves, and the
-/// provider is missing the credential it asked for. The distinction survives
-/// because the two call for different fixes.
-fn model_facts(registry: &Registry, protocol: Wire, gateway_model: &str) -> Option<ModelFacts> {
-    let resolved = registry.resolve(gateway_model, protocol).ok()?;
-    Some(ModelFacts {
+/// Takes an already-`Resolved` rather than resolving: the caller needs the
+/// resolution anyway, to know whose credential a refusal of this model would be
+/// about. A failure to resolve is §8's `target_unresolvable` and is the caller's
+/// `None`; a `Some` carrying `unavailable` is `target_unavailable` -- it
+/// resolves, and the provider is missing the credential it asked for. The
+/// distinction survives because the two call for different fixes.
+fn model_facts(resolved: &Resolved) -> ModelFacts {
+    ModelFacts {
         price: tuneloop_core::pricing::price_for(
-            tuneloop_core::classify::price_key(&resolved),
+            tuneloop_core::classify::price_key(resolved),
             &resolved.upstream_model,
         ),
         unavailable: resolved.missing_credential_env.is_some(),
@@ -1235,7 +1326,7 @@ fn model_facts(registry: &Registry, protocol: Wire, gateway_model: &str) -> Opti
         // memo to ask. Left false here so that the registry's answer stays a
         // statement about configuration alone.
         down: false,
-    })
+    }
 }
 
 /// The classifier call, as a future that can be joined against the pin read.
@@ -2242,6 +2333,14 @@ fn requested_model(body: &Bytes) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The memo key these tests assert on. The tenant is the one a self-hosted
+    /// deployment has, which is what the gateway passes on both the decision
+    /// path and the mark — so a test that built a key any other way would be
+    /// asserting about a partition production never touches.
+    fn health_key(credential: CredentialScope<'_>, model: &str) -> HealthKey {
+        HealthKey::new(CacheScope::SELF_HOSTED, credential, model)
+    }
     use std::time::Duration;
 
     #[test]
@@ -2611,6 +2710,89 @@ providers:
         Registry::build(providers).expect("builds")
     }
 
+    /// One provider that forwards the caller's own credential and one that
+    /// bills the gateway's own account — the two halves `health_scope_for` has
+    /// to tell apart, and §3.11's tier shape.
+    fn mixed_credential_registry() -> Registry {
+        let providers = tuneloop_core::config::Config::from_yaml(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    allow_client_credential: true
+    base_url: https://api.anthropic.com
+    models: [claude-opus-5]
+  - id: vendor
+    wire: anthropic_messages
+    base_url: https://vendor.example.com
+    models: [vendor-claude-opus-5]
+"#,
+            "test",
+        )
+        .expect("parses")
+        .resolve(&|_| Some("test-credential".to_string()))
+        .expect("resolves");
+        Registry::build(providers).expect("builds")
+    }
+
+    /// The decision-path half of the scope, which is the half that actually
+    /// moves traffic: a memo entry nobody reads is harmless, but a memo entry
+    /// read by the wrong caller reroutes them.
+    #[test]
+    fn a_callers_cooldown_is_invisible_to_every_other_caller_at_decision_time() {
+        let registry = mixed_credential_registry();
+        let health = LocalHealth::new();
+        health.mark_down(
+            &health_key(CredentialScope::Caller("tl_sk_alpha"), "claude-opus-5"),
+            now_ms(),
+            5 * 60 * 60 * 1_000,
+        );
+
+        let facts = |caller| {
+            RegistryModels::new(&registry, Wire::AnthropicMessages, &health, caller)
+                .look_up("claude-opus-5")
+                .expect("resolves")
+                .down
+        };
+
+        assert!(
+            facts(Some("tl_sk_alpha")),
+            "the caller who hit their ceiling"
+        );
+        assert!(!facts(Some("tl_sk_beta")), "a different subscription");
+        assert!(!facts(None), "a caller served on the gateway's own key");
+    }
+
+    /// The saving §3.2 is about, which scoping must not cost: when the
+    /// gateway's own credential is what refused, one request's discovery still
+    /// routes everybody around the model.
+    #[test]
+    fn a_shared_cooldown_is_seen_by_every_caller_at_decision_time() {
+        let registry = mixed_credential_registry();
+        let health = LocalHealth::new();
+        // The shape of auto-routing.md §13's incident -- a 503 from a provider
+        // billed to the gateway's own account, which is the failure this whole
+        // feature was built for.
+        health.mark_down(
+            &health_key(CredentialScope::Shared, "vendor-claude-opus-5"),
+            now_ms(),
+            60_000,
+        );
+
+        let facts = |caller| {
+            RegistryModels::new(&registry, Wire::AnthropicMessages, &health, caller)
+                .look_up("vendor-claude-opus-5")
+                .expect("resolves")
+                .down
+        };
+
+        // The provider does not forward client credentials, so every caller
+        // reads the shared scope however they authenticated.
+        assert!(facts(None));
+        assert!(facts(Some("tl_sk_alpha")));
+        assert!(facts(Some("tl_sk_beta")));
+    }
+
     /// A lineage already running on the cheap tier, so anything that decides
     /// afresh visibly moves to `claude-opus-5`.
     async fn held_on_haiku() -> (tuneloop_core::pin::LocalPins, HeaderMap) {
@@ -2658,6 +2840,7 @@ providers:
             &pins,
             &prefixes,
             &tuneloop_core::health::AlwaysUp,
+            None,
             classifier,
             &mut flight,
             &mut timings,

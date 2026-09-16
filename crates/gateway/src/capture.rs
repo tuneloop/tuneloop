@@ -22,9 +22,11 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
-use tuneloop_core::cache::PrefixTable;
+use tuneloop_core::cache::{CacheScope, PrefixTable};
 use tuneloop_core::config::Wire;
-use tuneloop_core::health::{cooldown_ms, worth_avoiding, Health, LocalHealth};
+use tuneloop_core::health::{
+    cooldown_ms, worth_avoiding, CredentialScope, Health, HealthKey, LocalHealth,
+};
 use tuneloop_core::lineage::Lineage;
 use tuneloop_core::openai;
 use tuneloop_core::pin::PinTable;
@@ -180,6 +182,26 @@ impl InFlight {
             .clone()
             .or_else(|| self.model_requested.clone())
             .unwrap_or_else(|| self.model_upstream.clone())
+    }
+
+    /// Whose credential this request was served with, for the health memo.
+    ///
+    /// Read from `credential_mode`, which is what actually happened rather than
+    /// a re-derivation of it: `outbound_for` sets it to `client` exactly when
+    /// `credential_plan` returned `ForwardClient`. The decision path cannot use
+    /// this — it runs before any of it is known — so it answers the same
+    /// question from the registry instead, and `health_scope_for` beside it is
+    /// the half that has to agree with this one.
+    ///
+    /// The pre-dispatch refusals (§3.7) reach here on the `provider` default,
+    /// which is right: a bad upstream URL or an unsigned Bedrock request is a
+    /// fact about this gateway's configuration, not about anyone's quota.
+    pub fn health_scope(&self) -> CredentialScope<'_> {
+        if self.credential_mode == "client" {
+            CredentialScope::Caller(&self.key_prefix)
+        } else {
+            CredentialScope::Shared
+        }
     }
 
     /// Which price list this turn bills against.
@@ -536,6 +558,7 @@ async fn run(
         let mut record = build_record(&captured);
         mark_health(
             record.route_model.as_deref(),
+            captured.in_flight.health_scope(),
             record.status,
             record
                 .anthropic_limits
@@ -578,6 +601,7 @@ async fn run(
 /// would only make a *routed* request avoid a model on someone else's evidence.
 fn mark_health(
     route_model: Option<&str>,
+    scope: CredentialScope<'_>,
     status: u16,
     recovers_at_ms: Option<u64>,
     health: &LocalHealth,
@@ -598,9 +622,18 @@ fn mark_health(
         // configured guess. The difference is the whole of why a cooldown here
         // might be hours rather than the minute an operator configured.
         stated_by_upstream = recovers_at_ms.is_some(),
-        "marking a tier option down; later requests will route around it"
+        // Whose traffic this moves. A caller-scoped cooldown reads as hours
+        // without touching anybody else, and an operator looking at moved
+        // traffic needs to know which of the two they are seeing.
+        shared = matches!(scope, CredentialScope::Shared),
+        "marking a tier option down; later requests on this credential will \
+         route around it"
     );
-    health.mark_down(model, now, cooldown_ms);
+    health.mark_down(
+        &HealthKey::new(CacheScope::SELF_HOSTED, scope, model),
+        now,
+        cooldown_ms,
+    );
     true
 }
 
@@ -1044,6 +1077,14 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The memo key these tests assert on. The tenant is the one a self-hosted
+    /// deployment has, which is what the gateway passes on both the decision
+    /// path and the mark — so a test that built a key any other way would be
+    /// asserting about a partition production never touches.
+    fn health_key(credential: CredentialScope<'_>, model: &str) -> HealthKey {
+        HealthKey::new(CacheScope::SELF_HOSTED, credential, model)
+    }
     use http::HeaderMap;
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -1069,12 +1110,16 @@ mod tests {
         let health = LocalHealth::new();
         assert!(mark_health(
             Some("claude-opus-5"),
+            CredentialScope::Shared,
             429,
             None,
             &health,
             60_000
         ));
-        assert!(health.is_down("claude-opus-5", now_ms()));
+        assert!(health.is_down(
+            &health_key(CredentialScope::Shared, "claude-opus-5"),
+            now_ms()
+        ));
     }
 
     #[test]
@@ -1086,13 +1131,17 @@ mod tests {
         for status in [200, 400, 403, 500] {
             assert!(!mark_health(
                 Some("claude-opus-5"),
+                CredentialScope::Shared,
                 status,
                 None,
                 &health,
                 60_000
             ));
         }
-        assert!(!health.is_down("claude-opus-5", now_ms()));
+        assert!(!health.is_down(
+            &health_key(CredentialScope::Shared, "claude-opus-5"),
+            now_ms()
+        ));
     }
 
     /// The verbatim guarantee reaches this far. A client that named a model has
@@ -1102,7 +1151,14 @@ mod tests {
     #[test]
     fn a_named_request_failing_marks_nothing() {
         let health = LocalHealth::new();
-        assert!(!mark_health(None, 429, None, &health, 60_000));
+        assert!(!mark_health(
+            None,
+            CredentialScope::Shared,
+            429,
+            None,
+            &health,
+            60_000
+        ));
         assert!(health.down(now_ms()).is_empty());
     }
 
@@ -1115,6 +1171,7 @@ mod tests {
         let five_hours = now_ms() + 5 * 60 * 60 * 1_000;
         assert!(mark_health(
             Some("claude-opus-5"),
+            CredentialScope::Shared,
             429,
             Some(five_hours),
             &health,
@@ -1122,8 +1179,71 @@ mod tests {
         ));
 
         // Well past the configured cooldown, and still avoided.
-        assert!(health.is_down("claude-opus-5", now_ms() + 60 * 60 * 1_000));
-        assert!(!health.is_down("claude-opus-5", five_hours + 1));
+        assert!(health.is_down(
+            &health_key(CredentialScope::Shared, "claude-opus-5"),
+            now_ms() + 60 * 60 * 1_000
+        ));
+        assert!(!health.is_down(
+            &health_key(CredentialScope::Shared, "claude-opus-5"),
+            five_hours + 1
+        ));
+    }
+
+    /// The test the milestone above should have had. A five-hour reset is read
+    /// off *one caller's* subscription headers, so an unscoped mark takes the
+    /// most personal number in the system and applies it to everybody: every
+    /// other developer routed off the model, each paying a 39,233-token prefix
+    /// rebuild, for the length of a stranger's window.
+    #[test]
+    fn one_callers_exhausted_window_does_not_move_another_callers_traffic() {
+        let health = LocalHealth::new();
+        let five_hours = now_ms() + 5 * 60 * 60 * 1_000;
+        assert!(mark_health(
+            Some("claude-opus-5"),
+            CredentialScope::Caller("tl_sk_alpha"),
+            429,
+            Some(five_hours),
+            &health,
+            60_000
+        ));
+
+        // The caller who hit their own ceiling is routed around, for as long as
+        // their own headers said.
+        assert!(health.is_down(
+            &health_key(CredentialScope::Caller("tl_sk_alpha"), "claude-opus-5"),
+            now_ms() + 60 * 60 * 1_000
+        ));
+        // Everybody else is untouched -- another subscription, and the
+        // gateway's own credential.
+        assert!(!health.is_down(
+            &health_key(CredentialScope::Caller("tl_sk_beta"), "claude-opus-5"),
+            now_ms()
+        ));
+        assert!(!health.is_down(
+            &health_key(CredentialScope::Shared, "claude-opus-5"),
+            now_ms()
+        ));
+    }
+
+    /// `credential_mode` is what actually happened, and it is the only thing
+    /// the writer reads to decide whose observation this is. A request served
+    /// on the gateway's own key marks the shared scope however the caller
+    /// authenticated.
+    #[test]
+    fn the_scope_follows_the_credential_that_paid_not_the_key_that_authenticated() {
+        let mut in_flight =
+            InFlight::begin("tl_sk_alpha", "POST", "/v1/messages", &HeaderMap::new());
+
+        // The default, and every pre-dispatch refusal: the gateway's own.
+        assert_eq!(in_flight.credential_mode, "provider");
+        assert_eq!(in_flight.health_scope(), CredentialScope::Shared);
+
+        // What `outbound_for` sets when `credential_plan` forwards the caller's.
+        in_flight.credential_mode = "client";
+        assert_eq!(
+            in_flight.health_scope(),
+            CredentialScope::Caller("tl_sk_alpha")
+        );
     }
 
     /// Bedrock's 503s carry no such header, and are the failure this whole
@@ -1133,13 +1253,20 @@ mod tests {
         let health = LocalHealth::new();
         assert!(mark_health(
             Some("claude-opus-5"),
+            CredentialScope::Shared,
             503,
             None,
             &health,
             60_000
         ));
-        assert!(health.is_down("claude-opus-5", now_ms() + 59_000));
-        assert!(!health.is_down("claude-opus-5", now_ms() + 61_000));
+        assert!(health.is_down(
+            &health_key(CredentialScope::Shared, "claude-opus-5"),
+            now_ms() + 59_000
+        ));
+        assert!(!health.is_down(
+            &health_key(CredentialScope::Shared, "claude-opus-5"),
+            now_ms() + 61_000
+        ));
     }
 
     #[test]
