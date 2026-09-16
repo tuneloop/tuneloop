@@ -48,11 +48,13 @@
 //! the Go router's `NormalizationNotes`: a field that parses and does nothing.
 //! So it is refused at load, by name, with the reason.
 
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
 
 use crate::cache::Warmth;
 use crate::capability::{Capabilities, Demands};
-use crate::classify::TaskType;
+use crate::classify::{Complexity, TaskType};
 use crate::config::Wire;
 use crate::pricing::ModelPrice;
 use crate::registry::Registry;
@@ -125,21 +127,31 @@ pub struct Routing {
     /// Ordered, cheapest first. The order *is* the rank: `rules` name a tier by
     /// id, and escalation is a comparison of positions in this list.
     pub tiers: Vec<Tier>,
-    /// **First match in file order wins**, which is what §7's "most specific
-    /// match wins" turns out to mean once you ask what could collide.
+    /// **The narrowest matching rule wins**, in file order only to break a tie
+    /// that cannot happen — §7's "most specific match wins", meant literally.
     ///
-    /// The phrase had been asserted since R2 without a definition, and R5 owed
-    /// one. The useful observation is that the two dimensions are **disjoint in
-    /// practice**: a harness turn has no `task_type` (§6 — it is never
-    /// classified) and a classified turn has no `harness_prompt`. So no request
-    /// can satisfy a rule on one dimension and a different rule on the other,
-    /// there is nothing for a specificity ordering to arbitrate, and inventing
-    /// a lattice for a collision that cannot occur would be a rule an operator
-    /// has to learn in order to read the file.
+    /// R5 defined the phrase as *first match in file order*, and the definition
+    /// was honest about why it could get away with that: the two dimensions
+    /// were **disjoint in practice**. A harness turn has no `task_type` (§6 —
+    /// it is never classified) and a classified turn has no `harness_prompt`,
+    /// so no request could satisfy a rule on one dimension and a different rule
+    /// on the other, and a specificity ordering would have had nothing to
+    /// arbitrate.
     ///
-    /// What keeps that true is [`Match`]'s own validation: a rule naming
-    /// neither dimension is refused at load, so no rule can match everything
-    /// and silently shadow the rest of the list.
+    /// R6's `complexity` ends that. It is present on **every** classified turn,
+    /// alongside `task_type` rather than instead of it, so
+    /// `{task_type: [coding:implement]}` and `{complexity: [open-ended]}` are
+    /// two rules one turn genuinely satisfies. File order would answer that by
+    /// whichever the operator happened to type first, which is not an answer.
+    ///
+    /// So specificity is counted rather than assumed. The label space is
+    /// finite, so a rule covers a knowable number of turn-shapes
+    /// ([`Match::breadth`]) and the smaller number is the narrower rule. Two
+    /// things make the minimum meaningful, and [`Routing::check`] enforces
+    /// both at load: rules whose coverage overlaps must be **comparable** (one
+    /// a strict subset of the other, or both naming the same tier), and a rule
+    /// that covers nothing at all is refused. Given comparability, the
+    /// narrowest match is unique and file order never decides anything.
     #[serde(default)]
     pub rules: Vec<Rule>,
 }
@@ -199,10 +211,11 @@ pub struct Rule {
     pub tier: String,
 }
 
-/// What a rule matches on. `predicted_complexity`, `domain` and `repo` are §10
-/// punts, waiting on a classifier that emits them.
+/// What a rule matches on. `domain` and `repo` are §10 punts, waiting on a
+/// classifier that emits them; `complexity` arrived in R6 and is the first of
+/// the three to land.
 ///
-/// Two dimensions, and the second is **a second match dimension rather than a
+/// Three dimensions, and each was added as **a match dimension rather than a
 /// second mechanism**. R4 settled that an own-lineage harness call decides
 /// without a classifier, which leaves it with no `task_type` and therefore no
 /// rule it could match — landing on `default_tier`, which on the shipped config
@@ -212,9 +225,11 @@ pub struct Rule {
 /// question to answer; one more field on the thing that already means "when the
 /// turn looks like this, use that tier" does not.
 ///
-/// Stated dimensions are ANDed and an unstated one is "don't care" — but see
-/// [`Routing::rules`]: the two cannot both be stated by a turn that has only
-/// one of them, so in practice each rule reads on exactly one.
+/// Stated dimensions are ANDed and an unstated one is "don't care". `task_type`
+/// and `complexity` describe the same turn and are routinely stated together;
+/// `harness_prompt` describes a turn that has neither, so a rule naming it
+/// alongside either of the others covers nothing and is refused at load. See
+/// [`Routing::rules`] for how two rules that both match are ordered.
 /// Whether a configured pattern covers a label.
 ///
 /// An exact name, or a trailing-`*` prefix: `writing:*` is every writing label
@@ -240,27 +255,140 @@ pub struct Match {
     /// Names from [`HarnessPrompt::ALL`], same rules.
     #[serde(default)]
     pub harness_prompt: Vec<String>,
+    /// Names from [`Complexity::ALL`], same rules.
+    #[serde(default)]
+    pub complexity: Vec<String>,
 }
 
 impl Match {
-    /// Whether this rule reads on a turn described by these two labels.
+    /// Whether this rule reads on a turn described by these labels.
     ///
     /// A dimension the rule does not state matches anything; a dimension it
     /// states has to be present *and* covered. That second half is the part
     /// worth being careful about: a `Match` on `harness_prompt` must not fire
     /// for a classified developer ask merely because the ask has no harness
     /// kind to disagree with.
-    fn reads(&self, task: Option<TaskType>, prompt: Option<HarnessPrompt>) -> bool {
+    fn reads(
+        &self,
+        task: Option<TaskType>,
+        complexity: Option<Complexity>,
+        prompt: Option<HarnessPrompt>,
+    ) -> bool {
         let task_ok = self.task_type.is_empty()
             || task.is_some_and(|t| self.task_type.iter().any(|p| covers(p, t.as_str())));
+        let complexity_ok = self.complexity.is_empty()
+            || complexity.is_some_and(|c| self.complexity.iter().any(|p| covers(p, c.as_str())));
         let prompt_ok = self.harness_prompt.is_empty()
             || prompt.is_some_and(|p| self.harness_prompt.iter().any(|q| covers(q, p.as_str())));
-        task_ok && prompt_ok
+        task_ok && complexity_ok && prompt_ok
     }
 
     fn is_empty(&self) -> bool {
-        self.task_type.is_empty() && self.harness_prompt.is_empty()
+        self.task_type.is_empty() && self.harness_prompt.is_empty() && self.complexity.is_empty()
     }
+
+    /// Every turn-shape this rule covers.
+    ///
+    /// The label space is finite, so "what does this rule match" is a set that
+    /// can be written down rather than a property that has to be reasoned
+    /// about. There are two kinds of turn and they share no labels: a harness
+    /// turn carries a [`HarnessPrompt`] and is never classified, and a
+    /// classified turn carries a `(TaskType, Complexity)` pair and has no
+    /// harness kind. So the universe is `HarnessPrompt::ALL` plus
+    /// `TaskType::ALL × Complexity::ALL`, and this expands the patterns over it.
+    ///
+    /// Used by [`Routing::check`] to compare two rules exactly. The request
+    /// path uses [`Match::breadth`], which is the size of this set without
+    /// building it.
+    fn shapes(&self) -> BTreeSet<Shape> {
+        let mut shapes = BTreeSet::new();
+
+        // A rule naming a classified dimension cannot describe a harness turn,
+        // which has neither label.
+        if self.task_type.is_empty() && self.complexity.is_empty() {
+            for prompt in HarnessPrompt::ALL {
+                if self.harness_prompt.is_empty()
+                    || self
+                        .harness_prompt
+                        .iter()
+                        .any(|q| covers(q, prompt.as_str()))
+                {
+                    shapes.insert(Shape::Harness(prompt.as_str()));
+                }
+            }
+        }
+
+        // ...and the converse: a rule naming `harness_prompt` cannot describe a
+        // classified turn.
+        if self.harness_prompt.is_empty() {
+            for task in TaskType::ALL {
+                if !self.task_type.is_empty()
+                    && !self.task_type.iter().any(|p| covers(p, task.as_str()))
+                {
+                    continue;
+                }
+                for complexity in Complexity::ALL {
+                    if !self.complexity.is_empty()
+                        && !self
+                            .complexity
+                            .iter()
+                            .any(|p| covers(p, complexity.as_str()))
+                    {
+                        continue;
+                    }
+                    shapes.insert(Shape::Classified(task.as_str(), complexity.as_str()));
+                }
+            }
+        }
+
+        shapes
+    }
+
+    /// How many turn-shapes this rule covers. Smaller is narrower.
+    ///
+    /// The same number as `shapes().len()`, arrived at by counting rather than
+    /// by building the set, because this one runs on the request path. The two
+    /// are asserted equal in the tests rather than left to agree by
+    /// inspection.
+    fn breadth(&self) -> usize {
+        let covered = |patterns: &[String], all: &[&str]| -> usize {
+            if patterns.is_empty() {
+                all.len()
+            } else {
+                all.iter()
+                    .filter(|label| patterns.iter().any(|p| covers(p, label)))
+                    .count()
+            }
+        };
+
+        let prompts: Vec<&str> = HarnessPrompt::ALL.iter().map(|p| p.as_str()).collect();
+        let tasks: Vec<&str> = TaskType::ALL.iter().map(|t| t.as_str()).collect();
+        let complexities: Vec<&str> = Complexity::ALL.iter().map(|c| c.as_str()).collect();
+
+        let harness_side = if self.task_type.is_empty() && self.complexity.is_empty() {
+            covered(&self.harness_prompt, &prompts)
+        } else {
+            0
+        };
+        let classified_side = if self.harness_prompt.is_empty() {
+            covered(&self.task_type, &tasks) * covered(&self.complexity, &complexities)
+        } else {
+            0
+        };
+
+        harness_side + classified_side
+    }
+}
+
+/// One turn-shape: what a rule can be asked about. See [`Match::shapes`].
+///
+/// Borrowed `&'static str` rather than the enums themselves so the two kinds
+/// sort into one set without either enum needing `Ord` for a reason that has
+/// nothing to do with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Shape {
+    Harness(&'static str),
+    Classified(&'static str, &'static str),
 }
 
 /// Why a request is being served by the model it is being served by.
@@ -560,7 +688,16 @@ pub enum Basis {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Classification {
     /// The classifier answered, and from R5 the rules read this.
-    Labelled(TaskType),
+    ///
+    /// Both fields, never one: the schema requires both and
+    /// [`crate::classify::labels_of`] refuses a half-read answer, so a turn
+    /// that has a `task_type` has a `complexity` too. Making the second an
+    /// `Option` here would invent a state the wire cannot produce, and every
+    /// rule that reads on complexity would need a policy for it.
+    Labelled {
+        task: TaskType,
+        complexity: Complexity,
+    },
     /// Nothing was asked: a gateway with no `classifier:` section, or any
     /// deployment still on R3's behaviour. **No label to match on at all**,
     /// which is what [`RouteReason::DefaultTier`] now means and what separates
@@ -751,11 +888,38 @@ pub enum RoutingError {
         known: String,
     },
     #[error(
+        "routing: rule {index} matches on complexity `{name}`, which the classifier never \
+         emits. A name that matches nothing routes nothing and looks configured. Known: {known}"
+    )]
+    UnknownComplexity {
+        index: usize,
+        name: String,
+        known: String,
+    },
+    #[error(
         "routing: rule {index} matches on nothing, so it would match every request and shadow \
          every rule after it. `default_tier` is where a request with nothing to match on \
          belongs; a second catch-all is a second place to look."
     )]
     EmptyMatch { index: usize },
+    #[error(
+        "routing: rule {index} states a harness_prompt alongside task_type/complexity, so it \
+         describes a turn that does not exist -- a harness turn is never classified, and a \
+         classified turn carries no harness prompt. Every name in it is real, which is why it \
+         reads as configured while matching nothing. Split it into two rules."
+    )]
+    UnmatchableMatch { index: usize },
+    #[error(
+        "routing: rules {first} and {second} overlap on {overlap} turn-shape(s) but neither is \
+         narrower than the other, and they name different tiers. The narrowest matching rule \
+         wins, so a turn in the overlap has no answer. Either make one a strict subset of the \
+         other, or split the overlap into its own rule."
+    )]
+    AmbiguousRules {
+        first: usize,
+        second: usize,
+        overlap: usize,
+    },
     #[error(
         "routing: model_id `{0}` is also configured as a provider model. It is a routing \
          instruction, not a model, and a provider claiming the name would serve it instead \
@@ -894,6 +1058,64 @@ impl Routing {
                     });
                 }
             }
+            for name in &rule.matches.complexity {
+                if name == "*" {
+                    return Err(RoutingError::EmptyMatch { index });
+                }
+                if !Complexity::ALL.iter().any(|c| covers(name, c.as_str())) {
+                    return Err(RoutingError::UnknownComplexity {
+                        index,
+                        name: name.clone(),
+                        known: names(Complexity::ALL.iter().map(|c| c.as_str())),
+                    });
+                }
+            }
+            // A rule whose names are all real but whose combination describes
+            // no turn there is. `{harness_prompt: [...], task_type: [...]}` is
+            // the way to write one: a harness turn is never classified, so
+            // nothing carries both. Every name in it validates, which is
+            // exactly why it needs its own check -- the failure is otherwise a
+            // rule that reads as configured and can never fire.
+            if rule.matches.breadth() == 0 {
+                return Err(RoutingError::UnmatchableMatch { index });
+            }
+        }
+        self.check_comparable()?;
+        Ok(())
+    }
+
+    /// Two rules may overlap only if one is strictly narrower than the other.
+    ///
+    /// This is what makes [`Routing::by_rules`]'s "narrowest wins" a definition
+    /// rather than a tie-break. Where one rule's coverage is a strict subset of
+    /// another's, "more specific" means something and the narrower one is the
+    /// answer. Where the two merely *intersect* -- `{task_type: [coding:plan]}`
+    /// and `{complexity: [trivial]}`, which collide on exactly one turn-shape
+    /// and each cover three the other does not -- neither is more specific, and
+    /// any rule for picking between them would be this file inventing a
+    /// preference the operator did not express.
+    ///
+    /// So it is refused at load, naming both rules. Overlap is fine when both
+    /// name the same tier, because then the ambiguity has no consequence: the
+    /// turn routes to that tier whichever rule is said to have won.
+    fn check_comparable(&self) -> Result<(), RoutingError> {
+        let shapes: Vec<BTreeSet<Shape>> = self.rules.iter().map(|r| r.matches.shapes()).collect();
+        for first in 0..self.rules.len() {
+            for second in (first + 1)..self.rules.len() {
+                if self.rules[first].tier == self.rules[second].tier {
+                    continue;
+                }
+                let (a, b) = (&shapes[first], &shapes[second]);
+                if a.is_disjoint(b) || a.is_subset(b) || b.is_subset(a) {
+                    continue;
+                }
+                let overlap = a.intersection(b).count();
+                return Err(RoutingError::AmbiguousRules {
+                    first,
+                    second,
+                    overlap,
+                });
+            }
         }
         Ok(())
     }
@@ -968,7 +1190,7 @@ impl Routing {
             // not share the developer's cache, so there is nothing of theirs
             // for it to hold or to break.
             Basis::Harness(prompt) => {
-                let (target, _) = self.by_rules(None, Some(prompt), models, demands);
+                let (target, _) = self.by_rules(None, None, Some(prompt), models, demands);
                 self.applied(target, models, None, demands)
             }
             Basis::Decides {
@@ -1008,13 +1230,13 @@ impl Routing {
         models: &dyn Models,
         demands: &Demands,
     ) -> Route {
-        let task = match classification {
-            Classification::Labelled(task) => Some(task),
+        let (task, complexity) = match classification {
+            Classification::Labelled { task, complexity } => (Some(task), Some(complexity)),
             // No label to match on at all, which is what `default_tier` now
             // means. The rules are still consulted -- they simply cannot read
             // on a dimension this turn does not have -- and with no
             // `harness_prompt` either, nothing can match.
-            Classification::NotAttempted => None,
+            Classification::NotAttempted => (None, None),
             // §8's fall-throughs: hold rather than deciding blind. Unknown
             // must default to hold, which is the same rule that makes an
             // unavailable probe read warm. A classifier that is down would
@@ -1037,7 +1259,7 @@ impl Routing {
             }
         };
 
-        let (target, matched) = self.by_rules(task, None, models, demands);
+        let (target, matched) = self.by_rules(task, complexity, None, models, demands);
         if !matched {
             // **Nothing chose a tier, so nothing is asking us to move.** This
             // is §8's rule everywhere else in this function -- unknown defaults
@@ -1063,8 +1285,15 @@ impl Routing {
         self.arbitrate(target, incumbent, models, demands)
     }
 
-    /// The rules, in file order, first match wins. See [`Routing::rules`] for
-    /// why that is the whole of "most specific match wins".
+    /// The rules, narrowest match wins. See [`Routing::rules`] for what that
+    /// means and why file order stopped being an answer.
+    ///
+    /// `min_by_key` rather than a sort: it keeps the **first** rule at the
+    /// winning breadth, so if `check` were ever to let an incomparable pair
+    /// through, the behaviour degrades to R5's file order rather than to
+    /// something arbitrary. That is a safety net on the request path, not a
+    /// second rule an operator has to know — `check` refuses the config that
+    /// would reach it.
     ///
     /// Returns **whether a rule matched** alongside the route, rather than
     /// leaving the caller to read that back off `reason == rule_matched`, which
@@ -1076,14 +1305,18 @@ impl Routing {
     fn by_rules(
         &self,
         task: Option<TaskType>,
+        complexity: Option<Complexity>,
         prompt: Option<HarnessPrompt>,
         models: &dyn Models,
         demands: &Demands,
     ) -> (Route, bool) {
-        for rule in &self.rules {
-            if !rule.matches.reads(task, prompt) {
-                continue;
-            }
+        let narrowest = self
+            .rules
+            .iter()
+            .filter(|rule| rule.matches.reads(task, complexity, prompt))
+            .min_by_key(|rule| rule.matches.breadth());
+
+        if let Some(rule) = narrowest {
             // `check` proved the tier exists, so this is a lookup rather than a
             // branch -- but it is a fallback rather than an `expect`, because
             // this is the request path.
@@ -2150,7 +2383,14 @@ rules:
     }
 
     fn asked(task: TaskType, incumbent: Incumbent) -> Basis {
-        decides(Classification::Labelled(task), incumbent)
+        asked_at(task, Complexity::Routine, incumbent)
+    }
+
+    /// The same, when the test is about complexity rather than merely carrying
+    /// it. `asked` fixes `routine` because most of these tests predate the
+    /// field and are about the arithmetic past `by_rules`, which never reads it.
+    fn asked_at(task: TaskType, complexity: Complexity, incumbent: Incumbent) -> Basis {
+        decides(Classification::Labelled { task, complexity }, incumbent)
     }
 
     fn warm(model: &str, tokens: u64) -> Incumbent {
@@ -2359,6 +2599,211 @@ rules:
             matches!(error, RoutingError::EmptyMatch { index: 0 }),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn a_rule_naming_an_unknown_complexity_is_a_config_error() {
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: m}]
+rules:
+  - match: {complexity: [moderate]}
+    tier: t1
+"#,
+        );
+        assert!(
+            matches!(error, RoutingError::UnknownComplexity { index: 0, ref name, .. }
+                if name == "moderate"),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("substantial"), "{error}");
+    }
+
+    /// The dead rule. Every name in it is real, so nothing else catches it —
+    /// and it reads as configured while covering no turn there is, because a
+    /// harness turn is never classified and a classified turn has no harness
+    /// prompt.
+    #[test]
+    fn a_rule_mixing_a_harness_prompt_with_a_label_is_a_config_error() {
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: m}]
+rules:
+  - match: {harness_prompt: [conversation_title], task_type: [coding:plan]}
+    tier: t1
+"#,
+        );
+        assert!(
+            matches!(error, RoutingError::UnmatchableMatch { index: 0 }),
+            "{error:?}"
+        );
+    }
+
+    /// The question complexity made real. `{task_type: [coding:plan]}` and
+    /// `{complexity: [open-ended]}` are both satisfied by an open-ended plan,
+    /// and neither is narrower — so "narrowest wins" has no answer and the
+    /// config is refused rather than decided by whichever was typed first.
+    #[test]
+    fn two_rules_that_merely_overlap_are_a_config_error() {
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: cheap}]
+  - id: t2
+    options: [{model: dear}]
+rules:
+  - match: {task_type: [coding:plan]}
+    tier: t1
+  - match: {complexity: [open-ended]}
+    tier: t2
+"#,
+        );
+        assert!(
+            matches!(
+                error,
+                RoutingError::AmbiguousRules {
+                    first: 0,
+                    second: 1,
+                    overlap: 1
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// ...and the same pair is fine when both send the turn to the same place.
+    /// The ambiguity is only a problem where it has a consequence.
+    #[test]
+    fn overlapping_rules_naming_one_tier_are_allowed() {
+        routing(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: cheap}]
+  - id: t2
+    options: [{model: dear}]
+rules:
+  - match: {task_type: [coding:plan]}
+    tier: t2
+  - match: {complexity: [open-ended]}
+    tier: t2
+"#,
+        );
+    }
+
+    /// Nesting is what specificity *is*, so it must not be what
+    /// `check_comparable` refuses. The narrower rule here covers one shape of
+    /// the wider one's four.
+    #[test]
+    fn a_rule_nested_inside_another_is_allowed() {
+        routing(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: cheap}]
+  - id: t2
+    options: [{model: dear}]
+rules:
+  - match: {task_type: [coding:plan]}
+    tier: t1
+  - match: {task_type: [coding:plan], complexity: [open-ended]}
+    tier: t2
+"#,
+        );
+    }
+
+    /// `breadth` is what the request path counts with and `shapes` is what
+    /// `check` compares with, and the whole precedence argument depends on them
+    /// being the same number. Asserted over the real universe rather than left
+    /// to agree by inspection.
+    #[test]
+    fn breadth_is_the_size_of_the_set_shapes_builds() {
+        let cases = [
+            Match::default(),
+            Match {
+                task_type: vec!["coding:plan".into()],
+                ..Default::default()
+            },
+            Match {
+                complexity: vec!["open-ended".into()],
+                ..Default::default()
+            },
+            Match {
+                task_type: vec!["coding:*".into()],
+                complexity: vec!["trivial".into(), "routine".into()],
+                ..Default::default()
+            },
+            Match {
+                harness_prompt: vec!["conversation_title".into()],
+                ..Default::default()
+            },
+            Match {
+                harness_prompt: vec!["conversation_title".into()],
+                task_type: vec!["coding:plan".into()],
+                ..Default::default()
+            },
+        ];
+        for m in cases {
+            assert_eq!(m.breadth(), m.shapes().len(), "{m:?}");
+        }
+    }
+
+    /// File order decides nothing. The same two rules, written in both orders,
+    /// send the same turn to the same tier -- which is the property R5's
+    /// first-match rule could not give once two dimensions could describe one
+    /// turn.
+    #[test]
+    fn the_narrowest_rule_wins_whichever_order_it_is_written_in() {
+        const NARROW: &str =
+            "  - match: {task_type: [coding:plan], complexity: [open-ended]}\n    tier: t3\n";
+        const WIDE: &str = "  - match: {task_type: [coding:plan]}\n    tier: t1\n";
+        const HEAD: &str = r#"
+model_id: tuneloop-auto
+default_tier: t2
+tiers:
+  - id: t1
+    options: [{model: bedrock-claude-haiku-4-5}]
+  - id: t2
+    options: [{model: bedrock-claude-sonnet-5}]
+  - id: t3
+    options: [{model: bedrock-claude-opus-5}]
+rules:
+"#;
+
+        for rules in [format!("{NARROW}{WIDE}"), format!("{WIDE}{NARROW}")] {
+            let routing = routing(&format!("{HEAD}{rules}"));
+            let route = routing.resolve(
+                asked_at(TaskType::CodingPlan, Complexity::OpenEnded, Incumbent::None),
+                &priced,
+                &nothing(),
+            );
+            assert_eq!(route.tier, "t3", "in this order:\n{rules}");
+
+            // ...and a turn the narrow rule does not describe still lands on
+            // the wide one, so "narrowest wins" has not become "narrowest
+            // only".
+            let route = routing.resolve(
+                asked_at(TaskType::CodingPlan, Complexity::Trivial, Incumbent::None),
+                &priced,
+                &nothing(),
+            );
+            assert_eq!(route.tier, "t1", "in this order:\n{rules}");
+        }
     }
 
     #[test]

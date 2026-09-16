@@ -698,6 +698,7 @@ fn build_record(captured: &Captured) -> CaptureRecord {
     // billed twice.
     if let Some(outcome) = &in_flight.classified {
         record.task_type = outcome.task_type.map(|t| t.as_str().to_string());
+        record.predicted_complexity = outcome.complexity.map(|c| c.as_str().to_string());
         record.classifier_status = Some(outcome.status.to_string());
         record.classifier_error = outcome.error.clone();
         record.classifier_model = Some(outcome.model.clone());
@@ -791,6 +792,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         // Filled by `build_record` (the classifier columns) and by the routing
         // shadow (the rest), both after this record is built.
         task_type: None,
+        predicted_complexity: None,
         classifier_status: None,
         classifier_error: None,
         classifier_model: None,
@@ -1025,6 +1027,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         // Filled by `build_record` (the classifier columns) and by the routing
         // shadow (the rest), both after this record is built.
         task_type: None,
+        predicted_complexity: None,
         classifier_status: None,
         classifier_error: None,
         classifier_model: None,

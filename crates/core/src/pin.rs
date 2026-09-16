@@ -82,6 +82,15 @@ pub struct Pin {
     /// `plan → implement` transition from a continuation of the same work, and
     /// a label we did not store is not recoverable from the turn afterwards.
     pub task_type: Option<String>,
+    /// What the classifier called the *size* of that ask, from the same call.
+    ///
+    /// `Some` and `None` together with `task_type`, for the same reason and to
+    /// serve the same comparison: a `plan → implement` transition is a change of
+    /// type, and the identical type at a larger complexity is the other shape
+    /// the same question has. Stored as a `String` rather than a `Complexity`
+    /// for the same reason `task_type` is — this module encodes what it is
+    /// given and does not own the enum.
+    pub complexity: Option<String>,
 }
 
 /// Where one lineage's decision is stored.
@@ -165,53 +174,93 @@ pub fn pin_ttl_ms(anchors: &Anchors) -> u64 {
 /// shortest a pin can sensibly hold.
 const MIN_PIN_TTL_MS: u64 = 5 * 60 * 1000;
 
-/// `{expires_at_ms}:{model_len}:{model}:{task_type}`.
+/// `v2:{expires_at_ms}:{model_len}:{model}:{cx_len}:{cx}:{task_type}`.
 ///
-/// The model is length-prefixed, the same discipline
-/// [`crate::cache::CacheScope`] and [`Lineage::key_part`] use, and here it is
-/// not a precaution — **`task_type` contains a colon**. The classifier's enum is
-/// `coding:plan`, `writing:doc` and so on, so an encoding that split on the
-/// last colon read `bedrock-claude-opus-5:coding` as the model and `plan` as the
-/// task type. That is a pin naming a model nobody serves, which resolves to
-/// nothing and silently becomes a miss on every continuation of the turn.
+/// Every variable-length field but the last is length-prefixed, the same
+/// discipline [`crate::cache::CacheScope`] and [`Lineage::key_part`] use, and
+/// here it is not a precaution — **`task_type` contains a colon**. The
+/// classifier's enum is `coding:plan`, `writing:doc` and so on, so an encoding
+/// that split on the last colon read `bedrock-claude-opus-5:coding` as the model
+/// and `plan` as the task type. That is a pin naming a model nobody serves,
+/// which resolves to nothing and silently becomes a miss on every continuation
+/// of the turn. With the length in front, no field constrains another and a
+/// future gateway model id or complexity spelling containing a colon costs
+/// nothing.
 ///
-/// With the length in front, neither field constrains the other and a future
-/// gateway model id containing a colon costs nothing.
+/// # Why the version tag
+///
+/// `task_type` is the greedy tail: [`decode`] takes everything after the model's
+/// separator without validating it. So a build that predates a new field does
+/// not fail to read a value containing one — it reads the new field *as part of
+/// the task type*, and `9:routine:coding:implement` is then served on
+/// `/v1/route` and in `x-tuneloop-task-type` for the life of the pin. Adding the
+/// field silently would have made a rolling deploy serve wrong labels for at
+/// least one `MIN_PIN_TTL_MS`.
+///
+/// `v2:` is what makes the promise above true instead of aspirational. An old
+/// build splits on the first colon, tries `"v2".parse::<u64>()` for the expiry,
+/// fails, and reads a clean miss. A new build requires the tag, so a v1 value
+/// misses here. Both directions land on `PinMissed` and re-decide, which is
+/// exactly what this module says an unreadable value must do. Any future field
+/// takes a new tag for the same reason.
 pub(crate) fn encode(pin: &Pin, expires_at_ms: u64) -> String {
+    let complexity = pin.complexity.as_deref().unwrap_or("");
     format!(
-        "{expires_at_ms}:{}:{}:{}",
+        "{VERSION}:{expires_at_ms}:{}:{}:{}:{}:{}",
         pin.model.len(),
         pin.model,
+        complexity.len(),
+        complexity,
         pin.task_type.as_deref().unwrap_or("")
     )
 }
+
+/// The encoding's version tag. Deliberately not parseable as a `u64`, so that a
+/// build reading this value with the previous decoder gets a miss rather than a
+/// misreading — see [`encode`].
+const VERSION: &str = "v2";
 
 /// The inverse, returning `None` for anything this cannot read.
 ///
 /// A value we cannot parse is treated as a **miss**, not as a pin to some
 /// default: a stray key in the namespace, or one written by a build that
 /// spelled the value differently, must not route a developer's session. That
-/// covers a rolling deploy, which is the realistic way two spellings coexist.
+/// covers a rolling deploy, which is the realistic way two spellings coexist —
+/// and see [`encode`] for why that needs a version tag to actually hold.
 pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
-    let (expires, rest) = value.split_once(':')?;
+    let rest = value.strip_prefix(VERSION)?.strip_prefix(':')?;
+    let (expires, rest) = rest.split_once(':')?;
     if now_ms >= expires.parse::<u64>().ok()? {
         return None;
     }
 
-    let (len, rest) = rest.split_once(':')?;
-    let len: usize = len.parse().ok()?;
-    if len == 0 || !rest.is_char_boundary(len) {
+    // A length-prefixed field: `{len}:{field}`, returning it and what is left.
+    // The length disagreeing with the contents makes the value unreadable
+    // rather than nearly right, which is the whole point of writing it down.
+    fn take(rest: &str) -> Option<(&str, &str)> {
+        let (len, rest) = rest.split_once(':')?;
+        let len: usize = len.parse().ok()?;
+        if !rest.is_char_boundary(len) {
+            return None;
+        }
+        let (field, rest) = rest.split_at(len);
+        Some((field, rest.strip_prefix(':')?))
+    }
+
+    let (model, rest) = take(rest)?;
+    // The model is the one field a pin cannot be without: a zero-length one
+    // names nothing to route to.
+    if model.is_empty() {
         return None;
     }
-    let (model, rest) = rest.split_at(len);
-    // What follows the model must be the separator and then the task type; a
-    // value whose length prefix disagrees with its contents is unreadable
-    // rather than nearly right.
-    let task_type = rest.strip_prefix(':')?;
+    // Complexity may legitimately be absent -- a pin written before the
+    // classifier answered, or by a turn it declined to label.
+    let (complexity, task_type) = take(rest)?;
 
     Some(Pin {
         model: model.to_string(),
         task_type: (!task_type.is_empty()).then(|| task_type.to_string()),
+        complexity: (!complexity.is_empty()).then(|| complexity.to_string()),
     })
 }
 
@@ -331,6 +380,7 @@ mod tests {
         Pin {
             model: model.to_string(),
             task_type: None,
+            complexity: None,
         }
     }
 
@@ -437,22 +487,102 @@ mod tests {
     // --- the value ---------------------------------------------------------
 
     #[test]
-    fn a_value_round_trips_including_the_task_type() {
+    fn a_value_round_trips_including_both_labels() {
         let pin = Pin {
             model: "bedrock-claude-opus-5".to_string(),
             task_type: Some("coding:plan".to_string()),
+            complexity: Some("substantial".to_string()),
         };
         let encoded = encode(&pin, 1_757_000_300_000);
         assert_eq!(decode(&encoded, 1_757_000_000_000), Some(pin));
     }
 
     #[test]
-    fn an_absent_task_type_survives_the_round_trip_as_absent() {
+    fn an_absent_label_survives_the_round_trip_as_absent() {
         let encoded = encode(&pin("bedrock-claude-opus-5"), 100);
         assert_eq!(
             decode(&encoded, 0),
             Some(pin("bedrock-claude-opus-5")),
-            "empty means None, not a task type spelled \"\""
+            "empty means None, not a label spelled \"\""
+        );
+    }
+
+    /// One field present and the other not. The classifier answers both or
+    /// neither, so this should not arise -- but the encoding must not decide
+    /// that for itself, because a value it mangles is a wrong decision rather
+    /// than a miss.
+    #[test]
+    fn one_label_without_the_other_still_round_trips() {
+        for pin in [
+            Pin {
+                model: "m".to_string(),
+                task_type: Some("coding:plan".to_string()),
+                complexity: None,
+            },
+            Pin {
+                model: "m".to_string(),
+                task_type: None,
+                complexity: Some("trivial".to_string()),
+            },
+        ] {
+            assert_eq!(decode(&encode(&pin, 100), 0), Some(pin.clone()), "{pin:?}");
+        }
+    }
+
+    /// **The rolling-deploy property**, and the reason the value carries a
+    /// version tag at all.
+    ///
+    /// `task_type` is the greedy tail, taken whole with no validation, so a
+    /// build that predates `complexity` does not *fail* to read a value
+    /// containing one -- it reads `"11:substantial:coding:plan"` as the task
+    /// type and serves that on `/v1/route` and in `x-tuneloop-task-type` for
+    /// the life of the pin. `v2:` is what turns that into a miss: the old
+    /// decoder splits on the first colon and tries `"v2".parse::<u64>()` for
+    /// the expiry.
+    ///
+    /// The previous decoder is reproduced here rather than referenced, because
+    /// the thing under test is a build that no longer exists in this tree.
+    #[test]
+    fn the_old_decoder_reads_a_miss_rather_than_a_mangled_label() {
+        fn decode_v1(value: &str, now_ms: u64) -> Option<Pin> {
+            let (expires, rest) = value.split_once(':')?;
+            if now_ms >= expires.parse::<u64>().ok()? {
+                return None;
+            }
+            let (len, rest) = rest.split_once(':')?;
+            let len: usize = len.parse().ok()?;
+            if len == 0 || !rest.is_char_boundary(len) {
+                return None;
+            }
+            let (model, rest) = rest.split_at(len);
+            let task_type = rest.strip_prefix(':')?;
+            Some(Pin {
+                model: model.to_string(),
+                task_type: (!task_type.is_empty()).then(|| task_type.to_string()),
+                complexity: None,
+            })
+        }
+
+        let pin = Pin {
+            model: "bedrock-claude-opus-5".to_string(),
+            task_type: Some("coding:plan".to_string()),
+            complexity: Some("substantial".to_string()),
+        };
+        assert_eq!(
+            decode_v1(&encode(&pin, 100), 0),
+            None,
+            "a pod on the previous build must miss, not read a corrupted task type"
+        );
+    }
+
+    /// And the other direction of the same deploy: this build must not read a
+    /// value the previous one wrote, where the tail means something else.
+    #[test]
+    fn a_v1_value_is_a_miss_on_this_build() {
+        assert_eq!(
+            decode("100:20:bedrock-claude-opus-5:coding:plan", 0),
+            None,
+            "an untagged value is from a build that spelled this differently"
         );
     }
 
@@ -466,13 +596,25 @@ mod tests {
             "abc",
             "100",
             "100:",
-            "100:0::",
-            "100::model:",
-            "notanumber:5:model:",
+            "v2",
+            "v2:",
+            "v2:abc",
+            "v2:100",
+            "v2:100:",
+            "v2:100:0::",
+            "v2:100::model:",
+            "v2:notanumber:5:model:",
             // A length that disagrees with the contents: nearly right is still
             // unreadable, or the model silently becomes a prefix of itself.
-            "100:99:model:other",
-            "100:2:model:other",
+            "v2:100:99:model:0:other",
+            "v2:100:2:model:0:other",
+            // The complexity length is the same discipline, and the same
+            // failure if it is not checked.
+            "v2:100:5:model:99:routine:other",
+            "v2:100:5:model:2:routine:other",
+            // A v2 value with the complexity field missing entirely: the tail
+            // would otherwise be read as the task type and the pin served.
+            "v2:100:5:model:other",
         ] {
             assert_eq!(decode(junk, 0), None, "{junk:?} became a routing decision");
         }
@@ -487,9 +629,11 @@ mod tests {
         let pin = Pin {
             model: "bedrock-claude-opus-5".to_string(),
             task_type: Some("coding:plan".to_string()),
+            complexity: Some("open-ended".to_string()),
         };
         let decoded = decode(&encode(&pin, 100), 0).expect("a readable pin");
         assert_eq!(decoded.model, "bedrock-claude-opus-5");
+        assert_eq!(decoded.complexity.as_deref(), Some("open-ended"));
         assert_eq!(decoded.task_type.as_deref(), Some("coding:plan"));
     }
 
@@ -500,6 +644,7 @@ mod tests {
         let pin = Pin {
             model: "vendor:model-5".to_string(),
             task_type: Some("other".to_string()),
+            complexity: Some("a:b".to_string()),
         };
         assert_eq!(decode(&encode(&pin, 100), 0), Some(pin));
     }
@@ -509,7 +654,8 @@ mod tests {
     /// value in it.
     #[test]
     fn a_length_landing_mid_character_is_unreadable_rather_than_a_panic() {
-        assert_eq!(decode("100:1:é:other", 0), None);
+        assert_eq!(decode("v2:100:1:é:0:other", 0), None);
+        assert_eq!(decode("v2:100:2:xy:1:é:other", 0), None);
     }
 
     // --- the derived TTL ---------------------------------------------------

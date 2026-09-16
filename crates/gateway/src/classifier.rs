@@ -43,7 +43,7 @@
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tuneloop_core::classify::{self, ClassifyError, Endpoint, TaskType};
+use tuneloop_core::classify::{self, ClassifyError, Complexity, Endpoint, TaskType};
 use tuneloop_core::config::Wire;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
@@ -60,6 +60,11 @@ use crate::client::TransportClient;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
     pub task_type: Option<TaskType>,
+    /// The other half of the same answer. One call produces both fields or
+    /// neither, so these two are `Some` and `None` together — the schema makes
+    /// both required, and a response missing either is a `parse` failure rather
+    /// than a half-label.
+    pub complexity: Option<Complexity>,
     /// Which gateway model id answered — or was asked and did not. Carried on
     /// the outcome rather than read off the gateway's config when the record is
     /// built, so that a row always names the model that actually produced its
@@ -83,6 +88,7 @@ impl Outcome {
     fn failed(model: &str, status: &'static str, error: String, took: Duration) -> Self {
         Self {
             task_type: None,
+            complexity: None,
             model: model.to_string(),
             status,
             error: Some(error),
@@ -219,16 +225,20 @@ impl Classifier {
         };
 
         let took = started.elapsed();
-        let task_type = match classify::task_type_of(&response) {
-            Ok(task_type) => task_type,
-            // `NoToolCall` and `OffEnum`. Both are refusals rather than
-            // coercions — a label outside the enum recorded as `other` would be
-            // indistinguishable from a legitimate `other`, which is the one
-            // thing that would make this column untrustworthy without looking
-            // broken.
-            Err(error @ (ClassifyError::NoToolCall | ClassifyError::OffEnum(_))) => {
-                return Outcome::failed(&self.model_id, PARSE, error.to_string(), took)
-            }
+        let labels = match classify::labels_of(&response) {
+            Ok(labels) => labels,
+            // `NoToolCall` and the two off-enum refusals. All are refusals
+            // rather than coercions — a label outside the enum recorded as
+            // `other` would be indistinguishable from a legitimate `other`,
+            // which is the one thing that would make this column untrustworthy
+            // without looking broken. The same reasoning covers complexity, and
+            // it is why one bad field discards both: a turn labelled on half
+            // the answer would route on a pair that the model never gave.
+            Err(
+                error @ (ClassifyError::NoToolCall
+                | ClassifyError::OffEnum(_)
+                | ClassifyError::OffEnumComplexity(_)),
+            ) => return Outcome::failed(&self.model_id, PARSE, error.to_string(), took),
         };
 
         let usage = classify::usage_of(&response);
@@ -251,7 +261,8 @@ impl Classifier {
         );
 
         Outcome {
-            task_type: Some(task_type),
+            task_type: Some(labels.task_type),
+            complexity: Some(labels.complexity),
             model: self.model_id.clone(),
             status: OK,
             error: None,

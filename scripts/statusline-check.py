@@ -67,6 +67,11 @@ SESSION = "sess-statusline-check"
 # arrangement where a wrong rank and a right one look different.
 PLAN_MARKER = "PLANNING-PHASE"
 
+# The other half of the classifier's answer, fixed rather than keyed off the
+# ask: no rule here matches on complexity, so this exists to make the response
+# well-formed and to give the column something to assert on.
+COMPLEXITY = "substantial"
+
 SYSTEM = [
     {"type": "text", "text": "You are Claude Code. " + "guidance. " * 200,
      "cache_control": {"type": "ephemeral"}},
@@ -96,7 +101,12 @@ class MockBedrockClassifier(BaseHTTPRequestHandler):
         payload = json.dumps({
             "content": [
                 {"type": "tool_use", "name": "classify_turn",
-                 "input": {"task_type": label}},
+                 # Both fields: the tool schema marks them required and sets
+                 # `additionalProperties: false`, so a mock answering with
+                 # `task_type` alone is a `parse` failure and every routed
+                 # assertion below falls through to the default tier.
+                 "input": {"task_type": label,
+                           "predicted_complexity": COMPLEXITY}},
             ],
             "usage": {"input_tokens": 1200, "output_tokens": 9},
         }).encode()
@@ -365,6 +375,14 @@ def main():
             "the endpoint carries the task type, which is on no wire",
             (pinned or {}).get("task_type") == "coding:plan",
             "{}".format((pinned or {}).get("task_type")))]
+        # The same argument for the second label: it rides the pin and appears
+        # on no wire, so the endpoint is the only thing that can show it. Note
+        # it survives a *round trip through the pin encoding* to get here,
+        # which no unit test of the endpoint alone would exercise.
+        failures += [not check(
+            "and the complexity, which rode the pin to get here",
+            (pinned or {}).get("predicted_complexity") == COMPLEXITY,
+            "{}".format((pinned or {}).get("predicted_complexity")))]
 
         tier = (pinned or {}).get("tier") or {}
         failures += [not check(
@@ -410,6 +428,10 @@ def main():
             "the script renders the pinned line", code == 0
             and served in line and "t3" in line and "coding:plan" in line,
             "exit {} -> {!r}".format(code, line))]
+        failures += [not check(
+            "and the complexity rides alongside the task type, not apart from it",
+            "coding:plan/" + COMPLEXITY in line,
+            "{!r}".format(line))]
         failures += [not check(
             "and quotes no dollar figure, though stdin offered one",
             "12.34" not in line and "$" not in line, "{!r}".format(line))]

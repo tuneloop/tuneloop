@@ -549,6 +549,11 @@ Two things R5 has to build alongside the field, **both now built**:
   disjointness holds only while no rule can match everything, so a `match:`
   naming neither dimension is a load error.
 
+  **Superseded by R6**, which adds the collision this argument said could not
+  occur — see *`complexity` is the third dimension* below. Kept as written
+  because the reasoning was sound on two dimensions and the thing that changed
+  is the premise, not the logic.
+
 **A separate question this turned up, recorded rather than folded in.**
 `quota_probe` reads rate-limit headers off its response. If those headers are
 per-model rather than account-wide, then *routing the probe changes what it
@@ -566,6 +571,66 @@ where harness_prompt_kind = 'quota_probe' and anthropic_limits is not null;
 
 If they differ by model, `quota_probe` belongs in `inherits()` and not in this
 table at all.
+
+### `complexity` is the third dimension, and it ends the disjointness argument
+
+R6 adds `predicted_complexity` to the classifier's answer and to `Match`,
+following the pattern above — a field on the rules list rather than a second
+mechanism, which is what §10 always queued it as.
+
+The prompt is ported near-verbatim from `classify-turns.ts` (processor version
+11), including the four value descriptions and the *"Unsure between two levels?
+Pick the LOWER one"* tiebreak, and including the clause in step 1 that carries
+the in-flight task's **type AND complexity** forward. That fidelity is not
+tidiness: `task_type` has no ground truth to check against, so agreement with
+the offline processor is the only external check either label has, and a prompt
+that has drifted quietly gives that up. One forced tool call answers both
+fields, both `required`, so the fields are `Some` together or the response is a
+`parse` failure — a turn labelled on half the answer would route on a pair the
+model never gave.
+
+**The precedence definition above no longer holds, and this is what replaces
+it.** R5 could define "most specific match wins" as first-match-in-file-order
+because the two dimensions were disjoint in practice. Complexity is present on
+**every** classified turn, alongside `task_type` rather than instead of it, so
+`{task_type: [coding:implement]}` and `{complexity: [open-ended]}` are two rules
+one turn genuinely satisfies, and file order would answer that by whichever the
+operator happened to type first.
+
+So specificity is now **counted**. The label space is finite, so the universe of
+turn-shapes is `HarnessPrompt::ALL` plus `TaskType::ALL × Complexity::ALL`, a
+rule covers a knowable number of them (`Match::breadth`), and the smaller number
+is the narrower rule. Two load-time checks make the minimum meaningful rather
+than approximate:
+
+- **Comparability.** Two rules whose coverage overlaps must be strict-subset
+  related, or must name the same tier. A pair that merely *intersects* — each
+  covering shapes the other does not — is refused by name, because neither is
+  more specific and any rule for picking between them would be the router
+  inventing a preference the operator did not express. Given comparability, the
+  narrowest match is unique and file order never decides anything.
+- **Dead rules.** A rule naming `harness_prompt` alongside `task_type` or
+  `complexity` covers no turn there is. Every name in it validates, which is
+  exactly why it needs a check of its own: it reads as configured and can never
+  fire.
+
+**Nothing routes on it on the day it lands.** `router.config.yaml` gains no
+complexity rule; the mechanism ships so that the first rule can be written from
+the distribution rather than from a guess:
+
+```sql
+select task_type, predicted_complexity, count(*) from requests
+where predicted_complexity is not null group by 1, 2 order by 3 desc;
+```
+
+**One operational note.** The pin value carries the new field, and the old
+encoding could not simply grow one: `task_type` is the greedy tail, taken whole
+with no validation, so a pod on the previous build would have read
+`11:substantial:coding:plan` *as the task type* and served it on `/v1/route` and
+in `x-tuneloop-task-type` for a full `MIN_PIN_TTL_MS` of a rolling deploy. The
+value is now tagged `v2:`, which fails the old decoder's expiry parse and gives
+a clean miss in both directions — which is what §3 always promised an unreadable
+value would do.
 
 - Models are **gateway model ids**, resolved through the registry, so credential,
   region, transport and price list are decided in one place.
@@ -795,7 +860,8 @@ group by 1;
 | **Reasoning-state affinity / safe switch points** | At a user seam the previous assistant turn's thinking blocks are in history carrying signatures only the issuer verifies. PLAN.md §10 calls for "a notion of a safe switch point" and none exists. Whether Opus→Sonnet within one provider preserves validity — and whether `claude-opus-5` and `bedrock-claude-opus-5` are one family or two — is checkable against captures, because we hold both sides. Do that before the algorithm's `family` concept gets a definition by default. |
 | **An L1 cache in front of Redis** | Makes the common case free and turns a Redis outage into today's per-pod behaviour instead of every in-flight conversation switching models mid-turn. Revisit once Redis latency through the gateway is measured rather than assumed. |
 | **A permanent holdout arm** | The counterfactual inverts at go-live: shadow knows what it would have done, live knows only what it did. A holdout fraction is the only way the savings figure stays measured rather than modelled. Deferred, which means the number after go-live is an estimate and should be described as one. |
-| **`predicted_complexity`, `domain`** | The brief's rules match on both; the classifier emits `task_type` alone and was benchmarked on that field. A schema change and a re-benchmark, not a code change. |
+| ~~**`predicted_complexity`**~~ | **Landed in R6.** The classifier emits it alongside `task_type` from one tool call, `Match` reads on it, and precedence became true narrowest-wins to accommodate a dimension that co-occurs with `task_type`. The re-benchmark was skipped deliberately: the prompt is ported from `classify-turns.ts` rather than written, so agreement with the offline processor is the check. No shipped rule reads it yet. |
+| **`domain`** | The brief's rules match on it; the classifier does not emit it. A schema change and a prompt change, not a code change — `complexity` is the shape that arrival takes. |
 | **`repo`** | Deterministic from headers — Codex's `x-codex-turn-metadata.workspaces`, otherwise `x-tuneloop-repo`. Absent for Claude Code unless set via `ANTHROPIC_CUSTOM_HEADERS`. Rules may match it where present. |
 | **Session affinity at the ingress** | A locality optimization once Redis holds the state, not a correctness mechanism. Composes later; would make correctness depend on a load-balancer annotation, where the failure is silent. |
 
@@ -1488,6 +1554,18 @@ migration that adds columns nothing fills.
   decided on, and re-labelling it later would answer a question about a turn
   that is over. `classifier_status = 'timeout'` is the one value only the
   request path can produce.
+- `predicted_complexity` — the second half of the classifier's answer, on
+  `requests` and on `classifications`. **Landed in 013.** Written by both
+  producers on exactly the rows `task_type` is written on, because one tool call
+  answers both fields and a response missing either is a `parse` failure. Named
+  for the offline processor's own field rather than shortened, so a label
+  written here and one written by `classify-turns.ts` are comparable without a
+  mapping — which is the only external check a field with no ground truth has.
+  It has nothing to do with `predicted_model` below, which is a routing term;
+  the collision is the price of that fidelity and there is a table comment
+  saying so. Null for all history, and no backfill is possible: the worker
+  claims on `classifier_status is null`, so a turn already labelled is never
+  revisited.
 - `predicted_model` — what the **rules** named, before the escalate-or-hold
   comparison. **Landed in 011.** Equal to `route_model` when the choice was
   applied, different when something held the lineage where it was, null when the

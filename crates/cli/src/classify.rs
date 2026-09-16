@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tuneloop_core::blob::{BlobRef, BlobStore};
-use tuneloop_core::classify::{self, TaskType};
+use tuneloop_core::classify::{self, Complexity, TaskType};
 use tuneloop_core::config::Wire;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
@@ -66,6 +66,7 @@ struct Evidence {
 enum Outcome {
     Ok {
         task_type: TaskType,
+        complexity: Complexity,
         input_tokens: u64,
         output_tokens: u64,
         cost_usd: Option<f64>,
@@ -247,8 +248,8 @@ impl<B: BlobStore> Worker<B> {
         let took = started.elapsed();
         evidence.response = Some(response.clone());
 
-        let task_type = match classify::task_type_of(&response) {
-            Ok(task_type) => task_type,
+        let labels = match classify::labels_of(&response) {
+            Ok(labels) => labels,
             Err(error) => return Outcome::Parse(error.to_string()),
         };
 
@@ -272,7 +273,8 @@ impl<B: BlobStore> Worker<B> {
         );
 
         Outcome::Ok {
-            task_type,
+            task_type: labels.task_type,
+            complexity: labels.complexity,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cost_usd: cost.usd,
@@ -303,21 +305,23 @@ impl<B: BlobStore> Worker<B> {
     /// classification harmless: two workers racing the same row both call the
     /// model, and the second write lands on nothing.
     async fn record(&self, id: &str, outcome: &Outcome, evidence: &Evidence) -> Result<()> {
-        let (task_type, input, output, cost, ms) = match outcome {
+        let (task_type, complexity, input, output, cost, ms) = match outcome {
             Outcome::Ok {
                 task_type,
+                complexity,
                 input_tokens,
                 output_tokens,
                 cost_usd,
                 took,
             } => (
                 Some(task_type.as_str()),
+                Some(complexity.as_str()),
                 Some(*input_tokens as i64),
                 Some(*output_tokens as i64),
                 *cost_usd,
                 Some(took.as_millis() as i64),
             ),
-            _ => (None, None, None, None, None),
+            _ => (None, None, None, None, None, None),
         };
 
         self.store
@@ -325,17 +329,19 @@ impl<B: BlobStore> Worker<B> {
             .execute(
                 "update requests set
                      task_type = $2,
-                     classifier_status = $3,
-                     classifier_error = $4,
-                     classifier_model = $5,
-                     classifier_input_tokens = $6,
-                     classifier_output_tokens = $7,
-                     classifier_cost_usd = $8,
-                     classifier_ms = $9
+                     predicted_complexity = $3,
+                     classifier_status = $4,
+                     classifier_error = $5,
+                     classifier_model = $6,
+                     classifier_input_tokens = $7,
+                     classifier_output_tokens = $8,
+                     classifier_cost_usd = $9,
+                     classifier_ms = $10
                  where id = $1 and classifier_status = 'running'",
                 &[
                     &id,
                     &task_type,
+                    &complexity,
                     &outcome.status(),
                     &outcome.error(),
                     &self.model_id.as_str(),
@@ -355,14 +361,15 @@ impl<B: BlobStore> Worker<B> {
             .client()
             .execute(
                 "insert into classifications (
-                     request_id, model, task_type, status, error,
+                     request_id, model, task_type, predicted_complexity, status, error,
                      prompt_system, prompt_user, response,
                      input_tokens, output_tokens, cost_usd, took_ms
-                 ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                 ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
                 &[
                     &id,
                     &self.model_id.as_str(),
                     &task_type,
+                    &complexity,
                     &outcome.status(),
                     &outcome.error(),
                     &evidence.prompt_system,

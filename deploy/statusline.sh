@@ -1,7 +1,7 @@
 #!/bin/bash
 # What auto-routing actually chose, in Claude Code's statusline.
 #
-#     ◆ auto → bedrock-claude-opus-5 · t3 · coding:plan
+#     ◆ auto → bedrock-claude-opus-5 · t3 · coding:plan/substantial
 #
 # `/model` does not list `tuneloop-auto`, and a session that sets it displays
 # that id forever no matter what served. The router's whole premise is that the
@@ -255,10 +255,10 @@ refresh_locked() {
 
 # Turn the endpoint's JSON into the line, or into the right rung of the ladder.
 render() {
-  local response="$1" state model task tier_id rank of line fields
+  local response="$1" state model task complexity tier_id rank of line fields
 
   fields=$(printf '%s' "$response" \
-    | json_fields state model task_type tier.id tier.rank tier.of)
+    | json_fields state model task_type predicted_complexity tier.id tier.rank tier.of)
   if [ -z "$fields" ]; then
     printf '%s' "$LINE_UNAVAILABLE"
     return 0
@@ -269,6 +269,7 @@ render() {
     IFS= read -r state
     IFS= read -r model
     IFS= read -r task
+    IFS= read -r complexity
     IFS= read -r tier_id
     IFS= read -r rank
     IFS= read -r of
@@ -296,9 +297,16 @@ EOF
   if [ -n "$tier_id" ] && [ -n "$rank" ] && [ -n "$of" ]; then
     line="$line · $(tier_colour "$tier_id" "$rank" "$of")"
   fi
-  # Absent until the classifier has labelled a turn on this lineage.
+  # Absent until the classifier has labelled a turn on this lineage. The two
+  # fields come from one classifier call (`classify.rs`'s `Labels`), so they
+  # arrive together or not at all -- joined by `/` rather than another `·` to
+  # show that pairing, not just adjacency.
   if [ -n "$task" ]; then
-    line="$line · $task"
+    if [ -n "$complexity" ]; then
+      line="$line · $task/$complexity"
+    else
+      line="$line · $task"
+    fi
   fi
   printf '%s' "$line"
 }
