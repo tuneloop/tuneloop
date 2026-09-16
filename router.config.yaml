@@ -123,20 +123,34 @@ routing:
   # refused at load. A model in two tiers corrupts its rank, which is what
   # escalation compares; put the fallback in the same tier's `options` instead.
   #
-  # Anthropic-API ids rather than the `bedrock-` aliases while we dogfood,
-  # because that provider forwards a caller's own credential: a developer on a
-  # claude.ai subscription who switches to `tuneloop-auto` keeps paying the way
-  # they already were. The `bedrock-*` aliases accept no client credential, so
-  # the same edit would quietly move that spend onto the org's AWS account --
-  # which is also what a mixed-credential fallback list would do on a 429, and
-  # is exactly why `credential_mode` is on every row.
+  # Each tier heads with the Anthropic-API id and falls back to the Bedrock
+  # alias for the same model. Same family, so point 3 does not bite: a failover
+  # here keeps thinking-block signatures intact.
+  #
+  # The cost is point 2's, and it is paid deliberately. `anthropic` forwards a
+  # caller's own credential; the `bedrock-*` aliases accept none. So a developer
+  # on a claude.ai subscription who gets diverted here bills that turn to the
+  # org's AWS account instead of their subscription. Routing cannot avoid this
+  # by being cleverer -- it has no notion of which credential paid, and
+  # `is_servable` is not the place to teach it one.
+  #
+  # We take the trade because the same measurement says nothing else would
+  # work: subscription limits are account-wide, so when a window is genuinely
+  # exhausted, another provider is the only sibling with anywhere to go. The
+  # spend is findable afterwards -- `credential_mode` is on every row, which
+  # makes this a reporting question rather than a silent one.
+  #
+  # t1's pair is whole. On t2 and t3 the Bedrock alias declares
+  # `supports_native_structured_output: false`, so `pick` rules it out for
+  # structured-output traffic and those requests stay on the primary and fail
+  # the way they do today. The fallback is real for everything else.
   tiers:
     - id: t1
-      options: [{model: claude-haiku-4-5}]
+      options: [{model: claude-haiku-4-5}, {model: bedrock-claude-haiku-4-5}]
     - id: t2
-      options: [{model: claude-sonnet-5}]
+      options: [{model: claude-sonnet-5}, {model: bedrock-claude-sonnet-5}]
     - id: t3
-      options: [{model: claude-opus-5}]
+      options: [{model: claude-opus-5}, {model: bedrock-claude-opus-5}]
 
   # First match in file order wins, which is what "most specific match wins"
   # comes to once you ask what could collide: the two dimensions are disjoint
