@@ -401,6 +401,55 @@ pub trait PrefixTable: Send + Sync {
 #[error("the prefix table is unavailable: {0}")]
 pub struct TableError(pub String);
 
+/// What to record at this request's stored anchor, from what the provider said.
+///
+/// **This is not a [`Wire`] question, and reading it as one is a bug this
+/// function used to have.** [`anchors_of`] chooses *where* to store, and that
+/// is a property of the wire, because the wire decides whether the client marks
+/// breakpoints. What the stored entry is *worth* is a property of the upstream:
+/// whether it accounts for what it wrote to its own cache. The two vary
+/// independently, and the corpus below has every combination of them.
+///
+/// An upstream that reports a cache-write figure has told us everything it now
+/// holds — `cache_read + cache_creation` is complete, and whatever is left in
+/// `input_tokens` genuinely was not cached. An upstream that reports only what
+/// it read has told us what it *hit*, not what it *holds*, and the rest of what
+/// it was sent is being held silently. So the reported counts are the whole
+/// answer exactly when [`Usage::reports_cache_writes`] is set, and the tokens
+/// that arrived new have to be added to them when it is not.
+///
+/// The evidence is that every session in the 2026-09-11 spool chains: what one
+/// turn holds is what the next turn reports reading. Across 14 turns from
+/// upstreams that report writes, the next turn's read equals `read + creation`
+/// **exactly**, so adding `input_tokens` there would overstate every one of
+/// them. Across 20 turns from upstreams that do not, the next turn's read
+/// instead lands on everything that was sent, rounded down to the upstream's
+/// cache granularity:
+///
+/// ```text
+/// upstream     reported                      recorded  next turn read
+/// gpt-5.6-sol  read=26903 creat=2784 new=3      29687   29687   (exact)
+/// grok-4.6     read=128   creat=0    new=27633    128   27648   (= 216 × 128)
+/// mimo-v2.5    read=0     creat=0    new=28458      0   28416   (= 222 × 128)
+/// glm-5.3      read=50    creat=0    new=27070     50   27119
+/// ```
+///
+/// The last three are on `/v1/messages` — the *declared* wire — which is why
+/// keying this on [`Anchoring`] fixed only a quarter of the affected turns and
+/// broke the exact ones. See §4.9 of `docs/prefix-matching.md`.
+///
+/// [`Usage::reports_cache_writes`]: crate::record::Usage::reports_cache_writes
+pub fn live_tokens(usage: &crate::record::Usage) -> u64 {
+    let held = usage
+        .cache_read_tokens
+        .saturating_add(usage.cache_creation_tokens);
+    if usage.reports_cache_writes {
+        held
+    } else {
+        held.saturating_add(usage.input_tokens)
+    }
+}
+
 /// A shadow copy of the prefixes we have seen a provider build.
 ///
 /// Entries are tiny and expire on the provider's own clock, so this is bounded
@@ -471,8 +520,8 @@ impl ShadowTable {
 
     /// Record what the provider said this request's prefix was worth.
     ///
-    /// `live_tokens` is `cache_read + cache_creation` — everything the
-    /// provider is now holding for this prefix, whether it found it or built
+    /// `live_tokens` is what [`live_tokens`] made of the reported usage —
+    /// everything the provider is now holding for this prefix, whether it found it or built
     /// it. Reading only one of the two halves records a fresh build as worth
     /// nothing, which is precisely backwards: a build is the most expensive
     /// prefix there is and the one most worth not throwing away.
@@ -1550,6 +1599,71 @@ mod tests {
             ),
             Warmth::Warm { tokens: 12_000 }
         );
+    }
+
+    /// What a stored anchor is worth, from a real turn of each shape.
+    ///
+    /// Both rows are from the 2026-09-11 spool, both on `/v1/responses`, and
+    /// the difference between them is only how the upstream chose to report:
+    /// OpenAI splits the prefix into read and written, grok reports the part it
+    /// read and says nothing about the rest. The prefix the provider holds is
+    /// the same thing in both cases — everything it was sent — so the figure we
+    /// record has to be the same function of the two.
+    /// A turn from an upstream that accounts for its cache writes.
+    fn accounted(read: u64, creation: u64, new: u64) -> crate::record::Usage {
+        crate::record::Usage {
+            cache_read_tokens: read,
+            cache_creation_tokens: creation,
+            input_tokens: new,
+            reports_cache_writes: true,
+            ..Default::default()
+        }
+    }
+
+    /// A turn from one that reports only what it read.
+    fn silent(read: u64, creation: u64, new: u64) -> crate::record::Usage {
+        crate::record::Usage {
+            reports_cache_writes: false,
+            ..accounted(read, creation, new)
+        }
+    }
+
+    /// Every case here is a real turn from the 2026-09-11 spool, and every
+    /// expected value is checked against what the *next* turn of that same
+    /// session reported reading back from cache. That is the only independent
+    /// witness to what an upstream was holding.
+    #[test]
+    fn a_silent_upstream_is_holding_everything_it_was_sent() {
+        // grok-4.6 on /v1/responses. Recording the two counts alone calls a
+        // 33,084-token prefix 128 tokens; the next turn read 33,024 -- 258 x
+        // 128, the same prefix rounded down to grok's cache granularity.
+        assert_eq!(live_tokens(&silent(128, 0, 32_956)), 33_084);
+        // muse-spark-1.3, first turn of a session. Nothing hit yet, so both
+        // counts are zero and `observe` drops the entry entirely -- for a
+        // prefix the next turn read 32,497 of.
+        assert_eq!(live_tokens(&silent(0, 0, 32_539)), 32_539);
+        // mimo-v2.5-pro and glm-5.3, both on /v1/messages. The *declared* wire,
+        // so an `Anchoring`-keyed rule leaves both of these wrong: the next
+        // turns read 28,416 and 27,119 against the 0 and 50 we would record.
+        assert_eq!(live_tokens(&silent(0, 0, 28_458)), 28_458);
+        assert_eq!(live_tokens(&silent(50, 0, 27_070)), 27_120);
+    }
+
+    /// The other half, and the reason this cannot be unconditional. When the
+    /// upstream does account for its writes the two counts are already the
+    /// whole answer, to the token -- adding `input_tokens` would overstate
+    /// every one of these by its three genuinely-new tokens.
+    #[test]
+    fn an_accounted_upstream_is_worth_exactly_what_it_reported() {
+        // gpt-5.6-sol, three consecutive turns. Each recorded value is the next
+        // turn's reported read, exactly: 26,903 -> 29,687 -> 44,869.
+        assert_eq!(live_tokens(&accounted(26_881, 22, 3)), 26_903);
+        assert_eq!(live_tokens(&accounted(26_903, 2_784, 3)), 29_687);
+        assert_eq!(live_tokens(&accounted(29_687, 15_182, 3)), 44_869);
+        // Anthropic's own shape always carries the write count, so a declared
+        // breakpoint's prefix still stops at the breakpoint and the tail after
+        // it stays uncounted.
+        assert_eq!(live_tokens(&accounted(80_000, 5_000, 1_200)), 85_000);
     }
 
     // --- the table --------------------------------------------------------
