@@ -14,6 +14,7 @@ use tuneloop_core::spool::{Frame, Spool, SpoolReader};
 
 mod classify;
 mod http;
+mod publish;
 
 #[derive(Parser)]
 #[command(name = "router", about = "Inspect captured gateway traffic")]
@@ -83,6 +84,52 @@ enum Command {
         #[command(subcommand)]
         action: KeyAction,
     },
+    /// Create and list organizations.
+    ///
+    /// The control plane creates these on signup. They are here too because a
+    /// gateway refuses every key naming an organization it cannot find, so a
+    /// deployment has to be able to make the first one before there is a
+    /// control plane to make it from.
+    Orgs {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        #[command(subcommand)]
+        action: OrgAction,
+    },
+    /// Compile a configuration file into a snapshot and publish it.
+    ///
+    /// The gateway reads published snapshots and never a file. This seals every
+    /// credential the file names, validates the result with the same functions
+    /// the gateway runs when it loads one, inserts an immutable version and
+    /// points the organization at it. Picked up within one reconcile interval.
+    Publish {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        /// Whose configuration this is.
+        #[arg(long)]
+        org: String,
+        /// The configuration to compile.
+        #[arg(long, default_value = "router.config.yaml")]
+        config: PathBuf,
+        /// A note shown beside the version.
+        #[arg(long)]
+        label: Option<String>,
+        /// Compile, validate and print, without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Point an organization back at a version it already published.
+    ///
+    /// The rollback. One update, no rebuild, in force within one reconcile
+    /// interval.
+    Rollback {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        version: i64,
+    },
     /// Apply any database migration this database has not seen.
     Migrate {
         /// Postgres connection string.
@@ -142,6 +189,26 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum OrgAction {
+    /// Create an organization.
+    Create {
+        /// The id every pin, cache and health key for this tenant is built
+        /// from, and the value stamped on its captured requests. Chosen rather
+        /// than generated, because a deployment migrating onto multi-tenancy
+        /// has to be able to name the one its existing pins were keyed with.
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        /// URL-facing name. Defaults to the id.
+        #[arg(long)]
+        slug: Option<String>,
+    },
+    /// Show every organization and what it is publishing.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -257,6 +324,108 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Command::Orgs {
+        database_url,
+        action,
+    } = &cli.command
+    {
+        let store = tuneloop_core::store::Store::connect(database_url).await?;
+        match action {
+            OrgAction::Create { id, name, slug } => {
+                let slug = slug.clone().unwrap_or_else(|| id.clone());
+                store.create_org(id, name, &slug).await?;
+                println!("{id}");
+                eprintln!();
+                eprintln!("  name  {name}");
+                eprintln!("  slug  {slug}");
+                eprintln!();
+                eprintln!(
+                    "  Publish a configuration next: router publish --org {id} --config <file>"
+                );
+            }
+            OrgAction::List => {
+                let orgs = store.list_orgs().await?;
+                if orgs.is_empty() {
+                    println!("no organizations yet: router orgs create --id <id> --name <name>");
+                    return Ok(());
+                }
+                println!(
+                    "{:<20} {:<20} {:<16} {:>8} {:>9}",
+                    "ID", "NAME", "SLUG", "SERVING", "VERSIONS"
+                );
+                for org in &orgs {
+                    println!(
+                        "{:<20} {:<20} {:<16} {:>8} {:>9}",
+                        truncate(&org.id, 20),
+                        truncate(&org.name, 20),
+                        truncate(&org.slug, 16),
+                        org.active_config_version
+                            .map(|v| v.to_string())
+                            // Not "0": an organization that has published
+                            // nothing is refused, and a zero would read as a
+                            // version it is serving.
+                            .unwrap_or_else(|| "none".into()),
+                        org.versions,
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if let Command::Publish {
+        database_url,
+        org,
+        config,
+        label,
+        dry_run,
+    } = &cli.command
+    {
+        let key = tuneloop_core::sealed::ConfigKey::from_env().with_context(|| {
+            format!(
+                "{} must hold the same master key the gateway holds, or what this publishes \
+                 will not open there",
+                tuneloop_core::sealed::CONFIG_KEY_ENV
+            )
+        })?;
+        let yaml = std::fs::read_to_string(config)
+            .with_context(|| format!("reading {}", config.display()))?;
+        // Validated against the same functions the gateway runs, so a publish
+        // that succeeds here is one that loads there.
+        let compiled = publish::compile(&yaml, org, &key)?;
+
+        if *dry_run {
+            println!("{}", serde_json::to_string_pretty(&compiled)?);
+            eprintln!();
+            eprintln!("  Valid. Nothing was written.");
+            return Ok(());
+        }
+
+        let store = tuneloop_core::store::Store::connect(database_url).await?;
+        let version = store.publish(org, &compiled, label.as_deref()).await?;
+        println!("{version}");
+        eprintln!();
+        eprintln!("  org      {org}");
+        eprintln!("  version  {version}");
+        eprintln!();
+        eprintln!("  Every gateway picks this up within 30 seconds.");
+        return Ok(());
+    }
+
+    if let Command::Rollback {
+        database_url,
+        org,
+        version,
+    } = &cli.command
+    {
+        let store = tuneloop_core::store::Store::connect(database_url).await?;
+        store.roll_back_to(org, *version).await.with_context(|| {
+            format!("`{org}` has no version {version}; `router orgs list` shows how many it has")
+        })?;
+        eprintln!("  {org} is now serving version {version}.");
+        return Ok(());
+    }
+
     if let Command::Migrate { database_url } = &cli.command {
         let store = tuneloop_core::store::Store::connect(database_url).await?;
         let applied = store.migrate().await?;
@@ -359,7 +528,10 @@ async fn main() -> Result<()> {
         } => show(&frames, &id, request, response, raw, headers)?,
         Command::Stats { by } => stats(&frames, &by)?,
         Command::Latency { by } => latency(&frames, &by)?,
-        Command::Migrate { .. }
+        Command::Orgs { .. }
+        | Command::Publish { .. }
+        | Command::Rollback { .. }
+        | Command::Migrate { .. }
         | Command::Drain { .. }
         | Command::Prune { .. }
         | Command::Classify { .. }

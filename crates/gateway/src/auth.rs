@@ -53,10 +53,6 @@ impl KeySet {
         self.keys.read().map(|g| g.len()).unwrap_or(0)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Resolve a presented key to the identity it carries, or nothing.
     ///
     /// **This is a hash map lookup, where the previous set folded a
@@ -337,7 +333,7 @@ mod tests {
     #[test]
     fn an_empty_set_identifies_nothing() {
         let keys = KeySet::default();
-        assert!(keys.is_empty());
+        assert_eq!(keys.len(), 0);
         assert!(keys.identify("tl_sk_alpha").is_none());
         assert!(keys.identify("").is_none());
     }

@@ -28,6 +28,9 @@ import sys
 import tempfile
 import time
 import urllib.error
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -364,31 +367,27 @@ ROWS = [
 
 
 def start_gateway(port, spool):
-    key = "tl_sk_compat_" + base64.b16encode(os.urandom(8)).decode().lower()
+    """Publish the shipped configuration and stand a gateway on it.
+
+    The only check here that uses `router.config.yaml` rather than a
+    purpose-built one, because the point of this suite is the configuration
+    that actually ships. The file is no longer read by the gateway -- it is
+    compiled, its credentials sealed from the same environment variables it
+    names, and published. Which means this still needs the real provider
+    credentials in the environment, exactly as it did when the gateway read the
+    file itself.
+    """
+    config = open(os.path.join(ROOT, "router.config.yaml")).read()
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": f"127.0.0.1:{port}",
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": key,
         "RUST_LOG": "warn",
     })
-    # No DATABASE_URL: the suite asserts against the spool, so it needs no
-    # database and cannot disturb one.
-    env.pop("DATABASE_URL", None)
-    proc = subprocess.Popen(
-        [os.path.join(ROOT, "target/debug/tuneloop-gateway")],
-        cwd=ROOT, env=env,
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-    )
-    for _ in range(200):
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1):
-                return Gateway(port, key, spool, proc)
-        except Exception:
-            if proc.poll() is not None:
-                raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-            time.sleep(0.1)
-    raise SystemExit("gateway did not become healthy")
+    org = gateway.org_id("compat")
+    key, env = gateway.provision(config, org, env)
+    proc = gateway.start(env, port)
+    return Gateway(port, key, spool, proc)
 
 
 def main():

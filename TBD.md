@@ -25,11 +25,19 @@ migrate` owns what the data plane queries, and the control plane's runner owns `
 its `001` and this repo's `001_init` collide in one primary key. Nothing enforces either constraint
 yet; the first control-plane migration is where it gets tested.
 
-### There is no way to create an organization outside the control plane
-`router keys create --org` requires an org that exists, and nothing in this repo creates one — by
-design, since onboarding is the control plane's job. Until C0 ships, minting a key on a fresh
-database means an `insert into organizations` by hand. `ROUTER_API_KEYS` is the bridge and is why
-that window is survivable; it closes in R5.
+### `router publish` is a second compiler, and R5 takes its input away
+R4 added `router publish`, which compiles a YAML file into a snapshot and seals the credentials it
+names. The control plane will compile the same shape from normalized rows. Two compilers producing
+one format is tolerable — they share the validator, which is the part that matters — but R5 deletes
+the five `*_env` fields this one reads, and there is no decision yet about what replaces them.
+Prompting for the material, or reading a variable named on the command line, are both plausible; a
+`--credential provider=$VAR` flag is probably it. The nine check harnesses are the consumer.
+
+### The check harnesses now need a Postgres
+`scripts/*-check.py` used to need nothing but the built binaries. They publish a snapshot now, so
+they need `TUNELOOP_TEST_DATABASE_URL` (or `DATABASE_URL`) and fail with instructions when it is
+absent — deliberately, rather than skipping, on the same principle this document's plan states about
+`describe.skipIf`. Nothing runs them automatically either way.
 
 ### `optional` on bedrock changes what routing can see
 R1 made `credential_absent` reachable for the bedrock transport for the first time, so
@@ -55,9 +63,12 @@ file answers "what do we know is missing". They are not yet actionable — the m
 them have not landed.
 
 - CSRF rests on `SameSite=Lax` alone in the borrowed pattern — add a token or Origin check. *(C0)*
-- Key **expiry** is exact (checked in-process) but **revocation** has up to 30s of lag. Decide
-  whether that asymmetry is acceptable. *(R4)*
-- A Postgres outage at boot is fatal after R4, where today it degrades to spool-only. *(R4)*
+- Key **expiry** is exact (checked in-process) but **revocation** has up to 30s of lag — and
+  unbounded lag while Postgres is unreachable, since a failed refresh keeps the previous set.
+  Decide whether that asymmetry is acceptable. *(open; the behaviour landed in R4)*
+- ~~A Postgres outage at boot is fatal after R4, where today it degrades to spool-only.~~ *Landed in
+  R4, unmitigated and on purpose.* Caching the last good reconcile on disk beside the spool would
+  restore the old behaviour. An outage *while running* still degrades to spooling.
 - `TaskType` (10), `Complexity` (4), `HarnessPrompt` (7) are closed Rust enums; the UI can only
   offer what the validator accepts. *(C1)*
 - The price table (`crates/core/data/models.json`, `PRICE_TABLE_VERSION`) stays compiled in, and a
@@ -69,6 +80,8 @@ them have not landed.
   schema per test, and `keys_that_predate_organizations_are_deleted_by_the_upgrade` reconstructs the
   pre-017 database and asserts the deletion. It is `#[ignore]`d on the Redis tests' precedent, so
   with no CI it still only runs when someone runs it — see the first entry above.
-- Whether any `scripts/*.py` harness depends on `router.config.yaml`'s *contents* (not just writing
-  it) was not verified; if one asserts a specific tier ladder, R5's rewrite is larger than "publish
-  a snapshot instead". *(R5)*
+- ~~Whether any `scripts/*.py` harness depends on `router.config.yaml`'s *contents*~~ *Answered in
+  R4:* exactly one does. `compat.py` runs against the shipped configuration on purpose — it is the
+  Claude Code compatibility matrix and the point is the configuration that actually ships — so it
+  now publishes that file rather than relying on the gateway reading it, and still needs the real
+  provider credentials in the environment. The other eight write their own.

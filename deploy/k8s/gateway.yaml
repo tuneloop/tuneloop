@@ -575,13 +575,29 @@ spec:
           env:
             - name: ROUTER_BIND
               value: "0.0.0.0:4318"
-            - name: ROUTER_CONFIG
-              value: /config/router.config.yaml
+            # No ROUTER_CONFIG: the gateway reads published snapshots from
+            # Postgres and no longer reads a file. The ConfigMap below is still
+            # mounted for the classify worker, which does, and both go in R6.
+            #
+            # **Both of the next two are required now.** The gateway will not
+            # start without them: configuration and keys live in the database,
+            # and a sealed credential cannot be opened without the master key.
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: tuneloop-secrets
                   key: DATABASE_URL
+            - name: TUNELOOP_CONFIG_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: TUNELOOP_CONFIG_KEY
+            # The shim, and the reason this cutover does not need a flag day.
+            # These keys authenticate as the organization `self-hosted`, which
+            # has to exist and have published a configuration -- the id matches
+            # what every live pin and warm prefix on this cluster was already
+            # keyed with, so re-pointing them costs nothing. Removed in R5, once
+            # every one of these has been re-minted through the control plane.
             - name: ROUTER_API_KEYS
               valueFrom:
                 secretKeyRef:

@@ -33,6 +33,18 @@ pub enum ConfigError {
         #[source]
         source: serde_yaml::Error,
     },
+    /// The same failure as [`ConfigError::Parse`], for a published snapshot.
+    ///
+    /// Its own variant because the two carry different error types and are read
+    /// by different people: a `Parse` is an operator's YAML and names a file, a
+    /// `ParseSnapshot` is a document the control plane compiled and names an
+    /// organization and a version. Nothing that handles one should silently
+    /// handle the other.
+    #[error("parsing the published configuration: {source}")]
+    ParseSnapshot {
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("no providers configured")]
     NoProviders,
     #[error("duplicate provider id `{0}`")]
@@ -638,6 +650,23 @@ impl Config {
             path: origin.to_string(),
             source,
         })
+    }
+
+    /// A published snapshot, which is this same document as JSON.
+    ///
+    /// The control plane compiles its normalized rows into exactly the shape
+    /// [`Config::from_yaml`] parses -- the same field names and the same
+    /// `Provider` / `ModelSpec` / `Routing` / `Classifier` types -- so
+    /// `resolve`, `Registry::build`, `check_models` and `Routing::check` are
+    /// reused rather than reimplemented against a second document format.
+    ///
+    /// **That reuse is the whole reason the gateway reads a snapshot instead of
+    /// the normalized rows.** A second parser would be a second set of
+    /// invariants to keep in step with the first, and the failure mode of
+    /// letting them drift is one tenant's configuration meaning something
+    /// different depending on which path read it.
+    pub fn from_json(value: serde_json::Value) -> Result<Self, ConfigError> {
+        serde_json::from_value(value).map_err(|source| ConfigError::ParseSnapshot { source })
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
@@ -1305,6 +1334,69 @@ mod tests {
             "/../../router.config.yaml"
         ))
         .expect("the shipped config must parse")
+    }
+
+    /// The load-bearing claim of the whole control-plane design: a published
+    /// snapshot is *this document*, as JSON.
+    ///
+    /// Asserted against the shipped configuration rather than a fixture,
+    /// because the hazards are in the shapes real configuration uses --
+    /// `ModelSpec`'s untagged enum with a flattened capability map, the
+    /// `Provider` variants, a `routing:` block with tiers and rules. A toy
+    /// document would parse through either path and prove nothing.
+    ///
+    /// If this ever fails, the control plane cannot compile to `Config` and the
+    /// gateway needs a second parser -- which is the outcome `from_json`'s doc
+    /// comment exists to prevent.
+    #[test]
+    fn the_shipped_config_is_the_same_document_read_as_json() {
+        let yaml_text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../router.config.yaml"
+        ))
+        .expect("the shipped config must be readable");
+        // Through a JSON `Value` rather than through `Config`, so this is the
+        // document being re-read and not a struct being copied.
+        let as_json: serde_json::Value =
+            serde_yaml::from_str(&yaml_text).expect("the shipped config must be JSON-expressible");
+
+        let from_yaml = shipped();
+        let from_json = Config::from_json(as_json).expect("the same document, as JSON");
+
+        assert_eq!(
+            from_json.providers.len(),
+            from_yaml.providers.len(),
+            "every provider has to survive the format change"
+        );
+        for (json, yaml) in from_json.providers.iter().zip(from_yaml.providers.iter()) {
+            assert_eq!(json.id, yaml.id);
+            assert_eq!(json.wire, yaml.wire);
+            assert_eq!(json.transport, yaml.transport);
+            assert_eq!(
+                json.models.len(),
+                yaml.models.len(),
+                "provider `{}`",
+                yaml.id
+            );
+        }
+
+        // The registry is the real assertion: it is what `check_models` and
+        // every resolution run against, and building it exercises the model
+        // specs one at a time.
+        let json_models = registry_for(&from_json).advertised_models();
+        let yaml_models = registry_for(&from_yaml).advertised_models();
+        assert_eq!(json_models, yaml_models);
+
+        let json_routing = from_json.routing.expect("the shipped config routes");
+        let yaml_routing = from_yaml.routing.expect("the shipped config routes");
+        assert_eq!(json_routing.model_id, yaml_routing.model_id);
+        assert_eq!(json_routing.default_tier, yaml_routing.default_tier);
+        assert_eq!(json_routing.tiers.len(), yaml_routing.tiers.len());
+        assert_eq!(json_routing.rules.len(), yaml_routing.rules.len());
+        assert_eq!(
+            json_routing.health_cooldown_ms,
+            yaml_routing.health_cooldown_ms
+        );
     }
 
     /// The shipped config's registry, with every credential satisfied. The

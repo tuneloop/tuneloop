@@ -25,7 +25,7 @@
 //!
 //! Only [`OrgState::Broken`] refuses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use tuneloop_core::routing::Routing;
@@ -91,17 +91,28 @@ impl OrgRuntime {
             .as_ref()
             .filter(|routing| routing.routes(model))
     }
+
+    /// How long this organization avoids a model that refused, when the upstream
+    /// did not say when it recovers.
+    ///
+    /// The default stands for an organization that configures no routing, which
+    /// is also one whose traffic can never be marked down -- the memo is only
+    /// consulted for routed requests. Answering anyway keeps the number an
+    /// operator set and the number the writer uses the same one.
+    pub fn health_cooldown_ms(&self) -> u64 {
+        self.routing.as_ref().map_or(
+            tuneloop_core::constants::DEFAULT_HEALTH_COOLDOWN_MS,
+            |routing| routing.health_cooldown_ms,
+        )
+    }
 }
 
 /// What the gateway currently holds for one organization.
 ///
-/// `Stale` and `Broken` are consumed here and by the extractor, and produced by
-/// R4's reconcile against published snapshots -- there is nothing at this
-/// milestone that can *make* one, because a gateway configured from a file
-/// refuses to boot on a configuration it cannot load rather than starting up
-/// degraded. That is the right behaviour for an operator's own file and the
-/// wrong one for a tenant's publish, which is the whole reason these two exist.
-#[allow(dead_code)]
+/// Produced by `reconcile`, consumed by the extractor and by `/healthz`. Every
+/// field held here is read: what is only worth *saying once* is logged at the
+/// transition instead of stored, because a stored copy nothing reads is a field
+/// that drifts out of agreement with the log line beside it.
 pub enum OrgState {
     /// Running the configuration it is supposed to be running.
     Live(Arc<OrgRuntime>),
@@ -112,15 +123,23 @@ pub enum OrgState {
     Stale {
         runtime: Arc<OrgRuntime>,
         /// The version that was wanted and could not be had.
+        ///
+        /// Held, with `since_ms`, so that a repeat of the *same* failure can be
+        /// told from a new one -- see [`Orgs::stale_since`]. The reason itself
+        /// is not held: it is logged at the moment of the transition, and a
+        /// second copy nothing reads is a field that rots.
         wanted: Option<i64>,
-        error: String,
+        /// When this organization first went stale over `wanted`, preserved
+        /// across passes that fail the same way again.
         since_ms: u64,
     },
     /// Nothing servable, and never had anything servable.
     Broken {
+        /// Both of these reach the caller, in the 503 -- see [`Unavailable`].
+        /// An operator who has just published wants to know *which* version was
+        /// refused, not only that something was.
         wanted: Option<i64>,
         error: String,
-        since_ms: u64,
     },
 }
 
@@ -145,7 +164,7 @@ pub enum Unavailable {
     /// No such organization is loaded here.
     Unknown,
     /// Loaded, and nothing about it is servable.
-    Broken { error: String },
+    Broken { wanted: Option<i64>, error: String },
 }
 
 impl std::fmt::Display for Unavailable {
@@ -160,10 +179,21 @@ impl std::fmt::Display for Unavailable {
                 "this organization has no published configuration on this gateway yet. \
                  Publish one and it is picked up within 30 seconds."
             ),
-            Unavailable::Broken { error } => write!(
+            Unavailable::Broken {
+                wanted: Some(version),
+                error,
+            } => write!(
                 f,
-                "this organization's published configuration could not be loaded: {error}"
+                "this organization's configuration version {version} could not be loaded: {error}"
             ),
+            // No version to name, so the reason has to stand as a sentence on
+            // its own. Wrapping it would produce "published configuration could
+            // not be loaded: this organization has published nothing", which is
+            // two answers to one question and neither of them the point.
+            Unavailable::Broken {
+                wanted: None,
+                error,
+            } => write!(f, "{error}"),
         }
     }
 }
@@ -177,7 +207,12 @@ impl std::fmt::Display for Unavailable {
 pub struct Orgs(Arc<RwLock<HashMap<String, OrgState>>>);
 
 impl Orgs {
-    /// One organization, for a gateway configured from a file.
+    /// One organization, with nothing else in the map.
+    ///
+    /// Test-only: production fills this map from published snapshots, and a
+    /// constructor that takes a runtime directly is a way to end up with a
+    /// gateway serving configuration that was never validated or published.
+    #[cfg(test)]
     pub fn of_one(org_id: &str, runtime: OrgRuntime) -> Self {
         let orgs = Self::default();
         orgs.set(org_id, OrgState::Live(Arc::new(runtime)));
@@ -192,6 +227,98 @@ impl Orgs {
 
     pub fn len(&self) -> usize {
         self.0.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Whether this organization is known here at all, servable or not.
+    pub fn holds(&self, org_id: &str) -> bool {
+        self.0
+            .read()
+            .map(|g| g.contains_key(org_id))
+            .unwrap_or(false)
+    }
+
+    /// The configuration this organization is currently serving from, if any.
+    ///
+    /// The same answer [`Orgs::runtime`] gives, without the reason for a no --
+    /// what a reconcile needs, since it is deciding what to fetch rather than
+    /// what to tell a caller.
+    pub fn servable(&self, org_id: &str) -> Option<Arc<OrgRuntime>> {
+        self.0
+            .read()
+            .ok()?
+            .get(org_id)
+            .and_then(OrgState::servable)
+            .cloned()
+    }
+
+    /// Promote an organization back to `Live` without rebuilding it.
+    ///
+    /// The rollback case: an organization held `Stale` on version 3 while
+    /// pointing at a broken 4 is `Live` the moment the pointer goes back to 3,
+    /// and the runtime it is already serving is the right one. Rebuilding would
+    /// mean a fetch, a decrypt and a registry build to arrive at what is
+    /// already in hand -- and would swap the `Arc` under requests in flight for
+    /// an identical one.
+    pub fn mark_live(&self, org_id: &str) {
+        let Ok(mut guard) = self.0.write() else {
+            return;
+        };
+        if let Some(state @ OrgState::Stale { .. }) = guard.get_mut(org_id) {
+            if let Some(runtime) = state.servable().cloned() {
+                *state = OrgState::Live(runtime);
+            }
+        }
+    }
+
+    /// Since when this organization has been stale on *this same* version.
+    ///
+    /// `None` when it is not stale, or is stale over a different version --
+    /// which makes a repeat failure distinguishable from a new one. A publish
+    /// that stays broken for a day would otherwise put the identical warning in
+    /// the log every thirty seconds, which is how a line worth reading becomes
+    /// a line everybody filters.
+    pub fn stale_since(&self, org_id: &str, over: Option<i64>) -> Option<u64> {
+        match self.0.read().ok()?.get(org_id)? {
+            OrgState::Stale {
+                wanted, since_ms, ..
+            } if *wanted == over => Some(*since_ms),
+            _ => None,
+        }
+    }
+
+    /// Every upstream any organization configures, deduplicated.
+    ///
+    /// For warming a TLS session to each at boot. Deduplicated because two
+    /// tenants pointing at the same provider should cost one handshake rather
+    /// than two -- and on a shared deployment that overlap is the common case.
+    pub fn base_urls(&self) -> Vec<String> {
+        let Ok(guard) = self.0.read() else {
+            return Vec::new();
+        };
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for state in guard.values() {
+            if let Some(runtime) = state.servable() {
+                for provider in runtime.registry.providers() {
+                    seen.insert(provider.base_url.clone());
+                }
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    /// Forget every organization not in `keep`, and say how many went.
+    ///
+    /// An organization deleted in the control plane must stop being served.
+    /// Only ever called with a list a query actually returned -- a failed query
+    /// must not reach this, because an empty list would read as "every
+    /// organization was deleted".
+    pub fn retain(&self, keep: &HashSet<String>) -> usize {
+        let Ok(mut guard) = self.0.write() else {
+            return 0;
+        };
+        let before = guard.len();
+        guard.retain(|org_id, _| keep.contains(org_id));
+        before - guard.len()
     }
 
     /// How many organizations are serving, and how many are refusing.
@@ -229,7 +356,8 @@ impl Orgs {
         };
         match guard.get(org_id) {
             Some(state) => state.servable().cloned().ok_or_else(|| match state {
-                OrgState::Broken { error, .. } => Unavailable::Broken {
+                OrgState::Broken { wanted, error } => Unavailable::Broken {
+                    wanted: *wanted,
                     error: error.clone(),
                 },
                 // `servable` returned None, so this is unreachable; written
@@ -292,7 +420,6 @@ mod tests {
             OrgState::Stale {
                 runtime: Arc::new(runtime()),
                 wanted: Some(2),
-                error: "version 2 names a model no provider serves".into(),
                 since_ms: 1_000,
             },
         );
@@ -309,7 +436,6 @@ mod tests {
             OrgState::Broken {
                 wanted: Some(1),
                 error: "tier t2 names `glm-5.3`, which no provider serves".into(),
-                since_ms: 1_000,
             },
         );
         let error = orgs
@@ -330,7 +456,6 @@ mod tests {
             OrgState::Broken {
                 wanted: None,
                 error: "nothing published".into(),
-                since_ms: 0,
             },
         );
         assert!(orgs.runtime("org_alpha").is_ok());

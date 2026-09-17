@@ -82,8 +82,12 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target/release")
+gateway.use(BIN)
 PORT = 4337
 SESSION = "sess-r3-branch-table"
 MESSAGES = "/v1/messages"
@@ -288,9 +292,17 @@ def check(label, ok, detail=""):
     return ok
 
 
+# The minted key, set once the gateway has been provisioned.
+#
+# A module-level binding because the request helpers below are module-level and
+# the key is no longer a constant anybody can write down: it is minted against
+# an organization at the start of the run, and only then does anything know it.
+KEY = None
+
+
 def post(payload, path="/v1/messages", extra_headers=None):
     headers = {"content-type": "application/json",
-               "x-api-key": "tl_sk_routingcheck",
+               "x-api-key": KEY,
                "anthropic-version": "2023-06-01",
                "x-claude-code-session-id": SESSION}
     headers.update(extra_headers or {})
@@ -485,38 +497,26 @@ def main():
     threading.Thread(target=brain.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-routing-")
-    config = os.path.join(spool, "config.yaml")
-    with open(config, "w") as f:
-        f.write(CONFIG.format(upstream=upstream_port, classifier=classifier_port))
+    config = CONFIG.format(upstream=upstream_port, classifier=classifier_port)
 
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
-        "ROUTER_CONFIG": config,
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": "tl_sk_routingcheck",
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
         "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
         "RUST_LOG": "warn",
     })
-    env.pop("DATABASE_URL", None)
     env.pop("REDIS_URL", None)
 
-    proc = subprocess.Popen([os.path.join(BIN, "tuneloop-gateway")],
-                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    org = gateway.org_id("routingcheck")
+    key, env = gateway.provision(config, org, env)
+    global KEY
+    KEY = key
+
+    proc = gateway.start(env, PORT)
     failures = []
     try:
-        for _ in range(200):
-            try:
-                urllib.request.urlopen(
-                    "http://127.0.0.1:{}/healthz".format(PORT), timeout=1)
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-                time.sleep(0.1)
-
         # The session opens on an explicitly named model, which is what leaves a
         # pin naming something other than the default tier. Everything after
         # this is `tuneloop-auto`, so every later row is the router's answer.

@@ -123,6 +123,16 @@ pub enum StoreError {
     Query(#[source] tokio_postgres::Error),
 }
 
+/// One organization, as `router orgs list` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgRow {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub active_config_version: Option<i64>,
+    pub versions: i64,
+}
+
 /// One organization and the snapshot it should be running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrgPointer {
@@ -468,6 +478,101 @@ impl Store {
     }
 
     // ---- organizations and published configuration ----
+
+    /// Create an organization.
+    ///
+    /// The control plane does this on signup. It also lives here because the
+    /// gateway requires an organization to exist before a key can name one, and
+    /// a deployment crossing the multi-tenant cutover has to be able to create
+    /// the first one before there is a control plane to create it from.
+    pub async fn create_org(&self, id: &str, name: &str, slug: &str) -> Result<(), StoreError> {
+        self.client
+            .execute(
+                "insert into organizations (id, name, slug) values ($1, $2, $3)",
+                &[&id, &name, &slug],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(())
+    }
+
+    pub async fn list_orgs(&self) -> Result<Vec<OrgRow>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "select id, name, slug, active_config_version,
+                        (select count(*) from org_config_versions v where v.org_id = o.id)
+                 from organizations o order by created_at",
+                &[],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(rows
+            .iter()
+            .map(|row| OrgRow {
+                id: row.get(0),
+                name: row.get(1),
+                slug: row.get(2),
+                active_config_version: row.get(3),
+                versions: row.get(4),
+            })
+            .collect())
+    }
+
+    /// Insert a new configuration version and point the organization at it.
+    ///
+    /// One statement, not three, because the two writes must not be separable:
+    /// a version inserted without the pointer moving is a publish that silently
+    /// did nothing, and a pointer moved to a version that failed to insert is
+    /// refused by the composite foreign key but only after the damage would
+    /// have been visible. The version number is `max + 1` computed inside the
+    /// same statement, so two concurrent publishes collide on the primary key
+    /// and one of them is told to try again -- rather than both deciding they
+    /// are version 8 and one overwriting the other.
+    pub async fn publish(
+        &self,
+        org_id: &str,
+        compiled: &serde_json::Value,
+        label: Option<&str>,
+    ) -> Result<i64, StoreError> {
+        let row = self
+            .client
+            .query_one(
+                "with next as (
+                     select coalesce(max(version), 0) + 1 as version
+                     from org_config_versions where org_id = $1
+                 ), inserted as (
+                     insert into org_config_versions (org_id, version, compiled, label)
+                     select $1, next.version, $2::jsonb, $3 from next
+                     returning version
+                 )
+                 update organizations
+                    set active_config_version = (select version from inserted)
+                  where id = $1
+                 returning active_config_version",
+                &[&org_id, compiled, &label],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(row.get::<_, Option<i64>>(0).unwrap_or_default())
+    }
+
+    /// Point an organization at a version it has already published.
+    ///
+    /// The rollback: one `update`, no rebuild, and the gateway is back on the
+    /// previous configuration within one reconcile interval. Refused by the
+    /// composite foreign key if that version was never published *by this
+    /// organization*.
+    pub async fn roll_back_to(&self, org_id: &str, version: i64) -> Result<(), StoreError> {
+        self.client
+            .execute(
+                "update organizations set active_config_version = $2 where id = $1",
+                &[&org_id, &version],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(())
+    }
 
     /// Which snapshot each organization should be running.
     ///

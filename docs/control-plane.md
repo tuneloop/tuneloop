@@ -536,7 +536,50 @@ through three `AppState` literals (`:2671`, `:3292`, `:3796`). **Add a two-org t
 health and cache isolation.** Nothing today can catch a cross-org key mix-up, and that is the failure
 mode with the worst consequences.
 
-### R4 — Load snapshots from Postgres, with reconcile and degradation *(reversible; YAML still present)*
+### R4 — Load snapshots from Postgres, with reconcile and degradation — **done**
+
+Taken with R5's harness rewrite pulled forward, because the two could not be separated: R4 makes
+`DATABASE_URL` required and stops the gateway reading a file, which is exactly what the nine
+`scripts/*-check.py` depended on. Splitting them would have left this repository's only end-to-end
+coverage dead for a milestone, with no CI to notice.
+
+Six decisions worth keeping:
+
+- **A published snapshot may not name an environment variable.** The `*_env` fields survive on
+  `Provider` as a shim for the configuration *file*, and `reconcile::snapshot_opener` refuses them.
+  This is a security boundary, not a format preference: honouring them would let any tenant publish
+  `api_key_env: ANTHROPIC_API_KEY` and be handed whatever the pod's own environment holds.
+- **Publishing is `router publish`, and the checks shell out to it.** The refusal above means a
+  snapshot must carry sealed material, and the harnesses had to be able to produce some. A Python
+  implementation of AES-256-GCM would have been a *third* spelling of the contract this document
+  calls the highest-risk detail in the project, and the one nobody would notice going wrong. Instead
+  the CLI reads the same `*_env` variables, seals them, validates the result with the same functions
+  the gateway runs, and writes it. `router orgs create` and `router rollback` come with it — the
+  minimum needed to operate a gateway that refuses every key naming an organization it cannot find.
+- **`Config::from_json` is asserted against the shipped configuration**, not a fixture
+  (`the_shipped_config_is_the_same_document_read_as_json`). The load-bearing claim of this whole
+  design is that a snapshot *is* the `Config` document as JSON, and the hazards live in the shapes
+  real configuration uses — `ModelSpec`'s untagged enum over a flattened capability map most of all.
+- **The two halves of a reconcile are independent.** A failure reading configuration must not also
+  stop a revocation taking effect, and vice versa. The failure matrix is thirteen tests against a
+  faked `ConfigSource`, because a Postgres that fails the second of three queries on demand is not a
+  thing a test can arrange.
+- **Every field on `OrgState` is read.** `Stale` dropped its `error`: it is logged at the transition,
+  and a stored copy nothing reads drifts out of agreement with the line beside it. What `Stale` keeps
+  — `wanted` and `since_ms` — earns its place by suppressing a repeat warning, since an organization
+  stuck on a bad publish over a weekend would otherwise log the identical line five thousand times.
+- **`ROUTER_API_KEYS` survives, and is what makes the cutover not a flag day.** Its keys authenticate
+  as `self-hosted`; a deployment creates an organization with exactly that id, publishes, and its
+  existing keys keep working against pins and warm prefixes that were already keyed with that string.
+
+The health cooldown moved from a boot-time global onto `InFlight`, snapshotted at request time, so a
+refusal is lengthened by the number in force when the request ran rather than by whatever a republish
+has since changed it to. No spool format change: `InFlight` is not what the spool serialises.
+
+**One regression, stated plainly:** a Postgres outage at boot is now fatal where it used to degrade
+to spool-only. An outage *while running* still degrades — the spool is untouched and is still the
+durable buffer in front of the writer.
+
 Replace `refresh_keys` (`main.rs:365-372`) with `reconcile(&Store, &Orgs, &KeySet, &ConfigKey)` on the
 existing 30s loop (`main.rs:197-202`). Three queries, in order:
 
@@ -582,6 +625,12 @@ Spend the new test budget here: a faked store trait for the partial-failure matr
 TypeScript-produced `Sealed` test vector checked in**.
 
 ### R5 — Remove YAML and `ROUTER_API_KEYS`. **Irreversible.**
+
+*R4 already took the harness rewrite below — all nine `scripts/*-check.py` now publish a snapshot and
+mint a key through `scripts/gateway.py`. What is left here is the deletion.* The scripts still write
+YAML, but they hand it to `router publish` rather than to the gateway, so R5's remaining work on them
+is whatever the `*_env` deletion forces: `router publish` is the only thing that still reads those
+fields, and it needs another way to be given a credential once they go.
 Delete `router.config.yaml`; `Config::load` from the production path (keep `from_yaml` as
 `#[cfg(test)]`, since ~20 credential tests need it); `DEFAULT_CONFIG_PATH` (`main.rs:29`);
 `ROUTER_CONFIG` (`main.rs:47`, `cli/src/main.rs:117`); `ROUTER_API_KEYS` (`main.rs:141`, `:183`); the
@@ -595,12 +644,13 @@ helpers `cluster_config()` (`config.rs:741-762`) and `shipped()` (`:1019-1025`) 
 with them; convert those to an inline fixture snapshot so they keep asserting what they assert — that
 the shipped ladder is servable — without a repo file.
 
-**Rewrite the 10 `scripts/*-check.py` harnesses** to publish a snapshot and mint a key instead of
-writing YAML and exporting a variable: `statusline-check.py:311`, `compat.py:372`,
-`latency-check.py:284`, `routing-check.py:495`, `codex-check.py:138`,
-`codex-anthropic-check.py:161`, `bedrock-check.py:132`, `bedrock-count-tokens-check.py:92`,
-`claude-openai-check.py:161`, `shadow-check.py:231`. **This is the largest chunk of R5, the easiest to
-underestimate, and the only end-to-end coverage that exists.**
+~~**Rewrite the 10 `scripts/*-check.py` harnesses**~~ — *done in R4.* It was indeed the largest
+chunk and it was underestimated: the mechanical part (write YAML → publish a snapshot) was the
+smallest of it. What actually cost the time was that four scripts hold the gateway key in a
+module-level constant read by module-level request helpers, and a minted key is not a constant;
+that the checks are split between debug and release builds, which a shared harness has to follow
+rather than choose; and that two of them embed YAML whose indentation is load-bearing inside the
+Python expression being moved.
 
 Docs to update: `docs/context-windows.md:16,242`; `docs/auto-routing.md:660`;
 `docs/tier-fallback.md:16,293,334,364,378`; in-code at `health.rs:47`, `routing.rs:2420`,

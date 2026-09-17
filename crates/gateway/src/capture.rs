@@ -24,6 +24,7 @@ use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tuneloop_core::cache::PrefixTable;
 use tuneloop_core::config::Wire;
+use tuneloop_core::constants::DEFAULT_HEALTH_COOLDOWN_MS;
 use tuneloop_core::health::{
     cooldown_ms, worth_avoiding, CredentialScope, Health, HealthKey, LocalHealth,
 };
@@ -60,6 +61,17 @@ pub struct InFlight {
     /// those all read, so they cannot disagree with the keys the request path
     /// already built.
     pub org_id: String,
+    /// The cooldown this request's organization had configured, snapshotted
+    /// here at the moment it arrived.
+    ///
+    /// It used to be one number read once at boot, which is what a
+    /// single-tenant gateway could get away with. Two things broke that: the
+    /// value is per-organization now, and the writer that reads it runs
+    /// detached, so by the time a refusal is being marked the configuration may
+    /// have been republished with a different number. Taking it here means a
+    /// refusal is lengthened by the cooldown that was in force when the request
+    /// ran, not by whatever is in force when the queue gets to it.
+    pub health_cooldown_ms: u64,
     pub method: String,
     pub path: String,
     pub unmatched_route: bool,
@@ -270,6 +282,12 @@ impl InFlight {
             received_at_ms: now_ms(),
             key_prefix: key_prefix.to_string(),
             org_id: org_id.to_string(),
+            // Overwritten by the request path from the organization's own
+            // `routing:` block. The default stands for a request whose
+            // organization configures no routing, which is also a request that
+            // can never be marked down -- `mark_health` is scoped to routed
+            // traffic.
+            health_cooldown_ms: DEFAULT_HEALTH_COOLDOWN_MS,
             method: method.to_string(),
             path: path.to_string(),
             unmatched_route: false,
@@ -550,7 +568,6 @@ pub fn start(
     prefix_table: Arc<dyn PrefixTable>,
     pin_table: Arc<dyn PinTable>,
     health: Arc<LocalHealth>,
-    cooldown_ms: u64,
 ) -> std::io::Result<(Capture, tokio::task::JoinHandle<()>)> {
     let spool = Spool::open(spool_dir)?;
     let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_DEPTH);
@@ -558,7 +575,7 @@ pub fn start(
         tx,
         dropped: Arc::new(AtomicU64::new(0)),
     };
-    let task = tokio::spawn(run(spool, rx, prefix_table, pin_table, health, cooldown_ms));
+    let task = tokio::spawn(run(spool, rx, prefix_table, pin_table, health));
     Ok((capture, task))
 }
 
@@ -588,7 +605,6 @@ async fn run(
     prefix_table: Arc<dyn PrefixTable>,
     pin_table: Arc<dyn PinTable>,
     health: Arc<LocalHealth>,
-    cooldown_ms: u64,
 ) {
     tracing::info!(dir = %spool.dir().display(), "capture spool open");
     // The routing decision, in shadow. It lives here rather than on the
@@ -610,7 +626,7 @@ async fn run(
                 .as_ref()
                 .and_then(AnthropicLimits::recovers_at_ms),
             &health,
-            cooldown_ms,
+            captured.in_flight.health_cooldown_ms,
         );
         let decision = shadow.decide(&captured, &record.usage).await;
         record.turn_kind = decision.turn_kind;

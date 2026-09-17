@@ -54,11 +54,18 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target/release")
+gateway.use(BIN)
 SCRIPT = os.path.join(ROOT, "deploy/statusline.sh")
 PORT = 4339
-KEY = "tl_sk_statuslinecheck"
+# Set once the gateway has been provisioned: the key is minted against an
+# organization at the start of the run, so it is no longer a constant anybody
+# can write down.
+KEY = None
 SESSION = "sess-statusline-check"
 
 # The ask carries the marker the mock classifier keys off, so the label this
@@ -301,38 +308,27 @@ def main():
 
     spool = tempfile.mkdtemp(prefix="tlr-statusline-")
     cache_dir = tempfile.mkdtemp(prefix="tlr-statusline-cache-")
-    config = os.path.join(spool, "config.yaml")
-    with open(config, "w") as f:
-        f.write(CONFIG.format(upstream=upstream_port, classifier=classifier_port))
+    config = CONFIG.format(upstream=upstream_port, classifier=classifier_port)
 
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
-        "ROUTER_CONFIG": config,
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": KEY,
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
         "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
         "RUST_LOG": "warn",
     })
-    env.pop("DATABASE_URL", None)
     env.pop("REDIS_URL", None)
 
     base_url = "http://127.0.0.1:{}".format(PORT)
-    proc = subprocess.Popen([os.path.join(BIN, "tuneloop-gateway")],
-                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    org = gateway.org_id("statuslinecheck")
+    key, env = gateway.provision(config, org, env)
+    global KEY
+    KEY = key
+
+    proc = gateway.start(env, PORT)
     failures = []
     try:
-        for _ in range(200):
-            try:
-                urllib.request.urlopen(base_url + "/healthz", timeout=1)
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-                time.sleep(0.1)
-
         # --- before anything is routed ---------------------------------------
         # Asked first, so that "no decision held" is observed on a lineage that
         # genuinely has none rather than inferred from an unknown session id.

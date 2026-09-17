@@ -27,8 +27,12 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target/release")
+gateway.use(BIN)
 PORT = 4336
 
 received = {}
@@ -137,9 +141,7 @@ def main():
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-revproto-")
-    config = os.path.join(spool, "config.yaml")
-    with open(config, "w") as f:
-        f.write(f"""providers:
+    config = f"""providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: http://127.0.0.1:{upstream_port}
@@ -153,39 +155,28 @@ def main():
     api_key_env: MOCK_OPENAI_KEY
     models:
       - gpt-5.6-sol
-""")
+"""
 
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": f"127.0.0.1:{PORT}",
-        "ROUTER_CONFIG": config,
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": "tl_sk_revcheck",
         "MOCK_ANTHROPIC_KEY": "sk-ant-mock",
         "MOCK_OPENAI_KEY": "sk-openai-mock",
         "RUST_LOG": "warn",
     })
-    env.pop("DATABASE_URL", None)
 
-    proc = subprocess.Popen([os.path.join(BIN, "tuneloop-gateway")],
-                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    org = gateway.org_id("revcheck")
+    key, env = gateway.provision(config, org, env)
+
+    proc = gateway.start(env, PORT)
     failures = []
     try:
-        for _ in range(200):
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{PORT}/healthz", timeout=1)
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-                time.sleep(0.1)
-
         request = urllib.request.Request(
             f"http://127.0.0.1:{PORT}/v1/messages",
             data=json.dumps(CLAUDE_REQUEST).encode(), method="POST")
         request.add_header("content-type", "application/json")
-        request.add_header("x-api-key", "tl_sk_revcheck")
+        request.add_header("x-api-key", key)
         request.add_header("anthropic-version", "2023-06-01")
         request.add_header("x-claude-code-session-id", "sess-reverse")
         request.add_header("user-agent", "claude-cli/2.1.263 (external, cli)")

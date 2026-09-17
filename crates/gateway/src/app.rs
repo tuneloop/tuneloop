@@ -373,6 +373,7 @@ async fn count_tokens(
     );
     in_flight.wire = Wire::AnthropicMessages;
     in_flight.model_requested = Some(model.clone());
+    in_flight.health_cooldown_ms = key.org.health_cooldown_ms();
 
     let route = match key.org.routing_for(&model) {
         Some(routing) => {
@@ -802,6 +803,10 @@ async fn proxy(
         &headers,
     );
     in_flight.wire = wire;
+    // Snapshotted here, where the organization's configuration is in hand. The
+    // writer that reads it runs after the response, by which time a republish
+    // may have changed the number.
+    in_flight.health_cooldown_ms = key.org.health_cooldown_ms();
 
     // Who the health memo's answers are about, for every decision below. Read
     // once here rather than per option: it is a property of the request, and
@@ -4726,7 +4731,6 @@ providers:
             crate::orgs::OrgState::Broken {
                 wanted: Some(4),
                 error: "tier t2 names `glm-5.3`, which no provider serves".into(),
-                since_ms: 0,
             },
         );
         let app = router(AppState {
@@ -4779,7 +4783,6 @@ providers:
             crate::orgs::OrgState::Stale {
                 runtime: Arc::new(org_runtime(beta_registry(), None)),
                 wanted: Some(9),
-                error: "version 9 does not parse".into(),
                 since_ms: 0,
             },
         );
@@ -4788,7 +4791,6 @@ providers:
             crate::orgs::OrgState::Broken {
                 wanted: None,
                 error: "nothing published".into(),
-                since_ms: 0,
             },
         );
         let app = router(AppState {

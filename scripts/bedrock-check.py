@@ -29,6 +29,9 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_ID = "us.anthropic.claude-opus-4-5-v1:0"
 
@@ -109,12 +112,10 @@ def run(credential_mode):
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-bedrock-")
-    config = os.path.join(spool, "config.yaml")
     credential = ("    bearer_token_env: MOCK_BEDROCK_TOKEN\n" if credential_mode == "api key"
                   else "    access_key_env: MOCK_AWS_ACCESS_KEY\n"
                        "    secret_key_env: MOCK_AWS_SECRET_KEY\n")
-    with open(config, "w") as f:
-        f.write(f"""providers:
+    config = f"""providers:
   - id: bedrock
     wire: anthropic_messages
     transport: bedrock
@@ -124,42 +125,34 @@ def run(credential_mode):
     models:
       - id: "claude-opus-*"
         upstream_id: "{MODEL_ID}"
-""")
+"""
 
+    # The mock credentials have to be in the environment for the *publish*, not
+    # only for the gateway: `router publish` is what reads the variables the
+    # configuration names and seals them. The gateway never sees a variable
+    # name -- it opens sealed material and refuses anything else.
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": "127.0.0.1:4333",
-        "ROUTER_CONFIG": config,
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": "tl_sk_bedrockcheck",
         "MOCK_AWS_ACCESS_KEY": "AKIDEXAMPLE",
         "MOCK_AWS_SECRET_KEY": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
         "MOCK_BEDROCK_TOKEN": "bedrock-api-key-value",
         "RUST_LOG": "warn",
     })
-    env.pop("DATABASE_URL", None)
+    org = gateway.org_id(f"bedrockcheck_{credential_mode.replace(' ', '')}")
+    key, env = gateway.provision(config, org, env)
 
-    proc = subprocess.Popen([os.path.join(ROOT, "target/debug/tuneloop-gateway")],
-                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    proc = gateway.start(env, 4333)
     failures = []
     try:
-        for _ in range(200):
-            try:
-                urllib.request.urlopen("http://127.0.0.1:4333/healthz", timeout=1)
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-                time.sleep(0.1)
-
         request = urllib.request.Request(
             "http://127.0.0.1:4333/v1/messages",
             data=json.dumps({"model": "claude-opus-5", "stream": True, "max_tokens": 64,
                              "messages": [{"role": "user", "content": "hi"}]}).encode(),
             method="POST")
         request.add_header("content-type", "application/json")
-        request.add_header("x-api-key", "tl_sk_bedrockcheck")
+        request.add_header("x-api-key", key)
         request.add_header("anthropic-version", "2023-06-01")
         request.add_header("anthropic-beta", "context-management-2025-06-27")
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -197,7 +190,7 @@ def run(credential_mode):
         failures += [not check("forwarded headers still sent",
                                headers.get("anthropic-beta") == "context-management-2025-06-27")]
         failures += [not check("gateway key did not travel upstream",
-                               "tl_sk_bedrockcheck" not in json.dumps(headers))]
+                               key not in json.dumps(headers))]
 
         print("── what the client received ───────────────────────")
         kinds = [line[len("event: "):] for line in sse.splitlines() if line.startswith("event: ")]
