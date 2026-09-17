@@ -55,6 +55,19 @@ Those two numbers come from the real price table and the real seeded horizon, so
 a change to either flips an assertion here -- which is the point. A hold is
 otherwise invisible: it records `inherited`, exactly as a continuation does.
 
+A third step closes §3's *warmth is a question about a model, not about a
+conversation*. It repeats the first pair exactly -- same rule, same models, same
+41,928-token prefix -- late enough in the session that haiku is still holding
+what it built earlier, and the identical turn comes out the other way:
+
+  sonnet -> haiku   stay $0.0535 vs switch $0.0178   switches, because the
+                    target's own probe credits the rebuild it will not pay
+
+That the *first* pair's figures are unchanged by that credit is the other half
+of the check, and it is a prediction rather than an assumption: nothing serves
+haiku on this prefix before the step that moves to it, so its target reads cold
+and the arithmetic is the one this script has always asserted.
+
 Usage:  scripts/routing-check.py     (run cargo build --release first)
 """
 
@@ -551,7 +564,24 @@ def main():
             # for whatever is lazily initialised on the way through, so
             # comparing it against `auto` rows that ran later would charge the
             # verbatim path for a cold start and call it the cost of routing.
-            ("named again", turn("claude-sonnet-5", tool_result()), MESSAGES),
+            #
+            # A developer **ask** rather than the tool result this used to send,
+            # because only a developer turn pins (§3) -- and the step after this
+            # one needs the lineage back on sonnet to be a downgrade at all.
+            # Sent verbatim either way, so the latency claim is unchanged.
+            ("named again", turn("claude-sonnet-5", ask("take it from here")), MESSAGES),
+            # The switch-back, and it is only observable this late in the
+            # session. §3: a cache scope carries no session, so haiku still
+            # holds the prefix it built at `explore ask moved` and `fresh ask`;
+            # `named again` has just put the lineage back on sonnet.
+            #
+            # So this is `explore ask held` again -- same rule, same pair of
+            # models, same 41,928-token prefix -- with one thing different: the
+            # target is warm. Held, the rebuild costs $0.0524 and the downgrade
+            # does not pay back. Credited, it costs $0.0042 and the same turn
+            # moves.
+            ("explore ask switched back", turn("tuneloop-auto", ask(
+                "one more look at the writer before we call it")), MESSAGES),
         ]
         run(steps)
 
@@ -762,7 +792,7 @@ def main():
         # and only on the turns that pin.
         failures += [not check(
             "classifications went straight to the provider, not through us",
-            len(CLASSIFIER_CALLS) == 4,
+            len(CLASSIFIER_CALLS) == 5,
             "{} calls".format(len(CLASSIFIER_CALLS)))]
 
         print("\n── R5: the arithmetic, both directions ───────────")
@@ -797,6 +827,39 @@ def main():
             "the held turn really was warm, or it proved nothing",
             row["explore ask held"].get("cache_warmth") == "warm",
             str(row["explore ask held"].get("cache_warmth")))]
+        # And the hold above was priced against a target holding nothing, which
+        # is what makes it comparable to the switch-back below. `0` rather than
+        # null: the arithmetic ran and found no credit, which is a different
+        # fact from never having asked.
+        failures += [not check(
+            "and it was priced against a target that held nothing",
+            row["explore ask held"].get("target_prefix_tokens") == 0,
+            str(row["explore ask held"].get("target_prefix_tokens")))]
+
+        print("\n── R5: the target's own cache, on the way back ───")
+        # §3's consequence worth exploiting, and for a while the one nothing
+        # exploited: *warmth is a question about a model, not about a
+        # conversation.* Same rule, same pair of models, same prefix as
+        # `explore ask held` -- the only difference is that haiku is still
+        # holding what it built earlier in this session, so there is no rebuild
+        # to pay back and the identical turn comes out the other way.
+        failures += [not check(
+            "a downgrade back onto a warm target is taken, where the cold one held",
+            served["explore ask switched back"] == "claude-haiku-4-5"
+            and row["explore ask switched back"].get("route_reason") == "rule_matched",
+            "{} / {}".format(served["explore ask switched back"],
+                             row["explore ask switched back"].get("route_reason")))]
+        failures += [not check(
+            "the incumbent it left really was warm, or it proved nothing",
+            row["explore ask switched back"].get("cache_warmth") == "warm",
+            str(row["explore ask switched back"].get("cache_warmth")))]
+        # The credit itself, which is the only trace the target's probe leaves.
+        # Without it a switch-back and an ordinary downgrade are the same row,
+        # exactly as a hold and a continuation were before `predicted_model`.
+        failures += [not check(
+            "and the credit that moved it is recorded, not just its effect",
+            row["explore ask switched back"].get("target_prefix_tokens") == 41928,
+            str(row["explore ask switched back"].get("target_prefix_tokens")))]
 
         print("\n── R9: an option that refuses is retried, then avoided ──")
         # The whole sequence in one assertion, because the *shape* is the claim

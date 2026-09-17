@@ -798,6 +798,27 @@ pub trait Models {
         let _ = gateway_model;
         Capabilities::default()
     }
+
+    /// What this model *already* holds, in its own cache scope.
+    ///
+    /// §3: warmth is a question about a model, not about a conversation, so a
+    /// model we routed away from still reads warm inside its TTL. That credit
+    /// is what [`Routing::expected_value`] subtracts from the rebuild.
+    ///
+    /// **The polarity is the opposite of the incumbent's**, and deliberately so.
+    /// On the incumbent an unknown reads *warm* ([`Probe::Unavailable`]), since
+    /// cold is the branch that says moving is free. On a target, warm is the
+    /// branch that makes moving look cheap, so an unknown reads *cold* — zero
+    /// credit. Both rules land on *hold*, which is the bias the whole ladder
+    /// has; they only look contradictory written side by side.
+    ///
+    /// Defaulted to cold for the same reason [`Models::capabilities`] is
+    /// defaulted: cold is both the conservative answer and the behaviour every
+    /// caller had before a target was ever probed.
+    fn warmth(&self, gateway_model: &str) -> Probe {
+        let _ = gateway_model;
+        Probe::Known(Warmth::Cold)
+    }
 }
 
 impl<F: Fn(&str) -> Option<ModelFacts>> Models for F {
@@ -854,6 +875,20 @@ pub struct Route {
     /// arithmetic decide not to move, and what did that cost" — R6's whole
     /// question — has no answer. Where it differs from `model`, something held.
     pub predicted: Option<String>,
+    /// The credit §2's arithmetic gave the target for a prefix it **already
+    /// held**, after the clamp — the number that actually moved the money.
+    ///
+    /// `None` wherever the arithmetic did not run: no incumbent, a cold one, an
+    /// escalation, an equal rank, a price it could not find. `Some(0)` is the
+    /// arithmetic running against a target that held nothing, which is how every
+    /// downgrade priced before targets were probed at all, and it is worth
+    /// telling apart from *not asked*.
+    ///
+    /// The post-clamp figure rather than the raw probe, deliberately: the two
+    /// differ exactly when the target's entry describes a longer prefix than the
+    /// incumbent's, and recording the raw one would leave the clamp — the thing
+    /// standing between the formula and a manufactured saving — invisible.
+    pub target_prefix_tokens: Option<u64>,
 }
 
 // No `PartialEq`: it carries a `ResolveError`, which wraps the registry's own
@@ -1381,6 +1416,9 @@ impl Routing {
     /// if rank(target) == rank(current) -> hold
     /// if rank(target) < rank(current)  -> apply(target) iff EV is positive
     /// ```
+    ///
+    /// The EV on that last line is priced against **what the target already
+    /// holds** ([`Models::warmth`]), not against an empty cache.
     fn arbitrate(
         &self,
         target: Route,
@@ -1405,6 +1443,9 @@ impl Routing {
             // What we would have moved to, carried onto the row that did not
             // move. This is the only trace an EV hold leaves.
             predicted: target.predicted.clone(),
+            // Filled in below, on the one branch that reaches the arithmetic.
+            // Every earlier return is a hold that was never priced.
+            target_prefix_tokens: None,
         };
         let Some(target_rank) = self.rank(&target.tier) else {
             return hold;
@@ -1454,21 +1495,38 @@ impl Routing {
             // here costs quality nothing.
             return hold;
         };
-        if self
-            .expected_value(from, to, tokens)
+        // §3: the target may already hold a prefix of its own -- a switch-back
+        // inside the old model's TTL, or a sibling lineage that warmed the
+        // shared scope. An unknown reads cold here; see `Models::warmth` for why
+        // that is the opposite of the incumbent's rule and still the same bias.
+        let held = match models.warmth(&target.model) {
+            Probe::Known(warmth) => warmth.tokens(),
+            Probe::Unavailable => 0,
+        };
+        let mut route = if self
+            .expected_value(from, to, tokens, held)
             .favours_switching(self.switch_threshold_usd)
         {
             self.applied(target, models, Some(hold), demands)
         } else {
             hold
-        }
+        };
+        // Recorded on both outcomes, because the interesting row is the one that
+        // still held: `Some(0)` beside an `inherited` says the arithmetic ran
+        // and found nothing to credit, which is a different fact from never
+        // having asked. The same clamp `expected_value` applies -- the recorded
+        // number has to be the one that entered the formula, not the raw probe.
+        route.target_prefix_tokens = Some(held.min(tokens));
+        route
     }
 
     /// §2's arithmetic:
     ///
     /// ```text
+    /// held   = min(target_prefix_tokens, prefix_tokens)
+    /// build  = prefix_tokens - held
     /// stay   = Σᵢ readᵢ · pin$   · cache_read_rate            + Σᵢ outᵢ · pin$   · output_rate
-    /// switch = (read₀ + write₀) · fresh$ · cache_write_rate
+    /// switch = build · fresh$ · cache_write_rate + held · fresh$ · cache_read_rate
     ///                + Σᵢ₌₁ readᵢ · fresh$ · cache_read_rate + Σᵢ outᵢ · fresh$ · output_rate
     /// ```
     ///
@@ -1476,6 +1534,12 @@ impl Routing {
     /// observation of what the provider actually reported rather than an
     /// estimate, which replayed against the next turn's usage lands within a
     /// median 0%.
+    ///
+    /// `target_prefix_tokens` is the same observation taken in the *target's*
+    /// scope: §3's point that warmth belongs to a model rather than to a
+    /// conversation, so a model we routed away from still reads warm inside its
+    /// TTL. `0` is a cold target, and prices exactly as this did before a target
+    /// was ever probed.
     ///
     /// The rebuild is priced at the **5-minute** write rate. That is a
     /// measurement rather than a default: 2,589 of 2,651 `cache_control`
@@ -1489,6 +1553,7 @@ impl Routing {
         incumbent: ModelPrice,
         target: ModelPrice,
         prefix_tokens: u64,
+        target_prefix_tokens: u64,
     ) -> Ev {
         let calls = self.horizon_calls.max(1) as f64;
         let prefix = prefix_tokens as f64;
@@ -1498,8 +1563,21 @@ impl Routing {
         let stay = per_million(prefix * calls, incumbent.cache_read)
             + per_million(output, incumbent.output);
 
-        // The first call on a new model writes the prefix; the rest read it.
-        let switch = per_million(prefix, target.cache_write_5m)
+        // Only the *first* call differs: it splits into what the target already
+        // holds and what it has to build. From call 1 the target holds the whole
+        // prefix either way, so the read term below is untouched.
+        //
+        // The clamp is load-bearing, not defensive. `Warm { tokens }` counts the
+        // prefix that key's digest covers, and the two probes walk back to
+        // breakpoints chosen independently in two different scopes -- so the
+        // target's entry can legitimately describe a longer prefix than the
+        // incumbent's. Unclamped, `build` goes negative and the formula
+        // manufactures a saving out of arithmetic.
+        let held = target_prefix_tokens.min(prefix_tokens) as f64;
+        let build = prefix - held;
+
+        let switch = per_million(build, target.cache_write_5m)
+            + per_million(held, target.cache_read)
             + per_million(prefix * (calls - 1.0), target.cache_read)
             + per_million(output, target.output);
 
@@ -1557,6 +1635,7 @@ impl Routing {
                     // No rules were consulted -- the classifier is why we are
                     // here -- so there is no prediction to record.
                     predicted: None,
+                    target_prefix_tokens: None,
                 },
                 // §3's orphan rule again: no rank, so nothing to hold.
                 None => self.default_route(reason, models, demands),
@@ -1607,6 +1686,7 @@ impl Routing {
                 model,
                 reason: RouteReason::Inherited,
                 predicted: None,
+                target_prefix_tokens: None,
             },
             None => self.default_route(RouteReason::PinMissed, models, demands),
         }
@@ -1638,6 +1718,7 @@ impl Routing {
                     tier: tier.id.clone(),
                     reason,
                     predicted: None,
+                    target_prefix_tokens: None,
                 };
                 match stepped_over {
                     Some(head) => fell_back(route, head),
@@ -1649,8 +1730,26 @@ impl Routing {
                 model: String::new(),
                 reason,
                 predicted: None,
+                target_prefix_tokens: None,
             },
         }
+    }
+
+    /// Every model any tier could serve, in config order.
+    ///
+    /// The set a target can be drawn from, and therefore the set worth asking
+    /// [`Models::warmth`] about before the ladder has picked one — the target
+    /// is not known until the classifier and the rules have both run, and by
+    /// then there is nothing left to overlap the probe with.
+    ///
+    /// Not deduplicated by name. The caller keys by cache scope, which dedupes
+    /// more thoroughly than a gateway id can: two ids naming one upstream model
+    /// share an entry and should be asked once.
+    pub fn candidates(&self) -> impl Iterator<Item = &str> {
+        self.tiers
+            .iter()
+            .flat_map(|tier| &tier.options)
+            .map(|option| option.model.as_str())
     }
 
     /// The tier a gateway model id belongs to, if any.
@@ -1812,6 +1911,7 @@ impl Routing {
                     // is right: a counterfactual naming a model in another tier
                     // would read as the option we stepped over, which it is not.
                     predicted: None,
+                    target_prefix_tokens: None,
                 };
                 fell_back(serving, model)
             }
@@ -1858,6 +1958,7 @@ impl Routing {
         let route = Route {
             tier: tier.id.clone(),
             predicted: Some(pick.model.clone()),
+            target_prefix_tokens: None,
             model: pick.model,
             reason,
         };
@@ -1895,6 +1996,7 @@ fn fell_back(route: Route, instead_of: String) -> Route {
             route.reason
         },
         predicted: Some(instead_of),
+        target_prefix_tokens: None,
         ..route
     }
 }
@@ -2640,6 +2742,32 @@ rules:
             model: model.to_string(),
             warmth,
         }
+    }
+
+    /// A [`Models`] that prices like `priced` and reports one model as already
+    /// holding a prefix in its own scope. Every other model reads cold, which
+    /// is the trait's default and what `priced` alone says.
+    struct Holds {
+        model: &'static str,
+        warmth: Probe,
+    }
+
+    impl Models for Holds {
+        fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
+            priced(gateway_model)
+        }
+
+        fn warmth(&self, gateway_model: &str) -> Probe {
+            if gateway_model == self.model {
+                self.warmth
+            } else {
+                Probe::Known(Warmth::Cold)
+            }
+        }
+    }
+
+    fn holding(model: &'static str, warmth: Probe) -> Holds {
+        Holds { model, warmth }
     }
 
     // --- config ------------------------------------------------------------
@@ -3478,7 +3606,7 @@ rules:
     #[test]
     fn a_threshold_above_the_saving_holds() {
         let base = format!("{TIERS}\nhorizon_calls: 20");
-        let ev = routing(&base).expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000);
+        let ev = routing(&base).expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000, 0);
         assert!(ev.saving_usd() > 0.0, "{ev:?}");
 
         let damped = routing(&format!(
@@ -3889,7 +4017,7 @@ rules:
     #[test]
     fn the_expected_value_is_the_formula_in_the_design() {
         let routing = routing(TIERS);
-        let ev = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000);
+        let ev = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000, 0);
 
         // stay: 3 calls read 100k at Sonnet's 0.30/M, plus 1,050 output at 15/M
         let stay = 300_000.0 * 0.30 / 1e6 + 1_050.0 * 15.0 / 1e6;
@@ -3908,8 +4036,8 @@ rules:
     #[test]
     fn a_bigger_prefix_favours_staying() {
         let routing = routing(&format!("{TIERS}\nhorizon_calls: 2"));
-        let small = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 1_000);
-        let large = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 10_000_000);
+        let small = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 1_000, 0);
+        let large = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 10_000_000, 0);
         assert!(
             small.saving_usd() > 0.0,
             "a small prefix is cheap to rebuild"
@@ -3924,19 +4052,111 @@ rules:
     #[test]
     fn a_horizon_of_zero_is_clamped_rather_than_multiplying_everything_out() {
         let zero = routing(&format!("{TIERS}\nhorizon_calls: 0"));
-        let ev = zero.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000);
+        let ev = zero.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000, 0);
         assert_eq!(
             ev,
             routing(&format!("{TIERS}\nhorizon_calls: 1")).expected_value(
                 price(3.0, 15.0),
                 price(1.0, 5.0),
-                100_000
+                100_000,
+                0
             )
         );
         assert!(
             ev.saving_usd() < 0.0,
             "one call cannot pay back a 100k rebuild"
         );
+    }
+
+    // --- what the target already holds -------------------------------------
+
+    /// §3's unexploited consequence: *"routing away leaves the old model's
+    /// entry live, so a switch-back inside its TTL reads warm."* The rebuild we
+    /// priced is one the target will not pay.
+    ///
+    /// One call, one pair of models, one prefix — **only the target's own
+    /// warmth changes**. Cold, the 100k rebuild does not pay back over a single
+    /// call and the lineage holds on Sonnet. Warm, there is nothing to rebuild
+    /// and the same turn moves.
+    #[test]
+    fn a_target_that_already_holds_the_prefix_is_not_charged_to_rebuild_it() {
+        let routing = routing(&format!("{TIERS}\nhorizon_calls: 1"));
+        let basis = || {
+            asked(
+                TaskType::CodingExplore,
+                warm("bedrock-claude-sonnet-5", 100_000),
+            )
+        };
+
+        let cold = routing.resolve(
+            basis(),
+            &holding("bedrock-claude-haiku-4-5", Probe::Known(Warmth::Cold)),
+            &nothing(),
+        );
+        assert_eq!(
+            cold.model, "bedrock-claude-sonnet-5",
+            "one call does not pay back a 100k rebuild"
+        );
+        assert_eq!(cold.reason, RouteReason::Inherited);
+
+        let warm_target = routing.resolve(
+            basis(),
+            &holding(
+                "bedrock-claude-haiku-4-5",
+                Probe::Known(Warmth::Warm { tokens: 100_000 }),
+            ),
+            &nothing(),
+        );
+        assert_eq!(
+            warm_target.model, "bedrock-claude-haiku-4-5",
+            "there is no rebuild to pay back"
+        );
+        assert_eq!(warm_target.reason, RouteReason::RuleMatched);
+    }
+
+    /// The clamp, which is load-bearing rather than defensive. `Warm { tokens }`
+    /// counts the prefix *that key's digest covers*, and the two probes walk
+    /// back to breakpoints chosen independently in two different scopes — so
+    /// the target's entry can legitimately describe a longer prefix than the
+    /// incumbent's. Unclamped, the build term goes negative and the formula
+    /// manufactures a saving out of arithmetic, in the expensive direction.
+    #[test]
+    fn a_target_holding_more_than_the_incumbent_is_clamped_not_credited_twice() {
+        let routing = routing(&format!("{TIERS}\nhorizon_calls: 3"));
+        let all = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000, 100_000);
+        let more = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000, 10_000_000);
+
+        assert_eq!(more, all, "credit past the prefix is not credit");
+
+        // The whole prefix held: read it three times at Haiku's 0.10/M and pay
+        // no write at all, plus 1,050 output at 5/M. Nothing negative anywhere.
+        let switch = 300_000.0 * 0.10 / 1e6 + 1_050.0 * 5.0 / 1e6;
+        assert!(
+            (all.switch_usd - switch).abs() < 1e-12,
+            "{all:?} vs {switch}"
+        );
+    }
+
+    /// The polarity trap. An unknown on the *incumbent* reads warm; an unknown
+    /// on the *target* must read cold, because warm is the branch that makes
+    /// moving look cheap. Both land on hold, and that is the point — a Redis
+    /// blip must never be the reason a rebuild got priced at zero.
+    #[test]
+    fn an_unavailable_probe_on_the_target_prices_as_cold() {
+        let routing = routing(&format!("{TIERS}\nhorizon_calls: 1"));
+        let route = routing.resolve(
+            asked(
+                TaskType::CodingExplore,
+                warm("bedrock-claude-sonnet-5", 100_000),
+            ),
+            &holding("bedrock-claude-haiku-4-5", Probe::Unavailable),
+            &nothing(),
+        );
+        assert_eq!(
+            route.model, "bedrock-claude-sonnet-5",
+            "an unanswered target probe is not a free rebuild"
+        );
+        assert_eq!(route.reason, RouteReason::Inherited);
     }
 
     // --- the registry ------------------------------------------------------

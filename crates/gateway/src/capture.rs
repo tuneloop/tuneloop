@@ -88,6 +88,10 @@ pub struct InFlight {
     /// was, which `route_reason` cannot show: a hold records `inherited`, the
     /// same value an ordinary continuation records.
     pub predicted_model: Option<String>,
+    /// What the target already held, as the stay-or-move arithmetic credited it.
+    /// Set only where that arithmetic ran, which is the downgrade branch alone.
+    /// See [`tuneloop_core::record::CaptureRecord::target_prefix_tokens`].
+    pub target_prefix_tokens: Option<u64>,
     /// What an option answered when it refused and another served instead: one
     /// of `health::worth_avoiding`'s four. `None` on every request that did not
     /// fail over.
@@ -185,6 +189,7 @@ impl InFlight {
             self.route_model = Some(route.model);
             self.route_reason = Some(route.reason.as_str());
             self.predicted_model = route.predicted;
+            self.target_prefix_tokens = route.target_prefix_tokens;
         }
     }
 
@@ -263,6 +268,7 @@ impl InFlight {
             route_model: None,
             route_reason: None,
             predicted_model: None,
+            target_prefix_tokens: None,
             failover_status: None,
             pin_read: None,
             warmth_probe: None,
@@ -805,6 +811,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         route_model: in_flight.route_model.clone(),
         route_reason: in_flight.route_reason.map(str::to_string),
         predicted_model: in_flight.predicted_model.clone(),
+        target_prefix_tokens: in_flight.target_prefix_tokens,
         upstream_url: in_flight.upstream_url.clone(),
         // True when a conversion rebuilt the body, which is the one case where
         // the request shape and the response shape disagree.
@@ -1039,6 +1046,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         route_model: in_flight.route_model.clone(),
         route_reason: in_flight.route_reason.map(str::to_string),
         predicted_model: in_flight.predicted_model.clone(),
+        target_prefix_tokens: in_flight.target_prefix_tokens,
         upstream_url: in_flight.upstream_url.clone(),
         // Bedrock always rewrites: SigV4 signs a hash of the body.
         body_rewritten: true,

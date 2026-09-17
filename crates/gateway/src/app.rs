@@ -1,5 +1,6 @@
 //! The axum application: state, routes, and the Anthropic surface.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,7 +11,7 @@ use axum::Router;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
-use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable};
+use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable, Warmth};
 use tuneloop_core::capability::{tokens_from_bytes, Capabilities, Demands};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
@@ -1142,7 +1143,7 @@ async fn route_auto(
     // the turns §3's `{model, task_type}` has somewhere to put a label.
     let lineage = in_flight.lineage.clone();
     let now_ms = in_flight.received_at_ms;
-    let (classified, (pin, incumbent, sized)) = tokio::join!(
+    let (classified, standing) = tokio::join!(
         classify_turn(classifier, wire, header, parsed.as_ref()),
         incumbent_of(
             pins,
@@ -1152,9 +1153,20 @@ async fn route_auto(
             &lineage,
             now_ms,
             parsed.as_ref(),
-            wire
+            wire,
+            routing.candidates(),
         ),
     );
+    let Incumbency {
+        pin,
+        incumbent,
+        sized,
+        warmth,
+    } = standing;
+    // §2 prices a downgrade against what the target already holds, and this is
+    // where that answer joins the decision. Applied after the join because the
+    // probes are what the join was for.
+    let models = models.with_warmth(warmth);
 
     // Recorded from the request path's own read, not the writer's later one:
     // `pin_hit` is the number the router is judged by, and a writer draining
@@ -1287,6 +1299,14 @@ struct RegistryModels<'a> {
     /// caller's subscription for the first and about the org's AWS bill for the
     /// second, and both answers are right.
     caller: Option<&'a str>,
+    /// What each candidate model already holds, by gateway model id.
+    ///
+    /// Filled from [`incumbent_of`]'s probes, and empty everywhere there was no
+    /// incumbent to probe against — the inheriting and harness paths, which
+    /// never reach the arithmetic. An absent id reads cold, which is
+    /// [`Models::warmth`]'s default and what this priced before targets were
+    /// probed at all.
+    warmth: HashMap<String, Probe>,
 }
 
 impl<'a> RegistryModels<'a> {
@@ -1302,7 +1322,14 @@ impl<'a> RegistryModels<'a> {
             health,
             now_ms: crate::capture::now_ms(),
             caller,
+            warmth: HashMap::new(),
         }
+    }
+
+    /// The candidate probes, once the join that issues them has come back.
+    fn with_warmth(mut self, warmth: HashMap<String, Probe>) -> Self {
+        self.warmth = warmth;
+        self
     }
 }
 
@@ -1323,6 +1350,13 @@ impl Models for RegistryModels<'_> {
 
     fn capabilities(&self, gateway_model: &str) -> Capabilities {
         self.registry.capabilities(gateway_model)
+    }
+
+    fn warmth(&self, gateway_model: &str) -> Probe {
+        self.warmth
+            .get(gateway_model)
+            .copied()
+            .unwrap_or(Probe::Known(Warmth::Cold))
     }
 }
 
@@ -1406,8 +1440,13 @@ async fn classify_turn<'a>(
 /// the scope is built from the *incumbent's* provider and upstream model rather
 /// than from whatever this request is about to be served by. Routing away
 /// leaves the old model's entry live, and that is the entry being asked about.
+///
+/// That same sentence is why every tier candidate is probed here too, not just
+/// the incumbent: the model a downgrade would move *to* may still be holding
+/// the prefix from before the lineage escalated away from it, and §2's
+/// arithmetic charges a rebuild it would not pay. See [`Incumbency::warmth`].
 #[allow(clippy::too_many_arguments)]
-async fn incumbent_of(
+async fn incumbent_of<'a>(
     pins: &dyn PinTable,
     prefixes: &dyn PrefixTable,
     registry: &Registry,
@@ -1416,7 +1455,8 @@ async fn incumbent_of(
     now_ms: u64,
     parsed: Option<&serde_json::Value>,
     wire: Wire,
-) -> (PinLookup, Incumbent, Option<u64>) {
+    candidates: impl Iterator<Item = &'a str>,
+) -> Incumbency {
     let key = PinKey::new(CacheScope::SELF_HOSTED, lineage);
     // The size travels beside the lookup rather than inside it: `PinLookup` is
     // the branch table's input and answers *what is this lineage running on*,
@@ -1433,8 +1473,11 @@ async fn incumbent_of(
         }
     };
 
+    // Both bails produce `Incumbent::None`, which short-circuits `arbitrate`
+    // before any arithmetic -- so neither needs candidate warmth either, and the
+    // probes below are naturally scoped to the requests that can use them.
     let (PinLookup::Found(model), Some(value)) = (&pin, parsed) else {
-        return (pin, Incumbent::None, sized);
+        return Incumbency::inherited(pin, sized);
     };
 
     // The incumbent has to resolve before it can be probed, because the scope
@@ -1442,7 +1485,7 @@ async fn incumbent_of(
     // longer serves has nothing to probe and nothing to hold: `arbitrate`
     // reaches the same place through §3's orphan rule.
     let Ok(resolved) = registry.resolve(model, protocol) else {
-        return (pin.clone(), Incumbent::None, sized);
+        return Incumbency::inherited(pin.clone(), sized);
     };
     let scope = CacheScope::new(
         CacheScope::SELF_HOSTED,
@@ -1457,14 +1500,114 @@ async fn incumbent_of(
             Probe::Unavailable
         }
     };
-    (
-        pin.clone(),
-        Incumbent::Running {
+
+    // Every model the ladder could move to, asked the same question at its own
+    // scope. Folded into this future rather than given a `join!` arm of its own,
+    // for one structural reason: `anchors` above is the SHA-256 of the whole
+    // body that this path is careful to compute exactly once, and a separate arm
+    // would have to compute it again. `probe` borrows it, so N concurrent probes
+    // share the one `Anchors` with no cloning.
+    let mut scopes: HashMap<String, CacheScope> = HashMap::new();
+    for candidate in candidates {
+        if scopes.contains_key(candidate) {
+            continue;
+        }
+        // A candidate the registry does not serve is `target_unresolvable` and
+        // never becomes a target. No entry, and `Models::warmth` reads it cold.
+        let Ok(resolved) = registry.resolve(candidate, protocol) else {
+            continue;
+        };
+        scopes.insert(
+            candidate.to_string(),
+            CacheScope::new(
+                CacheScope::SELF_HOSTED,
+                &resolved.provider_id,
+                &resolved.upstream_model,
+            ),
+        );
+    }
+    // Keyed by scope, not by name: two ids naming one upstream model share an
+    // entry, and the incumbent's own scope already has its answer above.
+    let pending: Vec<CacheScope> = scopes
+        .values()
+        .copied()
+        .filter(|candidate| *candidate != scope)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let answers = futures_util::future::join_all(
+        pending
+            .iter()
+            .map(|candidate| prefixes.probe(*candidate, &anchors, now_ms)),
+    )
+    .await;
+
+    let mut by_scope: HashMap<CacheScope, Probe> = pending
+        .into_iter()
+        .zip(answers)
+        .map(|(candidate, answer)| {
+            let probe = match answer {
+                Ok(warmth) => Probe::Known(warmth),
+                Err(error) => {
+                    // The opposite of the incumbent's rule, and deliberately so
+                    // -- see `Models::warmth`. Warm is the branch that makes
+                    // moving look cheap, so an unanswered target gets nothing.
+                    tracing::warn!(%error, "prefix table unavailable on candidate probe; crediting nothing");
+                    Probe::Unavailable
+                }
+            };
+            (candidate, probe)
+        })
+        .collect();
+    by_scope.insert(scope, warmth);
+
+    Incumbency {
+        pin: pin.clone(),
+        incumbent: Incumbent::Running {
             model: model.clone(),
             warmth,
         },
         sized,
-    )
+        warmth: scopes
+            .into_iter()
+            .map(|(candidate, candidate_scope)| {
+                let probe = by_scope
+                    .get(&candidate_scope)
+                    .copied()
+                    .unwrap_or(Probe::Known(Warmth::Cold));
+                (candidate, probe)
+            })
+            .collect(),
+    }
+}
+
+/// What [`incumbent_of`] found: §2's `current` and `warmth`, the pin read the
+/// router is judged by, and the size the conversation was last recorded at.
+///
+/// A struct rather than the tuple this used to be, because the fourth member is
+/// a map and a 4-tuple of unlabelled members is a call site nobody can read.
+struct Incumbency {
+    pin: PinLookup,
+    incumbent: Incumbent,
+    sized: Option<u64>,
+    /// What each tier candidate already holds, by gateway model id — §2's
+    /// credit against the rebuild a downgrade would otherwise be charged for.
+    ///
+    /// Empty wherever there is no incumbent, which is the same condition that
+    /// short-circuits `arbitrate` before the arithmetic.
+    warmth: HashMap<String, Probe>,
+}
+
+impl Incumbency {
+    /// Nothing to hold against, and therefore nothing to price.
+    fn inherited(pin: PinLookup, sized: Option<u64>) -> Self {
+        Self {
+            pin,
+            incumbent: Incumbent::None,
+            sized,
+            warmth: HashMap::new(),
+        }
+    }
 }
 
 /// Ask the pin table what this lineage is running on and how large it was, and
@@ -2545,6 +2688,7 @@ mod tests {
             model: "claude-opus-5".to_string(),
             reason: RouteReason::DefaultTier,
             predicted: Some("claude-opus-5".to_string()),
+            target_prefix_tokens: None,
         }));
         flight
     }
@@ -3541,6 +3685,86 @@ providers:
         );
     }
 
+    /// The other half of that sentence, and the half §3 said to exploit and
+    /// nothing did: **every tier candidate is probed, not only the incumbent.**
+    ///
+    /// Opus is pre-warmed and haiku -- the incumbent -- is not, which is the
+    /// shape of a lineage that escalated off a tier and is now being priced for
+    /// the trip back. Before this, the arithmetic charged that trip a full
+    /// prefix rebuild that the provider would never bill.
+    ///
+    /// Asks `incumbent_of` directly rather than routing: `branch_tiers` has no
+    /// rules, so every decision it takes lands on the default tier and the
+    /// downgrade branch is unreachable from here. What is under test is the
+    /// plumbing -- candidates enumerated, scopes resolved, answers keyed back to
+    /// gateway ids -- and the arithmetic it feeds has its own tests in `core`.
+    #[tokio::test]
+    async fn every_tier_candidate_is_probed_not_only_the_incumbent() {
+        let (pins, session) = held_on_haiku().await;
+        let registry = branch_registry();
+        let prefixes = tuneloop_core::cache::LocalTable::default();
+
+        // The breakpoint is on the **message**, not on the system prompt. A tip
+        // that never moves is one `ShadowTable::observe` deliberately declines
+        // to write -- see its doc comment -- so a system-only breakpoint here
+        // would leave the table empty and this test would pass for the one
+        // reason it must not: because nothing was there to find.
+        let declares_a_breakpoint = r#"{"model":"tuneloop-auto",
+            "system":[{"type":"text","text":"You are Claude Code."}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"add a retry",
+                         "cache_control":{"type":"ephemeral"}}]}]}"#;
+        let value: serde_json::Value = serde_json::from_str(declares_a_breakpoint).expect("parses");
+        let anchors = cache::anchors_of(&value, Wire::AnthropicMessages);
+
+        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &session);
+        let now_ms = flight.received_at_ms;
+
+        // Opus holds this prefix from before the lineage came back down. The
+        // scope carries no session, which is exactly what lets it.
+        let opus = registry
+            .resolve("claude-opus-5", Wire::AnthropicMessages)
+            .expect("the tier resolves");
+        prefixes
+            .observe(
+                CacheScope::new(
+                    CacheScope::SELF_HOSTED,
+                    &opus.provider_id,
+                    &opus.upstream_model,
+                ),
+                &anchors,
+                41_000,
+                now_ms,
+            )
+            .await
+            .expect("the local table observes");
+
+        let routing = branch_tiers();
+        let found = incumbent_of(
+            &pins,
+            &prefixes,
+            &registry,
+            Wire::AnthropicMessages,
+            &flight.lineage,
+            now_ms,
+            Some(&value),
+            Wire::AnthropicMessages,
+            routing.candidates(),
+        )
+        .await;
+
+        assert_eq!(
+            found.warmth.get("claude-opus-5").copied(),
+            Some(Probe::Known(cache::Warmth::Warm { tokens: 41_000 })),
+            "a candidate that is not the incumbent still gets asked"
+        );
+        assert_eq!(
+            found.warmth.get("claude-haiku-4-5").copied(),
+            Some(Probe::Known(cache::Warmth::Cold)),
+            "and the incumbent's own answer is keyed back under its own id \
+             rather than dropped or reused for everyone"
+        );
+    }
+
     #[test]
     fn an_upstream_that_wants_no_credential_is_not_mistaken_for_a_gated_one() {
         // A local model server: no credential because none is needed, which is
@@ -3846,6 +4070,7 @@ providers:
             tier: "t3".to_string(),
             model: "claude-opus-5".to_string(),
             predicted: Some("claude-opus-5".to_string()),
+            target_prefix_tokens: None,
             reason: RouteReason::DefaultTier,
         }));
 
