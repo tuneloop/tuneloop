@@ -964,6 +964,58 @@ mod tests {
         );
     }
 
+    /// The two `claude-haiku-4-5` entries must declare the same restrictions.
+    ///
+    /// They are one model behind two hosts, and every flag it carries is a fact
+    /// about the model rather than about the route to it: Haiku 4.5 predates
+    /// `effort`, adaptive thinking and mid-conversation `role: system` alike,
+    /// and reaching it over Bedrock changes none of that. The newer models take
+    /// all three on either host, which is why this holds the twins to each other
+    /// rather than sweeping the transport.
+    ///
+    /// **An omission does worse than fail to protect: it attracts the
+    /// request.** Absent is permissive, so a twin that omits what the direct
+    /// entry declares reports no unmet demand, and
+    /// [`crate::routing::Routing::pick`] sweeps the whole tier for an option
+    /// that serves *as sent* before it will spend a remedy on anyone. The
+    /// honest entry loses that first pass to the silent one and the field goes
+    /// upstream verbatim — observed on 2026-09-17, when a session-title call
+    /// carrying `output_config.effort` was diverted off `claude-haiku-4-5` onto
+    /// Bedrock and came back `Extra inputs are not permitted`.
+    ///
+    /// Equality rather than a list of flags, so a restriction added to one side
+    /// later has to be answered on the other.
+    #[test]
+    fn the_two_haiku_entries_declare_the_same_restrictions() {
+        let config = shipped();
+        let declared = |model: &str| {
+            config
+                .providers
+                .iter()
+                .flat_map(|provider| provider.models.iter())
+                .find(|spec| spec.pattern() == model)
+                .unwrap_or_else(|| panic!("{model} is not in the shipped config"))
+                .capabilities()
+        };
+
+        let direct = declared("claude-haiku-4-5");
+        assert_ne!(
+            direct,
+            Capabilities::default(),
+            "the direct entry is the reference this holds the twin to -- an all-absent one \
+             makes the assertion below vacuous rather than passing, because absent is \
+             permissive and two silent entries agree about nothing"
+        );
+        assert_eq!(
+            direct,
+            declared("bedrock-claude-haiku-4-5"),
+            "the two `claude-haiku-4-5` entries disagree about what the model will do. They \
+             are one model behind two hosts, and `pick` prefers whichever of them claims to \
+             serve the request as sent -- so the laxer entry takes the traffic and the \
+             upstream 400s it"
+        );
+    }
+
     fn shipped() -> Config {
         Config::load(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1081,7 +1133,7 @@ providers:
     models:
       - id: claude-haiku-4-5
         supports_adaptive_thinking: false
-        supports_output_config: false
+        supports_effort: false
         supports_native_structured_output: true
         supports_mid_conversation_system: false
         reasoning_effort_levels: [none, low, medium, high]
@@ -1096,7 +1148,7 @@ providers:
         let haiku = models[0].capabilities();
         assert_eq!(models[0].pattern(), "claude-haiku-4-5");
         assert_eq!(haiku.supports_adaptive_thinking, Some(false));
-        assert_eq!(haiku.supports_output_config, Some(false));
+        assert_eq!(haiku.supports_effort, Some(false));
         assert_eq!(haiku.supports_native_structured_output, Some(true));
         assert_eq!(haiku.supports_mid_conversation_system, Some(false));
         assert_eq!(
