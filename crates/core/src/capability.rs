@@ -47,12 +47,19 @@ use crate::translate::Effort;
 /// matter here — but because a gateway chained in front of or behind one should
 /// not invent a second vocabulary for the same facts, which is the same reason
 /// [`Effort::from_thinking_budget`] buckets on their thresholds.
+///
+/// `supports_effort` is the exception, and named for what it gates rather than
+/// for where the wire puts it. It was `supports_output_config`, which read as
+/// though it governed the whole container and so invited the reading that
+/// declining it would take `format` down with `effort` — the one thing it
+/// must not do. The rest of this file already says `effort`: [`Effort`],
+/// [`Demands::effort`], [`Unmet::EffortUnsupported`].
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct Capabilities {
     /// `thinking: {"type": "adaptive"}`.
     pub supports_adaptive_thinking: Option<bool>,
     /// The `effort` slot of `output_config`.
-    pub supports_output_config: Option<bool>,
+    pub supports_effort: Option<bool>,
     /// The `format` slot of `output_config`. Orthogonal to the one above, and
     /// LiteLLM's map holds both counterexamples: their `claude-haiku-4-5` takes
     /// `format` and not `effort`, their `claude-sonnet-5` the reverse.
@@ -286,7 +293,7 @@ impl Capabilities {
         }
 
         if let Some(effort) = demands.effort {
-            if declines(self.supports_output_config) {
+            if declines(self.supports_effort) {
                 unmet.push(Unmet::EffortUnsupported);
             } else if let Some(levels) = &self.reasoning_effort_levels {
                 // An empty list is a declaration that no rung is accepted, not
@@ -601,7 +608,7 @@ mod tests {
     fn haiku() -> Capabilities {
         Capabilities {
             supports_adaptive_thinking: Some(false),
-            supports_output_config: Some(false),
+            supports_effort: Some(false),
             supports_native_structured_output: Some(true),
             supports_mid_conversation_system: Some(false),
             reasoning_effort_levels: None,
@@ -697,7 +704,7 @@ mod tests {
     #[test]
     fn a_declared_level_set_refuses_only_the_rungs_outside_it() {
         let capped = Capabilities {
-            supports_output_config: Some(true),
+            supports_effort: Some(true),
             reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
             ..Capabilities::default()
         };
@@ -992,7 +999,7 @@ mod tests {
         // Clamping beats folding wherever the model takes the slot at all: it
         // keeps adaptive thinking *and* `format`, which the fold gives up.
         let capped = Capabilities {
-            supports_output_config: Some(true),
+            supports_effort: Some(true),
             reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
             ..Capabilities::default()
         };

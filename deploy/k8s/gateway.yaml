@@ -223,7 +223,7 @@ data:
           # none of them was served.
           - id: claude-haiku-4-5
             supports_adaptive_thinking: false
-            supports_output_config: false
+            supports_effort: false
             supports_mid_conversation_system: false
             # The one model in the tier list whose window is not 1M, and it has no
             # 1M variant to be moved to. Declared here rather than defaulted
@@ -275,8 +275,30 @@ data:
           # Where they disagree, nothing is written. A wrong `false` is not a
           # cosmetic error -- structured output is the one refusal with no remedy,
           # so it makes the model ineligible and sends the request up a tier.
+          #
+          # Haiku 4.5 is the one entry here that mirrors its direct twin's
+          # restrictions, and it mirrors all of them. What `claude-haiku-4-5`
+          # refuses it refuses through this host too: these are facts about the
+          # model, which predates `effort`, adaptive thinking and mid-conversation
+          # `role: system` alike, and reaching it over Bedrock changes none of them.
+          # The newer models take all three on either host and stay silent.
+          #
+          # Keeping the two entries in step is not housekeeping. Absent is
+          # permissive, so a twin that omits what the direct entry declares reports
+          # no unmet demand, and `pick` sweeps the tier for an option that serves
+          # *as sent* before it will spend a remedy on anyone -- the honest entry
+          # loses that first pass to the silent one, and the field goes upstream
+          # verbatim. That is not hypothetical: on 2026-09-17 a session-title call
+          # carrying `output_config.effort` was diverted off `claude-haiku-4-5` onto
+          # this entry and came back
+          # `output_config.effort: Extra inputs are not permitted`. An omission here
+          # does not merely fail to protect, it *attracts* the request it cannot
+          # serve.
           - id: bedrock-claude-haiku-4-5
             upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
+            supports_adaptive_thinking: false
+            supports_effort: false
+            supports_mid_conversation_system: false
             supports_native_structured_output: true
             # The same 200K as the direct entry: this is the model's window, not the
             # provider's. `context_1m` above is a different fact -- what `GET
