@@ -13,6 +13,8 @@ export ANTHROPIC_BASE_URL=https://gateway-int.tuneloop.io
 export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>"
 export ENABLE_TOOL_SEARCH=true
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
+export CLAUDE_CODE_SUBAGENT_MODEL=tuneloop-auto
+export ANTHROPIC_MODEL=tuneloop-auto
 ```
 
 ### Telling the gateway which repo you are in
