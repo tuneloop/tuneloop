@@ -244,10 +244,10 @@ New app inside this repo, single deployable, mirroring the sister project's shap
 
 ```
 control-plane/
-  apps/server/            Fastify 5 API + serves the built SPA from /client/
-  apps/server/src/web/    React + Vite + Tailwind + shadcn/ui
-  packages/store/         pg, migrations, policy
-  packages/config/        zod schemas + the normalized-rows -> Config JSON compiler
+  apps/server/            Fastify 5 API + serves the built SPA from /client/   (C0)
+  apps/server/src/web/    React + Vite + Tailwind + shadcn/ui                  (C0)
+  packages/store/         pg, migrations, policy                               (C0)
+  packages/config/        zod schemas + the normalized-rows -> Config JSON compiler   (C1)
 ```
 
 Borrowed from `~/projects/tuneloop-enterprise` nearly verbatim:
@@ -311,7 +311,79 @@ needs the control plane able to publish a snapshot the gateway accepts.
 
 ## Control-plane track
 
-### C0 — Skeleton
+### C0 — Skeleton — **done**
+
+Nine things landed differently from the sketch below.
+
+- **"First signup becomes owner of the first org" became "every signup creates an organization."**
+  The sketch's phrasing describes a bootstrap *mode*, and this document's own decision — *self-hosted
+  is not a special case* — forbids one. So signup takes an organization name, creates the org and its
+  owner in one transaction, and the first signup is notable only for being first.
+  `/api/auth/bootstrap` exists and answers a count, which the sign-in page reads to lead with "create
+  your organization" instead of "sign in"; it changes wording and nothing a route does.
+- **`organizations` is not in this migration set**, which R2 had already settled and `TBD.md` had
+  already recorded. C0 *depends on* it: `users.org_id` references it, `migrate-cli` refuses a database
+  where it is missing with that sentence rather than letting a foreign key fail three files later, and
+  the test harness applies the gateway's own `migrations/*.sql` first — from the repository root,
+  under the gateway's ledger name and the gateway's keys. A test database is therefore the real
+  two-ledger arrangement rather than a simplified one.
+- **`TBD.md` had the ledger-collision mechanism wrong, and the test now says why.** The two runners
+  would *not* collide on a key: the gateway records a bare stem (`001_init`) and this one records a
+  filename (`001_users.sql`), so they would coexist in one table by accident. What actually breaks
+  under a shared name is the *shape* — `schema_migrations(version …)` against `(name …)`. A
+  `CREATE TABLE IF NOT EXISTS` keeps whichever ran first, and the other runner's insert then fails on
+  a column that does not exist, with half a migration set applied.
+  `shows what sharing the gateway ledger name would do` demonstrates it, so the reason the names
+  differ is an executable fact rather than a belief about primary keys.
+- **An invitation mints a `pending` row in `users`, not only a token row.** This is what makes
+  `users.status` load-bearing rather than decorative: the member list is one query instead of a union,
+  the role an admin chose is decided once and stored where it will be read, and accepting is
+  `update … where status = 'pending'`, which two concurrent accepts cannot both win. Withdrawing an
+  invitation deletes that pending row and the token cascades with it.
+- **CSRF defence shipped here rather than being carried.** The borrowed pattern rests entirely on
+  `SameSite=Lax` and its own ledger records that as accepted risk; a control plane that mints gateway
+  keys is the wrong place to accept it, because any host under the same registrable domain counts as
+  same-site. `csrf.ts` refuses a mutating request whose `Origin` names somewhere else, and refuses
+  `Sec-Fetch-Site: cross-site` outright. **The absent-`Origin` case is allowed on purpose** — every
+  browser has sent `Origin` on cross-origin form posts for years, so a request without one is not a
+  browser with an ambient cookie, and refusing it would break every non-browser caller for nothing.
+- **The public API surface is an explicit list of paths, not a set of prefixes.** The hook this is
+  borrowed from exempts `/api/auth/` and `/api/ingest/` wholesale, and its own comment flags the
+  consequence: any future route under one of those prefixes is public from the moment it is
+  registered. A list makes going public a line in a diff.
+- **Addresses are unique deployment-wide, not per organization.** Login presents an email and a
+  password and nothing else, so two rows sharing an address make "which account is this"
+  unanswerable without also asking for an organization at the sign-in form. The cost is real: one
+  person cannot hold accounts in two organizations on one address, and inviting an address that
+  belongs elsewhere is refused with a sentence that deliberately does not name the other
+  organization. `TBD.md` carries it.
+- **Signup is open**, which on a self-hosted deployment means a stranger who can reach the port can
+  create an organization of their own. What they get is an empty one — no providers, no credentials,
+  no keys, and no query in this codebase that reaches across `org_id`. That is an argument, not a
+  control, so `TBD.md` carries it too.
+- **The end-to-end run found a packaging bug the test suite structurally could not.** `argon2` is
+  external to the server bundle (a native addon cannot be bundled) but was a dependency of
+  `packages/store` only, so `node dist/main.js` could not resolve it under pnpm's strict linking. The
+  tests run from source through vitest's aliases and never touch `dist/`; only starting the built
+  server finds this.
+
+The organization id is minted here and is not an internal detail — it reaches `requests.org_id`, every
+pin, cache and health key, and the AAD of every sealed credential. The key constructors length-prefix
+their parts, so no character is unsafe there; what decides the shape is everywhere *else* it is read.
+Hence `org_` plus sixteen Crockford symbols, lower-case, with no character that misreads aloud.
+
+*Coverage:* 70 tests across six files — the routes through `app.inject()` against a real Postgres
+schema per file, plus pure suites for the policy module and the CSRF decision. `createTestDb`
+**throws** when no database is configured rather than skipping, which is the one thing this document
+asks for by name: the sister project's `describe.skipIf` with no CI reports green while verifying none
+of the authorization surface. The isolation suite was confirmed red against two sabotages — the org
+filter removed from `findOrgUser` (beta's owner promotes and removes alpha's member, 200 where 404 is
+required) and from `listMembers` (beta's member list shows alpha's people).
+
+---
+
+*The sketch this milestone was taken from:*
+
 Scaffold `control-plane/`. Migrations for `organizations`, `users`, `auth_sessions`, `invites`.
 Signup (first-user-becomes-owner), login, logout, `/api/auth/me`, invite create + accept. React shell
 with auth gate, org settings, member list. Route tests via `app.inject()` against a real Postgres

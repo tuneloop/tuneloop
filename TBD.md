@@ -15,15 +15,22 @@ was confirmed to fail against a tag-prepended blob. But this repo has no CI at a
 `.github/workflows`, and nothing runs `scripts/*-check.py` automatically either. Until that exists,
 "on every commit" is a person remembering to run `cargo test`.
 
-### Two migration runners will share one database
-R2 put `organizations` and `org_config_versions` in the gateway's migration set, because the gateway
-reads both. `docs/control-plane.md` §C0 also lists `organizations` among the control plane's own
-migrations, which cannot both be true. The rule taken here is **ownership by reader**: `router
-migrate` owns what the data plane queries, and the control plane's runner owns `users`,
-`auth_sessions`, `invites` and the normalized provider/routing rows. C0 must therefore *depend on*
-`organizations` rather than create it — and must not name its ledger table `schema_migrations`, or
-its `001` and this repo's `001_init` collide in one primary key. Nothing enforces either constraint
-yet; the first control-plane migration is where it gets tested.
+### ~~Two migration runners will share one database~~
+*Closed in C0, with the mechanism corrected.* The rule taken is **ownership by reader**: `router
+migrate` owns what the data plane queries and the control plane's runner owns `users`,
+`auth_sessions` and `invites`, against its own ledger `control_plane_migrations`. Both constraints
+are now enforced by tests — `does not create the table the gateway owns` greps the migration
+directory, and `createTestDb` applies the gateway's `migrations/*.sql` first, so every route test
+runs against the real two-ledger arrangement rather than a simplified one.
+
+The collision this entry predicted was wrong, which is worth keeping rather than deleting. The two
+runners would *not* have collided on a key: the gateway records a bare stem (`001_init`) and the
+control plane records a filename (`001_users.sql`), so they would have coexisted in one table by
+accident. What actually breaks under a shared name is the **column shape** —
+`schema_migrations(version text primary key, …)` against `(name text primary key, …)`. The
+`create table if not exists` silently keeps whichever ran first and the other runner's insert then
+fails on a column that does not exist, part-way through a migration set.
+`shows what sharing the gateway ledger name would do` demonstrates exactly that.
 
 ### ~~`router publish` is a second compiler, and R5 takes its input away~~
 *Closed in R5, by the premise being wrong.* `seal_provider` reads the `*_env` fields off the untyped
@@ -86,13 +93,50 @@ needs the control plane to hold both.
 `ConfigKey::from_env` hardcodes version 1. Correct until a rotation exists; wrong the moment one
 does.
 
+### One address, one account, deployment-wide
+`users.email` is unique across every organization, not per organization, because login presents an
+email and a password and nothing else — two rows sharing an address would make "which account is
+this" unanswerable without also asking for an organization at the sign-in form. The cost is that one
+person cannot hold accounts in two organizations on one address, which is a real limitation for
+anyone consulting for two customers on one hosted deployment, and it leaks a little: inviting an
+address that belongs to another organization is refused, so an admin learns the address is in use
+somewhere. The refusal deliberately does not name the other organization.
+
+Closing it means either an organization picker at the sign-in form or a person/membership split, and
+neither is worth building before anybody has asked. *(C0)*
+
+### Signup is open, including on a self-hosted deployment
+Anyone who can reach the port can create an organization. That is the correct behaviour for a hosted
+control plane and an uncomfortable one for a box on somebody's network, and there is deliberately no
+mode flag distinguishing the two — a mode flag is exactly what `docs/control-plane.md` deletes.
+
+What a stranger gets is an empty organization: no providers, no credentials, no keys, and no query in
+this codebase that reaches across `org_id`. That is an argument rather than a control. An allowlisted
+email domain, or a first-run token, would be the smallest thing that closes it. *(C0)*
+
+### Nothing sends mail, so an invitation link is passed by hand
+`POST /api/members/invite` returns an accept URL and shows it once; there is no mail transport and no
+queue. That is honest for a first milestone, and it has two consequences worth naming: an invitation
+can be lost by a closed browser tab with no way to resend (the answer today is to withdraw and
+re-invite), and the token travels through whatever channel the inviter chooses, which may be less
+private than the inbox it was headed for.
+
+### An invitation can be accepted into a browser that is already signed in
+The accept page is deliberately reachable without a session, and accepting mints a session for the
+invited account — replacing whoever was signed in on that browser. That is the right answer for the
+common case, where the recipient opens their own link, and a surprising one for an admin who opens a
+link to check that it works. Nothing warns about it.
+
 ## Carried from the plan
 
 These are `docs/control-plane.md`'s own "Track in `TBD.md` from day one" list, restated here so one
 file answers "what do we know is missing". They are not yet actionable — the milestones that create
 them have not landed.
 
-- CSRF rests on `SameSite=Lax` alone in the borrowed pattern — add a token or Origin check. *(C0)*
+- ~~CSRF rests on `SameSite=Lax` alone in the borrowed pattern — add a token or Origin check.~~
+  *Closed in C0:* `apps/server/src/csrf.ts` refuses a mutating request whose `Origin` names another
+  host, and refuses `Sec-Fetch-Site: cross-site` outright. A request with **no** `Origin` is allowed
+  on purpose — it is not a browser with an ambient cookie — which is the one judgement call in it.
 - Key **expiry** is exact (checked in-process) but **revocation** has up to 30s of lag — and
   unbounded lag while Postgres is unreachable, since a failed refresh keeps the previous set.
   Decide whether that asymmetry is acceptable. *(open; the behaviour landed in R4)*

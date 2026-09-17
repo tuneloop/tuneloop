@@ -1,0 +1,107 @@
+/**
+ * Who may do what, within one organization.
+ *
+ * Simpler than the sister project's equivalent, and for a structural reason:
+ * **org isolation is absolute.** There is no cross-org visibility at any role,
+ * no sharing, no access requests. Every scoped query carries
+ * `where org_id = $1`, so the question "may this viewer see another
+ * organization's rows" is not decided here -- it is not asked, because no
+ * query can return them. What is left is the much smaller question of what a
+ * role may do inside its own org.
+ *
+ * Pure. No database handle, no `async`, nothing to mock. The two facts that
+ * are not pure -- how many owners remain, and whether a target is in this org
+ * -- are counted by the store and passed in, so the decision stays testable
+ * and the count stays correct.
+ */
+import type { OrgRole } from './users'
+
+export interface Viewer {
+  userId: string
+  orgId: string
+  role: OrgRole
+}
+
+/** Ordered by power, so "at least an admin" is one comparison. */
+const RANK: Record<OrgRole, number> = { member: 0, admin: 1, owner: 2 }
+
+export function atLeast(role: OrgRole, floor: OrgRole): boolean {
+  return RANK[role] >= RANK[floor]
+}
+
+/** Read the organization's configuration. Every member, by design: a member
+ * who cannot see the tier ladder cannot tell you it is wrong. */
+export function canReadConfig(viewer: Viewer): boolean {
+  return atLeast(viewer.role, 'member')
+}
+
+/** Edit providers, models, routing, and publish. */
+export function canEditConfig(viewer: Viewer): boolean {
+  return atLeast(viewer.role, 'admin')
+}
+
+/** Mint and revoke gateway API keys. A member cannot: a key is a credential
+ * that spends money, and read access to configuration is not consent to that. */
+export function canManageKeys(viewer: Viewer): boolean {
+  return atLeast(viewer.role, 'admin')
+}
+
+/** Invite people, change their roles, remove them. */
+export function canManageMembers(viewer: Viewer): boolean {
+  return atLeast(viewer.role, 'admin')
+}
+
+/** Billing, deleting the organization, transferring ownership. */
+export function canManageOrg(viewer: Viewer): boolean {
+  return viewer.role === 'owner'
+}
+
+/**
+ * May this viewer grant `role`?
+ *
+ * An admin may not create an owner, and may not promote themselves to one.
+ * Without this, admin and owner are the same role with two names: any admin
+ * could mint an owner account, log into it, and do the three things the owner
+ * role exists to reserve. Ownership is granted by an owner or it is not
+ * granted.
+ */
+export function canGrantRole(viewer: Viewer, role: OrgRole): boolean {
+  if (!canManageMembers(viewer)) return false
+  return role === 'owner' ? viewer.role === 'owner' : true
+}
+
+/**
+ * May this viewer act on this member -- change their role, or remove them?
+ *
+ * Two rules, and they are different in kind. An admin may not act on an owner:
+ * otherwise the same escalation as above runs backwards, with an admin
+ * demoting every owner and inheriting the org. And nobody acts on themselves
+ * through the member routes, because "remove me" and "demote me" have their
+ * own answers -- leaving an organization is a separate action, and demoting
+ * yourself out of the last owner seat is what `lastOwner` below refuses.
+ */
+export function canActOnMember(viewer: Viewer, target: { id: string; role: OrgRole }): boolean {
+  if (!canManageMembers(viewer)) return false
+  if (target.id === viewer.userId) return false
+  if (target.role === 'owner' && viewer.role !== 'owner') return false
+  return true
+}
+
+/**
+ * Would this change leave the organization with no active owner?
+ *
+ * `activeOwners` is counted by the store inside the same request. An
+ * organization with no owner cannot be billed, deleted, or handed to anyone --
+ * every one of those is owner-only -- so it is unrecoverable through the UI
+ * and needs somebody with a database prompt. The check is here rather than at
+ * the route so both callers, demotion and removal, cannot disagree about it.
+ */
+export function wouldStrandOrg(
+  target: { role: OrgRole },
+  change: { to: OrgRole } | { remove: true },
+  activeOwners: number,
+): boolean {
+  if (target.role !== 'owner') return false
+  const losesTheSeat = 'remove' in change || change.to !== 'owner'
+  return losesTheSeat && activeOwners <= 1
+}

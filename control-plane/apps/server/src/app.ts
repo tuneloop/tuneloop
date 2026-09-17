@@ -1,0 +1,98 @@
+/**
+ * Fastify app assembly.
+ *
+ * `buildApp(deps)` takes everything it needs rather than reading the
+ * environment, so a test builds one against its own schema and injects
+ * requests without a listening socket or a second configuration path.
+ */
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import Fastify, { type FastifyError, type FastifyInstance } from 'fastify'
+import fastifyCookie from '@fastify/cookie'
+import fastifyStatic from '@fastify/static'
+import type { PgHandle } from '@tuneloop/cp-store'
+import { registerGuards } from './auth-hook'
+import { registerAuthRoutes } from './routes/auth'
+import { registerInviteRoutes } from './routes/invites'
+import { registerMemberRoutes } from './routes/members'
+import { registerOrgRoutes } from './routes/org'
+
+export interface AppDeps {
+  db: PgHandle
+  /** Off only for plain-HTTP localhost development. */
+  cookieSecure?: boolean
+  /** The origin this control plane is reached at; null derives it per request. */
+  publicOrigin?: string | null
+  logLevel?: string
+}
+
+export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
+  const app = Fastify({
+    logger: { level: deps.logLevel ?? 'info' },
+  })
+
+  // Catch-all so an unexpected throw never returns its own text. Fastify's
+  // default surfaces the message, which for a Postgres error is a SQL
+  // fragment, a constraint name, and sometimes the value that violated it. Log
+  // the real error; answer with a generic body. Deliberate 4xx -- validation,
+  // a handler's own `reply.code(4xx)` -- still carry their message, because
+  // those were written to be read by the caller.
+  app.setErrorHandler((error: FastifyError, request, reply) => {
+    const status = error.statusCode ?? 500
+    if (status >= 500) {
+      request.log.error(error)
+      return reply.code(500).send({ error: 'internal error' })
+    }
+    return reply.code(status).send({ error: error.message })
+  })
+
+  await app.register(fastifyCookie)
+
+  const cookieSecure = deps.cookieSecure ?? true
+  const publicOrigin = deps.publicOrigin ?? null
+
+  // Before the routes: `onRequest` hooks fire in registration order, so
+  // cookies are parsed by the time the session guard reads them.
+  registerGuards(app, { db: deps.db, expectedOrigin: publicOrigin })
+
+  registerAuthRoutes(app, { db: deps.db, cookieSecure })
+  registerInviteRoutes(app, { db: deps.db, cookieSecure })
+  registerMemberRoutes(app, { db: deps.db, publicOrigin })
+  registerOrgRoutes(app, { db: deps.db, cookieSecure })
+
+  app.get('/api/health', async () => ({ ok: true }))
+
+  const client = clientDir()
+  if (client) {
+    await app.register(fastifyStatic, { root: client, prefix: '/client/' })
+    // Every non-API path is the SPA shell: the router runs in the browser, so
+    // `/invite?token=...` and `/members` have to serve index.html rather than
+    // 404. Scoped to GET, and `/api/*` is already claimed by the routes above.
+    app.setNotFoundHandler((request, reply) => {
+      if (request.method === 'GET' && !request.url.startsWith('/api/')) {
+        return reply.sendFile('index.html', client)
+      }
+      return reply.code(404).send({ error: 'not found' })
+    })
+  } else {
+    app.log.warn('control-plane client bundle not found -- API only (run `pnpm build`)')
+  }
+
+  return app
+}
+
+/**
+ * Locate the built SPA. Resolved by walking up from this module so it works
+ * from `dist/` in the container and from `src/` under tsx in development,
+ * where the build still emits to `<pkg>/dist/client`.
+ */
+function clientDir(): string | null {
+  let dir = dirname(fileURLToPath(import.meta.url))
+  for (let i = 0; i < 6; i++) {
+    if (existsSync(join(dir, 'client', 'index.html'))) return join(dir, 'client')
+    if (existsSync(join(dir, 'dist', 'client', 'index.html'))) return join(dir, 'dist', 'client')
+    dir = dirname(dir)
+  }
+  return null
+}
