@@ -27,6 +27,22 @@ use tuneloop_core::writer::Writer;
 use tuneloop_core::{Config, Registry};
 
 const DEFAULT_CONFIG_PATH: &str = "router.config.yaml";
+/// The organization this gateway's traffic belongs to, until a gateway key can
+/// name one.
+///
+/// **Not a single-tenant mode and not a fallback.** Nothing reads it as a
+/// default: it is set here, once, and threaded by argument into every pin,
+/// cache and health key from there, which is what lets R3 replace this one
+/// binding with a per-key lookup and change nothing else. A self-hosted
+/// deployment is one organization, not an exemption from having one.
+///
+/// The literal is `self-hosted` because every pin and cache entry already on
+/// the cluster was keyed with that string. Changing the value would be a
+/// correct but gratuitous cold start: every live pin orphaned and every warm
+/// prefix re-read as cold, for a milestone whose whole claim is that it changes
+/// no behaviour. R4 replaces it with real org ids, and *that* cutover is worth
+/// paying for once.
+const BOOTSTRAP_TENANT: &str = "self-hosted";
 const DEFAULT_BIND: &str = "127.0.0.1:4318";
 const DEFAULT_SPOOL_DIR: &str = "spool";
 const DEFAULT_BLOB_DIR: &str = "blobs";
@@ -232,6 +248,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state = app::AppState {
+        tenant: BOOTSTRAP_TENANT.into(),
         registry: Arc::new(registry),
         routing,
         // The same table the capture task holds. R3 splits the two halves of

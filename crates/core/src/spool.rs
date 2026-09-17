@@ -257,6 +257,7 @@ mod tests {
             id: id.to_string(),
             received_at_ms: millis,
             key_prefix: "tl_sk_abcdef".into(),
+            org_id: Some("org_test".into()),
             predicted_complexity: None,
             failover_ms: None,
             failover_status: None,
@@ -471,6 +472,71 @@ mod tests {
             "the record after the unreadable one must still arrive"
         );
         assert_eq!(reader.skipped(), 1, "and the skip must be visible");
+    }
+
+    /// A frame written before the gateway knew about organizations must still
+    /// drain after the upgrade.
+    ///
+    /// The spool needs no format change for `org_id`: `MAGIC` is unchanged and
+    /// the metadata is the whole `CaptureRecord` as JSON, so an added field
+    /// costs a frame only if serde makes it. `#[serde(default)]` is what stops
+    /// the upgrade stranding whatever is already on disk — and
+    /// `skip_serializing_if` is the other half, keeping a frame this build
+    /// writes readable by the build before it, which is what makes a rollback
+    /// safe rather than a decision about the queue.
+    ///
+    /// `None` here is not "unknown tenant" — it is *captured before the gateway
+    /// had tenants*, which is exactly why `requests.org_id` is nullable.
+    #[test]
+    fn a_frame_written_before_org_id_still_drains() {
+        let dir = temp_dir("legacy-no-org");
+        let mut spool = Spool::open(&dir).unwrap();
+        spool
+            .append(&record("current", 1), b"req-a", b"resp-a")
+            .unwrap();
+        let path = spool.files().unwrap()[0].clone();
+
+        // The same record as the previous build would have written it: every
+        // field this one writes, minus the one it did not know about.
+        let mut meta = serde_json::to_value(record("legacy", 2)).unwrap();
+        assert!(
+            meta.as_object_mut().unwrap().remove("org_id").is_some(),
+            "the record must carry org_id, or this test is asserting nothing"
+        );
+        let meta = serde_json::to_vec(&meta).unwrap();
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(MAGIC);
+        frame.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&5u32.to_le_bytes());
+        frame.extend_from_slice(&6u32.to_le_bytes());
+        frame.extend_from_slice(&meta);
+        frame.extend_from_slice(b"req-b");
+        frame.extend_from_slice(b"resp-b");
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(&frame).unwrap();
+        }
+
+        let mut reader = SpoolReader::open(&path).unwrap();
+        let frames: Vec<_> = reader.by_ref().collect();
+        assert_eq!(reader.skipped(), 0, "the legacy frame must not be skipped");
+
+        let ids: Vec<&str> = frames.iter().map(|f| f.record.id.as_str()).collect();
+        assert_eq!(ids, vec!["current", "legacy"]);
+        assert_eq!(
+            frames[1].record.org_id, None,
+            "a frame from before org_id reads as no tenant, not as a made-up one"
+        );
+        assert_eq!(
+            frames[1].record.key_prefix, "tl_sk_abcdef",
+            "and the rest of the record survives the missing field"
+        );
+        assert_eq!(&frames[1].request_body[..], b"req-b");
     }
 
     #[test]

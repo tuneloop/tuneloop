@@ -71,6 +71,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "016_target_prefix_tokens",
         include_str!("../../../migrations/016_target_prefix_tokens.sql"),
     ),
+    // 017-019 are reserved for the organization tables themselves. This one is
+    // numbered past them because it is independent of all three -- `org_id` is
+    // a bare string with no foreign key -- and shipping it first lets the
+    // column start filling before anything reads it.
+    (
+        "020_requests_org",
+        include_str!("../../../migrations/020_requests_org.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -289,6 +297,8 @@ impl Store {
         all.push(&record.classifier_cost_usd);
         all.push(&failover);
         all.push(&failover_status);
+        // $67. Last, matching the column list -- see the comment on `INSERT`.
+        all.push(&record.org_id);
 
         let written =
             self.client
@@ -417,7 +427,15 @@ insert into requests (
     -- twice and one query covers both producers.
     task_type, predicted_complexity, classifier_status, classifier_error, classifier_model,
     classifier_input_tokens, classifier_output_tokens, classifier_cost_usd,
-    failover_ms, failover_status
+    failover_ms, failover_status,
+    -- Appended, not placed beside `key_prefix` where it belongs logically.
+    -- The parameter list below is a 34-element array followed by 32 `push`
+    -- calls, so a column inserted anywhere but the end renumbers every
+    -- placeholder after it by hand -- across a `values` list of 67 that are
+    -- matched to their columns by position alone and by nothing the compiler
+    -- can check. Append is the one edit that cannot silently shift a value
+    -- into the wrong column.
+    org_id
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -436,14 +454,15 @@ insert into requests (
     $52, $53, $54, $55, $56,
     $57, $58, $59, $60, $61,
     $62, $63, $64,
-    $65, $66
+    $65, $66,
+    $67
 )
 on conflict (id) do nothing
 ";
 
 #[cfg(test)]
 mod tests {
-    use super::MIGRATIONS;
+    use super::{INSERT, MIGRATIONS};
 
     /// A migration file that is not in `MIGRATIONS` never runs, and nothing
     /// says so: `router migrate` reads the versions it knows about, finds them
@@ -474,6 +493,69 @@ mod tests {
         assert_eq!(
             on_disk, registered,
             "every .sql file in migrations/ must be listed in MIGRATIONS, or it silently never runs"
+        );
+    }
+
+    /// `INSERT` matches values to columns by **position alone**, over 67 of
+    /// them, with nothing the compiler can check in between: `insert` builds a
+    /// 34-element array and then pushes 32 more, and the statement lists its
+    /// columns in a separate string entirely.
+    ///
+    /// The failure this guards is quiet. A column added in the middle shifts
+    /// every value after it one place, and Postgres raises nothing wherever the
+    /// two types agree — `route_model` landing in `route_reason` is two `text`
+    /// columns and a successful insert. It is the same shape as the 004 failure
+    /// the test above exists for: a writer and a schema that disagree with no
+    /// error to read.
+    ///
+    /// This checks the half that needs no database — the statement has to be
+    /// internally consistent before the bindings can be right. It is why
+    /// `org_id` is appended rather than placed beside `key_prefix`, where it
+    /// belongs logically.
+    #[test]
+    fn the_insert_binds_one_placeholder_per_column() {
+        /// Column and value lists are comma-separated across several lines and
+        /// carry `--` comments; neither is valid to parse with a plain split.
+        fn items(list: &str) -> Vec<String> {
+            list.lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with("--"))
+                .flat_map(|line| line.split(','))
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        }
+
+        let body = INSERT
+            .split_once("insert into requests (")
+            .expect("the statement names its columns")
+            .1;
+        let (columns, rest) = body
+            .split_once(") values (")
+            .expect("the statement names its values");
+        let values = rest.split_once(')').expect("the value list closes").0;
+
+        let columns = items(columns);
+        let values = items(values);
+
+        assert_eq!(
+            columns.len(),
+            values.len(),
+            "every column needs exactly one placeholder\ncolumns: {:?}\nvalues: {:?}",
+            columns.len(),
+            values.len()
+        );
+
+        // In order and with no gaps. `$1..=$n` ascending is what makes the
+        // positional pairing above mean what it looks like: out of order, the
+        // lists could be the same length and still bind every value wrongly.
+        let expected: Vec<String> = (1..=columns.len()).map(|n| format!("${n}")).collect();
+        assert_eq!(
+            values,
+            expected,
+            "placeholders must run $1..=${} in order, matching the column list",
+            columns.len()
         );
     }
 }

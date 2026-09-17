@@ -262,8 +262,10 @@ impl Warmth {
 /// Everything that must match for two requests to be looking at the same
 /// cache: `(tenant, provider, upstream model)`.
 ///
-/// **Tenant** is the account that owns the provider credentials — a constant
-/// for a self-hosted gateway, the team for a hosted one. It is the boundary
+/// **Tenant** is the organization that owns the provider credentials. Every
+/// deployment has them, self-hosted included: a self-hosted gateway is one
+/// organization that signed up on its own hardware, not a mode where the
+/// partition is switched off. It is the boundary
 /// where two separate arguments happen to coincide, which is what makes it
 /// defensible rather than a judgement call between them. It is a real
 /// *correctness* boundary, because providers isolate caches per workspace or
@@ -308,16 +310,6 @@ impl Warmth {
 pub struct CacheScope(u128);
 
 impl CacheScope {
-    /// The tenant a single-tenant deployment passes.
-    ///
-    /// A self-hosted gateway serves exactly one credential-owning account, so
-    /// every request shares one tenant and the partition does nothing — which
-    /// is correct, and is why this is a named constant rather than an empty
-    /// string that could be arrived at by accident. A multi-tenant deployment
-    /// must pass the account id instead; passing this there would merge every
-    /// customer into one cache.
-    pub const SELF_HOSTED: &'static str = "self-hosted";
-
     /// The scope as it appears in an out-of-process key.
     ///
     /// Lower-case hex of all 128 bits. A key has to be a string for Redis and
@@ -1152,9 +1144,14 @@ mod tests {
 
     const MINUTE: u64 = 60 * 1000;
 
-    /// The common case: one self-hosted gateway, one provider, one model.
+    /// The common case: one organization, one provider, one model.
+    ///
+    /// Spelled out rather than imported so a test that wants two tenants can
+    /// just pass another string.
+    const TENANT: &str = "org_test";
+
     fn scope(upstream_model: &str) -> CacheScope {
-        CacheScope::new(CacheScope::SELF_HOSTED, "anthropic", upstream_model)
+        CacheScope::new(TENANT, "anthropic", upstream_model)
     }
 
     fn anth(body: &str) -> Anchors {
@@ -1586,14 +1583,14 @@ mod tests {
         );
         let mut table = ShadowTable::new(64);
         table.observe(
-            CacheScope::new(CacheScope::SELF_HOSTED, "openai", "gpt-5.3"),
+            CacheScope::new(TENANT, "openai", "gpt-5.3"),
             &first,
             12_000,
             0,
         );
         assert_eq!(
             table.probe(
-                CacheScope::new(CacheScope::SELF_HOSTED, "openai", "gpt-5.3"),
+                CacheScope::new(TENANT, "openai", "gpt-5.3"),
                 &second,
                 MINUTE
             ),

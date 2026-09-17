@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn a_key_names_the_whole_scope_and_the_whole_digest() {
-        let scope = CacheScope::new(CacheScope::SELF_HOSTED, "bedrock", "claude-opus-5");
+        let scope = CacheScope::new("org_test", "bedrock", "claude-opus-5");
         let key = RedisTable::key(scope, 0x0123_4567_89ab_cdef);
         assert!(key.starts_with("cache:"));
         assert!(

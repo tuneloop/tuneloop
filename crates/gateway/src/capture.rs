@@ -22,7 +22,7 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
 use tokio::sync::mpsc::{Receiver, Sender};
-use tuneloop_core::cache::{CacheScope, PrefixTable};
+use tuneloop_core::cache::PrefixTable;
 use tuneloop_core::config::Wire;
 use tuneloop_core::health::{
     cooldown_ms, worth_avoiding, CredentialScope, Health, HealthKey, LocalHealth,
@@ -51,6 +51,15 @@ pub struct InFlight {
     pub id: String,
     pub received_at_ms: u64,
     pub key_prefix: String,
+    /// The organization this request authenticated as.
+    ///
+    /// Carried from the request path rather than looked up here, because here
+    /// is the wrong side of the queue: everything downstream of this struct —
+    /// the record, the health mark, the shadow's pin and cache scopes — runs
+    /// detached with no gateway key in hand. This is the one copy of the tenant
+    /// those all read, so they cannot disagree with the keys the request path
+    /// already built.
+    pub org_id: String,
     pub method: String,
     pub path: String,
     pub unmatched_route: bool,
@@ -243,7 +252,13 @@ impl InFlight {
         self.response_wire.unwrap_or(self.wire)
     }
 
-    pub fn begin(key_prefix: &str, method: &str, path: &str, headers: &http::HeaderMap) -> Self {
+    pub fn begin(
+        org_id: &str,
+        key_prefix: &str,
+        method: &str,
+        path: &str,
+        headers: &http::HeaderMap,
+    ) -> Self {
         let (harness, harness_version) = headers
             .get(http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
@@ -254,6 +269,7 @@ impl InFlight {
             id: new_id(),
             received_at_ms: now_ms(),
             key_prefix: key_prefix.to_string(),
+            org_id: org_id.to_string(),
             method: method.to_string(),
             path: path.to_string(),
             unmatched_route: false,
@@ -582,6 +598,10 @@ async fn run(
     while let Some(captured) = rx.recv().await {
         let mut record = build_record(&captured);
         mark_health(
+            // Off the record, not off a gateway key: this runs detached, after
+            // the response, and the key is long gone. One org's 429 must not
+            // park a model for another's traffic.
+            &captured.in_flight.org_id,
             record.route_model.as_deref(),
             captured.in_flight.health_scope(),
             record.status,
@@ -625,6 +645,7 @@ async fn run(
 /// the verbatim guarantee means there is no sibling to move it to, so marking
 /// would only make a *routed* request avoid a model on someone else's evidence.
 fn mark_health(
+    tenant: &str,
     route_model: Option<&str>,
     scope: CredentialScope<'_>,
     status: u16,
@@ -654,11 +675,7 @@ fn mark_health(
         "marking a tier option down; later requests on this credential will \
          route around it"
     );
-    health.mark_down(
-        &HealthKey::new(CacheScope::SELF_HOSTED, scope, model),
-        now,
-        cooldown_ms,
-    );
+    health.mark_down(&HealthKey::new(tenant, scope, model), now, cooldown_ms);
     true
 }
 
@@ -798,6 +815,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         id: in_flight.id.clone(),
         received_at_ms: in_flight.received_at_ms,
         key_prefix: in_flight.key_prefix.clone(),
+        org_id: Some(in_flight.org_id.clone()),
         inbound_protocol: in_flight.wire.to_string(),
         method: in_flight.method.clone(),
         path: in_flight.path.clone(),
@@ -1033,6 +1051,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         id: in_flight.id.clone(),
         received_at_ms: in_flight.received_at_ms,
         key_prefix: in_flight.key_prefix.clone(),
+        org_id: Some(in_flight.org_id.clone()),
         inbound_protocol: "anthropic".to_string(),
         method: in_flight.method.clone(),
         path: in_flight.path.clone(),
@@ -1108,14 +1127,26 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
 mod tests {
     use super::*;
 
-    /// The memo key these tests assert on. The tenant is the one a self-hosted
-    /// deployment has, which is what the gateway passes on both the decision
-    /// path and the mark — so a test that built a key any other way would be
-    /// asserting about a partition production never touches.
+    /// The memo key these tests assert on, built with the same tenant the
+    /// gateway passes on both the decision path and the mark — so a test that
+    /// built a key any other way would be asserting about a partition no
+    /// request ever lands in.
+    ///
+    /// Which tenant is not the point here; that these two paths agree on one
+    /// is. A test that wants to show they must *disagree* — one org's cooldown
+    /// not becoming another's — passes its own strings to `HealthKey::new`
+    /// rather than reaching for this.
     fn health_key(credential: CredentialScope<'_>, model: &str) -> HealthKey {
-        HealthKey::new(CacheScope::SELF_HOSTED, credential, model)
+        HealthKey::new(TENANT, credential, model)
     }
     use http::HeaderMap;
+
+    /// The organization these tests run as.
+    ///
+    /// A literal rather than an import: the point of the tenant parameter is
+    /// that a test wanting two organizations can just pass another string, and
+    /// a shared constant is how that stops being possible.
+    const TENANT: &str = "org_test";
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -1139,6 +1170,7 @@ mod tests {
     fn a_routed_failure_a_sibling_could_answer_marks_the_model_down() {
         let health = LocalHealth::new();
         assert!(mark_health(
+            TENANT,
             Some("claude-opus-5"),
             CredentialScope::Shared,
             429,
@@ -1160,6 +1192,7 @@ mod tests {
         let health = LocalHealth::new();
         for status in [200, 400, 403, 500] {
             assert!(!mark_health(
+                TENANT,
                 Some("claude-opus-5"),
                 CredentialScope::Shared,
                 status,
@@ -1182,6 +1215,7 @@ mod tests {
     fn a_named_request_failing_marks_nothing() {
         let health = LocalHealth::new();
         assert!(!mark_health(
+            TENANT,
             None,
             CredentialScope::Shared,
             429,
@@ -1200,6 +1234,7 @@ mod tests {
         let health = LocalHealth::new();
         let five_hours = now_ms() + 5 * 60 * 60 * 1_000;
         assert!(mark_health(
+            TENANT,
             Some("claude-opus-5"),
             CredentialScope::Shared,
             429,
@@ -1229,6 +1264,7 @@ mod tests {
         let health = LocalHealth::new();
         let five_hours = now_ms() + 5 * 60 * 60 * 1_000;
         assert!(mark_health(
+            TENANT,
             Some("claude-opus-5"),
             CredentialScope::Caller("tl_sk_alpha"),
             429,
@@ -1261,8 +1297,13 @@ mod tests {
     /// authenticated.
     #[test]
     fn the_scope_follows_the_credential_that_paid_not_the_key_that_authenticated() {
-        let mut in_flight =
-            InFlight::begin("tl_sk_alpha", "POST", "/v1/messages", &HeaderMap::new());
+        let mut in_flight = InFlight::begin(
+            TENANT,
+            "tl_sk_alpha",
+            "POST",
+            "/v1/messages",
+            &HeaderMap::new(),
+        );
 
         // The default, and every pre-dispatch refusal: the gateway's own.
         assert_eq!(in_flight.credential_mode, "provider");
@@ -1282,6 +1323,7 @@ mod tests {
     fn a_refusal_that_named_nothing_keeps_the_configured_cooldown() {
         let health = LocalHealth::new();
         assert!(mark_health(
+            TENANT,
             Some("claude-opus-5"),
             CredentialScope::Shared,
             503,
@@ -1478,6 +1520,7 @@ mod tests {
     #[test]
     fn reads_the_client_fingerprint_off_the_request() {
         let in_flight = InFlight::begin(
+            TENANT,
             "tl_sk_abcdef",
             "POST",
             "/v1/messages",
@@ -1512,6 +1555,7 @@ mod tests {
     #[test]
     fn codex_session_identity_is_read_from_its_own_header() {
         let in_flight = InFlight::begin(
+            TENANT,
             "tl_sk_abcdef",
             "POST",
             "/v1/responses",
@@ -1532,6 +1576,7 @@ mod tests {
     #[test]
     fn claude_codes_session_header_still_wins_where_both_appear() {
         let in_flight = InFlight::begin(
+            TENANT,
             "tl_sk_abcdef",
             "POST",
             "/v1/messages",
@@ -1545,7 +1590,13 @@ mod tests {
 
     #[test]
     fn a_request_without_the_session_headers_records_nulls_not_guesses() {
-        let in_flight = InFlight::begin("tl_sk_abcdef", "POST", "/v1/messages", &HeaderMap::new());
+        let in_flight = InFlight::begin(
+            TENANT,
+            "tl_sk_abcdef",
+            "POST",
+            "/v1/messages",
+            &HeaderMap::new(),
+        );
         assert_eq!(in_flight.lineage.session_id, None);
         assert_eq!(in_flight.lineage.agent_id, None);
         assert_eq!(in_flight.harness, None);
@@ -1553,8 +1604,13 @@ mod tests {
     }
 
     fn captured(stream: bool, response: &'static [u8]) -> Captured {
-        let mut in_flight =
-            InFlight::begin("tl_sk_abcdef", "POST", "/v1/messages", &HeaderMap::new());
+        let mut in_flight = InFlight::begin(
+            TENANT,
+            "tl_sk_abcdef",
+            "POST",
+            "/v1/messages",
+            &HeaderMap::new(),
+        );
         in_flight.stream = stream;
         in_flight.provider_id = "anthropic".into();
         in_flight.upstream_wire = "anthropic_messages".into();
@@ -1628,8 +1684,13 @@ mod tests {
     }
 
     fn openai_captured(wire: Wire, request: &'static [u8], response: &'static [u8]) -> Captured {
-        let mut in_flight =
-            InFlight::begin("tl_sk_abcdef", "POST", "/v1/responses", &HeaderMap::new());
+        let mut in_flight = InFlight::begin(
+            TENANT,
+            "tl_sk_abcdef",
+            "POST",
+            "/v1/responses",
+            &HeaderMap::new(),
+        );
         in_flight.stream = true;
         in_flight.wire = wire;
         in_flight.provider_id = "openai".into();

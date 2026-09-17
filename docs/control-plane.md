@@ -1,0 +1,576 @@
+# Control plane for tuneloop-router
+
+## Context
+
+The gateway today is a single-tenant appliance. Its entire configuration surface is one 533-line
+`router.config.yaml` (three keys: `providers:`, `routing:`, `classifier:`) read once at boot with no
+hot reload, plus `ROUTER_API_KEYS` as a comma-separated env var. Tenancy does not exist as data
+anywhere — no column, no request-context field. It exists only as the string constant
+`CacheScope::SELF_HOSTED` (`crates/core/src/cache.rs:319`), passed as the first argument to three key
+constructors at ten call sites.
+
+We want a TypeScript control plane (API + frontend) that makes the gateway multi-tenant, with all
+configuration in Postgres and no `config.yaml` or `ROUTER_API_KEYS`. Onboarding an organization — its
+providers, credentials, models, routing tiers and rules, gateway keys, and users — must be
+self-service through a web UI, not a redeploy.
+
+**Self-hosted is not a special case.** A self-hosted deployment creates an organization exactly like
+a hosted one does. There is no single-tenant mode, no "am I hosted?" flag, no dual-path branching,
+and no migration that seeds an org. `CacheScope::SELF_HOSTED` is deleted rather than kept as a
+fallback.
+
+Three properties of the existing code shape the work:
+
+- **The tenancy seam is already built.** `PinKey::new(tenant, ..)`, `HealthKey::new(tenant, ..)` and
+  `CacheScope` (over `(tenant, provider_id, upstream_model)`) all already take `tenant: &str` first.
+  `cache.rs` documents the intent: *"A multi-tenant deployment must pass the account id instead;
+  passing this there would merge every customer into one cache."* Health is already keyed
+  per-credential, so one org's rate limit cannot blind another.
+- **`Credential` does not change at all.** `config.rs:410-447` already holds plaintext material in
+  four variants behind a redacting `Debug`; decryption produces the same `String`s. So `Registry`,
+  `Resolved`, `credential_plan`, `outbound_for`, `relay` and `sign_bedrock` are untouched — the whole
+  ~550-line outbound/relay half of `app.rs` needs no change. This is the best news in the assessment.
+- **Config validation is non-trivial, lives in Rust, and is a pure function.** `Routing::check` /
+  `check_servable` / `check_models` / `resolve_credential` enforce ~15 invariants (a model may appear
+  in at most one tier; overlapping rules must be comparable; `effort:` on a tier option parses *only
+  to be refused*) and depend on nothing but the config document. The gateway currently refuses to
+  boot if any fail; multi-tenant, one org's bad config must not take the process down.
+
+## Decisions taken
+
+| Decision | Choice |
+|---|---|
+| How the gateway reads config | Versioned compiled snapshot in Postgres; gateway polls for version changes |
+| Where validation lives | Rust authoritative, exposed as a stateless endpoint; zod in the API for field-level UX |
+| Frontend | React + Vite + Tailwind + shadcn/ui, served as static assets by Fastify |
+| Tenant provider credentials | AES-256-GCM in Postgres, master key from env, shared with the gateway |
+| Bootstrap | First signup becomes owner of the first org; gateway boots with zero orgs and serves 401 |
+| Routing config scope | Platform-managed default template; an org that edits anything forks its own copy |
+| Request capture | Add `requests.org_id`, carried on `CaptureRecord` + spool frame; nothing pre-aggregated |
+| Self-hosted | Not a special case. Same code path, same orgs, same signup flow. |
+| Classify worker | One `Worker` per org, claims filtered by `org_id` |
+| Upgrade path | No seeded org. Existing `api_keys` rows are deleted; keys are re-minted after signup. |
+
+## Architecture
+
+Three layers, each with exactly one job.
+
+### 1. Normalized tables — the editing surface
+
+Control plane only. **The gateway never reads these.** This is where foreign keys, uniqueness
+constraints, and "rename this provider" belong.
+
+```
+organizations(id, name, slug, active_config_version, routing_source, created_at)
+    routing_source: 'template' | 'forked'
+users(id, org_id, email, password_hash, role, status, created_at, activated_at)
+    role: 'owner' | 'admin' | 'member'   status: 'pending' | 'active'
+auth_sessions(id, user_id, created_at, expires_at, last_seen_at)
+invites(id, org_id, email, token_hash, role, invited_by, created_at, expires_at, accepted_at)
+
+api_keys(id, org_id, name, prefix, hash, created_by, created_at, expires_at, revoked_at)
+
+org_providers(id, org_id, provider_key, wire, transport, base_url, region,
+              credential jsonb,            -- SealedCredential; see the crypto contract
+              allow_client_credential, strip_path_prefix, optional, billing, price_list, position)
+org_provider_models(id, provider_id, model_id, upstream_id, context_1m,
+                    supports_effort, supports_adaptive_thinking,
+                    supports_native_structured_output, supports_mid_conversation_system,
+                    reasoning_effort_levels, max_input_tokens, position)
+
+org_routing(org_id, model_id, default_tier, horizon_calls, output_tokens_per_call,
+            switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms)
+org_tiers(id, org_id, tier_id, position)
+org_tier_options(id, tier_id, model, position)
+org_routing_rules(id, org_id, tier_id, match_task_type[], match_harness_prompt[],
+                  match_complexity[], position)
+
+system_routing_template(...)   -- same shape as org_routing/tiers/rules, one platform-managed copy
+```
+
+Two deliberate choices:
+
+- **Capability columns are nullable booleans, not a JSONB blob.** This kills a real hazard:
+  `ModelSpec` is `#[serde(untagged)]` with `#[serde(flatten)] capabilities`, so a typo'd capability
+  field silently degrades the whole entry to a bare model name. There is a dedicated regression test
+  (`capability_flags_survive_the_untagged_flatten`, `crates/core/src/config.rs`). Typed columns
+  cannot express that bug.
+- **Absent means permissive**, matching the Rust polarity: `NULL` capability means "no known
+  restriction", `NULL max_input_tokens` means unbounded. The UI must make that explicit, because the
+  recorded failure mode is an *omitted* capability attracting traffic a model cannot serve.
+
+### 2. `org_config_versions` — published, immutable, validated
+
+```
+org_config_versions(org_id, version, compiled jsonb, published_by, published_at, label,
+                    PRIMARY KEY (org_id, version))
+```
+
+`organizations.active_config_version` is the pointer; **rollback is one UPDATE.** A composite FK
+`(id, active_config_version) -> org_config_versions(org_id, version)` prevents the pointer naming a
+version that was never published.
+
+The load-bearing property: `compiled` is the **existing `Config` struct as JSON** — same field names,
+same `Provider` / `ModelSpec` / `Routing` / `Classifier` shapes — with the five `*_env` fields
+replaced by one sealed credential. So on the Rust side this is a sibling of the existing loader, and
+`resolve`, `Registry::build`, `check_models`, `routing.check` and `check_servable` are untouched:
+
+```rust
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, ConfigError>                 // exists
+    pub fn from_json(v: &serde_json::Value) -> Result<Self, ConfigError>  // new
+}
+```
+
+That reuse is the entire reason to prefer a snapshot over having the gateway read normalized rows.
+
+### 3. The gateway holds compiled config in memory, per org
+
+```rust
+pub struct OrgRuntime { version: i64, registry: Registry, routing: Option<Routing>, classifier: Option<Classifier> }
+
+pub enum OrgState {
+    Live(Arc<OrgRuntime>),
+    Stale  { runtime: Arc<OrgRuntime>, wanted: i64, error: String, since_ms: u64 },
+    Broken { wanted: i64, error: String, since_ms: u64 },
+}
+
+pub struct Orgs(Arc<RwLock<HashMap<OrgId, OrgState>>>);   // new crates/gateway/src/orgs.rs
+```
+
+`Live` and `Stale` both serve traffic from the same `Arc`; only `Broken` refuses. Three states rather
+than "absent means degraded" because the never-loaded case — a brand-new org, or one whose first
+publish was malformed — must be explicitly refusable rather than an accidental map miss, and because
+`healthz` and the log need a reason string.
+
+### Why not read Postgres on the request path
+
+Staleness and dual representation genuinely go away. Rollback and replay do not (both need version
+history regardless). Three things get worse: Postgres becomes a hard dependency of the data plane;
+validation moves from publish-time to request-time, so a bad config surfaces deep inside `route_to`
+instead of as a red field in the UI; and document-level invariants like "a model appears in at most
+one tier" become violable by interleaved reads even when every row is individually valid.
+
+And in practice you would cache — nothing ships five joins before every forward, especially in a
+gateway that measures `dispatch_ms` as a headline metric and compiles globs to ranked regexes in
+`Registry::build`. Once you cache, staleness is back with no invalidation story. **The snapshot
+version is that invalidation token, made explicit.** In steady state the reconcile query fetches zero
+snapshots.
+
+## Validation
+
+The authority is a stateless endpoint on the gateway, because the checks depend on nothing but the
+document:
+
+```
+POST /internal/config/validate   { compiled: <candidate> }
+  -> { ok: true }
+  -> { ok: false, errors: [
+       { kind: "ModelInTwoTiers",     model: "claude-sonnet-5", tiers: ["t2","t3"] },
+       { kind: "AmbiguousRules",      first: 2, second: 4, overlap: "coding:plan/routine" },
+       { kind: "UnservableTierModel", model: "glm-5.3" },
+       { kind: "WrongCredentialKind", provider: "bedrock", found: "api_key", expected: "bedrock_bearer | aws" }
+     ]}
+```
+
+Publish flow:
+
+```
+POST /api/config/publish
+  1. zod parse the edit                     -> 400 with field paths
+  2. compile normalized rows -> Config JSON
+  3. POST to the Rust validator             -> 422 with structured errors
+  4. INSERT org_config_versions             (immutable)
+  5. UPDATE organizations.active_config_version
+  6. gateway picks it up within 30s
+```
+
+Because it is pure it can later be compiled to WASM and called in-process, removing the network hop
+without changing the contract. And it is the *same function* the gateway runs, so drift is
+structurally impossible rather than merely discouraged.
+
+`RoutingError` and `ConfigError` are currently `thiserror` enums formatted for a terminal; each
+variant needs a tagged JSON representation so the UI can attach an error to the right field. Also
+**serve `TaskType::ALL`, `Complexity::ALL` and `HarnessPrompt::ALL` from this endpoint** — they are
+closed Rust enums that rule validation is written against, so the UI must offer exactly what the
+validator accepts.
+
+## Crypto contract
+
+**This is the highest-risk detail in the project.** Node's `crypto` returns the GCM auth tag
+*separately*; RustCrypto's `aes-gcm` expects it *appended* to the ciphertext. A mismatch is a silent,
+total failure to decrypt every credential in every org. Pin it with a test vector produced by the
+TypeScript side and checked into the Rust tree (with a throwaway key committed beside it) **before
+the gateway reads its first snapshot.**
+
+```
+TUNELOOP_CONFIG_KEY : 64 hex chars (32 bytes, AES-256)
+nonce               : 24 hex chars (12 bytes), fresh per seal
+ciphertext          : hex of (ciphertext || 16-byte GCM tag)   -- Node must Buffer.concat explicitly
+aad                 : the org_id, so a snapshot cannot be replayed under another org
+key_version         : int, for rotation
+```
+
+AAD is the `org_id` alone and not `org_id || version`, because a credential is sealed when the
+provider is saved — before any version exists.
+
+The sealed credential is a **payload-carrying enum, not a flat `{kind, ciphertext}`**:
+
+```rust
+enum SealedCredential {
+    ApiKey(Sealed),
+    BedrockBearer(Sealed),
+    Aws { access_key: Sealed, secret_key: Sealed, session_token: Option<Sealed> },
+}
+```
+
+Three reasons: the two `WrongCredentialKind` guards (`config.rs:605-612`, `:641-661`) become `match`
+arms on `(transport, credential)` with compiler-enforced exhaustiveness rather than runtime `if`s;
+the AWS triple is structurally complete or absent, which deletes the `has_aws` half-set check at
+`config.rs:600`; and `found`/`expected` stay `&'static str`, so only the strings change — from
+env-var names to kind names. **The invariant survives with no loss of precision.**
+
+One behavioural change to state plainly: these guards used to be a boot-time `bail!` because an
+operator wrote the file. Now the control plane writes it, so a violated guard marks that one org
+`Broken` and keeps its previous snapshot. The control plane rejects it at publish; the gateway's
+check becomes a snapshot rejection.
+
+`aes-gcm` is a **new direct dependency of `crates/core`** — no AEAD exists there today (`sha2`,
+`hmac`, `base64`, `getrandom` only; `ring` is transitive via rustls and not a core dep).
+
+## Repository and stack
+
+New app inside this repo, single deployable, mirroring the sister project's shape:
+
+```
+control-plane/
+  apps/server/            Fastify 5 API + serves the built SPA from /client/
+  apps/server/src/web/    React + Vite + Tailwind + shadcn/ui
+  packages/store/         pg, migrations, policy
+  packages/config/        zod schemas + the normalized-rows -> Config JSON compiler
+```
+
+Borrowed from `~/projects/tuneloop-enterprise` nearly verbatim:
+
+| What | From |
+|---|---|
+| `AppDeps` + `buildApp(deps)` + `register*Routes(app, deps)`, global `setErrorHandler` masking 5xx | `apps/server/src/app.ts` |
+| `onRequest` guard keyed on `request.routeOptions.url` (matched pattern, not `request.url` — closes percent-encoding bypasses) | `apps/server/src/auth-hook.ts` |
+| One module owning cookie name + flags | `apps/server/src/routes/session-cookie.ts` |
+| argon2id `OPTS`, cached dummy-hash timing equalizer, one generic 401 for all login failures | `packages/store/src/auth.ts`, `routes/auth.ts` |
+| Session rows, throttled `last_seen_at`, `u.status = 'active'` join (suspension is instant) | `packages/store/src/auth-sessions.ts` |
+| Pure policy module + SQL mirrors; silent clamping instead of 403 | `packages/store/src/policy.ts`, `session-access-sql.ts` |
+| `requireX(..) -> boolean` gates, 403-before-404 ordering (anti-enumeration) | `apps/server/src/routes/team.ts` |
+| `claimPendingUser` under an advisory lock, first-user-becomes-admin | `packages/store/src/users.ts` |
+| Numbered `.sql` + `schema_migrations`, each file in its own transaction | `packages/store/src/migrate.ts` |
+| Per-test-file schema isolation against real Postgres; `app.inject()` route tests | `packages/store/src/test-db.ts`, `routes/auth.test.ts` |
+| `secretMatches` (hash both sides, then `timingSafeEqual`) and `bearer()` | `apps/server/src/routes/ingest.ts` |
+| Env-for-boot / DB-for-runtime config split | `apps/server/src/config.ts` |
+| One image, multiple entrypoints, one-shot `migrate` gating the rest | `deploy/` |
+| The `TBD.md` gap-ledger practice | `TBD.md` |
+
+Deliberately **not** borrowed:
+
+- **The vanilla TS SPA.** That repo's `PLAN.md` §10 records it as a V0 punt and its `TBD.md` flags
+  `state.me` captured once at boot as a bug class. A control plane is form-heavy — per-model
+  capability booleans, tier ordering, rule matchers — which is where a component library and
+  react-hook-form pay for themselves.
+- **`toPg(sql)`**, the `?` → `$1` rewriter. A SQLite carry-over; write `$1` directly.
+- **`TEXT` timestamps, `TEXT` JSON, `INTEGER` booleans** — also SQLite carry-overs, called out in
+  that repo's own `001_init.sql`. Use `TIMESTAMPTZ`, `JSONB`, `BOOLEAN`.
+- **`describe.skipIf(!hasTestDb)` with no CI.** That combination reports green while verifying none
+  of the authz surface. Provision Postgres in CI; make a missing test DB a hard failure.
+- **Duplicate migration numbers** (that repo has 013, 017, 018×3, 019, 022, 023 from parallel
+  branches). Enforce unique numbering.
+
+Built fresh: zod validation, a typed client generated from the zod schemas, invite tokens with an
+accept URL, per-org API keys, CSRF defence beyond `SameSite=Lax`, and the config compiler.
+
+## Policy model
+
+Simpler than the sister project's, because **org isolation is absolute** — no cross-org visibility at
+any role, no sharing, no access requests. Every scoped query carries `where org_id = $1`; the pure
+policy module only decides *within* an org.
+
+```ts
+export interface Viewer { userId: string; orgId: string; role: OrgRole }
+// 'owner'  — billing, delete org, transfer ownership
+// 'admin'  — providers, routing, keys, invites, members
+// 'member' — read config, read own usage; no secrets, no key minting
+```
+
+The `publicSettings()` habit from `admin.ts` is mandatory: a provider serializes as
+`{ credentialSet: true }`, never ciphertext and never plaintext. **No API path returns a credential.**
+
+---
+
+# Work
+
+Two tracks. The control plane can be built before the gateway changes; the join point is R4, which
+needs the control plane able to publish a snapshot the gateway accepts.
+
+## Control-plane track
+
+### C0 — Skeleton
+Scaffold `control-plane/`. Migrations for `organizations`, `users`, `auth_sessions`, `invites`.
+Signup (first-user-becomes-owner), login, logout, `/api/auth/me`, invite create + accept. React shell
+with auth gate, org settings, member list. Route tests via `app.inject()` against a real Postgres
+schema per test file.
+**Verify:** sign up, invite a second user, accept via the invite URL, log in as them, confirm they
+cannot reach another org's rows at any role.
+
+### C1 — Config editing surface + compiler
+Normalized provider/model/routing tables. zod schemas and `compile(orgId) -> Config JSON` in
+`packages/config`. Publish flow writing `org_config_versions` and moving the pointer. Seed
+`system_routing_template` from today's `router.config.yaml` routing block; `routing_source` flips to
+`'forked'` on first edit, with the UI stating that the org stops tracking platform updates. UI for
+providers, models (capability polarity made explicit), tiers, rules.
+**Verify:** compile the shipped `router.config.yaml` through the new pipeline and assert the snapshot
+matches what the Rust validator accepts; then assert each of the ~15 invariants is rejected with the
+right structured error.
+
+### C2 — Credential sealing
+AES-256-GCM per the crypto contract. **Emit the test vector the Rust tree will check in.**
+`credential_key_version` for rotation.
+**Verify:** assert no API response contains plaintext or ciphertext; assert a wrong-kind credential
+is refused at publish; assert a credential sealed for org A fails to open under org B's AAD.
+
+### C3 — Usage views
+Per-org usage from `requests` filtered on `org_id`. Fact tables only, nothing pre-aggregated.
+
+## Gateway track
+
+### R0 — Tenant plumbing with one hardcoded tenant *(reversible; no schema change, no behaviour change)*
+Delete `CacheScope::SELF_HOSTED` (`cache.rs:319`) and thread an explicit tenant through all ten
+production sites — `app.rs` 215, 960, 1342, 1460, 1491, 1523, 1626; `shadow.rs` 118, 164;
+**`capture.rs:658`** — from a single `AppState`-level constant. Add the tenant parameter to
+`read_pin` (`app.rs:1625`), `incumbent_of` (`:1449`), `RegistryModels::new` (`:1282`),
+`RoutingShadow::decide` (`shadow.rs:101`), `InFlight::begin` (`capture.rs:246`), `mark_health`
+(`capture.rs:627`). Add `org_id` to `CaptureRecord` (`record.rs:566`).
+
+**Fix the `/healthz` leak now, before more than one org exists.** `healthz` (`app.rs:105-137`) is
+unauthenticated and emits every entry from `LocalHealth::down` (`health.rs:281-304`), which returns
+all tenants' rows; `DownModel` (`health.rs:257-265`) carries no tenant. Give `DownModel` a tenant and
+stop enumerating — report `orgs_degraded` and a count instead. `app.rs:126-129` already withholds the
+caller prefix for exactly this reason, so this is a regression against a stated invariant.
+
+Also ship `020_requests_org.sql` here (it is independent of the org tables) plus the 67th bind param.
+**Append `org_id` at the end of the `INSERT`** — the 34-element array plus 32 pushes in
+`Store::insert` (`store.rs:176-302`) means anything else renumbers 66 placeholders by hand, which is
+the exact failure `store.rs:449-454` documents.
+
+The spool needs **no format change**: `spool.rs:72-99` serialises the whole `CaptureRecord` as JSON
+meta and `MAGIC` is unchanged, so an `Option<String>` with `#[serde(default, skip_serializing_if)]`
+rides along and old frames still deserialize.
+
+*Coverage: good.* `health_key` (`app.rs:2562`), the shadow tests (`shadow.rs:750-815`), capture tests
+(`capture.rs:1116`) and cache tests (`cache.rs:1157, 1589`) all exercise key shapes; they change
+value, not structure.
+
+### R1 — Sealed credentials in `Config`, still loaded from YAML *(reversible)*
+Add `aes-gcm` to `crates/core`. Add `SealedCredential`; swap `Config::resolve`'s closure domain from
+env-var name to sealed blob (`config.rs:497-500` — the `&dyn Fn` injection point already exists and is
+what ~20 tests use, so keep it); replace `missing_credential_env` (`config.rs:461-465`,
+`registry.rs:61`) with `credential_absent: bool`; fix its two readers (`app.rs:1410` becomes the bool
+directly; the 403 at `app.rs:1692-1699` must name a control-plane action instead of a variable, which
+needs the config `version` — hence `credential_plan` gains a parameter). Replace
+`ConfigError::MissingEnv` (`config.rs:46`; both producers at `:595` and `:675` disappear) with
+`SealedCredential { provider, reason }` and rewrite its three tests (`config.rs:1198, 1431, 1540`).
+
+**Keep the five `*_env` fields as `#[serde(default)]` through R4.** This is a config-format shim, not
+a tenancy mode — it costs a dual path inside `resolve_credential` only, never in the request path or
+`AppState` — and it is what makes R1–R4 individually revertible. Delete in R5.
+
+Note `credential_absent` **generalizes**: today only http + `api_key_env` + `optional` can produce it
+(`config.rs:517-520`), so a bedrock provider can never be "optional but unavailable". With one sealed
+field all three kinds can, so `ModelFacts.unavailable` can be true for bedrock for the first time and
+routing's decline path will see cases it never has. Worth one test.
+
+*Coverage: excellent* — `config.rs:1108-1622` is the best-covered code in the repo. Be aggressive.
+
+### R2 — Schema and store API *(reversible)*
+`017_organizations.sql`, `018_org_config_versions.sql` (with the composite FK, which must land here
+because the reference is circular), `019_api_keys_org.sql`.
+
+**019 is the breaking one.** No org is seeded, so existing rows cannot be backfilled:
+`delete from api_keys where org_id is null` then `alter column org_id set not null`. Only hashes were
+ever stored, so nothing recoverable is lost, but `router keys list` loses the name↔prefix mapping for
+historical keys (traffic history survives in `requests.key_prefix`). **This requires a coordinated
+cutover** — every Claude Code / OpenCode config pointed at the cluster must be updated at once.
+
+Add `Store::active_keys()`, `Store::org_pointers()`, `Store::snapshots(pairs)`. Extend `KeyRecord`
+(`keys.rs:20-28`), `create_key` (`store.rs:319-328`) and `router keys create` (`cli/src/main.rs:80`)
+with `--org`. Convert `KeySet` from `HashSet<String>` to hash→`KeyIdentity { org_id, key_id, prefix,
+expires_at }`; `accepts(&str) -> bool` becomes `identify(&str) -> Option<KeyIdentity>`;
+`from_raw_keys` is deleted.
+
+One security decision to make explicit rather than by accident: `accepts` folds `ConstantTimeEq` over
+every hash (`auth.rs:71-83`); `HashMap::get` does not. A map lookup on a SHA-256 hex string leaks
+timing about the *hash*, which is already derived from the secret and is not itself a credential — so
+`HashMap::get(&hash_hex(presented))` is defensible, but it needs a comment saying so.
+
+*Coverage:* `auth.rs:189-314` converts directly. **Store-level coverage is zero** — `store.rs` has one
+test and it reads the filesystem, not the database. 019's delete is untested by construction; verify
+by hand against a copy of the real database.
+
+### R3 — `OrgRuntime` and per-org `AppState`, still populated from YAML *(reversible; de-risks R4)*
+Add `crates/gateway/src/orgs.rs`. Add `impl FromRef<AppState> for Orgs` beside `app.rs:77-81`. Extend
+the `ApiKey` extractor (`auth.rs:151-179`) with an `Orgs: FromRef<S>` bound so it resolves key →
+`KeyIdentity` → `Arc<OrgRuntime>`; `ApiKey` gains `org_id` and `org`.
+
+**The extractor is the choke point and every route handler's signature is unchanged**, because five
+of seven already take an `ApiKey` (`messages`, `count_tokens`, `responses`, `chat_completions`,
+`proxy`); `models` (`app.rs:145`) and `route` (`:196`) only need the underscore dropped from `_key`.
+Drop `registry`/`routing`/`classifier` from `AppState` (`app.rs:41-75`), add `orgs`, and rewrite the
+22 read sites as `key.org.*`. Collapse `route_auto`'s 13-parameter signature (`app.rs:1058-1074`) —
+`routing`, `registry`, `classifier` become one `org: &OrgRuntime`, which also supplies the tenant its
+downstream pin and cache scopes need. That is the largest single churn.
+
+Two leaks the extractor cannot reach: the **writer** (`shadow.rs`, `capture.rs:627-663`) runs detached
+after the response with no `ApiKey`, so it reads `org_id` off the record; and **`healthz`** is
+unauthenticated by design.
+
+Hand-write `Debug` for `ApiKey` to print `{prefix, org_id, version}` — it derives `Debug` today
+(`auth.rs:99`), and adding `Arc<OrgRuntime>` would make a future `?key` in a `tracing` call dump the
+entire registry.
+
+Boot still loads YAML, into a **one-entry map**. The multi-org data path is fully live with one org in
+it.
+
+*Coverage: strong* for the request path — the `app.rs` test module (2554-4131, ~1600 lines) funnels
+through three `AppState` literals (`:2671`, `:3292`, `:3796`). **Add a two-org test asserting pin,
+health and cache isolation.** Nothing today can catch a cross-org key mix-up, and that is the failure
+mode with the worst consequences.
+
+### R4 — Load snapshots from Postgres, with reconcile and degradation *(reversible; YAML still present)*
+Replace `refresh_keys` (`main.rs:365-372`) with `reconcile(&Store, &Orgs, &KeySet, &ConfigKey)` on the
+existing 30s loop (`main.rs:197-202`). Three queries, in order:
+
+1. `select id, active_config_version from organizations`
+2. snapshots **only** for orgs whose `(org_id, version)` differs from the in-memory
+   `OrgRuntime.version` — in steady state this fetches zero rows
+3. `select hash, org_id, id, prefix, expires_at from api_keys where revoked_at is null
+   and (expires_at is null or expires_at > now() - interval '1 day')` — `expires_at` is checked
+   **in-process at request time** so expiry is exact, and the interval bound stops the payload growing
+   monotonically with long-dead keys
+
+Failure handling: queries 1 or 3 fail → keep everything (today's behaviour, for today's reason — a DB
+blip must not lock every developer out mid-session). Query 2 fails wholesale → keep every `Arc`. One
+snapshot fails → that org goes `Stale` if it has a previous `Arc`, `Broken` if not.
+
+Responses: unknown key → **401** (existing text); expired key → **401**, distinct message; `Live` or
+`Stale` → served, with `Stale` warned once per reconcile not per request; `Broken` or missing org →
+**503** naming the org's config as unpublished. Add a `service_unavailable` helper beside
+`unauthorized` (`auth.rs:180-186`); the `api_error` envelope already exists.
+
+The fail-open-on-refresh / fail-closed-on-request asymmetry survives, with one new case: config can be
+entirely absent, which keys never could be.
+
+Make `DATABASE_URL` and `TUNELOOP_CONFIG_KEY` required; collapse the `match` at `main.rs:175-225`;
+**delete the `bail!` at `main.rs:227-232`** — with an empty `KeySet`, `identify` returns `None` and the
+extractor's existing 401 is exactly the required zero-org behaviour, so decision 8 needs a deletion
+and no new code.
+
+Cut the writer to a **per-record cooldown**, removing the boot-time global at `main.rs:158-162` and its
+path through `capture.rs:532, 567, 627, 658`. Snapshot the configured value onto the record at request
+time so a frame drained from the spool after a config edit still uses the value in force when the
+request ran.
+
+**Spool-only mode is now incoherent** and `DATABASE_URL` becomes required: config lives in the DB, keys
+live in the DB, and `org_id` has no source without the key→org map. Keep the distinction explicit —
+**the spool does not go away.** It remains the durable buffer in front of the writer, and a Postgres
+outage *while running* still degrades to spooling. Only the database-less *start* goes away. That
+creates one regression: a Postgres outage at boot is now fatal where today it degrades. Caching the
+last good reconcile on disk beside the spool would restore it; out of scope.
+
+*Coverage: none* — for reconcile, for degradation, or for decryption against a foreign implementation.
+Spend the new test budget here: a faked store trait for the partial-failure matrix, and **the
+TypeScript-produced `Sealed` test vector checked in**.
+
+### R5 — Remove YAML and `ROUTER_API_KEYS`. **Irreversible.**
+Delete `router.config.yaml`; `Config::load` from the production path (keep `from_yaml` as
+`#[cfg(test)]`, since ~20 credential tests need it); `DEFAULT_CONFIG_PATH` (`main.rs:29`);
+`ROUTER_CONFIG` (`main.rs:47`, `cli/src/main.rs:117`); `ROUTER_API_KEYS` (`main.rs:141`, `:183`); the
+five `*_env` fields (`config.rs:287-302`); the `router-config` ConfigMap
+(`deploy/k8s/gateway.yaml:9`); and the now-unused provider secrets (`gateway.yaml:578-589`, the
+classify Deployment at `:718-719`, `secrets.example.yaml:10`).
+
+Delete the three ConfigMap drift tests (`config.rs:788`, `:818`, `:956` — there is a third,
+`the_cluster_configmap_names_the_same_classifier_model`, beyond the two expected). The two test
+helpers `cluster_config()` (`config.rs:741-762`) and `shipped()` (`:1019-1025`) take **~9 more tests**
+with them; convert those to an inline fixture snapshot so they keep asserting what they assert — that
+the shipped ladder is servable — without a repo file.
+
+**Rewrite the 10 `scripts/*-check.py` harnesses** to publish a snapshot and mint a key instead of
+writing YAML and exporting a variable: `statusline-check.py:311`, `compat.py:372`,
+`latency-check.py:284`, `routing-check.py:495`, `codex-check.py:138`,
+`codex-anthropic-check.py:161`, `bedrock-check.py:132`, `bedrock-count-tokens-check.py:92`,
+`claude-openai-check.py:161`, `shadow-check.py:231`. **This is the largest chunk of R5, the easiest to
+underestimate, and the only end-to-end coverage that exists.**
+
+Docs to update: `docs/context-windows.md:16,242`; `docs/auto-routing.md:660`;
+`docs/tier-fallback.md:16,293,334,364,378`; in-code at `health.rs:47`, `routing.rs:2420`,
+`capability.rs:606,724`.
+
+**Preconditions, all five:**
+1. R4 deployed and reconciling in staging against a real published snapshot
+2. every production org has an `active_config_version` the gateway has loaded at least once —
+   verified via the degraded counter, not the table
+3. `TUNELOOP_CONFIG_KEY` present in every environment, including CI and the classify Deployment
+4. R6 implemented, because R5 deletes the file the classify worker reads
+5. the key cutover from R2 communicated and scheduled
+
+Keep the ConfigMap in the cluster, unreferenced, for one release — rollback after R5 needs the previous
+image *plus* the ConfigMap and secret.
+
+### R6 — Classify worker and example
+One `Worker` per org: read `organizations` + snapshots, filter claims by `org_id`. Both the claim
+predicate (`store.rs:412-417`) and `requeue_running()` need `org_id` filters, and the poll loop
+becomes N loops. `routing-replay.rs` needs only a tenant literal at `193` and `321` (it does **not**
+load YAML — it imports only `config::Wire`), but it is an `example`, so it must still compile under
+`cargo test`.
+
+---
+
+## Verification
+
+- `cargo test` and `cargo fmt` across the whole tree. **Build release binaries before running
+  `scripts/*-check.py`** — `cargo test` does not refresh what those scripts exec, and stale binaries
+  look like real regressions. Run the whole suite and check exit codes; nothing runs them
+  automatically.
+- `pnpm typecheck && pnpm test` in `control-plane/`, with Postgres provisioned so no authz suite
+  silently skips.
+- **Cross-implementation crypto:** the checked-in TypeScript-produced test vector must decrypt in
+  Rust, in CI, on every commit after R1.
+- **Two-org isolation:** two orgs with the same model and different credentials must not share a cache
+  scope, a pin, or a health cooldown. Assert distinct keys, and that rate-limiting one leaves the other
+  serving.
+- **`/healthz` discloses nothing per-org** — assert the response contains no model id after R0.
+- End-to-end on the cluster: sign up, add a provider with a real credential, publish, watch the gateway
+  pick up the version, send a Claude Code session through a minted key, confirm captured rows carry the
+  right `org_id`. Query Postgres directly with `--profile AdministratorAccess-762233744949`; never
+  `kubectl exec` the CLI into the gateway pod — it shares the gateway's 512Mi cgroup and OOM-kills it.
+- **Rollback drill:** publish a valid-but-wrong config, confirm traffic changes, flip
+  `active_config_version` back, confirm recovery within one refresh interval. Then publish a snapshot
+  the gateway cannot load and confirm the org goes `Stale` while still serving.
+- Migrations run themselves as an init container on the gateway Deployment; never sequence
+  `router migrate` by hand.
+
+## Track in `TBD.md` from day one
+
+- CSRF rests on `SameSite=Lax` alone in the borrowed pattern — add a token or Origin check.
+- Key **expiry** is exact (checked in-process) but **revocation** still has up to 30s of lag, inherited
+  and documented. Decide whether that asymmetry is acceptable.
+- A Postgres outage at boot is fatal after R4, where today it degrades to spool-only.
+- `TaskType` (10), `Complexity` (4), `HarnessPrompt` (7) are closed Rust enums. Adding one is a Rust
+  change; the UI can only offer what the validator accepts. Serving them from the validator endpoint
+  prevents drift but does not remove the constraint.
+- The price table (`crates/core/data/models.json`, `PRICE_TABLE_VERSION`) stays compiled in, and a
+  missing model silently prices as free. A plausible later control-plane surface.
+- Pin TTL (`MIN_PIN_TTL_MS`), health cooldown bounds, timeouts and pool sizes stay compiled-in
+  constants in `crates/core/src/constants.rs`.
+- `019`'s `delete from api_keys` is verified by hand, not by test — store-level query coverage is zero
+  across the repo.
+- Whether any `scripts/*.py` harness depends on `router.config.yaml`'s *contents* (not just writing it)
+  was not verified; if one asserts a specific tier ladder, R5's rewrite is larger than "publish a
+  snapshot instead".

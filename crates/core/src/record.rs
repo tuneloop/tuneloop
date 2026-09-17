@@ -567,6 +567,21 @@ pub struct CaptureRecord {
     pub id: String,
     pub received_at_ms: u64,
     pub key_prefix: String,
+    /// The organization this request was authenticated as.
+    ///
+    /// The writer runs detached, long after the response, with no gateway key
+    /// in hand — so the tenant every pin, cache scope and health key was built
+    /// from has to travel on the record itself rather than be looked up again.
+    /// It is the same string those keys were built from, not a second opinion
+    /// about it.
+    ///
+    /// `Option` for the spool, not because a live request may lack one. A
+    /// frame written before this field existed deserializes with `None`, which
+    /// is what lets the writer drain a spool across the upgrade; `None` means
+    /// *captured before the gateway knew about orgs*, and it is why the column
+    /// is nullable and no backfill is possible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
 
     pub inbound_protocol: String,
     pub method: String,

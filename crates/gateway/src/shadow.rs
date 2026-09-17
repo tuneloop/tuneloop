@@ -112,10 +112,10 @@ impl RoutingShadow {
         );
         let anchors = cache::anchors_of(&body, in_flight.wire);
         let scope = CacheScope::new(
-            // Self-hosted: one credential-owning account, so the partition
-            // does nothing here and is correct. A hosted deployment passes the
-            // account instead — see `CacheScope`.
-            CacheScope::SELF_HOSTED,
+            // Read off the record rather than resolved here. This runs detached
+            // after the response with no gateway key, and it must land in the
+            // same scope the request path probed — see `InFlight::org_id`.
+            &in_flight.org_id,
             &in_flight.provider_id,
             &in_flight.model_upstream,
         );
@@ -161,7 +161,7 @@ impl RoutingShadow {
         // in hand. Reading before writing matters for the same reason it does
         // above -- a read after the write would find this request's own
         // decision and report a 100% hit rate that means nothing.
-        let key = PinKey::new(CacheScope::SELF_HOSTED, &in_flight.lineage);
+        let key = PinKey::new(&in_flight.org_id, &in_flight.lineage);
         let existing = match self.pins.read(&key, in_flight.received_at_ms).await {
             Ok(pin) => Some(pin),
             Err(error) => {
@@ -420,6 +420,13 @@ mod tests {
     use tuneloop_core::record::UsageSource;
     use tuneloop_core::routing::Probe;
 
+    /// The organization these tests run as.
+    ///
+    /// A literal rather than an import: the point of the tenant parameter is
+    /// that a test wanting two organizations can just pass another string, and
+    /// a shared constant is how that stops being possible.
+    const TENANT: &str = "org_test";
+
     /// A shadow over tables of its own, so no test can see another's entries.
     fn shadow() -> RoutingShadow {
         shadow_over(Arc::new(LocalPins::new()))
@@ -436,7 +443,7 @@ mod tests {
     }
 
     fn in_flight_from(body: &str, headers: &http::HeaderMap) -> InFlight {
-        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", headers);
+        let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", headers);
         flight.wire = Wire::AnthropicMessages;
         flight.provider_id = "anthropic".to_string();
         flight.model_upstream = "claude-opus-5".to_string();
@@ -747,7 +754,7 @@ mod tests {
         let pins = Arc::new(LocalPins::new());
         let session = headers(&[("x-claude-code-session-id", "sess-a")]);
         let opening = in_flight_from(&ask("plan the migration"), &session);
-        let key = PinKey::new(CacheScope::SELF_HOSTED, &opening.lineage);
+        let key = PinKey::new(TENANT, &opening.lineage);
         let at = opening.received_at_ms;
 
         shadow_over(pins.clone())
@@ -774,7 +781,7 @@ mod tests {
         let session = headers(&[("x-claude-code-session-id", "sess-a")]);
 
         let opening = in_flight_from(&ask("plan the migration"), &session);
-        let key = PinKey::new(CacheScope::SELF_HOSTED, &opening.lineage);
+        let key = PinKey::new(TENANT, &opening.lineage);
         let start = opening.received_at_ms;
         shadow
             .decide(&exchange(opening, 200, 500), &reported(1_200, 0, 41_928))
@@ -812,7 +819,7 @@ mod tests {
         let session = headers(&[("x-claude-code-session-id", "sess-a")]);
 
         let opening = in_flight_from(&ask("plan the migration"), &session);
-        let key = PinKey::new(CacheScope::SELF_HOSTED, &opening.lineage);
+        let key = PinKey::new(TENANT, &opening.lineage);
         let start = opening.received_at_ms;
         shadow
             .decide(&exchange(opening, 200, 500), &reported(0, 180_000, 20_000))
@@ -1350,7 +1357,7 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-codex-turn-metadata", metadata.parse().unwrap());
 
-        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/responses", &headers);
+        let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/responses", &headers);
         flight.wire = Wire::OpenaiResponses;
         flight.provider_id = "openai".to_string();
         flight.model_upstream = "gpt-5.3".to_string();

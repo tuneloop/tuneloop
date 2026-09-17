@@ -39,6 +39,20 @@ use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
 pub struct AppState {
+    /// The organization every request on this gateway is attributed to.
+    ///
+    /// One value for the whole process, which is what makes this milestone
+    /// reversible: the tenant is now threaded explicitly through every pin,
+    /// cache and health key instead of being a constant those keys reached for
+    /// themselves, but it still has a single source. R3 moves that source to
+    /// the gateway key, so this field becomes `key.org_id` and the map behind
+    /// it gains more than one entry.
+    ///
+    /// It is deliberately **not** a default anything reaches for. There is no
+    /// single-tenant mode to fall back to — a self-hosted deployment is one
+    /// organization like any other — so every construction site takes this by
+    /// argument and none of them can arrive at a tenant by accident.
+    pub tenant: Arc<str>,
     pub registry: Arc<Registry>,
     /// The tier list, when this gateway routes. `None` is a gateway with no
     /// `routing:` section, where every request is served the model it names and
@@ -104,34 +118,34 @@ pub fn router(state: AppState) -> Router {
 /// will see it rather than left in a log line someone has to go looking for.
 async fn healthz(State(state): State<AppState>) -> Response {
     let dropped = state.capture.as_ref().map(|c| c.dropped()).unwrap_or(0);
-    // Which tier options are currently being routed around, and until when.
+    // How much is currently being routed around -- counted, never enumerated.
     //
     // Not part of `status`: an option in cooldown is this gateway working, not
     // failing. But it is the first thing to look at when traffic has moved off
     // the model someone expected, and since a cooldown can now be hours long --
     // a subscription window states its own reset -- "wait a minute and try
     // again" stopped being a reliable way to find out.
-    let down: Vec<_> = state
-        .health
-        .down(now_ms())
-        .into_iter()
-        .map(|down| {
-            serde_json::json!({
-                "model": down.model,
-                "until_ms": down.until_ms,
-                // Whether this moves everyone's traffic or one caller's. The
-                // caller is deliberately not named: this endpoint takes no
-                // gateway key, and which developer is out of quota is not a
-                // fact to hand to whoever can reach the port.
-                "shared": down.shared,
-            })
-        })
-        .collect();
+    //
+    // **This used to list the models, and that was a leak waiting for a second
+    // organization.** The memo holds every tenant's cooldowns, so the list named
+    // which orgs were in trouble and on which models, to anyone who could reach
+    // the port -- no gateway key required. The endpoint already withholds the
+    // caller prefix for exactly this reason, so enumerating here contradicted an
+    // invariant this handler had already stated about itself.
+    //
+    // Counts keep what an operator actually comes here for -- is anything being
+    // routed around, and is it one tenant or the whole gateway -- and a count
+    // cannot name a model, a tenant or a caller. Which models are down is a
+    // question only a caller authenticated as that tenant may ask, and there is
+    // no endpoint that answers it today.
+    let down = state.health.down(now_ms());
+    let orgs_degraded: HashSet<&str> = down.iter().map(|d| d.tenant.as_str()).collect();
     axum::Json(serde_json::json!({
         "status": if dropped == 0 { "ok" } else { "degraded" },
         "capture": if state.capture.is_some() { "on" } else { "off" },
         "traces_dropped": dropped,
-        "models_down": down,
+        "models_down": down.len(),
+        "orgs_degraded": orgs_degraded.len(),
     }))
     .into_response()
 }
@@ -212,7 +226,7 @@ async fn route(
         session_id: Some(params.session_id),
         agent_id: None,
     };
-    let key = PinKey::new(CacheScope::SELF_HOSTED, &lineage);
+    let key = PinKey::new(&state.tenant, &lineage);
 
     let pin = match state.pins.read(&key, now_ms()).await {
         Ok(Some(pin)) => pin,
@@ -340,7 +354,13 @@ async fn count_tokens(
     //
     // Which is why this is not a parse the endpoint can skip its way around: it
     // needs no turn read, but it does need the pin.
-    let mut in_flight = InFlight::begin(&key.prefix, Method::POST.as_str(), uri.path(), &headers);
+    let mut in_flight = InFlight::begin(
+        &state.tenant,
+        &key.prefix,
+        Method::POST.as_str(),
+        uri.path(),
+        &headers,
+    );
     in_flight.wire = Wire::AnthropicMessages;
     in_flight.model_requested = Some(model.clone());
 
@@ -349,6 +369,7 @@ async fn count_tokens(
             let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
             let models = RegistryModels::new(
                 &state.registry,
+                &state.tenant,
                 Wire::AnthropicMessages,
                 state.health.as_ref(),
                 caller_of(&key, &headers),
@@ -757,7 +778,13 @@ async fn proxy(
         Wire::AnthropicMessages => Wire::AnthropicMessages,
         Wire::OpenaiResponses | Wire::OpenaiChatCompletions => Wire::OpenaiResponses,
     };
-    let mut in_flight = InFlight::begin(&key.prefix, method.as_str(), uri.path(), &headers);
+    let mut in_flight = InFlight::begin(
+        &state.tenant,
+        &key.prefix,
+        method.as_str(),
+        uri.path(),
+        &headers,
+    );
     in_flight.wire = wire;
 
     // Who the health memo's answers are about, for every decision below. Read
@@ -845,8 +872,13 @@ async fn proxy(
                 // underneath it, so there is nothing here a label would change.
                 // `Incumbent::None` is the literal truth -- the thing it was
                 // running on is exactly what stopped resolving.
-                let models =
-                    RegistryModels::new(&state.registry, protocol, state.health.as_ref(), caller);
+                let models = RegistryModels::new(
+                    &state.registry,
+                    &state.tenant,
+                    protocol,
+                    state.health.as_ref(),
+                    caller,
+                );
                 *held = Route {
                     reason: RouteReason::TargetUnresolvable,
                     ..routing.resolve(
@@ -957,7 +989,7 @@ async fn proxy(
     // five-hour window.
     let scope = refused.captured.in_flight.health_scope();
     state.health.mark_down(
-        &HealthKey::new(CacheScope::SELF_HOSTED, scope, &refused_model),
+        &HealthKey::new(&state.tenant, scope, &refused_model),
         now,
         cooldown,
     );
@@ -969,7 +1001,13 @@ async fn proxy(
         "a tier option refused; looking for a sibling in its own tier"
     );
 
-    let models = RegistryModels::new(&state.registry, protocol, state.health.as_ref(), caller);
+    let models = RegistryModels::new(
+        &state.registry,
+        &state.tenant,
+        protocol,
+        state.health.as_ref(),
+        caller,
+    );
     let next = routing.divert(route, &models, &demands);
     if next.model == refused_model {
         // A one-option tier, or one whose every other option the memo also has
@@ -1073,6 +1111,18 @@ async fn route_auto(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> (Route, Demands) {
+    // Whose decision this is. Cloned out of `in_flight` once rather than
+    // borrowed from it, because `read_pin` below takes it mutably and a live
+    // borrow of one field would block that for the whole function. One small
+    // allocation on a path that already parses the request body.
+    //
+    // Read off the in-flight record rather than taken as a parameter so there
+    // is exactly one answer to "which tenant is this request": the same string
+    // the capture record carries into the writer, so the pin the request path
+    // reads and the pin the writer stamps cannot land in different scopes.
+    let tenant = in_flight.org_id.clone();
+    let tenant = tenant.as_str();
+
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     // Parsed once, and read three times: turn detection needs it, the
     // classifier's extractor needs it, and so do the anchors the probe walks.
@@ -1109,7 +1159,7 @@ async fn route_auto(
 
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
-    let models = RegistryModels::new(registry, protocol, health, caller);
+    let models = RegistryModels::new(registry, tenant, protocol, health, caller);
 
     if turn.inherits() {
         let (pin, sized) = read_pin(pins, in_flight).await;
@@ -1149,6 +1199,7 @@ async fn route_auto(
             pins,
             prefixes,
             registry,
+            tenant,
             protocol,
             &lineage,
             now_ms,
@@ -1281,6 +1332,11 @@ fn reshape(registry: &Registry, gateway_model: &str, body: Bytes) -> Bytes {
 /// anything, which is the exact failure this whole change exists to remove.
 struct RegistryModels<'a> {
     registry: &'a Registry,
+    /// Whose memo to ask. The health memo holds every organization's cooldowns,
+    /// so without this a candidate would read as down because a *different*
+    /// org's credential is rate-limited — moving traffic on someone else's
+    /// evidence, which is the one thing `HealthKey`'s tenant exists to stop.
+    tenant: &'a str,
     protocol: Wire,
     /// The memo, and the instant to read it as of.
     ///
@@ -1312,12 +1368,14 @@ struct RegistryModels<'a> {
 impl<'a> RegistryModels<'a> {
     fn new(
         registry: &'a Registry,
+        tenant: &'a str,
         protocol: Wire,
         health: &'a dyn Health,
         caller: Option<&'a str>,
     ) -> Self {
         Self {
             registry,
+            tenant,
             protocol,
             health,
             now_ms: crate::capture::now_ms(),
@@ -1339,7 +1397,7 @@ impl Models for RegistryModels<'_> {
         let mut facts = model_facts(&resolved);
         facts.down = self.health.is_down(
             &HealthKey::new(
-                CacheScope::SELF_HOSTED,
+                self.tenant,
                 health_scope_for(&resolved, self.caller),
                 gateway_model,
             ),
@@ -1450,6 +1508,10 @@ async fn incumbent_of<'a>(
     pins: &dyn PinTable,
     prefixes: &dyn PrefixTable,
     registry: &Registry,
+    // The organization asking. Every pin and cache scope built below is
+    // partitioned by it -- see `CacheScope`, which is explicit that a shared
+    // scope would make one tenant's warmth an oracle for another's traffic.
+    tenant: &str,
     protocol: Wire,
     lineage: &tuneloop_core::lineage::Lineage,
     now_ms: u64,
@@ -1457,7 +1519,7 @@ async fn incumbent_of<'a>(
     wire: Wire,
     candidates: impl Iterator<Item = &'a str>,
 ) -> Incumbency {
-    let key = PinKey::new(CacheScope::SELF_HOSTED, lineage);
+    let key = PinKey::new(tenant, lineage);
     // The size travels beside the lookup rather than inside it: `PinLookup` is
     // the branch table's input and answers *what is this lineage running on*,
     // which a number about the conversation's size is no part of.
@@ -1487,11 +1549,7 @@ async fn incumbent_of<'a>(
     let Ok(resolved) = registry.resolve(model, protocol) else {
         return Incumbency::inherited(pin.clone(), sized);
     };
-    let scope = CacheScope::new(
-        CacheScope::SELF_HOSTED,
-        &resolved.provider_id,
-        &resolved.upstream_model,
-    );
+    let scope = CacheScope::new(tenant, &resolved.provider_id, &resolved.upstream_model);
     let anchors: Anchors = cache::anchors_of(value, wire);
     let warmth = match prefixes.probe(scope, &anchors, now_ms).await {
         Ok(warmth) => Probe::Known(warmth),
@@ -1519,11 +1577,7 @@ async fn incumbent_of<'a>(
         };
         scopes.insert(
             candidate.to_string(),
-            CacheScope::new(
-                CacheScope::SELF_HOSTED,
-                &resolved.provider_id,
-                &resolved.upstream_model,
-            ),
+            CacheScope::new(tenant, &resolved.provider_id, &resolved.upstream_model),
         );
     }
     // Keyed by scope, not by name: two ids naming one upstream model share an
@@ -1623,7 +1677,7 @@ impl Incumbency {
 /// and how big the conversation is decides nothing there -- it is a demand,
 /// and it reaches the decision the way every other demand does.
 async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, Option<u64>) {
-    let key = PinKey::new(CacheScope::SELF_HOSTED, &in_flight.lineage);
+    let key = PinKey::new(&in_flight.org_id, &in_flight.lineage);
     let (lookup, sized) = match pins.read(&key, in_flight.received_at_ms).await {
         Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
         Ok(None) => (PinLookup::Missing, None),
@@ -2555,12 +2609,24 @@ fn requested_model(body: &Bytes) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// The memo key these tests assert on. The tenant is the one a self-hosted
-    /// deployment has, which is what the gateway passes on both the decision
-    /// path and the mark — so a test that built a key any other way would be
-    /// asserting about a partition production never touches.
+    /// The organization these tests run as.
+    ///
+    /// A literal rather than an import: the point of the tenant parameter is
+    /// that a test wanting two organizations can just pass another string, and
+    /// a shared constant is how that stops being possible.
+    const TENANT: &str = "org_test";
+
+    /// The memo key these tests assert on, built with the same tenant the
+    /// gateway passes on both the decision path and the mark — so a test that
+    /// built a key any other way would be asserting about a partition no
+    /// request ever lands in.
+    ///
+    /// Which tenant is not the point here; that these two paths agree on one
+    /// is. A test that wants to show they must *disagree* — one org's cooldown
+    /// not becoming another's — passes its own strings to `HealthKey::new`
+    /// rather than reaching for this.
     fn health_key(credential: CredentialScope<'_>, model: &str) -> HealthKey {
-        HealthKey::new(CacheScope::SELF_HOSTED, credential, model)
+        HealthKey::new(TENANT, credential, model)
     }
     use std::time::Duration;
 
@@ -2662,6 +2728,7 @@ mod tests {
         let (capture, rx) = crate::capture::for_test();
         (
             AppState {
+                tenant: TENANT.into(),
                 registry: Arc::new(branch_registry()),
                 routing: Some(Arc::new(branch_tiers())),
                 pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
@@ -2681,7 +2748,8 @@ mod tests {
     /// named request's: a refused *routed* request is the one the fallback
     /// feature needs to be able to count.
     fn routed_flight() -> InFlight {
-        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        let mut flight =
+            InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
         flight.model_requested = Some("tuneloop-auto".to_string());
         flight.record_route(Some(Route {
             tier: "t3".to_string(),
@@ -3007,7 +3075,7 @@ providers:
         );
 
         let facts = |caller| {
-            RegistryModels::new(&registry, Wire::AnthropicMessages, &health, caller)
+            RegistryModels::new(&registry, TENANT, Wire::AnthropicMessages, &health, caller)
                 .look_up("claude-opus-5")
                 .expect("resolves")
                 .down
@@ -3038,7 +3106,7 @@ providers:
         );
 
         let facts = |caller| {
-            RegistryModels::new(&registry, Wire::AnthropicMessages, &health, caller)
+            RegistryModels::new(&registry, TENANT, Wire::AnthropicMessages, &health, caller)
                 .look_up("vendor-claude-opus-5")
                 .expect("resolves")
                 .down
@@ -3068,9 +3136,9 @@ providers:
             headers
         };
         let pins = tuneloop_core::pin::LocalPins::new();
-        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &session);
+        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &session);
         pins.write(
-            &PinKey::new(CacheScope::SELF_HOSTED, &flight.lineage),
+            &PinKey::new(TENANT, &flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-haiku-4-5".to_string(),
                 task_type: None,
@@ -3100,7 +3168,7 @@ providers:
         let routing = branch_tiers();
         let (pins, _) = held_on_haiku().await;
         let prefixes = tuneloop_core::cache::LocalTable::default();
-        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", headers);
+        let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", headers);
         let mut timings = Timings::start();
         let route = route_auto(
             &routing,
@@ -3155,7 +3223,7 @@ providers:
         body: &str,
     ) -> (Route, Demands) {
         let prefixes = tuneloop_core::cache::LocalTable::default();
-        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", headers);
+        let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", headers);
         let mut timings = Timings::start();
         route_auto(
             &branch_tiers(),
@@ -3283,6 +3351,7 @@ providers:
             .resolve(&|_| Some("test-credential".to_string()))
             .expect("resolves");
             let app = router(AppState {
+                tenant: TENANT.into(),
                 registry: Arc::new(Registry::build(providers).expect("builds")),
                 routing: Some(Arc::new(branch_tiers())),
                 pins,
@@ -3716,7 +3785,7 @@ providers:
         let value: serde_json::Value = serde_json::from_str(declares_a_breakpoint).expect("parses");
         let anchors = cache::anchors_of(&value, Wire::AnthropicMessages);
 
-        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &session);
+        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &session);
         let now_ms = flight.received_at_ms;
 
         // Opus holds this prefix from before the lineage came back down. The
@@ -3726,11 +3795,7 @@ providers:
             .expect("the tier resolves");
         prefixes
             .observe(
-                CacheScope::new(
-                    CacheScope::SELF_HOSTED,
-                    &opus.provider_id,
-                    &opus.upstream_model,
-                ),
+                CacheScope::new(TENANT, &opus.provider_id, &opus.upstream_model),
                 &anchors,
                 41_000,
                 now_ms,
@@ -3743,6 +3808,7 @@ providers:
             &pins,
             &prefixes,
             &registry,
+            TENANT,
             Wire::AnthropicMessages,
             &flight.lineage,
             now_ms,
@@ -3787,6 +3853,7 @@ providers:
 
     fn statusline_app(pins: Arc<dyn PinTable>, routing: Option<Routing>) -> Router {
         router(AppState {
+            tenant: TENANT.into(),
             registry: Arc::new(branch_registry()),
             routing: routing.map(Arc::new),
             pins,
@@ -3797,6 +3864,91 @@ providers:
             capture: None,
             health: Arc::new(LocalHealth::new()),
         })
+    }
+
+    /// `/healthz` may count what is in cooldown. It may never name any of it.
+    ///
+    /// The endpoint takes no gateway key and the memo holds **every**
+    /// organization's rows, so a list of models there says which orgs are in
+    /// trouble and on what, to anyone who can reach the port. This is a
+    /// regression test against an invariant the handler had already stated
+    /// about itself: it withholds the caller prefix for precisely this reason,
+    /// and then enumerated the models anyway — harmless while one account
+    /// existed and a disclosure the moment a second did.
+    ///
+    /// Asserted on the serialized body rather than on named fields, because the
+    /// failure being guarded is a field somebody *adds* back later.
+    #[tokio::test]
+    async fn healthz_counts_what_is_down_without_naming_any_of_it() {
+        use tower::ServiceExt;
+
+        let health = Arc::new(LocalHealth::new());
+        let now = crate::capture::now_ms();
+        // Two organizations in cooldown, one on its own shared credential and
+        // one on a developer's personal subscription.
+        health.mark_down(
+            &HealthKey::new("org_alpha", CredentialScope::Shared, "claude-opus-5"),
+            now,
+            60_000,
+        );
+        health.mark_down(
+            &HealthKey::new("org_beta", CredentialScope::Caller("tl_sk_beta"), "glm-5.3"),
+            now,
+            60_000,
+        );
+
+        let app = router(AppState {
+            tenant: TENANT.into(),
+            registry: Arc::new(branch_registry()),
+            routing: Some(Arc::new(branch_tiers())),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            classifier: None,
+            client: crate::client::build(),
+            keys: KeySet::from_raw_keys([TEST_KEY]),
+            capture: None,
+            health,
+        });
+
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("a body")
+            .to_bytes();
+        let text = String::from_utf8_lossy(&body).to_string();
+        let json: serde_json::Value =
+            serde_json::from_slice(&body).unwrap_or_else(|error| panic!("{error}: {text}"));
+
+        // What an operator comes here for survives: something is being routed
+        // around, and it is two organizations rather than the whole gateway.
+        assert_eq!(json["models_down"], 2, "{text}");
+        assert_eq!(json["orgs_degraded"], 2, "{text}");
+
+        // And nothing that identifies whose traffic it is does.
+        for named in [
+            "claude-opus-5",
+            "glm-5.3",
+            "org_alpha",
+            "org_beta",
+            "tl_sk_beta",
+        ] {
+            assert!(
+                !text.contains(named),
+                "/healthz is unauthenticated and disclosed `{named}`: {text}"
+            );
+        }
     }
 
     /// A GET with the gateway key in its own header — `CONNECT.md`'s form.
@@ -3862,9 +4014,15 @@ providers:
     #[tokio::test]
     async fn the_task_type_survives_the_colon_it_contains() {
         let pins = tuneloop_core::pin::LocalPins::new();
-        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &session_header("sess-b"));
+        let flight = InFlight::begin(
+            TENANT,
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &session_header("sess-b"),
+        );
         pins.write(
-            &PinKey::new(CacheScope::SELF_HOSTED, &flight.lineage),
+            &PinKey::new(TENANT, &flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-opus-5".to_string(),
                 task_type: Some("coding:plan".to_string()),
@@ -3945,10 +4103,15 @@ providers:
     async fn a_model_in_no_tier_carries_no_tier_rather_than_a_fabricated_rank() {
         for routing in [Some(branch_tiers()), None] {
             let pins = tuneloop_core::pin::LocalPins::new();
-            let flight =
-                InFlight::begin("tl_ab", "POST", "/v1/messages", &session_header("sess-c"));
+            let flight = InFlight::begin(
+                TENANT,
+                "tl_ab",
+                "POST",
+                "/v1/messages",
+                &session_header("sess-c"),
+            );
             pins.write(
-                &PinKey::new(CacheScope::SELF_HOSTED, &flight.lineage),
+                &PinKey::new(TENANT, &flight.lineage),
                 &tuneloop_core::pin::Pin {
                     model: "gpt-6-astra".to_string(),
                     task_type: Some("coding:implement".to_string()),
@@ -4063,8 +4226,13 @@ providers:
     /// the latter is `tuneloop-auto` on every routed request.
     #[tokio::test]
     async fn a_routed_response_names_the_model_that_served_not_the_one_asked_for() {
-        let mut flight =
-            InFlight::begin("tl_ab", "POST", "/v1/messages", &session_header("sess-a"));
+        let mut flight = InFlight::begin(
+            TENANT,
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &session_header("sess-a"),
+        );
         flight.model_requested = Some("tuneloop-auto".to_string());
         flight.record_route(Some(Route {
             tier: "t3".to_string(),
@@ -4094,7 +4262,7 @@ providers:
         let mut upstream = HeaderMap::new();
         upstream.insert("content-type", "application/json".parse().unwrap());
 
-        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
         let response = build_response(
             StatusCode::OK,
             &upstream,
@@ -4117,7 +4285,7 @@ providers:
     /// which is exactly the kind of thing `Pin`'s own encoding refuses to do.
     #[tokio::test]
     async fn a_turn_nothing_classified_sends_no_task_type_header() {
-        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
         assert!(ServedBy::of(&flight).task_type.is_none());
 
         let response = build_response(
