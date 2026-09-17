@@ -762,6 +762,22 @@ pub struct CaptureRecord {
     /// does. Null on a request that took no decision of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_model: Option<String>,
+    /// How much of the prefix the **target** already held, in tokens, as the
+    /// stay-or-move arithmetic credited it.
+    ///
+    /// §3: warmth belongs to a model rather than to a conversation, so a model
+    /// this lineage escalated away from still holds its prefix inside the TTL
+    /// and a switch back to it buys no rebuild. This is that credit, post-clamp
+    /// — the number that actually entered the formula.
+    ///
+    /// Null wherever the arithmetic did not run, which is most rows: no
+    /// incumbent, a cold one, an escalation, an equal rank, an unpriced pair.
+    /// `0` is the arithmetic running and finding nothing to credit, and it is
+    /// deliberately distinct from null — `count(*) filter (where
+    /// target_prefix_tokens > 0)` over the non-null rows is how often the credit
+    /// was worth anything, and that ratio is unanswerable if the two collapse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_prefix_tokens: Option<u64>,
 
     /// What the classifier called this turn, when the **request path** ran one.
     ///

@@ -67,6 +67,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "015_prefix_tokens_per_key",
         include_str!("../../../migrations/015_prefix_tokens_per_key.sql"),
     ),
+    (
+        "016_target_prefix_tokens",
+        include_str!("../../../migrations/016_target_prefix_tokens.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -214,6 +218,7 @@ impl Store {
             .as_ref()
             .and_then(|l| serde_json::to_value(l).ok());
         let cache_prefix_tokens = record.cache_prefix_tokens.map(|v| v as i64);
+        let target_prefix_tokens = record.target_prefix_tokens.map(|v| v as i64);
         let params: [&(dyn ToSql + Sync); 34] = [
             &record.id,
             &received_at,
@@ -273,6 +278,7 @@ impl Store {
         all.push(&record.route_model);
         all.push(&record.route_reason);
         all.push(&record.predicted_model);
+        all.push(&target_prefix_tokens);
         all.push(&record.task_type);
         all.push(&record.predicted_complexity);
         all.push(&record.classifier_status);
@@ -403,7 +409,7 @@ insert into requests (
     cost_basis,
     turn_kind, harness_prompt_kind, cache_warmth, cache_prefix_tokens,
     turn_id, pin_hit, pin_model,
-    route_tier, route_model, route_reason, predicted_model,
+    route_tier, route_model, route_reason, predicted_model, target_prefix_tokens,
     -- Written here only when the **request path** classified this turn. Left
     -- null otherwise, which is exactly what schedules the row for the offline
     -- worker: its claim predicate is `classifier_status is null`. The worker
@@ -427,10 +433,10 @@ insert into requests (
     $44,
     $45, $46, $47, $48,
     $49, $50, $51,
-    $52, $53, $54,
-    $55, $56, $57, $58, $59, $60,
-    $61, $62, $63,
-    $64, $65
+    $52, $53, $54, $55, $56,
+    $57, $58, $59, $60, $61,
+    $62, $63, $64,
+    $65, $66
 )
 on conflict (id) do nothing
 ";

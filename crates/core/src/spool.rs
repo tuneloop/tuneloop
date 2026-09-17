@@ -319,6 +319,7 @@ mod tests {
             route_model: None,
             route_reason: None,
             predicted_model: None,
+            target_prefix_tokens: None,
         }
     }
 

@@ -54,7 +54,10 @@ no probe, no classifier, no rules.
 `decide` is:
 
 ```
+anchors = anchors_of(body, wire)             # §4: the full-body hash, computed once
 warmth  = probe(scope(tenant, provider, upstream_model of incumbent), anchors, now)
+held    = { m: probe(scope(tenant, provider, upstream_model of m), anchors, now)
+            for m in every tier option }     # §3: the targets, at the same anchors
 task    = classify(...)                      # blocking; §6 bounds it
 target  = rules.resolve(task, repo)          # most specific match, else default_tier
 current = pin.tier
@@ -64,7 +67,7 @@ if warmth is Cold         -> apply(target)   # a move is free
 if warmth is Unmarked     -> apply(target)   # reads nothing, writes nothing
 if rank(target) > rank(current)  -> apply(target)      # escalate, always
 if rank(target) == rank(current) -> hold
-if rank(target) < rank(current)  -> apply(target) iff EV is positive
+if rank(target) < rank(current)  -> apply(target) iff EV(held[target]) is positive
 ```
 
 The order matters and an earlier draft had it backwards: **the EV arithmetic
@@ -72,13 +75,30 @@ cannot run before the classification**, because it prices staying against
 switching *to a target*, and the target comes from the rules, which read the
 classification.
 
+That is also why `held` is a map over *every* option rather than one probe of
+the target: the target is not known until the rules have run, and by then the
+classifier call it would have hidden behind is over. Probing the whole tier list
+costs one pipelined round trip beside a ~900ms classifier call, and it reuses
+`anchors` — the expensive part (§4) — rather than recomputing it.
+
+**`warmth` and `held` map an unknown in opposite directions, on purpose.** For
+the incumbent, an unanswered probe reads *warm*: `Cold` is the branch that says
+moving is free, so reading a Redis blip as cold buys a rebuild priced at zero.
+For a target, warm is the branch that makes moving look cheap, so an unanswered
+probe reads *cold* — zero credit. Both rules resolve to *hold*, which is the
+bias the whole ladder has; they only look contradictory written side by side.
+
 ### The arithmetic
 
-From PLAN.md §3, unchanged:
+From PLAN.md §3, with one correction — see below:
 
 ```
+prefix = read₀ + write₀
+held   = min(held[target], prefix)           # what the target is already holding
+build  = prefix − held
+
 stay   = Σᵢ readᵢ · pin$   · cache_read_rate            + Σᵢ outᵢ · pin$   · output_rate
-switch = (read₀ + write₀) · fresh$ · cache_write_rate
+switch = build · fresh$ · cache_write_rate + held · fresh$ · cache_read_rate
                 + Σᵢ₌₁ readᵢ · fresh$ · cache_read_rate + Σᵢ outᵢ · fresh$ · output_rate
 move when stay − switch > threshold
 ```
@@ -86,6 +106,24 @@ move when stay − switch > threshold
 `read₀ + write₀` is `Warmth::Warm { tokens }` — an observation of what the
 provider actually reported, not an estimate, and replayed against the next
 turn's usage it lands within a median 0%.
+
+**The correction: PLAN.md charged the whole prefix at the target's write rate,
+always.** That is the assumption §3 below says not to make — warmth is a
+question about a model, not about a conversation — and for two years of this
+document §2 and §3 disagreed about it in writing while the code followed §2.
+Only the first call differs, because from call 1 the target holds the whole
+prefix either way. The overstatement was bounded by
+`prefix · (cache_write_5m − cache_read)`, about $0.115 per 100k tokens at
+shipped Haiku rates, and it always pushed the decision toward holding — so it
+cost savings rather than money, which is why it survived.
+
+`min` is load-bearing rather than defensive, and it is reachable. `held[target]`
+and `prefix` come from probes that walked back to breakpoints chosen
+independently in two different scopes, so the target's entry can legitimately
+describe a *longer* prefix than the incumbent's. Unclamped, `build` goes
+negative and the formula manufactures a saving out of arithmetic — the expensive
+direction. `requests.target_prefix_tokens` (migration 016) records the clamped
+figure, not the raw probe, so the clamp is auditable in the one place it matters.
 
 **The horizon is API calls, not user turns**, and getting that wrong once
 inverted PLAN.md's entire conclusion. Counted in user turns the same horizon
@@ -250,6 +288,11 @@ The consequence worth exploiting: **warmth is a question about a model, not
 about a conversation.** Routing away leaves the old model's entry live, so a
 switch-back inside its TTL reads warm — something a session timer structurally
 cannot represent. Probe the target as well as the incumbent.
+
+That instruction sat here unimplemented while §2's own pseudocode probed only
+the incumbent — the two sections contradicted each other in writing, and the
+code followed §2. Both now say the same thing; see §2's arithmetic for what the
+omission cost and which direction it erred in.
 
 ### Why not in-process, and one correction to PLAN.md
 
@@ -1328,7 +1371,7 @@ and R4's note said this would be the second time — so `scripts/routing-check.p
 now configures three tiers and reaches all three by three different routes: a
 `harness_prompt` rule with no classifier involved (t1), a `task_type` rule
 escalating past the incumbent (t3), and no rule at all (`default_tier`, t3).
-Twenty-eight checks, against a mock upstream that records which model actually
+Forty-three checks, against a mock upstream that records which model actually
 arrived.
 
 The arithmetic is checked on **one pair of asks that differ only in what the
@@ -1340,9 +1383,35 @@ and they come out opposite ways because the incumbent differs:
 |---|---|---|---|
 | sonnet → haiku | $0.0535 | $0.0661 | holds, and records `predicted_model: claude-haiku-4-5` beside the sonnet it served |
 | opus → haiku | $0.0891 | $0.0661 | switches |
+| sonnet → haiku, haiku warm | $0.0535 | $0.0178 | switches — same pair, other way |
 
 Both numbers come from the real price table and the shipped seeds, so a change
 to either flips an assertion.
+
+**The third row was added when the target's own cache started being priced, and
+the first two did not move.** That was the prediction worth checking rather than
+assuming: the first two steps serve sonnet and then opus, and nothing serves
+haiku before the step that considers moving to it, so the target reads cold and
+the arithmetic is byte-for-byte what it was. The script now asserts that
+explicitly — `target_prefix_tokens == 0` on the held row — because "unchanged"
+is only evidence if the new input is *observed* to be zero rather than assumed
+to be. The third step drives the lineage back down to haiku after it has already
+been served there, inside the TTL, and the same pair that held at $0.0535 vs
+$0.0661 now moves at $0.0535 vs $0.0178: the whole 41,928-token prefix is
+credited at haiku's read rate instead of charged at its write rate. The gap that
+closes is the one §3 named and §2's pseudocode did not implement — worth about
+$0.115 per 100k tokens at shipped haiku rates, always in the direction of
+holding, which is why it cost savings rather than money and why nothing in
+production looked wrong.
+
+Getting that step to exercise the branch at all took one correction that is
+worth recording, because it is a property of the pin rather than of this change:
+the switch-back turn was first written as a `tool_result`, which is a
+`Continuation` and therefore does not pin. The lineage never left haiku, the
+step was an equal-rank hold, and the arithmetic never ran — the assertions
+failed for a reason that had nothing to do with what they were testing. Only a
+developer turn pins, so only a developer turn can be the subject of an EV
+comparison.
 
 **Mutation-tested, and one mutation got past the unit tests entirely.** Six,
 each a bug that would not crash: rules that never fire, a cost-gated escalation,
@@ -1356,8 +1425,22 @@ reader to notice it is empty, so nothing in the library was looking. There is
 now a unit test for the three states it has, and re-running that mutation
 catches it.
 
-Eight things the milestone turned up that the design did not say.
+Nine things the milestone turned up: eight the design did not say, and one where
+it said two incompatible things. That one leads, because it is the same argument
+as the bullet after it.
 
+- **§2 and §3 disagreed about which models get probed, and the code followed
+  §2.** §3 is explicit — *"warmth is a question about a model, not about a
+  conversation… probe the target as well as the incumbent"* — and §2's `decide`
+  pseudocode probed only the incumbent, so the arithmetic charged the whole
+  prefix at the target's write rate on every downgrade, unconditionally. Both
+  documents shipped saying different things for four milestones. Resolved in
+  favour of §3, which is now what §2 shows: `anchors_of` is computed once and
+  every tier option is probed against its own `CacheScope`, since the hash is a
+  property of the request body rather than of any model. The two polarities are
+  opposite on purpose and both resolve to *hold* — an unknown on the incumbent
+  reads **warm**, an unknown on the target reads **cold** — and that is stated
+  in the code, because side by side they look like one of them is a bug.
 - **§2 and §8 disagree about an unavailable probe, and only on one branch.** §8
   says *"treat as warm and hold"*; §2 says *"escalation is never cost-gated —
   that is the product's quality claim"*. Read literally the first refuses an
@@ -1574,6 +1657,20 @@ migration that adds columns nothing fills.
   records — correctly, since a hold *is* serving the lineage's decision — so
   this is the only column in which an EV hold exists at all. Also what a later
   holdout arm would read.
+- `target_prefix_tokens` — how much of the prefix the **target** already held
+  when the downgrade arithmetic ran. **Landed in 016.** Written on exactly the
+  rows `predicted_model` is written on — the ones that reached the escalate-or-
+  hold comparison — and null everywhere else, including on every row written
+  before 016. **Null and zero are different answers**: zero means the target was
+  probed and held nothing, null means no downgrade was priced here at all. It is
+  the credit *actually applied*, post-clamp, not the raw probe: the clamp
+  (`min(prefix_tokens)`) is reachable, because the two probes walk back to
+  breakpoints chosen independently in two different scopes, and recording the
+  raw number would leave that correction invisible in the one place it could be
+  audited. There is a partial index on `target_prefix_tokens > 0`, because the
+  interesting query is how often the credit is non-zero at all — the answer
+  bounds what closing this gap is worth, and it is the only read on that until
+  the EV replay R5 still owes exists.
 - `pin_hit` — so `pin_missed` frequency is a query rather than a guess.
   **Landed in 009, and nullable on purpose**: true found a pin, false is a real
   miss, and null means the table did not answer. Collapsing null into false
