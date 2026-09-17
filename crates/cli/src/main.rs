@@ -919,7 +919,7 @@ async fn run_classifier(
     let classifier = config.classifier.clone().context(
         "no `classifier:` section in the config; name the model that answers classification calls",
     )?;
-    let providers = config.clone().resolve(&|name| std::env::var(name).ok())?;
+    let providers = config.clone().resolve(&tuneloop_core::config::env_opener)?;
     let registry = tuneloop_core::registry::Registry::build(providers)?;
 
     // Every model id the config names, checked in one place rather than here

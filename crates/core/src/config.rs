@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use crate::capability::Capabilities;
 use crate::registry::Registry;
+use crate::sealed::Sealed;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -42,8 +43,16 @@ pub enum ConfigError {
         "provider `{0}` uses the bedrock transport and needs a region (or an explicit base_url)"
     )]
     MissingRegion(String),
-    #[error("provider `{provider}` names ${var}, which is not set")]
-    MissingEnv { provider: String, var: String },
+    /// The provider asked for a credential and there is none to give it.
+    ///
+    /// One variant for two eras: `reason` says either that a named environment
+    /// variable is unset (the YAML shim, gone in R5) or that a sealed blob
+    /// would not open. Both are "this provider cannot be reached", both are
+    /// refused at the same place, and a caller that wanted to act on the
+    /// difference would be acting on which config format was in use rather
+    /// than on anything about the provider.
+    #[error("provider `{provider}` has no usable credential: {reason}")]
+    CredentialUnavailable { provider: String, reason: String },
     #[error(
         "provider `{provider}` uses the {transport} transport but configures {found} credentials; expected {expected}"
     )]
@@ -300,6 +309,16 @@ pub struct Provider {
     #[serde(default)]
     pub bearer_token_env: Option<String>,
 
+    /// The credential as the control plane writes it: sealed material rather
+    /// than the name of a variable holding it.
+    ///
+    /// Takes precedence over the five `*_env` fields above, which survive only
+    /// as a config-format shim while the gateway still boots from YAML. A
+    /// provider naming both is a control-plane document that picked up a stale
+    /// field, and the sealed one is the newer statement.
+    #[serde(default)]
+    pub credential: Option<SealedCredential>,
+
     /// Forward the caller's own credential instead of substituting ours, when
     /// the caller supplied one.
     ///
@@ -349,6 +368,44 @@ pub struct Provider {
 
     #[serde(default)]
     pub models: Vec<ModelSpec>,
+}
+
+impl Provider {
+    /// Whether a credential is expected here at all.
+    ///
+    /// The question `credential_absent` turns on: a provider that expects
+    /// material and has none is refused with a pointer at the fix, while a
+    /// provider that expects none is an upstream needing no auth and must
+    /// keep serving.
+    pub fn wants_credential(&self) -> bool {
+        match self.transport {
+            // Bedrock cannot be called unauthenticated. The credential is a
+            // property of the transport rather than of whether this document
+            // happened to name one, so an `optional` bedrock provider with an
+            // empty credential is unavailable, not credential-free.
+            Transport::Bedrock => true,
+            // An HTTP provider naming nothing is the local-model-server case:
+            // an upstream that wants no credential, where attaching none is
+            // correct and marking it unavailable would take a working
+            // upstream out of service.
+            Transport::Http => self.names_credential(),
+        }
+    }
+
+    /// Whether the document names a credential, by either spelling.
+    ///
+    /// Distinct from [`Provider::wants_credential`], which asks whether one is
+    /// *expected*. The two differ exactly on bedrock, and the difference is
+    /// what turns a bedrock provider naming nothing into "unavailable" rather
+    /// than "needs no auth".
+    fn names_credential(&self) -> bool {
+        self.credential.is_some()
+            || self.api_key_env.is_some()
+            || self.access_key_env.is_some()
+            || self.secret_key_env.is_some()
+            || self.session_token_env.is_some()
+            || self.bearer_token_env.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -406,6 +463,103 @@ fn default_classifier_timeout_ms() -> u64 {
     1_200
 }
 
+/// A credential as it sits in a config document: sealed, and shaped.
+///
+/// A payload-carrying enum rather than a flat `{ kind, ciphertext }`, which
+/// buys three things. The wrong-credential-kind guards become `match` arms on
+/// `(transport, credential)` that the compiler checks for exhaustiveness,
+/// instead of a run of `if`s that each have to remember the others. The AWS
+/// triple is structurally complete or absent, which deletes the half-set check
+/// the environment path needs. And `found` / `expected` stay `&'static str`,
+/// so the guards keep their precision and only the strings change — from
+/// variable names to kind names.
+///
+/// `deny_unknown_fields` is not decoration. A typo'd `session_token` would
+/// otherwise be dropped in silence and produce a credential that signs without
+/// one — the same class of bug as the untagged-`flatten` hazard on
+/// [`ModelSpec`], where a misspelled capability degrades the whole entry. The
+/// control plane writes this field; a field it writes that this does not
+/// recognise is a version skew worth failing on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SealedCredential {
+    ApiKey {
+        key: Sealed,
+    },
+    BedrockBearer {
+        token: Sealed,
+    },
+    Aws {
+        access_key: Sealed,
+        secret_key: Sealed,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_token: Option<Sealed>,
+    },
+}
+
+impl SealedCredential {
+    /// What this is, for an error message. Named for the operator rather than
+    /// for the enum: these appear in `WrongCredentialKind`, which a person
+    /// reads while looking at a provider form.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            SealedCredential::ApiKey { .. } => "an API key",
+            SealedCredential::BedrockBearer { .. } => "a Bedrock bearer token",
+            SealedCredential::Aws { .. } => "an AWS access key",
+        }
+    }
+}
+
+/// What `Config::resolve` is handed to turn into plaintext.
+///
+/// Two variants because two eras overlap: the YAML shim names environment
+/// variables, the control plane ships sealed blobs. `resolve` itself stays
+/// ignorant of both — it does not know what a master key is, and it must not,
+/// because the AAD is the organization id and `resolve` has no opinion about
+/// organizations. The closure that answers this is where the key and the org
+/// id meet.
+#[derive(Debug, Clone, Copy)]
+pub enum CredentialRef<'a> {
+    /// The name of an environment variable. Removed with the `*_env` fields.
+    Env(&'a str),
+    /// A blob the control plane sealed.
+    Sealed(&'a Sealed),
+}
+
+/// Why an opener returned no material.
+///
+/// The distinction is load-bearing. `Absent` is a credential that was never
+/// set, which `optional` and `allow_client_credential` are allowed to tolerate
+/// — emptying a secret is how an org account gets switched off. `Failed` is a
+/// credential that is there and will not open, which nothing tolerates: a key
+/// that does not decrypt is a deployment fault, and degrading past it would
+/// route traffic somewhere nobody meant to bill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    Absent,
+    Failed(String),
+}
+
+/// Turns a reference into material. See [`CredentialRef`].
+pub type Opener<'a> = &'a dyn Fn(CredentialRef<'_>) -> Result<String, OpenError>;
+
+/// An opener that reads the process environment and refuses sealed blobs.
+///
+/// The boot path for as long as the gateway loads YAML. It refuses sealed
+/// material rather than ignoring it, because a YAML file carrying a sealed
+/// credential is a file someone pointed at the wrong loader, and opening it
+/// would need a master key this path has no reason to hold.
+pub fn env_opener(name: CredentialRef<'_>) -> Result<String, OpenError> {
+    match name {
+        CredentialRef::Env(var) => std::env::var(var).map_err(|_| OpenError::Absent),
+        CredentialRef::Sealed(_) => Err(OpenError::Failed(
+            "this config was loaded from YAML, which holds no master key to open \
+             a sealed credential with"
+                .to_string(),
+        )),
+    }
+}
+
 /// A resolved credential. `Debug` prints placeholders, never material.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Credential {
@@ -460,10 +614,16 @@ pub struct ResolvedProvider {
     /// Resolved: the provider's own list if it named one, else the wire's.
     pub price_list: String,
     pub billing: Billing,
-    /// Set when `optional` let the gateway boot without a credential this
-    /// provider asked for: the variable that was unset. `None` on a provider
-    /// that has its credential, and on one that never wanted one.
-    pub missing_credential_env: Option<String>,
+    /// Set when `optional` let the gateway start without a credential this
+    /// provider asked for. False on a provider that has its credential, and on
+    /// one that never wanted one — those two must stay distinguishable,
+    /// because the second is a local model server that needs no auth and has
+    /// to keep working.
+    ///
+    /// A bool rather than the name of the unset variable: under the control
+    /// plane there is no variable to name, and the fix is an action in a UI
+    /// rather than a `export` and a restart. The 403 says so instead.
+    pub credential_absent: bool,
     pub models: Vec<ModelSpec>,
 }
 
@@ -490,14 +650,17 @@ impl Config {
         Self::from_yaml(&text, &display)
     }
 
-    /// Validate, then resolve every `*_env` through `env_lookup`.
+    /// Validate, then turn every credential reference into material through
+    /// `open`.
     ///
-    /// The lookup is injected rather than read from `std::env` directly so the
-    /// whole path is testable without touching process environment.
-    pub fn resolve(
-        self,
-        env_lookup: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Vec<ResolvedProvider>, ConfigError> {
+    /// The opener is injected rather than called directly for two reasons that
+    /// have not changed since it held an environment lookup. The whole path
+    /// stays testable without touching the process environment; and `resolve`
+    /// stays ignorant of where material comes from, which is what lets the
+    /// same function serve a YAML file naming variables and a control-plane
+    /// snapshot carrying sealed blobs. The AAD a sealed blob needs is the
+    /// organization id, and this function has no business knowing one.
+    pub fn resolve(self, open: Opener<'_>) -> Result<Vec<ResolvedProvider>, ConfigError> {
         if self.providers.is_empty() {
             return Err(ConfigError::NoProviders);
         }
@@ -511,13 +674,12 @@ impl Config {
             }
 
             let base_url = resolve_base_url(&provider)?;
-            let credential = resolve_credential(&provider, env_lookup)?;
+            let credential = resolve_credential(&provider, open)?;
             // Distinguished from a provider that never asked for a credential:
-            // that one needs no auth and must keep working.
-            let missing_credential_env = match (&credential, &provider.api_key_env) {
-                (Credential::None, Some(var)) if provider.optional => Some(var.clone()),
-                _ => None,
-            };
+            // that one needs no auth and must keep working, so the question is
+            // whether anything was *named*, not whether anything was got.
+            let credential_absent =
+                provider.optional && credential == Credential::None && provider.wants_credential();
 
             resolved.push(ResolvedProvider {
                 id: provider.id,
@@ -531,7 +693,7 @@ impl Config {
                     .price_list
                     .unwrap_or_else(|| provider.wire.price_list().to_string()),
                 billing: provider.billing,
-                missing_credential_env,
+                credential_absent,
                 models: provider.models,
             });
         }
@@ -587,14 +749,136 @@ fn resolve_base_url(provider: &Provider) -> Result<String, ConfigError> {
     Ok(trimmed)
 }
 
-fn resolve_credential(
+fn resolve_credential(provider: &Provider, open: Opener<'_>) -> Result<Credential, ConfigError> {
+    match &provider.credential {
+        Some(sealed) => sealed_credential(provider, sealed, open),
+        // Nothing named at all, by either spelling. Handled before the
+        // environment path so that a control-plane provider whose credential
+        // has not been set yet is not read as a half-written YAML one.
+        None if !provider.names_credential() => no_credential(provider),
+        None => env_credential(provider, open),
+    }
+}
+
+/// The control-plane path: one field, shaped by construction.
+///
+/// Every guard here is a `match` arm rather than a sequence of `if`s, so the
+/// compiler carries the exhaustiveness the environment path has to assert by
+/// hand. The AWS triple in particular cannot be half-set — there is no arm in
+/// which an access key arrives without a secret key.
+fn sealed_credential(
     provider: &Provider,
-    env_lookup: &dyn Fn(&str) -> Option<String>,
+    sealed: &SealedCredential,
+    open: Opener<'_>,
 ) -> Result<Credential, ConfigError> {
-    let get = |var: &str| -> Result<String, ConfigError> {
-        env_lookup(var).ok_or_else(|| ConfigError::MissingEnv {
+    let unseal = |s: &Sealed, leg: &str| -> Result<String, ConfigError> {
+        open(CredentialRef::Sealed(s)).map_err(|e| ConfigError::CredentialUnavailable {
             provider: provider.id.clone(),
-            var: var.to_string(),
+            reason: match e {
+                OpenError::Absent => format!("the sealed {leg} is empty"),
+                OpenError::Failed(why) => format!("the sealed {leg} would not open: {why}"),
+            },
+        })
+    };
+
+    match (provider.transport, sealed) {
+        (Transport::Bedrock, SealedCredential::BedrockBearer { token }) => {
+            Ok(Credential::BedrockBearer(unseal(token, "bearer token")?))
+        }
+        (
+            Transport::Bedrock,
+            SealedCredential::Aws {
+                access_key,
+                secret_key,
+                session_token,
+            },
+        ) => Ok(Credential::Aws {
+            access_key: unseal(access_key, "access key")?,
+            secret_key: unseal(secret_key, "secret key")?,
+            session_token: match session_token {
+                Some(t) => Some(unseal(t, "session token")?),
+                None => None,
+            },
+            region: provider
+                .region
+                .clone()
+                .ok_or_else(|| ConfigError::MissingRegion(provider.id.clone()))?,
+        }),
+        (Transport::Http, SealedCredential::ApiKey { key }) => {
+            // Blank is absent, exactly as it is on the environment path: a
+            // provider with somewhere to fall back to has its org account
+            // switched off by emptying the material, not by editing the
+            // document. See the note in `env_credential`.
+            let material = unseal(key, "API key")?;
+            if material.trim().is_empty() {
+                return blank_or_refuse(provider, "the sealed API key is empty");
+            }
+            Ok(Credential::ApiKey(material))
+        }
+        (Transport::Bedrock, other) => Err(ConfigError::WrongCredentialKind {
+            provider: provider.id.clone(),
+            transport: provider.transport,
+            found: other.kind(),
+            expected: "a Bedrock bearer token, or an AWS access key",
+        }),
+        (Transport::Http, other) => Err(ConfigError::WrongCredentialKind {
+            provider: provider.id.clone(),
+            transport: provider.transport,
+            found: other.kind(),
+            expected: "an API key",
+        }),
+    }
+}
+
+/// A provider that named no credential at all.
+///
+/// Tolerated when `optional` says the deployment expects to run without it —
+/// which, unlike the environment path, is now true for every transport. A
+/// bedrock provider could never be "optional but unavailable" while its
+/// credential was three separate variables, because an absent triple was
+/// indistinguishable from a typo in one of them. With one field it is
+/// unambiguous, so `ModelFacts.unavailable` can be true for bedrock for the
+/// first time and routing's decline path sees a case it never has.
+fn no_credential(provider: &Provider) -> Result<Credential, ConfigError> {
+    if provider.optional || provider.allow_client_credential {
+        return Ok(Credential::None);
+    }
+    match provider.transport {
+        // An HTTP provider naming nothing is the local-model-server case: an
+        // upstream that wants no credential, where attaching none is correct.
+        Transport::Http => Ok(Credential::None),
+        Transport::Bedrock => Err(ConfigError::WrongCredentialKind {
+            provider: provider.id.clone(),
+            transport: provider.transport,
+            found: "no credential",
+            expected: "a Bedrock bearer token, or an AWS access key",
+        }),
+    }
+}
+
+/// Absent material on a provider that has somewhere to fall back to.
+fn blank_or_refuse(provider: &Provider, reason: &str) -> Result<Credential, ConfigError> {
+    if provider.allow_client_credential || provider.optional {
+        Ok(Credential::None)
+    } else {
+        Err(ConfigError::CredentialUnavailable {
+            provider: provider.id.clone(),
+            reason: reason.to_string(),
+        })
+    }
+}
+
+/// The YAML path: five fields that have to be checked against each other.
+///
+/// Preserved verbatim from before the control plane, including the shapes it
+/// refuses, because this is a shim with a fixed lifetime rather than a second
+/// supported way to configure a gateway. It is deleted with the `*_env` fields
+/// in R5, and until then its job is to behave exactly as it did.
+fn env_credential(provider: &Provider, open: Opener<'_>) -> Result<Credential, ConfigError> {
+    let get = |var: &str| -> Result<String, ConfigError> {
+        open(CredentialRef::Env(var)).map_err(|_| ConfigError::CredentialUnavailable {
+            provider: provider.id.clone(),
+            reason: format!("${var} is not set"),
         })
     };
 
@@ -662,21 +946,20 @@ fn resolve_credential(
             // A named var that is unset or blank is not automatically an
             // error. A provider that accepts client credentials has somewhere
             // to fall back to, so an absent key is how the org account gets
-            // switched off — by emptying a secret, not by editing this file —
+            // switched off -- by emptying a secret, not by editing this file --
             // and the gateway then refuses callers who bring nothing of their
             // own. A provider without that fallback has nothing to degrade to,
             // so a missing key stays the loud boot failure it has always been.
             match &provider.api_key_env {
-                Some(var) => match env_lookup(var).filter(|key| !key.trim().is_empty()) {
-                    Some(key) => Ok(Credential::ApiKey(key)),
-                    None if provider.allow_client_credential || provider.optional => {
-                        Ok(Credential::None)
+                Some(var) => {
+                    match open(CredentialRef::Env(var))
+                        .ok()
+                        .filter(|key| !key.trim().is_empty())
+                    {
+                        Some(key) => Ok(Credential::ApiKey(key)),
+                        None => blank_or_refuse(provider, &format!("${var} is not set")),
                     }
-                    None => Err(ConfigError::MissingEnv {
-                        provider: provider.id.clone(),
-                        var: var.to_string(),
-                    }),
-                },
+                }
                 None => Ok(Credential::None),
             }
         }
@@ -1029,7 +1312,10 @@ mod tests {
     fn registry_for(config: &Config) -> crate::registry::Registry {
         let providers = config
             .clone()
-            .resolve(&|name| Some(format!("test-{name}")))
+            .resolve(&|r| match r {
+                CredentialRef::Env(name) => Ok(format!("test-{name}")),
+                CredentialRef::Sealed(_) => Err(OpenError::Absent),
+            })
             .expect("the shipped config must resolve");
         crate::registry::Registry::build(providers)
             .expect("builds")
@@ -1048,7 +1334,10 @@ mod tests {
         let config = Config::from_yaml(&text, "router.config.yaml").unwrap();
         let classifier = config.classifier.clone().expect("a classifier section");
         let providers = config
-            .resolve(&|name| Some(format!("test-{name}")))
+            .resolve(&|r| match r {
+                CredentialRef::Env(name) => Ok(format!("test-{name}")),
+                CredentialRef::Sealed(_) => Err(OpenError::Absent),
+            })
             .unwrap();
         let registry = crate::registry::Registry::build(providers).unwrap();
         let resolved = registry
@@ -1088,12 +1377,46 @@ providers:
         upstream_id: "us.anthropic.claude-opus-4-5-v1:0"
 "#;
 
-    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |name| {
-            pairs
+    /// An opener backed by a table of variables, standing in for the process
+    /// environment. Refuses sealed blobs, as the real environment path does.
+    fn env<'a>(
+        pairs: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(CredentialRef<'_>) -> Result<String, OpenError> + 'a {
+        move |reference| match reference {
+            CredentialRef::Env(name) => pairs
                 .iter()
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| v.to_string())
+                .ok_or(OpenError::Absent),
+            CredentialRef::Sealed(_) => Err(OpenError::Failed("no key in this test".to_string())),
+        }
+    }
+
+    /// An opener that answers any reference. For tests about everything except
+    /// where credentials come from.
+    fn any_credential(_: CredentialRef<'_>) -> Result<String, OpenError> {
+        Ok("test-credential".to_string())
+    }
+
+    /// A real key, and an opener bound to one organization, for the tests that
+    /// are about sealing.
+    fn sealing_key() -> crate::sealed::ConfigKey {
+        crate::sealed::ConfigKey::from_hex(&"5a".repeat(32), 1).unwrap()
+    }
+
+    const TEST_ORG: &str = "org_test";
+
+    fn opener_for(
+        key: crate::sealed::ConfigKey,
+        org: &str,
+    ) -> impl Fn(CredentialRef<'_>) -> Result<String, OpenError> + '_ {
+        move |reference| match reference {
+            CredentialRef::Sealed(sealed) => key
+                .open(sealed, org)
+                .map_err(|e| OpenError::Failed(e.to_string())),
+            CredentialRef::Env(var) => Err(OpenError::Failed(format!(
+                "${var}: a sealed config names no variables"
+            ))),
         }
     }
 
@@ -1193,11 +1516,18 @@ providers:
             .unwrap()
             .resolve(&env(&[("ANTHROPIC_API_KEY", "sk-a")]))
             .expect_err("ZAI_API_KEY is unset");
-        assert!(matches!(
-            err,
-            ConfigError::MissingEnv { ref provider, ref var }
-                if provider == "zai" && var == "ZAI_API_KEY"
-        ));
+        // The variable moved from a field into the reason, because the
+        // control-plane half of this error has no variable to put in a field.
+        // What an operator needs — which provider, and what about it — is
+        // still both there.
+        assert!(
+            matches!(
+                err,
+                ConfigError::CredentialUnavailable { ref provider, ref reason }
+                    if provider == "zai" && reason.contains("ZAI_API_KEY")
+            ),
+            "{err:?}"
+        );
     }
 
     /// Two providers may now serve the same wire without ceremony. This
@@ -1318,7 +1648,7 @@ providers:
             "test",
         )
         .unwrap()
-        .resolve(&|_: &str| Some("token".to_string()))
+        .resolve(&any_credential)
         .unwrap();
         assert_eq!(providers[0].wire, Wire::AnthropicMessages);
         assert_eq!(providers[0].transport, Transport::Bedrock);
@@ -1331,7 +1661,7 @@ providers:
             "test",
         )
         .unwrap()
-        .resolve(&|_: &str| Some("k".to_string()))
+        .resolve(&any_credential)
         .unwrap();
         assert_eq!(providers[0].transport, Transport::Http);
     }
@@ -1428,7 +1758,10 @@ providers:
             .unwrap()
             .resolve(&env(&[]))
             .expect_err("a required key that is missing must fail at boot");
-        assert!(matches!(error, ConfigError::MissingEnv { .. }), "{error:?}");
+        assert!(
+            matches!(error, ConfigError::CredentialUnavailable { .. }),
+            "{error:?}"
+        );
     }
 
     /// A third-party host serving an Anthropic-format endpoint is not billed at
@@ -1537,7 +1870,10 @@ providers:
             .unwrap()
             .resolve(&env(&[]))
             .expect_err("nothing to degrade to, so this must still refuse to boot");
-        assert!(matches!(err, ConfigError::MissingEnv { .. }), "{err:?}");
+        assert!(
+            matches!(err, ConfigError::CredentialUnavailable { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -1664,6 +2000,367 @@ providers:
         assert!(
             without_key.allow_client_credential,
             "without this the gateway has no way to accept a subscription caller"
+        );
+    }
+
+    // ---- Sealed credentials -------------------------------------------
+    //
+    // The control-plane spelling of everything the `*_env` tests above
+    // assert. The two paths overlap on purpose while YAML survives: these
+    // outlive it.
+
+    /// Seal `plaintext` for the test org, so a fixture reads as a credential
+    /// rather than as forty characters of hex.
+    fn sealed(plaintext: &str) -> String {
+        let s = sealing_key().seal(plaintext, TEST_ORG).unwrap();
+        format!(
+            "{{nonce: \"{}\", ciphertext: \"{}\", key_version: {}}}",
+            s.nonce, s.ciphertext, s.key_version
+        )
+    }
+
+    fn http_with_sealed(kind: &str, body: &str) -> String {
+        format!(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    credential: {{kind: {kind}, {body}}}
+    models: ["claude-*"]
+"#
+        )
+    }
+
+    #[test]
+    fn a_sealed_api_key_resolves_to_the_material_it_carries() {
+        let yaml = http_with_sealed("api_key", &format!("key: {}", sealed("sk-sealed")));
+        let providers = Config::from_yaml(&yaml, "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), TEST_ORG))
+            .expect("resolves");
+        assert_eq!(
+            providers[0].credential,
+            Credential::ApiKey("sk-sealed".into())
+        );
+        assert!(!providers[0].credential_absent);
+    }
+
+    /// The tenancy guarantee the crypto contributes, asserted where it is
+    /// actually consumed: one org's config cannot be opened with another org's
+    /// AAD, so a snapshot lifted between rows fails to load rather than
+    /// quietly billing the wrong account.
+    #[test]
+    fn a_credential_sealed_for_one_org_does_not_resolve_under_another() {
+        let yaml = http_with_sealed("api_key", &format!("key: {}", sealed("sk-sealed")));
+        let err = Config::from_yaml(&yaml, "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), "org_someone_else"))
+            .expect_err("the AAD is the org id");
+        assert!(
+            matches!(err, ConfigError::CredentialUnavailable { ref provider, .. }
+                if provider == "anthropic"),
+            "{err:?}"
+        );
+    }
+
+    /// The polarity that matters most. `optional` tolerates a credential that
+    /// was never set; it must never tolerate one that is set and will not
+    /// open, because that is a deployment fault — a wrong master key, a
+    /// truncated column — and degrading past it would route traffic to
+    /// whichever provider the wire defaults to.
+    #[test]
+    fn optional_does_not_excuse_a_credential_that_will_not_open() {
+        let yaml = format!(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    optional: true
+    credential: {{kind: api_key, key: {}}}
+    models: ["claude-*"]
+"#,
+            sealed("sk-sealed")
+        );
+        let err = Config::from_yaml(&yaml, "test")
+            .unwrap()
+            .resolve(&opener_for(
+                crate::sealed::ConfigKey::from_hex(&"cc".repeat(32), 1).unwrap(),
+                TEST_ORG,
+            ))
+            .expect_err("a key that does not decrypt is not a degradation");
+        assert!(
+            matches!(err, ConfigError::CredentialUnavailable { .. }),
+            "{err:?}"
+        );
+    }
+
+    /// The guards that were a run of `if`s over five fields are now arms over
+    /// one, and they keep naming both what was found and what was wanted.
+    #[test]
+    fn a_sealed_credential_of_the_wrong_kind_is_refused_per_transport() {
+        let bedrock_kind_on_http =
+            http_with_sealed("bedrock_bearer", &format!("token: {}", sealed("t")));
+        let err = Config::from_yaml(&bedrock_kind_on_http, "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), TEST_ORG))
+            .expect_err("http does not sign");
+        assert!(
+            matches!(err, ConfigError::WrongCredentialKind { found, expected, .. }
+                if found == "a Bedrock bearer token" && expected == "an API key"),
+            "{err:?}"
+        );
+
+        let aws_on_http = http_with_sealed(
+            "aws",
+            &format!(
+                "access_key: {}, secret_key: {}",
+                sealed("AKIA"),
+                sealed("secret")
+            ),
+        );
+        let err = Config::from_yaml(&aws_on_http, "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), TEST_ORG))
+            .expect_err("http does not sign");
+        assert!(
+            matches!(err, ConfigError::WrongCredentialKind { found, .. }
+                if found == "an AWS access key"),
+            "{err:?}"
+        );
+
+        let api_key_on_bedrock = format!(
+            r#"
+providers:
+  - id: bedrock
+    wire: anthropic_messages
+    transport: bedrock
+    region: us-east-1
+    credential: {{kind: api_key, key: {}}}
+    models: ["claude-*"]
+"#,
+            sealed("sk-a")
+        );
+        let err = Config::from_yaml(&api_key_on_bedrock, "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), TEST_ORG))
+            .expect_err("bedrock takes a bearer token or a signing credential");
+        assert!(
+            matches!(err, ConfigError::WrongCredentialKind { found, expected, .. }
+                if found == "an API key"
+                    && expected == "a Bedrock bearer token, or an AWS access key"),
+            "{err:?}"
+        );
+    }
+
+    /// The half-set check the environment path needs has nowhere to fail here:
+    /// an `aws` credential that names an access key without a secret key is
+    /// not a value this enum can hold, so the config does not parse at all.
+    #[test]
+    fn a_half_set_aws_credential_is_not_representable() {
+        let yaml = format!(
+            r#"
+providers:
+  - id: bedrock
+    wire: anthropic_messages
+    transport: bedrock
+    region: us-east-1
+    credential: {{kind: aws, access_key: {}}}
+    models: ["claude-*"]
+"#,
+            sealed("AKIA")
+        );
+        assert!(
+            Config::from_yaml(&yaml, "test").is_err(),
+            "the enum has no arm with an access key and no secret key"
+        );
+    }
+
+    #[test]
+    fn a_sealed_aws_triple_resolves_with_and_without_a_session_token() {
+        let two_legs = format!(
+            "access_key: {}, secret_key: {}",
+            sealed("AKIA"),
+            sealed("secret")
+        );
+        let yaml = |body: &str| {
+            format!(
+                r#"
+providers:
+  - id: bedrock
+    wire: anthropic_messages
+    transport: bedrock
+    region: us-east-1
+    credential: {{kind: aws, {body}}}
+    models: ["claude-*"]
+"#
+            )
+        };
+
+        let providers = Config::from_yaml(&yaml(&two_legs), "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), TEST_ORG))
+            .expect("resolves");
+        assert_eq!(
+            providers[0].credential,
+            Credential::Aws {
+                access_key: "AKIA".into(),
+                secret_key: "secret".into(),
+                session_token: None,
+                region: "us-east-1".into(),
+            }
+        );
+
+        let three = format!("{two_legs}, session_token: {}", sealed("session"));
+        let providers = Config::from_yaml(&yaml(&three), "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), TEST_ORG))
+            .expect("resolves");
+        assert!(matches!(
+            &providers[0].credential,
+            Credential::Aws { session_token: Some(t), .. } if t == "session"
+        ));
+    }
+
+    /// The `ModelSpec` hazard, closed for credentials.
+    ///
+    /// A misspelled `session_token` that deserialized to "no session token"
+    /// would produce a credential that signs without one and fails upstream,
+    /// with nothing in the config to point at. Refused at parse instead.
+    #[test]
+    fn a_misspelled_sealed_field_is_refused_rather_than_dropped() {
+        let good = format!(
+            "{{kind: aws, access_key: {}, secret_key: {}, session_token: {}}}",
+            sealed("AKIA"),
+            sealed("secret"),
+            sealed("session")
+        );
+        serde_yaml::from_str::<SealedCredential>(&good).expect("the spelling it writes");
+
+        let typo = good.replace("session_token:", "sesion_token:");
+        assert!(
+            serde_yaml::from_str::<SealedCredential>(&typo).is_err(),
+            "a field this does not recognise is version skew, not a default"
+        );
+    }
+
+    /// A control-plane document that picked up a stale `*_env` field is not
+    /// ambiguous: the sealed field is the newer statement, and nothing reads
+    /// the variable.
+    #[test]
+    fn a_sealed_credential_wins_over_a_leftover_env_field() {
+        let yaml = format!(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    credential: {{kind: api_key, key: {}}}
+    models: ["claude-*"]
+"#,
+            sealed("sk-from-the-control-plane")
+        );
+        let providers = Config::from_yaml(&yaml, "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), TEST_ORG))
+            .expect("resolves");
+        assert_eq!(
+            providers[0].credential,
+            Credential::ApiKey("sk-from-the-control-plane".into())
+        );
+    }
+
+    /// The generalization R1 introduces, stated as a test because routing has
+    /// never seen it.
+    ///
+    /// While a Bedrock credential was three environment variables, an absent
+    /// triple was indistinguishable from a typo in one of them, so `optional`
+    /// could not apply and a bedrock provider could never be "configured,
+    /// routable, and unusable". With one field it can, which means
+    /// `ModelFacts.unavailable` can be true for bedrock for the first time.
+    #[test]
+    fn an_optional_bedrock_provider_may_have_no_credential_at_all() {
+        let yaml = r#"
+providers:
+  - id: bedrock
+    wire: anthropic_messages
+    transport: bedrock
+    region: us-east-1
+    optional: true
+    models: ["claude-*"]
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), TEST_ORG))
+            .expect("optional says this deployment expects to run without it");
+        assert_eq!(providers[0].credential, Credential::None);
+        assert!(
+            providers[0].credential_absent,
+            "routable, and refused with a pointer at the fix"
+        );
+    }
+
+    /// The other half of that: without `optional`, a bedrock provider with no
+    /// credential is still the boot failure it has always been. `optional` is
+    /// what separates a deployment that means it from a half-written config.
+    #[test]
+    fn a_bedrock_provider_without_optional_still_needs_a_credential() {
+        let yaml = r#"
+providers:
+  - id: bedrock
+    wire: anthropic_messages
+    transport: bedrock
+    region: us-east-1
+    models: ["claude-*"]
+"#;
+        let err = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), TEST_ORG))
+            .expect_err("nothing said this was deliberate");
+        assert!(
+            matches!(err, ConfigError::WrongCredentialKind { found, .. }
+                if found == "no credential"),
+            "{err:?}"
+        );
+    }
+
+    /// `credential_absent` must stay false for a provider that never asked for
+    /// a credential. That is a local model server, it needs no auth, and
+    /// marking it unavailable would take a working upstream out of service.
+    #[test]
+    fn a_provider_that_wants_no_credential_is_not_absent() {
+        let yaml = r#"
+providers:
+  - id: local
+    wire: openai_chat_completions
+    base_url: http://127.0.0.1:11434
+    optional: true
+    models: ["llama-*"]
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&opener_for(sealing_key(), TEST_ORG))
+            .expect("an upstream with no auth is configured, not broken");
+        assert_eq!(providers[0].credential, Credential::None);
+        assert!(!providers[0].credential_absent);
+    }
+
+    /// A YAML file is loaded by a path that holds no master key, so a sealed
+    /// credential in one is a document pointed at the wrong loader. Refused
+    /// rather than ignored: ignoring it would fall through to the `*_env`
+    /// fields and could reach a different account.
+    #[test]
+    fn the_env_opener_refuses_sealed_material_rather_than_ignoring_it() {
+        let yaml = http_with_sealed("api_key", &format!("key: {}", sealed("sk-sealed")));
+        let err = Config::from_yaml(&yaml, "test")
+            .unwrap()
+            .resolve(&env(&[("ANTHROPIC_API_KEY", "sk-from-the-environment")]))
+            .expect_err("the environment path cannot open sealed material");
+        assert!(
+            matches!(err, ConfigError::CredentialUnavailable { .. }),
+            "{err:?}"
         );
     }
 }

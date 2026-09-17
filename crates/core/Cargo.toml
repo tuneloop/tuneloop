@@ -26,3 +26,5 @@ aws-sdk-s3 = "1"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 redis = { version = "1.2.2", features = ["tokio-comp", "connection-manager"] }
 async-trait = "0.1.92"
+aes-gcm = "0.10"
+hex = "0.4"

@@ -55,10 +55,11 @@ pub struct Resolved {
     /// Metered or subscription. Decides whether a recorded cost is an invoice
     /// or plan consumption; see `config::Billing`.
     pub billing: Billing,
-    /// The credential variable this provider asked for and did not get, when
-    /// `optional` let the gateway boot anyway. Routing still reaches it; the
-    /// request is refused with this named, rather than silently rerouted.
-    pub missing_credential_env: Option<String>,
+    /// Set when `optional` let the gateway start without a credential this
+    /// provider asked for. Routing still reaches it; the request is refused
+    /// with a pointer at the fix, rather than silently rerouted to whichever
+    /// provider the wire defaults to and billed somewhere nobody meant.
+    pub credential_absent: bool,
     /// Whether this provider accepts the caller's own credential in place of
     /// ours. See `ResolvedProvider::allow_client_credential`.
     pub allow_client_credential: bool,
@@ -351,7 +352,7 @@ impl Registry {
             credential: provider.credential.clone(),
             price_list: provider.price_list.clone(),
             billing: provider.billing,
-            missing_credential_env: provider.missing_credential_env.clone(),
+            credential_absent: provider.credential_absent,
             allow_client_credential: provider.allow_client_credential,
             strip_path_prefix: provider.strip_path_prefix.clone(),
             upstream_model,
@@ -412,7 +413,7 @@ mod tests {
     fn registry(yaml: &str) -> Registry {
         let providers = Config::from_yaml(yaml, "test")
             .expect("parses")
-            .resolve(&|_| Some("test-credential".to_string()))
+            .resolve(&|_| Ok("test-credential".to_string()))
             .expect("resolves");
         Registry::build(providers).expect("builds")
     }

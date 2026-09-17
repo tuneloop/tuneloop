@@ -4272,7 +4272,7 @@ tiers:
     fn registry(yaml: &str) -> Registry {
         let providers = crate::config::Config::from_yaml(yaml, "test")
             .expect("parses")
-            .resolve(&|_| Some("test-credential".to_string()))
+            .resolve(&|_| Ok("test-credential".to_string()))
             .expect("resolves");
         Registry::build(providers).expect("builds")
     }

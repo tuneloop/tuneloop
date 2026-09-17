@@ -340,7 +340,7 @@ Per-org usage from `requests` filtered on `org_id`. Fact tables only, nothing pr
 
 ## Gateway track
 
-### R0 — Tenant plumbing with one hardcoded tenant *(reversible; no schema change, no behaviour change)*
+### R0 — Tenant plumbing with one hardcoded tenant *(reversible; no schema change, no behaviour change)* — **done**
 Delete `CacheScope::SELF_HOSTED` (`cache.rs:319`) and thread an explicit tenant through all ten
 production sites — `app.rs` 215, 960, 1342, 1460, 1491, 1523, 1626; `shadow.rs` 118, 164;
 **`capture.rs:658`** — from a single `AppState`-level constant. Add the tenant parameter to
@@ -367,7 +367,35 @@ rides along and old frames still deserialize.
 (`capture.rs:1116`) and cache tests (`cache.rs:1157, 1589`) all exercise key shapes; they change
 value, not structure.
 
-### R1 — Sealed credentials in `Config`, still loaded from YAML *(reversible)*
+### R1 — Sealed credentials in `Config`, still loaded from YAML *(reversible)* — **done**
+
+Four things landed differently from the sketch below, each for a reason worth keeping:
+
+- **`ConfigError::MissingEnv` became `CredentialUnavailable { provider, reason }`**, not
+  `SealedCredential { .. }`. The variant has to serve both eras while the `*_env` shim survives, and
+  a variant named `SealedCredential` firing because `$ZAI_API_KEY` is unset would misdirect whoever
+  reads it. The variable moved from a field into `reason`.
+- **The `resolve` closure domain is `CredentialRef<'_>`** — `Env(&str) | Sealed(&Sealed)` — rather
+  than a bare sealed blob. A pure-sealed domain would have left the env path untestable for the
+  R1–R4 window, and that path still carries ~20 tests' worth of invariants. `resolve` still knows
+  nothing about master keys or org ids; the closure that answers it is where those meet. The opener
+  returns `Result<String, OpenError>` where `OpenError::Absent` ("never set", which `optional`
+  tolerates) and `OpenError::Failed` ("set, and will not open", which nothing tolerates) are
+  distinguished — **`optional` must never excuse a credential that fails to decrypt**, or a wrong
+  master key degrades into traffic billed somewhere nobody chose.
+- **`Provider::wants_credential` splits from `names_credential`.** They differ exactly on bedrock:
+  the transport cannot be called unauthenticated, so a bedrock provider that names nothing is
+  *unavailable*, while an HTTP provider that names nothing is a local model server needing no auth.
+  Collapsing the two either breaks local model servers or makes the R1 generalization unreachable.
+- **`SealedCredential` carries `deny_unknown_fields`.** A misspelled `session_token` would otherwise
+  be dropped in silence and sign without one — the `ModelSpec` untagged-`flatten` hazard, in a place
+  where the failure is a credential rather than a capability.
+
+The cross-implementation vector is checked in at `crates/core/data/sealed-vectors.json`, with the
+Node script that produced it beside it at `sealed-vectors.mjs` and a throwaway key in both.
+`sealed::tests::the_typescript_vectors_open` is the test that fails if either side moves the tag;
+it was confirmed to fail against a tag-prepended blob before being relied on.
+
 Add `aes-gcm` to `crates/core`. Add `SealedCredential`; swap `Config::resolve`'s closure domain from
 env-var name to sealed blob (`config.rs:497-500` — the `&dyn Fn` injection point already exists and is
 what ~20 tests use, so keep it); replace `missing_credential_env` (`config.rs:461-465`,

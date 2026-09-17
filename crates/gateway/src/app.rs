@@ -494,7 +494,12 @@ async fn bedrock_count_tokens(
     in_flight.upstream_url = uri.to_string();
     in_flight.request_body = client_body;
 
-    let plan = match credential_plan(&resolved, key.client_credential_available, &inbound_headers) {
+    let plan = match credential_plan(
+        &resolved,
+        key.client_credential_available,
+        &inbound_headers,
+        None,
+    ) {
         Ok(plan) => plan,
         Err(response) => return response,
     };
@@ -1465,7 +1470,7 @@ fn model_facts(resolved: &Resolved) -> ModelFacts {
             tuneloop_core::classify::price_key(resolved),
             &resolved.upstream_model,
         ),
-        unavailable: resolved.missing_credential_env.is_some(),
+        unavailable: resolved.credential_absent,
         // Filled in by `RegistryModels`, which is the only thing that holds a
         // memo to ask. Left false here so that the registry's answer stays a
         // statement about configuration alone.
@@ -1714,6 +1719,10 @@ async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, 
 /// the condition is the *pair*: a provider holding no credential and not
 /// opting in is an upstream that wants no credential — a local model server —
 /// and attaching nothing is the right answer there.
+///
+/// `config_version` names the snapshot this refusal was decided under. It is
+/// `None` only while the gateway still boots from a YAML file, which has no
+/// version to name.
 // A `Response` is a chunky `Err`, but this is the request path: both callers
 // return it immediately, so there is nothing to gain by boxing it first.
 #[allow(clippy::result_large_err)]
@@ -1721,6 +1730,7 @@ fn credential_plan<'a>(
     resolved: &'a Resolved,
     client_credential_available: bool,
     inbound_headers: &HeaderMap,
+    config_version: Option<i64>,
 ) -> Result<CredentialPlan<'a>, Response> {
     if resolved.allow_client_credential
         && client_credential_available
@@ -1743,12 +1753,20 @@ fn credential_plan<'a>(
     // models cannot fall through to the wire's default and reach an account
     // nobody meant to bill, and the 403 names the variable rather than leaving
     // the caller to interpret an upstream 401.
-    if let Some(var) = &resolved.missing_credential_env {
+    if resolved.credential_absent {
         return Err(forbidden(&format!(
-            "provider `{}` has no credential: `{var}` is unset. It is marked `optional`, \
-             so the gateway started without it; set the variable and restart to use \
-             these models.",
+            "provider `{}` has no credential. It is marked `optional`, so this gateway \
+             serves the rest of its config without it; add the credential to the \
+             provider and publish to use these models.{}",
             resolved.provider_id,
+            // Naming the version the refusal was decided under is what makes a
+            // support answer checkable: a caller who has just published sees
+            // immediately whether the gateway is still serving the old one, and
+            // the 30s reconcile explains itself instead of looking like a bug.
+            match config_version {
+                Some(v) => format!(" (serving config version {v})"),
+                None => String::new(),
+            },
         )));
     }
 
@@ -2008,6 +2026,7 @@ fn outbound_for(
         resolved,
         inbound.client_credential_available,
         inbound.headers,
+        None,
     ) {
         Ok(plan) => plan,
         Err(response) => return Err(Refusal::new(response, "credential_refused")),
@@ -2160,7 +2179,7 @@ async fn relay(
             // one pre-dispatch refusal a sibling could answer is a missing
             // credential, and routing already declines that option before the
             // request gets here: `ModelFacts::unavailable` is read from
-            // `missing_credential_env` at request time, not at startup. What is
+            // `credential_absent` at request time, not at startup. What is
             // left — no adapter for the pair, no response encoder, a URI that
             // will not build — is a permanent fact about *this* model and
             // wire, and the memo's cooldown would misreport it as transient.
@@ -2711,11 +2730,11 @@ mod tests {
     /// credential at all, where the answer would be the provider's own 401 and
     /// the cause would be invisible.
     #[test]
-    fn an_optional_provider_missing_its_key_refuses_and_names_the_variable() {
+    fn an_optional_provider_missing_its_key_refuses() {
         let mut resolved = provider(false, Credential::None);
-        resolved.missing_credential_env = Some("OPENCODE_GO_API_KEY".to_string());
+        resolved.credential_absent = true;
 
-        let plan = credential_plan(&resolved, false, &HeaderMap::new());
+        let plan = credential_plan(&resolved, false, &HeaderMap::new(), None);
         let response = plan
             .err()
             .expect("a provider with no credential must refuse");
@@ -2787,7 +2806,7 @@ mod tests {
     async fn a_routed_request_refused_for_its_credential_still_records_a_row() {
         let (state, mut rx) = recording_state();
         let mut resolved = provider(false, Credential::None);
-        resolved.missing_credential_env = Some("ANTHROPIC_API_KEY".to_string());
+        resolved.credential_absent = true;
 
         let response = answered(
             relay(
@@ -2862,7 +2881,7 @@ mod tests {
             credential,
             price_list: "anthropic".to_string(),
             billing: Billing::Metered,
-            missing_credential_env: None,
+            credential_absent: false,
             allow_client_credential,
             strip_path_prefix: None,
             upstream_model: "claude-opus-5".to_string(),
@@ -2914,7 +2933,7 @@ mod tests {
     #[test]
     fn a_subscription_caller_forwards_their_own_credential() {
         let resolved = provider(true, Credential::None);
-        let plan = credential_plan(&resolved, true, &with_authorization())
+        let plan = credential_plan(&resolved, true, &with_authorization(), None)
             .expect("the caller brought a credential, which is the whole point");
         assert!(matches!(plan, CredentialPlan::ForwardClient));
     }
@@ -2924,14 +2943,14 @@ mod tests {
         let resolved = provider(true, Credential::None);
 
         // Our header, but nothing in `Authorization` to forward.
-        let response = credential_plan(&resolved, true, &HeaderMap::new())
+        let response = credential_plan(&resolved, true, &HeaderMap::new(), None)
             .err()
             .expect("nothing to forward and nothing of ours to substitute");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
         // A credential is present, but it is the gateway key itself: it
         // authenticated the caller and is not theirs to send upstream.
-        let response = credential_plan(&resolved, false, &with_authorization())
+        let response = credential_plan(&resolved, false, &with_authorization(), None)
             .err()
             .expect("that `Authorization` is ours, not the caller's");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -2940,7 +2959,7 @@ mod tests {
     #[test]
     fn a_provider_holding_a_key_still_serves_everyone() {
         let resolved = provider(true, Credential::ApiKey("sk-test".to_string()));
-        let plan = credential_plan(&resolved, true, &HeaderMap::new())
+        let plan = credential_plan(&resolved, true, &HeaderMap::new(), None)
             .expect("our own key is the fallback a mixed fleet runs on");
         assert!(matches!(
             plan,
@@ -3031,7 +3050,7 @@ providers:
             "test",
         )
         .expect("parses")
-        .resolve(&|_| Some("test-credential".to_string()))
+        .resolve(&|_| Ok("test-credential".to_string()))
         .expect("resolves");
         Registry::build(providers).expect("builds")
     }
@@ -3056,9 +3075,102 @@ providers:
             "test",
         )
         .expect("parses")
-        .resolve(&|_| Some("test-credential".to_string()))
+        .resolve(&|_| Ok("test-credential".to_string()))
         .expect("resolves");
         Registry::build(providers).expect("builds")
+    }
+
+    /// A case routing has never seen, introduced by R1.
+    ///
+    /// While a Bedrock credential was three environment variables, an absent
+    /// triple could not be told from a typo in one of them, so `optional`
+    /// never applied to bedrock and `ModelFacts.unavailable` was reachable
+    /// only through an HTTP provider's `api_key_env`. With the credential as
+    /// one field it is reachable for bedrock too — which means routing's
+    /// decline path now sees a *signed* transport it must refuse, and the
+    /// whole point of `optional` is that it refuses rather than falling
+    /// through to whichever provider the wire defaults to.
+    #[test]
+    fn an_optional_bedrock_provider_with_no_credential_reads_as_unavailable() {
+        let providers = tuneloop_core::config::Config::from_yaml(
+            r#"
+providers:
+  - id: bedrock
+    wire: anthropic_messages
+    transport: bedrock
+    region: us-east-1
+    optional: true
+    models: [claude-opus-5]
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    models: [claude-sonnet-5]
+"#,
+            "test",
+        )
+        .expect("parses")
+        .resolve(&|r| match r {
+            tuneloop_core::config::CredentialRef::Env(_) => Ok("sk-test".to_string()),
+            tuneloop_core::config::CredentialRef::Sealed(_) => {
+                Err(tuneloop_core::config::OpenError::Absent)
+            }
+        })
+        .expect("optional says this deployment expects to run without it");
+
+        let registry = Registry::build(providers).expect("builds");
+        let health = LocalHealth::new();
+        let models = RegistryModels::new(&registry, TENANT, Wire::AnthropicMessages, &health, None);
+
+        let bedrock = models.look_up("claude-opus-5").expect("still resolves");
+        assert!(
+            bedrock.unavailable,
+            "configured, routable, and unusable -- which is what `optional` means"
+        );
+        assert!(
+            !bedrock.down,
+            "unavailable is a statement about config; down is a cooldown"
+        );
+
+        let anthropic = models.look_up("claude-sonnet-5").expect("resolves");
+        assert!(
+            !anthropic.unavailable,
+            "one provider's missing credential says nothing about another's"
+        );
+    }
+
+    /// The refusal a caller actually receives for that provider. It must point
+    /// at the control plane, not at a variable to export: under the control
+    /// plane there is no variable, and telling someone to restart the gateway
+    /// would be advice that cannot work.
+    #[tokio::test]
+    async fn a_credential_absent_refusal_points_at_the_control_plane() {
+        let mut resolved = provider(false, Credential::None);
+        resolved.credential_absent = true;
+
+        let response = credential_plan(&resolved, false, &HeaderMap::new(), Some(7))
+            .err()
+            .expect("routable, and unusable");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("a body")
+            .to_bytes();
+        let body = String::from_utf8_lossy(&bytes).to_string();
+
+        assert!(body.contains("anthropic"), "names the provider: {body}");
+        assert!(body.contains("publish"), "names the fix: {body}");
+        assert!(
+            body.contains("config version 7"),
+            "names the snapshot the refusal was decided under: {body}"
+        );
+        assert!(
+            !body.contains("unset") && !body.contains("restart"),
+            "the pre-control-plane advice cannot work any more: {body}"
+        );
     }
 
     /// The decision-path half of the scope, which is the half that actually
@@ -3212,7 +3324,7 @@ providers:
             "test",
         )
         .expect("parses")
-        .resolve(&|_| Some("test-credential".to_string()))
+        .resolve(&|_| Ok("test-credential".to_string()))
         .expect("resolves");
         Registry::build(providers).expect("builds")
     }
@@ -3348,7 +3460,7 @@ providers:
                 "test",
             )
             .expect("parses")
-            .resolve(&|_| Some("test-credential".to_string()))
+            .resolve(&|_| Ok("test-credential".to_string()))
             .expect("resolves");
             let app = router(AppState {
                 tenant: TENANT.into(),
@@ -3437,7 +3549,7 @@ providers:
             credential: Credential::BedrockBearer("bedrock-key".to_string()),
             price_list: "anthropic".to_string(),
             billing: Billing::Metered,
-            missing_credential_env: None,
+            credential_absent: false,
             allow_client_credential: false,
             strip_path_prefix: None,
             upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
@@ -3836,7 +3948,7 @@ providers:
         // A local model server: no credential because none is needed, which is
         // not the same as no credential because the caller must bring one.
         let resolved = provider(false, Credential::None);
-        let plan = credential_plan(&resolved, true, &HeaderMap::new())
+        let plan = credential_plan(&resolved, true, &HeaderMap::new(), None)
             .expect("attaching nothing is the right answer here");
         assert!(matches!(plan, CredentialPlan::Provider(Credential::None)));
     }

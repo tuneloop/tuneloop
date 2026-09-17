@@ -317,7 +317,7 @@ mod tests {
             credential: Credential::BedrockBearer("bedrock-key".to_string()),
             price_list: "anthropic".to_string(),
             billing: Billing::Metered,
-            missing_credential_env: None,
+            credential_absent: false,
             allow_client_credential: false,
             strip_path_prefix: None,
             upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),

@@ -68,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
     // config outlives the call, at the cost of one clone per process start.
     let providers = config
         .clone()
-        .resolve(&|name| std::env::var(name).ok())
+        .resolve(&tuneloop_core::config::env_opener)
         .context("resolving provider credentials")?;
 
     for provider in &providers {
