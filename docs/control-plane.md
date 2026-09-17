@@ -416,7 +416,42 @@ routing's decline path will see cases it never has. Worth one test.
 
 *Coverage: excellent* — `config.rs:1108-1622` is the best-covered code in the repo. Be aggressive.
 
-### R2 — Schema and store API *(reversible)*
+### R2 — Schema and store API *(reversible)* — **done**
+
+Four things landed differently from the sketch below:
+
+- **`organizations` is migrated by the gateway, not the control plane.** C0's list and R2's both
+  named it, which cannot both hold. The rule taken is ownership by reader: `router migrate` owns
+  what the data plane queries — `organizations`, `org_config_versions`, `api_keys`, `requests` —
+  and the control plane's runner owns everything only it touches. That also decides
+  `org_config_versions.published_by`, which is a bare `text` with no FK: `users` lives in the other
+  ledger, and a reference across that boundary would fail the gateway's migrations on a database
+  the control plane has not touched yet.
+- **`KeyIdentity` lives in `crates/core/src/keys.rs`, not in the gateway.** The store produces it
+  and `auth.rs` consumes it, so one type crosses the boundary rather than a row shape and a mapping
+  that can drift.
+- **Expiry is enforced now, not in R4.** `019` adds the column, so the gateway must not accept a key
+  whose expiry it can read — and the loading query deliberately keeps rows for a day past expiry, so
+  an in-process check is the only thing standing between that window and a key that works for
+  another day. `has_expired` on the identity, a distinct 401 from the extractor, and `expired` as a
+  third state in `router keys list`.
+- **`ApiKey` does *not* gain `org_id`.** The extractor resolves the identity and drops it, because
+  until R3 the tenant every request is served under is `AppState.tenant`, and a second answer to
+  "which org is this" that nothing reconciles with the first is how two answers quietly disagree.
+  R3 flips both at once.
+
+`from_raw_keys` is gone, so the `ROUTER_API_KEYS` shim now names `BOOTSTRAP_TENANT` explicitly in
+`main.rs` — the one place where "a deployment configured by a file and an environment variable has
+exactly one organization" is written down, and it is deleted with the rest of the shim in R5.
+Database rows win a hash collision with the environment, because the org a row names is known and
+the shim's is a stand-in.
+
+Store coverage is no longer zero: `store::postgres_backed` is nine `#[ignore]`d tests on the
+`cache_redis` precedent, each in its own schema, covering the 019 delete against a reconstructed
+pre-017 database, the composite FK, the cascade, the expiry window and the `(org_id, version)` pair
+match. The delete, the composite key and the pair match were each confirmed to fail before they
+passed.
+
 `017_organizations.sql`, `018_org_config_versions.sql` (with the composite FK, which must land here
 because the reference is circular), `019_api_keys_org.sql`.
 

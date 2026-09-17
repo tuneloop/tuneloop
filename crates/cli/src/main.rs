@@ -150,6 +150,15 @@ enum KeyAction {
     Create {
         #[arg(long)]
         name: String,
+        /// The organization this key authenticates as.
+        ///
+        /// Required, with no default. Every request a key serves is billed,
+        /// cached, pinned and health-tracked under its organization, so a key
+        /// that had to guess one would be a key whose traffic lands somewhere
+        /// nobody chose. The org must already exist -- organizations are
+        /// created by signing up, not by minting a key.
+        #[arg(long)]
+        org: String,
     },
     /// Show every key, with how it has actually been used.
     List,
@@ -169,42 +178,68 @@ async fn main() -> Result<()> {
     {
         let store = tuneloop_core::store::Store::connect(database_url).await?;
         match action {
-            KeyAction::Create { name } => {
+            KeyAction::Create { name, org } => {
                 let minted = tuneloop_core::keys::mint()?;
-                store.create_key(&minted, name).await?;
+                // The foreign key is what refuses an org that does not exist,
+                // but its message is about constraint names. Say the useful
+                // thing instead: there is no way to create an organization from
+                // here, and that is deliberate.
+                store
+                    .create_key(&minted, name, org)
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                        "{error}\n\nIf `{org}` is not an organization that exists, nothing here \
+                         will create it: organizations come from signing up in the control \
+                         plane. `select id, name from organizations;` lists the ones this \
+                         database holds."
+                    )
+                    })?;
                 // The key alone on stdout, everything else on stderr, so
-                // `KEY=$(router keys create --name x)` captures just the key.
+                // `KEY=$(router keys create --name x --org y)` captures just
+                // the key.
                 println!("{}", minted.raw);
                 eprintln!();
                 eprintln!("  id    {}", minted.id);
                 eprintln!("  name  {name}");
+                eprintln!("  org   {org}");
                 eprintln!();
                 eprintln!("  Shown once. Only its hash is stored.");
             }
             KeyAction::List => {
                 let records = store.list_keys().await?;
                 if records.is_empty() {
-                    println!("no keys yet: router keys create --name <name>");
+                    println!("no keys yet: router keys create --name <name> --org <org>");
                     return Ok(());
                 }
                 println!(
-                    "{:<16} {:<16} {:<14} {:<9} {:>8}  LAST USED",
-                    "ID", "NAME", "PREFIX", "STATE", "REQUESTS",
+                    "{:<16} {:<16} {:<16} {:<14} {:<9} {:>8}  LAST USED",
+                    "ID", "ORG", "NAME", "PREFIX", "STATE", "REQUESTS",
                 );
+                let now = now_ms();
                 for record in &records {
                     // Usage comes from captured requests, not a counter the
                     // request path would have to maintain.
                     let (count, last) = store.key_usage(&record.prefix).await?;
+                    // Expiry is shown beside revocation rather than folded into
+                    // it: both mean the gateway refuses the key, and which one
+                    // it is decides whether re-minting or un-revoking is the
+                    // fix. Revoked wins when a key is both, because that is the
+                    // deliberate act.
+                    let state = if !record.is_active() {
+                        "revoked"
+                    } else if record.expires_at_ms.is_some_and(|at| now >= at) {
+                        "expired"
+                    } else {
+                        "active"
+                    };
                     println!(
-                        "{:<16} {:<16} {:<14} {:<9} {:>8}  {}",
+                        "{:<16} {:<16} {:<16} {:<14} {:<9} {:>8}  {}",
                         record.id,
+                        truncate(&record.org_id, 16),
                         truncate(&record.name, 16),
                         record.prefix,
-                        if record.is_active() {
-                            "active"
-                        } else {
-                            "revoked"
-                        },
+                        state,
                         count,
                         last.map(|ms| format!("{} UTC", clock(ms as u64)))
                             .unwrap_or_else(|| "never".into()),

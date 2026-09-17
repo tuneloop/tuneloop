@@ -2754,7 +2754,7 @@ mod tests {
                 prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
                 classifier: None,
                 client: crate::client::build(),
-                keys: KeySet::from_raw_keys([TEST_KEY]),
+                keys: KeySet::for_tests(TEST_KEY, TENANT),
                 capture: Some(capture),
                 health: Arc::new(LocalHealth::new()),
             },
@@ -3470,7 +3470,7 @@ providers:
                 prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
                 classifier: None,
                 client: crate::client::build(),
-                keys: KeySet::from_raw_keys([TEST_KEY]),
+                keys: KeySet::for_tests(TEST_KEY, TENANT),
                 capture: None,
                 health: Arc::new(LocalHealth::new()),
             });
@@ -3972,7 +3972,7 @@ providers:
             prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
             classifier: None,
             client: crate::client::build(),
-            keys: KeySet::from_raw_keys([TEST_KEY]),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
             capture: None,
             health: Arc::new(LocalHealth::new()),
         })
@@ -4017,7 +4017,7 @@ providers:
             prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
             classifier: None,
             client: crate::client::build(),
-            keys: KeySet::from_raw_keys([TEST_KEY]),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
             capture: None,
             health,
         });
@@ -4289,6 +4289,55 @@ providers:
             assert_eq!(status, StatusCode::OK, "{name}");
             assert_eq!(body["model"], "claude-haiku-4-5", "{name}");
         }
+    }
+
+    /// An expired key is refused, and told which of the two things went wrong.
+    ///
+    /// Expiry is enforced here rather than by the query that loads the key set,
+    /// and this is the case that distinction exists for: the query keeps rows
+    /// for a day past their expiry so the payload does not grow forever, so a
+    /// key an hour past expiry is still in memory and still resolves. If the
+    /// only check were in SQL, it would keep working for the rest of that day.
+    ///
+    /// The distinct message is not cosmetic. "Invalid" sends its holder looking
+    /// for a typo in a key that is exactly right.
+    #[tokio::test]
+    async fn an_expired_key_is_refused_and_says_which_problem_it_is() {
+        use tuneloop_core::keys::{hash_hex, prefix_of, KeyIdentity};
+
+        let keys = KeySet::default();
+        keys.replace([(
+            hash_hex(TEST_KEY),
+            KeyIdentity {
+                org_id: TENANT.into(),
+                key_id: "k_expired".into(),
+                prefix: prefix_of(TEST_KEY),
+                expires_at_ms: Some(crate::capture::now_ms() - 3_600_000),
+            },
+        )]);
+
+        let (pins, _) = held_on_haiku().await;
+        let app = router(AppState {
+            tenant: TENANT.into(),
+            registry: Arc::new(branch_registry()),
+            routing: Some(Arc::new(branch_tiers())),
+            pins: Arc::new(pins),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            classifier: None,
+            client: crate::client::build(),
+            keys,
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+        });
+
+        let (status, body) =
+            get_route_with(app, "session_id=sess-a", &[(GATEWAY_KEY_HEADER, TEST_KEY)]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("expired"),
+            "an expired key must not read as an invalid one: {body}"
+        );
     }
 
     /// `CONNECT.md:25`'s two-header form, which the script passes through

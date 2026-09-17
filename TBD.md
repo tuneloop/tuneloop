@@ -15,6 +15,22 @@ was confirmed to fail against a tag-prepended blob. But this repo has no CI at a
 `.github/workflows`, and nothing runs `scripts/*-check.py` automatically either. Until that exists,
 "on every commit" is a person remembering to run `cargo test`.
 
+### Two migration runners will share one database
+R2 put `organizations` and `org_config_versions` in the gateway's migration set, because the gateway
+reads both. `docs/control-plane.md` §C0 also lists `organizations` among the control plane's own
+migrations, which cannot both be true. The rule taken here is **ownership by reader**: `router
+migrate` owns what the data plane queries, and the control plane's runner owns `users`,
+`auth_sessions`, `invites` and the normalized provider/routing rows. C0 must therefore *depend on*
+`organizations` rather than create it — and must not name its ledger table `schema_migrations`, or
+its `001` and this repo's `001_init` collide in one primary key. Nothing enforces either constraint
+yet; the first control-plane migration is where it gets tested.
+
+### There is no way to create an organization outside the control plane
+`router keys create --org` requires an org that exists, and nothing in this repo creates one — by
+design, since onboarding is the control plane's job. Until C0 ships, minting a key on a fresh
+database means an `insert into organizations` by hand. `ROUTER_API_KEYS` is the bridge and is why
+that window is survivable; it closes in R5.
+
 ### `optional` on bedrock changes what routing can see
 R1 made `credential_absent` reachable for the bedrock transport for the first time, so
 `ModelFacts.unavailable` can now be true for a signed transport and routing's decline path sees a
@@ -48,8 +64,11 @@ them have not landed.
   missing model silently prices as free.
 - Pin TTL (`MIN_PIN_TTL_MS`), health cooldown bounds, timeouts and pool sizes stay compiled-in
   constants in `crates/core/src/constants.rs`.
-- `019`'s `delete from api_keys` is verified by hand, not by test — store-level query coverage is
-  zero across the repo. *(R2)*
+- ~~`019`'s `delete from api_keys` is verified by hand, not by test — store-level query coverage is
+  zero across the repo.~~ *Closed in R2:* `store::postgres_backed` runs against a real Postgres in a
+  schema per test, and `keys_that_predate_organizations_are_deleted_by_the_upgrade` reconstructs the
+  pre-017 database and asserts the deletion. It is `#[ignore]`d on the Redis tests' precedent, so
+  with no CI it still only runs when someone runs it — see the first entry above.
 - Whether any `scripts/*.py` harness depends on `router.config.yaml`'s *contents* (not just writing
   it) was not verified; if one asserts a specific tier ladder, R5's rewrite is larger than "publish
   a snapshot instead". *(R5)*

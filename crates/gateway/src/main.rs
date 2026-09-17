@@ -20,6 +20,7 @@ use tuneloop_core::cache::{LocalTable, PrefixTable};
 use tuneloop_core::cache_redis::RedisTable;
 use tuneloop_core::constants::DEFAULT_HEALTH_COOLDOWN_MS;
 use tuneloop_core::health::LocalHealth;
+use tuneloop_core::keys::KeyIdentity;
 use tuneloop_core::pin::{LocalPins, PinTable};
 use tuneloop_core::pin_redis::RedisPins;
 use tuneloop_core::store::Store;
@@ -153,13 +154,9 @@ async fn main() -> anyhow::Result<()> {
     // additive escape hatch for CI and first boot. Refusing to start with none
     // is deliberate: an unauthenticated proxy holding provider credentials is
     // worse than a proxy that will not boot.
-    let keys = auth::KeySet::from_raw_keys(
-        std::env::var("ROUTER_API_KEYS")
-            .unwrap_or_default()
-            .split(',')
-            .filter(|key| !key.trim().is_empty())
-            .collect::<Vec<_>>(),
-    );
+    let env_keys = env_key_identities();
+    let keys = auth::KeySet::default();
+    keys.replace(env_keys.clone());
 
     let prefix_table = open_prefix_table().await?;
     let pin_table = open_pin_table().await?;
@@ -196,14 +193,7 @@ async fn main() -> anyhow::Result<()> {
 
             // The keys the database holds, refreshed on a timer so a
             // revocation takes effect without a restart.
-            let env_hashes: Vec<String> = std::env::var("ROUTER_API_KEYS")
-                .unwrap_or_default()
-                .split(',')
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty())
-                .map(|k| tuneloop_core::keys::hash_hex(&k))
-                .collect();
-            refresh_keys(&store, &keys, &env_hashes).await;
+            refresh_keys(&store, &keys, &env_keys).await;
             tracing::info!(keys = keys.len(), "gateway keys loaded");
 
             let key_store = Store::connect(&url)
@@ -213,7 +203,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(KEY_REFRESH_INTERVAL).await;
-                    refresh_keys(&key_store, &key_set, &env_hashes).await;
+                    refresh_keys(&key_store, &key_set, &env_keys).await;
                 }
             });
 
@@ -242,7 +232,8 @@ async fn main() -> anyhow::Result<()> {
 
     if keys.is_empty() {
         bail!(
-            "no gateway keys. Run `router keys create --name <name>`, or set ROUTER_API_KEYS \
+            "no gateway keys. Run `router keys create --name <name> --org <org>`, or set \
+             ROUTER_API_KEYS \
              to one or more comma-separated keys"
         );
     }
@@ -376,12 +367,54 @@ async fn open_blob_store() -> anyhow::Result<AnyBlobStore> {
     }
 }
 
-/// Pull the active key hashes from the database, keeping any supplied by the
+/// The keys `ROUTER_API_KEYS` names, as identities belonging to the bootstrap
+/// organization.
+///
+/// This is the second half of the same shim as the YAML config file: a
+/// deployment configured by a file and an environment variable has one
+/// organization, and this is where that fact is written down. A key from the
+/// database names its own org and does not come through here.
+///
+/// The `key_id` is synthetic because there is no row to take one from. It is
+/// shaped to be recognisable in a log line as what it is -- a key the
+/// environment supplied, not one anybody minted or can revoke without a
+/// redeploy.
+fn env_key_identities() -> Vec<(String, KeyIdentity)> {
+    std::env::var("ROUTER_API_KEYS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(|key| {
+            let prefix = tuneloop_core::keys::prefix_of(key);
+            (
+                tuneloop_core::keys::hash_hex(key),
+                KeyIdentity {
+                    org_id: BOOTSTRAP_TENANT.to_string(),
+                    key_id: format!("env_{prefix}"),
+                    prefix,
+                    // The environment cannot express one, and a key that lives
+                    // in a deployment's secret expires when it is removed from
+                    // there.
+                    expires_at_ms: None,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Pull the active keys from the database, keeping any supplied by the
 /// environment. A failed refresh leaves the previous set in place: a database
 /// blip must not lock every developer out mid-session.
-async fn refresh_keys(store: &Store, keys: &auth::KeySet, env_hashes: &[String]) {
-    match store.active_key_hashes().await {
-        Ok(hashes) => keys.replace_hashes(hashes.into_iter().chain(env_hashes.iter().cloned())),
+///
+/// The environment's keys are chained *first*, so that a database row wins a
+/// collision -- collecting into a map keeps the last value for a repeated key.
+/// A key present in both is one the control plane knows about, and the org it
+/// names there is the real answer; the shim's bootstrap org is a stand-in for
+/// not knowing.
+async fn refresh_keys(store: &Store, keys: &auth::KeySet, env_keys: &[(String, KeyIdentity)]) {
+    match store.active_keys().await {
+        Ok(rows) => keys.replace(env_keys.iter().cloned().chain(rows)),
         Err(error) => {
             tracing::warn!(%error, "could not refresh gateway keys; keeping the current set")
         }

@@ -12,7 +12,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls};
 
 use crate::blob::BlobRef;
-use crate::keys::{KeyRecord, Minted};
+use crate::keys::{KeyIdentity, KeyRecord, Minted};
 use crate::record::{CaptureRecord, UsageSource};
 
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -71,10 +71,26 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "016_target_prefix_tokens",
         include_str!("../../../migrations/016_target_prefix_tokens.sql"),
     ),
-    // 017-019 are reserved for the organization tables themselves. This one is
-    // numbered past them because it is independent of all three -- `org_id` is
-    // a bare string with no foreign key -- and shipping it first lets the
-    // column start filling before anything reads it.
+    // 017 and 018 must stay adjacent and in this order: the reference between
+    // `organizations` and `org_config_versions` is circular, so the table is
+    // created first and the composite foreign key added second.
+    (
+        "017_organizations",
+        include_str!("../../../migrations/017_organizations.sql"),
+    ),
+    (
+        "018_org_config_versions",
+        include_str!("../../../migrations/018_org_config_versions.sql"),
+    ),
+    (
+        "019_api_keys_org",
+        include_str!("../../../migrations/019_api_keys_org.sql"),
+    ),
+    // Numbered past 017-019 but shipped before them, because it is independent
+    // of all three -- `org_id` on `requests` is a bare string with no foreign
+    // key -- and shipping it first let the column start filling before
+    // anything read it. A database that took 020 already runs 017-019 after
+    // it, which is fine for the same reason: nothing here depends on that.
     (
         "020_requests_org",
         include_str!("../../../migrations/020_requests_org.sql"),
@@ -105,6 +121,27 @@ pub enum StoreError {
     },
     #[error("query: {0}")]
     Query(#[source] tokio_postgres::Error),
+}
+
+/// One organization and the snapshot it should be running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgPointer {
+    pub org_id: String,
+    /// None means the organization exists but has published nothing.
+    pub active_config_version: Option<i64>,
+}
+
+/// One published configuration snapshot.
+///
+/// `compiled` is left as JSON here rather than parsed into a `Config`, because
+/// the store's job is to fetch rows and a snapshot that does not parse is a
+/// per-organization failure the caller has to handle -- one org's malformed
+/// publish must not fail the query that fetched everyone else's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub org_id: String,
+    pub version: i64,
+    pub compiled: serde_json::Value,
 }
 
 pub struct Store {
@@ -326,11 +363,22 @@ impl Store {
 
     // ---- gateway keys ----
 
-    pub async fn create_key(&self, minted: &Minted, name: &str) -> Result<(), StoreError> {
+    /// Mint a key against an organization.
+    ///
+    /// There is no orgless key. A `org_id` naming a row that does not exist is
+    /// refused by the foreign key rather than producing a key that would
+    /// authenticate as a tenant with no configuration behind it.
+    pub async fn create_key(
+        &self,
+        minted: &Minted,
+        name: &str,
+        org_id: &str,
+    ) -> Result<(), StoreError> {
         self.client
             .execute(
-                "insert into api_keys (id, name, prefix, hash) values ($1, $2, $3, $4)",
-                &[&minted.id, &name, &minted.prefix, &minted.hash],
+                "insert into api_keys (id, org_id, name, prefix, hash)
+                 values ($1, $2, $3, $4, $5)",
+                &[&minted.id, &org_id, &name, &minted.prefix, &minted.hash],
             )
             .await
             .map_err(StoreError::Query)?;
@@ -341,8 +389,9 @@ impl Store {
         let rows = self
             .client
             .query(
-                "select id, name, prefix, hash,
+                "select id, org_id, name, prefix, hash,
                         (extract(epoch from created_at) * 1000)::bigint,
+                        (extract(epoch from expires_at) * 1000)::bigint,
                         (extract(epoch from revoked_at) * 1000)::bigint
                  from api_keys order by created_at",
                 &[],
@@ -354,11 +403,13 @@ impl Store {
             .iter()
             .map(|row| KeyRecord {
                 id: row.get(0),
-                name: row.get(1),
-                prefix: row.get(2),
-                hash: row.get(3),
-                created_at_ms: row.get::<_, i64>(4) as u64,
-                revoked_at_ms: row.get::<_, Option<i64>>(5).map(|v| v as u64),
+                org_id: row.get(1),
+                name: row.get(2),
+                prefix: row.get(3),
+                hash: row.get(4),
+                created_at_ms: row.get::<_, i64>(5) as u64,
+                expires_at_ms: row.get::<_, Option<i64>>(6).map(|v| v as u64),
+                revoked_at_ms: row.get::<_, Option<i64>>(7).map(|v| v as u64),
             })
             .collect())
     }
@@ -376,14 +427,106 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Every hash the gateway should currently accept.
-    pub async fn active_key_hashes(&self) -> Result<Vec<String>, StoreError> {
+    /// Every key the gateway should currently hold, with the organization each
+    /// one authenticates as.
+    ///
+    /// Two filters, for two different reasons. `revoked_at is null` is
+    /// authoritative: a revoked key is gone, and the only lag is how long until
+    /// the next refresh. `expires_at` is **not** enforced here -- the window
+    /// deliberately reaches a day past expiry, because the check that matters
+    /// happens in process when a key is presented, where it can be exact rather
+    /// than granular to a refresh interval. The bound exists only so the
+    /// payload does not grow forever with keys that expired last year.
+    pub async fn active_keys(&self) -> Result<Vec<(String, KeyIdentity)>, StoreError> {
         let rows = self
             .client
-            .query("select hash from api_keys where revoked_at is null", &[])
+            .query(
+                "select hash, org_id, id, prefix,
+                        (extract(epoch from expires_at) * 1000)::bigint
+                 from api_keys
+                 where revoked_at is null
+                   and (expires_at is null or expires_at > now() - interval '1 day')",
+                &[],
+            )
             .await
             .map_err(StoreError::Query)?;
-        Ok(rows.iter().map(|row| row.get(0)).collect())
+
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get(0),
+                    KeyIdentity {
+                        org_id: row.get(1),
+                        key_id: row.get(2),
+                        prefix: row.get(3),
+                        expires_at_ms: row.get::<_, Option<i64>>(4).map(|v| v as u64),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    // ---- organizations and published configuration ----
+
+    /// Which snapshot each organization should be running.
+    ///
+    /// The cheap half of a reconcile: every org, and the version it points at.
+    /// A null pointer is an org that exists and has published nothing, which is
+    /// a state the gateway must refuse explicitly rather than read as absent.
+    pub async fn org_pointers(&self) -> Result<Vec<OrgPointer>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "select id, active_config_version from organizations order by id",
+                &[],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+
+        Ok(rows
+            .iter()
+            .map(|row| OrgPointer {
+                org_id: row.get(0),
+                active_config_version: row.get(1),
+            })
+            .collect())
+    }
+
+    /// The expensive half, asked only for the pairs that actually changed.
+    ///
+    /// Takes `(org_id, version)` pairs rather than a list of orgs so that an
+    /// org already running the version it points at costs nothing: in steady
+    /// state this is called with an empty slice and returns without a query.
+    /// The pair is also what makes the answer unambiguous -- asking for an org
+    /// would race a publish and return a version the caller never asked for.
+    pub async fn snapshots(&self, pairs: &[(String, i64)]) -> Result<Vec<Snapshot>, StoreError> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let org_ids: Vec<&str> = pairs.iter().map(|(org, _)| org.as_str()).collect();
+        let versions: Vec<i64> = pairs.iter().map(|(_, version)| *version).collect();
+
+        let rows = self
+            .client
+            .query(
+                "select org_id, version, compiled
+                 from org_config_versions
+                 where (org_id, version) in (
+                     select * from unnest($1::text[], $2::bigint[]))",
+                &[&org_ids, &versions],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+
+        Ok(rows
+            .iter()
+            .map(|row| Snapshot {
+                org_id: row.get(0),
+                version: row.get(1),
+                compiled: row.get(2),
+            })
+            .collect())
     }
 
     /// How a key has actually been used, derived from captured requests rather
@@ -557,5 +700,438 @@ mod tests {
             "placeholders must run $1..=${} in order, matching the column list",
             columns.len()
         );
+    }
+}
+
+/// Queries checked against a real Postgres.
+///
+/// Ignored by default, on the same footing as the Redis-backed tests: they need
+/// a server, and a suite that silently skips its only coverage of a surface is
+/// worse than one that says it has none. Each test runs in a schema of its own,
+/// so they are safe to run in parallel and none of them owns the database.
+///
+/// ```text
+/// docker run -d --rm --name tuneloop-test-pg -p 5433:5432 \
+///     -e POSTGRES_PASSWORD=test -e POSTGRES_DB=tuneloop_test postgres:17-alpine
+/// TUNELOOP_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:5433/tuneloop_test \
+///     cargo test -p tuneloop-core postgres_backed -- --ignored
+/// ```
+///
+/// This is where the milestone that made every key belong to an organization
+/// gets its coverage. `019` deletes rows, the composite foreign key between
+/// `organizations` and `org_config_versions` is circular, and neither is a
+/// thing a unit test over Rust can have an opinion about.
+#[cfg(test)]
+mod postgres_backed {
+    use super::*;
+    use crate::keys::mint;
+
+    /// The constraint a failure names, which is the only part of a Postgres
+    /// error that says *which* rule was broken -- `Display` renders every one
+    /// of them as "db error".
+    fn violated(error: &tokio_postgres::Error) -> &str {
+        error
+            .as_db_error()
+            .and_then(|db| db.constraint())
+            .unwrap_or_else(|| panic!("expected a constraint violation, got: {error:?}"))
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// A connection whose every unqualified name resolves into a schema nobody
+    /// else is using.
+    async fn scratch() -> (Store, String) {
+        let url = std::env::var("TUNELOOP_TEST_DATABASE_URL")
+            .expect("TUNELOOP_TEST_DATABASE_URL must name a database for these tests");
+        let store = Store::connect(&url).await.expect("connecting");
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let schema = format!("t{unique}_{:x}", std::process::id());
+        store
+            .client
+            .batch_execute(&format!(
+                "create schema {schema}; set search_path to {schema}"
+            ))
+            .await
+            .expect("a schema of our own");
+        (store, schema)
+    }
+
+    async fn migrated() -> (Store, String) {
+        let (store, schema) = scratch().await;
+        store.migrate().await.expect("migrating");
+        (store, schema)
+    }
+
+    async fn org(store: &Store, id: &str) {
+        store
+            .client
+            .execute(
+                "insert into organizations (id, name, slug) values ($1, $1, $1)",
+                &[&id],
+            )
+            .await
+            .expect("creating an organization");
+    }
+
+    async fn publish(store: &Store, org_id: &str, version: i64, compiled: serde_json::Value) {
+        store
+            .client
+            .execute(
+                "insert into org_config_versions (org_id, version, compiled)
+                 values ($1, $2, $3)",
+                &[&org_id, &version, &compiled],
+            )
+            .await
+            .expect("publishing");
+    }
+
+    /// The upgrade as it actually happens: a database that has been running
+    /// this gateway, with keys in it, meeting 017-019 for the first time.
+    ///
+    /// Constructed by applying everything *except* those three and recording
+    /// them as done, which is the state of every deployment that took `020`.
+    /// The assertion is the destructive one -- keys that predate organizations
+    /// are deleted rather than assigned one -- and it is the only statement in
+    /// the whole milestone that cannot be undone by deploying the old binary.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn keys_that_predate_organizations_are_deleted_by_the_upgrade() {
+        let (store, _schema) = scratch().await;
+
+        store
+            .client
+            .batch_execute(
+                "create table if not exists schema_migrations (
+                     version text primary key,
+                     applied_at timestamptz not null default now())",
+            )
+            .await
+            .expect("the ledger");
+        for (version, sql) in MIGRATIONS {
+            if version.starts_with("017")
+                || version.starts_with("018")
+                || version.starts_with("019")
+            {
+                continue;
+            }
+            store.client.batch_execute(sql).await.expect(version);
+            store
+                .client
+                .execute(
+                    "insert into schema_migrations (version) values ($1)",
+                    &[version],
+                )
+                .await
+                .expect("recording");
+        }
+
+        store
+            .client
+            .execute(
+                "insert into api_keys (id, name, prefix, hash)
+                 values ('k_old', 'laptop', 'tl_sk_oldkey', 'deadbeef')",
+                &[],
+            )
+            .await
+            .expect("a key from before organizations existed");
+
+        let applied = store.migrate().await.expect("the upgrade");
+        assert_eq!(
+            applied,
+            vec![
+                "017_organizations".to_string(),
+                "018_org_config_versions".to_string(),
+                "019_api_keys_org".to_string(),
+            ],
+            "only the three organization migrations should have been outstanding"
+        );
+
+        let remaining: i64 = store
+            .client
+            .query_one("select count(*) from api_keys", &[])
+            .await
+            .expect("counting")
+            .get(0);
+        assert_eq!(
+            remaining, 0,
+            "a key with no organization cannot be given one, so it goes"
+        );
+
+        // And the column it could not satisfy is now mandatory, which is what
+        // makes the deletion a one-off rather than a thing that recurs.
+        let nullable: String = store
+            .client
+            .query_one(
+                "select is_nullable from information_schema.columns
+                 where table_schema = current_schema()
+                   and table_name = 'api_keys' and column_name = 'org_id'",
+                &[],
+            )
+            .await
+            .expect("describing api_keys")
+            .get(0);
+        assert_eq!(nullable, "NO");
+    }
+
+    /// Running the whole set twice must be a no-op the second time. The two
+    /// `add constraint` statements have no `if not exists` form and are guarded
+    /// by hand, which is exactly the kind of guard that is wrong until it runs.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn migrating_twice_changes_nothing_the_second_time() {
+        let (store, _schema) = migrated().await;
+        let again = store.migrate().await.expect("migrating again");
+        assert!(again.is_empty(), "nothing should have been outstanding");
+
+        // The ledger is not the only thing being asserted: run the two guarded
+        // files' statements directly, as a database with a wiped ledger would.
+        for (version, sql) in MIGRATIONS {
+            if version.starts_with("018") || version.starts_with("019") {
+                store
+                    .client
+                    .batch_execute(sql)
+                    .await
+                    .unwrap_or_else(|error| panic!("re-running {version}: {error}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_key_cannot_name_an_organization_that_does_not_exist() {
+        let (store, _schema) = migrated().await;
+        let minted = mint().unwrap();
+        let error = store
+            .create_key(&minted, "laptop", "org_nobody")
+            .await
+            .expect_err("a key must not hang from nothing");
+        let StoreError::Query(error) = error else {
+            panic!("expected a query error, got: {error:?}");
+        };
+        assert_eq!(violated(&error), "api_keys_org_id_fkey");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn every_key_answers_with_its_own_organization() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+
+        let alpha = mint().unwrap();
+        let beta = mint().unwrap();
+        store
+            .create_key(&alpha, "alpha", "org_alpha")
+            .await
+            .unwrap();
+        store.create_key(&beta, "beta", "org_beta").await.unwrap();
+
+        let active = store.active_keys().await.expect("reading the set");
+        let found = |hash: &str| {
+            active
+                .iter()
+                .find(|(h, _)| h == hash)
+                .map(|(_, identity)| identity.clone())
+        };
+        let alpha_identity = found(&alpha.hash).expect("alpha's key");
+        let beta_identity = found(&beta.hash).expect("beta's key");
+
+        assert_eq!(alpha_identity.org_id, "org_alpha");
+        assert_eq!(alpha_identity.key_id, alpha.id);
+        assert_eq!(alpha_identity.prefix, alpha.prefix);
+        assert_eq!(alpha_identity.expires_at_ms, None);
+        assert_eq!(beta_identity.org_id, "org_beta");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_revoked_key_leaves_the_set_and_a_lately_expired_one_does_not() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+
+        let revoked = mint().unwrap();
+        let lately = mint().unwrap();
+        let ancient = mint().unwrap();
+        for (key, name) in [
+            (&revoked, "revoked"),
+            (&lately, "lately"),
+            (&ancient, "ancient"),
+        ] {
+            store.create_key(key, name, "org_alpha").await.unwrap();
+        }
+        store.revoke_key(&revoked.id).await.unwrap();
+        store
+            .client
+            .batch_execute(&format!(
+                "update api_keys set expires_at = now() - interval '1 hour' where id = '{}';
+                 update api_keys set expires_at = now() - interval '30 days' where id = '{}'",
+                lately.id, ancient.id
+            ))
+            .await
+            .unwrap();
+
+        let active = store.active_keys().await.expect("reading the set");
+        let holds = |hash: &str| active.iter().any(|(h, _)| h == hash);
+
+        assert!(!holds(&revoked.hash), "revocation is authoritative");
+        // Still held, deliberately: the request path refuses it exactly, and
+        // the query's job is only to stop the payload growing forever.
+        assert!(
+            holds(&lately.hash),
+            "a key that expired an hour ago is still loaded, and refused in process"
+        );
+        assert!(!holds(&ancient.hash), "and one from last month is not");
+
+        let lately_identity = active
+            .iter()
+            .find(|(h, _)| h == &lately.hash)
+            .map(|(_, i)| i.clone())
+            .unwrap();
+        assert!(
+            lately_identity.has_expired(now_ms()),
+            "the expiry has to survive the round trip, or the in-process check has nothing to read"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn an_organization_that_has_published_nothing_points_at_nothing() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        publish(&store, "org_beta", 1, serde_json::json!({"providers": []})).await;
+        store
+            .client
+            .execute(
+                "update organizations set active_config_version = 1 where id = 'org_beta'",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let pointers = store.org_pointers().await.expect("reading pointers");
+        assert_eq!(
+            pointers,
+            vec![
+                OrgPointer {
+                    org_id: "org_alpha".into(),
+                    active_config_version: None
+                },
+                OrgPointer {
+                    org_id: "org_beta".into(),
+                    active_config_version: Some(1)
+                },
+            ]
+        );
+    }
+
+    /// The composite key, which is the whole reason 018 exists as its own file.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_pointer_cannot_name_another_organizations_version() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        publish(&store, "org_beta", 7, serde_json::json!({"providers": []})).await;
+
+        let error = store
+            .client
+            .execute(
+                "update organizations set active_config_version = 7 where id = 'org_alpha'",
+                &[],
+            )
+            .await
+            .expect_err("alpha has published no version 7");
+        assert_eq!(violated(&error), "organizations_active_config_version_fkey");
+
+        // And a version nobody published at all is refused the same way.
+        assert!(store
+            .client
+            .execute(
+                "update organizations set active_config_version = 99 where id = 'org_beta'",
+                &[],
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn snapshots_answers_exactly_the_pairs_it_was_asked_for() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        publish(&store, "org_alpha", 1, serde_json::json!({"n": "alpha-1"})).await;
+        publish(&store, "org_alpha", 2, serde_json::json!({"n": "alpha-2"})).await;
+        publish(&store, "org_beta", 1, serde_json::json!({"n": "beta-1"})).await;
+
+        // In steady state nothing has changed and this is the call that gets
+        // made, so it must cost nothing rather than fetch everything.
+        assert!(store.snapshots(&[]).await.unwrap().is_empty());
+
+        let mut found = store
+            .snapshots(&[("org_alpha".into(), 2), ("org_beta".into(), 1)])
+            .await
+            .expect("fetching");
+        found.sort_by(|a, b| a.org_id.cmp(&b.org_id));
+
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].org_id, "org_alpha");
+        assert_eq!(found[0].version, 2);
+        assert_eq!(found[0].compiled["n"], "alpha-2");
+        assert_eq!(found[1].compiled["n"], "beta-1");
+
+        // The pair is what is matched, not either half of it: asking for a
+        // version one org has and another does not must not cross the wires.
+        let crossed = store
+            .snapshots(&[("org_beta".into(), 2)])
+            .await
+            .expect("fetching");
+        assert!(crossed.is_empty(), "beta has no version 2: {crossed:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn deleting_an_organization_takes_its_keys_and_its_versions_with_it() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        publish(&store, "org_alpha", 1, serde_json::json!({"providers": []})).await;
+        store
+            .client
+            .execute(
+                "update organizations set active_config_version = 1 where id = 'org_alpha'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let key = mint().unwrap();
+        store.create_key(&key, "laptop", "org_alpha").await.unwrap();
+
+        // Including while the circular pointer is set, which is the case that
+        // would deadlock a naive pair of constraints.
+        store
+            .client
+            .execute("delete from organizations where id = 'org_alpha'", &[])
+            .await
+            .expect("an organization can be deleted");
+
+        assert!(store.active_keys().await.unwrap().is_empty());
+        assert!(store.org_pointers().await.unwrap().is_empty());
+        let versions: i64 = store
+            .client
+            .query_one("select count(*) from org_config_versions", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(versions, 0);
     }
 }

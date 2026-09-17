@@ -20,16 +20,49 @@ const PUBLIC_PREFIX: &str = "tl_sk_";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRecord {
     pub id: String,
+    /// The organization this key authenticates as. Every key has one; there is
+    /// no orgless key and no default org to fall back to.
+    pub org_id: String,
     pub name: String,
     pub prefix: String,
     pub hash: String,
     pub created_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
     pub revoked_at_ms: Option<u64>,
 }
 
 impl KeyRecord {
     pub fn is_active(&self) -> bool {
         self.revoked_at_ms.is_none()
+    }
+}
+
+/// What a presented key resolves to.
+///
+/// The gateway holds these in memory keyed by hash and never touches the
+/// database on the request path, so this carries everything a request needs to
+/// know about the key that authenticated it. It is what turns a bearer token
+/// into a tenant: the `org_id` here is the one that builds the request's pin,
+/// cache and health keys and is stamped on its capture record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyIdentity {
+    pub org_id: String,
+    /// `api_keys.id` for a key that came from the database. The prefix is six
+    /// hex characters and carries no uniqueness constraint, so this is the only
+    /// stable name for *which* key.
+    pub key_id: String,
+    pub prefix: String,
+    /// Absent means no expiry.
+    ///
+    /// Checked where the key is presented rather than where the set is loaded,
+    /// so that a key expiring between two refreshes stops working at the moment
+    /// it expires and not up to a refresh interval later.
+    pub expires_at_ms: Option<u64>,
+}
+
+impl KeyIdentity {
+    pub fn has_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms.is_some_and(|at| now_ms >= at)
     }
 }
 
@@ -130,14 +163,40 @@ mod tests {
         let key = mint().unwrap();
         let mut record = KeyRecord {
             id: key.id,
+            org_id: "org_acme".into(),
             name: "laptop".into(),
             prefix: key.prefix,
             hash: key.hash,
             created_at_ms: 0,
+            expires_at_ms: None,
             revoked_at_ms: None,
         };
         assert!(record.is_active());
         record.revoked_at_ms = Some(1);
         assert!(!record.is_active());
+    }
+
+    fn identity(expires_at_ms: Option<u64>) -> KeyIdentity {
+        KeyIdentity {
+            org_id: "org_acme".into(),
+            key_id: "k_abc".into(),
+            prefix: "tl_sk_abcdef".into(),
+            expires_at_ms,
+        }
+    }
+
+    #[test]
+    fn a_key_with_no_expiry_never_expires() {
+        assert!(!identity(None).has_expired(u64::MAX));
+    }
+
+    #[test]
+    fn expiry_is_reached_not_merely_approached() {
+        let key = identity(Some(1_000));
+        assert!(!key.has_expired(999));
+        // The moment itself is past, not the last instant of validity. A key
+        // that expires "at noon" must not still work at noon.
+        assert!(key.has_expired(1_000));
+        assert!(key.has_expired(1_001));
     }
 }
