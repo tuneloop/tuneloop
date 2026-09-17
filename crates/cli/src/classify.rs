@@ -24,7 +24,17 @@
 //! record what a router would have been told, so that the distribution exists
 //! before a rule is written against it, and so the savings figure the product
 //! publishes is computed from real counterfactuals.
+//!
+//! **One worker per organization.** The model that answers a classification is
+//! the one that organization published, reached on the credential it sealed, and
+//! priced against its own provider's list. So the organization is not a filter
+//! applied to a queue this worker drains — it is what the worker *is*, fixed
+//! when the worker is built from one snapshot, and the claim asks for it first.
+//! A single worker sweeping the table would spend one tenant's Bedrock account
+//! labelling another tenant's prompts and write the answer into a column the
+//! second tenant reads as their own.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -33,22 +43,11 @@ use tuneloop_core::classify::{self, Complexity, TaskType};
 use tuneloop_core::config::Wire;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
-use tuneloop_core::store::Store;
+use tuneloop_core::store::{ClaimedTurn, Store};
 
 /// Rows claimed per pass. Small: the queue is polled on a timer, and a smaller
 /// batch means a crash re-runs less work.
 const BATCH: i64 = 20;
-
-/// A row waiting to be labelled.
-struct Claimed {
-    id: String,
-    blob: Option<String>,
-    /// The route that served it, which is what says the body's shape.
-    path: String,
-    /// The headers the client sent, as captured. The classifier reads the repo
-    /// out of these rather than out of the body — see `classify::extract`.
-    headers: serde_json::Value,
-}
 
 /// The exact call, kept so a label that looks wrong can be traced to what was
 /// asked rather than argued about from the request body it came from.
@@ -111,9 +110,18 @@ pub struct Pass {
 }
 
 pub struct Worker<B: BlobStore> {
-    store: Store,
-    blobs: B,
-    client: crate::http::Client,
+    /// Whose traffic this worker labels, and whose alone.
+    ///
+    /// Held rather than passed, because it is not a parameter of the work — it
+    /// is what selects the model, the credential and the price list this worker
+    /// was built with, and a claim under a different one would label rows with
+    /// a model their organization never published.
+    org_id: String,
+    /// Shared: one connection and one blob store serve every organization's
+    /// worker, and the workers run one after another rather than at once.
+    store: Arc<Store>,
+    blobs: Arc<B>,
+    client: Arc<crate::http::Client>,
     resolved: Resolved,
     /// Where the call goes and what authenticates it, decided once at startup.
     /// Shared with the request-path classifier so that "Bedrock only, bearer
@@ -128,14 +136,16 @@ pub struct Worker<B: BlobStore> {
 
 impl<B: BlobStore> Worker<B> {
     pub fn new(
-        store: Store,
-        blobs: B,
-        client: crate::http::Client,
+        org_id: String,
+        store: Arc<Store>,
+        blobs: Arc<B>,
+        client: Arc<crate::http::Client>,
         resolved: Resolved,
         model_id: String,
     ) -> Result<Self> {
         let endpoint = classify::Endpoint::resolve(&model_id, &resolved)?;
         Ok(Self {
+            org_id,
             store,
             blobs,
             client,
@@ -145,64 +155,25 @@ impl<B: BlobStore> Worker<B> {
         })
     }
 
-    /// Hand back rows a previous run claimed and did not finish.
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Hand back rows a previous run of this organization's worker claimed and
+    /// did not finish.
     ///
-    /// Correct for one worker, which is what runs today. With two, this would
-    /// steal rows the other is mid-flight on — at which point the fix is a
-    /// claim timestamp rather than a startup sweep, and the conditional update
-    /// in `record` already makes the duplicate harmless.
+    /// Correct for one worker per organization, which is what runs today. With
+    /// two, this would steal rows the other is mid-flight on — at which point
+    /// the fix is a claim timestamp rather than a startup sweep, and the
+    /// conditional update in `record` already makes the duplicate harmless.
     pub async fn requeue_running(&self) -> Result<u64> {
-        let updated = self
-            .store
-            .client()
-            .execute(
-                "update requests set classifier_status = null where classifier_status = 'running'",
-                &[],
-            )
+        self.store
+            .requeue_classifier_running(&self.org_id)
             .await
-            .context("requeueing rows left running by a previous worker")?;
-        Ok(updated)
+            .context("requeueing rows left running by a previous worker")
     }
 
-    /// Claim a batch in one short transaction.
-    ///
-    /// The lock is held only for this statement — the model call happens after
-    /// it commits — because a transaction held open across a second of network
-    /// I/O is what turns a queue into an incident.
-    async fn claim(&self) -> Result<Vec<Claimed>> {
-        let rows = self
-            .store
-            .client()
-            .query(
-                "update requests set classifier_status = 'running'
-                 where id in (
-                     select id from requests
-                     where classifier_status is null
-                       and turn_kind in ('user', 'subagent')
-                     order by received_at
-                     limit $1
-                     for update skip locked
-                 )
-                 returning id, request_blob, path, record -> 'request_headers'",
-                &[&BATCH],
-            )
-            .await
-            .context("claiming a batch of rows to classify")?;
-
-        Ok(rows
-            .into_iter()
-            .map(|row| Claimed {
-                id: row.get(0),
-                blob: row.get(1),
-                path: row.get(2),
-                headers: row
-                    .get::<_, Option<serde_json::Value>>(3)
-                    .unwrap_or(serde_json::Value::Null),
-            })
-            .collect())
-    }
-
-    async fn classify(&self, claimed: &Claimed, evidence: &mut Evidence) -> Outcome {
+    async fn classify(&self, claimed: &ClaimedTurn, evidence: &mut Evidence) -> Outcome {
         let Some(reference) = claimed.blob.as_ref() else {
             return Outcome::NoBody;
         };
@@ -386,9 +357,14 @@ impl<B: BlobStore> Worker<B> {
         Ok(())
     }
 
-    /// Claim a batch, classify it, record it. Returns what it did.
+    /// Claim a batch of this organization's turns, classify them, record them.
+    /// Returns what it did.
     pub async fn run_once(&self) -> Result<Pass> {
-        let claimed = self.claim().await?;
+        let claimed = self
+            .store
+            .claim_for_classification(&self.org_id, BATCH)
+            .await
+            .context("claiming a batch of rows to classify")?;
         let mut pass = Pass {
             claimed: claimed.len(),
             ..Default::default()

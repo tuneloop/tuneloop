@@ -31,7 +31,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use tuneloop_core::config::{self, CredentialRef, Opener};
+use tuneloop_core::config::{self, Opener};
 use tuneloop_core::keys::KeyIdentity;
 use tuneloop_core::sealed::ConfigKey;
 use tuneloop_core::store::{OrgPointer, Snapshot, Store, StoreError};
@@ -93,7 +93,6 @@ pub async fn reconcile<S: ConfigSource>(
     keys: &KeySet,
     config_key: &ConfigKey,
     client: &TransportClient,
-    env_keys: &[(String, KeyIdentity)],
 ) -> Outcome {
     let mut outcome = Outcome::default();
 
@@ -101,7 +100,7 @@ pub async fn reconcile<S: ConfigSource>(
     // configuration must not also stop a revocation taking effect, and a
     // failure fetching keys must not stop a publish landing.
     reconcile_orgs(source, orgs, config_key, client, &mut outcome).await;
-    reconcile_keys(source, keys, env_keys, &mut outcome).await;
+    reconcile_keys(source, keys, &mut outcome).await;
     outcome
 }
 
@@ -276,15 +275,10 @@ async fn reconcile_orgs<S: ConfigSource>(
     }
 }
 
-async fn reconcile_keys<S: ConfigSource>(
-    source: &S,
-    keys: &KeySet,
-    env_keys: &[(String, KeyIdentity)],
-    outcome: &mut Outcome,
-) {
+async fn reconcile_keys<S: ConfigSource>(source: &S, keys: &KeySet, outcome: &mut Outcome) {
     match source.active_keys().await {
         Ok(rows) => {
-            keys.replace(env_keys.iter().cloned().chain(rows));
+            keys.replace(rows);
             outcome.keys = Some(keys.len());
         }
         Err(error) => {
@@ -308,7 +302,7 @@ fn build(
 ) -> Result<OrgRuntime, String> {
     let config = Config::from_json(snapshot.compiled.clone()).map_err(|e| e.to_string())?;
 
-    let open: Opener<'_> = &|reference| snapshot_opener(org_id, config_key, reference);
+    let open: Opener<'_> = &config::snapshot_opener(config_key, org_id);
     let providers = config.clone().resolve(open).map_err(|e| e.to_string())?;
 
     let routing = config.routing.clone();
@@ -357,33 +351,6 @@ fn build(
         routing,
         classifier,
     })
-}
-
-/// Opens sealed material, and **refuses a named environment variable**.
-///
-/// This is a security boundary, not a format preference. The `*_env` fields
-/// survive on `Provider` as a shim for the configuration *file*, and honouring
-/// them here would let any tenant publish `api_key_env: ANTHROPIC_API_KEY` and
-/// have the gateway hand them whatever its own process environment holds. One
-/// organization's publish must never be able to read another's credential, or
-/// the platform's.
-fn snapshot_opener(
-    org_id: &str,
-    config_key: &ConfigKey,
-    reference: CredentialRef<'_>,
-) -> Result<String, config::OpenError> {
-    match reference {
-        // The AAD is the organization id, so a row lifted from one tenant and
-        // dropped into another's snapshot does not open.
-        CredentialRef::Sealed(sealed) => config_key
-            .open(sealed, org_id)
-            .map_err(|e| config::OpenError::Failed(e.to_string())),
-        CredentialRef::Env(var) => Err(config::OpenError::Failed(format!(
-            "this provider names the environment variable `{var}`. A published configuration \
-             must carry a sealed credential; naming a variable would read the gateway's own \
-             environment, which belongs to no organization"
-        ))),
-    }
 }
 
 #[cfg(test)]
@@ -484,7 +451,7 @@ mod tests {
     }
 
     async fn pass(source: &Faked, orgs: &Orgs, keys: &KeySet) -> Outcome {
-        reconcile(source, orgs, keys, &key(), &crate::client::build(), &[]).await
+        reconcile(source, orgs, keys, &key(), &crate::client::build()).await
     }
 
     #[tokio::test]
@@ -678,7 +645,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_snapshot_naming_an_environment_variable_is_refused() {
+    async fn a_snapshot_naming_an_environment_variable_will_not_even_parse() {
         let orgs = Orgs::default();
         let keys = KeySet::default();
         let mut env_named = snapshot(ORG, 1, "claude-opus-5");
@@ -698,12 +665,16 @@ mod tests {
             ..Default::default()
         };
 
-        // Not a format complaint. A tenant who could name a variable could name
-        // the platform's own, and be handed it.
+        // R5 deleted the fields that could name a variable, so this is now
+        // refused one step earlier and more bluntly: `Provider` denies unknown
+        // fields, so the snapshot does not parse at all. That is the stronger
+        // form of the guarantee — there is no longer a document the opener can
+        // be handed that would read this process's environment — and the
+        // refusal still names the field, which is what an operator needs.
         assert_eq!(pass(&source, &orgs, &keys).await.broken, 1);
         let error = orgs.runtime(ORG).expect_err("refused");
         assert!(
-            error.to_string().contains("ANTHROPIC_API_KEY"),
+            error.to_string().contains("api_key_env"),
             "the reason has to name what was refused: {error}"
         );
     }
@@ -839,54 +810,6 @@ mod tests {
         assert!(outcome.pointers_failed);
         assert_eq!(outcome.keys, Some(0));
         assert!(keys.identify("tl_sk_test").is_none());
-    }
-
-    #[tokio::test]
-    async fn the_environment_shim_survives_a_refresh() {
-        let orgs = Orgs::default();
-        let keys = KeySet::default();
-        let env = vec![(
-            hash_hex("tl_sk_from_env"),
-            KeyIdentity {
-                org_id: ORG.to_string(),
-                key_id: "env_tl_sk_from_e".into(),
-                prefix: "tl_sk_from_e".into(),
-                expires_at_ms: None,
-            },
-        )];
-        let source = Faked {
-            pointers: Some(vec![pointer(ORG, Some(1))]),
-            snapshots: vec![snapshot(ORG, 1, "claude-opus-5")],
-            keys: Some(vec![identity(ORG)]),
-            ..Default::default()
-        };
-
-        reconcile(&source, &orgs, &keys, &key(), &crate::client::build(), &env).await;
-        assert!(keys.identify("tl_sk_from_env").is_some());
-        assert!(keys.identify("tl_sk_test").is_some());
-    }
-
-    #[test]
-    fn the_snapshot_opener_refuses_material_it_cannot_authenticate() {
-        let config_key = key();
-        let sealed = config_key.seal("secret", ORG).expect("seals");
-
-        assert_eq!(
-            snapshot_opener(ORG, &config_key, CredentialRef::Sealed(&sealed)),
-            Ok("secret".to_string())
-        );
-        assert!(
-            snapshot_opener("org_beta", &config_key, CredentialRef::Sealed(&sealed)).is_err(),
-            "the organization id is the AAD; another org's must not open it"
-        );
-
-        // `Failed`, never `Absent`. `optional` tolerates a credential that was
-        // never set and must never tolerate one that is set and will not open.
-        let Err(config::OpenError::Failed(_)) =
-            snapshot_opener("org_beta", &config_key, CredentialRef::Sealed(&sealed))
-        else {
-            panic!("a credential that will not open is a deployment fault, not an absence");
-        };
     }
 
     /// `Arc` sharing, asserted rather than assumed: a `Stale` organization must

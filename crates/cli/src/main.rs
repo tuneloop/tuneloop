@@ -6,11 +6,17 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use tuneloop_core::blob::AnyBlobStore;
+use tuneloop_core::config::{self, Opener, Wire};
 use tuneloop_core::record::CaptureRecord;
+use tuneloop_core::sealed::{ConfigKey, CONFIG_KEY_ENV};
 use tuneloop_core::spool::{Frame, Spool, SpoolReader};
+use tuneloop_core::store::{Snapshot, Store};
+use tuneloop_core::{Config, Registry};
 
 mod classify;
 mod http;
@@ -102,6 +108,10 @@ enum Command {
     /// credential the file names, validates the result with the same functions
     /// the gateway runs when it loads one, inserts an immutable version and
     /// points the organization at it. Picked up within one reconcile interval.
+    ///
+    /// The file is a *source* format: it may name environment variables, which
+    /// are read here and sealed, and which no published configuration can
+    /// express. See `publish.rs`.
     Publish {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
@@ -109,7 +119,14 @@ enum Command {
         #[arg(long)]
         org: String,
         /// The configuration to compile.
-        #[arg(long, default_value = "router.config.yaml")]
+        ///
+        /// Required, with no default. There was one -- `router.config.yaml`,
+        /// the configuration this repository used to ship -- and R5 deleted
+        /// that file along with the idea that a deployment's configuration is
+        /// something the repository owns. A default naming a path that does not
+        /// exist would fail with `No such file or directory` where the real
+        /// answer is "say which configuration".
+        #[arg(long)]
         config: PathBuf,
         /// A note shown beside the version.
         #[arg(long)]
@@ -160,9 +177,6 @@ enum Command {
     Classify {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
-        /// The gateway's config, for the `classifier:` section naming the model.
-        #[arg(long, env = "ROUTER_CONFIG", default_value = "router.config.yaml")]
-        config: PathBuf,
         /// Where compressed bodies live, when not using S3.
         #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
         blobs: PathBuf,
@@ -442,13 +456,12 @@ async fn main() -> Result<()> {
 
     if let Command::Classify {
         database_url,
-        config,
         blobs,
         once,
         interval,
     } = &cli.command
     {
-        return run_classifier(database_url, config, blobs, *once, *interval).await;
+        return run_classifier(database_url, blobs, *once, *interval).await;
     }
 
     if let Command::Prune { keep, apply } = &cli.command {
@@ -1109,86 +1122,249 @@ fn print_json_or_raw(bytes: &[u8]) {
     }
 }
 
-/// `HH:MM:SS` in UTC. Deliberately not local time: traces get compared across
-/// machines and a local-time column is a lie the moment they do.
-/// Resolve the classifier's model through the same registry the request path
-/// uses, so its credential, region and price list are the configured ones
-/// rather than a second copy that can drift out of step.
+/// One classifier per organization, rebuilt whenever one publishes.
+///
+/// The worker used to read the same configuration file the gateway did. It now
+/// reads what each organization published, for the same reason the gateway
+/// does: the classifier model, the credential that reaches it and the price
+/// list it is charged against are all per-organization facts, and a file on the
+/// pod can only hold one deployment's answer.
+///
+/// The shape mirrors `reconcile` in the gateway, minus the states: an
+/// organization whose snapshot will not build is *skipped*, because nothing is
+/// being served and the only cost of skipping is that its turns stay
+/// unlabelled. The version it failed at is remembered anyway, since a published
+/// snapshot is immutable and retrying the same one every thirty seconds would
+/// fail identically and say so every time.
 async fn run_classifier(
     database_url: &str,
-    config_path: &PathBuf,
     blobs: &PathBuf,
     once: bool,
     interval: u64,
 ) -> Result<()> {
-    let config = tuneloop_core::config::Config::load(config_path)
-        .with_context(|| format!("loading {}", config_path.display()))?;
-    let classifier = config.classifier.clone().context(
-        "no `classifier:` section in the config; name the model that answers classification calls",
-    )?;
-    let providers = config.clone().resolve(&tuneloop_core::config::env_opener)?;
-    let registry = tuneloop_core::registry::Registry::build(providers)?;
+    // Required, exactly as it is for the gateway: every published credential is
+    // sealed with it, so a worker without it could open nothing and would poll
+    // forever finding every organization unbuildable.
+    let config_key = ConfigKey::from_env().with_context(|| {
+        format!("{CONFIG_KEY_ENV} is required: the provider credentials this worker spends are sealed with it")
+    })?;
 
-    // Every model id the config names, checked in one place rather than here
-    // alone. This worker used to be the only thing that checked the classifier
-    // model, which meant the gateway never did and `routing:` -- added later,
-    // and read by the gateway rather than by this binary -- would have gone
-    // unchecked by whichever of the two started first.
-    config.check_models(&registry)?;
-
-    // Resolved here rather than per call: a model this gateway does not serve
-    // should fail at startup, not on the first row off the queue.
-    let resolved = registry
-        .resolve(
-            &classifier.model,
-            tuneloop_core::config::Wire::AnthropicMessages,
-        )
-        .with_context(|| format!("resolving the classifier model `{}`", classifier.model))?;
-
-    let store = tuneloop_core::store::Store::connect(database_url).await?;
-    let blob_store = match std::env::var("BLOB_S3_BUCKET") {
+    let store = Arc::new(Store::connect(database_url).await?);
+    let blob_store = Arc::new(match std::env::var("BLOB_S3_BUCKET") {
         Ok(bucket) => {
             let prefix = std::env::var("BLOB_S3_PREFIX").unwrap_or_else(|_| "blobs".to_string());
-            tuneloop_core::blob::AnyBlobStore::S3(
-                tuneloop_core::blob::S3BlobStore::new(bucket, prefix).await,
-            )
+            AnyBlobStore::S3(tuneloop_core::blob::S3BlobStore::new(bucket, prefix).await)
         }
-        Err(_) => {
-            tuneloop_core::blob::AnyBlobStore::Local(tuneloop_core::blob::LocalFs::open(blobs)?)
-        }
-    };
+        Err(_) => AnyBlobStore::Local(tuneloop_core::blob::LocalFs::open(blobs)?),
+    });
+    let client = Arc::new(http::Client::new());
 
-    let worker = classify::Worker::new(
-        store,
-        blob_store,
-        http::Client::new(),
-        resolved,
-        classifier.model.clone(),
-    )?;
-
-    let requeued = worker.requeue_running().await?;
-    if requeued > 0 {
-        println!("requeued {requeued} row(s) left running by a previous worker");
-    }
-    println!("classifying with {}", classifier.model);
-
+    let mut held: BTreeMap<String, Held> = BTreeMap::new();
     loop {
-        let pass = worker.run_once().await?;
-        if pass.claimed > 0 {
-            println!(
-                "{} claimed · {} labelled · {} failed · ${:.4}",
-                pass.claimed, pass.labelled, pass.failed, pass.cost_usd
-            );
+        refresh(&store, &config_key, &client, &blob_store, &mut held).await;
+
+        // Sequential across organizations, for the same reason each worker is
+        // sequential within one: the whole queue is tens of rows a day, and
+        // parallel bursts into one Bedrock account earn a throttle.
+        for (org_id, entry) in held.iter() {
+            let Some(worker) = entry.worker.as_ref() else {
+                continue;
+            };
+            match worker.run_once().await {
+                Ok(pass) if pass.claimed > 0 => println!(
+                    "{org_id}  {} claimed · {} labelled · {} failed · ${:.4}",
+                    pass.claimed, pass.labelled, pass.failed, pass.cost_usd
+                ),
+                Ok(_) => {}
+                // One organization's pass failing must not stop the others and
+                // must not stop the loop: the usual cause is a database blip,
+                // and the next pass is one interval away.
+                Err(error) => eprintln!("{org_id}  pass failed: {error:#}"),
+            }
         }
+
         if once {
             return Ok(());
         }
-        // Nothing to do means nothing arrived; sleeping is the whole backpressure
-        // mechanism and it needs no more than this.
+        // Nothing to do means nothing arrived; sleeping is the whole
+        // backpressure mechanism and it needs no more than this.
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
     }
 }
 
+/// One organization's classifier, and the version it was built from.
+struct Held {
+    /// The version last *attempted*, whether or not it produced a worker. Both
+    /// halves matter: an organization that publishes a snapshot with no
+    /// `classifier:` section must not be rebuilt every pass, and one whose
+    /// snapshot will not build must not be complained about every pass.
+    version: i64,
+    /// `None` when this organization publishes no classifier, or published one
+    /// that will not build. Its turns stay unlabelled, which is the right
+    /// answer to "nobody configured a classifier".
+    worker: Option<classify::Worker<AnyBlobStore>>,
+}
+
+/// Bring the set of workers in line with what the organizations table says.
+///
+/// Fails open, like the gateway's reconcile and for the same reason: a database
+/// blip must not stop the workers that are already running. The difference is
+/// that nothing here serves traffic, so there is no state to publish and no
+/// degraded counter to keep — a pass that learns nothing changes nothing.
+async fn refresh(
+    store: &Arc<Store>,
+    config_key: &ConfigKey,
+    client: &Arc<http::Client>,
+    blobs: &Arc<AnyBlobStore>,
+    held: &mut BTreeMap<String, Held>,
+) {
+    let pointers = match store.org_pointers().await {
+        Ok(pointers) => pointers,
+        Err(error) => {
+            eprintln!(
+                "could not read organizations; keeping the workers that are running: {error}"
+            );
+            return;
+        }
+    };
+
+    // An organization that was deleted, or that has unpublished its
+    // configuration, stops being classified. Its rows stay on the queue rather
+    // than being labelled by whatever it published last, which would record a
+    // decision nobody is pointing at any more.
+    let published: BTreeMap<&str, Option<i64>> = pointers
+        .iter()
+        .map(|p| (p.org_id.as_str(), p.active_config_version))
+        .collect();
+    held.retain(|org_id, _| published.get(org_id.as_str()).is_some_and(Option::is_some));
+
+    let fetch: Vec<(String, i64)> = pointers
+        .iter()
+        .filter_map(|p| p.active_config_version.map(|v| (p.org_id.clone(), v)))
+        .filter(|(org_id, version)| held.get(org_id).map(|h| h.version) != Some(*version))
+        .collect();
+    if fetch.is_empty() {
+        return;
+    }
+
+    let snapshots = match store.snapshots(&fetch).await {
+        Ok(snapshots) => snapshots,
+        Err(error) => {
+            eprintln!("could not read published configuration; keeping what is built: {error}");
+            return;
+        }
+    };
+
+    for snapshot in &snapshots {
+        let worker = match build_worker(snapshot, config_key, store, client, blobs) {
+            Ok(Some(worker)) => {
+                println!(
+                    "{}  classifying with {} (version {})",
+                    snapshot.org_id,
+                    worker.model_id(),
+                    snapshot.version
+                );
+                match worker.requeue_running().await {
+                    Ok(n) if n > 0 => {
+                        println!("{}  requeued {n} row(s) left running", snapshot.org_id)
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("{}  requeue failed: {error:#}", snapshot.org_id),
+                }
+                Some(worker)
+            }
+            // No `classifier:` section. Not a failure: most organizations
+            // publish none, and this is the shape every deployment that has not
+            // opted in has.
+            Ok(None) => {
+                if held.contains_key(&snapshot.org_id) {
+                    println!(
+                        "{}  version {} publishes no classifier; stopping",
+                        snapshot.org_id, snapshot.version
+                    );
+                }
+                None
+            }
+            Err(error) => {
+                eprintln!(
+                    "{}  version {} will not build a classifier: {error}",
+                    snapshot.org_id, snapshot.version
+                );
+                // Whatever was labelling keeps labelling. Which model answered
+                // is recorded per row, so the older one stays traceable.
+                held.remove(&snapshot.org_id).and_then(|h| h.worker)
+            }
+        };
+        held.insert(
+            snapshot.org_id.clone(),
+            Held {
+                version: snapshot.version,
+                worker,
+            },
+        );
+    }
+}
+
+/// One published snapshot into one organization's classifier.
+///
+/// `Ok(None)` is an organization that published no `classifier:` section, which
+/// is every deployment that has not opted in. Everything that can actually go
+/// wrong — a snapshot that will not parse, a credential that will not open, a
+/// classifier model no provider serves — is an error naming that one
+/// organization and nobody else.
+///
+/// A `String` rather than a typed error, on `reconcile::build`'s precedent and
+/// for the same reason: there is exactly one consumer, the line an operator
+/// reads beside an organization that is not being classified. What
+/// distinguishes these failures is the text, not a branch anybody takes. It is
+/// also why the message is composed here rather than layered with `context` —
+/// every error in this repository inlines its own source, so a chain-rendered
+/// one prints the reason twice.
+///
+/// The model is resolved here rather than on the first row off the queue, so a
+/// worker that cannot reach it says so at build time instead of claiming a row
+/// and failing on it.
+fn build_worker(
+    snapshot: &Snapshot,
+    config_key: &ConfigKey,
+    store: &Arc<Store>,
+    client: &Arc<http::Client>,
+    blobs: &Arc<AnyBlobStore>,
+) -> Result<Option<classify::Worker<AnyBlobStore>>, String> {
+    let config = Config::from_json(snapshot.compiled.clone()).map_err(|e| e.to_string())?;
+    let Some(classifier) = config.classifier.clone() else {
+        return Ok(None);
+    };
+
+    // The same opener the gateway reads a snapshot with, so a credential sealed
+    // for another organization fails here too, and a snapshot naming an
+    // environment variable is refused rather than handed this pod's own.
+    let open: Opener<'_> = &config::snapshot_opener(config_key, &snapshot.org_id);
+    let providers = config.clone().resolve(open).map_err(|e| e.to_string())?;
+    let registry = Registry::build(providers).map_err(|e| e.to_string())?;
+
+    // Every model id the configuration names, checked in one place rather than
+    // here alone — `routing:` included, which this binary never reads.
+    config.check_models(&registry).map_err(|e| e.to_string())?;
+
+    let resolved = registry
+        .resolve(&classifier.model, Wire::AnthropicMessages)
+        .map_err(|e| format!("resolving the classifier model `{}`: {e}", classifier.model))?;
+
+    classify::Worker::new(
+        snapshot.org_id.clone(),
+        store.clone(),
+        blobs.clone(),
+        client.clone(),
+        resolved,
+        classifier.model,
+    )
+    .map(Some)
+    .map_err(|e| e.to_string())
+}
+
+/// `HH:MM:SS` in UTC. Deliberately not local time: traces get compared across
+/// machines and a local-time column is a lie the moment they do.
 fn clock(millis: u64) -> String {
     let secs = (millis / 1000) % 86_400;
     format!(

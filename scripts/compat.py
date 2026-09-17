@@ -366,18 +366,44 @@ ROWS = [
 ]
 
 
-def start_gateway(port, spool):
-    """Publish the shipped configuration and stand a gateway on it.
+# The configuration this suite publishes.
+#
+# Every row below asks for `claude-haiku-4-5` or `claude-sonnet-5` against the
+# real Anthropic API, so one provider covers the whole matrix. It used to
+# publish the repository's own `router.config.yaml` -- "the configuration that
+# actually ships" -- and R5 deleted that file along with the idea that this
+# repository owns a deployment's configuration. What ships now is whatever an
+# organization published, so a suite that asserted against a repo file would be
+# asserting against nothing.
+#
+# `ANTHROPIC_API_KEY` has to be in the environment for the *publish*: `router
+# publish` reads it, seals it, and what lands in the database is sealed
+# material. Nothing here reaches the environment afterwards.
+CONFIG = """providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    models:
+      - claude-sonnet-5
+      - id: claude-haiku-4-5
+        supports_adaptive_thinking: false
+        supports_effort: false
+        supports_mid_conversation_system: false
+        supports_native_structured_output: true
+        max_input_tokens: 200000
+"""
 
-    The only check here that uses `router.config.yaml` rather than a
-    purpose-built one, because the point of this suite is the configuration
-    that actually ships. The file is no longer read by the gateway -- it is
-    compiled, its credentials sealed from the same environment variables it
-    names, and published. Which means this still needs the real provider
-    credentials in the environment, exactly as it did when the gateway read the
-    file itself.
+
+def start_gateway(port, spool):
+    """Publish a configuration for the models these rows ask for, and stand a
+    gateway on it.
+
+    Real upstream, real credential, real money -- the point of this suite is
+    that Claude Code's own feature matrix survives the proxy, which only a live
+    Anthropic endpoint can answer.
     """
-    config = open(os.path.join(ROOT, "router.config.yaml")).read()
+    config = CONFIG
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": f"127.0.0.1:{port}",

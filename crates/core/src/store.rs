@@ -95,6 +95,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "020_requests_org",
         include_str!("../../../migrations/020_requests_org.sql"),
     ),
+    (
+        "021_classifier_queue_org",
+        include_str!("../../../migrations/021_classifier_queue_org.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -152,6 +156,21 @@ pub struct Snapshot {
     pub org_id: String,
     pub version: i64,
     pub compiled: serde_json::Value,
+}
+
+/// One captured turn waiting to be labelled.
+///
+/// Shaped by what the classifier reads rather than by the table: the route that
+/// served it says the body's shape, and the repo comes out of the captured
+/// headers rather than the body -- see `classify::extract`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedTurn {
+    pub id: String,
+    /// `None` when the row has no stored request body, so there is nothing to
+    /// read and nothing to retry.
+    pub blob: Option<String>,
+    pub path: String,
+    pub headers: serde_json::Value,
 }
 
 pub struct Store {
@@ -369,6 +388,81 @@ impl Store {
 
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    // ---- the classification queue ----
+
+    /// Claim a batch of one organization's unlabelled turns.
+    ///
+    /// **Scoped to one organization, because the worker is.** Each org's
+    /// classifier is its own published model, spending its own credential, and a
+    /// claim that swept the whole table would label one tenant's traffic with
+    /// another's model and bill it to them. The org is the first thing this
+    /// asks, not a filter applied to what came back.
+    ///
+    /// The lock is held only for this statement -- the model call happens after
+    /// it commits -- because a transaction held open across a second of network
+    /// I/O is what turns a queue into an incident. `for update skip locked` is
+    /// the ordinary Postgres-as-queue idiom: a restart resumes where it stopped
+    /// and a second consumer can join without coordination.
+    pub async fn claim_for_classification(
+        &self,
+        org_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ClaimedTurn>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "update requests set classifier_status = 'running'
+                 where id in (
+                     select id from requests
+                     where classifier_status is null
+                       and turn_kind in ('user', 'subagent')
+                       and org_id = $1
+                     order by received_at
+                     limit $2
+                     for update skip locked
+                 )
+                 returning id, request_blob, path, record -> 'request_headers'",
+                &[&org_id, &limit],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+
+        Ok(rows
+            .iter()
+            .map(|row| ClaimedTurn {
+                id: row.get(0),
+                blob: row.get(1),
+                path: row.get(2),
+                headers: row
+                    .get::<_, Option<serde_json::Value>>(3)
+                    .unwrap_or(serde_json::Value::Null),
+            })
+            .collect())
+    }
+
+    /// Hand back rows a previous run of *this organization's* worker claimed
+    /// and did not finish.
+    ///
+    /// The org filter is what makes this safe to call while other workers are
+    /// running: a republish rebuilds one organization's worker mid-pass, and a
+    /// sweep without the filter would hand back rows another organization's
+    /// worker had in flight -- which the conditional write in `record` makes
+    /// harmless but duplicated, at the cost of a model call nobody needed.
+    ///
+    /// Still only correct for one worker *per organization*, which is what runs
+    /// today. Going past that means a claim timestamp rather than a startup
+    /// sweep.
+    pub async fn requeue_classifier_running(&self, org_id: &str) -> Result<u64, StoreError> {
+        self.client
+            .execute(
+                "update requests set classifier_status = null
+                 where classifier_status = 'running' and org_id = $1",
+                &[&org_id],
+            )
+            .await
+            .map_err(StoreError::Query)
     }
 
     // ---- gateway keys ----
@@ -1238,5 +1332,122 @@ mod postgres_backed {
             .unwrap()
             .get(0);
         assert_eq!(versions, 0);
+    }
+
+    /// A turn on the classification queue, inserted directly.
+    ///
+    /// Not through `Store::insert`: what the queue selects on is four columns,
+    /// and building a whole `CaptureRecord` to exercise them would tie this
+    /// test to every future change of that struct.
+    async fn queued(store: &Store, id: &str, org_id: &str, age_s: i64) {
+        let received_at =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(age_s as u64);
+        store
+            .client
+            .execute(
+                "insert into requests (
+                     id, received_at, key_prefix, provider_id, upstream, model_upstream,
+                     path, stream, status, duration_ms, usage_source, request_bytes,
+                     response_bytes, record, turn_kind, org_id
+                 ) values ($1, $2, 'tl_sk_test', 'p', 'http', 'http',
+                     '/v1/messages', false, 200, 1, 'absent', 0, 0,
+                     '{\"request_headers\": {\"x-test\": \"1\"}}'::jsonb, 'user', $3)",
+                &[&id, &received_at, &org_id],
+            )
+            .await
+            .expect("queueing a turn");
+    }
+
+    async fn status_of(store: &Store, id: &str) -> Option<String> {
+        store
+            .client
+            .query_one(
+                "select classifier_status from requests where id = $1",
+                &[&id],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// The whole of R6 in one assertion: one organization's classifier cannot
+    /// reach another organization's traffic.
+    ///
+    /// The consequence of getting this wrong is not a mislabelled row. Each
+    /// worker calls the model *its* organization published, on *its*
+    /// credential, so an unscoped claim spends one tenant's Bedrock account
+    /// labelling another tenant's prompts -- and writes the answer into a
+    /// column the second tenant reads as their own.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn one_organizations_classifier_cannot_claim_anothers_turns() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        queued(&store, "req_alpha", "org_alpha", 60).await;
+        queued(&store, "req_beta", "org_beta", 3600).await;
+
+        let claimed = store
+            .claim_for_classification("org_alpha", 20)
+            .await
+            .expect("claiming");
+        assert_eq!(
+            claimed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["req_alpha"],
+            "beta's row is older, so an unscoped claim ordered by received_at takes it first"
+        );
+        assert_eq!(claimed[0].path, "/v1/messages");
+        assert_eq!(claimed[0].headers["x-test"], "1");
+
+        // And the other organization's row is untouched -- still null, not
+        // `running`, so its own worker will still find it.
+        assert_eq!(
+            status_of(&store, "req_alpha").await.as_deref(),
+            Some("running")
+        );
+        assert_eq!(status_of(&store, "req_beta").await, None);
+
+        // Claimed rows leave the queue, which is what stops a second pass
+        // re-classifying what the first one is still working on.
+        assert!(store
+            .claim_for_classification("org_alpha", 20)
+            .await
+            .expect("claiming")
+            .is_empty());
+    }
+
+    /// The startup sweep is scoped too, and for a sharper reason than the
+    /// claim: a republish rebuilds one organization's worker while the others
+    /// are mid-pass, and an unscoped sweep would hand back rows they are
+    /// holding.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn requeueing_hands_back_only_the_organizations_own_rows() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        queued(&store, "req_alpha", "org_alpha", 60).await;
+        queued(&store, "req_beta", "org_beta", 3600).await;
+        store
+            .claim_for_classification("org_alpha", 20)
+            .await
+            .unwrap();
+        store
+            .claim_for_classification("org_beta", 20)
+            .await
+            .unwrap();
+
+        let handed_back = store
+            .requeue_classifier_running("org_alpha")
+            .await
+            .expect("requeueing");
+        assert_eq!(handed_back, 1);
+        assert_eq!(status_of(&store, "req_alpha").await, None);
+        assert_eq!(
+            status_of(&store, "req_beta").await.as_deref(),
+            Some("running"),
+            "beta's worker is mid-flight on this row; sweeping it would pay for a \
+             second classification of it"
+        );
     }
 }

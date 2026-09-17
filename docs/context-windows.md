@@ -13,7 +13,7 @@ confidence, because one row is not in the official docs at all.
 
 Written as design only; **built as written**, alongside R7 and assuming R6
 (classifier complexity) is done. The decisions §5 leaves open were taken as it
-recommends: an undeclared window is unbounded (§5.1), and `router.config.yaml`
+recommends: an undeclared window is unbounded (§5.1), and the configuration
 annotates the one model that is not 1M. One thing is broader than described —
 `divert`'s new check asks whether the pinned model can serve the request at all,
 not only whether it fits, so it also catches the structured-output case §5 cites
@@ -239,7 +239,7 @@ because its pinned model stopped fitting, it must re-pin to the larger model and
 stay there. Without that it oscillates at the boundary and rebuilds the prompt
 cache every turn.
 
-The move is not free: `router.config.yaml` records a measured 39,233 tokens
+The move is not free: the cluster recorded a measured 39,233 tokens
 written against a warm 38.8K read for a cache rebuild. It is unavoidable — the
 pinned model genuinely cannot serve the turn — but it must be **loud**. The
 `fell_back` machinery (`routing.rs:1837`) already exists for exactly this and

@@ -44,8 +44,9 @@ use std::sync::{Arc, RwLock};
 /// alone, and this gateway serves both shapes at once. `allow_client_credential`
 /// providers forward the caller's own `Authorization` upstream, so two
 /// developers on one gateway bill two different Anthropic subscriptions — and
-/// `router.config.yaml` records that a subscription's 5-hour and 7-day windows
-/// are one pool *per account*. One developer exhausting their window says
+/// measurement against 4,742 captured rows carrying Anthropic's own limit
+/// headers records that a subscription's 5-hour and 7-day windows are one pool
+/// *per account*. One developer exhausting their window says
 /// nothing whatsoever about another's.
 ///
 /// Keying the memo on the model alone therefore made one caller's quota

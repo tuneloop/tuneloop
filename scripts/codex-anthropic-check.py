@@ -152,7 +152,6 @@ def main():
     wire: openai_responses
     base_url: http://127.0.0.1:{upstream_port}
     api_key_env: MOCK_OPENAI_KEY
-    default: true
     models:
       - "gpt-*"
 """

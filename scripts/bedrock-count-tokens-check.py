@@ -81,8 +81,7 @@ def run(credential_mode):
     transport: bedrock
     base_url: http://127.0.0.1:{port}
     region: us-east-1
-{credential}    default: true
-    models:
+{credential}    models:
       - id: "claude-opus-*"
         upstream_id: "{MODEL_ID}"
 """

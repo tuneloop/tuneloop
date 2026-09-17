@@ -8,10 +8,12 @@
 //! Verification is an axum **extractor** rather than middleware, so a route
 //! opts in by naming it as an argument and cannot silently forget it.
 //!
-//! Keys come from Postgres, refreshed on a timer, with `ROUTER_API_KEYS` as an
-//! additive shim until the control plane can mint them. The shape — hash once,
-//! hold in memory, never touch a database on the request path — is what makes
-//! a per-request tenant lookup free.
+//! Keys come from Postgres and nowhere else, refreshed on a timer. The shape —
+//! hash once, hold in memory, never touch a database on the request path — is
+//! what makes a per-request tenant lookup free. `ROUTER_API_KEYS` was an
+//! additive shim until R5, so that a deployment crossing the multi-tenant
+//! cutover kept working while its keys were re-minted; a key is now a row, and
+//! every row names the organization it authenticates as.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -81,11 +83,10 @@ impl KeySet {
 
     /// One raw key belonging to one organization, for tests.
     ///
-    /// Test-only because production has exactly two sources -- the database and
-    /// the `ROUTER_API_KEYS` shim -- and both build identities from rows or
-    /// from an explicitly named organization. A convenience that takes a bare
-    /// key and invents an org for it is precisely the accident this milestone
-    /// is removing.
+    /// Test-only because production has exactly one source -- the database --
+    /// and every row names the organization it authenticates as. A convenience
+    /// that takes a bare key and invents an org for it is precisely the
+    /// accident this milestone removed.
     #[cfg(test)]
     pub fn for_tests(raw: &str, org_id: &str) -> Self {
         let set = Self::default();

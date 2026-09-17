@@ -146,7 +146,6 @@ def main():
     wire: anthropic_messages
     base_url: http://127.0.0.1:{upstream_port}
     api_key_env: MOCK_ANTHROPIC_KEY
-    default: true
     models:
       - "claude-*"
   - id: openai

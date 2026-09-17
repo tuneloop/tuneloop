@@ -460,7 +460,7 @@ exactly wrong, since that rule is about a transition.
 
 Three constraints carry over:
 
-- **It must not recurse.** `cli/classify.rs:301-308` calls Bedrock directly
+- **It must not recurse.** `cli/classify.rs`'s `invoke` calls Bedrock directly
   rather than through this gateway, because a classification arriving as a
   captured request satisfies the queue predicate and schedules another forever.
   A request-path classifier inherits that.
@@ -657,7 +657,7 @@ than approximate:
   exactly why it needs a check of its own: it reads as configured and can never
   fire.
 
-**Nothing routes on it on the day it lands.** `router.config.yaml` gains no
+**Nothing routes on it on the day it lands.** No shipped configuration gains a
 complexity rule; the mechanism ships so that the first rule can be written from
 the distribution rather than from a guess:
 

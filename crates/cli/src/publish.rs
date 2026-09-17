@@ -13,16 +13,25 @@
 //! a third chance to get it wrong and a third thing to keep in step. The scripts
 //! shell out to this instead.
 //!
-//! What it does *not* do is invent credentials. The file still names
-//! environment variables, exactly as it did when the gateway read it directly;
-//! this reads them once, here, at publish time, and what lands in the database
-//! is sealed material. Nothing the gateway later reads can name a variable —
-//! see `reconcile::snapshot_opener` for why that refusal is a security boundary
-//! rather than a format preference.
+//! **The five `*_env` fields belong to this compiler's input, not to
+//! `Provider`.** R5 deleted them from the gateway's document type, and nothing
+//! about that reached here: the fields are read and removed from the untyped
+//! YAML before anything parses it into a `Provider`, so what this compiles is a
+//! *source* format and what it emits is the published one. The distinction is
+//! the point rather than an accident of implementation — a published
+//! configuration is written by whoever can publish, which under the control
+//! plane is any tenant, and a field that resolved against the process
+//! environment would hand them whatever this pod holds. A source document is
+//! written by an operator who already has the environment in their hands.
+//!
+//! `Provider` now denies unknown fields, so a variable name that survived this
+//! compiler is refused by the parse rather than dropped in silence — which is
+//! how `validate` below catches a stripping bug here instead of the gateway
+//! discovering it as an unauthenticated upstream call.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
-use tuneloop_core::config::{self, CredentialRef};
+use tuneloop_core::config;
 use tuneloop_core::sealed::ConfigKey;
 use tuneloop_core::{Config, Registry};
 
@@ -201,14 +210,11 @@ fn seal_provider(provider: &mut Map<String, Value>, org_id: &str, key: &ConfigKe
 fn validate(document: Value, org_id: &str, key: &ConfigKey) -> Result<()> {
     let config = Config::from_json(document).context("the compiled snapshot does not parse")?;
 
-    let open: config::Opener<'_> = &|reference| match reference {
-        CredentialRef::Sealed(sealed) => key
-            .open(sealed, org_id)
-            .map_err(|e| config::OpenError::Failed(e.to_string())),
-        CredentialRef::Env(var) => Err(config::OpenError::Failed(format!(
-            "`{var}` survived compilation; a published snapshot must carry sealed material"
-        ))),
-    };
+    // The same opener the gateway reads a snapshot with, so a variable name
+    // that survived compilation is refused here rather than thirty seconds
+    // later -- and refused by the same function, so the two cannot disagree
+    // about what a published credential may be.
+    let open: config::Opener<'_> = &config::snapshot_opener(key, org_id);
     let providers = config
         .clone()
         .resolve(open)

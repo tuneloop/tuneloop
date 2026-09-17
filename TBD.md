@@ -25,13 +25,17 @@ migrate` owns what the data plane queries, and the control plane's runner owns `
 its `001` and this repo's `001_init` collide in one primary key. Nothing enforces either constraint
 yet; the first control-plane migration is where it gets tested.
 
-### `router publish` is a second compiler, and R5 takes its input away
-R4 added `router publish`, which compiles a YAML file into a snapshot and seals the credentials it
-names. The control plane will compile the same shape from normalized rows. Two compilers producing
-one format is tolerable — they share the validator, which is the part that matters — but R5 deletes
-the five `*_env` fields this one reads, and there is no decision yet about what replaces them.
-Prompting for the material, or reading a variable named on the command line, are both plausible; a
-`--credential provider=$VAR` flag is probably it. The nine check harnesses are the consumer.
+### ~~`router publish` is a second compiler, and R5 takes its input away~~
+*Closed in R5, by the premise being wrong.* `seal_provider` reads the `*_env` fields off the untyped
+YAML and removes them before anything parses a `Provider`, so deleting them from that struct never
+reached the compiler. What the milestone settled instead is the distinction: **`router publish`'s
+input is a source format and a snapshot is the compiled output.** A source document may name
+environment variables — an operator wrote it and has the environment in their hands — and a
+published one may not, because any tenant can write one. No `--credential` flag, and the nine
+harnesses needed no change.
+
+Two compilers producing one format is still the standing risk, and it is unchanged: they share the
+validator, which is the part that matters.
 
 ### The check harnesses now need a Postgres
 `scripts/*-check.py` used to need nothing but the built binaries. They publish a snapshot now, so
@@ -39,12 +43,38 @@ they need `TUNELOOP_TEST_DATABASE_URL` (or `DATABASE_URL`) and fail with instruc
 absent — deliberately, rather than skipping, on the same principle this document's plan states about
 `describe.skipIf`. Nothing runs them automatically either way.
 
+### Nothing checks that two entries for one model declare the same capabilities
+R5 deleted `router.config.yaml`, and with it the test that compared the two `claude-haiku-4-5`
+entries — direct and Bedrock — flag for flag. That test caught a real incident on 2026-09-17: the
+Bedrock twin omitted what the direct entry declared, `Routing::pick` prefers whichever option claims
+to serve the request *as sent*, so the silent entry took the traffic and the upstream refused it with
+`Extra inputs are not permitted`. **An omission does worse than fail to protect — it attracts the
+request.**
+
+The comparison survives as a test of the comparison
+(`twin_entries_for_one_model_can_be_compared_flag_for_flag`), against a fixture whose twins agree
+because they were written to agree. No published configuration is checked for this, and there is no
+principled automatic check to write: two entries for one model behind two hosts are two different
+ids, and the only thing linking them is an upstream name, so deriving "same model" from a document
+is a heuristic. It belongs in the control plane as a per-model view across providers, where a person
+can see the two rows side by side. *(C1)*
+
 ### `optional` on bedrock changes what routing can see
 R1 made `credential_absent` reachable for the bedrock transport for the first time, so
 `ModelFacts.unavailable` can now be true for a signed transport and routing's decline path sees a
 case it never has. Covered by one test at the registry boundary
 (`an_optional_bedrock_provider_with_no_credential_reads_as_unavailable`) and one at the config
 boundary. Not yet exercised end-to-end through a tier ladder that has to fall back past it.
+
+### An HTTP provider's absent credential means two things, and `optional` is the only tell
+R5 deleted the five `*_env` fields, so a document can no longer say "this provider expects a
+credential and has none" by naming a variable that is unset. `optional:` carries that meaning now:
+unmarked plus absent is a local model server that needs no authentication, marked plus absent is an
+account that was switched off, and the second marks its models unavailable rather than calling the
+upstream unauthenticated. It is the reading the 403's own text already assumed, and it fixed a live
+R4 bug — but it is a *convention* resting on one boolean, and a control plane that publishes a
+provider with a cleared credential and forgets the marker gets silent unauthenticated calls. The
+validator cannot catch it: both documents are valid, and which one is meant is not in them. *(C2)*
 
 ### Key rotation has a version but no procedure
 `Sealed.key_version` and `ConfigKey::version` exist and a mismatched version is refused with a named
@@ -81,7 +111,7 @@ them have not landed.
   pre-017 database and asserts the deletion. It is `#[ignore]`d on the Redis tests' precedent, so
   with no CI it still only runs when someone runs it — see the first entry above.
 - ~~Whether any `scripts/*.py` harness depends on `router.config.yaml`'s *contents*~~ *Answered in
-  R4:* exactly one does. `compat.py` runs against the shipped configuration on purpose — it is the
-  Claude Code compatibility matrix and the point is the configuration that actually ships — so it
-  now publishes that file rather than relying on the gateway reading it, and still needs the real
-  provider credentials in the environment. The other eight write their own.
+  R4, and moot since R5:* exactly one did. `compat.py` ran against the shipped configuration on
+  purpose — it is the Claude Code compatibility matrix and the point was the configuration that
+  actually ships. R5 deleted that file, so it now carries the one provider its fifteen rows ask for
+  and still needs a real `ANTHROPIC_API_KEY` for the publish. The other eight always wrote their own.

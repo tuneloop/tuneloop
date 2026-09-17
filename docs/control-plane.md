@@ -546,7 +546,7 @@ coverage dead for a milestone, with no CI to notice.
 Six decisions worth keeping:
 
 - **A published snapshot may not name an environment variable.** The `*_env` fields survive on
-  `Provider` as a shim for the configuration *file*, and `reconcile::snapshot_opener` refuses them.
+  `Provider` as a shim for the configuration *file*, and `config::snapshot_opener` refuses them.
   This is a security boundary, not a format preference: honouring them would let any tenant publish
   `api_key_env: ANTHROPIC_API_KEY` and be handed whatever the pod's own environment holds.
 - **Publishing is `router publish`, and the checks shell out to it.** The refusal above means a
@@ -624,55 +624,154 @@ last good reconcile on disk beside the spool would restore it; out of scope.
 Spend the new test budget here: a faked store trait for the partial-failure matrix, and **the
 TypeScript-produced `Sealed` test vector checked in**.
 
-### R5 — Remove YAML and `ROUTER_API_KEYS`. **Irreversible.**
+### R5 — Remove YAML and `ROUTER_API_KEYS`. **Irreversible.** — **code done; the cutover is not**
 
-*R4 already took the harness rewrite below — all nine `scripts/*-check.py` now publish a snapshot and
-mint a key through `scripts/gateway.py`. What is left here is the deletion.* The scripts still write
-YAML, but they hand it to `router publish` rather than to the gateway, so R5's remaining work on them
-is whatever the `*_env` deletion forces: `router publish` is the only thing that still reads those
-fields, and it needs another way to be given a credential once they go.
-Delete `router.config.yaml`; `Config::load` from the production path (keep `from_yaml` as
-`#[cfg(test)]`, since ~20 credential tests need it); `DEFAULT_CONFIG_PATH` (`main.rs:29`);
-`ROUTER_CONFIG` (`main.rs:47`, `cli/src/main.rs:117`); `ROUTER_API_KEYS` (`main.rs:141`, `:183`); the
-five `*_env` fields (`config.rs:287-302`); the `router-config` ConfigMap
-(`deploy/k8s/gateway.yaml:9`); and the now-unused provider secrets (`gateway.yaml:578-589`, the
-classify Deployment at `:718-719`, `secrets.example.yaml:10`).
+The deletions below are all in. **The three operational preconditions are not, and cannot be by
+anyone reading a repository**: R4 reconciling in staging (1), every production org having loaded a
+version at least once (2), and the key cutover being communicated and scheduled (5). Deploying this
+branch before (5) takes every `ROUTER_API_KEYS` key on the cluster out of service at once.
 
-Delete the three ConfigMap drift tests (`config.rs:788`, `:818`, `:956` — there is a third,
-`the_cluster_configmap_names_the_same_classifier_model`, beyond the two expected). The two test
-helpers `cluster_config()` (`config.rs:741-762`) and `shipped()` (`:1019-1025`) take **~9 more tests**
-with them; convert those to an inline fixture snapshot so they keep asserting what they assert — that
-the shipped ladder is servable — without a repo file.
+Seven things landed differently from the sketch below.
 
-~~**Rewrite the 10 `scripts/*-check.py` harnesses**~~ — *done in R4.* It was indeed the largest
-chunk and it was underestimated: the mechanical part (write YAML → publish a snapshot) was the
-smallest of it. What actually cost the time was that four scripts hold the gateway key in a
-module-level constant read by module-level request helpers, and a minted key is not a constant;
-that the checks are split between debug and release builds, which a shared harness has to follow
-rather than choose; and that two of them embed YAML whose indentation is load-bearing inside the
-Python expression being moved.
+- **`router publish` needed no new way to be given a credential**, and the premise that it did was
+  wrong. It never read the `*_env` fields *through* `Provider`: `seal_provider` reads and removes
+  them from the untyped YAML before anything parses it. So deleting them from `Provider` did not
+  reach the compiler at all, and what the milestone actually established is the distinction that was
+  already implicit — **`router publish`'s input is a source format and a snapshot is the compiled
+  output.** A source document may name environment variables because an operator wrote it and has
+  the environment in their hands; a published one may not, because any tenant can write one. The
+  nine harnesses needed nothing. The `TBD.md` entry that expected a `--credential provider=$VAR`
+  flag is closed as unnecessary.
+- **`Config::from_yaml` stays public rather than becoming `#[cfg(test)]`.** It cannot be `cfg(test)`:
+  `cfg(test)` is per-crate, and the gateway's own tests are a different crate that uses it. It does
+  not need to be, either — the security property comes from the `*_env` deletion, not from hiding
+  the parser. With no field that can name a variable, a YAML document cannot express a credential
+  that reads this process's environment, whoever parses it. `Config::load`, the *file* reader, is
+  deleted, and with it `ConfigError::Read`.
+- **`deny_unknown_fields` on the document types, which the sketch did not ask for and which the
+  `*_env` deletion made necessary.** Without it, a tenant publishing `api_key_env: ANTHROPIC_API_KEY`
+  gets the field silently ignored and a provider with *no credential* — an HTTP upstream called
+  unauthenticated, for a 401 that says nothing about the real mistake. The loud refusal R4 built
+  would have become silence. It is now on `Provider`, `Config`, `Classifier`, `Routing`, `Tier`,
+  `TierOption`, `Rule` and `Match`, and it paid immediately: **six fixtures in this repository and
+  four harness scripts still wrote `default: true`**, a field removed several milestones ago.
+  Nothing had noticed, because a dropped key looks exactly like a key nobody set. The same class as
+  `ModelSpec`'s untagged flatten and `SealedCredential`'s own `deny_unknown_fields`.
+- **`optional:` is now what says an HTTP provider *wants* a credential, and that closed a live R4
+  bug.** `wants_credential` asked `names_credential`, which after the deletion is just "carries a
+  sealed field" — so `credential_absent` became unreachable for HTTP, and an `optional` provider
+  published without a credential served unauthenticated instead of the 403 its own message
+  promises. `router publish` emits exactly that document (`None if optional` warns and publishes),
+  so the bug was reachable from the CLI this repository ships. `Transport::Http => self.optional ||
+  self.credential.is_some()` restores it, preserves every combination the file era could express,
+  and is the reading the 403's text already assumed: *"It is marked `optional`, so this gateway
+  serves the rest of its config without it."* Confirmed red before green.
+- **The `*_env` credential tests converted rather than died.** ~20 of them, and the sealed spellings
+  were already there to convert to — `sealed()`, `sealing_key()` and a real throwaway key, so the
+  fixtures carry material the production opener actually decrypts. Seven were deleted as genuinely
+  duplicate: the two `WrongCredentialKind` guards, the half-set AWS triple, the session token, the
+  "bearer wins over signing credentials" precedence (*unrepresentable* now — the payload-carrying
+  enum has no arm for both), the leftover-`*_env` precedence, and `env_opener`'s refusal.
+- **The fixture that replaced `shipped()` is curated, not the 533-line file.** It keeps one of each
+  shape the hazards live in — a bare id, a glob, a mapped id, capability flags, a 1M entry, both
+  transports, both wires, two providers on one wire — and drops the eighty models no test named. A
+  fixture nobody can read is a fixture nobody notices going stale. The tests renamed with it:
+  `the_shipped_config_*` asserted facts about a file, and what survives asserts facts about the
+  code given a document of that shape.
+- **One guard was lost outright, and it is worth naming rather than burying.**
+  `the_two_haiku_entries_declare_the_same_restrictions` caught a real incident on 2026-09-17 — one
+  twin omitting what the other declared, so `pick` preferred the silent entry and the upstream 400'd
+  the request. Against a fixture that assertion is vacuous: the fixture's twins agree because they
+  were written to agree. The test survives as
+  `twin_entries_for_one_model_can_be_compared_flag_for_flag`, which tests the comparison rather than
+  any deployment's document, and **nothing now checks a published configuration for this.** There is
+  no principled automatic check either — two entries for one model behind two hosts are two
+  different ids, and the only link is an upstream name, so deriving "same model" is a heuristic. It
+  belongs in the control plane as a per-model view across providers. `TBD.md` carries it.
 
-Docs to update: `docs/context-windows.md:16,242`; `docs/auto-routing.md:660`;
-`docs/tier-fallback.md:16,293,334,364,378`; in-code at `health.rs:47`, `routing.rs:2420`,
-`capability.rs:606,724`.
+Delete `router.config.yaml`; `Config::load`; `ROUTER_CONFIG` and the `--config` *default* on `router
+publish` (the argument is required now — a default naming a deleted file fails with `No such file or
+directory` where the answer is "say which configuration"); `ROUTER_API_KEYS`, `env_key_identities`
+and `BOOTSTRAP_TENANT`; the five `*_env` fields; `env_credential`, `env_opener` and
+`CredentialRef` (whose two variants collapse to one, so `Opener` is now
+`&dyn Fn(&Sealed) -> Result<String, OpenError>`); the `router-config` ConfigMap, the gateway's mount
+of it, and every provider secret on both Deployments.
+
+`compat.py` was the one harness that read the file's *contents* — it published "the configuration
+that actually ships", which no longer exists — and it now carries the one provider its fifteen rows
+ask for. It still needs a real `ANTHROPIC_API_KEY` in the environment, for the publish.
 
 **Preconditions, all five:**
 1. R4 deployed and reconciling in staging against a real published snapshot
 2. every production org has an `active_config_version` the gateway has loaded at least once —
    verified via the degraded counter, not the table
 3. `TUNELOOP_CONFIG_KEY` present in every environment, including CI and the classify Deployment
-4. R6 implemented, because R5 deletes the file the classify worker reads
+4. ~~R6 implemented~~ — *done, and taken before this milestone for exactly this reason*
 5. the key cutover from R2 communicated and scheduled
 
 Keep the ConfigMap in the cluster, unreferenced, for one release — rollback after R5 needs the previous
-image *plus* the ConfigMap and secret.
+image *plus* the ConfigMap and secret. `kubectl apply` does not prune, so removing it from the
+manifest leaves the object in place; `deploy/k8s/secrets.yaml` is untracked and still holds
+`ROUTER_API_KEYS`, which is the cutover's own artefact and is deleted by hand once the keys are
+re-minted.
 
-### R6 — Classify worker and example
-One `Worker` per org: read `organizations` + snapshots, filter claims by `org_id`. Both the claim
-predicate (`store.rs:412-417`) and `requeue_running()` need `org_id` filters, and the poll loop
-becomes N loops. `routing-replay.rs` needs only a tenant literal at `193` and `321` (it does **not**
-load YAML — it imports only `config::Wire`), but it is an `example`, so it must still compile under
-`cargo test`.
+*Coverage:* `cargo test` is green at 808 tests across the tree and all nine `scripts/*-check.py`
+pass against release binaries and a real Postgres. Two of the deletions were confirmed by sabotage
+rather than by the suite going green: the `optional` fix, and `deny_unknown_fields` (which failed
+fourteen tests when added, every one of them a fixture carrying a dead key).
+
+### R6 — Classify worker and example — **done**
+
+Taken before R5, because R5 deletes the file this worker read (precondition 4).
+
+Six decisions worth keeping:
+
+- **The claim and the startup sweep moved into `Store`.** They were raw SQL in the CLI against
+  `store.client()`, which is the one place in the repository where the org filter could not be
+  tested: `store::postgres_backed` already runs against a real Postgres in a schema per test, and
+  the CLI has no such harness. Both filters were confirmed to fail against their own sabotage —
+  replacing `and org_id = $1` with `and ($1 = $1)` — and the claim's failure is the one worth
+  naming: beta's row was *older*, so an unscoped claim ordered by `received_at` took it first.
+  `ClaimedTurn` crosses the crate boundary on `KeyIdentity`'s precedent, one type rather than a
+  row shape and a mapping that can drift.
+- **`021_classifier_queue_org.sql`**, which the sketch did not anticipate. `007` indexed the queue
+  on `received_at` alone because that was the whole predicate; every claim now carries `org_id`, and
+  without it in the index each organization's poll walks every other organization's pending rows
+  before finding its own. Replaced rather than added beside, because `requests` is written on every
+  captured request and a second partial index on the same predicate costs that path something for a
+  query nobody makes any more.
+- **A build failure is remembered, not retried.** This is where the worker deliberately differs from
+  `reconcile`: the gateway rebuilds a `Stale` org every pass, because it has to become `Live` the
+  moment a pointer moves. A published snapshot is immutable, so a snapshot that will not build will
+  not build in thirty seconds either — the version last *attempted* is recorded whether or not it
+  produced a worker, which is also what stops an org publishing no `classifier:` section being
+  rebuilt every pass and an unbuildable one being complained about every pass.
+- **`snapshot_opener` moved into `core::config`.** It had three copies by the time the worker needed
+  a fourth — the gateway's reconcile, the publishing CLI, and this — each asserting the same two
+  properties. For a rule this document calls a security boundary, three copies is three chances to
+  relax it in two places and not the third. Its test moved with it, and the config tests now
+  exercise the production opener rather than a fourth copy of it.
+- **The classify Deployment lost every provider secret.** `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
+  `OPENCODE_GO_API_KEY` were on it because resolving a configuration *file* resolved every provider
+  before the classifier's own model was looked up, so a missing key for a provider this worker never
+  calls failed its startup — and the list had to stay in step with the gateway's by hand. The
+  manifest's own comment called that coupling worth loosening; a snapshot carrying its own sealed
+  credentials is what loosens it. It now reads `DATABASE_URL` and `TUNELOOP_CONFIG_KEY` and nothing
+  else.
+- **`routing-replay.rs` needed nothing.** R0's tenant literal was already there, and it already
+  compiled under `cargo test` as an example.
+
+One `Worker` per org, holding the org id rather than taking it as a parameter: it is what selected
+the model, the credential and the price list the worker was built with, so a claim under a different
+one would label rows with a model their organization never published. An org with no `classifier:`
+section gets no worker, and its turns stay unlabelled — which is the right answer to "nobody
+configured a classifier", and the shape every deployment that has not opted in has.
+
+*Coverage:* the two store queries are covered against a real Postgres. The worker's own loop is not,
+for the same reason it was not before: no `scripts/*-check.py` exercises `router classify`, and the
+model call is a real Bedrock call. Verified by hand instead — two orgs, one publishing a classifier
+and one not, and the claim reached only its own rows; then a wrong master key, a classifier naming a
+model nobody serves, an unpublish and a republish, each producing the line it should.
 
 ---
 

@@ -21,29 +21,12 @@ use tuneloop_core::blob::{AnyBlobStore, LocalFs, S3BlobStore};
 use tuneloop_core::cache::{LocalTable, PrefixTable};
 use tuneloop_core::cache_redis::RedisTable;
 use tuneloop_core::health::LocalHealth;
-use tuneloop_core::keys::KeyIdentity;
 use tuneloop_core::pin::{LocalPins, PinTable};
 use tuneloop_core::pin_redis::RedisPins;
 use tuneloop_core::sealed::{ConfigKey, CONFIG_KEY_ENV};
 use tuneloop_core::store::Store;
 use tuneloop_core::writer::Writer;
 
-/// The organization the `ROUTER_API_KEYS` shim's keys belong to.
-///
-/// **Not a single-tenant mode and not a fallback.** Nothing reaches for it as a
-/// default; it is the organization a key supplied by the environment says it
-/// is, and if no organization by that id has published a configuration then
-/// those keys get the same 503 as any other key naming an organization this
-/// gateway cannot serve.
-///
-/// The literal is `self-hosted` because every pin and cache entry already on the
-/// cluster was keyed with that string. A deployment crossing this cutover
-/// creates an organization with exactly this id, publishes its configuration,
-/// and its existing keys keep working against warm caches and live pins. Choosing
-/// a prettier id would orphan every pin and cold-start every prefix.
-///
-/// Deleted with the rest of the shim in R5.
-const BOOTSTRAP_TENANT: &str = "self-hosted";
 const DEFAULT_BIND: &str = "127.0.0.1:4318";
 const DEFAULT_SPOOL_DIR: &str = "spool";
 const DEFAULT_BLOB_DIR: &str = "blobs";
@@ -95,13 +78,12 @@ async fn main() -> anyhow::Result<()> {
     let client = client::build();
     let orgs = orgs::Orgs::default();
     let keys = auth::KeySet::default();
-    let env_keys = env_key_identities();
 
     // The first pass runs before the listener binds, so a gateway that comes up
     // healthy is one that has configuration. Its failures are not fatal, though:
     // an organization that cannot load is refused per-organization, and that is
     // as true of the first pass as of every one after it.
-    let first = reconcile::reconcile(&store, &orgs, &keys, &config_key, &client, &env_keys).await;
+    let first = reconcile::reconcile(&store, &orgs, &keys, &config_key, &client).await;
     if first.pointers_failed {
         anyhow::bail!(
             "could not read organizations from {database_url_redacted}. The gateway needs its \
@@ -148,7 +130,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(RECONCILE_INTERVAL).await;
-                reconcile::reconcile(&store, &orgs, &keys, &config_key, &client, &env_keys).await;
+                reconcile::reconcile(&store, &orgs, &keys, &config_key, &client).await;
             }
         });
     }
@@ -300,40 +282,4 @@ async fn open_blob_store() -> anyhow::Result<AnyBlobStore> {
             )?))
         }
     }
-}
-
-/// The keys `ROUTER_API_KEYS` names, as identities belonging to the bootstrap
-/// organization.
-///
-/// This is the second half of the same shim as the YAML config file: a
-/// deployment configured by a file and an environment variable has one
-/// organization, and this is where that fact is written down. A key from the
-/// database names its own org and does not come through here.
-///
-/// The `key_id` is synthetic because there is no row to take one from. It is
-/// shaped to be recognisable in a log line as what it is -- a key the
-/// environment supplied, not one anybody minted or can revoke without a
-/// redeploy.
-fn env_key_identities() -> Vec<(String, KeyIdentity)> {
-    std::env::var("ROUTER_API_KEYS")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-        .map(|key| {
-            let prefix = tuneloop_core::keys::prefix_of(key);
-            (
-                tuneloop_core::keys::hash_hex(key),
-                KeyIdentity {
-                    org_id: BOOTSTRAP_TENANT.to_string(),
-                    key_id: format!("env_{prefix}"),
-                    prefix,
-                    // The environment cannot express one, and a key that lives
-                    // in a deployment's secret expires when it is removed from
-                    // there.
-                    expires_at_ms: None,
-                },
-            )
-        })
-        .collect()
 }

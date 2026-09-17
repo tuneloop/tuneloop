@@ -3156,18 +3156,12 @@ providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: https://api.anthropic.com
-    api_key_env: ANTHROPIC_API_KEY
     models: [claude-sonnet-5]
 "#,
             "test",
         )
         .expect("parses")
-        .resolve(&|r| match r {
-            tuneloop_core::config::CredentialRef::Env(_) => Ok("sk-test".to_string()),
-            tuneloop_core::config::CredentialRef::Sealed(_) => {
-                Err(tuneloop_core::config::OpenError::Absent)
-            }
-        })
+        .resolve(&|_| Ok("sk-test".to_string()))
         .expect("optional says this deployment expects to run without it");
 
         let registry = Registry::build(providers).expect("builds");
