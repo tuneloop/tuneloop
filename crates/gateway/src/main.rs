@@ -9,6 +9,7 @@ mod client;
 mod error;
 mod forward;
 mod headers;
+mod orgs;
 mod shadow;
 mod translate;
 
@@ -83,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let base_urls: Vec<String> = providers.iter().map(|p| p.base_url.clone()).collect();
-    let routing = config.routing.clone().map(Arc::new);
+    let routing = config.routing.clone();
     let registry = Registry::build(providers)
         .context("building the model registry")?
         // Advertised, never resolvable: `proxy` replaces the id with a real
@@ -139,7 +140,7 @@ async fn main() -> anyhow::Result<()> {
                 deadline_ms = configured.timeout_ms,
                 "classifier on the request path"
             );
-            Some(Arc::new(classifier))
+            Some(classifier)
         }
         (Some(_), None) => {
             tracing::info!(
@@ -169,7 +170,7 @@ async fn main() -> anyhow::Result<()> {
     // keeps the number an operator sets and the number the writer uses the same
     // one, rather than two that agree until someone edits the file.
     let cooldown_ms = routing
-        .as_deref()
+        .as_ref()
         .map_or(DEFAULT_HEALTH_COOLDOWN_MS, |routing| {
             routing.health_cooldown_ms
         });
@@ -238,10 +239,28 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // One organization, holding what the configuration file resolved to.
+    //
+    // The multi-tenant data path is fully live from here: the extractor
+    // resolves a key to an org and an org to this runtime, every pin, cache and
+    // health key is scoped by what it found, and the only thing that is
+    // single-tenant about any of it is that this map has one entry. R4 fills it
+    // from published snapshots and changes nothing else.
+    //
+    // `version: None` because there is no published version -- an operator
+    // edited a file. See `OrgRuntime::version`.
+    let orgs = orgs::Orgs::of_one(
+        BOOTSTRAP_TENANT,
+        orgs::OrgRuntime {
+            version: None,
+            registry,
+            routing,
+            classifier,
+        },
+    );
+
     let state = app::AppState {
-        tenant: BOOTSTRAP_TENANT.into(),
-        registry: Arc::new(registry),
-        routing,
+        orgs,
         // The same table the capture task holds. R3 splits the two halves of
         // the pin across the request boundary: the request path reads it, where
         // the decision is acted on, and the capture task writes and refreshes
@@ -253,7 +272,6 @@ async fn main() -> anyhow::Result<()> {
         // reader of it, because §2 prices a downgrade against the incumbent's
         // live cache and cannot ask that question after the fact.
         prefixes: prefix_table,
-        classifier,
         client,
         keys,
         capture: Some(capture),
@@ -264,6 +282,8 @@ async fn main() -> anyhow::Result<()> {
         // the path §4 guards most jealously. See `tier-fallback.md` §3.12.
         health,
     };
+
+    tracing::info!(orgs = state.orgs.len(), keys = state.keys.len(), "serving");
 
     let bind = std::env::var("ROUTER_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
     let listener = tokio::net::TcpListener::bind(&bind)

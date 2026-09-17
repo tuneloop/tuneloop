@@ -23,6 +23,7 @@ use http::StatusCode;
 use tuneloop_core::keys::{hash_hex, prefix_of, KeyIdentity};
 
 use crate::error::api_error;
+use crate::orgs::{OrgRuntime, Orgs};
 
 /// The keys the gateway currently accepts, and what each one authenticates as.
 ///
@@ -119,7 +120,13 @@ pub fn key_prefix(raw: &str) -> String {
 pub const GATEWAY_KEY_HEADER: &str = "x-tuneloop-key";
 
 /// The verified caller, carried into the handler.
-#[derive(Debug, Clone)]
+///
+/// **This is the tenancy choke point.** Every route that serves traffic already
+/// took an `ApiKey`, so resolving the organization here means no handler gained
+/// a parameter and none of them can forget to. A route that does not name an
+/// `ApiKey` cannot reach an `OrgRuntime` at all, which is a stronger guarantee
+/// than any amount of remembering to pass the right tenant down.
+#[derive(Clone)]
 pub struct ApiKey {
     /// First few characters of the presented key: safe to log, useless alone.
     pub prefix: String,
@@ -128,6 +135,27 @@ pub struct ApiKey {
     /// False when the gateway key *was* `Authorization` or `x-api-key`, in
     /// which case there is nothing of the caller's to forward.
     pub client_credential_available: bool,
+    /// Whose request this is. The same string every pin, cache and health key
+    /// built below is scoped by, and the one stamped on the capture record.
+    pub org_id: String,
+    /// What serves it: this organization's registry, tier ladder and
+    /// classifier. Held by `Arc` so a configuration swapped mid-request does not
+    /// change what this request is being served by half way through.
+    pub org: Arc<OrgRuntime>,
+}
+
+impl std::fmt::Debug for ApiKey {
+    /// Hand-written, and it has to be. `ApiKey` derived `Debug` when it held two
+    /// strings; it now holds an `OrgRuntime`, whose `Registry` holds every
+    /// provider's resolved credential in plaintext. A `?key` in a `tracing` call
+    /// would print all of them.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKey")
+            .field("prefix", &self.prefix)
+            .field("org_id", &self.org_id)
+            .field("version", &self.org.version)
+            .finish()
+    }
 }
 
 /// Where the gateway key was found, and therefore what else is ours to read.
@@ -175,12 +203,14 @@ impl<S> FromRequestParts<S> for ApiKey
 where
     S: Send + Sync,
     KeySet: axum::extract::FromRef<S>,
+    Orgs: axum::extract::FromRef<S>,
 {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         use axum::extract::FromRef;
         let keys = KeySet::from_ref(state);
+        let orgs = Orgs::from_ref(state);
 
         let Some(presented) = presented_key(parts) else {
             return Err(unauthorized(
@@ -204,15 +234,29 @@ where
             ));
         }
 
-        // `identity.org_id` is deliberately dropped on the floor here. Until
-        // the gateway holds per-organization configuration, the tenant every
-        // request is served under is the one `AppState` was built with, and a
-        // second answer to "which org is this" that nothing reconciles with the
-        // first is how the two quietly disagree. The extractor starts carrying
-        // it when there is an `OrgRuntime` for it to name.
+        // Authenticated, and now the other half: what serves them.
+        //
+        // A 503 rather than a 401, because the caller's credential is fine and
+        // the thing that is missing is on our side. Conflating the two would
+        // have a team re-minting keys over a configuration that has not been
+        // published.
+        let org = match orgs.runtime(&identity.org_id) {
+            Ok(org) => org,
+            Err(unavailable) => {
+                tracing::warn!(
+                    org_id = %identity.org_id,
+                    prefix = %identity.prefix,
+                    "a key authenticated for an organization with nothing to serve from"
+                );
+                return Err(service_unavailable(&unavailable.to_string()));
+            }
+        };
+
         Ok(ApiKey {
             prefix: key_prefix(&presented.key),
             client_credential_available: presented.dedicated_header,
+            org_id: identity.org_id,
+            org,
         })
     }
 }
@@ -221,6 +265,20 @@ fn unauthorized(message: &str) -> Response {
     (
         StatusCode::UNAUTHORIZED,
         api_error("authentication_error", message),
+    )
+        .into_response()
+}
+
+/// The caller is who they say they are; we cannot serve them.
+///
+/// Distinct from every 401 above on purpose. A 401 is something the caller can
+/// fix with a different key; this is something only whoever administers their
+/// organization can fix, and a harness retrying on a 503 is the correct
+/// behaviour where retrying a 401 is not.
+fn service_unavailable(message: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        api_error("service_unavailable", message),
     )
         .into_response()
 }

@@ -476,7 +476,38 @@ timing about the *hash*, which is already derived from the secret and is not its
 test and it reads the filesystem, not the database. 019's delete is untested by construction; verify
 by hand against a copy of the real database.
 
-### R3 — `OrgRuntime` and per-org `AppState`, still populated from YAML *(reversible; de-risks R4)*
+### R3 — `OrgRuntime` and per-org `AppState`, still populated from YAML *(reversible; de-risks R4)* — **done**
+
+Landed as sketched, with five decisions worth keeping:
+
+- **`OrgRuntime.version` is `Option<i64>`, not `i64`.** `None` means "built from a configuration
+  file", which is the honest answer for the YAML shim — and it is exactly what `credential_plan`
+  already wanted, since a 403 naming "config version 4" when an operator edited a file on disk
+  sends them to the wrong place. The version is now threaded from the key's org through `relay` and
+  `Inbound` to that refusal, so R4 supplies real numbers and changes nothing else.
+- **`route_auto` keeps `routing` beside `org`.** Collapsing all three into `&OrgRuntime` alone would
+  mean re-deriving `org.routing` inside and needing an `else` for a case the caller has ruled out —
+  in a function that must return a `Route`, that branch has to invent one. `OrgRuntime::routing_for`
+  returns the borrow that *proves* the org routes this id, and `count_tokens` uses the same method,
+  so the "is this ours to decide" test lives in one place. 13 parameters became 12; the win is that
+  per-org configuration travels as one value, not that the list got short.
+- **`Stale` and `Broken` ship with no producer**, carrying `#[allow(dead_code)]`. They are consumed
+  by the extractor and by `/healthz` now; R4 produces them. A file-configured gateway still refuses
+  to boot on a configuration it cannot load, which is right for an operator's own file and wrong for
+  a tenant's publish — which is why the two states exist at all.
+- **`service_unavailable` and the 503 landed here, not in R4**, because a key minted with `--org` in
+  R2 can already name an organization this gateway does not hold. `Unavailable` has two variants for
+  two support answers, and neither says "no such organization": the caller's key authenticated, so
+  telling them it did not would have them re-minting a key that is fine.
+- **`/healthz` gained `orgs_serving`, `orgs_stale` and `orgs_refusing`.** Without the middle one a
+  rollback is invisible — an org running happily on version 3 because version 4 was malformed looks
+  exactly like one running happily on version 4 — and R4's rollback drill has nothing to read.
+  Counts, never names, on the R0 precedent.
+
+The two-org test is four tests: registry, pin and health isolation through `router()` and the real
+extractor, plus the 503. Each was confirmed to fail against its own sabotage — the extractor handing
+back a fixed org, `PinKey` dropping the tenant, `HealthKey` dropping the tenant.
+
 Add `crates/gateway/src/orgs.rs`. Add `impl FromRef<AppState> for Orgs` beside `app.rs:77-81`. Extend
 the `ApiKey` extractor (`auth.rs:151-179`) with an `Orgs: FromRef<S>` bound so it resolves key →
 `KeyIdentity` → `Arc<OrgRuntime>`; `ApiKey` gains `org_id` and `org`.

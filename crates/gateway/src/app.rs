@@ -32,6 +32,7 @@ use crate::client::TransportClient;
 use crate::error::{bad_request, forbidden, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
+use crate::orgs::{OrgRuntime, Orgs};
 use tuneloop_core::config::{Billing, Credential, Transport};
 use tuneloop_core::record::{anthropic_limits_from, redact_headers, AnthropicLimits};
 use tuneloop_core::translate::{self, Encoder};
@@ -39,25 +40,17 @@ use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
 pub struct AppState {
-    /// The organization every request on this gateway is attributed to.
+    /// Every organization this gateway serves, and what each one is configured
+    /// to do.
     ///
-    /// One value for the whole process, which is what makes this milestone
-    /// reversible: the tenant is now threaded explicitly through every pin,
-    /// cache and health key instead of being a constant those keys reached for
-    /// themselves, but it still has a single source. R3 moves that source to
-    /// the gateway key, so this field becomes `key.org_id` and the map behind
-    /// it gains more than one entry.
-    ///
-    /// It is deliberately **not** a default anything reaches for. There is no
-    /// single-tenant mode to fall back to — a self-hosted deployment is one
-    /// organization like any other — so every construction site takes this by
-    /// argument and none of them can arrive at a tenant by accident.
-    pub tenant: Arc<str>,
-    pub registry: Arc<Registry>,
-    /// The tier list, when this gateway routes. `None` is a gateway with no
-    /// `routing:` section, where every request is served the model it names and
-    /// nothing below ever branches.
-    pub routing: Option<Arc<Routing>>,
+    /// The registry, the tier ladder and the classifier used to live here, one
+    /// of each for the whole process. They are per-tenant facts and they moved
+    /// behind this map: a handler reaches them through `key.org`, having been
+    /// handed exactly the one the presented key belongs to. Nothing in a
+    /// handler can name an organization it was not given, because there is no
+    /// way to ask this map a question without an org id and the only source of
+    /// one is the extractor.
+    pub orgs: Orgs,
     /// What each lineage is already running on. Shared with the capture task,
     /// which writes and refreshes what this reads: R3 splits the two halves
     /// across the seam, so that the read happens where it is acted on and the
@@ -69,11 +62,6 @@ pub struct AppState {
     /// so `Warmth` moved from a thing the shadow recorded to a thing a decision
     /// is made of.
     pub prefixes: Arc<dyn PrefixTable>,
-    /// What kind of work a turn is asking for, answered before it dispatches.
-    /// `None` is a gateway with no `classifier:` section, or one that routes
-    /// nothing — either way, R3's behaviour: every decision is the default
-    /// tier and no call is made.
-    pub classifier: Option<Arc<crate::classifier::Classifier>>,
     pub client: TransportClient,
     pub keys: KeySet,
     /// The recorder. `None` disables capture entirely.
@@ -91,6 +79,12 @@ pub struct AppState {
 impl FromRef<AppState> for KeySet {
     fn from_ref(state: &AppState) -> Self {
         state.keys.clone()
+    }
+}
+
+impl FromRef<AppState> for Orgs {
+    fn from_ref(state: &AppState) -> Self {
+        state.orgs.clone()
     }
 }
 
@@ -140,12 +134,27 @@ async fn healthz(State(state): State<AppState>) -> Response {
     // no endpoint that answers it today.
     let down = state.health.down(now_ms());
     let orgs_degraded: HashSet<&str> = down.iter().map(|d| d.tenant.as_str()).collect();
+    // The other kind of trouble, and a different one: `orgs_degraded` counts
+    // organizations routing around a model that refused, which is the system
+    // working. These count organizations whose *configuration* is the problem —
+    // `orgs_refusing` is how many are getting a 503, and `orgs_stale` is how
+    // many are serving a previous snapshot because their latest one would not
+    // load. Without the second number a rollback is invisible: an organization
+    // running happily on version 3 because version 4 was malformed looks
+    // exactly like one running happily on version 4.
+    //
+    // Counts, for the same reason as above. Which organization is stale is a
+    // question this unauthenticated endpoint must not answer.
+    let orgs = state.orgs.counts();
     axum::Json(serde_json::json!({
-        "status": if dropped == 0 { "ok" } else { "degraded" },
+        "status": if dropped == 0 && orgs.broken == 0 { "ok" } else { "degraded" },
         "capture": if state.capture.is_some() { "on" } else { "off" },
         "traces_dropped": dropped,
         "models_down": down.len(),
         "orgs_degraded": orgs_degraded.len(),
+        "orgs_serving": orgs.live + orgs.stale,
+        "orgs_stale": orgs.stale,
+        "orgs_refusing": orgs.broken,
     }))
     .into_response()
 }
@@ -156,8 +165,9 @@ async fn healthz(State(state): State<AppState>) -> Response {
 /// Anthropic and OpenAI disagree about the shape of this response and share the
 /// path, so we emit a superset: each entry carries both vocabularies and each
 /// client reads the half it understands.
-async fn models(State(state): State<AppState>, _key: ApiKey) -> Response {
-    let entries: Vec<_> = state
+async fn models(key: ApiKey) -> Response {
+    let entries: Vec<_> = key
+        .org
         .registry
         .advertised_models()
         .into_iter()
@@ -210,7 +220,7 @@ struct RouteQuery {
 async fn route(
     State(state): State<AppState>,
     Query(params): Query<RouteQuery>,
-    _key: ApiKey,
+    key: ApiKey,
 ) -> Response {
     if params.session_id.is_empty() {
         // `Lineage::read` would fold this into the anonymous lineage — the one
@@ -226,9 +236,9 @@ async fn route(
         session_id: Some(params.session_id),
         agent_id: None,
     };
-    let key = PinKey::new(&state.tenant, &lineage);
+    let pin_key = PinKey::new(&key.org_id, &lineage);
 
-    let pin = match state.pins.read(&key, now_ms()).await {
+    let pin = match state.pins.read(&pin_key, now_ms()).await {
         Ok(Some(pin)) => pin,
         // A miss is an answer. The pin expiring *means* the next request
         // decides afresh, so naming the last model we happened to remember
@@ -250,7 +260,7 @@ async fn route(
     // actually on, rather than by a `t1`/`t3` string whose meaning it would
     // have to know. A gateway configured with four tiers must not have its most
     // expensive one painted as cheap.
-    let tier = state.routing.as_ref().and_then(|routing| {
+    let tier = key.org.routing.as_ref().and_then(|routing| {
         let tier = routing.tier_of(&pin.model)?;
         Some(serde_json::json!({
             "id": tier.id,
@@ -355,7 +365,7 @@ async fn count_tokens(
     // Which is why this is not a parse the endpoint can skip its way around: it
     // needs no turn read, but it does need the pin.
     let mut in_flight = InFlight::begin(
-        &state.tenant,
+        &key.org_id,
         &key.prefix,
         Method::POST.as_str(),
         uri.path(),
@@ -364,12 +374,12 @@ async fn count_tokens(
     in_flight.wire = Wire::AnthropicMessages;
     in_flight.model_requested = Some(model.clone());
 
-    let route = match state.routing.as_deref() {
-        Some(routing) if routing.routes(&model) => {
+    let route = match key.org.routing_for(&model) {
+        Some(routing) => {
             let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
             let models = RegistryModels::new(
-                &state.registry,
-                &state.tenant,
+                &key.org.registry,
+                &key.org_id,
                 Wire::AnthropicMessages,
                 state.health.as_ref(),
                 caller_of(&key, &headers),
@@ -395,7 +405,7 @@ async fn count_tokens(
     };
     let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
 
-    let resolved = match state.registry.resolve(serving, Wire::AnthropicMessages) {
+    let resolved = match key.org.registry.resolve(serving, Wire::AnthropicMessages) {
         Ok(resolved) => resolved,
         Err(error) => return not_found(&error.to_string()),
     };
@@ -407,6 +417,7 @@ async fn count_tokens(
             &resolved,
             in_flight,
             key.client_credential_available,
+            key.org.version,
             &Method::POST,
             &uri,
             &headers,
@@ -498,7 +509,7 @@ async fn bedrock_count_tokens(
         &resolved,
         key.client_credential_available,
         &inbound_headers,
-        None,
+        key.org.version,
     ) {
         Ok(plan) => plan,
         Err(response) => return response,
@@ -784,7 +795,7 @@ async fn proxy(
         Wire::OpenaiResponses | Wire::OpenaiChatCompletions => Wire::OpenaiResponses,
     };
     let mut in_flight = InFlight::begin(
-        &state.tenant,
+        &key.org_id,
         &key.prefix,
         method.as_str(),
         uri.path(),
@@ -830,16 +841,15 @@ async fn proxy(
     // reshaped for the model that refused, so asking *that* what the request
     // needs would report the remedy rather than the requirement -- and could
     // pick a sibling that 400s on the thing the first model was reshaped for.
-    let (mut route, demands) = match state.routing.as_deref() {
-        Some(routing) if routing.routes(&model) => {
+    let (mut route, demands) = match key.org.routing_for(&model) {
+        Some(routing) => {
             let (route, demands) = route_auto(
+                &key.org,
                 routing,
-                &state.registry,
                 &*state.pins,
                 &*state.prefixes,
                 state.health.as_ref(),
                 caller,
-                state.classifier.as_deref(),
                 &mut in_flight,
                 &mut timings,
                 wire,
@@ -853,7 +863,7 @@ async fn proxy(
         _ => (None, Demands::default()),
     };
     let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
-    let mut resolution = state.registry.resolve(serving, protocol);
+    let mut resolution = key.org.registry.resolve(serving, protocol);
 
     // A **tier** model that does not resolve is impossible: `check_models`
     // proves every one of them against this registry before the process
@@ -865,7 +875,7 @@ async fn proxy(
     // happened (§8, `target_unresolvable`).
     if let (Err(error), Some(held)) = (&resolution, route.as_mut()) {
         if held.reason == RouteReason::Inherited {
-            if let Some(routing) = state.routing.as_deref() {
+            if let Some(routing) = key.org.routing.as_ref() {
                 tracing::warn!(
                     pinned = %held.model,
                     %error,
@@ -878,8 +888,8 @@ async fn proxy(
                 // `Incumbent::None` is the literal truth -- the thing it was
                 // running on is exactly what stopped resolving.
                 let models = RegistryModels::new(
-                    &state.registry,
-                    &state.tenant,
+                    &key.org.registry,
+                    &key.org_id,
                     protocol,
                     state.health.as_ref(),
                     caller,
@@ -895,7 +905,7 @@ async fn proxy(
                         &Demands::default(),
                     )
                 };
-                resolution = state.registry.resolve(&held.model, protocol);
+                resolution = key.org.registry.resolve(&held.model, protocol);
             }
         }
     }
@@ -926,7 +936,7 @@ async fn proxy(
     // of a pointer.
     let client_body = body.clone();
     let body = match route.as_ref() {
-        Some(route) => reshape(&state.registry, &route.model, body),
+        Some(route) => reshape(&key.org.registry, &route.model, body),
         None => body,
     };
 
@@ -937,6 +947,7 @@ async fn proxy(
         &resolved,
         in_flight,
         key.client_credential_available,
+        key.org.version,
         &method,
         uri,
         &headers,
@@ -953,7 +964,7 @@ async fn proxy(
     // Everything below is R9, and every exit from it is `refused_upstream` --
     // the client gets exactly the answer it got before this milestone unless a
     // sibling actually served.
-    let (Some(routing), Some(route)) = (state.routing.as_deref(), route) else {
+    let (Some(routing), Some(route)) = (key.org.routing.as_ref(), route) else {
         // Named traffic, or no routing at all. The verbatim guarantee: the
         // client asked for a model by name and there is no sibling it consented
         // to, so the refusal is the answer.
@@ -994,7 +1005,7 @@ async fn proxy(
     // five-hour window.
     let scope = refused.captured.in_flight.health_scope();
     state.health.mark_down(
-        &HealthKey::new(&state.tenant, scope, &refused_model),
+        &HealthKey::new(&key.org_id, scope, &refused_model),
         now,
         cooldown,
     );
@@ -1007,8 +1018,8 @@ async fn proxy(
     );
 
     let models = RegistryModels::new(
-        &state.registry,
-        &state.tenant,
+        &key.org.registry,
+        &key.org_id,
         protocol,
         state.health.as_ref(),
         caller,
@@ -1021,7 +1032,7 @@ async fn proxy(
         return refused_upstream(state.capture.as_ref(), refused);
     }
 
-    let resolved = match state.registry.resolve(&next.model, protocol) {
+    let resolved = match key.org.registry.resolve(&next.model, protocol) {
         Ok(resolved) => resolved,
         Err(error) => {
             // `check_models` proves every tier option against this registry
@@ -1058,10 +1069,11 @@ async fn proxy(
         &resolved,
         in_flight,
         key.client_credential_available,
+        key.org.version,
         &method,
         uri,
         &headers,
-        reshape(&state.registry, &next.model, client_body),
+        reshape(&key.org.registry, &next.model, client_body),
         timings,
     )
     .await
@@ -1099,8 +1111,18 @@ async fn proxy(
 /// probe *for*.
 #[allow(clippy::too_many_arguments)]
 async fn route_auto(
+    // The registry, the tier ladder and the classifier used to arrive here as
+    // three parameters from three fields of one process-wide state. They are
+    // one organization's configuration and they now travel as one value, which
+    // is what makes it impossible to hand this function one tenant's registry
+    // and another's ladder.
+    org: &OrgRuntime,
+    // `org.routing`, already proven present and proven to route the id the
+    // client named -- see `OrgRuntime::routing_for`. Passed alongside `org`
+    // rather than re-derived from it, because re-deriving means an `else` for a
+    // case the caller has ruled out, and an unreachable branch in a function
+    // that must return a `Route` has to invent one.
     routing: &Routing,
-    registry: &Registry,
     pins: &dyn PinTable,
     prefixes: &dyn PrefixTable,
     health: &dyn Health,
@@ -1108,7 +1130,6 @@ async fn route_auto(
     // The memo's answers are scoped to it, so it has to reach every
     // `RegistryModels` the decision consults.
     caller: Option<&str>,
-    classifier: Option<&crate::classifier::Classifier>,
     in_flight: &mut InFlight,
     timings: &mut Timings,
     wire: Wire,
@@ -1164,7 +1185,7 @@ async fn route_auto(
 
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
-    let models = RegistryModels::new(registry, tenant, protocol, health, caller);
+    let models = RegistryModels::new(&org.registry, tenant, protocol, health, caller);
 
     if turn.inherits() {
         let (pin, sized) = read_pin(pins, in_flight).await;
@@ -1199,11 +1220,11 @@ async fn route_auto(
     let lineage = in_flight.lineage.clone();
     let now_ms = in_flight.received_at_ms;
     let (classified, standing) = tokio::join!(
-        classify_turn(classifier, wire, header, parsed.as_ref()),
+        classify_turn(org.classifier.as_ref(), wire, header, parsed.as_ref()),
         incumbent_of(
             pins,
             prefixes,
-            registry,
+            &org.registry,
             tenant,
             protocol,
             &lineage,
@@ -1784,6 +1805,12 @@ struct Inbound<'a> {
     uri: &'a http::Uri,
     headers: &'a HeaderMap,
     client_credential_available: bool,
+    /// Which snapshot this request is being served under, for the one refusal
+    /// that has to name it: a 403 over a credential the organization has not
+    /// supplied. `None` on a gateway configured from a file, where there is no
+    /// version and naming one would send an operator looking in the wrong
+    /// place.
+    config_version: Option<i64>,
 }
 
 /// A request the gateway refused before any upstream saw it.
@@ -2026,7 +2053,7 @@ fn outbound_for(
         resolved,
         inbound.client_credential_available,
         inbound.headers,
-        None,
+        inbound.config_version,
     ) {
         Ok(plan) => plan,
         Err(response) => return Err(Refusal::new(response, "credential_refused")),
@@ -2156,6 +2183,8 @@ async fn relay(
     resolved: &Resolved,
     mut in_flight: InFlight,
     client_credential_available: bool,
+    // The caller's organization's snapshot version -- see `Inbound`.
+    config_version: Option<i64>,
     method: &Method,
     inbound_uri: &http::Uri,
     // Borrowed, not owned, so that `proxy` can call this twice without cloning
@@ -2171,6 +2200,7 @@ async fn relay(
         uri: inbound_uri,
         headers: inbound_headers,
         client_credential_available,
+        config_version,
     };
     let outbound = match outbound_for(resolved, &body, &inbound, &mut in_flight) {
         Ok(outbound) => outbound,
@@ -2647,6 +2677,24 @@ mod tests {
     fn health_key(credential: CredentialScope<'_>, model: &str) -> HealthKey {
         HealthKey::new(TENANT, credential, model)
     }
+
+    /// One organization's configuration, as these tests describe it.
+    fn org_runtime(registry: Registry, routing: Option<Routing>) -> OrgRuntime {
+        OrgRuntime {
+            // No published version: these build a registry directly, the way
+            // the YAML shim does, rather than loading a snapshot.
+            version: None,
+            registry,
+            routing,
+            classifier: None,
+        }
+    }
+
+    /// A gateway serving exactly one organization -- what every test that is
+    /// not *about* tenancy wants.
+    fn one_org(registry: Registry, routing: Option<Routing>) -> Orgs {
+        Orgs::of_one(TENANT, org_runtime(registry, routing))
+    }
     use std::time::Duration;
 
     #[test]
@@ -2747,12 +2795,9 @@ mod tests {
         let (capture, rx) = crate::capture::for_test();
         (
             AppState {
-                tenant: TENANT.into(),
-                registry: Arc::new(branch_registry()),
-                routing: Some(Arc::new(branch_tiers())),
+                orgs: one_org(branch_registry(), Some(branch_tiers())),
                 pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
                 prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
-                classifier: None,
                 client: crate::client::build(),
                 keys: KeySet::for_tests(TEST_KEY, TENANT),
                 capture: Some(capture),
@@ -2814,6 +2859,7 @@ mod tests {
                 &resolved,
                 routed_flight(),
                 false,
+                None,
                 &Method::POST,
                 &"/v1/messages".parse().unwrap(),
                 &HeaderMap::new(),
@@ -2857,6 +2903,7 @@ mod tests {
                 &resolved,
                 routed_flight(),
                 false,
+                None,
                 &Method::POST,
                 &"/v1/responses".parse().unwrap(),
                 &HeaderMap::new(),
@@ -3272,24 +3319,29 @@ providers:
         (route, pin)
     }
 
+    /// The classifier arrives by value because it belongs to the organization
+    /// now: `OrgRuntime` owns one, the way a published configuration does.
     async fn routed_with(
-        classifier: Option<&crate::classifier::Classifier>,
+        classifier: Option<crate::classifier::Classifier>,
         body: &str,
         headers: &HeaderMap,
     ) -> (Route, Option<PinLookup>, InFlight) {
-        let routing = branch_tiers();
+        let org = OrgRuntime {
+            classifier,
+            ..org_runtime(branch_registry(), Some(branch_tiers()))
+        };
+        let routing = org.routing.as_ref().expect("a ladder");
         let (pins, _) = held_on_haiku().await;
         let prefixes = tuneloop_core::cache::LocalTable::default();
         let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", headers);
         let mut timings = Timings::start();
         let route = route_auto(
-            &routing,
-            &branch_registry(),
+            &org,
+            routing,
             &pins,
             &prefixes,
             &tuneloop_core::health::AlwaysUp,
             None,
-            classifier,
             &mut flight,
             &mut timings,
             Wire::AnthropicMessages,
@@ -3337,13 +3389,13 @@ providers:
         let prefixes = tuneloop_core::cache::LocalTable::default();
         let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", headers);
         let mut timings = Timings::start();
+        let org = org_runtime(windowed_registry(), Some(branch_tiers()));
         route_auto(
-            &branch_tiers(),
-            &windowed_registry(),
+            &org,
+            org.routing.as_ref().expect("a ladder"),
             pins,
             &prefixes,
             &tuneloop_core::health::AlwaysUp,
-            None,
             None,
             &mut flight,
             &mut timings,
@@ -3463,12 +3515,12 @@ providers:
             .resolve(&|_| Ok("test-credential".to_string()))
             .expect("resolves");
             let app = router(AppState {
-                tenant: TENANT.into(),
-                registry: Arc::new(Registry::build(providers).expect("builds")),
-                routing: Some(Arc::new(branch_tiers())),
+                orgs: one_org(
+                    Registry::build(providers).expect("builds"),
+                    Some(branch_tiers()),
+                ),
                 pins,
                 prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
-                classifier: None,
                 client: crate::client::build(),
                 keys: KeySet::for_tests(TEST_KEY, TENANT),
                 capture: None,
@@ -3708,7 +3760,7 @@ providers:
         let (_, session) = held_on_haiku().await;
         let classifier = silent_classifier(Duration::from_millis(250)).await;
         let (route, pin, flight) =
-            routed_with(Some(&classifier), &ask("add a retry"), &session).await;
+            routed_with(Some(classifier), &ask("add a retry"), &session).await;
 
         assert_eq!(
             route.model, "claude-haiku-4-5",
@@ -3739,7 +3791,7 @@ providers:
     async fn a_classifier_fall_through_with_no_pin_takes_the_default_and_still_says_why() {
         let classifier = silent_classifier(Duration::from_millis(250)).await;
         let (route, pin, _) =
-            routed_with(Some(&classifier), &ask("add a retry"), &HeaderMap::new()).await;
+            routed_with(Some(classifier), &ask("add a retry"), &HeaderMap::new()).await;
         assert_eq!(route.model, "claude-opus-5");
         assert_eq!(route.reason, RouteReason::ClassifierTimeout);
         assert_eq!(pin, Some(PinLookup::Missing));
@@ -3759,7 +3811,7 @@ providers:
              {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
 
         let started = Instant::now();
-        let (route, _, flight) = routed_with(Some(&classifier), tool_result, &session).await;
+        let (route, _, flight) = routed_with(Some(classifier), tool_result, &session).await;
 
         assert_eq!(route.reason, RouteReason::Inherited);
         assert_eq!(flight.classified, None, "nothing was asked");
@@ -3786,7 +3838,7 @@ providers:
             "messages":[{"role":"user","content":"<transcript></transcript>"}]}"#;
 
         let started = Instant::now();
-        let (route, _, flight) = routed_with(Some(&classifier), monitor, &session).await;
+        let (route, _, flight) = routed_with(Some(classifier), monitor, &session).await;
 
         assert_eq!(route.model, "claude-opus-5");
         assert_eq!(
@@ -3965,12 +4017,9 @@ providers:
 
     fn statusline_app(pins: Arc<dyn PinTable>, routing: Option<Routing>) -> Router {
         router(AppState {
-            tenant: TENANT.into(),
-            registry: Arc::new(branch_registry()),
-            routing: routing.map(Arc::new),
+            orgs: one_org(branch_registry(), routing),
             pins,
             prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
-            classifier: None,
             client: crate::client::build(),
             keys: KeySet::for_tests(TEST_KEY, TENANT),
             capture: None,
@@ -4010,12 +4059,9 @@ providers:
         );
 
         let app = router(AppState {
-            tenant: TENANT.into(),
-            registry: Arc::new(branch_registry()),
-            routing: Some(Arc::new(branch_tiers())),
+            orgs: one_org(branch_registry(), Some(branch_tiers())),
             pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
             prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
-            classifier: None,
             client: crate::client::build(),
             keys: KeySet::for_tests(TEST_KEY, TENANT),
             capture: None,
@@ -4318,12 +4364,9 @@ providers:
 
         let (pins, _) = held_on_haiku().await;
         let app = router(AppState {
-            tenant: TENANT.into(),
-            registry: Arc::new(branch_registry()),
-            routing: Some(Arc::new(branch_tiers())),
+            orgs: one_org(branch_registry(), Some(branch_tiers())),
             pins: Arc::new(pins),
             prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
-            classifier: None,
             client: crate::client::build(),
             keys,
             capture: None,
@@ -4456,5 +4499,336 @@ providers:
             &ServedBy::of(&flight),
         );
         assert!(!response.headers().contains_key(TASK_TYPE_HEADER));
+    }
+
+    // --- two organizations in one process ----------------------------------
+    //
+    // The failure with the worst consequences this repo can have: a key
+    // resolving to the wrong organization. It does not 500, it does not log,
+    // and what it does instead is serve one customer's conversation through
+    // another customer's credential and bill it to them. Nothing before this
+    // milestone could catch it, because there was one of everything.
+    //
+    // These go through `router()` rather than calling handlers, because the
+    // thing being asserted lives in the extractor -- a test that constructs an
+    // `ApiKey` by hand and hands it to a function has already made the decision
+    // it is supposed to be checking.
+
+    const ALPHA_KEY: &str = "tl_sk_alpha_org";
+    const BETA_KEY: &str = "tl_sk_beta_org";
+
+    /// Two organizations that serve different models, so "which registry
+    /// answered" is a question with a visible answer.
+    fn beta_registry() -> Registry {
+        let providers = tuneloop_core::config::Config::from_yaml(
+            r#"
+providers:
+  - id: zai
+    wire: anthropic_messages
+    base_url: https://api.z.ai/api/anthropic
+    models: [glm-5.3]
+"#,
+            "test",
+        )
+        .expect("parses")
+        .resolve(&|_| Ok("beta-credential".to_string()))
+        .expect("resolves");
+        Registry::build(providers).expect("builds")
+    }
+
+    fn two_org_keys() -> KeySet {
+        let keys = KeySet::default();
+        let identity = |raw: &str, org: &str| {
+            (
+                tuneloop_core::keys::hash_hex(raw),
+                tuneloop_core::keys::KeyIdentity {
+                    org_id: org.to_string(),
+                    key_id: format!("k_{org}"),
+                    prefix: tuneloop_core::keys::prefix_of(raw),
+                    expires_at_ms: None,
+                },
+            )
+        };
+        keys.replace([
+            identity(ALPHA_KEY, "org_alpha"),
+            identity(BETA_KEY, "org_beta"),
+        ]);
+        keys
+    }
+
+    /// One gateway, two tenants, one shared set of tables -- which is the real
+    /// deployment shape and the one an isolation bug hides in. The pin table,
+    /// the prefix table and the health memo are all *shared*; what keeps the
+    /// two apart is that every key built from them carries a tenant.
+    fn two_org_app(pins: Arc<dyn PinTable>, health: Arc<LocalHealth>) -> Router {
+        let orgs = Orgs::default();
+        orgs.set(
+            "org_alpha",
+            crate::orgs::OrgState::Live(Arc::new(org_runtime(
+                branch_registry(),
+                Some(branch_tiers()),
+            ))),
+        );
+        orgs.set(
+            "org_beta",
+            crate::orgs::OrgState::Live(Arc::new(org_runtime(beta_registry(), None))),
+        );
+        router(AppState {
+            orgs,
+            pins,
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: two_org_keys(),
+            capture: None,
+            health,
+        })
+    }
+
+    async fn models_via(app: Router, key: &str) -> serde_json::Value {
+        use tower::ServiceExt;
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/v1/models")
+                    .header(GATEWAY_KEY_HEADER, key)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&body).expect("json")
+    }
+
+    #[tokio::test]
+    async fn a_key_reaches_its_own_organizations_registry_and_no_other() {
+        let ids = |listing: &serde_json::Value| -> Vec<String> {
+            listing["data"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|entry| entry["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let pins: Arc<dyn PinTable> = Arc::new(tuneloop_core::pin::LocalPins::new());
+        let health = Arc::new(LocalHealth::new());
+
+        let alpha = ids(&models_via(two_org_app(pins.clone(), health.clone()), ALPHA_KEY).await);
+        let beta = ids(&models_via(two_org_app(pins, health), BETA_KEY).await);
+
+        assert!(alpha.contains(&"claude-opus-5".to_string()), "{alpha:?}");
+        assert!(
+            !alpha.contains(&"glm-5.3".to_string()),
+            "alpha must not be able to see, let alone reach, beta's models: {alpha:?}"
+        );
+        assert_eq!(beta, vec!["glm-5.3".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_pin_one_organization_wrote_is_invisible_to_another() {
+        // The same session id in both requests, deliberately. Two developers at
+        // two companies can absolutely be on `sess-a` at the same time, and the
+        // only thing standing between them is the tenant in the pin key.
+        let (pins, _) = held_on_haiku_for("org_alpha").await;
+        let pins: Arc<dyn PinTable> = Arc::new(pins);
+        let health = Arc::new(LocalHealth::new());
+
+        let (status, alpha) = get_route_with(
+            two_org_app(pins.clone(), health.clone()),
+            "session_id=sess-a",
+            &[(GATEWAY_KEY_HEADER, ALPHA_KEY)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(alpha["model"], "claude-haiku-4-5");
+
+        let (status, beta) = get_route_with(
+            two_org_app(pins, health),
+            "session_id=sess-a",
+            &[(GATEWAY_KEY_HEADER, BETA_KEY)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            beta["state"], "no_decision",
+            "beta asked about its own `sess-a` and was told about alpha's: {beta}"
+        );
+    }
+
+    /// The same pin fixture as `held_on_haiku`, for a tenant the caller names.
+    async fn held_on_haiku_for(org_id: &str) -> (tuneloop_core::pin::LocalPins, HeaderMap) {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", "sess-a".parse().unwrap());
+        let pins = tuneloop_core::pin::LocalPins::new();
+        let flight = InFlight::begin(org_id, "tl_ab", "POST", "/v1/messages", &headers);
+        pins.write(
+            &PinKey::new(org_id, &flight.lineage),
+            &tuneloop_core::pin::Pin {
+                model: "claude-haiku-4-5".to_string(),
+                task_type: None,
+                complexity: None,
+                context_tokens: None,
+            },
+            5 * 60 * 1000,
+            flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+        (pins, headers)
+    }
+
+    #[tokio::test]
+    async fn one_organizations_rate_limit_does_not_take_the_other_down() {
+        // The memo is one table shared by every tenant, so this is the assertion
+        // that its key is doing the work: alpha walks into a 429 on
+        // `claude-opus-5`, and beta -- who happens to serve the same model id
+        // through its own provider and its own account -- must not inherit the
+        // cooldown.
+        let health = Arc::new(LocalHealth::new());
+        let now = now_ms();
+        health.mark_down(
+            &HealthKey::new("org_alpha", CredentialScope::Shared, "claude-opus-5"),
+            now,
+            60_000,
+        );
+
+        let registry = branch_registry();
+        let down_for = |org_id: &str| {
+            let models = RegistryModels::new(
+                &registry,
+                org_id,
+                Wire::AnthropicMessages,
+                health.as_ref(),
+                None,
+            );
+            models
+                .look_up("claude-opus-5")
+                .map(|facts| facts.down)
+                .expect("the model resolves in this registry")
+        };
+
+        assert!(down_for("org_alpha"), "alpha just saw it refuse");
+        assert!(
+            !down_for("org_beta"),
+            "beta shares a process with alpha and nothing else"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_whose_organization_has_nothing_to_serve_gets_503_not_401() {
+        use tower::ServiceExt;
+
+        let orgs = Orgs::default();
+        orgs.set(
+            "org_alpha",
+            crate::orgs::OrgState::Broken {
+                wanted: Some(4),
+                error: "tier t2 names `glm-5.3`, which no provider serves".into(),
+                since_ms: 0,
+            },
+        );
+        let app = router(AppState {
+            orgs,
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: two_org_keys(),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+        });
+
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/v1/models")
+                    .header(GATEWAY_KEY_HEADER, ALPHA_KEY)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("the router answers");
+
+        // Not a 401. The caller's key is fine and re-minting it would not help;
+        // what is broken is on our side, and a harness is right to retry a 503
+        // where it is right to give up on a 401.
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("glm-5.3"),
+            "the reason has to reach whoever can act on it: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn healthz_says_how_many_organizations_are_refusing_without_naming_one() {
+        use tower::ServiceExt;
+
+        let orgs = Orgs::default();
+        orgs.set(
+            "org_alpha",
+            crate::orgs::OrgState::Live(Arc::new(org_runtime(branch_registry(), None))),
+        );
+        orgs.set(
+            "org_beta",
+            crate::orgs::OrgState::Stale {
+                runtime: Arc::new(org_runtime(beta_registry(), None)),
+                wanted: Some(9),
+                error: "version 9 does not parse".into(),
+                since_ms: 0,
+            },
+        );
+        orgs.set(
+            "org_gamma",
+            crate::orgs::OrgState::Broken {
+                wanted: None,
+                error: "nothing published".into(),
+                since_ms: 0,
+            },
+        );
+        let app = router(AppState {
+            orgs,
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: two_org_keys(),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+        });
+
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("the router answers");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+
+        assert_eq!(body["orgs_serving"], 2, "live and stale both serve: {body}");
+        assert_eq!(
+            body["orgs_stale"], 1,
+            "a rollback is invisible without this number: {body}"
+        );
+        assert_eq!(body["orgs_refusing"], 1, "{body}");
+        assert_eq!(body["status"], "degraded");
+
+        // The same invariant R0 established for the health memo, restated for
+        // the thing this milestone added: counts, never names.
+        let rendered = body.to_string();
+        for named in ["org_alpha", "org_beta", "org_gamma", "glm-5.3"] {
+            assert!(
+                !rendered.contains(named),
+                "`/healthz` takes no gateway key and must name nothing: {rendered}"
+            );
+        }
     }
 }
