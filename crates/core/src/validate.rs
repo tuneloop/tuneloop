@@ -41,6 +41,8 @@
 //! Collecting every problem would mean reimplementing the checks to accumulate
 //! rather than return, which is the drift this module exists to prevent.
 
+use std::fmt;
+
 use serde::Serialize;
 
 use crate::config::{self, Config};
@@ -479,10 +481,267 @@ pub fn vocabulary() -> Vocabulary {
     }
 }
 
+/// Where a YAML document stopped making sense.
+///
+/// Carried separately from the message because a paste box can put a caret on
+/// a line and cannot parse one out of prose. serde_yaml counts from 1, and so
+/// does every editor a person would have the same file open in.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SourceLocation {
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SourceError {
+    pub message: String,
+    /// Absent for a failure the parser could not place, which is rare but real
+    /// -- a document that is valid YAML and not a mapping, for instance.
+    pub location: Option<SourceLocation>,
+}
+
+/// The largest source document this will look at.
+///
+/// A bound rather than a policy: the configuration this replaced was 533 lines,
+/// and a megabyte is far past anything a person pastes while leaving no useful
+/// document refused. Without it an accidental paste of something enormous is
+/// parsed before anything gets to object.
+pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+
+/// YAML source to the JSON document the rest of this module speaks.
+///
+/// **This is the only YAML parser in the system**, and that is the reason it is
+/// here rather than in the control plane. The same text has to mean the same
+/// thing whether it arrives through `router publish --config` or through a
+/// paste box in a browser, and two parsers in two languages agreeing about
+/// duplicate keys, about `no` as a boolean, and about octal-looking strings is
+/// a thing to be verified rather than assumed. So the control plane sends the
+/// source here and gets a document back.
+///
+/// Deliberately generic: `serde_json::Value`, not [`crate::Config`]. Parsing
+/// into `Config` would drop exactly what the caller needs to complain about --
+/// `ModelSpec` is `#[serde(untagged)]` with a flattened capability map, so a
+/// misspelled capability is *absorbed* rather than refused, which is the
+/// hazard the control plane's typed columns exist to kill. Handing back the
+/// document as written lets the strict schema on the other side refuse a key
+/// nothing will read.
+pub fn parse_source(text: &str) -> Result<serde_json::Value, SourceError> {
+    if text.len() > MAX_SOURCE_BYTES {
+        return Err(SourceError {
+            message: format!(
+                "the document is {} bytes; the limit is {MAX_SOURCE_BYTES}",
+                text.len()
+            ),
+            location: None,
+        });
+    }
+    serde_yaml::from_str::<StrictValue>(text)
+        .map(|strict| strict.0)
+        .map_err(|error| SourceError {
+            message: error.to_string(),
+            location: error.location().map(|at| SourceLocation {
+                line: at.line(),
+                column: at.column(),
+            }),
+        })
+}
+
+/// A `serde_json::Value` that refuses a mapping key written twice.
+///
+/// Deserializing straight into `serde_json::Value` does not: a `Map` insert
+/// overwrites, so `base_url:` given twice silently keeps the second and the
+/// document means something its author did not write. Nothing downstream can
+/// notice -- by the time the control plane's schema sees the document, one of
+/// the two is already gone.
+///
+/// The typed path does refuse it, which is the asymmetry this closes. serde's
+/// derived `Deserialize` errors with "duplicate field `id`", so
+/// `router publish --config` has always caught a repeated key on a `Provider`
+/// while the generic parse behind the paste box would have accepted it. Two
+/// entry points, one file, different answers -- exactly what having a single
+/// parser was supposed to prevent.
+struct StrictValue(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for StrictValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictValueVisitor).map(Self)
+    }
+}
+
+struct StrictValueVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any YAML value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::from(v))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::from(v))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::from(v))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::String(v.to_string()))
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(StrictValueVisitor)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(StrictValue(item)) = seq.next_element()? {
+            out.push(item);
+        }
+        Ok(serde_json::Value::Array(out))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        let mut out = serde_json::Map::new();
+        // The key is taken as a string because that is what every key in this
+        // document format is. A YAML mapping may be keyed by anything, and a
+        // configuration keyed by a list is not a configuration this can
+        // usefully accept -- so it is refused here rather than stringified
+        // into something that looks deliberate.
+        while let Some(key) = map.next_key::<String>()? {
+            let StrictValue(value) = map.next_value()?;
+            if out.contains_key(&key) {
+                return Err(A::Error::custom(format!("duplicate key `{key}`")));
+            }
+            out.insert(key, value);
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    /// What `parse_source` promises, pinned -- because the promise is that one
+    /// parser decides, and a test is the only thing that makes "one parser"
+    /// mean anything to the side that does not run it.
+    mod source {
+        use super::*;
+
+        #[test]
+        fn parses_the_document_shape_the_configuration_file_had() {
+            let document = parse_source(
+                "providers:\n  - id: anthropic\n    wire: anthropic_messages\n    models:\n      - claude-opus-5\n      - id: claude-haiku-4-5\n        supports_effort: false\n        max_input_tokens: 200000\n",
+            )
+            .expect("valid YAML");
+            let models = &document["providers"][0]["models"];
+            // A bare string and a mapping in one list: the untagged `ModelSpec`
+            // shape, surviving as JSON rather than being normalised to one of
+            // the two.
+            assert_eq!(models[0], json!("claude-opus-5"));
+            assert_eq!(models[1]["supports_effort"], json!(false));
+            assert_eq!(models[1]["max_input_tokens"], json!(200_000));
+        }
+
+        /// The divergence that would otherwise be argued about rather than
+        /// checked. YAML 1.1 reads `no` as false; this reads it as a string,
+        /// and so does the schema on the other side.
+        #[test]
+        fn only_true_and_false_are_booleans() {
+            let document = parse_source("a: no\nb: off\nc: yes\nd: true\n").expect("valid YAML");
+            assert_eq!(document["a"], json!("no"));
+            assert_eq!(document["b"], json!("off"));
+            assert_eq!(document["c"], json!("yes"));
+            assert_eq!(document["d"], json!(true));
+        }
+
+        /// A key written twice is a document whose author believed something
+        /// that is not true about it. Silently keeping the last one is how a
+        /// provider ends up with a `base_url` nobody meant.
+        #[test]
+        fn a_duplicate_key_is_refused() {
+            let error = parse_source("id: one\nid: two\n").expect_err("a duplicate key");
+            assert!(
+                error.message.contains("duplicate"),
+                "the message should say what is wrong: {}",
+                error.message
+            );
+        }
+
+        /// The paste box puts a caret here, so it has to be there.
+        #[test]
+        fn a_syntax_error_carries_a_line() {
+            let error = parse_source("providers:\n  - id: anthropic\n   wire: oops\n")
+                .expect_err("bad indentation");
+            let at = error.location.expect("a location");
+            assert!(at.line >= 2, "expected a line in the document, got {at:?}");
+        }
+
+        /// The document this feature exists for.
+        ///
+        /// `data/example-config.yaml` is the configuration this repository
+        /// shipped until R5 deleted it, kept whole. A person migrating has this
+        /// file, and both ways in have to read it: `router publish --config`
+        /// does, and the control plane's paste box does. So it is parsed here
+        /// rather than only described, and the two facts the import path
+        /// depends on are asserted rather than assumed -- that it parses at
+        /// all, and that the `*_env` fields are still in it to be stripped.
+        #[test]
+        fn the_example_configuration_parses_and_still_names_its_credentials() {
+            let document = parse_source(include_str!("../data/example-config.yaml"))
+                .expect("the checked-in example parses");
+            let providers = document["providers"]
+                .as_array()
+                .expect("the example has providers");
+            assert!(providers.len() >= 5, "the example got smaller than it was");
+
+            let named: Vec<&str> = providers
+                .iter()
+                .filter(|p| {
+                    p.as_object()
+                        .is_some_and(|o| o.keys().any(|k| k.ends_with("_env")))
+                })
+                .filter_map(|p| p["id"].as_str())
+                .collect();
+            assert!(
+                named.contains(&"anthropic") && named.contains(&"bedrock"),
+                "the example must keep the `*_env` fields the import path strips, got {named:?}"
+            );
+
+            // The shapes the mapping has to handle, all present in one file:
+            // a bare name, a glob, and a mapping carrying capabilities.
+            let anthropic = providers.iter().find(|p| p["id"] == "anthropic").unwrap();
+            let models = anthropic["models"].as_array().unwrap();
+            assert!(models.iter().any(|m| m.as_str() == Some("claude-opus-5")));
+            assert!(models.iter().any(|m| m.as_str() == Some("claude-*")));
+            assert!(models
+                .iter()
+                .any(|m| m.get("supports_effort").is_some_and(|v| v == false)));
+
+            assert!(document["routing"]["tiers"].is_array());
+            assert!(document["classifier"]["model"].is_string());
+        }
+
+        #[test]
+        fn an_enormous_document_is_refused_before_it_is_parsed() {
+            let huge = "a: 1\n".repeat(MAX_SOURCE_BYTES);
+            let error = parse_source(&huge).expect_err("over the limit");
+            assert!(error.message.contains("limit"), "{}", error.message);
+            assert!(error.location.is_none());
+        }
+    }
 
     /// A document that validates, as the base every refusal below perturbs.
     ///

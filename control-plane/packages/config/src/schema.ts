@@ -146,6 +146,22 @@ export const routingSchema = z.object({
   classifierTimeoutMs: z.number().int().min(100).max(60_000).default(1_200),
 })
 
+/**
+ * The paste box's body.
+ *
+ * `source` is text rather than a parsed document because the parser is the
+ * gateway's -- see `import.ts` on why there is no YAML in this package. The
+ * length bound matches `MAX_SOURCE_BYTES` in `crates/core/src/validate.rs`, so
+ * an oversized paste is refused here with a sentence rather than at the far
+ * end of a round trip.
+ */
+export const importSchema = z.object({
+  source: z.string().min(1, 'paste a configuration document').max(1024 * 1024),
+  /** Parse, plan, write, validate and roll back -- answering with what it
+   * would have produced. The preview the screen shows before applying. */
+  dryRun: z.boolean().default(false),
+})
+
 export const publishSchema = z.object({
   label: z.string().trim().max(120).nullable().default(null),
 })

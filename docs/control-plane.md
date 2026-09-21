@@ -745,6 +745,63 @@ has no published configuration"* — the refusal of an organization it had resol
 was never minted answered 401. That is the whole contract in one pair of calls: the Rust verifier
 found what the TypeScript minter wrote.
 
+### C5 — Pasting a configuration — **done**
+
+Not in the plan either. R5 deleted `router.config.yaml` along with the idea that a repository owns a
+deployment's configuration; it did not delete the *format*, which is still what the gateway reads
+and what `router publish --config` accepts. C5 is that document arriving through a browser, for the
+case the forms are slowest at — naming eleven models, or moving a tier. `POST /api/config/import`,
+and a paste box on both configuration screens.
+
+- **The YAML parser stayed in Rust**, behind `/internal/config/parse`, and the control plane has no
+  YAML library at all. The same file has to mean the same thing whether it is published from a shell
+  or pasted into a browser, and two parsers in two languages agreeing about duplicate keys and about
+  which scalars are booleans is a property to test rather than assume. The endpoint hands back the
+  document *as written* rather than a parsed `Config` — parsing into `Config` would refuse a pre-R5
+  file on the first `api_key_env` and would absorb a misspelled capability, and both are the
+  caller's to answer.
+- **`serde_yaml` does not refuse a duplicate key, and the typed path does.** Deserializing into
+  `serde_json::Value` overwrites on insert, so `base_url:` written twice silently keeps the second;
+  serde's derived `Deserialize` errors with "duplicate field" on the same input. Two entry points,
+  one file, different answers — which is exactly what one parser was supposed to prevent. Closed
+  with a `StrictValue` visitor that errors on a repeated mapping key. **The test was written first
+  and the implementation was wrong**, which is the only reason it was found at all.
+- **Strict on the way in, and that is the load-bearing decision.** `ModelSpec` is
+  `#[serde(untagged)]` with `#[serde(flatten)] capabilities`, so serde absorbs a typo'd capability
+  and the entry silently stops declaring anything — which makes it claim it can serve every request.
+  This document's own Architecture section chose typed nullable columns to kill that hazard; a paste
+  path that shrugged at unknown keys would hand it straight back, and the validator cannot help
+  because the document is still valid. Every object in the import schema is `.strict()`, refusing a
+  key by name on the grounds that it has no column — a storage fact rather than a validation rule,
+  which is what keeps it from being a second definition of "valid".
+- **The validator's verdict is reported and not enforced**, and this was got wrong first. Refusing
+  an import on the verdict looks obviously right and makes the two ordinary cases impossible:
+  pasting a pre-R5 file, whose bedrock provider has no credential until somebody sets one on a
+  provider that does not exist yet, and pasting `routing:` before `providers:`, where every tier
+  names a model nothing serves until the second half arrives. A draft is *allowed* to be invalid —
+  every form on this surface already writes one. Publish is the gate, and an import writes rows and
+  never a version, so nothing in front of a gateway moves either way.
+- **Credentials survive because a provider is updated in place.** Matching on `provider_key` rather
+  than deleting and re-inserting is the whole of it: same row id, same sealed material, same
+  `credential_key_version`. Material is the one thing a document cannot carry and cannot restore, so
+  the alternative would have made a second paste destroy an organization's accounts. A transport
+  that no longer fits the held credential is refused rather than repaired, matching
+  `POST /api/providers/:id`.
+- **`org_routing_rules` has a composite foreign key to `org_tiers` with `on delete restrict`**, so
+  rules are deleted before the tiers they name and written after the tiers they will name. The first
+  implementation had it backwards; the database refused it outright rather than orphaning anything,
+  which is what the constraint is for.
+
+Verified against the real thing rather than only through `app.inject()`: the 533-line
+`router.config.yaml` from before R5 — kept as `crates/core/data/example-config.yaml` — pasted into a
+running control plane over a real gateway. Seven providers, 53 models, three tiers, six options and
+four rules, in document order, with the six `*_env` lines stripped and reported by provider name.
+The verdict came back `WrongCredentialKind` for `bedrock`, a credential was set on the provider
+card, the same file was pasted again — seven providers updated in place, the credential kept, the
+verdict green — and the publish that followed reached the gateway on its next reconcile pass and
+signed a Bedrock request with the sealed material, which AWS refused on the token's *format*. The
+credential had made the whole trip.
+
 ## Gateway track
 
 ### R0 — Tenant plumbing with one hardcoded tenant *(reversible; no schema change, no behaviour change)* — **done**

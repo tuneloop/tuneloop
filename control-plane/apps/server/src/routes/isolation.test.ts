@@ -256,3 +256,56 @@ describe('a gateway key belongs to one organization and is reachable from no oth
     expect(beta.keys.find((k) => k.id === id)?.state).toBe('active')
   })
 })
+
+describe('a pasted document replaces one organization and reaches no other', () => {
+  /**
+   * The import is the widest write on this surface -- it removes rows it was
+   * not asked about, which is what makes a document a document. So the org it
+   * is scoped to is the one thing that must never come from the request: there
+   * is no `orgId` parameter, and this is what says the session's is used.
+   */
+  it('importing in beta leaves alpha configured as it was', async () => {
+    const provider = (id: string) => ({
+      id,
+      wire: 'anthropic_messages',
+      base_url: `https://${id}.test`,
+      models: ['claude-opus-5'],
+    })
+
+    const seed = async (viewer: Session, id: string) => {
+      const res = await as(h.app, viewer, {
+        method: 'POST',
+        url: '/api/config/import',
+        payload: { source: JSON.stringify({ providers: [provider(id)] }) },
+      })
+      expect(res.statusCode).toBe(200)
+    }
+    await seed(alphaOwner, 'alpha-only')
+    await seed(betaOwner, 'beta-only')
+
+    // Beta replaces its whole provider set, which removes everything it does
+    // not name. Alpha names nothing here and must keep what it had.
+    const replaced = await as(h.app, betaOwner, {
+      method: 'POST',
+      url: '/api/config/import',
+      payload: { source: JSON.stringify({ providers: [provider('beta-replacement')] }) },
+    })
+    expect(replaced.statusCode).toBe(200)
+
+    const alpha = await as(h.app, alphaOwner, { method: 'GET', url: '/api/config/draft' })
+    const keys = (alpha.json() as { rows: { providers: Array<{ providerKey: string }> } }).rows.providers.map(
+      (p) => p.providerKey,
+    )
+    expect(keys).toEqual(['alpha-only'])
+    expect(alpha.body).not.toContain('beta-replacement')
+  })
+
+  it('a member of another organization cannot import at all', async () => {
+    const res = await as(h.app, betaMember, {
+      method: 'POST',
+      url: '/api/config/import',
+      payload: { source: JSON.stringify({ providers: [] }) },
+    })
+    expect(res.statusCode).toBe(403)
+  })
+})

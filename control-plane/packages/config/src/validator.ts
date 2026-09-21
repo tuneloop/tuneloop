@@ -69,9 +69,42 @@ export interface Vocabulary {
   reasoning_effort: string[]
 }
 
+/** Where a source document stopped making sense. 1-based, like every editor. */
+export interface SourceLocation {
+  line: number
+  column: number
+}
+
+/**
+ * A refusal from the parser, as distinct from a refusal from the validator.
+ *
+ * This one is about the *text* -- indentation, a duplicate key, a quote that
+ * never closes -- and it is thrown rather than returned because a document
+ * that did not parse has no document to go on with. `ValidationError` is the
+ * other kind: a document that parsed and says something unacceptable.
+ */
+export class SourceParseError extends Error {
+  constructor(message: string, readonly location: SourceLocation | null) {
+    super(message)
+    this.name = 'SourceParseError'
+  }
+}
+
 export interface Validator {
   validate(compiled: unknown): Promise<ValidationReport>
   vocabulary(): Promise<Vocabulary>
+  /**
+   * YAML source to the document, through the gateway's parser.
+   *
+   * **There is deliberately no YAML parser in this package.** A configuration
+   * file has to mean the same thing whether it is published with
+   * `router publish --config` or pasted into the browser, and two parsers in
+   * two languages agreeing about duplicate keys and about which scalars are
+   * booleans is a property to be tested rather than assumed. So this is a
+   * round trip to the one parser, and the cost is that pasting needs the
+   * gateway up -- which editing already did.
+   */
+  parseSource(source: string): Promise<unknown>
 }
 
 /**
@@ -106,7 +139,13 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
   const timeoutMs = options.timeoutMs ?? 5_000
   const doFetch = options.fetchImpl ?? fetch
 
-  async function call<T>(path: string, body?: unknown): Promise<T> {
+  /**
+   * `surfaceBadRequest` is what keeps a refusal *of the document* from being
+   * reported as the gateway being down. Everywhere else a non-2xx is a broken
+   * deployment; on the parse endpoint a 400 is a person's YAML, and it carries
+   * the line to put a caret on.
+   */
+  async function call<T>(path: string, body?: unknown, surfaceBadRequest = false): Promise<T> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     let response: Response
@@ -124,6 +163,14 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
       throw new ValidatorUnavailable(`could not reach the configuration validator at ${base}`, err)
     } finally {
       clearTimeout(timer)
+    }
+
+    if (response.status === 400 && surfaceBadRequest) {
+      const refusal = (await response.json().catch(() => ({}))) as {
+        error?: string
+        location?: SourceLocation | null
+      }
+      throw new SourceParseError(refusal.error ?? 'the document could not be parsed', refusal.location ?? null)
     }
 
     if (!response.ok) {
@@ -150,6 +197,10 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
     },
     vocabulary() {
       return call<Vocabulary>('/internal/config/vocabulary')
+    },
+    async parseSource(source) {
+      const answer = await call<{ document: unknown }>('/internal/config/parse', { source }, true)
+      return answer.document
     },
   }
 }

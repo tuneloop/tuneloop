@@ -124,6 +124,47 @@ document — `ModelSpec` flattens an open capability map and serde cannot combin
 `deny_unknown_fields`, so a stray key is absorbed rather than refused — and the model quietly loses
 whatever that field said.
 
+## A configuration can be pasted
+
+The Providers and Routing screens both carry a paste box that takes the same YAML the gateway reads
+and `router publish --config` accepts — `providers:`, `routing:`, `classifier:`, or any subset.
+`crates/core/data/example-config.yaml` is a complete one to copy, and is the configuration this
+repository shipped until R5 deleted it.
+
+```
+paste -> gateway parses -> strict schema -> rows -> compile -> validator
+```
+
+**The YAML parser is the gateway's**, reached at `/internal/config/parse`. There is deliberately no
+YAML in this package: the same file has to mean the same thing whether it goes through
+`router publish` or through a browser, and two parsers agreeing about duplicate keys and about which
+scalars are booleans is a property to test rather than assume. The cost is that pasting needs the
+gateway up, which editing already did.
+
+**The schema is strict, and that is the point.** `ModelSpec` is `#[serde(untagged)]` with a
+flattened capability map, so serde *absorbs* a misspelled capability rather than refusing it — a
+model that silently stops declaring anything then claims it can serve every request, which is the
+failure the typed columns were chosen to kill. Every object in `import.ts` is `.strict()`, so a key
+with no column is refused by name. The validator cannot catch this one: the document is still valid.
+
+Three rules a person has to know, and the screen says all three:
+
+- **A section arrives whole.** A `providers:` block *is* the provider list, so anything missing from
+  it is removed. A section the document does not mention is left alone, so `routing:` alone replaces
+  the ladder and keeps the providers.
+- **Credentials are never in a document and are never lost by one.** They live on the provider row,
+  matched by `id`, and a re-import updates that row in place — same row, same sealed material. The
+  five `*_env` fields an old file still carries are stripped and reported as "set a credential on
+  these", because a published configuration may not name an environment variable.
+- **The validator's verdict is reported, not enforced.** A draft is allowed to be invalid — that is
+  what a draft is — and refusing here would make the two ordinary cases impossible: pasting a
+  pre-R5 file, whose bedrock provider has no credential until somebody sets one on a provider that
+  does not exist yet, and pasting `routing:` before `providers:`. Publish is the gate, and an import
+  writes rows and never a version, so nothing in front of a gateway moves either way.
+
+Importing is also the only way to **reorder** anything: position is the document's order, and the
+forms still have no drag handle.
+
 ## Gateway keys are minted here
 
 The Keys screen mints the credential a client sends to the *gateway*. It is the one item on

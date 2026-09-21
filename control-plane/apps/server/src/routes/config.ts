@@ -25,7 +25,10 @@ import {
   credentialKeyVersion,
   credentialSchema,
   expectedKindFor,
+  importSchema,
+  ImportRefused,
   kindFitsTransport,
+  planImport,
   modelSchema,
   providerSchema,
   publicRows,
@@ -35,8 +38,10 @@ import {
   ruleSchema,
   sealChecked,
   SealError,
+  SourceParseError,
   tierSchema,
   ValidatorUnavailable,
+  type ImportPlan,
   type MasterKey,
   type ValidationError,
   type Validator,
@@ -46,6 +51,7 @@ import {
   canEditConfig,
   clearCredential,
   createModel,
+  CredentialKindConflict,
   createProvider,
   createRule,
   createTier,
@@ -58,9 +64,12 @@ import {
   findOrg,
   findProvider,
   listVersions,
+  markForked,
   publishSnapshot,
   readConfigRows,
   readTemplate,
+  replaceProviders,
+  replaceRouting,
   rollbackTo,
   rulesNamingTier,
   setCredential,
@@ -69,10 +78,79 @@ import {
   updateRouting,
   updateRule,
   updateTier,
+  type ProviderImportOutcome,
   type PgHandle,
 } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
 import { parseOr400 } from './validate'
+
+/**
+ * How the import transaction gets undone.
+ *
+ * `db.tx` commits unless the callback throws, and there is no "abort without
+ * failing" -- so both the refusal and the dry run leave by throwing this, and
+ * it is caught immediately outside the transaction. Carrying the status makes
+ * the two distinguishable without a second flag: 422 is a document the
+ * validator refused, 200 is a preview that was never meant to stick.
+ */
+class ImportRolledBack extends Error {
+  constructor(readonly status: 200, readonly payload: Record<string, unknown>) {
+    super('the import transaction was rolled back deliberately')
+    this.name = 'ImportRolledBack'
+  }
+}
+
+/**
+ * Providers the import left with no credential.
+ *
+ * A warning rather than a refusal, because both meanings are real: an HTTP
+ * upstream that needs no authentication is a valid provider with no
+ * credential, and so is an account somebody has not set one on yet. `TBD.md`
+ * carries that ambiguity -- `optional:` is the only thing that tells the two
+ * apart -- and this is the moment a person can act on it, holding the document
+ * they just pasted.
+ */
+function credentialWarnings(outcome: ProviderImportOutcome | null): string[] {
+  if (!outcome || outcome.credentialsMissing.length === 0) return []
+  return [
+    `No credential is set on ${outcome.credentialsMissing.join(', ')}. ` +
+      'A document cannot carry one; set each on its provider card before publishing.',
+  ]
+}
+
+/**
+ * A Postgres constraint violation, as a sentence about the document.
+ *
+ * Every one of these is the document repeating itself or naming a tier it does
+ * not define, and the validator says so in better words -- but the constraint
+ * fires first, inside the transaction, and the app's error handler would
+ * otherwise turn it into "internal error". That is the one answer somebody
+ * holding a page of YAML cannot act on.
+ *
+ * Deliberately a map of *constraint names*, not a reimplementation of the
+ * rules: what is being translated here is the database's refusal, which is the
+ * only thing this function knows about.
+ */
+function constraintRefusal(error: unknown): string | null {
+  const pg = error as { code?: string; constraint?: string }
+  if (pg?.code !== '23505' && pg?.code !== '23503') return null
+  switch (pg.constraint) {
+    case 'org_providers_org_id_provider_key_key':
+      return 'two providers in this document share an `id`; each must be unique.'
+    case 'org_provider_models_provider_id_model_id_key':
+      return 'a provider in this document lists the same model twice.'
+    case 'org_tiers_org_id_tier_id_key':
+      return 'two tiers in this document share an `id`; each must be unique.'
+    case 'org_tier_options_tier_id_model_key':
+      return 'a tier in this document lists the same model twice.'
+    case 'org_routing_rules_org_id_tier_id_fkey':
+      return 'a rule names a tier this document does not define.'
+    default:
+      return pg.code === '23505'
+        ? 'this document names the same thing twice.'
+        : 'this document refers to something it does not define.'
+  }
+}
 
 export interface ConfigDeps {
   db: PgHandle
@@ -601,6 +679,163 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       label: body.label,
     })
     return reply.code(201).send({ version })
+  })
+
+  /**
+   * Import a whole configuration document.
+   *
+   * The paste box. `docs/control-plane.md` deleted `router.config.yaml` along
+   * with the idea that a repository owns a deployment's configuration; it did
+   * not delete the *format*, which is still what the gateway reads and what
+   * `router publish --config` accepts. This is that format arriving through a
+   * browser instead of a shell.
+   *
+   * Four stages, and each has its own kind of refusal:
+   *
+   * 1. **Parse**, on the gateway -- the one YAML parser in the system. A
+   *    failure is a 400 carrying a line and column, because the caller has a
+   *    textarea and a caret to put somewhere.
+   * 2. **Plan**, here -- does every field have a column? A failure is a 422
+   *    naming the path, and the one that matters is an unknown key under a
+   *    model, which serde would have absorbed in silence.
+   * 3. **Write**, in a transaction, preserving every credential by
+   *    `provider_key`.
+   * 4. **Validate**, inside the same transaction, through the same validator
+   *    publishing uses -- and **report** the verdict without refusing on it.
+   *
+   * That last one is the decision worth writing down, because refusing looks
+   * obviously right and is wrong. **A draft is allowed to be invalid**; that is
+   * what the draft is for, and every form on this surface already writes one --
+   * a provider is created before its credential is set, a tier before the
+   * models it names exist. Refusing an import on the validator's verdict would
+   * make two ordinary things impossible: pasting a pre-R5 file, whose bedrock
+   * provider has no credential until somebody sets one on a provider that does
+   * not exist yet, and pasting `routing:` before `providers:`, where every tier
+   * names a model nothing serves for as long as it takes to paste the second
+   * half. So the verdict rides along in the answer, Publish is still the gate,
+   * and **nothing in front of a gateway changes either way** -- an import
+   * writes rows, never a version.
+   *
+   * A section the document does not mention is left alone. Within a section
+   * the document is the state, because that is the only way to say "this
+   * provider is gone".
+   *
+   * **This does not publish.** The import lands in the editing rows, the same
+   * place the forms write, and somebody still presses Publish -- so a paste
+   * can be reviewed on the Publish screen against the version that is running,
+   * and so there is exactly one path from rows to a snapshot.
+   */
+  app.post('/api/config/import', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const body = parseOr400(importSchema, request.body, reply)
+    if (!body) return
+    const viewer = viewerOf(request)
+
+    const vocab = await withValidator(reply, vocabulary)
+    if (!vocab) return
+
+    let document: unknown
+    try {
+      // Wrapped in an object so that "the validator was unreachable and
+      // `withValidator` already answered 503" stays distinguishable from a
+      // document that legitimately parsed to nothing -- an empty paste is
+      // `null`, which is a value.
+      const parsed = await withValidator(reply, async () => ({
+        document: await requireValidator().parseSource(body.source),
+      }))
+      if (!parsed) return
+      document = parsed.document
+    } catch (error) {
+      if (error instanceof SourceParseError) {
+        return reply.code(400).send({
+          error: error.message,
+          location: error.location,
+          stage: 'parse',
+        })
+      }
+      throw error
+    }
+
+    let plan: ImportPlan
+    try {
+      plan = planImport(document, vocab)
+    } catch (error) {
+      if (error instanceof ImportRefused) {
+        return reply.code(422).send({ error: error.message, path: error.path, stage: 'plan' })
+      }
+      throw error
+    }
+
+    if (!plan.providers && !plan.routing) {
+      return reply.code(400).send({
+        error: 'this document changes nothing: it carries neither `providers:` nor `routing:`',
+        stage: 'plan',
+      })
+    }
+
+    // Everything below is one transaction, and the two deliberate throws are
+    // how it gets rolled back. `tx` has no "abort without failing", so a
+    // refusal and a dry run both leave by throwing a sentinel that is caught
+    // immediately outside.
+    try {
+      const outcome = await deps.db.tx(async (tx) => {
+        const providers = plan.providers
+          ? await replaceProviders(tx, viewer.orgId, plan.providers)
+          : null
+        if (plan.routing) {
+          await replaceRouting(tx, viewer.orgId, plan.routing)
+          // An organization editing its ladder owns it, and stops tracking a
+          // platform template it is no longer running.
+          await markForked(tx, viewer.orgId)
+        }
+
+        // Read back rather than trusting the plan: this is the document the
+        // gateway would be handed, credentials and all, produced by the same
+        // compiler a publish uses.
+        const rows = await readConfigRows(tx, viewer.orgId)
+        const compiled = compile(rows)
+        const validation = await requireValidator().validate(compiled)
+        if (body.dryRun) {
+          throw new ImportRolledBack(200, {
+            dryRun: true,
+            validation,
+            compiled: redactCompiled(compiled),
+          })
+        }
+        return { providers, validation, compiled: redactCompiled(compiled) }
+      })
+
+      return reply.send({
+        ok: true,
+        applied: {
+          providers: plan.providers ? outcome.providers : null,
+          routing: plan.routing
+            ? { tiers: plan.routing.tiers.length, rules: plan.routing.rules.length }
+            : null,
+        },
+        // Reported, not enforced. See the note above: Publish is the gate, and
+        // this is what makes "you still have to set a credential" visible now
+        // rather than at the end of the next thing somebody does.
+        validation: outcome.validation,
+        warnings: [...plan.warnings, ...credentialWarnings(outcome.providers)],
+        compiled: outcome.compiled,
+      })
+    } catch (error) {
+      if (error instanceof ImportRolledBack) {
+        return reply.send({ ok: true, ...error.payload, warnings: plan.warnings, applied: null })
+      }
+      if (error instanceof CredentialKindConflict) {
+        return reply.code(409).send({ error: error.message, stage: 'write' })
+      }
+      // A unique or foreign-key violation here is the document repeating
+      // itself or naming a tier it does not define. The validator says the
+      // same thing in better words, but the constraint fires first -- and the
+      // app's error handler would otherwise turn it into "internal error",
+      // which is exactly what a person pasting YAML cannot act on.
+      const constraint = constraintRefusal(error)
+      if (constraint) return reply.code(422).send({ error: constraint, stage: 'write' })
+      throw error
+    }
   })
 
   /**

@@ -10,6 +10,7 @@
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import {
   MasterKey,
+  SourceParseError,
   ValidatorUnavailable,
   type ValidationReport,
   type Validator,
@@ -36,6 +37,8 @@ export interface FakeValidator extends Validator {
   unavailable: boolean
   /** Every document it was handed, newest last. */
   seen: unknown[]
+  /** Every source it was asked to parse, newest last. */
+  parsed: string[]
 }
 
 const VOCABULARY: Vocabulary = {
@@ -73,6 +76,7 @@ export function fakeValidator(): FakeValidator {
     verdict: { ok: true, errors: [] },
     unavailable: false,
     seen: [],
+    parsed: [],
     async validate(compiled) {
       if (fake.unavailable) throw new ValidatorUnavailable('the fake validator is down')
       fake.seen.push(compiled)
@@ -81,6 +85,32 @@ export function fakeValidator(): FakeValidator {
     async vocabulary() {
       if (fake.unavailable) throw new ValidatorUnavailable('the fake validator is down')
       return VOCABULARY
+    },
+    /**
+     * **JSON, because JSON is YAML.**
+     *
+     * The real parser is `serde_yaml` behind a gateway endpoint, and standing
+     * one up per test would test the transport rather than the import. JSON is
+     * a strict subset of YAML 1.2, so a test that pastes JSON is pasting a
+     * document the real parser would read identically -- which makes this a
+     * narrower parser rather than a different one.
+     *
+     * What it cannot reach is exactly what belongs on the other side: the
+     * indentation, the duplicate key, the scalar that looks like a boolean.
+     * Those are pinned in `crates/core/src/validate.rs`, by tests that run the
+     * parser this stands in for.
+     */
+    async parseSource(source) {
+      if (fake.unavailable) throw new ValidatorUnavailable('the fake validator is down')
+      fake.parsed.push(source)
+      try {
+        return JSON.parse(source) as unknown
+      } catch (err) {
+        throw new SourceParseError(`could not parse: ${(err as Error).message}`, {
+          line: 1,
+          column: 1,
+        })
+      }
     },
   }
   return fake

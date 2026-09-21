@@ -292,8 +292,36 @@ export interface ValidationError {
   [field: string]: unknown
 }
 
+/** What `POST /api/config/import` answers with, at each of its four stages. */
+export interface ImportResult {
+  ok?: boolean
+  dryRun?: boolean
+  applied?: {
+    providers: {
+      created: string[]
+      updated: string[]
+      removed: string[]
+      credentialsKept: string[]
+      credentialsMissing: string[]
+    } | null
+    routing: { tiers: number; rules: number } | null
+  } | null
+  warnings?: string[]
+  /**
+   * The gateway's verdict on the result. **Reported, not enforced** -- a draft
+   * is allowed to be invalid, and Publish is the gate. `ok: false` here after
+   * pasting a pre-R5 file usually means a credential nobody has set yet.
+   */
+  validation?: { ok: boolean; errors: ValidationError[] }
+  compiled?: Record<string, unknown>
+}
+
 export const config = {
   vocabulary: () => api.get<Vocabulary>('/api/config/vocabulary'),
+  /** `dryRun` writes, validates and rolls back, so the preview is produced by
+   * the same path that would apply it rather than by a second one. */
+  import: (source: string, dryRun: boolean) =>
+    api.post<ImportResult>('/api/config/import', { source, dryRun }),
   draft: () => api.get<Draft>('/api/config/draft'),
   validate: () =>
     api.post<{ ok: boolean; errors: ValidationError[]; compiled: unknown }>('/api/config/validate'),

@@ -14,6 +14,7 @@ import { Alert, Badge, Field } from '@/components/ui/misc'
 import { CapabilityField } from '@/components/ui/capability'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
+import { ImportYaml } from '@/components/ImportYaml'
 
 const EMPTY_MODEL = {
   modelId: '',
@@ -45,6 +46,8 @@ export function Providers() {
         </Alert>
       )}
       {error && <Alert>{error.message}</Alert>}
+
+      {canEdit && vocabulary && <ImportYaml />}
 
       {canEdit && vocabulary && (
         <div>

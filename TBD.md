@@ -22,6 +22,14 @@ open what is checked in. Both are real, neither runs unless somebody runs it, an
 *different languages* — so the two commands that would catch a divergence are not the same
 command.
 
+C4 widened it again, by the same command now emitting a second fixture. `key-vectors.json` pins the
+gateway-key format across `packages/store/src/keys.ts` and `crates/core/src/keys.rs`, with the same
+shape of pair — `keys.test.ts` for drift, `keys::tests` for agreement. So there are **two**
+cross-language contracts now whose only guard is a person remembering two commands in two languages,
+and the second one is the quieter of the two to diagnose: an unopenable credential says "aead" and
+stops everything at once, where a mis-hashed key is one 401 among the several things that produce a
+401.
+
 ### ~~Two migration runners will share one database~~
 *Closed in C0, with the mechanism corrected.* The rule taken is **ownership by reader**: `router
 migrate` owns what the data plane queries and the control plane's runner owns `users`,
@@ -204,10 +212,16 @@ This is deliberate and it is also a new coupling: before C1 the control plane ne
 Caching the vocabulary on disk would let editing continue through a gateway outage; publishing could
 not, and should not. Not built.
 
-### Ordering is stored but cannot be changed after creation
+### Ordering can only be changed by pasting a document
 `position` columns exist on providers, models, tiers, tier options and rules, and the compiler sorts
 by them — which matters, because **the tier order is the rank** escalation compares and the option
 order is the fallback sequence.
+
+C5 gave this one answer and only one. A document has an order, so importing one sets every position
+from it, and re-pasting with two tiers swapped is now how a ladder gets reordered. The forms are
+unchanged: new rows still go at the end, there is still no drag handle, and somebody who has not
+noticed the paste box still has to delete and re-add — which for a tier means moving its rules
+twice. *(open; C5 made it possible without making it discoverable)*
 
 ### `system_routing_template` has no way to be edited
 It is seeded by `005_routing.sql` and read by `enableRouting`. There is no platform-admin surface,
@@ -258,6 +272,41 @@ C3 surfaces the last two on individual rows and groups by none of them. "Which t
 most", "what did this session spend" and "how much of our traffic is subagents" are all one
 `GROUP BY` away and none of them shipped. Deliberate scope, not an oversight -- the milestone asked
 for per-org usage and the cuts above are the ones a bill is read from.
+
+### A paste replaces a section without showing what it will change
+`POST /api/config/import` takes `dryRun`, which writes in a transaction, validates and rolls back —
+so the preview is produced by the path that would apply it rather than by a second opinion about it.
+What it reports is counts and the validator's verdict: *7 providers added, 3 removed, 2 credentials
+kept*. It does not report **which** rows, and it shows no diff against what is there now.
+
+That matters because a section arrives whole: a `providers:` block is the provider list, so a
+provider missing from a pasted document is one being deleted, along with its sealed credential.
+Somebody pasting a document they edited two weeks ago can lose a provider added since, and the
+preview will tell them a number rather than a name. The mitigation today is that an import writes
+rows and never a version, so the gateway keeps serving the published configuration until somebody
+presses Publish — the damage is to a draft, and is recoverable by re-importing or re-editing, but
+**not** the credential, which nothing can restore.
+
+A field-level diff against the current compiled document is the fix, and the compiled document is
+already served beside the rows on `/api/config/draft`, so both sides of it are in hand.
+
+### The import is a third producer of the document format
+`docs/control-plane.md` named two compilers producing one format as the standing risk and answered
+it with "they share the validator, which is the part that matters". There are three producers now:
+the compiler, `router publish`, and the import's inverse mapping in `packages/config/src/import.ts`.
+
+The inverse is the new one and it is the one that can drift silently, because it is the only one
+that has to know a field *exists in order to keep it*. A capability the compiler learns to emit and
+the importer does not learn to read is a field that survives a publish and vanishes on the next
+paste — valid both times, and the model quietly stops declaring it, which is the exact hazard the
+typed columns exist for arriving from the other direction. The strict schema refuses unknown keys,
+so it catches a field the importer has never heard of; it cannot catch a field **both** sides know
+and only one maps.
+
+What would close it is a round-trip test over a document that carries every field, failing when the
+two disagree — the shape `compiled-snapshots.json` already has for the compiler. The route test
+asserts round-trip *idempotence* on a document that exercises most of the format, which catches a
+mapping that loses a field it was given and not a field nobody put in the fixture.
 
 ### Published versions accumulate
 `org_config_versions` is append-only by design — immutability is what makes rollback a pointer move
