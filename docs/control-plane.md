@@ -162,8 +162,14 @@ snapshots.
 The authority is a stateless endpoint on the gateway, because the checks depend on nothing but the
 document:
 
+Shipped in C1 as `crates/core/src/validate.rs` behind two gateway routes, with a bearer derived
+from `TUNELOOP_CONFIG_KEY`. The sketch below wrote `tiers: ["t2","t3"]`; what shipped follows
+`RoutingError`'s own field names (`first` / `second`), because an endpoint with its own vocabulary
+is a second vocabulary to maintain.
+
 ```
-POST /internal/config/validate   { compiled: <candidate> }
+POST /internal/config/validate   { compiled: <candidate> }     Bearer <derived>
+GET  /internal/config/vocabulary                               Bearer <derived>
   -> { ok: true }
   -> { ok: false, errors: [
        { kind: "ModelInTwoTiers",     model: "claude-sonnet-5", tiers: ["t2","t3"] },
@@ -391,7 +397,93 @@ schema per test file.
 **Verify:** sign up, invite a second user, accept via the invite URL, log in as them, confirm they
 cannot reach another org's rows at any role.
 
-### C1 — Config editing surface + compiler
+### C1 — Config editing surface + compiler — **done**
+
+Ten things landed differently from the sketch below.
+
+- **The verdict alone was not enough, and that was established by breaking it.** The fixture below
+  started out asserting only what the validator *said* about each compiled document. Renaming
+  `upstream_id` to `upstreamId` in the TypeScript compiler left all 24 cases passing, with every
+  Bedrock model silently losing its inference-profile id — which the upstream answers with a 404 on
+  the first request. `ModelSpec`'s mapped arm carries a `#[serde(flatten)]` capability map, and
+  **serde cannot combine `flatten` with `deny_unknown_fields`**, so an unrecognised key is absorbed
+  rather than refused and the entry stays valid while meaning something else. This is the hazard the
+  typed capability columns were chosen for, reappearing one layer up. Each case now carries `facts`
+  derived by the TypeScript side from the **rows**, and the Rust test asserts the parsed document
+  still says them. Confirmed red against the same rename.
+- **The validator opens nothing.** `config::structural_opener` substitutes a placeholder for every
+  sealed blob, so `/internal/config/validate` needs neither a master key nor an organization id and
+  is stateless in the way this document claims. That is not a skipped check: whether a blob decrypts
+  is a property of a *key*, not of a document, and the only party that can answer holds it. Every
+  structural guard stays live — `WrongCredentialKind` reads the credential's variant, never its
+  material. The gap it leaves is real and in `TBD.md`: sealing under the wrong key produces a
+  snapshot this accepts and the gateway then refuses.
+- **The validator's bearer is derived from `TUNELOOP_CONFIG_KEY`, not a second secret.**
+  `ConfigKey::derive_token` is HMAC-SHA256 with a domain-separating label; a second shared secret
+  would be one more thing to generate, distribute and rotate in step, and one more thing a
+  deployment ends up running without. The endpoint is authenticated at all because compiling globs
+  to ranked regexes is real work, and an unauthenticated endpoint on the data plane that does it on
+  request is a lever anyone who can reach the port may pull. Pinned across both languages in
+  `sealed-vectors.json`, beside the AEAD vectors — the risk is far lower than the GCM tag's, and
+  "it is obviously the same on both sides" is what would have been said about that too.
+- **`system_routing_template` is one JSONB row, not a mirror of the four routing tables.** It is
+  never edited through the UI and *cannot be validated on its own* — it names models only an
+  organization's own providers can serve — so the only operation is forking it. Mirroring four
+  tables would double every future column change for a table nobody edits, to turn one parse into
+  one `INSERT ... SELECT`.
+- **"An org that edits anything forks its own copy" became an eager copy.** Enabling routing writes
+  the template's tiers and rules into the organization's rows straight away, and `routing_source`
+  records where they came from rather than where to read them from. The lazy reading would put a
+  second data path inside `compile`, the one function in this system that must have exactly one job,
+  and the routing screen would show a ladder that exists nowhere with a "fork to edit" button in
+  front of every control. What `routing_source` still buys is the thing the sketch asked for: an
+  organization still marked `'template'` can be offered a newer one, and a `'forked'` one is not.
+- **The seeded template drops the Bedrock fallback options.** The shipped `router.config.yaml`
+  listed each tier as the Anthropic id followed by the Bedrock alias for the same model, which is
+  the right ladder for a deployment holding both providers and an immediate `UnservableTierModel`
+  for a new organization holding neither. A template every new org fails to publish is not a
+  default.
+- **`serde_path_to_error` is a new dependency of `crates/core`**, so a parse failure says
+  `providers[0].api_key_env` rather than `unknown field api_key_env` with nothing to say which of
+  eight providers carries it. That field in particular is the one R5 turned from a silent drop into
+  a refusal, so its error is the one most likely to be read by somebody confused.
+- **Reads degrade, writes do not.** The vocabulary — the closed label sets the zod schemas are built
+  from — comes from the gateway too, so with the gateway unreachable the surface still *shows* a
+  configuration and refuses to change or publish one, with a 503 naming the two variables. A
+  built-in fallback copy would mean editing against a list that may no longer match the validator's,
+  which is the drift the endpoint exists to close. The 422/503 split is load-bearing throughout:
+  "the validator said no" is fixed by editing and "the validator is unreachable" is not, and
+  collapsing them would have somebody edit a configuration that was never wrong.
+- **Two bugs the route tests found, both worth naming.** The rules' composite foreign key needed
+  `on update cascade`: a tier rename was refused outright by the constraint, and the comment above
+  the code had predicted exactly that and then written the broken version anyway. And
+  `deps.validator!` on a control plane with no gateway configured threw a `TypeError` the error
+  handler masked as a 500 — turning "nobody set `TUNELOOP_GATEWAY_URL`" into "something broke here".
+- **One invariant the fixture structurally cannot cover.** `EffortUnsupported` fires on `effort:` on
+  a tier option, and there is no column for it — the control plane *cannot publish that field*. It
+  is covered by the validator's own tests against a hand-written document, which is the honest place
+  for a case this compiler cannot produce.
+
+The compiler is a **pure function of rows**, taking no database handle: the store reads the shapes
+and this turns them into a document. That seam is what lets its tests — where the hazards live —
+run without a Postgres, and it is why `compile.ts` has one job and must not grow a second. Every
+invariant is the validator's.
+
+*Coverage:* 105 TypeScript tests across nine files and 843 Rust tests. The load-bearing one is
+`crates/core/data/compiled-snapshots.json`: 24 documents this compiler produced, with the verdict
+the Rust validator must return and the facts the parsed document must still say — 19 distinct
+refusals among them, against the "~15" asked for below. A test on each side fails if the checked-in
+copy drifts from what the compiler would write today, so neither language can move alone. All nine
+`scripts/*-check.py` pass against release binaries. And the whole flow was driven through a **real
+gateway and a real control plane** in two processes: signup, a provider with three models, routing
+seeded from the template, publish, the gateway reconciling it, and a minted key reaching that
+organization's `/v1/models` — plus a deliberately bad ladder refused with `ModelInTwoTiers` and its
+full prose.
+
+---
+
+*The sketch this milestone was taken from:*
+
 Normalized provider/model/routing tables. zod schemas and `compile(orgId) -> Config JSON` in
 `packages/config`. Publish flow writing `org_config_versions` and moving the pointer. Seed
 `system_routing_template` from today's `router.config.yaml` routing block; `routing_source` flips to
@@ -401,14 +493,314 @@ providers, models (capability polarity made explicit), tiers, rules.
 matches what the Rust validator accepts; then assert each of the ~15 invariants is rejected with the
 right structured error.
 
-### C2 — Credential sealing
+### C2 — Credential sealing — **done**
+
+Nine things landed differently from the sketch below.
+
+- **The vector moved into the control plane, and `sealed-vectors.mjs` is deleted.** R1 pulled the
+  test vector forward and shipped it as a standalone Node script beside the checked-in JSON, which
+  was right when there was no TypeScript sealer to generate it from. Once there is one, that script
+  pins a spelling nothing in production uses -- the same hazard as `snapshot_opener`'s three copies
+  before R6. `pnpm emit-vectors` now writes the file from `packages/config/src/sealed.ts`, the
+  module a provider form reaches, and `sealed.test.ts` fails when the checked-in copy drifts, on
+  `compiled-snapshots.json`'s precedent. The move was made safe by checking it: regenerating
+  reproduced **every existing blob and token byte for byte**, so the deletion lost nothing.
+- **The vector gained whole credential envelopes, and that is the half that was missing.** The blob
+  cases hand `nonce`, `ciphertext` and `key_version` to a `Sealed` the Rust test constructs, so they
+  pin three field names and say nothing about the envelope around them -- the `kind` tag,
+  `access_key`, `session_token`. A sealer emitting `accessKey` would have passed every case in the
+  file and produced a snapshot the gateway refuses on the first request. That is the C1 rename, one
+  layer down. `the_typescript_credentials_deserialize_and_open` parses each envelope as
+  `SealedCredential` -- which denies unknown fields -- and opens every leg; confirmed red against
+  exactly that rename.
+- **The round-trip check is real and does not do what `TBD.md` hoped, so the gap closed a different
+  way.** The ledger asked C2 to seal, immediately open, and refuse a credential that does not come
+  back, to close *the validator cannot tell whether a credential will open*. It cannot close it:
+  both deployments round-trip under their own key. What the check does catch is this module
+  disagreeing with itself, which is worth the four lines and is not the stated gap. The gap is
+  closed by a **pre-publish sweep** -- the control plane holds both the master key and the
+  organization id, so `publish` opens every sealed leg before it writes a version, and refuses with
+  `CredentialWillNotOpen` naming the provider. That is the check the validator is *structurally*
+  unable to do, because whether a blob decrypts is a property of a key and `structural_opener`
+  substitutes a placeholder by design.
+- **And a third of that gap turned out to be closed already, by C1, unnoticed.** The validator's
+  bearer is derived from `TUNELOOP_CONFIG_KEY`, so two processes holding *different* keys fail at
+  the vocabulary call with a sentence saying exactly that -- before anything is sealed against the
+  wrong one. Confirmed against a running gateway: a token derived from another key is a 401 from
+  `/internal/config/vocabulary`, which the control plane already renders as a 503 naming the
+  variable. So the sweep covers only the residual case, which is the one that actually happens: a
+  key replaced in both processes while the rows still hold material sealed under the old one.
+- **Redaction is two functions and not one recursive scrub.** The rows and the compiled preview are
+  redacted separately, and the preview keeps its shape -- `{kind: "aws", access_key: "<sealed>", …}`
+  -- because dropping the whole `credential` key would make the preview disagree with the snapshot
+  about how many legs a provider has. A scrubber that walked the document for anything hex-shaped
+  would eat a model id eventually. `publicProvider` is the rows' half: `credentialSet`,
+  `credentialKind` and `credentialKeyVersion`, and no `credential` field at any depth.
+- **The document the validator judges is the real one, never the preview.** The dry run answers with
+  a redacted `compiled` and sends the unredacted one. Collapsing those would make "what was
+  validated" and "what gets published" two documents, which is the failure this whole design is
+  arranged around -- and it would be invisible, because both would be accepted.
+- **`credential_key_version` is a column because of the query a rotation needs.** Reading it out of
+  the blob is `credential->'key'->>'key_version'` for an API key and
+  `credential->'access_key'->>'key_version'` for an AWS triple -- a query that has to know the union,
+  and from which a new kind silently drops out. A check constraint keeps the column and the blob
+  paired, so a half-cleared row cannot read as sealed to a sweep and unset to everything else.
+- **A transport change is refused while the wrong kind is held.** Turning an HTTP provider into a
+  Bedrock one makes its stored `api_key` a `WrongCredentialKind` at publish, a week later, in
+  somebody else's session. Refused with a 409 carrying the phrase `resolve_credential` itself uses,
+  on the precedent of the tier-delete refusal. **The credential is never cleared automatically** --
+  discarding material somebody pasted is not a repair, and there is a button for it.
+- **Material is trimmed, and clearing warns.** A key arrives by paste, and a newline inside an
+  `Authorization` header is either refused by the HTTP client as an invalid header value or sent and
+  rejected upstream; neither failure names whitespace. And clearing a credential on a provider *not*
+  marked `optional` warns, because since R5 that is the standing hazard `TBD.md` carries: an absent
+  credential means "this upstream needs none" or "this account is switched off", `optional:` is the
+  only tell, and the first is served unauthenticated. The validator cannot catch it -- both
+  documents are valid -- so the moment somebody creates it is the only place to say so.
+
+`deriveValidatorToken` now runs through `MasterKey` rather than its own `createHmac`, which is one
+spelling of the key rather than two and makes a malformed `TUNELOOP_CONFIG_KEY` fail at boot instead
+of deriving a token from whatever `Buffer.from(.., 'hex')` made of it.
+
+*Coverage:* 145 TypeScript tests across eleven files and 845 Rust tests, plus all nine
+`scripts/*-check.py` against release binaries and a real Postgres. Four sabotages were confirmed red
+before being relied on: the draft serving raw rows, the preview left unredacted, the publish sweep
+removed, and `sealCredential` sealing under a constant instead of the organization id — the last
+failing thirteen tests across both suites, which is what a tenancy boundary should do when it moves.
+The three properties this milestone was asked to verify each have a test named for them.
+
+And the whole chain was driven through **two real processes** against one Postgres, which neither
+suite can reach: a credential typed into the HTTP API, sealed under the organization id, published
+as a snapshot the real gateway validated, reconciled, opened by the Rust opener, and arriving at a
+mock upstream as the exact `x-api-key` string that was typed. The TypeScript tests prove the sealer
+round-trips and the Rust tests prove the opener reads a checked-in vector; only running both says
+the two meet.
+
+The provider screen was driven in a browser against the built bundle for the same reason C0 found
+its packaging bug that way: an API key and an AWS triple sealed through the form, the badge and the
+panel reading back `credential set · aws` and `sealed under key v1`, the clear warning rendering on
+an unmarked provider, and the stored row carrying three keys rather than four — the session token
+*absent* rather than sealed empty, which is the shape `skip_serializing_if` requires on the other
+side.
+
+---
+
+*The sketch this milestone was taken from:*
+
 AES-256-GCM per the crypto contract. **Emit the test vector the Rust tree will check in.**
 `credential_key_version` for rotation.
 **Verify:** assert no API response contains plaintext or ciphertext; assert a wrong-kind credential
 is refused at publish; assert a credential sealed for org A fails to open under org B's AAD.
 
-### C3 — Usage views
+### C3 — Usage views — **done**
+
+Eight things landed differently from the sketch below, or were decided by it and are worth keeping.
+
+- **The screen refuses to show a total spend, and that is its organising idea.** `cost_basis` says
+  whether a figure is metered credit or a subscription turn, and `005_cost_basis.sql` says plainly
+  that a number adding them "is neither spend nor usage". So `billedUsd` and `notionalUsd` are
+  separate in every cut, there is deliberately no `totalUsd` field for anybody to reach for, and a
+  test asserts its absence. A single big number would have been the most useful-looking thing on the
+  page and the only one that was wrong.
+- **An unpriced row is counted, not summed as zero.** `sum()` skips nulls, so a bare sum of
+  `cost_usd` *is* the trap `003_cost.sql` quotes LiteLLM's own table comment about: a missing price
+  entry makes spend "silently read as free". Every aggregate therefore carries the count of rows it
+  could not price, and `unpricedReasons` names the reason and up to twenty models — which turns "23
+  requests could not be priced" into a change somebody can make to `models.json`.
+- **The classifier's spend is reported and folded into neither figure.** `007_classifier.sql` notes
+  that a routing decision's model call "does not appear as a request row anywhere", so
+  `classifier_cost_usd` is the only record of it and a usage view without it under-reports. It gets
+  its own tile rather than joining a total, because there is no `classifier_cost_basis` column and
+  so nothing says which kind of money it is.
+- **`022_requests_org_usage.sql` is a gateway migration, not a control-plane one.** 020 added
+  `requests.org_id` and stopped, correctly — an index on a column nobody queries is write cost for
+  no read. C3 is the reader, so the index lands now, under the ownership-by-reader rule R2 settled:
+  `requests` is the gateway's table and the gateway's ledger migrates it. Partial on
+  `org_id is not null`, which makes 020's "null is not a tenant" structural rather than something
+  every query has to remember.
+- **"A member reads own usage" could not be implemented as written, and the reason is in the data.**
+  A captured request carries no person — it carries a `key_prefix`, and a gateway key belongs to the
+  organization rather than to whoever minted it: it is pasted into a shared config, used by CI, and
+  rotated by whoever is on call. Scoping a member to keys they created would show an empty screen in
+  the ordinary case where an admin minted every key, which reads as broken rather than as
+  restricted. Every role reads the organization's usage; a member still cannot see a credential,
+  mint a key or change a configuration.
+- **The rows are on the same screen as the figures, and that is the argument for having no rollup.**
+  "Fact tables only" buys exactly one thing over a pre-aggregate — that a figure which looks wrong
+  can be checked against what it was computed from — and that only holds if the facts are reachable.
+  Keyset paginated on `(received_at, id)` rather than `OFFSET`, because an append-only table is
+  being appended to while somebody reads page four.
+- **A weak test passed its own sabotage, which is the finding worth keeping.** `usageByKey` joins
+  `api_keys` on the prefix, and a prefix is not unique across organizations. The first version of
+  the test asserted `byKey.find(prefix).name` — and removing `org_id` from the join left it green,
+  because the `where` clause still limits the rows to one organization and the *first* of the two
+  matched key rows happened to be the right one. The real damage is a **duplicated** line that
+  double-counts one request, so the test now asserts one row for that prefix and that the by-key
+  totals reconcile with the summary. Confirmed red afterwards.
+- **The window is refused rather than clamped.** `from` after `to`, or a span over 366 days, is a
+  400. The borrowed policy module clamps instead of refusing, which is right for an authorization
+  limit nobody asked about; here the caller named a window explicitly, and quietly answering a
+  different one would put figures on screen that answer a question nobody asked. Half-open
+  `[from, to)` so consecutive windows tile, and days bucket in UTC explicitly rather than in
+  whatever time zone a pooled connection happens to hold.
+
+*Coverage:* 166 TypeScript tests across twelve files, 845 Rust tests, and all nine
+`scripts/*-check.py` against release binaries. Three sabotages were confirmed red: the by-key join
+without `org_id` (after the test was strengthened), `billed` summing every basis, and the org filter
+replaced with `($1 = $1)` — which failed four tests including the pagination one, since a cursor
+walking another organization's rows is the same bug wearing a different hat. `store.rs`'s
+`every_migration_file_is_registered` caught 022 being unregistered in `MIGRATIONS`, which is exactly
+the silent failure that guard exists for: the file would have shipped and never run.
+
+Driven in a browser against the built bundle, with 220 seeded rows across four models, both cost
+bases and two unpriced reasons — including the shared-prefix case from the sabotage above, live:
+two organizations holding a key with the same prefix, and the screen showing one row under its own
+organization's name.
+
+---
+
+*The sketch this milestone was taken from:*
+
 Per-org usage from `requests` filtered on `org_id`. Fact tables only, nothing pre-aggregated.
+
+### Deployment — **done**
+
+The control plane had no manifest until now: `deploy/k8s/` held the gateway, Postgres and Redis, and
+the control plane ran only on a developer's machine. It is `deploy/k8s/control-plane.yaml` and
+`control-plane/Dockerfile` now, and `deploy/deploy.sh` builds and rolls both halves — or either,
+with `--only gateway` / `--only control-plane`.
+
+- **A second image, not a second entrypoint.** The repository's pattern is one image with several
+  commands, and this image keeps it *internally* — the server and the migrator are two commands over
+  one build. It stops at the language boundary: putting a Node runtime and a `node_modules` into the
+  gateway's debian-slim image would grow the data plane for something it never runs and couple two
+  release cadences that are genuinely independent.
+- **`pnpm install --prod` over the builder's tree does not do what it looks like**, and only
+  measuring found it. It unlinks the dev packages from each project's `node_modules` — so nothing
+  can import them — and leaves all of them extracted in the virtual store at `node_modules/.pnpm`.
+  The image was 422MB with vitest and typescript inside it, and it ran perfectly. A clean install in
+  a stage of its own is the only thing that moves the bytes: 268MB, and a 33MB virtual store instead
+  of 202MB. It also asks an interactive question first, which a non-interactive build auto-answers
+  and then does nothing at all.
+- **Ordering between the two migrators is not expressed in Kubernetes, and does not need to be.**
+  The control plane's init container refuses a database where `organizations` is missing — the
+  gateway owns that table — with a sentence naming `router migrate`. On a fresh cluster, rolling it
+  first is a crashloop that resolves itself and says why. `deploy.sh` rolls the gateway first anyway,
+  because a deploy that has to recover is a deploy somebody has to interpret.
+- **Two things in the manifest cannot be checked from this repository**, and both are in
+  `deploy/README.md`: the ACM certificate has to cover `control-int.tuneloop.io` (the ARN in the
+  Ingress is the gateway's, and a certificate that does not name this host presents as a browser
+  warning rather than as a misconfiguration), and the Ingress creates its own ALB that needs a DNS
+  record. Sharing the gateway's would mean adding `group.name` to *both* Ingresses, and adding that
+  annotation to an existing one recreates its load balancer — a change to make deliberately, not as
+  a side effect of adding a second service.
+- **The deploy's verification checks that the SPA is in the image**, because `app.ts` serves
+  API-only with a log line when `dist/client/index.html` is missing — which would deploy as "the
+  control plane is up and every page is a 404".
+
+Both entrypoints were run from the built image against a real Postgres: the migrator reported
+`control plane: up to date (6 applied)`, and the server answered `/api/health`, `/` and
+`/api/auth/bootstrap`.
+
+### C4 — Gateway keys — **done**
+
+Not in the plan above; `TBD.md` named it as the obvious next one. This section's own Context says
+onboarding "its providers, credentials, models, routing tiers and rules, **gateway keys**, and
+users — must be self-service through a web UI, not a redeploy", and keys were the last item on that
+list still needing `router keys create --org <id>` from a shell holding `DATABASE_URL`. `POST
+/api/keys`, `POST /api/keys/:id/revoke`, and a Keys tab.
+
+- **The key format became a two-language contract the moment there was a second minter**, and it
+  gets the treatment `sealed-vectors.json` established: `crates/core/data/key-vectors.json` is
+  generated from the TypeScript minter and read by one test on each side. The hazard is milder than
+  the GCM one — a drift answers 401 rather than failing silently — but its *cause* is not, because a
+  401 on a freshly minted key reads as the reconcile delay, as a revocation, or as a mistyped header
+  long before it reads as two minters disagreeing about trimming. The vector pins the constants as
+  well as four hashes, since a hash case alone cannot see `PREFIX_LEN` change: each side would
+  simply write a different vector.
+- **`prefix_of` counts code points on both sides now.** Rust's is `chars().take(12)` and the obvious
+  TypeScript is `slice(0, 12)`, which counts UTF-16 units. The two agree on every key either minter
+  produces and disagree on anything else, so the TypeScript spells it `Array.from(raw).slice(...)` —
+  making the implementations identical is cheaper than establishing that nothing will ever pass a
+  non-ASCII string in.
+- **Reading the key list is every role's, and minting is an admin's.** The usage screen already
+  reports spend per key, labelled from `api_keys.name`, to a member — so an admin-gated list would
+  hide nothing that is not already on another screen while implying a boundary that does not hold.
+  What a member still cannot do is create a credential that spends the organization's money.
+- **Revoke, with no delete anywhere on the surface.** `requests` carries `key_prefix` with no
+  foreign key here, deliberately, so that deleting a key never deletes the evidence of what it
+  spent — and a delete route would therefore turn a key's history into `(unknown key)` rows. The
+  three-way outcome (`revoked` / `already-revoked` / `missing`) is kept rather than collapsed to a
+  row count: a second click from a stale tab asked for a state the row is already in, and reporting
+  that as a missing key is how a working feature reads as broken.
+- **`expires_at` finally has a writer.** `019_api_keys_org.sql` added the column with a comment
+  saying "the control plane is what will set one"; the form offers never / 30 / 90 / 365 days, and
+  Postgres computes the timestamp from its own `now()` so an expiry cannot land before `created_at`
+  on a machine whose clock disagrees with the database's. The gateway still checks expiry in process
+  at request time, so it is exact rather than accurate to the refresh interval.
+
+Driven against a real gateway rather than only through `app.inject()`: a key minted in the UI was
+sent to a running `tuneloop-gateway` over the same database, which answered 503 *"this organization
+has no published configuration"* — the refusal of an organization it had resolved — where a key that
+was never minted answered 401. That is the whole contract in one pair of calls: the Rust verifier
+found what the TypeScript minter wrote.
+
+### C5 — Pasting a configuration — **done**
+
+Not in the plan either. R5 deleted `router.config.yaml` along with the idea that a repository owns a
+deployment's configuration; it did not delete the *format*, which is still what the gateway reads
+and what `router publish --config` accepts. C5 is that document arriving through a browser, for the
+case the forms are slowest at — naming eleven models, or moving a tier. `POST /api/config/import`,
+and a paste box on both configuration screens.
+
+- **The YAML parser stayed in Rust**, behind `/internal/config/parse`, and the control plane has no
+  YAML library at all. The same file has to mean the same thing whether it is published from a shell
+  or pasted into a browser, and two parsers in two languages agreeing about duplicate keys and about
+  which scalars are booleans is a property to test rather than assume. The endpoint hands back the
+  document *as written* rather than a parsed `Config` — parsing into `Config` would refuse a pre-R5
+  file on the first `api_key_env` and would absorb a misspelled capability, and both are the
+  caller's to answer.
+- **`serde_yaml` does not refuse a duplicate key, and the typed path does.** Deserializing into
+  `serde_json::Value` overwrites on insert, so `base_url:` written twice silently keeps the second;
+  serde's derived `Deserialize` errors with "duplicate field" on the same input. Two entry points,
+  one file, different answers — which is exactly what one parser was supposed to prevent. Closed
+  with a `StrictValue` visitor that errors on a repeated mapping key. **The test was written first
+  and the implementation was wrong**, which is the only reason it was found at all.
+- **Strict on the way in, and that is the load-bearing decision.** `ModelSpec` is
+  `#[serde(untagged)]` with `#[serde(flatten)] capabilities`, so serde absorbs a typo'd capability
+  and the entry silently stops declaring anything — which makes it claim it can serve every request.
+  This document's own Architecture section chose typed nullable columns to kill that hazard; a paste
+  path that shrugged at unknown keys would hand it straight back, and the validator cannot help
+  because the document is still valid. Every object in the import schema is `.strict()`, refusing a
+  key by name on the grounds that it has no column — a storage fact rather than a validation rule,
+  which is what keeps it from being a second definition of "valid".
+- **The validator's verdict is reported and not enforced**, and this was got wrong first. Refusing
+  an import on the verdict looks obviously right and makes the two ordinary cases impossible:
+  pasting a pre-R5 file, whose bedrock provider has no credential until somebody sets one on a
+  provider that does not exist yet, and pasting `routing:` before `providers:`, where every tier
+  names a model nothing serves until the second half arrives. A draft is *allowed* to be invalid —
+  every form on this surface already writes one. Publish is the gate, and an import writes rows and
+  never a version, so nothing in front of a gateway moves either way.
+- **Credentials survive because a provider is updated in place.** Matching on `provider_key` rather
+  than deleting and re-inserting is the whole of it: same row id, same sealed material, same
+  `credential_key_version`. Material is the one thing a document cannot carry and cannot restore, so
+  the alternative would have made a second paste destroy an organization's accounts. A transport
+  that no longer fits the held credential is refused rather than repaired, matching
+  `POST /api/providers/:id`.
+- **`org_routing_rules` has a composite foreign key to `org_tiers` with `on delete restrict`**, so
+  rules are deleted before the tiers they name and written after the tiers they will name. The first
+  implementation had it backwards; the database refused it outright rather than orphaning anything,
+  which is what the constraint is for.
+
+Verified against the real thing rather than only through `app.inject()`: the 533-line
+`router.config.yaml` from before R5 — kept as `crates/core/data/example-config.yaml` — pasted into a
+running control plane over a real gateway. Seven providers, 53 models, three tiers, six options and
+four rules, in document order, with the six `*_env` lines stripped and reported by provider name.
+The verdict came back `WrongCredentialKind` for `bedrock`, a credential was set on the provider
+card, the same file was pasted again — seven providers updated in place, the credential kept, the
+verdict green — and the publish that followed reached the gateway on its next reconcile pass and
+signed a Bedrock request with the sealed material, which AWS refused on the token's *format*. The
+credential had made the whole trip.
 
 ## Gateway track
 

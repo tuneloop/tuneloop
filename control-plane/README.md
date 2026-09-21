@@ -21,6 +21,9 @@ foreign key fail with a missing relation.
 
 ## Running it
 
+The whole stack — Postgres, both migration runners, the gateway and this — is
+the root [`README.md`](../README.md). What follows is this package on its own.
+
 ```sh
 pnpm install
 
@@ -49,7 +52,151 @@ dev:web` runs Vite with hot reload, proxying `/api` to the API.
 | `PORT` / `HOST` | no | Default `4400` / `0.0.0.0` |
 | `CONTROL_PLANE_ORIGIN` | no | The external origin, for invitation links and the CSRF check. Needed only behind a proxy that rewrites `Host` |
 | `CONTROL_PLANE_COOKIE_INSECURE` | no | `1` for plain-HTTP localhost. A `Secure` cookie is never sent over `http://`, so login silently fails without this in development |
+| `TUNELOOP_GATEWAY_URL` | for editing | The gateway, for the configuration validator |
+| `TUNELOOP_CONFIG_KEY` | for editing and credentials | The same master key the gateway holds, 64 hex characters. It seals provider credentials under the organization's id, and it derives the validator's bearer token. Without it the surface works and the two credential routes answer 503 |
 | `LOG_LEVEL` | no | Default `info` |
+
+## The gateway decides what is valid
+
+Configuration is edited here as normalized rows, compiled into the `Config` document the gateway
+parses, and then **sent to the gateway to be judged** before anything is written:
+
+```
+zod (shape, per field)  ->  compile(rows)  ->  POST /internal/config/validate  ->  org_config_versions
+```
+
+Nothing in this app decides whether a configuration is acceptable. The ~15 invariants — a model in
+at most one tier, comparable rules, a servable tier model — live in `crates/core/src/validate.rs`
+and are the same functions the gateway loads with, so the two cannot drift. A refusal is a **422**
+you fix by editing; an unreachable gateway is a **503** an operator fixes, and the two are never
+collapsed.
+
+With no gateway configured the surface is read-only: it will show a configuration and refuse to
+change or publish one. That is deliberate — the closed label sets the forms offer come from the
+gateway too, and editing against a stale copy of them is how a rule ends up naming something
+nothing emits.
+
+The bearer is derived from `TUNELOOP_CONFIG_KEY` (HMAC-SHA256 with a domain-separating label), so
+there is no second secret to distribute. `crates/core/data/sealed-vectors.json` pins the derivation
+across both languages — which also means a deployment whose two processes hold **different** keys
+finds out at the first edit, with a 503 saying so, rather than at the first request the gateway
+cannot authenticate.
+
+## Credentials are written and never read
+
+A provider's credential is sealed with AES-256-GCM under the **organization's id as the AAD**, so a
+blob lifted into another organization's row does not open. Nothing reads one back: there is no
+`getCredential`, and every route that answers with a provider goes through `publicProvider` first,
+which serves `credentialSet`, `credentialKind` and `credentialKeyVersion` and no material at any
+depth. The compiled preview keeps the document's shape with `<sealed>` where each blob was.
+
+Publishing opens every sealed leg first, under the key this process holds, and refuses with
+`CredentialWillNotOpen` rather than handing the gateway a snapshot it will reject thirty seconds
+later. The gateway's validator cannot do that check — it substitutes a placeholder for every blob,
+which is what makes it stateless — so it is this side's.
+
+### The crypto vector
+
+`crates/core/data/sealed-vectors.json` is generated from `packages/config/src/sealed.ts`, the sealer
+this app runs. Regenerate it after changing that module — `pnpm emit-vectors` writes it and the key
+vector below in one command, because a second command is one nobody would know to run.
+
+Node returns the GCM tag from a separate call and RustCrypto expects it appended to the ciphertext;
+getting that wrong fails to open every credential in every organization at once, with an error that
+says only "aead". `sealed.test.ts` fails if the checked-in copy has drifted from what this sealer
+would write, and `crates/core/src/sealed.rs` fails if Rust cannot open what is checked in. The
+vector carries whole `SealedCredential` envelopes as well as single blobs, because the blob cases
+pin three field names and would not notice `access_key` becoming `accessKey`.
+
+### The compiled-snapshot fixture
+
+`crates/core/data/compiled-snapshots.json` holds documents **this** compiler produced, with the
+verdict the Rust validator must return and the facts the parsed document must still say. Regenerate
+it after changing the compiler:
+
+```sh
+pnpm emit-snapshots    # then commit the result
+```
+
+A test on each side fails if the checked-in copy has drifted, so neither language can move alone.
+The facts matter as much as the verdicts: a compiler that renames a field still produces a *valid*
+document — `ModelSpec` flattens an open capability map and serde cannot combine `flatten` with
+`deny_unknown_fields`, so a stray key is absorbed rather than refused — and the model quietly loses
+whatever that field said.
+
+## A configuration can be pasted
+
+The Providers and Routing screens both carry a paste box that takes the same YAML the gateway reads
+and `router publish --config` accepts — `providers:`, `routing:`, `classifier:`, or any subset.
+`crates/core/data/example-config.yaml` is a complete one to copy, and is the configuration this
+repository shipped until R5 deleted it.
+
+```
+paste -> gateway parses -> strict schema -> rows -> compile -> validator
+```
+
+**The YAML parser is the gateway's**, reached at `/internal/config/parse`. There is deliberately no
+YAML in this package: the same file has to mean the same thing whether it goes through
+`router publish` or through a browser, and two parsers agreeing about duplicate keys and about which
+scalars are booleans is a property to test rather than assume. The cost is that pasting needs the
+gateway up, which editing already did.
+
+**The schema is strict, and that is the point.** `ModelSpec` is `#[serde(untagged)]` with a
+flattened capability map, so serde *absorbs* a misspelled capability rather than refusing it — a
+model that silently stops declaring anything then claims it can serve every request, which is the
+failure the typed columns were chosen to kill. Every object in `import.ts` is `.strict()`, so a key
+with no column is refused by name. The validator cannot catch this one: the document is still valid.
+
+Three rules a person has to know, and the screen says all three:
+
+- **A section arrives whole.** A `providers:` block *is* the provider list, so anything missing from
+  it is removed. A section the document does not mention is left alone, so `routing:` alone replaces
+  the ladder and keeps the providers.
+- **Credentials are never in a document and are never lost by one.** They live on the provider row,
+  matched by `id`, and a re-import updates that row in place — same row, same sealed material. The
+  five `*_env` fields an old file still carries are stripped and reported as "set a credential on
+  these", because a published configuration may not name an environment variable.
+- **The validator's verdict is reported, not enforced.** A draft is allowed to be invalid — that is
+  what a draft is — and refusing here would make the two ordinary cases impossible: pasting a
+  pre-R5 file, whose bedrock provider has no credential until somebody sets one on a provider that
+  does not exist yet, and pasting `routing:` before `providers:`. Publish is the gate, and an import
+  writes rows and never a version, so nothing in front of a gateway moves either way.
+
+Importing is also the only way to **reorder** anything: position is the document's order, and the
+forms still have no drag handle.
+
+## Gateway keys are minted here
+
+The Keys screen mints the credential a client sends to the *gateway*. It is the one item on
+`docs/control-plane.md`'s onboarding list that used to need a shell — `router keys create --org <id>`
+with `DATABASE_URL` in the environment — and both still work, writing the same rows.
+
+The raw key exists once, in the 201 from `POST /api/keys`. Only its sha256 is stored, so there is no
+route that reads one back and no way to add one: a key that was not copied is revoked and re-minted,
+which costs nothing. Revoking rather than deleting is deliberate — `requests.key_prefix` has no
+foreign key here, so a deleted row would leave whatever that key spent attributed to `(unknown key)`
+on the usage screen forever.
+
+Minting and revoking are an admin's; **reading the list is every role's**, because the usage screen
+already reports spend per key, by name, to a member. Refusing the list would hide nothing and would
+put a boundary somewhere it does not hold.
+
+A new key and a revocation both reach the gateway on its 30-second reconcile pass, and both answers
+carry `reconcileSeconds` — so a caller driving the API is told what the screen says rather than
+discovering it as an intermittent 401.
+
+### The key format is written twice
+
+`crates/core/src/keys.rs` mints the same keys for the CLI, and the gateway verifies whichever side
+produced the one it is handed: it looks a sha256 up in a map and has no way to tell. So
+`crates/core/data/key-vectors.json` pins the format across the two, exactly as `sealed-vectors.json`
+pins the sealing, and `pnpm emit-vectors` regenerates both.
+
+`packages/store/src/keys.test.ts` fails if the checked-in copy has drifted from what this minter
+writes today; `crates/core/src/keys.rs` fails if Rust would not agree with what is checked in. A
+drift here is louder than a sealing drift — the gateway answers 401 — but its *cause* is not: a 401
+on a key minted a minute ago reads as the reconcile delay, as a revocation, or as a mistyped header
+long before it reads as two minters disagreeing about trimming.
 
 ## Tests
 

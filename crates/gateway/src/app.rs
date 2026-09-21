@@ -74,7 +74,20 @@ pub struct AppState {
     /// converge on within one request. Keeping it local is what keeps the
     /// inheriting path free of a third round trip.
     pub health: Arc<LocalHealth>,
+    /// The bearer the control plane presents to `/internal/config/*`, derived
+    /// from `TUNELOOP_CONFIG_KEY` (see [`ConfigKey::derive_token`]).
+    ///
+    /// The **token** and not the key. Validation needs to authenticate the
+    /// caller and has no business being able to decrypt a credential, and every
+    /// handler in this module can reach `AppState`, so putting the master key
+    /// here would put it one `?state` away from a `tracing` call.
+    pub validator_token: Arc<str>,
 }
+
+/// The domain-separating label for the validator's bearer token. Changing it
+/// invalidates every control plane's token at once, which is the intended way
+/// to retire a compromised one without rotating the master key.
+pub const VALIDATOR_TOKEN_LABEL: &str = "tuneloop-validator-v1";
 
 impl FromRef<AppState> for KeySet {
     fn from_ref(state: &AppState) -> Self {
@@ -99,11 +112,163 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         .route("/v1/route", get(route))
+        // The control plane's three calls. Not part of the data plane: they
+        // carry no organization, touch no store, and answer from the document
+        // in front of them.
+        .route("/internal/config/validate", post(validate_config))
+        .route("/internal/config/vocabulary", get(config_vocabulary))
+        .route("/internal/config/parse", post(parse_config_source))
         .fallback(catch_all)
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
         // that routinely, so this would fail on roughly request one.
         .layer(DefaultBodyLimit::disable())
         .with_state(state)
+}
+
+/// Check a candidate configuration, for the control plane.
+///
+/// **The authority, and deliberately in this binary.** The checks are ~15
+/// invariants that depend on nothing but the document -- a model may appear in
+/// at most one tier, overlapping rules must be comparable, `effort:` on a tier
+/// option parses only to be refused -- and the control plane could reimplement
+/// them in TypeScript. Two implementations would eventually disagree about what
+/// one tenant's configuration means, and the disagreement would surface as a
+/// snapshot the control plane accepted and the gateway then refused, thirty
+/// seconds later, in a log nobody is reading. Calling the same function the
+/// gateway loads with makes drift structurally impossible rather than merely
+/// discouraged.
+///
+/// It is a *pure function of the body*: no organization, no store, no master
+/// key. That is what `tuneloop_core::config::structural_opener` buys, and it is
+/// why this route sits outside the data plane's auth entirely.
+///
+/// Authenticated all the same. Compiling globs to ranked regexes is real work,
+/// and an unauthenticated endpoint that does it on request is a lever anyone
+/// who can reach the port may pull. The bearer is derived from the master key
+/// both processes already hold, so there is no second secret to distribute --
+/// and no deployment that ends up running without one.
+async fn validate_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let document: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return bad_request(&format!("the request body is not JSON: {error}")),
+    };
+    // `{ "compiled": <document> }`, so the request can grow a sibling field --
+    // a version label, a dry-run flag -- without the body's shape changing
+    // meaning.
+    let candidate = match document.get("compiled") {
+        Some(candidate) => candidate.clone(),
+        None => return bad_request("the request body needs a `compiled` field"),
+    };
+    axum::Json(tuneloop_core::validate::validate(candidate)).into_response()
+}
+
+/// YAML source to the document the other two endpoints speak.
+///
+/// **The control plane does not parse YAML**, and this is why it does not have
+/// to. A configuration file has to mean the same thing whether it is published
+/// with `router publish --config` or pasted into a browser, and two parsers in
+/// two languages agreeing about duplicate keys, about `no` as a boolean, and
+/// about what counts as a number is a property to be tested rather than
+/// assumed. `parse_source` is the one parser; this is the door to it.
+///
+/// It hands back the document *as written*, not a parsed `Config`. Parsing
+/// into `Config` here would throw away what the caller most needs -- a
+/// misspelled capability is absorbed by `ModelSpec`'s flattened map rather
+/// than refused, and the five `*_env` fields a pre-R5 file still carries would
+/// fail the whole document on the first of them rather than being reported as
+/// the credentials they are. Both are the caller's to answer, and it can only
+/// answer them if it gets the keys.
+///
+/// A refusal is a 400 carrying the line and column, because the thing on the
+/// other end is a textarea with a caret to put somewhere.
+async fn parse_config_source(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let request: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return bad_request(&format!("the request body is not JSON: {error}")),
+    };
+    // `{ "source": "<yaml>" }`, for the same reason `validate` takes
+    // `{ "compiled": .. }`: the body can grow a sibling without its shape
+    // changing meaning.
+    let Some(source) = request.get("source").and_then(|v| v.as_str()) else {
+        return bad_request("the request body needs a `source` field holding the document");
+    };
+    match tuneloop_core::validate::parse_source(source) {
+        Ok(document) => axum::Json(serde_json::json!({ "document": document })).into_response(),
+        // Not `bad_request`: that shape is the upstream-style `{error: {...}}`
+        // a proxied client expects, and this caller is the control plane, which
+        // renders the location beside a line of somebody's YAML.
+        Err(error) => (
+            http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.message, "location": error.location })),
+        )
+            .into_response(),
+    }
+}
+
+/// Every closed set the editing UI has to offer exactly.
+///
+/// `TaskType`, `Complexity` and `HarnessPrompt` are Rust enums that rule
+/// validation is written against. A form offering a name this binary does not
+/// know produces a configuration that reads as configured and routes nothing,
+/// which is exactly what `UnknownTaskType` refuses -- so the form is served its
+/// options by the thing that will judge them.
+async fn config_vocabulary(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    axum::Json(tuneloop_core::validate::vocabulary()).into_response()
+}
+
+/// The refusal for a caller that does not hold the derived validator token, or
+/// `None` when it does.
+///
+/// Constant-time, and over a SHA-256 of each side rather than the presented
+/// bytes: hashing first makes the comparison independent of length, so a
+/// timing signal cannot even reveal how long a guess was. The same reasoning
+/// `routes/ingest.ts` writes down on the control-plane side.
+/// `Option<Response>` rather than `Result<(), Response>`: an axum `Response`
+/// is large enough that clippy objects to it as an `Err` variant, and "the
+/// refusal, if there is one" is what the call sites actually read.
+fn internal_caller(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+
+    let presented = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .trim();
+    let a = Sha256::digest(presented.as_bytes());
+    let b = Sha256::digest(state.validator_token.as_bytes());
+    if bool::from(a.ct_eq(&b)) {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::UNAUTHORIZED,
+            crate::error::api_error(
+                "authentication_error",
+                "this endpoint is for the control plane; present the token derived from \
+                 $TUNELOOP_CONFIG_KEY",
+            ),
+        )
+            .into_response(),
+    )
 }
 
 /// Health, plus the one number that must never be quietly nonzero.
@@ -475,7 +640,8 @@ async fn bedrock_count_tokens(
 
     // Transform the body: strip model/stream, inject anthropic_version, wrap
     // in the CountTokens envelope.
-    let transformed = match bedrock_req::transform_count_tokens_request(&body) {
+    let betas = bedrock_betas(&inbound_headers, &resolved.upstream_model);
+    let transformed = match bedrock_req::transform_count_tokens_request(&body, &betas) {
         Ok(t) => {
             if !t.dropped.is_empty() {
                 tracing::debug!(
@@ -1449,6 +1615,23 @@ impl Models for RegistryModels<'_> {
     }
 }
 
+/// The betas this request may carry into a Bedrock body.
+///
+/// Reads every `anthropic-beta` header the client sent -- plural, because a
+/// client may split one list across several -- and asks `betas_for` which of
+/// them Bedrock takes on *this* model. The header itself is still forwarded,
+/// like every other header, and Bedrock still ignores it; the body is what
+/// decides.
+fn bedrock_betas(headers: &HeaderMap, upstream_model: &str) -> Vec<String> {
+    tuneloop_core::bedrock::betas_for(
+        headers
+            .get_all("anthropic-beta")
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+        upstream_model,
+    )
+}
+
 /// Whose quota a refusal of *this* model would be about.
 ///
 /// The decision-path half of the pair whose other half is
@@ -1975,7 +2158,10 @@ fn outbound_for(
                 // `UnknownOperationException` and no frames at all -- a stream
                 // that closes before it starts, from the client's side.
                 if bedrock {
-                    match bedrock_req::transform_request(&converted) {
+                    match bedrock_req::transform_request(
+                        &converted,
+                        &bedrock_betas(inbound.headers, &resolved.upstream_model),
+                    ) {
                         Ok(transformed) => (
                             bedrock_req::upstream_path(
                                 &resolved.upstream_model,
@@ -2007,7 +2193,10 @@ fn outbound_for(
             }
         }
     } else if bedrock {
-        match bedrock_req::transform_request(client_body) {
+        match bedrock_req::transform_request(
+            client_body,
+            &bedrock_betas(inbound.headers, &resolved.upstream_model),
+        ) {
             Ok(transformed) => {
                 if !transformed.dropped.is_empty() {
                     // The client asked for something it is not getting. Visible
@@ -2807,6 +2996,7 @@ mod tests {
                 keys: KeySet::for_tests(TEST_KEY, TENANT),
                 capture: Some(capture),
                 health: Arc::new(LocalHealth::new()),
+                validator_token: TEST_VALIDATOR_TOKEN.into(),
             },
             rx,
         )
@@ -3524,6 +3714,7 @@ providers:
                 keys: KeySet::for_tests(TEST_KEY, TENANT),
                 capture: None,
                 health: Arc::new(LocalHealth::new()),
+                validator_token: TEST_VALIDATOR_TOKEN.into(),
             });
             async move {
                 use tower::ServiceExt;
@@ -4012,6 +4203,12 @@ providers:
     // hands a constructed `ApiKey` to the function cannot fail when someone
     // deletes the argument.
 
+    /// The validator bearer these tests present. A literal rather than a
+    /// derivation: what `internal_caller` has to get right is the comparison,
+    /// and deriving it here would make the test pass for a handler that
+    /// compared the *key* instead of the token.
+    const TEST_VALIDATOR_TOKEN: &str = "test-validator-token";
+
     const TEST_KEY: &str = "tl_sk_statusline";
 
     fn statusline_app(pins: Arc<dyn PinTable>, routing: Option<Routing>) -> Router {
@@ -4023,7 +4220,219 @@ providers:
             keys: KeySet::for_tests(TEST_KEY, TENANT),
             capture: None,
             health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
         })
+    }
+
+    // ---- the control plane's two endpoints -----------------------------
+
+    /// A gateway with no organizations at all, which is the point: validation
+    /// is a function of the body and must not need one.
+    fn validator_app() -> Router {
+        router(AppState {
+            orgs: Orgs::default(),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        })
+    }
+
+    async fn call_internal(
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = http::Request::builder().uri(uri);
+        if let Some(bearer) = bearer {
+            request = request.header(http::header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        let request = match body {
+            Some(body) => request
+                .method(Method::POST)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+            None => request.body(axum::body::Body::empty()).unwrap(),
+        };
+        use tower::ServiceExt;
+        let response = validator_app()
+            .oneshot(request)
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("a body")
+            .to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    /// One provider, one tier, no credential -- a local model server, which is
+    /// a valid configuration carrying no sealed material for a test to invent.
+    fn candidate() -> serde_json::Value {
+        serde_json::json!({
+            "providers": [{
+                "id": "local",
+                "wire": "anthropic_messages",
+                "base_url": "http://127.0.0.1:8000",
+                "models": ["claude-opus-5"],
+            }],
+            "routing": {
+                "model_id": "tuneloop-auto",
+                "default_tier": "t3",
+                "tiers": [{ "id": "t3", "options": [{ "model": "claude-opus-5" }] }],
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn the_validator_refuses_a_caller_with_no_token() {
+        for bearer in [None, Some("not-the-token"), Some("")] {
+            let (status, _) = call_internal(
+                "/internal/config/validate",
+                bearer,
+                Some(serde_json::json!({ "compiled": candidate() })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "bearer {bearer:?}");
+        }
+        let (status, _) = call_internal("/internal/config/vocabulary", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_parser_refuses_a_caller_with_no_token() {
+        for bearer in [None, Some("not-the-token"), Some("")] {
+            let (status, _) = call_internal(
+                "/internal/config/parse",
+                bearer,
+                Some(serde_json::json!({ "source": "providers: []" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "bearer {bearer:?}");
+        }
+    }
+
+    /// The document comes back as written, which is the contract: the keys the
+    /// caller has to complain about are still there to complain about.
+    #[tokio::test]
+    async fn the_parser_hands_back_the_document_including_what_config_would_drop() {
+        let source = concat!(
+            "providers:\n",
+            "  - id: anthropic\n",
+            "    wire: anthropic_messages\n",
+            "    base_url: https://api.anthropic.com\n",
+            "    api_key_env: ANTHROPIC_API_KEY\n",
+            "    models:\n",
+            "      - claude-opus-5\n",
+            "      - id: claude-haiku-4-5\n",
+            "        supports_efort: false\n",
+        );
+        let (status, body) = call_internal(
+            "/internal/config/parse",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "source": source })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let provider = &body["document"]["providers"][0];
+        // `Provider` denies unknown fields, so parsing into `Config` would have
+        // refused the whole document here. The caller wants to turn this into
+        // "set a credential on `anthropic`" instead.
+        assert_eq!(
+            provider["api_key_env"],
+            serde_json::json!("ANTHROPIC_API_KEY")
+        );
+        // And `ModelSpec`'s flattened capability map would have *absorbed*
+        // this typo in silence. It survives, so a strict schema can refuse it.
+        assert_eq!(
+            provider["models"][1]["supports_efort"],
+            serde_json::json!(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_document_that_will_not_parse_says_where() {
+        let (status, body) = call_internal(
+            "/internal/config/parse",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "source": "providers:\n  - id: a\n   wire: b\n" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].is_string(), "{body}");
+        assert!(body["location"]["line"].is_number(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_validator_accepts_a_sound_configuration_with_no_orgs_present() {
+        // `validator_app` holds no organizations. Validation that needed one
+        // would not be the stateless endpoint the control plane is promised.
+        let (status, body) = call_internal(
+            "/internal/config/validate",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "compiled": candidate() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], serde_json::json!(true), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_validator_reports_a_tagged_refusal() {
+        let mut document = candidate();
+        document["routing"]["default_tier"] = serde_json::json!("nowhere");
+        let (status, body) = call_internal(
+            "/internal/config/validate",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "compiled": document })),
+        )
+        .await;
+        // 200 with `ok: false`, not a 4xx: the request was well-formed and the
+        // answer is a verdict. The control plane turns this into its own 422.
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], serde_json::json!(false), "{body}");
+        assert_eq!(
+            body["errors"][0]["kind"],
+            serde_json::json!("UnknownDefaultTier")
+        );
+        assert_eq!(body["errors"][0]["tier"], serde_json::json!("nowhere"));
+    }
+
+    #[tokio::test]
+    async fn a_body_with_no_compiled_field_is_a_bad_request() {
+        let (status, _) = call_internal(
+            "/internal/config/validate",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "config": candidate() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_vocabulary_serves_the_closed_enums() {
+        let (status, body) = call_internal(
+            "/internal/config/vocabulary",
+            Some(TEST_VALIDATOR_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["task_type"].as_array().expect("a list").len(), 10);
+        assert_eq!(body["complexity"].as_array().expect("a list").len(), 4);
+        assert_eq!(body["harness_prompt"].as_array().expect("a list").len(), 7);
+        assert!(body["wire"]
+            .as_array()
+            .expect("a list")
+            .contains(&serde_json::json!("anthropic_messages")));
     }
 
     /// `/healthz` may count what is in cooldown. It may never name any of it.
@@ -4065,6 +4474,7 @@ providers:
             keys: KeySet::for_tests(TEST_KEY, TENANT),
             capture: None,
             health,
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
         });
 
         let response = app
@@ -4370,6 +4780,7 @@ providers:
             keys,
             capture: None,
             health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
         });
 
         let (status, body) =
@@ -4580,6 +4991,7 @@ providers:
             keys: two_org_keys(),
             capture: None,
             health,
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
         })
     }
 
@@ -4735,6 +5147,7 @@ providers:
             keys: two_org_keys(),
             capture: None,
             health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
         });
 
         let response = app
@@ -4795,6 +5208,7 @@ providers:
             keys: two_org_keys(),
             capture: None,
             health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
         });
 
         let response = app

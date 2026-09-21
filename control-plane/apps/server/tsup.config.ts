@@ -10,7 +10,7 @@ export default defineConfig({
   external: ['argon2', 'pg'],
   // The store is a workspace package of TypeScript sources with no build step
   // of its own, so it has to be pulled in rather than resolved at runtime.
-  noExternal: ['@tuneloop/cp-store'],
+  noExternal: ['@tuneloop/cp-store', '@tuneloop/cp-config'],
   clean: false,
   sourcemap: true,
 })

@@ -14,6 +14,7 @@ import {
   canManageMembers,
   canManageOrg,
   canReadConfig,
+  canReadKeys,
   wouldStrandOrg,
   type Viewer,
 } from './policy'
@@ -32,6 +33,21 @@ describe('what each role may do', () => {
     expect(canManageKeys(member)).toBe(false)
     expect(canManageMembers(member)).toBe(false)
     expect(canManageOrg(member)).toBe(false)
+  })
+
+  /**
+   * Seeing which keys exist is not minting one. The split is deliberate and
+   * the reason is on `canReadKeys`: the usage screen already reports spend per
+   * key, by name, to every member -- so refusing the list would hide nothing
+   * and would put a boundary somewhere it does not hold.
+   */
+  it('a member sees which keys exist and creates none', () => {
+    expect(canReadKeys(member)).toBe(true)
+    expect(canManageKeys(member)).toBe(false)
+    for (const viewer of [admin, owner]) {
+      expect(canReadKeys(viewer)).toBe(true)
+      expect(canManageKeys(viewer)).toBe(true)
+    }
   })
 
   it('an admin runs the configuration but not the organization', () => {

@@ -8,7 +8,9 @@ export default defineConfig({
     alias: [
       // Subpath aliases must precede the bare one: Vite matches in order, so
       // '@tuneloop/cp-store' would otherwise swallow '@tuneloop/cp-store/...'.
+      { find: /^@tuneloop\/cp-config\/(.*)$/, replacement: r('./packages/config/src/$1') },
       { find: /^@tuneloop\/cp-store\/(.*)$/, replacement: r('./packages/store/src/$1') },
+      { find: '@tuneloop/cp-config', replacement: r('./packages/config/src/index.ts') },
       { find: '@tuneloop/cp-store', replacement: r('./packages/store/src/index.ts') },
     ],
   },

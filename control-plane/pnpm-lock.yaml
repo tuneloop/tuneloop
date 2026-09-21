@@ -29,6 +29,9 @@ importers:
       '@fastify/static':
         specifier: ^8.0.4
         version: 8.3.0
+      '@tuneloop/cp-config':
+        specifier: workspace:*
+        version: link:../../packages/config
       '@tuneloop/cp-store':
         specifier: workspace:*
         version: link:../../packages/store
@@ -85,8 +88,17 @@ importers:
         specifier: ^6.0.7
         version: 6.4.3(@types/node@22.20.3)(jiti@2.7.0)(lightningcss@1.32.0)(tsx@4.23.13)
 
+  packages/config:
+    dependencies:
+      zod:
+        specifier: ^3.24.1
+        version: 3.25.76
+
   packages/store:
     dependencies:
+      '@tuneloop/cp-config':
+        specifier: workspace:*
+        version: link:../config
       argon2:
         specifier: ^0.45.0
         version: 0.45.1

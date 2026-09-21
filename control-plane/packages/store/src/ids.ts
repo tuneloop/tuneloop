@@ -38,6 +38,15 @@ export function newInviteId(): string {
 }
 
 /**
+ * A configuration row's id. The prefix names the table it belongs to, which is
+ * the whole reason these are strings: a `prv_` in a log line or an error is
+ * self-describing where a bare uuid is a lookup.
+ */
+export function newConfigId(prefix: 'prv' | 'mdl' | 'tier' | 'opt' | 'rule'): string {
+  return `${prefix}_${token32(16)}`
+}
+
+/**
  * A session id, and an invite token: 256 bits, base64url so it survives a
  * cookie and a query string unescaped. Not the Crockford alphabet -- these are
  * never read aloud, and here density is worth more than legibility.

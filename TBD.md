@@ -15,6 +15,21 @@ was confirmed to fail against a tag-prepended blob. But this repo has no CI at a
 `.github/workflows`, and nothing runs `scripts/*-check.py` automatically either. Until that exists,
 "on every commit" is a person remembering to run `cargo test`.
 
+C2 widened what that costs. The vector is now **generated** from the control plane's own sealer
+(`pnpm emit-vectors`), and two tests hold the pair together: `sealed.test.ts` fails if the checked-in
+copy has drifted from what TypeScript would write today, and `sealed::tests` fails if Rust cannot
+open what is checked in. Both are real, neither runs unless somebody runs it, and they are in
+*different languages* — so the two commands that would catch a divergence are not the same
+command.
+
+C4 widened it again, by the same command now emitting a second fixture. `key-vectors.json` pins the
+gateway-key format across `packages/store/src/keys.ts` and `crates/core/src/keys.rs`, with the same
+shape of pair — `keys.test.ts` for drift, `keys::tests` for agreement. So there are **two**
+cross-language contracts now whose only guard is a person remembering two commands in two languages,
+and the second one is the quieter of the two to diagnose: an unopenable credential says "aead" and
+stops everything at once, where a mis-hashed key is one 401 among the several things that produce a
+401.
+
 ### ~~Two migration runners will share one database~~
 *Closed in C0, with the mechanism corrected.* The rule taken is **ownership by reader**: `router
 migrate` owns what the data plane queries and the control plane's runner owns `users`,
@@ -64,7 +79,13 @@ because they were written to agree. No published configuration is checked for th
 principled automatic check to write: two entries for one model behind two hosts are two different
 ids, and the only thing linking them is an upstream name, so deriving "same model" from a document
 is a heuristic. It belongs in the control plane as a per-model view across providers, where a person
-can see the two rows side by side. *(C1)*
+can see the two rows side by side.
+
+**C1 did not build that view.** What it did build is the thing that makes the view possible and
+makes the omission visible: every capability is a typed, nullable column edited through a three-way
+control whose "Not stated" option says in words that the model is offered every request. A person
+comparing two providers still has to open both. *(open; C1 made it a UI problem rather than a
+format problem)*
 
 ### `optional` on bedrock changes what routing can see
 R1 made `credential_absent` reachable for the bedrock transport for the first time, so
@@ -81,13 +102,29 @@ account that was switched off, and the second marks its models unavailable rathe
 upstream unauthenticated. It is the reading the 403's own text already assumed, and it fixed a live
 R4 bug — but it is a *convention* resting on one boolean, and a control plane that publishes a
 provider with a cleared credential and forgets the marker gets silent unauthenticated calls. The
-validator cannot catch it: both documents are valid, and which one is meant is not in them. *(C2)*
+validator cannot catch it: both documents are valid, and which one is meant is not in them.
+
+**C2 made it visible rather than closing it.** Clearing a credential on a provider that is not
+marked `optional` answers with a warning saying the upstream will now be called without
+authentication, and the provider card states which of the two meanings an absent credential
+currently has. That is a sentence at the moment somebody creates the situation, not a control:
+nothing refuses the combination, and nothing says anything to whoever reads that configuration a
+month later. *(open; C2 made it a warning rather than a silence)*
 
 ### Key rotation has a version but no procedure
 `Sealed.key_version` and `ConfigKey::version` exist and a mismatched version is refused with a named
 error rather than an opaque authentication failure. There is no second key slot, so the gateway
 holds exactly one version at a time and a rotation would be a flag day. Re-sealing on a schedule
 needs the control plane to hold both.
+
+C2 added the two things a procedure would be built from and stopped there. `org_providers` carries
+`credential_key_version` as a **column**, with a partial index, so "every provider still sealed under
+version N" is one query rather than a reach into the per-kind shape of a jsonb blob — a reach that
+has to know the union, and from which a new kind would silently drop out. And the pre-publish sweep
+refuses material that will not open rather than publishing it. Neither re-seals anything: there is
+no second key slot, no command that takes a from-version, and no way to give the control plane a key
+it reads with but does not write with. Material cannot be recovered from a blob the current key will
+not open, so a rotation without a second slot still means re-entering every credential by hand.
 
 ### `CONFIG_KEY_ENV` is read as version 1, always
 `ConfigKey::from_env` hardcodes version 1. Correct until a rotation exists; wrong the moment one
@@ -106,7 +143,9 @@ Closing it means either an organization picker at the sign-in form or a person/m
 neither is worth building before anybody has asked. *(C0)*
 
 ### Signup is open, including on a self-hosted deployment
-Anyone who can reach the port can create an organization. That is the correct behaviour for a hosted
+Anyone who can reach the port can create an organization. **This is no longer only a local concern:**
+`deploy/k8s/control-plane.yaml` puts the control plane behind an `internet-facing` ALB at
+`control-int.tuneloop.io`, so the port is the internet. That is the correct behaviour for a hosted
 control plane and an uncomfortable one for a box on somebody's network, and there is deliberately no
 mode flag distinguishing the two — a mode flag is exactly what `docs/control-plane.md` deletes.
 
@@ -127,6 +166,202 @@ invited account — replacing whoever was signed in on that browser. That is the
 common case, where the recipient opens their own link, and a surprising one for an admin who opens a
 link to check that it works. Nothing warns about it.
 
+### ~~The validator cannot tell whether a credential will open~~
+*Closed in C2, by a different mechanism than this entry proposed.* The proposal was to seal and
+immediately re-open, refusing a credential that does not round-trip. That check exists
+(`sealChecked`) and it does **not** close this gap: a control plane and a gateway holding different
+keys would each round-trip under their own. What closes it is a **pre-publish sweep** —
+`/api/config/publish` opens every sealed leg under the organization's id before it writes a version,
+and refuses with `CredentialWillNotOpen` naming the provider. The control plane holds both the key
+and the org id, so it is the side that can answer, and the stateless endpoint stays stateless.
+
+Part of the gap was already closed by C1 and nobody had noticed. The validator's bearer is derived
+from `TUNELOOP_CONFIG_KEY`, so two processes holding different keys fail at the *vocabulary* call
+with a sentence naming exactly that, before anything is sealed against the wrong key — verified
+against a running gateway, which answers 401 to a token derived from another key. The sweep
+therefore covers only the residual case, which is also the realistic one: the key was replaced in
+both processes and the rows still hold material sealed under the old one.
+
+What remains is narrower and belongs to the rotation entry above: the sweep *finds* material that
+will not open, and nothing re-seals it.
+
+### Rollback is not checked, and a re-sealed credential makes old versions unopenable
+`/api/config/rollback` moves the pointer and deliberately does not re-validate — the snapshot was
+validated when it was published and is immutable, and refusing here would leave an organization with
+no reachable good version at all. C2's pre-publish sweep runs at **publish**, for the same reason.
+
+That leaves a case the sweep cannot see. A published snapshot carries the sealed material as it was
+at publish time, so re-entering a credential makes every *earlier* version carry the previous blob —
+which still opens, since the key has not changed. Rotating the **master key** is the one that bites:
+every historical snapshot then carries material the gateway cannot open, and rolling back to one
+moves the organization to `Broken` rather than to a working configuration, which is the opposite of
+what a rollback is reached for. Nothing warns, and `credential_key_version` is a column on the
+editing rows rather than on the version, so nothing can currently even tell which versions are
+affected.
+
+The cheap partial fix is to record the key version on `org_config_versions` and mark a rollback
+target that predates a rotation. The real fix is the second key slot the rotation entry asks for.
+
+### Publishing needs the gateway to be reachable
+The gateway is the authority on whether a configuration is acceptable, so a control plane that
+cannot reach it refuses to publish — and, because the vocabulary comes from the same place, refuses
+to *edit* as well. Reads still work and the refusal is a 503 naming `TUNELOOP_GATEWAY_URL`, kept
+distinct from the 422 a real refusal gets.
+
+This is deliberate and it is also a new coupling: before C1 the control plane needed only Postgres.
+Caching the vocabulary on disk would let editing continue through a gateway outage; publishing could
+not, and should not. Not built.
+
+### Ordering can only be changed by pasting a document
+`position` columns exist on providers, models, tiers, tier options and rules, and the compiler sorts
+by them — which matters, because **the tier order is the rank** escalation compares and the option
+order is the fallback sequence.
+
+C5 gave this one answer and only one. A document has an order, so importing one sets every position
+from it, and re-pasting with two tiers swapped is now how a ladder gets reordered. The forms are
+unchanged: new rows still go at the end, there is still no drag handle, and somebody who has not
+noticed the paste box still has to delete and re-add — which for a tier means moving its rules
+twice. *(open; C5 made it possible without making it discoverable)*
+
+### `system_routing_template` has no way to be edited
+It is seeded by `005_routing.sql` and read by `enableRouting`. There is no platform-admin surface,
+no API, and no migration path for changing it — a platform edit is a hand-written `UPDATE`, and
+`version` is a column nothing bumps. An organization still on `'template'` is therefore trackable in
+principle and tracks nothing in practice.
+
+### ~~Gateway keys cannot be minted from the UI~~
+*Closed in C4.* `POST /api/keys`, `POST /api/keys/:id/revoke` and a Keys tab. `canManageKeys` has a
+caller; minting and revoking are an admin's and reading the list is every role's, because the usage
+screen already names these keys to a member and a boundary that does not hold is worse than none.
+`router keys create` still works and writes the same rows.
+
+What the entry asked for and C4 did not do is **rename**. A key's name is the only human label on
+what it spent, and fixing a typo still means revoking and re-minting -- which is not the same key,
+so the usage rows split across two names. One `UPDATE`, deliberately not built: it was not needed to
+make onboarding self-service, and every route added here is another one the isolation suite has to
+probe.
+
+Two smaller things the screen does not do. It shows no per-key usage -- that is the Usage screen's
+job, and computing it here would mean joining `requests` on a prefix that **is not unique across
+organizations**, which is the exact join C3 recorded a sabotage passing through. And the expiry
+offered is a fixed menu (never / 30 / 90 / 365 days) rather than a date, because a date picker is a
+time-zone question and nobody has asked for one.
+
+A new gap this opened, and it is a real one: **anyone who can mint can spend money, and nothing
+rate-limits or caps that.** An admin was always able to do this through the CLI, so C4 did not
+create the capability -- it removed the step where somebody needed a database URL to exercise it.
+There is no per-key budget, no limit on how many keys an organization may hold, and no notification
+when one is minted.
+
+### A usage query scans the window, and the rows are wide
+Every figure is aggregated at read time from `requests`, which is what "fact tables only" asks for
+and what makes a number checkable against the rows under it. The cost is that each of the five
+aggregates on the usage screen is an index range scan plus heap fetches over the whole window, on a
+table carrying the full `CaptureRecord` as jsonb on every row -- so it is expensive in a way the row
+count alone does not suggest.
+
+`022_requests_org_usage.sql` makes the range cheap to find; nothing makes it cheap to read. At one
+organization's traffic over 90 days this is fine. The first thing to try if it stops being fine is a
+covering index or a narrow companion table, **not** a rollup: a pre-aggregate is a second copy of
+the truth that goes stale, and the first thing anybody asks of a usage screen is a cut nobody
+pre-computed.
+
+### The usage screen has no cut by person, session or task type
+`requests` carries `session_id`, `agent_id`, `harness`, `task_type` and `predicted_complexity`, and
+C3 surfaces the last two on individual rows and groups by none of them. "Which task types cost the
+most", "what did this session spend" and "how much of our traffic is subagents" are all one
+`GROUP BY` away and none of them shipped. Deliberate scope, not an oversight -- the milestone asked
+for per-org usage and the cuts above are the ones a bill is read from.
+
+### A paste replaces a section without showing what it will change
+`POST /api/config/import` takes `dryRun`, which writes in a transaction, validates and rolls back —
+so the preview is produced by the path that would apply it rather than by a second opinion about it.
+What it reports is counts and the validator's verdict: *7 providers added, 3 removed, 2 credentials
+kept*. It does not report **which** rows, and it shows no diff against what is there now.
+
+That matters because a section arrives whole: a `providers:` block is the provider list, so a
+provider missing from a pasted document is one being deleted, along with its sealed credential.
+Somebody pasting a document they edited two weeks ago can lose a provider added since, and the
+preview will tell them a number rather than a name. The mitigation today is that an import writes
+rows and never a version, so the gateway keeps serving the published configuration until somebody
+presses Publish — the damage is to a draft, and is recoverable by re-importing or re-editing, but
+**not** the credential, which nothing can restore.
+
+A field-level diff against the current compiled document is the fix, and the compiled document is
+already served beside the rows on `/api/config/draft`, so both sides of it are in hand.
+
+### The import is a third producer of the document format
+`docs/control-plane.md` named two compilers producing one format as the standing risk and answered
+it with "they share the validator, which is the part that matters". There are three producers now:
+the compiler, `router publish`, and the import's inverse mapping in `packages/config/src/import.ts`.
+
+The inverse is the new one and it is the one that can drift silently, because it is the only one
+that has to know a field *exists in order to keep it*. A capability the compiler learns to emit and
+the importer does not learn to read is a field that survives a publish and vanishes on the next
+paste — valid both times, and the model quietly stops declaring it, which is the exact hazard the
+typed columns exist for arriving from the other direction. The strict schema refuses unknown keys,
+so it catches a field the importer has never heard of; it cannot catch a field **both** sides know
+and only one maps.
+
+What would close it is a round-trip test over a document that carries every field, failing when the
+two disagree — the shape `compiled-snapshots.json` already has for the compiler. The route test
+asserts round-trip *idempotence* on a document that exercises most of the format, which catches a
+mapping that loses a field it was given and not a field nobody put in the fixture.
+
+### Fourteen of the fifteen betas Claude Code sends are inert on Bedrock
+Bedrock reads betas from `anthropic_beta` in the **body**; the first-party
+Anthropic API reads them from an `anthropic-beta` **header**. The gateway forwards the header like
+every other header — `headers.rs` lists it among the ones that "carry signal we need" — and Bedrock
+ignores it, so until now every beta a client asked for was transmitted and had no effect on that
+path. The symptom is never a refusal of the beta: it is a refusal of whatever the beta was going to
+make legal, which is how this surfaced as
+`Input tag 'tool_addition' ... does not match any of the expected tags` from a model AWS documents
+as supporting exactly that.
+
+`betas_for` now translates the header into the body, against an allowlist of **one**:
+`mid-conversation-tool-changes-2026-07-01`, on Opus 5 only, which is what AWS's documentation
+states. The other fourteen still do nothing on Bedrock. That is deliberate — a beta enabled on
+suspicion is a behaviour change nobody asked for, and `interleaved-thinking` and `effort` both alter
+what comes back — but it means the list is a standing gap rather than a finished feature, and
+nothing tracks which of the fourteen a Bedrock model would take.
+
+**`docs/litellm-notes.md` called this and it was deferred.** Line 133: *"`anthropic-beta` is a
+capability matrix, not a header to forward blindly … some betas are renamed per backend:
+`advanced-tool-use-2025-11-20` becomes `tool-search-tool-2025-10-19` on Bedrock and Vertex."* Line
+172 deferred adopting it "to when Bedrock/Vertex Claude arrives". Bedrock Claude arrived and the
+decision was not revisited. `BedrockBeta` has no rename field yet, deliberately, because nothing on
+the allowlist needs one — the first entry that does has to add it.
+
+### An application inference profile names no model, so nothing can be declared about it
+`betas_for` matches a beta's documented models against `pricing::bedrock_model_name`, which parses
+`us.anthropic.claude-opus-5-v1:0` down to `claude-opus-5`. An **application** inference profile ARN
+carries an opaque id and no model name at all, so it parses to nothing and no beta is sent to it —
+silently, and looking exactly like the behaviour every beta had before the allowlist existed.
+
+This is a known shape of blind spot rather than a new one: the price table reads the same id the
+same way, so a model reached through an application profile is already unpriced. Both would be
+closed by the same thing — a provider-level statement of which model an opaque profile points at —
+and neither is closed now.
+
+### `UNSUPPORTED_FIELDS` may be hiding the same bug it was written to fix
+`context_management` was added to `bedrock.rs`'s strip list from a live 400, with the comment *"the
+context-management-2025-06-27 beta, which Bedrock does not implement."* But that beta had never been
+enabled on the Bedrock path — no beta had — so "does not implement" and "was never switched on" were
+indistinguishable from the evidence in hand. The same doubt covers `safeguards: Extra inputs are not
+permitted`, observed on 2026-09-21 from a `dangerous-tool-use-2026-09-03` turn and not yet in the
+list.
+
+Each entry costs a feature if the diagnosis was wrong: the field is stripped, the request succeeds,
+and nobody ever sees that it could have worked. Re-testing one is cheap now that betas reach the
+body — send the turn with the beta enabled and see whether the field is still refused — and nothing
+in the strip list has been re-tested.
+
+### Published versions accumulate
+`org_config_versions` is append-only by design — immutability is what makes rollback a pointer move
+and what lets a replay say which configuration served a request. Nothing prunes it, and the
+`compiled` column is a whole document per publish. Harmless at a publish a day; worth a retention
+rule before it is a publish a minute.
+
 ## Carried from the plan
 
 These are `docs/control-plane.md`'s own "Track in `TBD.md` from day one" list, restated here so one
@@ -143,8 +378,13 @@ them have not landed.
 - ~~A Postgres outage at boot is fatal after R4, where today it degrades to spool-only.~~ *Landed in
   R4, unmitigated and on purpose.* Caching the last good reconcile on disk beside the spool would
   restore the old behaviour. An outage *while running* still degrades to spooling.
-- `TaskType` (10), `Complexity` (4), `HarnessPrompt` (7) are closed Rust enums; the UI can only
-  offer what the validator accepts. *(C1)*
+- ~~`TaskType` (10), `Complexity` (4), `HarnessPrompt` (7) are closed Rust enums; the UI can only
+  offer what the validator accepts.~~ *Handled in C1, not removed:* `GET /internal/config/vocabulary`
+  serves them from the same enums the validator judges against, and the zod schemas are built from
+  what it returns, so a form cannot offer a label this binary does not know. Adding one is still a
+  Rust change and a redeploy. The inconsistency the tests found on the way is worth keeping in mind:
+  harness prompts use underscores (`security_monitor`) where task types use colons
+  (`coding:plan`), so a form that guessed would have been wrong.
 - The price table (`crates/core/data/models.json`, `PRICE_TABLE_VERSION`) stays compiled in, and a
   missing model silently prices as free.
 - Pin TTL (`MIN_PIN_TTL_MS`), health cooldown bounds, timeouts and pool sizes stay compiled-in

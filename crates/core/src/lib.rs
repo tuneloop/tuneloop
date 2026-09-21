@@ -25,6 +25,7 @@ pub mod store;
 pub mod time;
 pub mod translate;
 pub mod turn;
+pub mod validate;
 pub mod writer;
 
 pub use config::{Config, Credential, ModelSpec, Provider, Transport, Wire};
