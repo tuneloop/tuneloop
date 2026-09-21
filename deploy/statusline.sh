@@ -139,6 +139,27 @@ for path in sys.argv[1:]:
   esac
 }
 
+# Strip a trailing `[1m]` (any casing), the same convention `registry.rs`'s
+# `strip_1m_suffix` applies before matching. The gateway advertises both
+# `tuneloop-auto` and `tuneloop-auto[1m]` (`docs/context-windows.md`), and
+# Claude Code picks either spelling into `model.id` on stdin here -- an exact
+# match against the bare id would treat the `[1m]` session as a named model
+# and never call the gateway at all.
+strip_1m_suffix() {
+  local model="$1" tail lower
+  if [ "${#model}" -lt 4 ]; then
+    printf '%s' "$model"
+    return 0
+  fi
+  tail="${model: -4}"
+  lower=$(printf '%s' "$tail" | tr '[:upper:]' '[:lower:]')
+  if [ "$lower" = "[1m]" ]; then
+    printf '%s' "${model%????}"
+  else
+    printf '%s' "$model"
+  fi
+}
+
 # A session id becomes both a URL query value and a cache filename, so it is
 # checked rather than trusted. `..` or a slash here would be a path traversal
 # against the cache directory; anything outside this class is not a session id
@@ -374,7 +395,7 @@ EOF
   # so for an auto session it is wrong. Correcting the harness's cost accounting
   # is a real problem and a different one; passing the number through would
   # publish a figure we know to be wrong to everyone on the team.
-  if [ "$model_id" != "$AUTO_MODEL_ID" ]; then
+  if [ "$(strip_1m_suffix "$model_id")" != "$AUTO_MODEL_ID" ]; then
     printf '%s\n' "${display:-${model_id:-$MARK}}"
     return 0
   fi
