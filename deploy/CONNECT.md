@@ -63,7 +63,8 @@ Then in `~/.claude/settings.json`:
 {
   "statusLine": {
     "type": "command",
-    "command": "~/.claude/statusline-tuneloop.sh"
+    "command": "~/.claude/statusline-tuneloop.sh",
+    "refreshInterval": 2
   }
 }
 ```
