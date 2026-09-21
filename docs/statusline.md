@@ -74,7 +74,7 @@ R9 lands.
 |---|---|
 | **Source of truth** | The pin, via a new authenticated `GET /v1/route`. Not the transcript (§3.2), not a response header (§3.7). |
 | **What is shown** | Model, task type, tier. No dollar figures, in v1 or later, until R5's EV replay has run (§3.9). |
-| **Scope** | Main-thread lineage only — `agent_id` is `None` on every harness. Subagents are a later parameter, not a v1 line (§3.10). |
+| **Scope** | Main-thread lineage by default (`agent_id` unset or blank), with an optional `agent_id` now wired for subagents — see the update at the end of §3.10. |
 | **Tier** | Derived at read time from `routing.tier_of`, never stored — preserving `pin.rs`'s reason for leaving it out (§3.3). |
 | **Auth** | `ANTHROPIC_CUSTOM_HEADERS`, replayed verbatim into `curl`. No new environment variable, and no key ever extracted into one (§3.6). |
 | **Failure mode** | Degrade to a shorter honest line. Never blank, never a stale model presented as current (§3.5). |
@@ -293,18 +293,29 @@ enumerate what everyone on the team is running", which is a different thing to
 have built. If per-key scoping ever arrives, this endpoint is where it would
 first matter.
 
-Subagent lines are punted for the same reason from the other side: `agent_id` is
-`None` on the main thread on every harness, so v1 needs no parameter at all.
-Adding an optional `agent_id` later is additive and needs no new capability.
+Subagent lines were punted for the same reason from the other side: `agent_id` is
+`None` on the main thread on every harness, so v1 needed no parameter at all.
+
+**Update, for the `subagentStatusLine` feature now underway (§8):** the optional `agent_id`
+predicted above is now `app.rs`'s `RouteQuery.agent_id`, folded to `None` when
+absent or blank — the same rule `Lineage::read` applies to the header it
+mirrors, so a caller that states nothing and a caller that states an empty
+string ask about the same lineage. The no-enumeration property above is
+unchanged: the caller still has to *name* both halves of a lineage it already
+knows about (`session_id` from `subagentStatusLine`'s payload, `agent_id` from
+the task row it is rendering), and `PinTable` still offers no `scan`. This was
+additive exactly as predicted — no new capability, no change to the main-thread
+callers already using the endpoint.
 
 ## 4. Approach
 
 ### 4.1 The endpoint
 
-`GET /v1/route?session_id=…`, registered in the route table at `app.rs:70-85`
-beside `/v1/models`. Path chosen over `/v1/route/status` because the query
-parameter already says what is being asked, and a bare noun leaves room for
-`/v1/route/…` later without a rename.
+`GET /v1/route?session_id=…&agent_id=…`, registered in the route table at
+`app.rs:70-85` beside `/v1/models`. Path chosen over `/v1/route/status` because
+the query parameter already says what is being asked, and a bare noun leaves
+room for `/v1/route/…` later without a rename. `agent_id` is optional; see the
+update in §3.10 for what it does and why it cost nothing to add.
 
 ```rust
 async fn route(
@@ -424,8 +435,10 @@ depends on tier-fallback and the two can be built in either order.
 | `crates/gateway/src/app.rs` | the `route` handler and its route-table entry (S1); the two headers inside `build_response` (S3) |
 | `crates/gateway/src/headers.rs` | nothing — `downstream_headers` is a filter over *upstream* headers; ours are added after it |
 | `deploy/statusline.sh` (new) | the script |
-| `deploy/CONNECT.md` | a statusline section under Claude Code — copy the script, name it in `settings.json`, no new environment variable to set (§3.6) |
+| `deploy/subagent-statusline.sh` (new) | the `subagentStatusLine` companion — one `/v1/route?agent_id=…` call per visible task per tick (§3.10's update) |
+| `deploy/CONNECT.md` | a statusline section under Claude Code — copy the script, name it in `settings.json`, no new environment variable to set (§3.6); a second section for the subagent script, including `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` |
 | `scripts/statusline-check.py` (new) | end-to-end, in the style of `routing-check.py` |
+| `scripts/subagent-statusline-check.py` (new) | the same round-trip, but for `agent_id`: a main thread and a subagent routed under one session, each read back only under its own lineage |
 
 No migration, no new crate, no change to `core`. `tier_of` and `rank`
 (`routing.rs:1183-1202`) are already `pub`.
@@ -454,6 +467,14 @@ No migration, no new crate, no change to `core`. `tier_of` and `rank`
   letting a pin expire past its five minutes. Confirm none of them blanks the
   line. Also the `CONNECT.md:25` two-header form, which must work unchanged —
   that is the case a key-parsing script would have got wrong.
+- **`agent_id`, end-to-end, `scripts/subagent-statusline-check.py`** — the
+  property a unit test with a fake `PinTable` cannot see: a main thread and a
+  subagent routed under the *same* `session_id` but different `agent_id` must
+  land on two different pins, not one overwriting the other. Routes both
+  through a real gateway to different tiers, asserts each `GET /v1/route`
+  reads back only its own, asserts an unrouted `agent_id` under an otherwise
+  pinned session is still a miss, then runs `deploy/subagent-statusline.sh`
+  for real and asserts the row it emits names the model that actually served.
 - **Build release first** — `cargo test` does not refresh the binaries the check
   scripts exec, and a stale one reads as a real regression.
 
@@ -465,7 +486,15 @@ No migration, no new crate, no change to `core`. `tier_of` and `rank`
   (§2). Fixing it means making the harness price a model it does not know, which
   is a conversation with Claude Code, not a change here. Worth filing separately;
   this document deliberately does not paper over it with a number of our own.
-- **Subagent lines.** §3.10. Additive later via an optional `agent_id`.
+- **Subagent lines.** §3.10. Done: `agent_id` is wired and tested on the
+  endpoint, `deploy/subagent-statusline.sh` calls it once per visible task per
+  tick and is installed via `CONNECT.md`, and
+  `scripts/subagent-statusline-check.py` proves the round trip — a main thread
+  and a subagent routed under the same session land on two different pins, and
+  each is readable only under its own `agent_id`. What is still open: no batch
+  form of `/v1/route` (one call per subagent per tick, accepted rather than
+  built — see the script's own header), and whether the agent panel's
+  `content` field renders ANSI, which is why the tier ships uncoloured.
 - **Codex and opencode.** Neither has a statusline. Both get S3's header, which
   is the whole of what they can use today.
 - **Serving the script from the gateway.** Teammates who have `CONNECT.md` have

@@ -89,6 +89,38 @@ prices a whole auto session against `tuneloop-auto`, which it has no rate for,
 so the number it computes is wrong; showing it would spread a figure we know to
 be false.
 
+### Seeing what subagents are running on
+
+The same blindness applies to every subagent Claude Code spawns: with
+`CLAUDE_CODE_SUBAGENT_MODEL=tuneloop-auto` set above, a subagent's row in the
+agent panel names `tuneloop-auto` too, unless the agent type pins its own
+model — in which case there is nothing to disambiguate and this never touches
+it. (If you want subagents to use auto-routing even when an agent type would
+otherwise pin its own model, set `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1`
+alongside it.)
+
+```bash
+cp deploy/subagent-statusline.sh ~/.claude/subagent-statusline-tuneloop.sh
+chmod +x ~/.claude/subagent-statusline-tuneloop.sh
+```
+
+```json
+{
+  "subagentStatusLine": {
+    "type": "command",
+    "command": "~/.claude/subagent-statusline-tuneloop.sh"
+  }
+}
+```
+
+Same reuse of `ANTHROPIC_BASE_URL` / `ANTHROPIC_CUSTOM_HEADERS`, same `jq` or
+`python3` requirement, same degradation ladder — see `subagent-statusline.sh`'s
+own header for what's different about this one: it overrides a subagent's
+whole row rather than printing one line, so there is no colour on the tier yet
+(untested whether the agent panel renders ANSI inside an overridden row), and
+each subagent needing a decision costs its own `/v1/route` call per refresh
+tick rather than sharing the main line's one.
+
 ### Subscription users
 
 If you have your own Claude subscription, the gateway forwards your
