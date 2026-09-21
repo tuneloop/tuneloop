@@ -9,8 +9,8 @@
  */
 import { useEffect, useState, type FormEvent } from 'react'
 import { ApiError, auth } from '@/lib/api'
+import { AuthShell } from '@/components/AuthShell'
 import { Button } from '@/components/ui/button'
-import { Card, CardBody, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Alert, Field } from '@/components/ui/misc'
 import { useSession } from '@/session'
@@ -57,56 +57,15 @@ export function Auth() {
   }
 
   return (
-    <div className="flex min-h-full items-center justify-center p-6">
-      <div className="w-full max-w-md">
-        <div className="mb-6 text-center">
-          <div className="text-lg font-semibold tracking-tight">tuneloop</div>
-          <div className="text-sm text-muted-fg">control plane</div>
-        </div>
-        <Card>
-          <CardHeader>
-            <CardTitle>{mode === 'signup' ? 'Create an organization' : 'Sign in'}</CardTitle>
-            <CardDescription>
-              {mode === 'signup'
-                ? 'Your account becomes its owner. Everyone else joins by invitation.'
-                : 'Use the address your organization invited.'}
-            </CardDescription>
-          </CardHeader>
-          <CardBody>
-            <form className="flex flex-col gap-4" onSubmit={submit}>
-              {error && <Alert>{error.message}</Alert>}
-              {mode === 'signup' && (
-                <Field label="Organization name" error={fieldError('orgName')}>
-                  <Input name="orgName" required placeholder="Acme Inc" autoComplete="organization" />
-                </Field>
-              )}
-              <Field label="Email" error={fieldError('email')}>
-                <Input name="email" type="email" required autoComplete="username" />
-              </Field>
-              <Field
-                label="Password"
-                error={fieldError('password')}
-                hint={mode === 'signup' ? 'At least 12 characters.' : undefined}
-              >
-                <Input
-                  name="password"
-                  type="password"
-                  required
-                  autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
-                />
-              </Field>
-              {mode === 'signup' && (
-                <Field label="Your name" error={fieldError('name')}>
-                  <Input name="name" autoComplete="name" />
-                </Field>
-              )}
-              <Button type="submit" disabled={busy}>
-                {busy ? 'Working…' : mode === 'signup' ? 'Create organization' : 'Sign in'}
-              </Button>
-            </form>
-          </CardBody>
-        </Card>
-        <div className="mt-4 text-center text-sm text-muted-fg">
+    <AuthShell
+      title={mode === 'signup' ? 'Create an organization' : 'Sign in'}
+      description={
+        mode === 'signup'
+          ? 'Your account becomes its owner. Everyone else joins by invitation.'
+          : 'Use the address your organization invited.'
+      }
+      footer={
+        <>
           {mode === 'signup' ? 'Already have an account? ' : 'Setting up a new organization? '}
           <button
             className="font-medium text-primary hover:underline"
@@ -117,8 +76,40 @@ export function Auth() {
           >
             {mode === 'signup' ? 'Sign in' : 'Create one'}
           </button>
-        </div>
-      </div>
-    </div>
+        </>
+      }
+    >
+      <form className="flex flex-col gap-4" onSubmit={submit}>
+        {error && <Alert>{error.message}</Alert>}
+        {mode === 'signup' && (
+          <Field label="Organization name" error={fieldError('orgName')}>
+            <Input name="orgName" required placeholder="Acme Inc" autoComplete="organization" />
+          </Field>
+        )}
+        <Field label="Email" error={fieldError('email')}>
+          <Input name="email" type="email" required autoComplete="username" />
+        </Field>
+        <Field
+          label="Password"
+          error={fieldError('password')}
+          hint={mode === 'signup' ? 'At least 12 characters.' : undefined}
+        >
+          <Input
+            name="password"
+            type="password"
+            required
+            autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+          />
+        </Field>
+        {mode === 'signup' && (
+          <Field label="Your name" error={fieldError('name')}>
+            <Input name="name" autoComplete="name" />
+          </Field>
+        )}
+        <Button type="submit" disabled={busy}>
+          {busy ? 'Working…' : mode === 'signup' ? 'Create organization' : 'Sign in'}
+        </Button>
+      </form>
+    </AuthShell>
   )
 }

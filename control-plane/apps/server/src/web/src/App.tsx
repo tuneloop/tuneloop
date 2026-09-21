@@ -6,6 +6,9 @@
  * else is behind a signed-in viewer, and the nav shows what the viewer's role
  * can reach. The server refuses the rest regardless; nothing here is a
  * security boundary.
+ *
+ * The chrome -- masthead, tab nav, footer -- mirrors tuneloop-enterprise so the
+ * two apps read as one product.
  */
 import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
@@ -17,7 +20,6 @@ import { Routing } from '@/pages/Routing'
 import { Settings } from '@/pages/Settings'
 import { Usage } from '@/pages/Usage'
 import { ConfigProvider } from '@/config-state'
-import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/misc'
 import { navigate, usePath } from '@/router'
 import { useSession } from '@/session'
@@ -36,6 +38,32 @@ const TABS = [
 /** The configuration pages share one loader; the rest do not need it. */
 const CONFIG_PATHS = new Set(['/', '/routing', '/publish'])
 
+/** The masthead, tab nav and main column share one measure. */
+const MEASURE = 'mx-auto w-full max-w-[1180px] px-7'
+
+/** Enterprise's loop mark. Emerald on paper in the masthead. */
+function Logo() {
+  return (
+    <svg className="block flex-none" width="26" height="26" viewBox="0 0 32 32" aria-hidden="true">
+      <path
+        d="M 23.5 11 A 8.5 8.5 0 1 0 24.5 16"
+        fill="none"
+        stroke="#0f7a55"
+        strokeWidth="3.2"
+        strokeLinecap="round"
+      />
+      <path
+        d="M 24.5 8.5 L 24.5 12.5 L 20.5 12.5"
+        fill="none"
+        stroke="#0f7a55"
+        strokeWidth="3.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
 export function App() {
   const path = usePath()
   const { me, loading, signOut } = useSession()
@@ -47,27 +75,39 @@ export function App() {
   if (!me) return <Auth />
 
   return (
-    <div className="min-h-full">
+    <div className="flex min-h-full flex-col">
       <header className="border-b border-border bg-surface">
-        <div className="mx-auto flex max-w-4xl items-center gap-4 px-6 py-3">
-          <div className="flex min-w-0 flex-col">
-            <span className="truncate text-sm font-semibold tracking-tight">{me.org?.name ?? 'tuneloop'}</span>
-            <span className="truncate text-xs text-muted-fg">{me.user.email}</span>
+        <div className={cn(MEASURE, 'flex items-center gap-3 py-[19px]')}>
+          <Logo />
+          <span className="font-serif text-[23px] font-semibold tracking-[-0.01em]">tuneloop</span>
+          <span className="border-l border-border py-[3px] pl-[13px] text-[14px] text-muted-fg">
+            Route every request to the right model
+          </span>
+          <div className="ml-auto flex min-w-0 flex-col items-end gap-0.5 text-[12px] text-muted-fg">
+            <div className="flex items-center gap-1.5">
+              <span className="truncate">{me.org?.name ?? 'tuneloop'}</span>
+              <Badge tone="primary">{me.user.role}</Badge>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="truncate">{me.user.email}</span>
+              <button
+                onClick={() => void signOut()}
+                className="text-muted-fg underline transition-colors hover:text-primary"
+              >
+                Sign out
+              </button>
+            </div>
           </div>
-          <Badge tone="primary" className="ml-auto">
-            {me.user.role}
-          </Badge>
-          <Button variant="ghost" size="sm" onClick={() => void signOut()}>
-            Sign out
-          </Button>
         </div>
-        <nav className="mx-auto flex max-w-4xl gap-1 px-6">
+      </header>
+      <nav className="border-b border-border bg-surface">
+        <div className={cn(MEASURE, 'flex gap-0.5')}>
           {TABS.map((tab) => (
             <button
               key={tab.path}
               onClick={() => navigate(tab.path)}
               className={cn(
-                '-mb-px border-b-2 px-3 py-2 text-sm font-medium transition-colors',
+                '-mb-px border-b-2 px-[18px] py-3.5 font-serif text-[15px] transition-colors',
                 path === tab.path
                   ? 'border-primary text-fg'
                   : 'border-transparent text-muted-fg hover:text-fg',
@@ -76,9 +116,9 @@ export function App() {
               {tab.label}
             </button>
           ))}
-        </nav>
-      </header>
-      <main className="mx-auto max-w-4xl px-6 py-8">
+        </div>
+      </nav>
+      <main className={cn(MEASURE, 'flex-1 py-7')}>
         {CONFIG_PATHS.has(path) ? (
           <ConfigProvider>
             {path === '/routing' ? <Routing /> : path === '/publish' ? <Publish /> : <Providers />}
@@ -93,6 +133,25 @@ export function App() {
           <Members />
         )}
       </main>
+      <footer className="mt-9 flex flex-wrap items-center justify-center gap-2.5 border-t border-border px-7 pb-9 pt-7 text-[13px] text-muted-fg">
+        <span>
+          Built by the team at{' '}
+          <a href="https://tuneloop.io" target="_blank" rel="noopener" className="text-primary hover:underline">
+            Tuneloop
+          </a>
+        </span>
+        <span className="text-border">·</span>
+        <a href="/docs/control-plane.md" className="text-primary hover:underline">
+          Control plane docs
+        </a>
+        <span className="text-border">·</span>
+        <a
+          href="mailto:founders@tuneloop.io?subject=control%20plane%20feedback"
+          className="text-primary hover:underline"
+        >
+          Send feedback
+        </a>
+      </footer>
     </div>
   )
 }

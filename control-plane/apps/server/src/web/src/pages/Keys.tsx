@@ -20,6 +20,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { keys as keysApi, type GatewayKey, type MintedKey } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import { Panel } from '@/components/ui/panel'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
@@ -124,11 +125,11 @@ export function Keys() {
             </form>
 
             {minted && (
-              <div className="mt-4 rounded-md border border-border bg-muted px-3 py-3">
-                <div className="text-sm font-medium">Gateway key for {minted.name}</div>
-                <div className="mt-1 text-xs text-muted-fg">
-                  Shown once. Copy it now — it is not stored and cannot be shown again.
-                </div>
+              <Panel
+                className="mt-4"
+                title={`Gateway key for ${minted.name}`}
+                caption="Shown once. Copy it now — it is not stored and cannot be shown again."
+              >
                 <div className="mt-2 flex gap-2">
                   <Input
                     readOnly
@@ -153,7 +154,7 @@ export function Keys() {
                   <code className="font-mono">Authorization: Bearer</code> when a client will only send
                   those.
                 </div>
-              </div>
+              </Panel>
             )}
           </CardBody>
         </Card>

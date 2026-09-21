@@ -8,6 +8,7 @@
 import { useState, type FormEvent } from 'react'
 import { config, type CredentialBody, type CredentialKind, type ModelRow, type ProviderRow } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import { Chip } from '@/components/ui/chip'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
@@ -211,7 +212,7 @@ function CredentialPanel({ provider, canEdit }: { provider: ProviderRow; canEdit
   }
 
   return (
-    <div className="rounded-md border border-border px-3 py-2">
+    <div className="rounded-control border border-border px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium">Credential</span>
         {provider.credentialSet ? (
@@ -343,7 +344,7 @@ function ModelSummary({
   ].filter(Boolean) as string[]
 
   return (
-    <div className="flex flex-wrap items-center gap-2 rounded-md border border-border px-3 py-2">
+    <div className="flex flex-wrap items-center gap-2 rounded-control border border-border px-3 py-2">
       <span className="font-mono text-sm">{model.modelId}</span>
       {model.upstreamId && (
         <span className="truncate font-mono text-xs text-muted-fg">→ {model.upstreamId}</span>
@@ -556,20 +557,17 @@ function ModelForm({
             {vocabulary.reasoning_effort.map((rung) => {
               const selected = model.reasoningEffortLevels?.includes(rung) ?? false
               return (
-                <button
+                <Chip
                   key={rung}
-                  type="button"
+                  selected={selected}
                   onClick={() => {
                     const current = model.reasoningEffortLevels ?? []
                     const next = selected ? current.filter((r) => r !== rung) : [...current, rung]
                     set('reasoningEffortLevels', next.length > 0 ? next : null)
                   }}
-                  className={`rounded-full border px-2.5 py-1 text-xs ${
-                    selected ? 'border-primary bg-primary/10 text-primary' : 'border-border text-muted-fg'
-                  }`}
                 >
                   {rung}
-                </button>
+                </Chip>
               )
             })}
           </div>

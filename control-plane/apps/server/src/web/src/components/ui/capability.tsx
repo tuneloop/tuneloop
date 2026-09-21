@@ -14,7 +14,7 @@
  * text says what it means rather than leaving it to be inferred from an empty
  * box.
  */
-import { cn } from '@/lib/utils'
+import { Seg } from '@/components/ui/seg'
 import type { Capability } from '@/lib/api'
 
 const CHOICES: Array<{ value: Capability; label: string; hint: string }> = [
@@ -35,24 +35,8 @@ export function CapabilityField({
   const active = CHOICES.find((c) => c.value === value) ?? CHOICES[0]!
   return (
     <div className="flex flex-col gap-1.5">
-      <span className="text-sm font-medium">{label}</span>
-      <div className="inline-flex rounded-md border border-border p-0.5">
-        {CHOICES.map((choice) => (
-          <button
-            key={String(choice.value)}
-            type="button"
-            onClick={() => onChange(choice.value)}
-            className={cn(
-              'flex-1 rounded px-2 py-1 text-xs font-medium transition-colors',
-              choice.value === value
-                ? 'bg-primary text-primary-fg'
-                : 'text-muted-fg hover:text-fg',
-            )}
-          >
-            {choice.label}
-          </button>
-        ))}
-      </div>
+      <span className="text-[12px] font-semibold text-muted-fg">{label}</span>
+      <Seg options={CHOICES} value={value} onChange={onChange} tone="primary" className="self-start" />
       <p className="text-xs text-muted-fg">{active.hint}</p>
     </div>
   )

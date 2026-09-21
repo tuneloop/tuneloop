@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Alert, Badge } from '@/components/ui/misc'
+import { Panel } from '@/components/ui/panel'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
 
@@ -93,9 +94,9 @@ export function Publish() {
           </CardHeader>
           <CardBody className="flex flex-col gap-3">
             {errors.map((error, i) => (
-              <div key={i} className="rounded-md border border-danger/30 bg-danger/5 px-3 py-2">
+              <Panel key={i} tone="danger">
                 <div className="flex items-center gap-2">
-                  <Badge tone="warn">{error.kind}</Badge>
+                  <Badge tone="danger">{error.kind}</Badge>
                   {Object.entries(error)
                     .filter(([k]) => k !== 'kind' && k !== 'message')
                     .map(([k, v]) => (
@@ -105,7 +106,7 @@ export function Publish() {
                     ))}
                 </div>
                 <p className="mt-1 text-sm">{error.message}</p>
-              </div>
+              </Panel>
             ))}
           </CardBody>
         </Card>
@@ -181,7 +182,7 @@ export function Publish() {
           <CardDescription>What the gateway will parse. This is the whole snapshot.</CardDescription>
         </CardHeader>
         <CardBody>
-          <pre className="max-h-96 overflow-auto rounded-md bg-muted p-3 text-xs">
+          <pre className="max-h-96 overflow-auto rounded-control bg-muted p-3 text-xs">
             {JSON.stringify(draft.compiled, null, 2)}
           </pre>
         </CardBody>

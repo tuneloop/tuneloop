@@ -11,6 +11,7 @@
 import { useState, type FormEvent } from 'react'
 import { config, type RuleRow, type TierRow } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import { Chip } from '@/components/ui/chip'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
@@ -267,7 +268,7 @@ function TierEditor({
   const dirty = name !== tier.tierId || models !== tier.options.map((o) => o.model).join(', ')
 
   return (
-    <div className="flex flex-wrap items-end gap-3 rounded-md border border-border px-3 py-3">
+    <div className="flex flex-wrap items-end gap-3 rounded-control border border-border px-3 py-3">
       <Badge>#{index + 1}</Badge>
       <div className="w-32">
         <Field label="Id">
@@ -310,7 +311,7 @@ function NewTier({ busy, onCreate }: { busy: boolean; onCreate: (body: unknown) 
   const [name, setName] = useState('')
   const [models, setModels] = useState('')
   return (
-    <div className="flex flex-wrap items-end gap-3 rounded-md border border-dashed border-border px-3 py-3">
+    <div className="flex flex-wrap items-end gap-3 rounded-control border border-dashed border-border px-3 py-3">
       <div className="w-32">
         <Field label="New tier id">
           <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="t4" />
@@ -372,17 +373,14 @@ function MatchPicker({
         {optionsFor(names).map((name) => {
           const on = selected.includes(name)
           return (
-            <button
+            <Chip
               key={name}
-              type="button"
+              selected={on}
               disabled={disabled}
               onClick={() => onChange(on ? selected.filter((s) => s !== name) : [...selected, name])}
-              className={`rounded-full border px-2 py-0.5 text-xs ${
-                on ? 'border-primary bg-primary/10 text-primary' : 'border-border text-muted-fg'
-              }`}
             >
               {name}
-            </button>
+            </Chip>
           )
         })}
       </div>
@@ -475,7 +473,7 @@ function RuleEditor({
     matchComplexity: rule.matchComplexity,
   })
   return (
-    <div className="rounded-md border border-border px-3 py-3">
+    <div className="rounded-control border border-border px-3 py-3">
       <RuleFields
         tiers={tiers}
         vocabulary={vocabulary}
@@ -518,7 +516,7 @@ function NewRule({
   const empty =
     value.matchTaskType.length + value.matchHarnessPrompt.length + value.matchComplexity.length === 0
   return (
-    <div className="rounded-md border border-dashed border-border px-3 py-3">
+    <div className="rounded-control border border-dashed border-border px-3 py-3">
       <RuleFields tiers={tiers} vocabulary={vocabulary} value={value} onChange={setValue} disabled={false} />
       <div className="mt-3">
         <Button
