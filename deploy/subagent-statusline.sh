@@ -161,6 +161,24 @@ json_line() {
   esac
 }
 
+# Strip a trailing `[1m]` (any casing) -- copied from `statusline.sh`'s helper
+# of the same name (see its comment for the "why": both spellings of the auto
+# model reach a task's `model` field, and only the bare one matched here).
+strip_1m_suffix() {
+  local model="$1" tail lower
+  if [ "${#model}" -lt 4 ]; then
+    printf '%s' "$model"
+    return 0
+  fi
+  tail="${model: -4}"
+  lower=$(printf '%s' "$tail" | tr '[:upper:]' '[:lower:]')
+  if [ "$lower" = "[1m]" ]; then
+    printf '%s' "${model%????}"
+  else
+    printf '%s' "$model"
+  fi
+}
+
 # The same charset check `statusline.sh` applies to a session id, reused for a
 # task id too: both become part of a cache filename, and both arrive as a
 # query parameter.
@@ -361,7 +379,7 @@ EOF
     if ! is_safe_id "$id"; then
       continue
     fi
-    if [ "$model" != "$AUTO_MODEL_ID" ]; then
+    if [ "$(strip_1m_suffix "$model")" != "$AUTO_MODEL_ID" ]; then
       continue
     fi
 
