@@ -361,9 +361,20 @@ async fn models(key: ApiKey) -> Response {
 #[derive(serde::Deserialize)]
 struct RouteQuery {
     session_id: String,
+    /// The subagent half of the lineage. Absent (or blank — see `route`)
+    /// means the main thread, which is what every caller asked about before
+    /// this field existed.
+    agent_id: Option<String>,
 }
 
-/// `GET /v1/route?session_id=…` — what this lineage is running on.
+/// `GET /v1/route?session_id=…&agent_id=…` — what this lineage is running on.
+///
+/// `agent_id` names a subagent's own pin, the same second half of the key
+/// `Lineage` reads off `x-claude-code-agent-id` on the proxy path. Omitted or
+/// blank, it names the main thread — additive over the v1 that only asked
+/// about that thread, per §3.10: the caller still has to *state* which
+/// subagent it means, never enumerate them, so this stays "check a lineage
+/// you're in" rather than "list what's running."
 ///
 /// A read path over state that already exists, not a new fact: the pin is
 /// written by the capture task after a dispatch that succeeded, and this is the
@@ -394,12 +405,13 @@ async fn route(
         return bad_request("`session_id` must name a session");
     }
 
-    // Main thread only, which is what `agent_id: None` says. Every harness
-    // leaves it unset on the developer's own thread, so v1 needs no parameter;
-    // an optional `agent_id` later is additive and needs no new capability.
+    // Blank folds to absent, the same rule `Lineage::read` applies to the
+    // header this mirrors: a caller that sends `agent_id=` is asking about
+    // the main thread, not about some lineage keyed on the empty string.
+    let agent_id = params.agent_id.filter(|value| !value.is_empty());
     let lineage = tuneloop_core::lineage::Lineage {
         session_id: Some(params.session_id),
-        agent_id: None,
+        agent_id,
     };
     let pin_key = PinKey::new(&key.org_id, &lineage);
 
@@ -4573,6 +4585,91 @@ providers:
         assert_eq!(body["tier"]["id"], "t1");
         assert_eq!(body["tier"]["rank"], 0);
         assert_eq!(body["tier"]["of"], 2);
+    }
+
+    /// §3.10: a subagent's pin lives at a different key than its parent's
+    /// (`agent_id` is the second half of the lineage), so asking about one
+    /// must not answer with the other's decision. Omitting `agent_id`
+    /// entirely is unchanged from before this parameter existed — it still
+    /// names the main thread, which is what every caller asked about until
+    /// now.
+    #[tokio::test]
+    async fn a_subagent_is_asked_about_by_naming_its_own_lineage() {
+        let pins = tuneloop_core::pin::LocalPins::new();
+
+        let main_flight = InFlight::begin(
+            TENANT,
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &session_header("sess-d"),
+        );
+        pins.write(
+            &PinKey::new(TENANT, &main_flight.lineage),
+            &tuneloop_core::pin::Pin {
+                model: "claude-opus-5".to_string(),
+                task_type: Some("coding:plan".to_string()),
+                complexity: Some("substantial".to_string()),
+                context_tokens: None,
+            },
+            5 * 60 * 1000,
+            main_flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+
+        let mut sub_headers = session_header("sess-d");
+        sub_headers.insert(
+            "x-claude-code-agent-id",
+            "a9d3eebc5c38dfd9f".parse().unwrap(),
+        );
+        let sub_flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &sub_headers);
+        pins.write(
+            &PinKey::new(TENANT, &sub_flight.lineage),
+            &tuneloop_core::pin::Pin {
+                model: "claude-haiku-4-5".to_string(),
+                task_type: Some("coding:explore".to_string()),
+                complexity: Some("trivial".to_string()),
+                context_tokens: None,
+            },
+            5 * 60 * 1000,
+            sub_flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+
+        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+
+        let (_, main) = get_route(app.clone(), "session_id=sess-d").await;
+        assert_eq!(
+            main["model"], "claude-opus-5",
+            "no `agent_id` must still mean the main thread: {main}"
+        );
+
+        let (_, sub) = get_route(app.clone(), "session_id=sess-d&agent_id=a9d3eebc5c38dfd9f").await;
+        assert_eq!(sub["model"], "claude-haiku-4-5", "{sub}");
+        assert_eq!(sub["task_type"], "coding:explore", "{sub}");
+
+        // The subagent's own id, asked about under a session it never ran in,
+        // is a miss — the key is `(session, agent)`, not `agent` alone.
+        let (_, wrong_session) =
+            get_route(app, "session_id=sess-unrelated&agent_id=a9d3eebc5c38dfd9f").await;
+        assert_eq!(wrong_session["state"], "no_decision", "{wrong_session}");
+    }
+
+    /// An empty `agent_id=` is folded to the main thread, the same way
+    /// [`Lineage::read`](tuneloop_core::lineage::Lineage::read) treats an
+    /// empty header as absent (lineage.rs) — a blank value and a missing one
+    /// must name the same lineage, not two different ones.
+    #[tokio::test]
+    async fn a_blank_agent_id_reads_as_the_main_thread() {
+        let (pins, _) = held_on_haiku().await;
+        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+
+        let (status, body) = get_route(app, "session_id=sess-a&agent_id=").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["state"], "pinned");
+        assert_eq!(body["model"], "claude-haiku-4-5");
     }
 
     /// `task_type` is the half that never crosses the wire (§3.2), so the
