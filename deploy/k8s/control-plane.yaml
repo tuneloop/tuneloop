@@ -162,12 +162,18 @@ spec:
 # ALB costs about $16/month and nothing else.
 #
 # **The ACM certificate must cover `control-int.tuneloop.io`.** The ARN below
-# is the gateway's; if that certificate is issued for `gateway-int.tuneloop.io`
-# alone, this host will not serve TLS. Either reissue it with both names as
-# SANs, or add a second ARN -- the annotation takes a comma-separated list.
-# This is the one step in this file that cannot be checked from the repository,
-# and getting it wrong looks like a certificate warning rather than a
-# misconfiguration.
+# is a certificate of its own, issued for that name alone -- deliberately not
+# the gateway's, which is single-SAN `gateway-int.tuneloop.io`. Requesting a
+# second certificate leaves a working one untouched; the alternative was
+# reissuing the gateway's with both names as SANs, which puts the data plane's
+# TLS in the path of a change the control plane needed.
+#
+# Two consequences worth knowing. The DNS-validation CNAME lives at GoDaddy,
+# not Route53 -- this account has no hosted zone for `tuneloop.io` -- and it
+# must **stay** there, because ACM re-validates through it at renewal; deleting
+# it after issuance turns into an expiry 13 months later. And this is the one
+# step in this file that cannot be checked from the repository: getting it
+# wrong looks like a certificate warning rather than a misconfiguration.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -177,7 +183,7 @@ metadata:
     alb.ingress.kubernetes.io/scheme: internet-facing
     alb.ingress.kubernetes.io/target-type: ip
     alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
-    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:762233744949:certificate/41b8a902-3b44-4682-8655-4a70684ee9f2
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:762233744949:certificate/bb06a3f8-46b6-4f5b-b221-74aa201e5998
     alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
     # No 600s idle timeout here, unlike the gateway's. That one exists because
     # a Bedrock stream goes silent while a model generates; nothing this

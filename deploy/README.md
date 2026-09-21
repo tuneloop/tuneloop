@@ -163,11 +163,18 @@ interpret.
 
 Two things in `control-plane.yaml` cannot be checked from this repository.
 
-- **The ACM certificate must cover `control-int.tuneloop.io`.** The ARN in the
-  Ingress is the gateway's. If that certificate names `gateway-int.tuneloop.io`
-  alone, this host will not serve TLS — which presents as a browser warning
-  rather than as a misconfiguration. Reissue with both names as SANs, or add a
-  second ARN (the annotation takes a comma-separated list).
+- **The ACM certificate must cover `control-int.tuneloop.io`.** Done, as its
+  own certificate (`bb06a3f8-…`) rather than by reissuing the gateway's, which
+  stays single-SAN — a second certificate leaves a working one untouched. If
+  this ever has to be redone, `aws acm wait certificate-validated` prints
+  nothing on success; the silence *is* the confirmation, and the certificate id
+  the Ingress wants is the UUID at the end of the ARN.
+- **DNS lives at GoDaddy, not Route53** — this account has no hosted zone for
+  `tuneloop.io`, so both the validation CNAME and the host record are manual
+  edits there, and GoDaddy appends the zone itself (enter `control-int`, not
+  the FQDN, and no trailing dot on the value). Leave the validation CNAME in
+  place: ACM re-validates through it at renewal, so deleting it after issuance
+  presents as an expiry 13 months later.
 - **The Ingress creates its own ALB**, so `control-int.tuneloop.io` needs a
   record pointing at it once it exists. Sharing the gateway's would mean adding
   `alb.ingress.kubernetes.io/group.name` to *both* Ingresses, and adding that
