@@ -60,6 +60,22 @@ export function canEditConfig(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'admin')
 }
 
+/**
+ * See which gateway keys exist -- their names, prefixes and expiry.
+ *
+ * Every role, and for the same reason as `canReadUsage`: the usage screen
+ * already reports spend per key, labelled with `api_keys.name`, to every
+ * member. Refusing the list here would hide nothing that is not already on
+ * another screen, and a boundary that does not hold is worse than no boundary
+ * -- it invites someone to put a secret behind it later.
+ *
+ * What the list carries is deliberately not a secret: a name, the first twelve
+ * characters of the key, and two timestamps. The material was never stored.
+ */
+export function canReadKeys(viewer: Viewer): boolean {
+  return atLeast(viewer.role, 'member')
+}
+
 /** Mint and revoke gateway API keys. A member cannot: a key is a credential
  * that spends money, and read access to configuration is not consent to that. */
 export function canManageKeys(viewer: Viewer): boolean {

@@ -108,6 +108,42 @@ export const members = {
   remove: (userId: string) => api.post<{ ok: true }>('/api/members/remove', { userId }),
 }
 
+// ---- gateway keys -------------------------------------------------------
+
+/** Revoked wins over expired: one of the two was somebody's decision. */
+export type KeyState = 'active' | 'expired' | 'revoked'
+
+/**
+ * **There is no `key` field, and that is the contract.** Only a sha256 was
+ * stored, so no route can return the material -- the one response that carries
+ * it is the 201 from `create`, below.
+ */
+export interface GatewayKey {
+  id: string
+  name: string
+  prefix: string
+  createdAt: string
+  /** Null means no expiry. */
+  expiresAt: string | null
+  revokedAt: string | null
+  state: KeyState
+}
+
+export interface MintedKey extends GatewayKey {
+  /** The raw key, exactly once. It is not recoverable afterwards. */
+  key: string
+}
+
+export const keys = {
+  list: () => api.get<{ keys: GatewayKey[]; reconcileSeconds: number }>('/api/keys'),
+  create: (name: string, expiresInDays: number | null) =>
+    api.post<MintedKey & { reconcileSeconds: number }>('/api/keys', { name, expiresInDays }),
+  revoke: (id: string) =>
+    api.post<{ ok: true; alreadyRevoked: boolean; reconcileSeconds: number }>(
+      `/api/keys/${encodeURIComponent(id)}/revoke`,
+    ),
+}
+
 export const invites = {
   preview: (token: string) =>
     api.get<{ email: string; role: OrgRole; orgName: string; expiresAt: string }>(

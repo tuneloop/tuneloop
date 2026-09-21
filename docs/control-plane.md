@@ -702,6 +702,49 @@ Both entrypoints were run from the built image against a real Postgres: the migr
 `control plane: up to date (6 applied)`, and the server answered `/api/health`, `/` and
 `/api/auth/bootstrap`.
 
+### C4 — Gateway keys — **done**
+
+Not in the plan above; `TBD.md` named it as the obvious next one. This section's own Context says
+onboarding "its providers, credentials, models, routing tiers and rules, **gateway keys**, and
+users — must be self-service through a web UI, not a redeploy", and keys were the last item on that
+list still needing `router keys create --org <id>` from a shell holding `DATABASE_URL`. `POST
+/api/keys`, `POST /api/keys/:id/revoke`, and a Keys tab.
+
+- **The key format became a two-language contract the moment there was a second minter**, and it
+  gets the treatment `sealed-vectors.json` established: `crates/core/data/key-vectors.json` is
+  generated from the TypeScript minter and read by one test on each side. The hazard is milder than
+  the GCM one — a drift answers 401 rather than failing silently — but its *cause* is not, because a
+  401 on a freshly minted key reads as the reconcile delay, as a revocation, or as a mistyped header
+  long before it reads as two minters disagreeing about trimming. The vector pins the constants as
+  well as four hashes, since a hash case alone cannot see `PREFIX_LEN` change: each side would
+  simply write a different vector.
+- **`prefix_of` counts code points on both sides now.** Rust's is `chars().take(12)` and the obvious
+  TypeScript is `slice(0, 12)`, which counts UTF-16 units. The two agree on every key either minter
+  produces and disagree on anything else, so the TypeScript spells it `Array.from(raw).slice(...)` —
+  making the implementations identical is cheaper than establishing that nothing will ever pass a
+  non-ASCII string in.
+- **Reading the key list is every role's, and minting is an admin's.** The usage screen already
+  reports spend per key, labelled from `api_keys.name`, to a member — so an admin-gated list would
+  hide nothing that is not already on another screen while implying a boundary that does not hold.
+  What a member still cannot do is create a credential that spends the organization's money.
+- **Revoke, with no delete anywhere on the surface.** `requests` carries `key_prefix` with no
+  foreign key here, deliberately, so that deleting a key never deletes the evidence of what it
+  spent — and a delete route would therefore turn a key's history into `(unknown key)` rows. The
+  three-way outcome (`revoked` / `already-revoked` / `missing`) is kept rather than collapsed to a
+  row count: a second click from a stale tab asked for a state the row is already in, and reporting
+  that as a missing key is how a working feature reads as broken.
+- **`expires_at` finally has a writer.** `019_api_keys_org.sql` added the column with a comment
+  saying "the control plane is what will set one"; the form offers never / 30 / 90 / 365 days, and
+  Postgres computes the timestamp from its own `now()` so an expiry cannot land before `created_at`
+  on a machine whose clock disagrees with the database's. The gateway still checks expiry in process
+  at request time, so it is exact rather than accurate to the refresh interval.
+
+Driven against a real gateway rather than only through `app.inject()`: a key minted in the UI was
+sent to a running `tuneloop-gateway` over the same database, which answered 503 *"this organization
+has no published configuration"* — the refusal of an organization it had resolved — where a key that
+was never minted answered 401. That is the whole contract in one pair of calls: the Rust verifier
+found what the TypeScript minter wrote.
+
 ## Gateway track
 
 ### R0 — Tenant plumbing with one hardcoded tenant *(reversible; no schema change, no behaviour change)* — **done**

@@ -21,6 +21,9 @@ foreign key fail with a missing relation.
 
 ## Running it
 
+The whole stack — Postgres, both migration runners, the gateway and this — is
+the root [`README.md`](../README.md). What follows is this package on its own.
+
 ```sh
 pnpm install
 
@@ -95,11 +98,8 @@ which is what makes it stateless — so it is this side's.
 ### The crypto vector
 
 `crates/core/data/sealed-vectors.json` is generated from `packages/config/src/sealed.ts`, the sealer
-this app runs. Regenerate it after changing that module:
-
-```sh
-pnpm emit-vectors      # then commit the result
-```
+this app runs. Regenerate it after changing that module — `pnpm emit-vectors` writes it and the key
+vector below in one command, because a second command is one nobody would know to run.
 
 Node returns the GCM tag from a separate call and RustCrypto expects it appended to the ciphertext;
 getting that wrong fails to open every credential in every organization at once, with an error that
@@ -123,6 +123,39 @@ The facts matter as much as the verdicts: a compiler that renames a field still 
 document — `ModelSpec` flattens an open capability map and serde cannot combine `flatten` with
 `deny_unknown_fields`, so a stray key is absorbed rather than refused — and the model quietly loses
 whatever that field said.
+
+## Gateway keys are minted here
+
+The Keys screen mints the credential a client sends to the *gateway*. It is the one item on
+`docs/control-plane.md`'s onboarding list that used to need a shell — `router keys create --org <id>`
+with `DATABASE_URL` in the environment — and both still work, writing the same rows.
+
+The raw key exists once, in the 201 from `POST /api/keys`. Only its sha256 is stored, so there is no
+route that reads one back and no way to add one: a key that was not copied is revoked and re-minted,
+which costs nothing. Revoking rather than deleting is deliberate — `requests.key_prefix` has no
+foreign key here, so a deleted row would leave whatever that key spent attributed to `(unknown key)`
+on the usage screen forever.
+
+Minting and revoking are an admin's; **reading the list is every role's**, because the usage screen
+already reports spend per key, by name, to a member. Refusing the list would hide nothing and would
+put a boundary somewhere it does not hold.
+
+A new key and a revocation both reach the gateway on its 30-second reconcile pass, and both answers
+carry `reconcileSeconds` — so a caller driving the API is told what the screen says rather than
+discovering it as an intermittent 401.
+
+### The key format is written twice
+
+`crates/core/src/keys.rs` mints the same keys for the CLI, and the gateway verifies whichever side
+produced the one it is handed: it looks a sha256 up in a map and has no way to tell. So
+`crates/core/data/key-vectors.json` pins the format across the two, exactly as `sealed-vectors.json`
+pins the sealing, and `pnpm emit-vectors` regenerates both.
+
+`packages/store/src/keys.test.ts` fails if the checked-in copy has drifted from what this minter
+writes today; `crates/core/src/keys.rs` fails if Rust would not agree with what is checked in. A
+drift here is louder than a sealing drift — the gateway answers 401 — but its *cause* is not: a 401
+on a key minted a minute ago reads as the reconcile delay, as a revocation, or as a mistyped header
+long before it reads as two minters disagreeing about trimming.
 
 ## Tests
 

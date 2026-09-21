@@ -207,9 +207,7 @@ not, and should not. Not built.
 ### Ordering is stored but cannot be changed after creation
 `position` columns exist on providers, models, tiers, tier options and rules, and the compiler sorts
 by them — which matters, because **the tier order is the rank** escalation compares and the option
-order is the fallback sequence. Nothing sets a position after the row is created: new rows go at the
-end, and the UI has no drag handle. Reordering a ladder today means deleting and re-adding, which
-for a tier means moving its rules twice.
+order is the fallback sequence.
 
 ### `system_routing_template` has no way to be edited
 It is seeded by `005_routing.sql` and read by `enableRouting`. There is no platform-admin surface,
@@ -217,17 +215,29 @@ no API, and no migration path for changing it — a platform edit is a hand-writ
 `version` is a column nothing bumps. An organization still on `'template'` is therefore trackable in
 principle and tracks nothing in practice.
 
-### Gateway keys cannot be minted from the UI
-`docs/control-plane.md`'s own Context says onboarding "its providers, credentials, models, routing
-tiers and rules, **gateway keys**, and users -- must be self-service through a web UI, not a
-redeploy". Every other item on that list is done. Keys are not: `canManageKeys` sits in `policy.ts`
-with no caller, and the only way to mint one is `router keys create --org <id>` from a shell with
-`DATABASE_URL`.
+### ~~Gateway keys cannot be minted from the UI~~
+*Closed in C4.* `POST /api/keys`, `POST /api/keys/:id/revoke` and a Keys tab. `canManageKeys` has a
+caller; minting and revoking are an admin's and reading the list is every role's, because the usage
+screen already names these keys to a member and a boundary that does not hold is worse than none.
+`router keys create` still works and writes the same rows.
 
-C3 made the gap more visible rather than closing it. The usage screen reports spend by key and reads
-`api_keys.name` for the label, so an organization can now see exactly which key is spending its
-money and still cannot create, name, rotate or revoke one without an operator. No milestone in the
-plan covers it; it is the obvious next one.
+What the entry asked for and C4 did not do is **rename**. A key's name is the only human label on
+what it spent, and fixing a typo still means revoking and re-minting -- which is not the same key,
+so the usage rows split across two names. One `UPDATE`, deliberately not built: it was not needed to
+make onboarding self-service, and every route added here is another one the isolation suite has to
+probe.
+
+Two smaller things the screen does not do. It shows no per-key usage -- that is the Usage screen's
+job, and computing it here would mean joining `requests` on a prefix that **is not unique across
+organizations**, which is the exact join C3 recorded a sabotage passing through. And the expiry
+offered is a fixed menu (never / 30 / 90 / 365 days) rather than a date, because a date picker is a
+time-zone question and nobody has asked for one.
+
+A new gap this opened, and it is a real one: **anyone who can mint can spend money, and nothing
+rate-limits or caps that.** An admin was always able to do this through the CLI, so C4 did not
+create the capability -- it removed the step where somebody needed a database URL to exercise it.
+There is no per-key budget, no limit on how many keys an organization may hold, and no notification
+when one is minted.
 
 ### A usage query scans the window, and the rows are wide
 Every figure is aggregated at read time from `requests`, which is what "fact tables only" asks for

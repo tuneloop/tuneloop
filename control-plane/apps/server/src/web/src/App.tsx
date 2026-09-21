@@ -9,6 +9,7 @@
  */
 import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
+import { Keys } from '@/pages/Keys'
 import { Members } from '@/pages/Members'
 import { Providers } from '@/pages/Providers'
 import { Publish } from '@/pages/Publish'
@@ -27,6 +28,7 @@ const TABS = [
   { path: '/routing', label: 'Routing' },
   { path: '/publish', label: 'Publish' },
   { path: '/usage', label: 'Usage' },
+  { path: '/keys', label: 'Keys' },
   { path: '/members', label: 'Members' },
   { path: '/settings', label: 'Settings' },
 ]
@@ -83,6 +85,8 @@ export function App() {
           </ConfigProvider>
         ) : path === '/usage' ? (
           <Usage />
+        ) : path === '/keys' ? (
+          <Keys />
         ) : path === '/settings' ? (
           <Settings />
         ) : (
