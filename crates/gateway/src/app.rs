@@ -112,11 +112,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         .route("/v1/route", get(route))
-        // The control plane's two calls. Not part of the data plane: they carry
-        // no organization, touch no store, and answer from the document in
-        // front of them.
+        // The control plane's three calls. Not part of the data plane: they
+        // carry no organization, touch no store, and answer from the document
+        // in front of them.
         .route("/internal/config/validate", post(validate_config))
         .route("/internal/config/vocabulary", get(config_vocabulary))
+        .route("/internal/config/parse", post(parse_config_source))
         .fallback(catch_all)
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
         // that routinely, so this would fail on roughly request one.
@@ -166,6 +167,56 @@ async fn validate_config(
         None => return bad_request("the request body needs a `compiled` field"),
     };
     axum::Json(tuneloop_core::validate::validate(candidate)).into_response()
+}
+
+/// YAML source to the document the other two endpoints speak.
+///
+/// **The control plane does not parse YAML**, and this is why it does not have
+/// to. A configuration file has to mean the same thing whether it is published
+/// with `router publish --config` or pasted into a browser, and two parsers in
+/// two languages agreeing about duplicate keys, about `no` as a boolean, and
+/// about what counts as a number is a property to be tested rather than
+/// assumed. `parse_source` is the one parser; this is the door to it.
+///
+/// It hands back the document *as written*, not a parsed `Config`. Parsing
+/// into `Config` here would throw away what the caller most needs -- a
+/// misspelled capability is absorbed by `ModelSpec`'s flattened map rather
+/// than refused, and the five `*_env` fields a pre-R5 file still carries would
+/// fail the whole document on the first of them rather than being reported as
+/// the credentials they are. Both are the caller's to answer, and it can only
+/// answer them if it gets the keys.
+///
+/// A refusal is a 400 carrying the line and column, because the thing on the
+/// other end is a textarea with a caret to put somewhere.
+async fn parse_config_source(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let request: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return bad_request(&format!("the request body is not JSON: {error}")),
+    };
+    // `{ "source": "<yaml>" }`, for the same reason `validate` takes
+    // `{ "compiled": .. }`: the body can grow a sibling without its shape
+    // changing meaning.
+    let Some(source) = request.get("source").and_then(|v| v.as_str()) else {
+        return bad_request("the request body needs a `source` field holding the document");
+    };
+    match tuneloop_core::validate::parse_source(source) {
+        Ok(document) => axum::Json(serde_json::json!({ "document": document })).into_response(),
+        // Not `bad_request`: that shape is the upstream-style `{error: {...}}`
+        // a proxied client expects, and this caller is the control plane, which
+        // renders the location beside a line of somebody's YAML.
+        Err(error) => (
+            http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.message, "location": error.location })),
+        )
+            .into_response(),
+    }
 }
 
 /// Every closed set the editing UI has to offer exactly.
@@ -589,7 +640,8 @@ async fn bedrock_count_tokens(
 
     // Transform the body: strip model/stream, inject anthropic_version, wrap
     // in the CountTokens envelope.
-    let transformed = match bedrock_req::transform_count_tokens_request(&body) {
+    let betas = bedrock_betas(&inbound_headers, &resolved.upstream_model);
+    let transformed = match bedrock_req::transform_count_tokens_request(&body, &betas) {
         Ok(t) => {
             if !t.dropped.is_empty() {
                 tracing::debug!(
@@ -1563,6 +1615,23 @@ impl Models for RegistryModels<'_> {
     }
 }
 
+/// The betas this request may carry into a Bedrock body.
+///
+/// Reads every `anthropic-beta` header the client sent -- plural, because a
+/// client may split one list across several -- and asks `betas_for` which of
+/// them Bedrock takes on *this* model. The header itself is still forwarded,
+/// like every other header, and Bedrock still ignores it; the body is what
+/// decides.
+fn bedrock_betas(headers: &HeaderMap, upstream_model: &str) -> Vec<String> {
+    tuneloop_core::bedrock::betas_for(
+        headers
+            .get_all("anthropic-beta")
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+        upstream_model,
+    )
+}
+
 /// Whose quota a refusal of *this* model would be about.
 ///
 /// The decision-path half of the pair whose other half is
@@ -2089,7 +2158,10 @@ fn outbound_for(
                 // `UnknownOperationException` and no frames at all -- a stream
                 // that closes before it starts, from the client's side.
                 if bedrock {
-                    match bedrock_req::transform_request(&converted) {
+                    match bedrock_req::transform_request(
+                        &converted,
+                        &bedrock_betas(inbound.headers, &resolved.upstream_model),
+                    ) {
                         Ok(transformed) => (
                             bedrock_req::upstream_path(
                                 &resolved.upstream_model,
@@ -2121,7 +2193,10 @@ fn outbound_for(
             }
         }
     } else if bedrock {
-        match bedrock_req::transform_request(client_body) {
+        match bedrock_req::transform_request(
+            client_body,
+            &bedrock_betas(inbound.headers, &resolved.upstream_model),
+        ) {
             Ok(transformed) => {
                 if !transformed.dropped.is_empty() {
                     // The client asked for something it is not getting. Visible
@@ -4230,6 +4305,70 @@ providers:
         }
         let (status, _) = call_internal("/internal/config/vocabulary", None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_parser_refuses_a_caller_with_no_token() {
+        for bearer in [None, Some("not-the-token"), Some("")] {
+            let (status, _) = call_internal(
+                "/internal/config/parse",
+                bearer,
+                Some(serde_json::json!({ "source": "providers: []" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "bearer {bearer:?}");
+        }
+    }
+
+    /// The document comes back as written, which is the contract: the keys the
+    /// caller has to complain about are still there to complain about.
+    #[tokio::test]
+    async fn the_parser_hands_back_the_document_including_what_config_would_drop() {
+        let source = concat!(
+            "providers:\n",
+            "  - id: anthropic\n",
+            "    wire: anthropic_messages\n",
+            "    base_url: https://api.anthropic.com\n",
+            "    api_key_env: ANTHROPIC_API_KEY\n",
+            "    models:\n",
+            "      - claude-opus-5\n",
+            "      - id: claude-haiku-4-5\n",
+            "        supports_efort: false\n",
+        );
+        let (status, body) = call_internal(
+            "/internal/config/parse",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "source": source })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let provider = &body["document"]["providers"][0];
+        // `Provider` denies unknown fields, so parsing into `Config` would have
+        // refused the whole document here. The caller wants to turn this into
+        // "set a credential on `anthropic`" instead.
+        assert_eq!(
+            provider["api_key_env"],
+            serde_json::json!("ANTHROPIC_API_KEY")
+        );
+        // And `ModelSpec`'s flattened capability map would have *absorbed*
+        // this typo in silence. It survives, so a strict schema can refuse it.
+        assert_eq!(
+            provider["models"][1]["supports_efort"],
+            serde_json::json!(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_document_that_will_not_parse_says_where() {
+        let (status, body) = call_internal(
+            "/internal/config/parse",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "source": "providers:\n  - id: a\n   wire: b\n" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].is_string(), "{body}");
+        assert!(body["location"]["line"].is_number(), "{body}");
     }
 
     #[tokio::test]

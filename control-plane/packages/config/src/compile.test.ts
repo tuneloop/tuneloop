@@ -12,7 +12,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { compile } from './compile'
-import type { ConfigRows, ModelRow, ProviderRow } from './rows'
+import type { ConfigRows, ModelRow, ProviderRow, SealedCredential } from './rows'
 
 function model(overrides: Partial<ModelRow> = {}): ModelRow {
   return {
@@ -40,6 +40,9 @@ function provider(overrides: Partial<ProviderRow> = {}): ProviderRow {
     baseUrl: 'https://api.anthropic.com',
     region: null,
     credential: null,
+    credentialKeyVersion: null,
+    credentialSetAt: null,
+    credentialSetBy: null,
     allowClientCredential: false,
     stripPathPrefix: null,
     optional: false,
@@ -160,7 +163,10 @@ describe('providers', () => {
   })
 
   it('carries the flags that are set, and the sealed credential verbatim', () => {
-    const credential = { kind: 'api_key', key: { nonce: 'aa', ciphertext: 'bb', key_version: 1 } }
+    const credential = {
+      kind: 'api_key',
+      key: { nonce: 'aa', ciphertext: 'bb', key_version: 1 },
+    } satisfies SealedCredential
     const compiled = compile(
       rows({
         providers: [

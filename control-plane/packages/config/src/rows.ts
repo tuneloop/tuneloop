@@ -12,12 +12,13 @@
  * and the whole job of `compile.ts` is the translation between the two.
  */
 
+import type { SealedCredential } from './sealed'
+
 export type Wire = 'anthropic_messages' | 'openai_responses' | 'openai_chat_completions'
 export type Transport = 'http' | 'bedrock'
 export type Billing = 'metered' | 'subscription'
 
-/** A `SealedCredential`, opaque here. Nothing in this package looks inside. */
-export type SealedCredential = Record<string, unknown>
+export type { SealedCredential }
 
 export interface ModelRow {
   id: string
@@ -40,7 +41,22 @@ export interface ProviderRow {
   transport: Transport
   baseUrl: string | null
   region: string | null
+  /**
+   * The sealed material, as the compiled document carries it.
+   *
+   * **This field never leaves the process.** `readConfigRows` selects it
+   * because `compile` needs it; every route that answers with a provider goes
+   * through `publicProvider` first. See `public.ts`.
+   */
   credential: SealedCredential | null
+  /**
+   * Which master key sealed it, mirrored out of the blob into a column a
+   * rotation can sweep on. Null exactly when `credential` is null -- the
+   * migration's check constraint says so.
+   */
+  credentialKeyVersion: number | null
+  credentialSetAt: Date | null
+  credentialSetBy: string | null
   allowClientCredential: boolean
   stripPathPrefix: string | null
   optional: boolean

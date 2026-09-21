@@ -21,19 +21,37 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import {
   compile,
+  credentialLegs,
+  credentialKeyVersion,
+  credentialSchema,
+  expectedKindFor,
+  importSchema,
+  ImportRefused,
+  kindFitsTransport,
+  planImport,
   modelSchema,
   providerSchema,
+  publicRows,
   publishSchema,
+  redactCompiled,
   routingSchema,
   ruleSchema,
+  sealChecked,
+  SealError,
+  SourceParseError,
   tierSchema,
   ValidatorUnavailable,
+  type ImportPlan,
+  type MasterKey,
+  type ValidationError,
   type Validator,
   type Vocabulary,
 } from '@tuneloop/cp-config'
 import {
   canEditConfig,
+  clearCredential,
   createModel,
+  CredentialKindConflict,
   createProvider,
   createRule,
   createTier,
@@ -44,26 +62,107 @@ import {
   disableRouting,
   enableRouting,
   findOrg,
+  findProvider,
   listVersions,
+  markForked,
   publishSnapshot,
   readConfigRows,
   readTemplate,
+  replaceProviders,
+  replaceRouting,
   rollbackTo,
   rulesNamingTier,
+  setCredential,
   updateModel,
   updateProvider,
   updateRouting,
   updateRule,
   updateTier,
+  type ProviderImportOutcome,
   type PgHandle,
 } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
 import { parseOr400 } from './validate'
 
+/**
+ * How the import transaction gets undone.
+ *
+ * `db.tx` commits unless the callback throws, and there is no "abort without
+ * failing" -- so both the refusal and the dry run leave by throwing this, and
+ * it is caught immediately outside the transaction. Carrying the status makes
+ * the two distinguishable without a second flag: 422 is a document the
+ * validator refused, 200 is a preview that was never meant to stick.
+ */
+class ImportRolledBack extends Error {
+  constructor(readonly status: 200, readonly payload: Record<string, unknown>) {
+    super('the import transaction was rolled back deliberately')
+    this.name = 'ImportRolledBack'
+  }
+}
+
+/**
+ * Providers the import left with no credential.
+ *
+ * A warning rather than a refusal, because both meanings are real: an HTTP
+ * upstream that needs no authentication is a valid provider with no
+ * credential, and so is an account somebody has not set one on yet. `TBD.md`
+ * carries that ambiguity -- `optional:` is the only thing that tells the two
+ * apart -- and this is the moment a person can act on it, holding the document
+ * they just pasted.
+ */
+function credentialWarnings(outcome: ProviderImportOutcome | null): string[] {
+  if (!outcome || outcome.credentialsMissing.length === 0) return []
+  return [
+    `No credential is set on ${outcome.credentialsMissing.join(', ')}. ` +
+      'A document cannot carry one; set each on its provider card before publishing.',
+  ]
+}
+
+/**
+ * A Postgres constraint violation, as a sentence about the document.
+ *
+ * Every one of these is the document repeating itself or naming a tier it does
+ * not define, and the validator says so in better words -- but the constraint
+ * fires first, inside the transaction, and the app's error handler would
+ * otherwise turn it into "internal error". That is the one answer somebody
+ * holding a page of YAML cannot act on.
+ *
+ * Deliberately a map of *constraint names*, not a reimplementation of the
+ * rules: what is being translated here is the database's refusal, which is the
+ * only thing this function knows about.
+ */
+function constraintRefusal(error: unknown): string | null {
+  const pg = error as { code?: string; constraint?: string }
+  if (pg?.code !== '23505' && pg?.code !== '23503') return null
+  switch (pg.constraint) {
+    case 'org_providers_org_id_provider_key_key':
+      return 'two providers in this document share an `id`; each must be unique.'
+    case 'org_provider_models_provider_id_model_id_key':
+      return 'a provider in this document lists the same model twice.'
+    case 'org_tiers_org_id_tier_id_key':
+      return 'two tiers in this document share an `id`; each must be unique.'
+    case 'org_tier_options_tier_id_model_key':
+      return 'a tier in this document lists the same model twice.'
+    case 'org_routing_rules_org_id_tier_id_fkey':
+      return 'a rule names a tier this document does not define.'
+    default:
+      return pg.code === '23505'
+        ? 'this document names the same thing twice.'
+        : 'this document refers to something it does not define.'
+  }
+}
+
 export interface ConfigDeps {
   db: PgHandle
   /** Null when no gateway URL is configured -- see the module note. */
   validator: Validator | null
+  /**
+   * The master key credentials are sealed under. Null leaves every other route
+   * here working and refuses the two that touch credential material, which is
+   * the same degradation as an unreachable validator and for the same reason:
+   * an operator fixes it, and guessing would be worse than saying so.
+   */
+  configKey: MasterKey | null
 }
 
 /**
@@ -109,6 +208,68 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       )
     }
     return deps.validator
+  }
+
+  /**
+   * The master key, or a 503 naming what is missing.
+   *
+   * Separate from `requireValidator` because the two are different outages
+   * with different fixes, and a route that collapsed them would send an
+   * operator to restart a gateway that is fine.
+   */
+  function requireConfigKey(reply: FastifyReply): MasterKey | null {
+    if (!deps.configKey) {
+      reply.code(503).send({
+        error: 'credentials need the master key: set TUNELOOP_CONFIG_KEY',
+      })
+      return null
+    }
+    return deps.configKey
+  }
+
+  /**
+   * Whether the material this organization is about to publish opens under the
+   * key this deployment holds.
+   *
+   * **This is the check the validator structurally cannot do**, and it closes
+   * the gap `docs/control-plane.md` and `TBD.md` both name.
+   * `/internal/config/validate` substitutes a placeholder for every sealed blob
+   * (`config::structural_opener`), which is what makes it stateless -- whether a
+   * blob decrypts is a property of a *key*, not of a document. The control plane
+   * holds both the key and the organization id, so it is the side that can
+   * answer, and answering here turns "the org went Broken thirty seconds after
+   * publishing" into a refusal on the screen where the credential was typed.
+   *
+   * One refusal per provider rather than one per leg: an AWS triple sealed
+   * under a key that has since rotated produces three identical sentences, and
+   * the action is the same for all of them.
+   */
+  function credentialRefusals(
+    key: MasterKey,
+    orgId: string,
+    rows: Awaited<ReturnType<typeof readConfigRows>>,
+  ): ValidationError[] {
+    const refused = new Map<string, ValidationError>()
+    for (const { provider, leg, sealed } of credentialLegs(rows)) {
+      if (refused.has(provider)) continue
+      try {
+        key.open(sealed, orgId)
+      } catch (err) {
+        const why = err instanceof SealError ? err.message : 'it could not be opened'
+        refused.set(provider, {
+          // The control plane's own refusal, not one of the validator's tagged
+          // kinds -- named distinctly so the UI does not have to guess which
+          // side produced it, and rendered by the same list.
+          kind: 'CredentialWillNotOpen',
+          provider,
+          leg,
+          message:
+            `provider \`${provider}\`: the sealed ${leg} will not open under this ` +
+            `deployment's $TUNELOOP_CONFIG_KEY (${why}). Set the credential again.`,
+        })
+      }
+    }
+    return [...refused.values()]
   }
 
   /** Gate: may this viewer change configuration? A member may read it all. */
@@ -165,8 +326,11 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       readTemplate(deps.db),
     ])
     return {
-      rows,
-      compiled: compile(rows),
+      // **Redacted, both halves.** The rows carry the sealed credential because
+      // the compiler needs it; the compiled preview carries it one level
+      // further in. Neither leaves this process -- see `public.ts`.
+      rows: publicRows(rows),
+      compiled: redactCompiled(compile(rows)),
       routingSource: org?.routingSource ?? 'template',
       activeConfigVersion: org?.activeConfigVersion ?? null,
       templateVersion: template?.version ?? null,
@@ -192,6 +356,16 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     return reply.code(201).send({ id })
   })
 
+  /**
+   * Changing a provider, including its transport.
+   *
+   * A transport change is refused while a credential of the wrong kind is set,
+   * on the same principle as deleting a tier that rules point at: the database
+   * would not stop it, the validator would refuse the *publish* a week later,
+   * and the person who made the change is here now. The credential is never
+   * cleared automatically -- discarding material somebody pasted is not a
+   * repair, and there is a button for it.
+   */
   app.post('/api/providers/:id', async (request, reply) => {
     if (!requireEdit(request, reply)) return
     const vocab = await withValidator(reply, vocabulary)
@@ -200,10 +374,93 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     if (!body) return
     const viewer = viewerOf(request)
     const { id } = request.params as { id: string }
+
+    const existing = await findProvider(deps.db, viewer.orgId, id)
+    if (!existing) return reply.code(404).send({ error: 'no such provider' })
+    if (existing.credentialKind && !kindFitsTransport(existing.credentialKind, body.transport)) {
+      return reply.code(409).send({
+        error:
+          `this provider holds a \`${existing.credentialKind}\` credential and the ` +
+          `${body.transport} transport expects ${expectedKindFor(body.transport)}; ` +
+          'clear the credential first',
+      })
+    }
+
     if (!(await updateProvider(deps.db, viewer.orgId, id, body))) {
       return reply.code(404).send({ error: 'no such provider' })
     }
     return reply.send({ ok: true })
+  })
+
+  // ---- credentials -----------------------------------------------------
+
+  /**
+   * Seal a credential and store it. **Nothing reads one back.**
+   *
+   * The order is deliberate: find the provider (so another organization's id is
+   * a 404 before anything is encrypted), parse against the *provider's*
+   * transport, seal, and only then write. `sealChecked` opens what it just
+   * sealed and refuses a credential that does not come back -- see `sealed.ts`
+   * for what that catches and what it cannot.
+   */
+  app.post('/api/providers/:id/credential', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const vocab = await withValidator(reply, vocabulary)
+    if (!vocab) return
+    const key = requireConfigKey(reply)
+    if (!key) return
+    const viewer = viewerOf(request)
+    const { id } = request.params as { id: string }
+
+    const provider = await findProvider(deps.db, viewer.orgId, id)
+    if (!provider) return reply.code(404).send({ error: 'no such provider' })
+
+    const body = parseOr400(credentialSchema(vocab, provider.transport), request.body, reply)
+    if (!body) return
+
+    // Sealed under the organization id, which is the AAD: a blob lifted into
+    // another organization's row does not open. That is the whole of what the
+    // crypto contributes to isolation.
+    const sealed = sealChecked(key, viewer.orgId, body)
+    if (!(await setCredential(deps.db, viewer.orgId, id, {
+      credential: sealed,
+      keyVersion: credentialKeyVersion(sealed),
+      setBy: viewer.id,
+    }))) {
+      return reply.code(404).send({ error: 'no such provider' })
+    }
+    return reply.send({ credentialSet: true, credentialKind: sealed.kind })
+  })
+
+  /**
+   * Clear it.
+   *
+   * Not the same as removing the provider, and the reply says which of the two
+   * meanings the result has. Since R5 an absent credential means either "this
+   * upstream needs none" or "this account is switched off", and `optional:` is
+   * the only thing that tells them apart -- an unmarked provider left with no
+   * credential is called unauthenticated. `TBD.md` carries that as a standing
+   * hazard; warning here is the cheapest thing that makes it visible at the
+   * moment somebody creates it.
+   */
+  app.post('/api/providers/:id/credential/delete', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const viewer = viewerOf(request)
+    const { id } = request.params as { id: string }
+
+    const provider = await findProvider(deps.db, viewer.orgId, id)
+    if (!provider) return reply.code(404).send({ error: 'no such provider' })
+    if (!(await clearCredential(deps.db, viewer.orgId, id))) {
+      return reply.send({ credentialSet: false, warning: null })
+    }
+    return reply.send({
+      credentialSet: false,
+      warning:
+        provider.optional || provider.transport === 'bedrock'
+          ? null
+          : 'this provider is not marked optional, so it will now be called without ' +
+            'authentication rather than reported as switched off',
+    })
   })
 
   app.post('/api/providers/:id/delete', async (request, reply) => {
@@ -372,7 +629,17 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     const compiled = compile(rows)
     const report = await withValidator(reply, () => requireValidator().validate(compiled))
     if (!report) return
-    return reply.send({ ...report, compiled })
+    // The credential sweep needs the key; without one this still answers what
+    // the validator said, which is most of the question.
+    const opening = deps.configKey ? credentialRefusals(deps.configKey, viewer.orgId, rows) : []
+    return reply.send({
+      ok: report.ok && opening.length === 0,
+      errors: [...report.errors, ...opening],
+      // Redacted: this is a preview, and the *real* document is what went to
+      // the validator a line above. A preview that was validated and a document
+      // that was published would be two documents.
+      compiled: redactCompiled(compiled),
+    })
   })
 
   /**
@@ -389,13 +656,20 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     if (!body) return
     const viewer = viewerOf(request)
 
+    const key = requireConfigKey(reply)
+    if (!key) return
+
     const rows = await readConfigRows(deps.db, viewer.orgId)
     const compiled = compile(rows)
     const report = await withValidator(reply, () => requireValidator().validate(compiled))
     if (!report) return
-    if (!report.ok) {
+    // Both refusals in one answer. The validator's are about the document and
+    // this one is about the material, so a configuration wrong in both ways
+    // should say so once rather than twice, a round trip apart.
+    const errors = [...report.errors, ...credentialRefusals(key, viewer.orgId, rows)]
+    if (errors.length > 0) {
       // 422, not 400: the request was well formed and the *document* is not.
-      return reply.code(422).send({ error: 'this configuration was refused', errors: report.errors })
+      return reply.code(422).send({ error: 'this configuration was refused', errors })
     }
 
     const version = await publishSnapshot(deps.db, {
@@ -405,6 +679,163 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       label: body.label,
     })
     return reply.code(201).send({ version })
+  })
+
+  /**
+   * Import a whole configuration document.
+   *
+   * The paste box. `docs/control-plane.md` deleted `router.config.yaml` along
+   * with the idea that a repository owns a deployment's configuration; it did
+   * not delete the *format*, which is still what the gateway reads and what
+   * `router publish --config` accepts. This is that format arriving through a
+   * browser instead of a shell.
+   *
+   * Four stages, and each has its own kind of refusal:
+   *
+   * 1. **Parse**, on the gateway -- the one YAML parser in the system. A
+   *    failure is a 400 carrying a line and column, because the caller has a
+   *    textarea and a caret to put somewhere.
+   * 2. **Plan**, here -- does every field have a column? A failure is a 422
+   *    naming the path, and the one that matters is an unknown key under a
+   *    model, which serde would have absorbed in silence.
+   * 3. **Write**, in a transaction, preserving every credential by
+   *    `provider_key`.
+   * 4. **Validate**, inside the same transaction, through the same validator
+   *    publishing uses -- and **report** the verdict without refusing on it.
+   *
+   * That last one is the decision worth writing down, because refusing looks
+   * obviously right and is wrong. **A draft is allowed to be invalid**; that is
+   * what the draft is for, and every form on this surface already writes one --
+   * a provider is created before its credential is set, a tier before the
+   * models it names exist. Refusing an import on the validator's verdict would
+   * make two ordinary things impossible: pasting a pre-R5 file, whose bedrock
+   * provider has no credential until somebody sets one on a provider that does
+   * not exist yet, and pasting `routing:` before `providers:`, where every tier
+   * names a model nothing serves for as long as it takes to paste the second
+   * half. So the verdict rides along in the answer, Publish is still the gate,
+   * and **nothing in front of a gateway changes either way** -- an import
+   * writes rows, never a version.
+   *
+   * A section the document does not mention is left alone. Within a section
+   * the document is the state, because that is the only way to say "this
+   * provider is gone".
+   *
+   * **This does not publish.** The import lands in the editing rows, the same
+   * place the forms write, and somebody still presses Publish -- so a paste
+   * can be reviewed on the Publish screen against the version that is running,
+   * and so there is exactly one path from rows to a snapshot.
+   */
+  app.post('/api/config/import', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const body = parseOr400(importSchema, request.body, reply)
+    if (!body) return
+    const viewer = viewerOf(request)
+
+    const vocab = await withValidator(reply, vocabulary)
+    if (!vocab) return
+
+    let document: unknown
+    try {
+      // Wrapped in an object so that "the validator was unreachable and
+      // `withValidator` already answered 503" stays distinguishable from a
+      // document that legitimately parsed to nothing -- an empty paste is
+      // `null`, which is a value.
+      const parsed = await withValidator(reply, async () => ({
+        document: await requireValidator().parseSource(body.source),
+      }))
+      if (!parsed) return
+      document = parsed.document
+    } catch (error) {
+      if (error instanceof SourceParseError) {
+        return reply.code(400).send({
+          error: error.message,
+          location: error.location,
+          stage: 'parse',
+        })
+      }
+      throw error
+    }
+
+    let plan: ImportPlan
+    try {
+      plan = planImport(document, vocab)
+    } catch (error) {
+      if (error instanceof ImportRefused) {
+        return reply.code(422).send({ error: error.message, path: error.path, stage: 'plan' })
+      }
+      throw error
+    }
+
+    if (!plan.providers && !plan.routing) {
+      return reply.code(400).send({
+        error: 'this document changes nothing: it carries neither `providers:` nor `routing:`',
+        stage: 'plan',
+      })
+    }
+
+    // Everything below is one transaction, and the two deliberate throws are
+    // how it gets rolled back. `tx` has no "abort without failing", so a
+    // refusal and a dry run both leave by throwing a sentinel that is caught
+    // immediately outside.
+    try {
+      const outcome = await deps.db.tx(async (tx) => {
+        const providers = plan.providers
+          ? await replaceProviders(tx, viewer.orgId, plan.providers)
+          : null
+        if (plan.routing) {
+          await replaceRouting(tx, viewer.orgId, plan.routing)
+          // An organization editing its ladder owns it, and stops tracking a
+          // platform template it is no longer running.
+          await markForked(tx, viewer.orgId)
+        }
+
+        // Read back rather than trusting the plan: this is the document the
+        // gateway would be handed, credentials and all, produced by the same
+        // compiler a publish uses.
+        const rows = await readConfigRows(tx, viewer.orgId)
+        const compiled = compile(rows)
+        const validation = await requireValidator().validate(compiled)
+        if (body.dryRun) {
+          throw new ImportRolledBack(200, {
+            dryRun: true,
+            validation,
+            compiled: redactCompiled(compiled),
+          })
+        }
+        return { providers, validation, compiled: redactCompiled(compiled) }
+      })
+
+      return reply.send({
+        ok: true,
+        applied: {
+          providers: plan.providers ? outcome.providers : null,
+          routing: plan.routing
+            ? { tiers: plan.routing.tiers.length, rules: plan.routing.rules.length }
+            : null,
+        },
+        // Reported, not enforced. See the note above: Publish is the gate, and
+        // this is what makes "you still have to set a credential" visible now
+        // rather than at the end of the next thing somebody does.
+        validation: outcome.validation,
+        warnings: [...plan.warnings, ...credentialWarnings(outcome.providers)],
+        compiled: outcome.compiled,
+      })
+    } catch (error) {
+      if (error instanceof ImportRolledBack) {
+        return reply.send({ ok: true, ...error.payload, warnings: plan.warnings, applied: null })
+      }
+      if (error instanceof CredentialKindConflict) {
+        return reply.code(409).send({ error: error.message, stage: 'write' })
+      }
+      // A unique or foreign-key violation here is the document repeating
+      // itself or naming a tier it does not define. The validator says the
+      // same thing in better words, but the constraint fires first -- and the
+      // app's error handler would otherwise turn it into "internal error",
+      // which is exactly what a person pasting YAML cannot act on.
+      const constraint = constraintRefusal(error)
+      if (constraint) return reply.code(422).send({ error: constraint, stage: 'write' })
+      throw error
+    }
   })
 
   /**

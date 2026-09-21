@@ -59,6 +59,23 @@ fn table() -> &'static BTreeMap<String, BTreeMap<String, ModelPrice>> {
 ///
 /// Bedrock charges the vendor's own per-token rates, so unwrapping to
 /// `anthropic` + `claude-...` is what makes one table serve both.
+/// The bare model name inside a Bedrock id.
+///
+/// `us.anthropic.claude-opus-5-v1:0` -> `claude-opus-5`, with the region
+/// prefix, the vendor segment, the `-vN:M` revision and a trailing date
+/// snapshot all removed. `None` for an id that names no model at all -- an
+/// application inference profile ARN, whose id is opaque by design.
+///
+/// It lives here rather than in `bedrock.rs` because this is where the parsing
+/// already was, and a second copy of "what does a Bedrock id name" is how the
+/// price table and the capability checks would come to disagree about the same
+/// string. Exported for [`crate::bedrock::betas_for`], which needs to compare a
+/// resolved id against a model a beta is documented for.
+pub fn bedrock_model_name(model: &str) -> Option<String> {
+    let (_vendor, inner) = unwrap_bedrock(model)?;
+    Some(strip_date(&inner).unwrap_or(&inner).to_string())
+}
+
 fn unwrap_bedrock(model: &str) -> Option<(&str, String)> {
     let trimmed = model
         .rsplit_once("-v")

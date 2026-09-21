@@ -6,7 +6,7 @@
  * `router migrate`. A server that migrates on boot races every other replica
  * of itself, and the first thing it would race on is a table it does not own.
  */
-import { deriveValidatorToken, httpValidator, type Validator } from '@tuneloop/cp-config'
+import { deriveValidatorToken, httpValidator, MasterKey, type Validator } from '@tuneloop/cp-config'
 import { openDb } from '@tuneloop/cp-store'
 import { buildApp } from './app'
 import { loadServerConfig } from './config'
@@ -19,6 +19,15 @@ const db = openDb(config.databaseUrl)
 // two variables, which is better than editing against a vocabulary nobody
 // checked and publishing a document nobody validated.
 let validator: Validator | null = null
+
+// Parsed once, at boot, and deliberately not caught: a malformed key is a
+// deployment fault, and a process that started with one would refuse every
+// credential write later with something that reads like a bug.
+const configKey = config.configKeyHex ? MasterKey.fromHex(config.configKeyHex) : null
+if (!configKey) {
+  console.warn('credentials cannot be sealed: set TUNELOOP_CONFIG_KEY')
+}
+
 if (config.gatewayUrl && config.configKeyHex) {
   validator = httpValidator({
     baseUrl: config.gatewayUrl,
@@ -33,6 +42,7 @@ if (config.gatewayUrl && config.configKeyHex) {
 const app = await buildApp({
   db,
   validator,
+  configKey,
   cookieSecure: config.cookieSecure,
   publicOrigin: config.publicOrigin,
   logLevel: config.logLevel,

@@ -32,9 +32,13 @@ export interface ServerConfig {
    */
   gatewayUrl: string | null
   /**
-   * The master key, used here only to derive the bearer the gateway's validator
-   * expects. **Nothing in this process seals or opens a credential yet** -- that
-   * is C2 -- so this is a shared secret and not yet a key.
+   * The master key: 64 hex characters, the same value the gateway holds.
+   *
+   * Two jobs since C2, and they are deliberately one variable. It seals every
+   * provider credential under the organization's id, and it derives the bearer
+   * the gateway's validator expects -- so a deployment where the two processes
+   * disagree fails at publish with a sentence saying exactly that, rather than
+   * with credentials the gateway cannot open thirty seconds later.
    */
   configKeyHex: string | null
 
