@@ -82,8 +82,12 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target/release")
+gateway.use(BIN)
 PORT = 4337
 SESSION = "sess-r3-branch-table"
 MESSAGES = "/v1/messages"
@@ -288,9 +292,17 @@ def check(label, ok, detail=""):
     return ok
 
 
+# The minted key, set once the gateway has been provisioned.
+#
+# A module-level binding because the request helpers below are module-level and
+# the key is no longer a constant anybody can write down: it is minted against
+# an organization at the start of the run, and only then does anything know it.
+KEY = None
+
+
 def post(payload, path="/v1/messages", extra_headers=None):
     headers = {"content-type": "application/json",
-               "x-api-key": "tl_sk_routingcheck",
+               "x-api-key": KEY,
                "anthropic-version": "2023-06-01",
                "x-claude-code-session-id": SESSION}
     headers.update(extra_headers or {})
@@ -415,7 +427,6 @@ providers:
     wire: anthropic_messages
     base_url: http://127.0.0.1:{upstream}
     api_key_env: MOCK_ANTHROPIC_KEY
-    default: true
     models:
       - claude-haiku-4-5
       - claude-sonnet-5
@@ -485,38 +496,26 @@ def main():
     threading.Thread(target=brain.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-routing-")
-    config = os.path.join(spool, "config.yaml")
-    with open(config, "w") as f:
-        f.write(CONFIG.format(upstream=upstream_port, classifier=classifier_port))
+    config = CONFIG.format(upstream=upstream_port, classifier=classifier_port)
 
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
-        "ROUTER_CONFIG": config,
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": "tl_sk_routingcheck",
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
         "MOCK_BEDROCK_KEY": "sk-mock-bedrock-key",
         "RUST_LOG": "warn",
     })
-    env.pop("DATABASE_URL", None)
     env.pop("REDIS_URL", None)
 
-    proc = subprocess.Popen([os.path.join(BIN, "tuneloop-gateway")],
-                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    org = gateway.org_id("routingcheck")
+    key, env = gateway.provision(config, org, env)
+    global KEY
+    KEY = key
+
+    proc = gateway.start(env, PORT)
     failures = []
     try:
-        for _ in range(200):
-            try:
-                urllib.request.urlopen(
-                    "http://127.0.0.1:{}/healthz".format(PORT), timeout=1)
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-                time.sleep(0.1)
-
         # The session opens on an explicitly named model, which is what leaves a
         # pin naming something other than the default tier. Everything after
         # this is `tuneloop-auto`, so every later row is the router's answer.
@@ -622,7 +621,13 @@ def main():
         with urllib.request.urlopen(
                 "http://127.0.0.1:{}/healthz".format(PORT), timeout=2) as resp:
             memo = json.load(resp)
-        down = {e["model"]: e["until_ms"] for e in memo.get("models_down", [])}
+        # A count, not a list. `/healthz` takes no gateway key and the memo
+        # holds every organization's cooldowns, so naming the models there
+        # would tell anyone who can reach the port which orgs are in trouble
+        # and on what. What this script could once assert about *which* model
+        # sits on which deadline is no longer observable from outside the
+        # process -- `crates/core/src/health.rs` owns those assertions now.
+        models_down = memo.get("models_down", 0)
         hops = [model for _, model in RECEIVED[cold:]]
         steps += recovered + exhausted
 
@@ -930,29 +935,38 @@ def main():
                                   row["t1 avoided"].get("failover_ms"),
                                   row["t1 avoided"].get("failover_status")))]
 
-        # R10. Both models are in the same memo, marked seconds apart, and the
-        # cooldowns differ by two orders of magnitude -- because one refusal
-        # said when it recovers and the other did not. A gateway that ignored
-        # the header would show both at ~60s, which is the failure this catches.
-        print("\n── R10: a refusal that states its reset is avoided until then ──")
-        for model, until in sorted(down.items()):
-            print("     {:<32} {:>6}s".format(model, (until - int(time.time() * 1000)) // 1000))
+        # R10. Both models refused seconds apart and both are in the memo --
+        # which is now all this script can see of it.
+        #
+        # It used to read the two deadlines back and assert they differed by
+        # two orders of magnitude, because one refusal said when it recovers
+        # and the other did not. `/healthz` stopped naming them when the memo
+        # became multi-tenant, so what survives here is the half that still
+        # needs a live gateway: two refusals, marked through the real request
+        # path, land as two live cooldowns rather than one shared entry or
+        # none. That the *durations* come from the stated reset is asserted
+        # against the memo directly, in `health.rs`, where the deadline can be
+        # read without publishing it.
+        #
+        # `stated_reset` is still set above because the mock has to send the
+        # header for the gateway to have anything to honour -- the refusal it
+        # shapes is the input here, not the expectation.
+        print("\n── R10: two refusals, marked seconds apart, are both live ──")
+        print("     models_down {}   orgs_degraded {}".format(
+            models_down, memo.get("orgs_degraded")))
         failures += [not check(
-            "the stated reset outlives the configured cooldown",
-            # Keyed on the *gateway* id, not the upstream name the mock
-            # refuses by: the memo is consulted by `is_servable` during a
-            # routing decision, which only ever speaks gateway ids.
-            "claude-haiku-4-5-backup" in down
-            and abs(down["claude-haiku-4-5-backup"] - stated_reset * 1000) < 5_000,
-            "{} vs stated {}".format(down.get("claude-haiku-4-5-backup"), stated_reset * 1000))]
-        # The other half, and the one that matters more: a refusal carrying no
-        # such header -- every Bedrock 503, which is the incident this whole
-        # feature was built for -- still lands on the configured sixty seconds.
-        haiku_cooldown = down.get("claude-haiku-4-5", 0) - int(time.time() * 1000)
+            "both refusals are being routed around at once",
+            models_down == 2,
+            "{} down".format(models_down))]
+        # And the count is the *only* thing it said. An unauthenticated
+        # endpoint that names a model names a tenant's trouble; this catches a
+        # field added back later by someone who wanted the detail here again.
+        leaked = [name for name in
+                  ("claude-haiku-4-5", "claude-haiku-4-5-backup", "self-hosted")
+                  if name in json.dumps(memo)]
         failures += [not check(
-            "a refusal that stated nothing keeps the configured cooldown",
-            0 < haiku_cooldown <= 60_000,
-            "{}ms remaining".format(haiku_cooldown))]
+            "and healthz named nothing while doing it",
+            not leaked, ", ".join(leaked))]
         # R7's half, and the prerequisite for everything above it: a refused
         # routed request used to return early and leave nothing behind, so the
         # one failure class this feature targets was the one class with no rows.

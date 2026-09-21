@@ -44,8 +44,12 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target/release")
+gateway.use(BIN)
 PORT = 4336
 
 # Long enough to dwarf both scheduler jitter and the gateway's own work, short
@@ -194,12 +198,20 @@ def check(label, ok, detail=""):
     return ok
 
 
+# The minted key, set once the gateway has been provisioned.
+#
+# A module-level binding because the request helpers below are module-level and
+# the key is no longer a constant anybody can write down: it is minted against
+# an organization at the start of the run, and only then does anything know it.
+KEY = None
+
+
 def post(payload):
     request = urllib.request.Request(
         "http://127.0.0.1:{}/v1/messages".format(PORT),
         data=json.dumps(payload).encode(),
         headers={"content-type": "application/json",
-                 "x-api-key": "tl_sk_latencycheck",
+                 "x-api-key": KEY,
                  "anthropic-version": "2023-06-01",
                  # One session for the whole run, so a pin written by one
                  # request is there for the next. The fall-through case needs
@@ -236,9 +248,7 @@ def main():
     threading.Thread(target=classifier_mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-latency-")
-    config = os.path.join(spool, "config.yaml")
-    with open(config, "w") as f:
-        f.write("""classifier:
+    config = """classifier:
   model: bedrock-claude-haiku-4-5
   timeout_ms: {deadline}
 
@@ -259,7 +269,6 @@ providers:
     wire: anthropic_messages
     base_url: http://127.0.0.1:{upstream}
     api_key_env: MOCK_ANTHROPIC_KEY
-    default: true
     models:
       - claude-haiku-4-5
       - claude-sonnet-5
@@ -276,36 +285,26 @@ providers:
       - id: bedrock-claude-haiku-4-5
         upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
 """.format(deadline=CLASSIFIER_DEADLINE_MS, upstream=upstream_port,
-           classifier=classifier_port))
+           classifier=classifier_port)
 
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
-        "ROUTER_CONFIG": config,
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": "tl_sk_latencycheck",
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
         "MOCK_BEDROCK_KEY": "bedrock-mock-key",
         "RUST_LOG": "warn",
     })
-    env.pop("DATABASE_URL", None)
     env.pop("REDIS_URL", None)
 
-    proc = subprocess.Popen([os.path.join(BIN, "tuneloop-gateway")],
-                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    org = gateway.org_id("latencycheck")
+    key, env = gateway.provision(config, org, env)
+    global KEY
+    KEY = key
+
+    proc = gateway.start(env, PORT)
     failures = []
     try:
-        for _ in range(200):
-            try:
-                urllib.request.urlopen(
-                    "http://127.0.0.1:{}/healthz".format(PORT), timeout=1)
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-                time.sleep(0.1)
-
         # Order is load-bearing. Each named request re-pins the lineage to
         # `claude-haiku-4-5`, which is *not* the default tier -- so a routed
         # request that decides and one that holds land on visibly different

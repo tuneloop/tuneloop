@@ -6,14 +6,21 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use tuneloop_core::blob::AnyBlobStore;
+use tuneloop_core::config::{self, Opener, Wire};
 use tuneloop_core::record::CaptureRecord;
+use tuneloop_core::sealed::{ConfigKey, CONFIG_KEY_ENV};
 use tuneloop_core::spool::{Frame, Spool, SpoolReader};
+use tuneloop_core::store::{Snapshot, Store};
+use tuneloop_core::{Config, Registry};
 
 mod classify;
 mod http;
+mod publish;
 
 #[derive(Parser)]
 #[command(name = "router", about = "Inspect captured gateway traffic")]
@@ -83,6 +90,63 @@ enum Command {
         #[command(subcommand)]
         action: KeyAction,
     },
+    /// Create and list organizations.
+    ///
+    /// The control plane creates these on signup. They are here too because a
+    /// gateway refuses every key naming an organization it cannot find, so a
+    /// deployment has to be able to make the first one before there is a
+    /// control plane to make it from.
+    Orgs {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        #[command(subcommand)]
+        action: OrgAction,
+    },
+    /// Compile a configuration file into a snapshot and publish it.
+    ///
+    /// The gateway reads published snapshots and never a file. This seals every
+    /// credential the file names, validates the result with the same functions
+    /// the gateway runs when it loads one, inserts an immutable version and
+    /// points the organization at it. Picked up within one reconcile interval.
+    ///
+    /// The file is a *source* format: it may name environment variables, which
+    /// are read here and sealed, and which no published configuration can
+    /// express. See `publish.rs`.
+    Publish {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        /// Whose configuration this is.
+        #[arg(long)]
+        org: String,
+        /// The configuration to compile.
+        ///
+        /// Required, with no default. There was one -- `router.config.yaml`,
+        /// the configuration this repository used to ship -- and R5 deleted
+        /// that file along with the idea that a deployment's configuration is
+        /// something the repository owns. A default naming a path that does not
+        /// exist would fail with `No such file or directory` where the real
+        /// answer is "say which configuration".
+        #[arg(long)]
+        config: PathBuf,
+        /// A note shown beside the version.
+        #[arg(long)]
+        label: Option<String>,
+        /// Compile, validate and print, without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Point an organization back at a version it already published.
+    ///
+    /// The rollback. One update, no rebuild, in force within one reconcile
+    /// interval.
+    Rollback {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        version: i64,
+    },
     /// Apply any database migration this database has not seen.
     Migrate {
         /// Postgres connection string.
@@ -113,9 +177,6 @@ enum Command {
     Classify {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
-        /// The gateway's config, for the `classifier:` section naming the model.
-        #[arg(long, env = "ROUTER_CONFIG", default_value = "router.config.yaml")]
-        config: PathBuf,
         /// Where compressed bodies live, when not using S3.
         #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
         blobs: PathBuf,
@@ -145,11 +206,40 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum OrgAction {
+    /// Create an organization.
+    Create {
+        /// The id every pin, cache and health key for this tenant is built
+        /// from, and the value stamped on its captured requests. Chosen rather
+        /// than generated, because a deployment migrating onto multi-tenancy
+        /// has to be able to name the one its existing pins were keyed with.
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        /// URL-facing name. Defaults to the id.
+        #[arg(long)]
+        slug: Option<String>,
+    },
+    /// Show every organization and what it is publishing.
+    List,
+}
+
+#[derive(Subcommand)]
 enum KeyAction {
     /// Mint a key. The raw value is printed once and cannot be recovered.
     Create {
         #[arg(long)]
         name: String,
+        /// The organization this key authenticates as.
+        ///
+        /// Required, with no default. Every request a key serves is billed,
+        /// cached, pinned and health-tracked under its organization, so a key
+        /// that had to guess one would be a key whose traffic lands somewhere
+        /// nobody chose. The org must already exist -- organizations are
+        /// created by signing up, not by minting a key.
+        #[arg(long)]
+        org: String,
     },
     /// Show every key, with how it has actually been used.
     List,
@@ -169,42 +259,68 @@ async fn main() -> Result<()> {
     {
         let store = tuneloop_core::store::Store::connect(database_url).await?;
         match action {
-            KeyAction::Create { name } => {
+            KeyAction::Create { name, org } => {
                 let minted = tuneloop_core::keys::mint()?;
-                store.create_key(&minted, name).await?;
+                // The foreign key is what refuses an org that does not exist,
+                // but its message is about constraint names. Say the useful
+                // thing instead: there is no way to create an organization from
+                // here, and that is deliberate.
+                store
+                    .create_key(&minted, name, org)
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                        "{error}\n\nIf `{org}` is not an organization that exists, nothing here \
+                         will create it: organizations come from signing up in the control \
+                         plane. `select id, name from organizations;` lists the ones this \
+                         database holds."
+                    )
+                    })?;
                 // The key alone on stdout, everything else on stderr, so
-                // `KEY=$(router keys create --name x)` captures just the key.
+                // `KEY=$(router keys create --name x --org y)` captures just
+                // the key.
                 println!("{}", minted.raw);
                 eprintln!();
                 eprintln!("  id    {}", minted.id);
                 eprintln!("  name  {name}");
+                eprintln!("  org   {org}");
                 eprintln!();
                 eprintln!("  Shown once. Only its hash is stored.");
             }
             KeyAction::List => {
                 let records = store.list_keys().await?;
                 if records.is_empty() {
-                    println!("no keys yet: router keys create --name <name>");
+                    println!("no keys yet: router keys create --name <name> --org <org>");
                     return Ok(());
                 }
                 println!(
-                    "{:<16} {:<16} {:<14} {:<9} {:>8}  LAST USED",
-                    "ID", "NAME", "PREFIX", "STATE", "REQUESTS",
+                    "{:<16} {:<16} {:<16} {:<14} {:<9} {:>8}  LAST USED",
+                    "ID", "ORG", "NAME", "PREFIX", "STATE", "REQUESTS",
                 );
+                let now = now_ms();
                 for record in &records {
                     // Usage comes from captured requests, not a counter the
                     // request path would have to maintain.
                     let (count, last) = store.key_usage(&record.prefix).await?;
+                    // Expiry is shown beside revocation rather than folded into
+                    // it: both mean the gateway refuses the key, and which one
+                    // it is decides whether re-minting or un-revoking is the
+                    // fix. Revoked wins when a key is both, because that is the
+                    // deliberate act.
+                    let state = if !record.is_active() {
+                        "revoked"
+                    } else if record.expires_at_ms.is_some_and(|at| now >= at) {
+                        "expired"
+                    } else {
+                        "active"
+                    };
                     println!(
-                        "{:<16} {:<16} {:<14} {:<9} {:>8}  {}",
+                        "{:<16} {:<16} {:<16} {:<14} {:<9} {:>8}  {}",
                         record.id,
+                        truncate(&record.org_id, 16),
                         truncate(&record.name, 16),
                         record.prefix,
-                        if record.is_active() {
-                            "active"
-                        } else {
-                            "revoked"
-                        },
+                        state,
                         count,
                         last.map(|ms| format!("{} UTC", clock(ms as u64)))
                             .unwrap_or_else(|| "never".into()),
@@ -219,6 +335,108 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        return Ok(());
+    }
+
+    if let Command::Orgs {
+        database_url,
+        action,
+    } = &cli.command
+    {
+        let store = tuneloop_core::store::Store::connect(database_url).await?;
+        match action {
+            OrgAction::Create { id, name, slug } => {
+                let slug = slug.clone().unwrap_or_else(|| id.clone());
+                store.create_org(id, name, &slug).await?;
+                println!("{id}");
+                eprintln!();
+                eprintln!("  name  {name}");
+                eprintln!("  slug  {slug}");
+                eprintln!();
+                eprintln!(
+                    "  Publish a configuration next: router publish --org {id} --config <file>"
+                );
+            }
+            OrgAction::List => {
+                let orgs = store.list_orgs().await?;
+                if orgs.is_empty() {
+                    println!("no organizations yet: router orgs create --id <id> --name <name>");
+                    return Ok(());
+                }
+                println!(
+                    "{:<20} {:<20} {:<16} {:>8} {:>9}",
+                    "ID", "NAME", "SLUG", "SERVING", "VERSIONS"
+                );
+                for org in &orgs {
+                    println!(
+                        "{:<20} {:<20} {:<16} {:>8} {:>9}",
+                        truncate(&org.id, 20),
+                        truncate(&org.name, 20),
+                        truncate(&org.slug, 16),
+                        org.active_config_version
+                            .map(|v| v.to_string())
+                            // Not "0": an organization that has published
+                            // nothing is refused, and a zero would read as a
+                            // version it is serving.
+                            .unwrap_or_else(|| "none".into()),
+                        org.versions,
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if let Command::Publish {
+        database_url,
+        org,
+        config,
+        label,
+        dry_run,
+    } = &cli.command
+    {
+        let key = tuneloop_core::sealed::ConfigKey::from_env().with_context(|| {
+            format!(
+                "{} must hold the same master key the gateway holds, or what this publishes \
+                 will not open there",
+                tuneloop_core::sealed::CONFIG_KEY_ENV
+            )
+        })?;
+        let yaml = std::fs::read_to_string(config)
+            .with_context(|| format!("reading {}", config.display()))?;
+        // Validated against the same functions the gateway runs, so a publish
+        // that succeeds here is one that loads there.
+        let compiled = publish::compile(&yaml, org, &key)?;
+
+        if *dry_run {
+            println!("{}", serde_json::to_string_pretty(&compiled)?);
+            eprintln!();
+            eprintln!("  Valid. Nothing was written.");
+            return Ok(());
+        }
+
+        let store = tuneloop_core::store::Store::connect(database_url).await?;
+        let version = store.publish(org, &compiled, label.as_deref()).await?;
+        println!("{version}");
+        eprintln!();
+        eprintln!("  org      {org}");
+        eprintln!("  version  {version}");
+        eprintln!();
+        eprintln!("  Every gateway picks this up within 30 seconds.");
+        return Ok(());
+    }
+
+    if let Command::Rollback {
+        database_url,
+        org,
+        version,
+    } = &cli.command
+    {
+        let store = tuneloop_core::store::Store::connect(database_url).await?;
+        store.roll_back_to(org, *version).await.with_context(|| {
+            format!("`{org}` has no version {version}; `router orgs list` shows how many it has")
+        })?;
+        eprintln!("  {org} is now serving version {version}.");
         return Ok(());
     }
 
@@ -238,13 +456,12 @@ async fn main() -> Result<()> {
 
     if let Command::Classify {
         database_url,
-        config,
         blobs,
         once,
         interval,
     } = &cli.command
     {
-        return run_classifier(database_url, config, blobs, *once, *interval).await;
+        return run_classifier(database_url, blobs, *once, *interval).await;
     }
 
     if let Command::Prune { keep, apply } = &cli.command {
@@ -324,7 +541,10 @@ async fn main() -> Result<()> {
         } => show(&frames, &id, request, response, raw, headers)?,
         Command::Stats { by } => stats(&frames, &by)?,
         Command::Latency { by } => latency(&frames, &by)?,
-        Command::Migrate { .. }
+        Command::Orgs { .. }
+        | Command::Publish { .. }
+        | Command::Rollback { .. }
+        | Command::Migrate { .. }
         | Command::Drain { .. }
         | Command::Prune { .. }
         | Command::Classify { .. }
@@ -902,86 +1122,249 @@ fn print_json_or_raw(bytes: &[u8]) {
     }
 }
 
-/// `HH:MM:SS` in UTC. Deliberately not local time: traces get compared across
-/// machines and a local-time column is a lie the moment they do.
-/// Resolve the classifier's model through the same registry the request path
-/// uses, so its credential, region and price list are the configured ones
-/// rather than a second copy that can drift out of step.
+/// One classifier per organization, rebuilt whenever one publishes.
+///
+/// The worker used to read the same configuration file the gateway did. It now
+/// reads what each organization published, for the same reason the gateway
+/// does: the classifier model, the credential that reaches it and the price
+/// list it is charged against are all per-organization facts, and a file on the
+/// pod can only hold one deployment's answer.
+///
+/// The shape mirrors `reconcile` in the gateway, minus the states: an
+/// organization whose snapshot will not build is *skipped*, because nothing is
+/// being served and the only cost of skipping is that its turns stay
+/// unlabelled. The version it failed at is remembered anyway, since a published
+/// snapshot is immutable and retrying the same one every thirty seconds would
+/// fail identically and say so every time.
 async fn run_classifier(
     database_url: &str,
-    config_path: &PathBuf,
     blobs: &PathBuf,
     once: bool,
     interval: u64,
 ) -> Result<()> {
-    let config = tuneloop_core::config::Config::load(config_path)
-        .with_context(|| format!("loading {}", config_path.display()))?;
-    let classifier = config.classifier.clone().context(
-        "no `classifier:` section in the config; name the model that answers classification calls",
-    )?;
-    let providers = config.clone().resolve(&|name| std::env::var(name).ok())?;
-    let registry = tuneloop_core::registry::Registry::build(providers)?;
+    // Required, exactly as it is for the gateway: every published credential is
+    // sealed with it, so a worker without it could open nothing and would poll
+    // forever finding every organization unbuildable.
+    let config_key = ConfigKey::from_env().with_context(|| {
+        format!("{CONFIG_KEY_ENV} is required: the provider credentials this worker spends are sealed with it")
+    })?;
 
-    // Every model id the config names, checked in one place rather than here
-    // alone. This worker used to be the only thing that checked the classifier
-    // model, which meant the gateway never did and `routing:` -- added later,
-    // and read by the gateway rather than by this binary -- would have gone
-    // unchecked by whichever of the two started first.
-    config.check_models(&registry)?;
-
-    // Resolved here rather than per call: a model this gateway does not serve
-    // should fail at startup, not on the first row off the queue.
-    let resolved = registry
-        .resolve(
-            &classifier.model,
-            tuneloop_core::config::Wire::AnthropicMessages,
-        )
-        .with_context(|| format!("resolving the classifier model `{}`", classifier.model))?;
-
-    let store = tuneloop_core::store::Store::connect(database_url).await?;
-    let blob_store = match std::env::var("BLOB_S3_BUCKET") {
+    let store = Arc::new(Store::connect(database_url).await?);
+    let blob_store = Arc::new(match std::env::var("BLOB_S3_BUCKET") {
         Ok(bucket) => {
             let prefix = std::env::var("BLOB_S3_PREFIX").unwrap_or_else(|_| "blobs".to_string());
-            tuneloop_core::blob::AnyBlobStore::S3(
-                tuneloop_core::blob::S3BlobStore::new(bucket, prefix).await,
-            )
+            AnyBlobStore::S3(tuneloop_core::blob::S3BlobStore::new(bucket, prefix).await)
         }
-        Err(_) => {
-            tuneloop_core::blob::AnyBlobStore::Local(tuneloop_core::blob::LocalFs::open(blobs)?)
-        }
-    };
+        Err(_) => AnyBlobStore::Local(tuneloop_core::blob::LocalFs::open(blobs)?),
+    });
+    let client = Arc::new(http::Client::new());
 
-    let worker = classify::Worker::new(
-        store,
-        blob_store,
-        http::Client::new(),
-        resolved,
-        classifier.model.clone(),
-    )?;
-
-    let requeued = worker.requeue_running().await?;
-    if requeued > 0 {
-        println!("requeued {requeued} row(s) left running by a previous worker");
-    }
-    println!("classifying with {}", classifier.model);
-
+    let mut held: BTreeMap<String, Held> = BTreeMap::new();
     loop {
-        let pass = worker.run_once().await?;
-        if pass.claimed > 0 {
-            println!(
-                "{} claimed · {} labelled · {} failed · ${:.4}",
-                pass.claimed, pass.labelled, pass.failed, pass.cost_usd
-            );
+        refresh(&store, &config_key, &client, &blob_store, &mut held).await;
+
+        // Sequential across organizations, for the same reason each worker is
+        // sequential within one: the whole queue is tens of rows a day, and
+        // parallel bursts into one Bedrock account earn a throttle.
+        for (org_id, entry) in held.iter() {
+            let Some(worker) = entry.worker.as_ref() else {
+                continue;
+            };
+            match worker.run_once().await {
+                Ok(pass) if pass.claimed > 0 => println!(
+                    "{org_id}  {} claimed · {} labelled · {} failed · ${:.4}",
+                    pass.claimed, pass.labelled, pass.failed, pass.cost_usd
+                ),
+                Ok(_) => {}
+                // One organization's pass failing must not stop the others and
+                // must not stop the loop: the usual cause is a database blip,
+                // and the next pass is one interval away.
+                Err(error) => eprintln!("{org_id}  pass failed: {error:#}"),
+            }
         }
+
         if once {
             return Ok(());
         }
-        // Nothing to do means nothing arrived; sleeping is the whole backpressure
-        // mechanism and it needs no more than this.
+        // Nothing to do means nothing arrived; sleeping is the whole
+        // backpressure mechanism and it needs no more than this.
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
     }
 }
 
+/// One organization's classifier, and the version it was built from.
+struct Held {
+    /// The version last *attempted*, whether or not it produced a worker. Both
+    /// halves matter: an organization that publishes a snapshot with no
+    /// `classifier:` section must not be rebuilt every pass, and one whose
+    /// snapshot will not build must not be complained about every pass.
+    version: i64,
+    /// `None` when this organization publishes no classifier, or published one
+    /// that will not build. Its turns stay unlabelled, which is the right
+    /// answer to "nobody configured a classifier".
+    worker: Option<classify::Worker<AnyBlobStore>>,
+}
+
+/// Bring the set of workers in line with what the organizations table says.
+///
+/// Fails open, like the gateway's reconcile and for the same reason: a database
+/// blip must not stop the workers that are already running. The difference is
+/// that nothing here serves traffic, so there is no state to publish and no
+/// degraded counter to keep — a pass that learns nothing changes nothing.
+async fn refresh(
+    store: &Arc<Store>,
+    config_key: &ConfigKey,
+    client: &Arc<http::Client>,
+    blobs: &Arc<AnyBlobStore>,
+    held: &mut BTreeMap<String, Held>,
+) {
+    let pointers = match store.org_pointers().await {
+        Ok(pointers) => pointers,
+        Err(error) => {
+            eprintln!(
+                "could not read organizations; keeping the workers that are running: {error}"
+            );
+            return;
+        }
+    };
+
+    // An organization that was deleted, or that has unpublished its
+    // configuration, stops being classified. Its rows stay on the queue rather
+    // than being labelled by whatever it published last, which would record a
+    // decision nobody is pointing at any more.
+    let published: BTreeMap<&str, Option<i64>> = pointers
+        .iter()
+        .map(|p| (p.org_id.as_str(), p.active_config_version))
+        .collect();
+    held.retain(|org_id, _| published.get(org_id.as_str()).is_some_and(Option::is_some));
+
+    let fetch: Vec<(String, i64)> = pointers
+        .iter()
+        .filter_map(|p| p.active_config_version.map(|v| (p.org_id.clone(), v)))
+        .filter(|(org_id, version)| held.get(org_id).map(|h| h.version) != Some(*version))
+        .collect();
+    if fetch.is_empty() {
+        return;
+    }
+
+    let snapshots = match store.snapshots(&fetch).await {
+        Ok(snapshots) => snapshots,
+        Err(error) => {
+            eprintln!("could not read published configuration; keeping what is built: {error}");
+            return;
+        }
+    };
+
+    for snapshot in &snapshots {
+        let worker = match build_worker(snapshot, config_key, store, client, blobs) {
+            Ok(Some(worker)) => {
+                println!(
+                    "{}  classifying with {} (version {})",
+                    snapshot.org_id,
+                    worker.model_id(),
+                    snapshot.version
+                );
+                match worker.requeue_running().await {
+                    Ok(n) if n > 0 => {
+                        println!("{}  requeued {n} row(s) left running", snapshot.org_id)
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("{}  requeue failed: {error:#}", snapshot.org_id),
+                }
+                Some(worker)
+            }
+            // No `classifier:` section. Not a failure: most organizations
+            // publish none, and this is the shape every deployment that has not
+            // opted in has.
+            Ok(None) => {
+                if held.contains_key(&snapshot.org_id) {
+                    println!(
+                        "{}  version {} publishes no classifier; stopping",
+                        snapshot.org_id, snapshot.version
+                    );
+                }
+                None
+            }
+            Err(error) => {
+                eprintln!(
+                    "{}  version {} will not build a classifier: {error}",
+                    snapshot.org_id, snapshot.version
+                );
+                // Whatever was labelling keeps labelling. Which model answered
+                // is recorded per row, so the older one stays traceable.
+                held.remove(&snapshot.org_id).and_then(|h| h.worker)
+            }
+        };
+        held.insert(
+            snapshot.org_id.clone(),
+            Held {
+                version: snapshot.version,
+                worker,
+            },
+        );
+    }
+}
+
+/// One published snapshot into one organization's classifier.
+///
+/// `Ok(None)` is an organization that published no `classifier:` section, which
+/// is every deployment that has not opted in. Everything that can actually go
+/// wrong — a snapshot that will not parse, a credential that will not open, a
+/// classifier model no provider serves — is an error naming that one
+/// organization and nobody else.
+///
+/// A `String` rather than a typed error, on `reconcile::build`'s precedent and
+/// for the same reason: there is exactly one consumer, the line an operator
+/// reads beside an organization that is not being classified. What
+/// distinguishes these failures is the text, not a branch anybody takes. It is
+/// also why the message is composed here rather than layered with `context` —
+/// every error in this repository inlines its own source, so a chain-rendered
+/// one prints the reason twice.
+///
+/// The model is resolved here rather than on the first row off the queue, so a
+/// worker that cannot reach it says so at build time instead of claiming a row
+/// and failing on it.
+fn build_worker(
+    snapshot: &Snapshot,
+    config_key: &ConfigKey,
+    store: &Arc<Store>,
+    client: &Arc<http::Client>,
+    blobs: &Arc<AnyBlobStore>,
+) -> Result<Option<classify::Worker<AnyBlobStore>>, String> {
+    let config = Config::from_json(snapshot.compiled.clone()).map_err(|e| e.to_string())?;
+    let Some(classifier) = config.classifier.clone() else {
+        return Ok(None);
+    };
+
+    // The same opener the gateway reads a snapshot with, so a credential sealed
+    // for another organization fails here too, and a snapshot naming an
+    // environment variable is refused rather than handed this pod's own.
+    let open: Opener<'_> = &config::snapshot_opener(config_key, &snapshot.org_id);
+    let providers = config.clone().resolve(open).map_err(|e| e.to_string())?;
+    let registry = Registry::build(providers).map_err(|e| e.to_string())?;
+
+    // Every model id the configuration names, checked in one place rather than
+    // here alone — `routing:` included, which this binary never reads.
+    config.check_models(&registry).map_err(|e| e.to_string())?;
+
+    let resolved = registry
+        .resolve(&classifier.model, Wire::AnthropicMessages)
+        .map_err(|e| format!("resolving the classifier model `{}`: {e}", classifier.model))?;
+
+    classify::Worker::new(
+        snapshot.org_id.clone(),
+        store.clone(),
+        blobs.clone(),
+        client.clone(),
+        resolved,
+        classifier.model,
+    )
+    .map(Some)
+    .map_err(|e| e.to_string())
+}
+
+/// `HH:MM:SS` in UTC. Deliberately not local time: traces get compared across
+/// machines and a local-time column is a lie the moment they do.
 fn clock(millis: u64) -> String {
     let secs = (millis / 1000) % 86_400;
     format!(

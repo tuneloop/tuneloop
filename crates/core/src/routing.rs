@@ -64,6 +64,7 @@ use crate::turn::HarnessPrompt;
 // No `Eq`: `switch_threshold_usd` is a threshold in dollars, and a float has no
 // total equality worth deriving. `PartialEq` is what the config tests compare.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Routing {
     /// The id a client names to ask for a routed model. Configured rather than
     /// a constant because it is a public name: a deployment that already has
@@ -178,6 +179,7 @@ fn default_health_cooldown_ms() -> u64 {
 
 /// One rung of the ladder.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Tier {
     pub id: String,
     /// The models that serve this tier. More than one is allowed by the shape
@@ -193,6 +195,7 @@ pub struct Tier {
 
 /// A model in a tier.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TierOption {
     /// A **gateway** model id, resolved through the registry like everything
     /// else, so credential, region, transport and price list are decided in one
@@ -205,6 +208,7 @@ pub struct TierOption {
 
 /// A rule: when the turn looks like this, use that tier.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     #[serde(rename = "match")]
     pub matches: Match,
@@ -247,6 +251,7 @@ fn covers(pattern: &str, label: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Match {
     /// Names from [`TaskType::ALL`], or a trailing-`*` prefix of one. Validated
     /// at load.
@@ -2417,8 +2422,8 @@ rules:
 
     /// §9's first property: a lineage that crosses the boundary moves **once**
     /// and stays moved. Oscillating at the boundary rebuilds the prompt cache
-    /// every turn — `router.config.yaml` records 39,233 tokens written against
-    /// a warm 38.8K read — which is the failure the references shipped.
+    /// every turn — measured at 39,233 tokens written against a warm 38.8K
+    /// read — which is the failure the references shipped.
     ///
     /// The loop is the lineage: each turn inherits what the last one routed to,
     /// which is what the shadow's pin refresh does for real.
@@ -4272,7 +4277,7 @@ tiers:
     fn registry(yaml: &str) -> Registry {
         let providers = crate::config::Config::from_yaml(yaml, "test")
             .expect("parses")
-            .resolve(&|_| Some("test-credential".to_string()))
+            .resolve(&|_| Ok("test-credential".to_string()))
             .expect("resolves");
         Registry::build(providers).expect("builds")
     }

@@ -260,7 +260,6 @@ crates/
     src/routes/{messages,openai,models,passthrough,health}.rs
   cli/                      [bin] router — keys, tail, show, stats
 migrations/001_init.sql
-router.config.yaml
 deploy/docker-compose.yml   postgres
 ```
 

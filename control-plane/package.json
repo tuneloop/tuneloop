@@ -1,0 +1,25 @@
+{
+  "name": "tuneloop-control-plane",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@9.15.4",
+  "scripts": {
+    "build": "pnpm --filter @tuneloop/cp-server build",
+    "typecheck": "tsc -p tsconfig.json && tsc -p apps/server/src/web/tsconfig.json",
+    "test": "vitest run",
+    "dev": "pnpm --filter @tuneloop/cp-server dev",
+    "migrate": "tsx packages/store/src/migrate-cli.ts",
+    "emit-snapshots": "tsx scripts/emit-snapshots.ts",
+    "emit-vectors": "tsx scripts/emit-vectors.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.9"
+  }
+}

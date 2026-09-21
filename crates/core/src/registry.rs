@@ -55,10 +55,11 @@ pub struct Resolved {
     /// Metered or subscription. Decides whether a recorded cost is an invoice
     /// or plan consumption; see `config::Billing`.
     pub billing: Billing,
-    /// The credential variable this provider asked for and did not get, when
-    /// `optional` let the gateway boot anyway. Routing still reaches it; the
-    /// request is refused with this named, rather than silently rerouted.
-    pub missing_credential_env: Option<String>,
+    /// Set when `optional` let the gateway start without a credential this
+    /// provider asked for. Routing still reaches it; the request is refused
+    /// with a pointer at the fix, rather than silently rerouted to whichever
+    /// provider the wire defaults to and billed somewhere nobody meant.
+    pub credential_absent: bool,
     /// Whether this provider accepts the caller's own credential in place of
     /// ours. See `ResolvedProvider::allow_client_credential`.
     pub allow_client_credential: bool,
@@ -351,7 +352,7 @@ impl Registry {
             credential: provider.credential.clone(),
             price_list: provider.price_list.clone(),
             billing: provider.billing,
-            missing_credential_env: provider.missing_credential_env.clone(),
+            credential_absent: provider.credential_absent,
             allow_client_credential: provider.allow_client_credential,
             strip_path_prefix: provider.strip_path_prefix.clone(),
             upstream_model,
@@ -409,10 +410,15 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    /// These fixtures are about model ids, so the opener answers any blob with
+    /// the same string and the sealed values below are never meaningful. What
+    /// still matters is *whether* a provider carries one: bedrock cannot be
+    /// called unauthenticated, so a bedrock fixture without a credential is
+    /// refused before it reaches the registry.
     fn registry(yaml: &str) -> Registry {
         let providers = Config::from_yaml(yaml, "test")
             .expect("parses")
-            .resolve(&|_| Some("test-credential".to_string()))
+            .resolve(&|_| Ok("test-credential".to_string()))
             .expect("resolves");
         Registry::build(providers).expect("builds")
     }
@@ -422,13 +428,10 @@ providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: https://api.anthropic.com
-    api_key_env: K
-    default: true
     models: ["claude-*"]
   - id: zai
     wire: anthropic_messages
     base_url: https://api.z.ai/api/anthropic
-    api_key_env: K
     models:
       - id: glm-5.2
         upstream_id: glm-5.2-turbo
@@ -522,12 +525,10 @@ providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: https://api.anthropic.com
-    api_key_env: K
     models: ["claude-haiku-4-5", "claude-*"]
   - id: openai
     wire: openai_responses
     base_url: https://api.openai.com
-    api_key_env: K
     models: ["gpt-5.6-sol", "gpt-*"]
 "#;
 
@@ -544,12 +545,10 @@ providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: https://api.anthropic.com
-    api_key_env: K
     models: ["gpt-5.6-sol"]
   - id: openai
     wire: openai_responses
     base_url: https://api.openai.com
-    api_key_env: K
     models: ["gpt-*"]
 "#,
         );
@@ -615,13 +614,10 @@ providers:
   - id: openai
     wire: openai_responses
     base_url: https://api.openai.com
-    api_key_env: K
-    default: true
     models: ["gpt-*", "o*"]
   - id: opencode-go
     wire: anthropic_messages
     base_url: https://opencode.ai/zen/go
-    api_key_env: K
     models:
       - id: opencode-go-deepseek-v4.1-flash
         upstream_id: deepseek-v4.1-flash
@@ -652,13 +648,10 @@ providers:
   - id: native
     wire: openai_responses
     base_url: https://a.test
-    api_key_env: K
-    default: true
     models: ["shared-model"]
   - id: translated
     wire: anthropic_messages
     base_url: https://b.test
-    api_key_env: K
     models: ["shared-model"]
 "#,
         );
@@ -672,13 +665,10 @@ providers:
   - id: openai
     wire: openai_responses
     base_url: https://api.openai.com
-    api_key_env: K
-    default: true
     models: ["gpt-*", "o*"]
   - id: opencode-go
     wire: anthropic_messages
     base_url: https://opencode.ai/zen/go
-    api_key_env: K
     models:
       - id: opencode-go-deepseek-v4.1-flash
         upstream_id: deepseek-v4.1-flash
@@ -731,7 +721,6 @@ providers:
   - id: legacy
     wire: openai_chat_completions
     base_url: https://legacy.test
-    api_key_env: K
     models: ["some-model"]
 "#,
         );
@@ -748,7 +737,6 @@ providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: https://api.anthropic.com
-    api_key_env: K
     models: ["claude-opus-5"]
 "#,
         );
@@ -766,7 +754,6 @@ providers:
   - id: legacy
     wire: openai_chat_completions
     base_url: https://legacy.test
-    api_key_env: K
     models: ["some-model"]
 "#,
         );
@@ -792,7 +779,6 @@ providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: https://api.anthropic.com
-    api_key_env: K
     models: ["claude-opus-5"]
 "#,
         );
@@ -878,15 +864,15 @@ providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: https://api.anthropic.com
-    api_key_env: K
-    default: true
     models: ["claude-haiku-*"]
   - id: bedrock
     wire: anthropic_messages
     transport: bedrock
     region: us-east-1
-    access_key_env: A
-    secret_key_env: S
+    credential:
+      kind: aws
+      access_key: {nonce: "00", ciphertext: "00"}
+      secret_key: {nonce: "00", ciphertext: "00"}
     models:
       - id: "claude-opus-*"
         upstream_id: "us.anthropic.claude-opus-4-5-v1:0"
@@ -986,8 +972,6 @@ providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: https://api.anthropic.com
-    api_key_env: K
-    default: true
     models:
       - claude-opus-5
       - claude-haiku-4-5

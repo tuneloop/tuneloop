@@ -32,6 +32,7 @@ use crate::client::TransportClient;
 use crate::error::{bad_request, forbidden, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
+use crate::orgs::{OrgRuntime, Orgs};
 use tuneloop_core::config::{Billing, Credential, Transport};
 use tuneloop_core::record::{anthropic_limits_from, redact_headers, AnthropicLimits};
 use tuneloop_core::translate::{self, Encoder};
@@ -39,11 +40,17 @@ use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
 pub struct AppState {
-    pub registry: Arc<Registry>,
-    /// The tier list, when this gateway routes. `None` is a gateway with no
-    /// `routing:` section, where every request is served the model it names and
-    /// nothing below ever branches.
-    pub routing: Option<Arc<Routing>>,
+    /// Every organization this gateway serves, and what each one is configured
+    /// to do.
+    ///
+    /// The registry, the tier ladder and the classifier used to live here, one
+    /// of each for the whole process. They are per-tenant facts and they moved
+    /// behind this map: a handler reaches them through `key.org`, having been
+    /// handed exactly the one the presented key belongs to. Nothing in a
+    /// handler can name an organization it was not given, because there is no
+    /// way to ask this map a question without an org id and the only source of
+    /// one is the extractor.
+    pub orgs: Orgs,
     /// What each lineage is already running on. Shared with the capture task,
     /// which writes and refreshes what this reads: R3 splits the two halves
     /// across the seam, so that the read happens where it is acted on and the
@@ -55,11 +62,6 @@ pub struct AppState {
     /// so `Warmth` moved from a thing the shadow recorded to a thing a decision
     /// is made of.
     pub prefixes: Arc<dyn PrefixTable>,
-    /// What kind of work a turn is asking for, answered before it dispatches.
-    /// `None` is a gateway with no `classifier:` section, or one that routes
-    /// nothing — either way, R3's behaviour: every decision is the default
-    /// tier and no call is made.
-    pub classifier: Option<Arc<crate::classifier::Classifier>>,
     pub client: TransportClient,
     pub keys: KeySet,
     /// The recorder. `None` disables capture entirely.
@@ -72,11 +74,30 @@ pub struct AppState {
     /// converge on within one request. Keeping it local is what keeps the
     /// inheriting path free of a third round trip.
     pub health: Arc<LocalHealth>,
+    /// The bearer the control plane presents to `/internal/config/*`, derived
+    /// from `TUNELOOP_CONFIG_KEY` (see [`ConfigKey::derive_token`]).
+    ///
+    /// The **token** and not the key. Validation needs to authenticate the
+    /// caller and has no business being able to decrypt a credential, and every
+    /// handler in this module can reach `AppState`, so putting the master key
+    /// here would put it one `?state` away from a `tracing` call.
+    pub validator_token: Arc<str>,
 }
+
+/// The domain-separating label for the validator's bearer token. Changing it
+/// invalidates every control plane's token at once, which is the intended way
+/// to retire a compromised one without rotating the master key.
+pub const VALIDATOR_TOKEN_LABEL: &str = "tuneloop-validator-v1";
 
 impl FromRef<AppState> for KeySet {
     fn from_ref(state: &AppState) -> Self {
         state.keys.clone()
+    }
+}
+
+impl FromRef<AppState> for Orgs {
+    fn from_ref(state: &AppState) -> Self {
+        state.orgs.clone()
     }
 }
 
@@ -91,11 +112,163 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         .route("/v1/route", get(route))
+        // The control plane's three calls. Not part of the data plane: they
+        // carry no organization, touch no store, and answer from the document
+        // in front of them.
+        .route("/internal/config/validate", post(validate_config))
+        .route("/internal/config/vocabulary", get(config_vocabulary))
+        .route("/internal/config/parse", post(parse_config_source))
         .fallback(catch_all)
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
         // that routinely, so this would fail on roughly request one.
         .layer(DefaultBodyLimit::disable())
         .with_state(state)
+}
+
+/// Check a candidate configuration, for the control plane.
+///
+/// **The authority, and deliberately in this binary.** The checks are ~15
+/// invariants that depend on nothing but the document -- a model may appear in
+/// at most one tier, overlapping rules must be comparable, `effort:` on a tier
+/// option parses only to be refused -- and the control plane could reimplement
+/// them in TypeScript. Two implementations would eventually disagree about what
+/// one tenant's configuration means, and the disagreement would surface as a
+/// snapshot the control plane accepted and the gateway then refused, thirty
+/// seconds later, in a log nobody is reading. Calling the same function the
+/// gateway loads with makes drift structurally impossible rather than merely
+/// discouraged.
+///
+/// It is a *pure function of the body*: no organization, no store, no master
+/// key. That is what `tuneloop_core::config::structural_opener` buys, and it is
+/// why this route sits outside the data plane's auth entirely.
+///
+/// Authenticated all the same. Compiling globs to ranked regexes is real work,
+/// and an unauthenticated endpoint that does it on request is a lever anyone
+/// who can reach the port may pull. The bearer is derived from the master key
+/// both processes already hold, so there is no second secret to distribute --
+/// and no deployment that ends up running without one.
+async fn validate_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let document: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return bad_request(&format!("the request body is not JSON: {error}")),
+    };
+    // `{ "compiled": <document> }`, so the request can grow a sibling field --
+    // a version label, a dry-run flag -- without the body's shape changing
+    // meaning.
+    let candidate = match document.get("compiled") {
+        Some(candidate) => candidate.clone(),
+        None => return bad_request("the request body needs a `compiled` field"),
+    };
+    axum::Json(tuneloop_core::validate::validate(candidate)).into_response()
+}
+
+/// YAML source to the document the other two endpoints speak.
+///
+/// **The control plane does not parse YAML**, and this is why it does not have
+/// to. A configuration file has to mean the same thing whether it is published
+/// with `router publish --config` or pasted into a browser, and two parsers in
+/// two languages agreeing about duplicate keys, about `no` as a boolean, and
+/// about what counts as a number is a property to be tested rather than
+/// assumed. `parse_source` is the one parser; this is the door to it.
+///
+/// It hands back the document *as written*, not a parsed `Config`. Parsing
+/// into `Config` here would throw away what the caller most needs -- a
+/// misspelled capability is absorbed by `ModelSpec`'s flattened map rather
+/// than refused, and the five `*_env` fields a pre-R5 file still carries would
+/// fail the whole document on the first of them rather than being reported as
+/// the credentials they are. Both are the caller's to answer, and it can only
+/// answer them if it gets the keys.
+///
+/// A refusal is a 400 carrying the line and column, because the thing on the
+/// other end is a textarea with a caret to put somewhere.
+async fn parse_config_source(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let request: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return bad_request(&format!("the request body is not JSON: {error}")),
+    };
+    // `{ "source": "<yaml>" }`, for the same reason `validate` takes
+    // `{ "compiled": .. }`: the body can grow a sibling without its shape
+    // changing meaning.
+    let Some(source) = request.get("source").and_then(|v| v.as_str()) else {
+        return bad_request("the request body needs a `source` field holding the document");
+    };
+    match tuneloop_core::validate::parse_source(source) {
+        Ok(document) => axum::Json(serde_json::json!({ "document": document })).into_response(),
+        // Not `bad_request`: that shape is the upstream-style `{error: {...}}`
+        // a proxied client expects, and this caller is the control plane, which
+        // renders the location beside a line of somebody's YAML.
+        Err(error) => (
+            http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.message, "location": error.location })),
+        )
+            .into_response(),
+    }
+}
+
+/// Every closed set the editing UI has to offer exactly.
+///
+/// `TaskType`, `Complexity` and `HarnessPrompt` are Rust enums that rule
+/// validation is written against. A form offering a name this binary does not
+/// know produces a configuration that reads as configured and routes nothing,
+/// which is exactly what `UnknownTaskType` refuses -- so the form is served its
+/// options by the thing that will judge them.
+async fn config_vocabulary(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    axum::Json(tuneloop_core::validate::vocabulary()).into_response()
+}
+
+/// The refusal for a caller that does not hold the derived validator token, or
+/// `None` when it does.
+///
+/// Constant-time, and over a SHA-256 of each side rather than the presented
+/// bytes: hashing first makes the comparison independent of length, so a
+/// timing signal cannot even reveal how long a guess was. The same reasoning
+/// `routes/ingest.ts` writes down on the control-plane side.
+/// `Option<Response>` rather than `Result<(), Response>`: an axum `Response`
+/// is large enough that clippy objects to it as an `Err` variant, and "the
+/// refusal, if there is one" is what the call sites actually read.
+fn internal_caller(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+
+    let presented = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .trim();
+    let a = Sha256::digest(presented.as_bytes());
+    let b = Sha256::digest(state.validator_token.as_bytes());
+    if bool::from(a.ct_eq(&b)) {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::UNAUTHORIZED,
+            crate::error::api_error(
+                "authentication_error",
+                "this endpoint is for the control plane; present the token derived from \
+                 $TUNELOOP_CONFIG_KEY",
+            ),
+        )
+            .into_response(),
+    )
 }
 
 /// Health, plus the one number that must never be quietly nonzero.
@@ -104,34 +277,49 @@ pub fn router(state: AppState) -> Router {
 /// will see it rather than left in a log line someone has to go looking for.
 async fn healthz(State(state): State<AppState>) -> Response {
     let dropped = state.capture.as_ref().map(|c| c.dropped()).unwrap_or(0);
-    // Which tier options are currently being routed around, and until when.
+    // How much is currently being routed around -- counted, never enumerated.
     //
     // Not part of `status`: an option in cooldown is this gateway working, not
     // failing. But it is the first thing to look at when traffic has moved off
     // the model someone expected, and since a cooldown can now be hours long --
     // a subscription window states its own reset -- "wait a minute and try
     // again" stopped being a reliable way to find out.
-    let down: Vec<_> = state
-        .health
-        .down(now_ms())
-        .into_iter()
-        .map(|down| {
-            serde_json::json!({
-                "model": down.model,
-                "until_ms": down.until_ms,
-                // Whether this moves everyone's traffic or one caller's. The
-                // caller is deliberately not named: this endpoint takes no
-                // gateway key, and which developer is out of quota is not a
-                // fact to hand to whoever can reach the port.
-                "shared": down.shared,
-            })
-        })
-        .collect();
+    //
+    // **This used to list the models, and that was a leak waiting for a second
+    // organization.** The memo holds every tenant's cooldowns, so the list named
+    // which orgs were in trouble and on which models, to anyone who could reach
+    // the port -- no gateway key required. The endpoint already withholds the
+    // caller prefix for exactly this reason, so enumerating here contradicted an
+    // invariant this handler had already stated about itself.
+    //
+    // Counts keep what an operator actually comes here for -- is anything being
+    // routed around, and is it one tenant or the whole gateway -- and a count
+    // cannot name a model, a tenant or a caller. Which models are down is a
+    // question only a caller authenticated as that tenant may ask, and there is
+    // no endpoint that answers it today.
+    let down = state.health.down(now_ms());
+    let orgs_degraded: HashSet<&str> = down.iter().map(|d| d.tenant.as_str()).collect();
+    // The other kind of trouble, and a different one: `orgs_degraded` counts
+    // organizations routing around a model that refused, which is the system
+    // working. These count organizations whose *configuration* is the problem —
+    // `orgs_refusing` is how many are getting a 503, and `orgs_stale` is how
+    // many are serving a previous snapshot because their latest one would not
+    // load. Without the second number a rollback is invisible: an organization
+    // running happily on version 3 because version 4 was malformed looks
+    // exactly like one running happily on version 4.
+    //
+    // Counts, for the same reason as above. Which organization is stale is a
+    // question this unauthenticated endpoint must not answer.
+    let orgs = state.orgs.counts();
     axum::Json(serde_json::json!({
-        "status": if dropped == 0 { "ok" } else { "degraded" },
+        "status": if dropped == 0 && orgs.broken == 0 { "ok" } else { "degraded" },
         "capture": if state.capture.is_some() { "on" } else { "off" },
         "traces_dropped": dropped,
-        "models_down": down,
+        "models_down": down.len(),
+        "orgs_degraded": orgs_degraded.len(),
+        "orgs_serving": orgs.live + orgs.stale,
+        "orgs_stale": orgs.stale,
+        "orgs_refusing": orgs.broken,
     }))
     .into_response()
 }
@@ -142,8 +330,9 @@ async fn healthz(State(state): State<AppState>) -> Response {
 /// Anthropic and OpenAI disagree about the shape of this response and share the
 /// path, so we emit a superset: each entry carries both vocabularies and each
 /// client reads the half it understands.
-async fn models(State(state): State<AppState>, _key: ApiKey) -> Response {
-    let entries: Vec<_> = state
+async fn models(key: ApiKey) -> Response {
+    let entries: Vec<_> = key
+        .org
         .registry
         .advertised_models()
         .into_iter()
@@ -196,7 +385,7 @@ struct RouteQuery {
 async fn route(
     State(state): State<AppState>,
     Query(params): Query<RouteQuery>,
-    _key: ApiKey,
+    key: ApiKey,
 ) -> Response {
     if params.session_id.is_empty() {
         // `Lineage::read` would fold this into the anonymous lineage — the one
@@ -212,9 +401,9 @@ async fn route(
         session_id: Some(params.session_id),
         agent_id: None,
     };
-    let key = PinKey::new(CacheScope::SELF_HOSTED, &lineage);
+    let pin_key = PinKey::new(&key.org_id, &lineage);
 
-    let pin = match state.pins.read(&key, now_ms()).await {
+    let pin = match state.pins.read(&pin_key, now_ms()).await {
         Ok(Some(pin)) => pin,
         // A miss is an answer. The pin expiring *means* the next request
         // decides afresh, so naming the last model we happened to remember
@@ -236,7 +425,7 @@ async fn route(
     // actually on, rather than by a `t1`/`t3` string whose meaning it would
     // have to know. A gateway configured with four tiers must not have its most
     // expensive one painted as cheap.
-    let tier = state.routing.as_ref().and_then(|routing| {
+    let tier = key.org.routing.as_ref().and_then(|routing| {
         let tier = routing.tier_of(&pin.model)?;
         Some(serde_json::json!({
             "id": tier.id,
@@ -340,15 +529,23 @@ async fn count_tokens(
     //
     // Which is why this is not a parse the endpoint can skip its way around: it
     // needs no turn read, but it does need the pin.
-    let mut in_flight = InFlight::begin(&key.prefix, Method::POST.as_str(), uri.path(), &headers);
+    let mut in_flight = InFlight::begin(
+        &key.org_id,
+        &key.prefix,
+        Method::POST.as_str(),
+        uri.path(),
+        &headers,
+    );
     in_flight.wire = Wire::AnthropicMessages;
     in_flight.model_requested = Some(model.clone());
+    in_flight.health_cooldown_ms = key.org.health_cooldown_ms();
 
-    let route = match state.routing.as_deref() {
-        Some(routing) if routing.routes(&model) => {
+    let route = match key.org.routing_for(&model) {
+        Some(routing) => {
             let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
             let models = RegistryModels::new(
-                &state.registry,
+                &key.org.registry,
+                &key.org_id,
                 Wire::AnthropicMessages,
                 state.health.as_ref(),
                 caller_of(&key, &headers),
@@ -374,7 +571,7 @@ async fn count_tokens(
     };
     let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
 
-    let resolved = match state.registry.resolve(serving, Wire::AnthropicMessages) {
+    let resolved = match key.org.registry.resolve(serving, Wire::AnthropicMessages) {
         Ok(resolved) => resolved,
         Err(error) => return not_found(&error.to_string()),
     };
@@ -386,6 +583,7 @@ async fn count_tokens(
             &resolved,
             in_flight,
             key.client_credential_available,
+            key.org.version,
             &Method::POST,
             &uri,
             &headers,
@@ -442,7 +640,8 @@ async fn bedrock_count_tokens(
 
     // Transform the body: strip model/stream, inject anthropic_version, wrap
     // in the CountTokens envelope.
-    let transformed = match bedrock_req::transform_count_tokens_request(&body) {
+    let betas = bedrock_betas(&inbound_headers, &resolved.upstream_model);
+    let transformed = match bedrock_req::transform_count_tokens_request(&body, &betas) {
         Ok(t) => {
             if !t.dropped.is_empty() {
                 tracing::debug!(
@@ -473,7 +672,12 @@ async fn bedrock_count_tokens(
     in_flight.upstream_url = uri.to_string();
     in_flight.request_body = client_body;
 
-    let plan = match credential_plan(&resolved, key.client_credential_available, &inbound_headers) {
+    let plan = match credential_plan(
+        &resolved,
+        key.client_credential_available,
+        &inbound_headers,
+        key.org.version,
+    ) {
         Ok(plan) => plan,
         Err(response) => return response,
     };
@@ -757,8 +961,18 @@ async fn proxy(
         Wire::AnthropicMessages => Wire::AnthropicMessages,
         Wire::OpenaiResponses | Wire::OpenaiChatCompletions => Wire::OpenaiResponses,
     };
-    let mut in_flight = InFlight::begin(&key.prefix, method.as_str(), uri.path(), &headers);
+    let mut in_flight = InFlight::begin(
+        &key.org_id,
+        &key.prefix,
+        method.as_str(),
+        uri.path(),
+        &headers,
+    );
     in_flight.wire = wire;
+    // Snapshotted here, where the organization's configuration is in hand. The
+    // writer that reads it runs after the response, by which time a republish
+    // may have changed the number.
+    in_flight.health_cooldown_ms = key.org.health_cooldown_ms();
 
     // Who the health memo's answers are about, for every decision below. Read
     // once here rather than per option: it is a property of the request, and
@@ -798,16 +1012,15 @@ async fn proxy(
     // reshaped for the model that refused, so asking *that* what the request
     // needs would report the remedy rather than the requirement -- and could
     // pick a sibling that 400s on the thing the first model was reshaped for.
-    let (mut route, demands) = match state.routing.as_deref() {
-        Some(routing) if routing.routes(&model) => {
+    let (mut route, demands) = match key.org.routing_for(&model) {
+        Some(routing) => {
             let (route, demands) = route_auto(
+                &key.org,
                 routing,
-                &state.registry,
                 &*state.pins,
                 &*state.prefixes,
                 state.health.as_ref(),
                 caller,
-                state.classifier.as_deref(),
                 &mut in_flight,
                 &mut timings,
                 wire,
@@ -821,7 +1034,7 @@ async fn proxy(
         _ => (None, Demands::default()),
     };
     let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
-    let mut resolution = state.registry.resolve(serving, protocol);
+    let mut resolution = key.org.registry.resolve(serving, protocol);
 
     // A **tier** model that does not resolve is impossible: `check_models`
     // proves every one of them against this registry before the process
@@ -833,7 +1046,7 @@ async fn proxy(
     // happened (§8, `target_unresolvable`).
     if let (Err(error), Some(held)) = (&resolution, route.as_mut()) {
         if held.reason == RouteReason::Inherited {
-            if let Some(routing) = state.routing.as_deref() {
+            if let Some(routing) = key.org.routing.as_ref() {
                 tracing::warn!(
                     pinned = %held.model,
                     %error,
@@ -845,8 +1058,13 @@ async fn proxy(
                 // underneath it, so there is nothing here a label would change.
                 // `Incumbent::None` is the literal truth -- the thing it was
                 // running on is exactly what stopped resolving.
-                let models =
-                    RegistryModels::new(&state.registry, protocol, state.health.as_ref(), caller);
+                let models = RegistryModels::new(
+                    &key.org.registry,
+                    &key.org_id,
+                    protocol,
+                    state.health.as_ref(),
+                    caller,
+                );
                 *held = Route {
                     reason: RouteReason::TargetUnresolvable,
                     ..routing.resolve(
@@ -858,7 +1076,7 @@ async fn proxy(
                         &Demands::default(),
                     )
                 };
-                resolution = state.registry.resolve(&held.model, protocol);
+                resolution = key.org.registry.resolve(&held.model, protocol);
             }
         }
     }
@@ -889,7 +1107,7 @@ async fn proxy(
     // of a pointer.
     let client_body = body.clone();
     let body = match route.as_ref() {
-        Some(route) => reshape(&state.registry, &route.model, body),
+        Some(route) => reshape(&key.org.registry, &route.model, body),
         None => body,
     };
 
@@ -900,6 +1118,7 @@ async fn proxy(
         &resolved,
         in_flight,
         key.client_credential_available,
+        key.org.version,
         &method,
         uri,
         &headers,
@@ -916,7 +1135,7 @@ async fn proxy(
     // Everything below is R9, and every exit from it is `refused_upstream` --
     // the client gets exactly the answer it got before this milestone unless a
     // sibling actually served.
-    let (Some(routing), Some(route)) = (state.routing.as_deref(), route) else {
+    let (Some(routing), Some(route)) = (key.org.routing.as_ref(), route) else {
         // Named traffic, or no routing at all. The verbatim guarantee: the
         // client asked for a model by name and there is no sibling it consented
         // to, so the refusal is the answer.
@@ -957,7 +1176,7 @@ async fn proxy(
     // five-hour window.
     let scope = refused.captured.in_flight.health_scope();
     state.health.mark_down(
-        &HealthKey::new(CacheScope::SELF_HOSTED, scope, &refused_model),
+        &HealthKey::new(&key.org_id, scope, &refused_model),
         now,
         cooldown,
     );
@@ -969,7 +1188,13 @@ async fn proxy(
         "a tier option refused; looking for a sibling in its own tier"
     );
 
-    let models = RegistryModels::new(&state.registry, protocol, state.health.as_ref(), caller);
+    let models = RegistryModels::new(
+        &key.org.registry,
+        &key.org_id,
+        protocol,
+        state.health.as_ref(),
+        caller,
+    );
     let next = routing.divert(route, &models, &demands);
     if next.model == refused_model {
         // A one-option tier, or one whose every other option the memo also has
@@ -978,7 +1203,7 @@ async fn proxy(
         return refused_upstream(state.capture.as_ref(), refused);
     }
 
-    let resolved = match state.registry.resolve(&next.model, protocol) {
+    let resolved = match key.org.registry.resolve(&next.model, protocol) {
         Ok(resolved) => resolved,
         Err(error) => {
             // `check_models` proves every tier option against this registry
@@ -1015,10 +1240,11 @@ async fn proxy(
         &resolved,
         in_flight,
         key.client_credential_available,
+        key.org.version,
         &method,
         uri,
         &headers,
-        reshape(&state.registry, &next.model, client_body),
+        reshape(&key.org.registry, &next.model, client_body),
         timings,
     )
     .await
@@ -1056,8 +1282,18 @@ async fn proxy(
 /// probe *for*.
 #[allow(clippy::too_many_arguments)]
 async fn route_auto(
+    // The registry, the tier ladder and the classifier used to arrive here as
+    // three parameters from three fields of one process-wide state. They are
+    // one organization's configuration and they now travel as one value, which
+    // is what makes it impossible to hand this function one tenant's registry
+    // and another's ladder.
+    org: &OrgRuntime,
+    // `org.routing`, already proven present and proven to route the id the
+    // client named -- see `OrgRuntime::routing_for`. Passed alongside `org`
+    // rather than re-derived from it, because re-deriving means an `else` for a
+    // case the caller has ruled out, and an unreachable branch in a function
+    // that must return a `Route` has to invent one.
     routing: &Routing,
-    registry: &Registry,
     pins: &dyn PinTable,
     prefixes: &dyn PrefixTable,
     health: &dyn Health,
@@ -1065,7 +1301,6 @@ async fn route_auto(
     // The memo's answers are scoped to it, so it has to reach every
     // `RegistryModels` the decision consults.
     caller: Option<&str>,
-    classifier: Option<&crate::classifier::Classifier>,
     in_flight: &mut InFlight,
     timings: &mut Timings,
     wire: Wire,
@@ -1073,6 +1308,18 @@ async fn route_auto(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> (Route, Demands) {
+    // Whose decision this is. Cloned out of `in_flight` once rather than
+    // borrowed from it, because `read_pin` below takes it mutably and a live
+    // borrow of one field would block that for the whole function. One small
+    // allocation on a path that already parses the request body.
+    //
+    // Read off the in-flight record rather than taken as a parameter so there
+    // is exactly one answer to "which tenant is this request": the same string
+    // the capture record carries into the writer, so the pin the request path
+    // reads and the pin the writer stamps cannot land in different scopes.
+    let tenant = in_flight.org_id.clone();
+    let tenant = tenant.as_str();
+
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     // Parsed once, and read three times: turn detection needs it, the
     // classifier's extractor needs it, and so do the anchors the probe walks.
@@ -1109,7 +1356,7 @@ async fn route_auto(
 
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
-    let models = RegistryModels::new(registry, protocol, health, caller);
+    let models = RegistryModels::new(&org.registry, tenant, protocol, health, caller);
 
     if turn.inherits() {
         let (pin, sized) = read_pin(pins, in_flight).await;
@@ -1144,11 +1391,12 @@ async fn route_auto(
     let lineage = in_flight.lineage.clone();
     let now_ms = in_flight.received_at_ms;
     let (classified, standing) = tokio::join!(
-        classify_turn(classifier, wire, header, parsed.as_ref()),
+        classify_turn(org.classifier.as_ref(), wire, header, parsed.as_ref()),
         incumbent_of(
             pins,
             prefixes,
-            registry,
+            &org.registry,
+            tenant,
             protocol,
             &lineage,
             now_ms,
@@ -1281,6 +1529,11 @@ fn reshape(registry: &Registry, gateway_model: &str, body: Bytes) -> Bytes {
 /// anything, which is the exact failure this whole change exists to remove.
 struct RegistryModels<'a> {
     registry: &'a Registry,
+    /// Whose memo to ask. The health memo holds every organization's cooldowns,
+    /// so without this a candidate would read as down because a *different*
+    /// org's credential is rate-limited — moving traffic on someone else's
+    /// evidence, which is the one thing `HealthKey`'s tenant exists to stop.
+    tenant: &'a str,
     protocol: Wire,
     /// The memo, and the instant to read it as of.
     ///
@@ -1312,12 +1565,14 @@ struct RegistryModels<'a> {
 impl<'a> RegistryModels<'a> {
     fn new(
         registry: &'a Registry,
+        tenant: &'a str,
         protocol: Wire,
         health: &'a dyn Health,
         caller: Option<&'a str>,
     ) -> Self {
         Self {
             registry,
+            tenant,
             protocol,
             health,
             now_ms: crate::capture::now_ms(),
@@ -1339,7 +1594,7 @@ impl Models for RegistryModels<'_> {
         let mut facts = model_facts(&resolved);
         facts.down = self.health.is_down(
             &HealthKey::new(
-                CacheScope::SELF_HOSTED,
+                self.tenant,
                 health_scope_for(&resolved, self.caller),
                 gateway_model,
             ),
@@ -1358,6 +1613,23 @@ impl Models for RegistryModels<'_> {
             .copied()
             .unwrap_or(Probe::Known(Warmth::Cold))
     }
+}
+
+/// The betas this request may carry into a Bedrock body.
+///
+/// Reads every `anthropic-beta` header the client sent -- plural, because a
+/// client may split one list across several -- and asks `betas_for` which of
+/// them Bedrock takes on *this* model. The header itself is still forwarded,
+/// like every other header, and Bedrock still ignores it; the body is what
+/// decides.
+fn bedrock_betas(headers: &HeaderMap, upstream_model: &str) -> Vec<String> {
+    tuneloop_core::bedrock::betas_for(
+        headers
+            .get_all("anthropic-beta")
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+        upstream_model,
+    )
 }
 
 /// Whose quota a refusal of *this* model would be about.
@@ -1407,7 +1679,7 @@ fn model_facts(resolved: &Resolved) -> ModelFacts {
             tuneloop_core::classify::price_key(resolved),
             &resolved.upstream_model,
         ),
-        unavailable: resolved.missing_credential_env.is_some(),
+        unavailable: resolved.credential_absent,
         // Filled in by `RegistryModels`, which is the only thing that holds a
         // memo to ask. Left false here so that the registry's answer stays a
         // statement about configuration alone.
@@ -1450,6 +1722,10 @@ async fn incumbent_of<'a>(
     pins: &dyn PinTable,
     prefixes: &dyn PrefixTable,
     registry: &Registry,
+    // The organization asking. Every pin and cache scope built below is
+    // partitioned by it -- see `CacheScope`, which is explicit that a shared
+    // scope would make one tenant's warmth an oracle for another's traffic.
+    tenant: &str,
     protocol: Wire,
     lineage: &tuneloop_core::lineage::Lineage,
     now_ms: u64,
@@ -1457,7 +1733,7 @@ async fn incumbent_of<'a>(
     wire: Wire,
     candidates: impl Iterator<Item = &'a str>,
 ) -> Incumbency {
-    let key = PinKey::new(CacheScope::SELF_HOSTED, lineage);
+    let key = PinKey::new(tenant, lineage);
     // The size travels beside the lookup rather than inside it: `PinLookup` is
     // the branch table's input and answers *what is this lineage running on*,
     // which a number about the conversation's size is no part of.
@@ -1487,11 +1763,7 @@ async fn incumbent_of<'a>(
     let Ok(resolved) = registry.resolve(model, protocol) else {
         return Incumbency::inherited(pin.clone(), sized);
     };
-    let scope = CacheScope::new(
-        CacheScope::SELF_HOSTED,
-        &resolved.provider_id,
-        &resolved.upstream_model,
-    );
+    let scope = CacheScope::new(tenant, &resolved.provider_id, &resolved.upstream_model);
     let anchors: Anchors = cache::anchors_of(value, wire);
     let warmth = match prefixes.probe(scope, &anchors, now_ms).await {
         Ok(warmth) => Probe::Known(warmth),
@@ -1519,11 +1791,7 @@ async fn incumbent_of<'a>(
         };
         scopes.insert(
             candidate.to_string(),
-            CacheScope::new(
-                CacheScope::SELF_HOSTED,
-                &resolved.provider_id,
-                &resolved.upstream_model,
-            ),
+            CacheScope::new(tenant, &resolved.provider_id, &resolved.upstream_model),
         );
     }
     // Keyed by scope, not by name: two ids naming one upstream model share an
@@ -1623,7 +1891,7 @@ impl Incumbency {
 /// and how big the conversation is decides nothing there -- it is a demand,
 /// and it reaches the decision the way every other demand does.
 async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, Option<u64>) {
-    let key = PinKey::new(CacheScope::SELF_HOSTED, &in_flight.lineage);
+    let key = PinKey::new(&in_flight.org_id, &in_flight.lineage);
     let (lookup, sized) = match pins.read(&key, in_flight.received_at_ms).await {
         Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
         Ok(None) => (PinLookup::Missing, None),
@@ -1660,6 +1928,10 @@ async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, 
 /// the condition is the *pair*: a provider holding no credential and not
 /// opting in is an upstream that wants no credential — a local model server —
 /// and attaching nothing is the right answer there.
+///
+/// `config_version` names the snapshot this refusal was decided under. It is
+/// `None` only while the gateway still boots from a YAML file, which has no
+/// version to name.
 // A `Response` is a chunky `Err`, but this is the request path: both callers
 // return it immediately, so there is nothing to gain by boxing it first.
 #[allow(clippy::result_large_err)]
@@ -1667,6 +1939,7 @@ fn credential_plan<'a>(
     resolved: &'a Resolved,
     client_credential_available: bool,
     inbound_headers: &HeaderMap,
+    config_version: Option<i64>,
 ) -> Result<CredentialPlan<'a>, Response> {
     if resolved.allow_client_credential
         && client_credential_available
@@ -1689,12 +1962,20 @@ fn credential_plan<'a>(
     // models cannot fall through to the wire's default and reach an account
     // nobody meant to bill, and the 403 names the variable rather than leaving
     // the caller to interpret an upstream 401.
-    if let Some(var) = &resolved.missing_credential_env {
+    if resolved.credential_absent {
         return Err(forbidden(&format!(
-            "provider `{}` has no credential: `{var}` is unset. It is marked `optional`, \
-             so the gateway started without it; set the variable and restart to use \
-             these models.",
+            "provider `{}` has no credential. It is marked `optional`, so this gateway \
+             serves the rest of its config without it; add the credential to the \
+             provider and publish to use these models.{}",
             resolved.provider_id,
+            // Naming the version the refusal was decided under is what makes a
+            // support answer checkable: a caller who has just published sees
+            // immediately whether the gateway is still serving the old one, and
+            // the 30s reconcile explains itself instead of looking like a bug.
+            match config_version {
+                Some(v) => format!(" (serving config version {v})"),
+                None => String::new(),
+            },
         )));
     }
 
@@ -1712,6 +1993,12 @@ struct Inbound<'a> {
     uri: &'a http::Uri,
     headers: &'a HeaderMap,
     client_credential_available: bool,
+    /// Which snapshot this request is being served under, for the one refusal
+    /// that has to name it: a 403 over a credential the organization has not
+    /// supplied. `None` on a gateway configured from a file, where there is no
+    /// version and naming one would send an operator looking in the wrong
+    /// place.
+    config_version: Option<i64>,
 }
 
 /// A request the gateway refused before any upstream saw it.
@@ -1871,7 +2158,10 @@ fn outbound_for(
                 // `UnknownOperationException` and no frames at all -- a stream
                 // that closes before it starts, from the client's side.
                 if bedrock {
-                    match bedrock_req::transform_request(&converted) {
+                    match bedrock_req::transform_request(
+                        &converted,
+                        &bedrock_betas(inbound.headers, &resolved.upstream_model),
+                    ) {
                         Ok(transformed) => (
                             bedrock_req::upstream_path(
                                 &resolved.upstream_model,
@@ -1903,7 +2193,10 @@ fn outbound_for(
             }
         }
     } else if bedrock {
-        match bedrock_req::transform_request(client_body) {
+        match bedrock_req::transform_request(
+            client_body,
+            &bedrock_betas(inbound.headers, &resolved.upstream_model),
+        ) {
             Ok(transformed) => {
                 if !transformed.dropped.is_empty() {
                     // The client asked for something it is not getting. Visible
@@ -1954,6 +2247,7 @@ fn outbound_for(
         resolved,
         inbound.client_credential_available,
         inbound.headers,
+        inbound.config_version,
     ) {
         Ok(plan) => plan,
         Err(response) => return Err(Refusal::new(response, "credential_refused")),
@@ -2083,6 +2377,8 @@ async fn relay(
     resolved: &Resolved,
     mut in_flight: InFlight,
     client_credential_available: bool,
+    // The caller's organization's snapshot version -- see `Inbound`.
+    config_version: Option<i64>,
     method: &Method,
     inbound_uri: &http::Uri,
     // Borrowed, not owned, so that `proxy` can call this twice without cloning
@@ -2098,6 +2394,7 @@ async fn relay(
         uri: inbound_uri,
         headers: inbound_headers,
         client_credential_available,
+        config_version,
     };
     let outbound = match outbound_for(resolved, &body, &inbound, &mut in_flight) {
         Ok(outbound) => outbound,
@@ -2106,7 +2403,7 @@ async fn relay(
             // one pre-dispatch refusal a sibling could answer is a missing
             // credential, and routing already declines that option before the
             // request gets here: `ModelFacts::unavailable` is read from
-            // `missing_credential_env` at request time, not at startup. What is
+            // `credential_absent` at request time, not at startup. What is
             // left — no adapter for the pair, no response encoder, a URI that
             // will not build — is a permanent fact about *this* model and
             // wire, and the memo's cooldown would misreport it as transient.
@@ -2555,12 +2852,42 @@ fn requested_model(body: &Bytes) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// The memo key these tests assert on. The tenant is the one a self-hosted
-    /// deployment has, which is what the gateway passes on both the decision
-    /// path and the mark — so a test that built a key any other way would be
-    /// asserting about a partition production never touches.
+    /// The organization these tests run as.
+    ///
+    /// A literal rather than an import: the point of the tenant parameter is
+    /// that a test wanting two organizations can just pass another string, and
+    /// a shared constant is how that stops being possible.
+    const TENANT: &str = "org_test";
+
+    /// The memo key these tests assert on, built with the same tenant the
+    /// gateway passes on both the decision path and the mark — so a test that
+    /// built a key any other way would be asserting about a partition no
+    /// request ever lands in.
+    ///
+    /// Which tenant is not the point here; that these two paths agree on one
+    /// is. A test that wants to show they must *disagree* — one org's cooldown
+    /// not becoming another's — passes its own strings to `HealthKey::new`
+    /// rather than reaching for this.
     fn health_key(credential: CredentialScope<'_>, model: &str) -> HealthKey {
-        HealthKey::new(CacheScope::SELF_HOSTED, credential, model)
+        HealthKey::new(TENANT, credential, model)
+    }
+
+    /// One organization's configuration, as these tests describe it.
+    fn org_runtime(registry: Registry, routing: Option<Routing>) -> OrgRuntime {
+        OrgRuntime {
+            // No published version: these build a registry directly, the way
+            // the YAML shim does, rather than loading a snapshot.
+            version: None,
+            registry,
+            routing,
+            classifier: None,
+        }
+    }
+
+    /// A gateway serving exactly one organization -- what every test that is
+    /// not *about* tenancy wants.
+    fn one_org(registry: Registry, routing: Option<Routing>) -> Orgs {
+        Orgs::of_one(TENANT, org_runtime(registry, routing))
     }
     use std::time::Duration;
 
@@ -2645,11 +2972,11 @@ mod tests {
     /// credential at all, where the answer would be the provider's own 401 and
     /// the cause would be invisible.
     #[test]
-    fn an_optional_provider_missing_its_key_refuses_and_names_the_variable() {
+    fn an_optional_provider_missing_its_key_refuses() {
         let mut resolved = provider(false, Credential::None);
-        resolved.missing_credential_env = Some("OPENCODE_GO_API_KEY".to_string());
+        resolved.credential_absent = true;
 
-        let plan = credential_plan(&resolved, false, &HeaderMap::new());
+        let plan = credential_plan(&resolved, false, &HeaderMap::new(), None);
         let response = plan
             .err()
             .expect("a provider with no credential must refuse");
@@ -2662,15 +2989,14 @@ mod tests {
         let (capture, rx) = crate::capture::for_test();
         (
             AppState {
-                registry: Arc::new(branch_registry()),
-                routing: Some(Arc::new(branch_tiers())),
+                orgs: one_org(branch_registry(), Some(branch_tiers())),
                 pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
                 prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
-                classifier: None,
                 client: crate::client::build(),
-                keys: KeySet::from_raw_keys([TEST_KEY]),
+                keys: KeySet::for_tests(TEST_KEY, TENANT),
                 capture: Some(capture),
                 health: Arc::new(LocalHealth::new()),
+                validator_token: TEST_VALIDATOR_TOKEN.into(),
             },
             rx,
         )
@@ -2681,7 +3007,8 @@ mod tests {
     /// named request's: a refused *routed* request is the one the fallback
     /// feature needs to be able to count.
     fn routed_flight() -> InFlight {
-        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        let mut flight =
+            InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
         flight.model_requested = Some("tuneloop-auto".to_string());
         flight.record_route(Some(Route {
             tier: "t3".to_string(),
@@ -2719,7 +3046,7 @@ mod tests {
     async fn a_routed_request_refused_for_its_credential_still_records_a_row() {
         let (state, mut rx) = recording_state();
         let mut resolved = provider(false, Credential::None);
-        resolved.missing_credential_env = Some("ANTHROPIC_API_KEY".to_string());
+        resolved.credential_absent = true;
 
         let response = answered(
             relay(
@@ -2727,6 +3054,7 @@ mod tests {
                 &resolved,
                 routed_flight(),
                 false,
+                None,
                 &Method::POST,
                 &"/v1/messages".parse().unwrap(),
                 &HeaderMap::new(),
@@ -2770,6 +3098,7 @@ mod tests {
                 &resolved,
                 routed_flight(),
                 false,
+                None,
                 &Method::POST,
                 &"/v1/responses".parse().unwrap(),
                 &HeaderMap::new(),
@@ -2794,7 +3123,7 @@ mod tests {
             credential,
             price_list: "anthropic".to_string(),
             billing: Billing::Metered,
-            missing_credential_env: None,
+            credential_absent: false,
             allow_client_credential,
             strip_path_prefix: None,
             upstream_model: "claude-opus-5".to_string(),
@@ -2846,7 +3175,7 @@ mod tests {
     #[test]
     fn a_subscription_caller_forwards_their_own_credential() {
         let resolved = provider(true, Credential::None);
-        let plan = credential_plan(&resolved, true, &with_authorization())
+        let plan = credential_plan(&resolved, true, &with_authorization(), None)
             .expect("the caller brought a credential, which is the whole point");
         assert!(matches!(plan, CredentialPlan::ForwardClient));
     }
@@ -2856,14 +3185,14 @@ mod tests {
         let resolved = provider(true, Credential::None);
 
         // Our header, but nothing in `Authorization` to forward.
-        let response = credential_plan(&resolved, true, &HeaderMap::new())
+        let response = credential_plan(&resolved, true, &HeaderMap::new(), None)
             .err()
             .expect("nothing to forward and nothing of ours to substitute");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
         // A credential is present, but it is the gateway key itself: it
         // authenticated the caller and is not theirs to send upstream.
-        let response = credential_plan(&resolved, false, &with_authorization())
+        let response = credential_plan(&resolved, false, &with_authorization(), None)
             .err()
             .expect("that `Authorization` is ours, not the caller's");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -2872,7 +3201,7 @@ mod tests {
     #[test]
     fn a_provider_holding_a_key_still_serves_everyone() {
         let resolved = provider(true, Credential::ApiKey("sk-test".to_string()));
-        let plan = credential_plan(&resolved, true, &HeaderMap::new())
+        let plan = credential_plan(&resolved, true, &HeaderMap::new(), None)
             .expect("our own key is the fallback a mixed fleet runs on");
         assert!(matches!(
             plan,
@@ -2963,7 +3292,7 @@ providers:
             "test",
         )
         .expect("parses")
-        .resolve(&|_| Some("test-credential".to_string()))
+        .resolve(&|_| Ok("test-credential".to_string()))
         .expect("resolves");
         Registry::build(providers).expect("builds")
     }
@@ -2988,9 +3317,96 @@ providers:
             "test",
         )
         .expect("parses")
-        .resolve(&|_| Some("test-credential".to_string()))
+        .resolve(&|_| Ok("test-credential".to_string()))
         .expect("resolves");
         Registry::build(providers).expect("builds")
+    }
+
+    /// A case routing has never seen, introduced by R1.
+    ///
+    /// While a Bedrock credential was three environment variables, an absent
+    /// triple could not be told from a typo in one of them, so `optional`
+    /// never applied to bedrock and `ModelFacts.unavailable` was reachable
+    /// only through an HTTP provider's `api_key_env`. With the credential as
+    /// one field it is reachable for bedrock too — which means routing's
+    /// decline path now sees a *signed* transport it must refuse, and the
+    /// whole point of `optional` is that it refuses rather than falling
+    /// through to whichever provider the wire defaults to.
+    #[test]
+    fn an_optional_bedrock_provider_with_no_credential_reads_as_unavailable() {
+        let providers = tuneloop_core::config::Config::from_yaml(
+            r#"
+providers:
+  - id: bedrock
+    wire: anthropic_messages
+    transport: bedrock
+    region: us-east-1
+    optional: true
+    models: [claude-opus-5]
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models: [claude-sonnet-5]
+"#,
+            "test",
+        )
+        .expect("parses")
+        .resolve(&|_| Ok("sk-test".to_string()))
+        .expect("optional says this deployment expects to run without it");
+
+        let registry = Registry::build(providers).expect("builds");
+        let health = LocalHealth::new();
+        let models = RegistryModels::new(&registry, TENANT, Wire::AnthropicMessages, &health, None);
+
+        let bedrock = models.look_up("claude-opus-5").expect("still resolves");
+        assert!(
+            bedrock.unavailable,
+            "configured, routable, and unusable -- which is what `optional` means"
+        );
+        assert!(
+            !bedrock.down,
+            "unavailable is a statement about config; down is a cooldown"
+        );
+
+        let anthropic = models.look_up("claude-sonnet-5").expect("resolves");
+        assert!(
+            !anthropic.unavailable,
+            "one provider's missing credential says nothing about another's"
+        );
+    }
+
+    /// The refusal a caller actually receives for that provider. It must point
+    /// at the control plane, not at a variable to export: under the control
+    /// plane there is no variable, and telling someone to restart the gateway
+    /// would be advice that cannot work.
+    #[tokio::test]
+    async fn a_credential_absent_refusal_points_at_the_control_plane() {
+        let mut resolved = provider(false, Credential::None);
+        resolved.credential_absent = true;
+
+        let response = credential_plan(&resolved, false, &HeaderMap::new(), Some(7))
+            .err()
+            .expect("routable, and unusable");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("a body")
+            .to_bytes();
+        let body = String::from_utf8_lossy(&bytes).to_string();
+
+        assert!(body.contains("anthropic"), "names the provider: {body}");
+        assert!(body.contains("publish"), "names the fix: {body}");
+        assert!(
+            body.contains("config version 7"),
+            "names the snapshot the refusal was decided under: {body}"
+        );
+        assert!(
+            !body.contains("unset") && !body.contains("restart"),
+            "the pre-control-plane advice cannot work any more: {body}"
+        );
     }
 
     /// The decision-path half of the scope, which is the half that actually
@@ -3007,7 +3423,7 @@ providers:
         );
 
         let facts = |caller| {
-            RegistryModels::new(&registry, Wire::AnthropicMessages, &health, caller)
+            RegistryModels::new(&registry, TENANT, Wire::AnthropicMessages, &health, caller)
                 .look_up("claude-opus-5")
                 .expect("resolves")
                 .down
@@ -3038,7 +3454,7 @@ providers:
         );
 
         let facts = |caller| {
-            RegistryModels::new(&registry, Wire::AnthropicMessages, &health, caller)
+            RegistryModels::new(&registry, TENANT, Wire::AnthropicMessages, &health, caller)
                 .look_up("vendor-claude-opus-5")
                 .expect("resolves")
                 .down
@@ -3068,9 +3484,9 @@ providers:
             headers
         };
         let pins = tuneloop_core::pin::LocalPins::new();
-        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &session);
+        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &session);
         pins.write(
-            &PinKey::new(CacheScope::SELF_HOSTED, &flight.lineage),
+            &PinKey::new(TENANT, &flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-haiku-4-5".to_string(),
                 task_type: None,
@@ -3092,24 +3508,29 @@ providers:
         (route, pin)
     }
 
+    /// The classifier arrives by value because it belongs to the organization
+    /// now: `OrgRuntime` owns one, the way a published configuration does.
     async fn routed_with(
-        classifier: Option<&crate::classifier::Classifier>,
+        classifier: Option<crate::classifier::Classifier>,
         body: &str,
         headers: &HeaderMap,
     ) -> (Route, Option<PinLookup>, InFlight) {
-        let routing = branch_tiers();
+        let org = OrgRuntime {
+            classifier,
+            ..org_runtime(branch_registry(), Some(branch_tiers()))
+        };
+        let routing = org.routing.as_ref().expect("a ladder");
         let (pins, _) = held_on_haiku().await;
         let prefixes = tuneloop_core::cache::LocalTable::default();
-        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", headers);
+        let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", headers);
         let mut timings = Timings::start();
         let route = route_auto(
-            &routing,
-            &branch_registry(),
+            &org,
+            routing,
             &pins,
             &prefixes,
             &tuneloop_core::health::AlwaysUp,
             None,
-            classifier,
             &mut flight,
             &mut timings,
             Wire::AnthropicMessages,
@@ -3144,7 +3565,7 @@ providers:
             "test",
         )
         .expect("parses")
-        .resolve(&|_| Some("test-credential".to_string()))
+        .resolve(&|_| Ok("test-credential".to_string()))
         .expect("resolves");
         Registry::build(providers).expect("builds")
     }
@@ -3155,15 +3576,15 @@ providers:
         body: &str,
     ) -> (Route, Demands) {
         let prefixes = tuneloop_core::cache::LocalTable::default();
-        let mut flight = InFlight::begin("tl_ab", "POST", "/v1/messages", headers);
+        let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", headers);
         let mut timings = Timings::start();
+        let org = org_runtime(windowed_registry(), Some(branch_tiers()));
         route_auto(
-            &branch_tiers(),
-            &windowed_registry(),
+            &org,
+            org.routing.as_ref().expect("a ladder"),
             pins,
             &prefixes,
             &tuneloop_core::health::AlwaysUp,
-            None,
             None,
             &mut flight,
             &mut timings,
@@ -3280,18 +3701,20 @@ providers:
                 "test",
             )
             .expect("parses")
-            .resolve(&|_| Some("test-credential".to_string()))
+            .resolve(&|_| Ok("test-credential".to_string()))
             .expect("resolves");
             let app = router(AppState {
-                registry: Arc::new(Registry::build(providers).expect("builds")),
-                routing: Some(Arc::new(branch_tiers())),
+                orgs: one_org(
+                    Registry::build(providers).expect("builds"),
+                    Some(branch_tiers()),
+                ),
                 pins,
                 prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
-                classifier: None,
                 client: crate::client::build(),
-                keys: KeySet::from_raw_keys([TEST_KEY]),
+                keys: KeySet::for_tests(TEST_KEY, TENANT),
                 capture: None,
                 health: Arc::new(LocalHealth::new()),
+                validator_token: TEST_VALIDATOR_TOKEN.into(),
             });
             async move {
                 use tower::ServiceExt;
@@ -3368,7 +3791,7 @@ providers:
             credential: Credential::BedrockBearer("bedrock-key".to_string()),
             price_list: "anthropic".to_string(),
             billing: Billing::Metered,
-            missing_credential_env: None,
+            credential_absent: false,
             allow_client_credential: false,
             strip_path_prefix: None,
             upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
@@ -3527,7 +3950,7 @@ providers:
         let (_, session) = held_on_haiku().await;
         let classifier = silent_classifier(Duration::from_millis(250)).await;
         let (route, pin, flight) =
-            routed_with(Some(&classifier), &ask("add a retry"), &session).await;
+            routed_with(Some(classifier), &ask("add a retry"), &session).await;
 
         assert_eq!(
             route.model, "claude-haiku-4-5",
@@ -3558,7 +3981,7 @@ providers:
     async fn a_classifier_fall_through_with_no_pin_takes_the_default_and_still_says_why() {
         let classifier = silent_classifier(Duration::from_millis(250)).await;
         let (route, pin, _) =
-            routed_with(Some(&classifier), &ask("add a retry"), &HeaderMap::new()).await;
+            routed_with(Some(classifier), &ask("add a retry"), &HeaderMap::new()).await;
         assert_eq!(route.model, "claude-opus-5");
         assert_eq!(route.reason, RouteReason::ClassifierTimeout);
         assert_eq!(pin, Some(PinLookup::Missing));
@@ -3578,7 +4001,7 @@ providers:
              {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
 
         let started = Instant::now();
-        let (route, _, flight) = routed_with(Some(&classifier), tool_result, &session).await;
+        let (route, _, flight) = routed_with(Some(classifier), tool_result, &session).await;
 
         assert_eq!(route.reason, RouteReason::Inherited);
         assert_eq!(flight.classified, None, "nothing was asked");
@@ -3605,7 +4028,7 @@ providers:
             "messages":[{"role":"user","content":"<transcript></transcript>"}]}"#;
 
         let started = Instant::now();
-        let (route, _, flight) = routed_with(Some(&classifier), monitor, &session).await;
+        let (route, _, flight) = routed_with(Some(classifier), monitor, &session).await;
 
         assert_eq!(route.model, "claude-opus-5");
         assert_eq!(
@@ -3716,7 +4139,7 @@ providers:
         let value: serde_json::Value = serde_json::from_str(declares_a_breakpoint).expect("parses");
         let anchors = cache::anchors_of(&value, Wire::AnthropicMessages);
 
-        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &session);
+        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &session);
         let now_ms = flight.received_at_ms;
 
         // Opus holds this prefix from before the lineage came back down. The
@@ -3726,11 +4149,7 @@ providers:
             .expect("the tier resolves");
         prefixes
             .observe(
-                CacheScope::new(
-                    CacheScope::SELF_HOSTED,
-                    &opus.provider_id,
-                    &opus.upstream_model,
-                ),
+                CacheScope::new(TENANT, &opus.provider_id, &opus.upstream_model),
                 &anchors,
                 41_000,
                 now_ms,
@@ -3743,6 +4162,7 @@ providers:
             &pins,
             &prefixes,
             &registry,
+            TENANT,
             Wire::AnthropicMessages,
             &flight.lineage,
             now_ms,
@@ -3770,7 +4190,7 @@ providers:
         // A local model server: no credential because none is needed, which is
         // not the same as no credential because the caller must bring one.
         let resolved = provider(false, Credential::None);
-        let plan = credential_plan(&resolved, true, &HeaderMap::new())
+        let plan = credential_plan(&resolved, true, &HeaderMap::new(), None)
             .expect("attaching nothing is the right answer here");
         assert!(matches!(plan, CredentialPlan::Provider(Credential::None)));
     }
@@ -3783,20 +4203,319 @@ providers:
     // hands a constructed `ApiKey` to the function cannot fail when someone
     // deletes the argument.
 
+    /// The validator bearer these tests present. A literal rather than a
+    /// derivation: what `internal_caller` has to get right is the comparison,
+    /// and deriving it here would make the test pass for a handler that
+    /// compared the *key* instead of the token.
+    const TEST_VALIDATOR_TOKEN: &str = "test-validator-token";
+
     const TEST_KEY: &str = "tl_sk_statusline";
 
     fn statusline_app(pins: Arc<dyn PinTable>, routing: Option<Routing>) -> Router {
         router(AppState {
-            registry: Arc::new(branch_registry()),
-            routing: routing.map(Arc::new),
+            orgs: one_org(branch_registry(), routing),
             pins,
             prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
-            classifier: None,
             client: crate::client::build(),
-            keys: KeySet::from_raw_keys([TEST_KEY]),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
             capture: None,
             health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
         })
+    }
+
+    // ---- the control plane's two endpoints -----------------------------
+
+    /// A gateway with no organizations at all, which is the point: validation
+    /// is a function of the body and must not need one.
+    fn validator_app() -> Router {
+        router(AppState {
+            orgs: Orgs::default(),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        })
+    }
+
+    async fn call_internal(
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = http::Request::builder().uri(uri);
+        if let Some(bearer) = bearer {
+            request = request.header(http::header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        let request = match body {
+            Some(body) => request
+                .method(Method::POST)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+            None => request.body(axum::body::Body::empty()).unwrap(),
+        };
+        use tower::ServiceExt;
+        let response = validator_app()
+            .oneshot(request)
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("a body")
+            .to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    /// One provider, one tier, no credential -- a local model server, which is
+    /// a valid configuration carrying no sealed material for a test to invent.
+    fn candidate() -> serde_json::Value {
+        serde_json::json!({
+            "providers": [{
+                "id": "local",
+                "wire": "anthropic_messages",
+                "base_url": "http://127.0.0.1:8000",
+                "models": ["claude-opus-5"],
+            }],
+            "routing": {
+                "model_id": "tuneloop-auto",
+                "default_tier": "t3",
+                "tiers": [{ "id": "t3", "options": [{ "model": "claude-opus-5" }] }],
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn the_validator_refuses_a_caller_with_no_token() {
+        for bearer in [None, Some("not-the-token"), Some("")] {
+            let (status, _) = call_internal(
+                "/internal/config/validate",
+                bearer,
+                Some(serde_json::json!({ "compiled": candidate() })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "bearer {bearer:?}");
+        }
+        let (status, _) = call_internal("/internal/config/vocabulary", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_parser_refuses_a_caller_with_no_token() {
+        for bearer in [None, Some("not-the-token"), Some("")] {
+            let (status, _) = call_internal(
+                "/internal/config/parse",
+                bearer,
+                Some(serde_json::json!({ "source": "providers: []" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "bearer {bearer:?}");
+        }
+    }
+
+    /// The document comes back as written, which is the contract: the keys the
+    /// caller has to complain about are still there to complain about.
+    #[tokio::test]
+    async fn the_parser_hands_back_the_document_including_what_config_would_drop() {
+        let source = concat!(
+            "providers:\n",
+            "  - id: anthropic\n",
+            "    wire: anthropic_messages\n",
+            "    base_url: https://api.anthropic.com\n",
+            "    api_key_env: ANTHROPIC_API_KEY\n",
+            "    models:\n",
+            "      - claude-opus-5\n",
+            "      - id: claude-haiku-4-5\n",
+            "        supports_efort: false\n",
+        );
+        let (status, body) = call_internal(
+            "/internal/config/parse",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "source": source })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let provider = &body["document"]["providers"][0];
+        // `Provider` denies unknown fields, so parsing into `Config` would have
+        // refused the whole document here. The caller wants to turn this into
+        // "set a credential on `anthropic`" instead.
+        assert_eq!(
+            provider["api_key_env"],
+            serde_json::json!("ANTHROPIC_API_KEY")
+        );
+        // And `ModelSpec`'s flattened capability map would have *absorbed*
+        // this typo in silence. It survives, so a strict schema can refuse it.
+        assert_eq!(
+            provider["models"][1]["supports_efort"],
+            serde_json::json!(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_document_that_will_not_parse_says_where() {
+        let (status, body) = call_internal(
+            "/internal/config/parse",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "source": "providers:\n  - id: a\n   wire: b\n" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"].is_string(), "{body}");
+        assert!(body["location"]["line"].is_number(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_validator_accepts_a_sound_configuration_with_no_orgs_present() {
+        // `validator_app` holds no organizations. Validation that needed one
+        // would not be the stateless endpoint the control plane is promised.
+        let (status, body) = call_internal(
+            "/internal/config/validate",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "compiled": candidate() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], serde_json::json!(true), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_validator_reports_a_tagged_refusal() {
+        let mut document = candidate();
+        document["routing"]["default_tier"] = serde_json::json!("nowhere");
+        let (status, body) = call_internal(
+            "/internal/config/validate",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "compiled": document })),
+        )
+        .await;
+        // 200 with `ok: false`, not a 4xx: the request was well-formed and the
+        // answer is a verdict. The control plane turns this into its own 422.
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["ok"], serde_json::json!(false), "{body}");
+        assert_eq!(
+            body["errors"][0]["kind"],
+            serde_json::json!("UnknownDefaultTier")
+        );
+        assert_eq!(body["errors"][0]["tier"], serde_json::json!("nowhere"));
+    }
+
+    #[tokio::test]
+    async fn a_body_with_no_compiled_field_is_a_bad_request() {
+        let (status, _) = call_internal(
+            "/internal/config/validate",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "config": candidate() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_vocabulary_serves_the_closed_enums() {
+        let (status, body) = call_internal(
+            "/internal/config/vocabulary",
+            Some(TEST_VALIDATOR_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["task_type"].as_array().expect("a list").len(), 10);
+        assert_eq!(body["complexity"].as_array().expect("a list").len(), 4);
+        assert_eq!(body["harness_prompt"].as_array().expect("a list").len(), 7);
+        assert!(body["wire"]
+            .as_array()
+            .expect("a list")
+            .contains(&serde_json::json!("anthropic_messages")));
+    }
+
+    /// `/healthz` may count what is in cooldown. It may never name any of it.
+    ///
+    /// The endpoint takes no gateway key and the memo holds **every**
+    /// organization's rows, so a list of models there says which orgs are in
+    /// trouble and on what, to anyone who can reach the port. This is a
+    /// regression test against an invariant the handler had already stated
+    /// about itself: it withholds the caller prefix for precisely this reason,
+    /// and then enumerated the models anyway — harmless while one account
+    /// existed and a disclosure the moment a second did.
+    ///
+    /// Asserted on the serialized body rather than on named fields, because the
+    /// failure being guarded is a field somebody *adds* back later.
+    #[tokio::test]
+    async fn healthz_counts_what_is_down_without_naming_any_of_it() {
+        use tower::ServiceExt;
+
+        let health = Arc::new(LocalHealth::new());
+        let now = crate::capture::now_ms();
+        // Two organizations in cooldown, one on its own shared credential and
+        // one on a developer's personal subscription.
+        health.mark_down(
+            &HealthKey::new("org_alpha", CredentialScope::Shared, "claude-opus-5"),
+            now,
+            60_000,
+        );
+        health.mark_down(
+            &HealthKey::new("org_beta", CredentialScope::Caller("tl_sk_beta"), "glm-5.3"),
+            now,
+            60_000,
+        );
+
+        let app = router(AppState {
+            orgs: one_org(branch_registry(), Some(branch_tiers())),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health,
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("a body")
+            .to_bytes();
+        let text = String::from_utf8_lossy(&body).to_string();
+        let json: serde_json::Value =
+            serde_json::from_slice(&body).unwrap_or_else(|error| panic!("{error}: {text}"));
+
+        // What an operator comes here for survives: something is being routed
+        // around, and it is two organizations rather than the whole gateway.
+        assert_eq!(json["models_down"], 2, "{text}");
+        assert_eq!(json["orgs_degraded"], 2, "{text}");
+
+        // And nothing that identifies whose traffic it is does.
+        for named in [
+            "claude-opus-5",
+            "glm-5.3",
+            "org_alpha",
+            "org_beta",
+            "tl_sk_beta",
+        ] {
+            assert!(
+                !text.contains(named),
+                "/healthz is unauthenticated and disclosed `{named}`: {text}"
+            );
+        }
     }
 
     /// A GET with the gateway key in its own header — `CONNECT.md`'s form.
@@ -3862,9 +4581,15 @@ providers:
     #[tokio::test]
     async fn the_task_type_survives_the_colon_it_contains() {
         let pins = tuneloop_core::pin::LocalPins::new();
-        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &session_header("sess-b"));
+        let flight = InFlight::begin(
+            TENANT,
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &session_header("sess-b"),
+        );
         pins.write(
-            &PinKey::new(CacheScope::SELF_HOSTED, &flight.lineage),
+            &PinKey::new(TENANT, &flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-opus-5".to_string(),
                 task_type: Some("coding:plan".to_string()),
@@ -3945,10 +4670,15 @@ providers:
     async fn a_model_in_no_tier_carries_no_tier_rather_than_a_fabricated_rank() {
         for routing in [Some(branch_tiers()), None] {
             let pins = tuneloop_core::pin::LocalPins::new();
-            let flight =
-                InFlight::begin("tl_ab", "POST", "/v1/messages", &session_header("sess-c"));
+            let flight = InFlight::begin(
+                TENANT,
+                "tl_ab",
+                "POST",
+                "/v1/messages",
+                &session_header("sess-c"),
+            );
             pins.write(
-                &PinKey::new(CacheScope::SELF_HOSTED, &flight.lineage),
+                &PinKey::new(TENANT, &flight.lineage),
                 &tuneloop_core::pin::Pin {
                     model: "gpt-6-astra".to_string(),
                     task_type: Some("coding:implement".to_string()),
@@ -4016,6 +4746,53 @@ providers:
         }
     }
 
+    /// An expired key is refused, and told which of the two things went wrong.
+    ///
+    /// Expiry is enforced here rather than by the query that loads the key set,
+    /// and this is the case that distinction exists for: the query keeps rows
+    /// for a day past their expiry so the payload does not grow forever, so a
+    /// key an hour past expiry is still in memory and still resolves. If the
+    /// only check were in SQL, it would keep working for the rest of that day.
+    ///
+    /// The distinct message is not cosmetic. "Invalid" sends its holder looking
+    /// for a typo in a key that is exactly right.
+    #[tokio::test]
+    async fn an_expired_key_is_refused_and_says_which_problem_it_is() {
+        use tuneloop_core::keys::{hash_hex, prefix_of, KeyIdentity};
+
+        let keys = KeySet::default();
+        keys.replace([(
+            hash_hex(TEST_KEY),
+            KeyIdentity {
+                org_id: TENANT.into(),
+                key_id: "k_expired".into(),
+                prefix: prefix_of(TEST_KEY),
+                expires_at_ms: Some(crate::capture::now_ms() - 3_600_000),
+            },
+        )]);
+
+        let (pins, _) = held_on_haiku().await;
+        let app = router(AppState {
+            orgs: one_org(branch_registry(), Some(branch_tiers())),
+            pins: Arc::new(pins),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys,
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+
+        let (status, body) =
+            get_route_with(app, "session_id=sess-a", &[(GATEWAY_KEY_HEADER, TEST_KEY)]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("expired"),
+            "an expired key must not read as an invalid one: {body}"
+        );
+    }
+
     /// `CONNECT.md:25`'s two-header form, which the script passes through
     /// verbatim. `x-tuneloop-repo` is not a header this route knows, and it
     /// must ride along ignored rather than refuse the request.
@@ -4063,8 +4840,13 @@ providers:
     /// the latter is `tuneloop-auto` on every routed request.
     #[tokio::test]
     async fn a_routed_response_names_the_model_that_served_not_the_one_asked_for() {
-        let mut flight =
-            InFlight::begin("tl_ab", "POST", "/v1/messages", &session_header("sess-a"));
+        let mut flight = InFlight::begin(
+            TENANT,
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &session_header("sess-a"),
+        );
         flight.model_requested = Some("tuneloop-auto".to_string());
         flight.record_route(Some(Route {
             tier: "t3".to_string(),
@@ -4094,7 +4876,7 @@ providers:
         let mut upstream = HeaderMap::new();
         upstream.insert("content-type", "application/json".parse().unwrap());
 
-        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
         let response = build_response(
             StatusCode::OK,
             &upstream,
@@ -4117,7 +4899,7 @@ providers:
     /// which is exactly the kind of thing `Pin`'s own encoding refuses to do.
     #[tokio::test]
     async fn a_turn_nothing_classified_sends_no_task_type_header() {
-        let flight = InFlight::begin("tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
         assert!(ServedBy::of(&flight).task_type.is_none());
 
         let response = build_response(
@@ -4127,5 +4909,336 @@ providers:
             &ServedBy::of(&flight),
         );
         assert!(!response.headers().contains_key(TASK_TYPE_HEADER));
+    }
+
+    // --- two organizations in one process ----------------------------------
+    //
+    // The failure with the worst consequences this repo can have: a key
+    // resolving to the wrong organization. It does not 500, it does not log,
+    // and what it does instead is serve one customer's conversation through
+    // another customer's credential and bill it to them. Nothing before this
+    // milestone could catch it, because there was one of everything.
+    //
+    // These go through `router()` rather than calling handlers, because the
+    // thing being asserted lives in the extractor -- a test that constructs an
+    // `ApiKey` by hand and hands it to a function has already made the decision
+    // it is supposed to be checking.
+
+    const ALPHA_KEY: &str = "tl_sk_alpha_org";
+    const BETA_KEY: &str = "tl_sk_beta_org";
+
+    /// Two organizations that serve different models, so "which registry
+    /// answered" is a question with a visible answer.
+    fn beta_registry() -> Registry {
+        let providers = tuneloop_core::config::Config::from_yaml(
+            r#"
+providers:
+  - id: zai
+    wire: anthropic_messages
+    base_url: https://api.z.ai/api/anthropic
+    models: [glm-5.3]
+"#,
+            "test",
+        )
+        .expect("parses")
+        .resolve(&|_| Ok("beta-credential".to_string()))
+        .expect("resolves");
+        Registry::build(providers).expect("builds")
+    }
+
+    fn two_org_keys() -> KeySet {
+        let keys = KeySet::default();
+        let identity = |raw: &str, org: &str| {
+            (
+                tuneloop_core::keys::hash_hex(raw),
+                tuneloop_core::keys::KeyIdentity {
+                    org_id: org.to_string(),
+                    key_id: format!("k_{org}"),
+                    prefix: tuneloop_core::keys::prefix_of(raw),
+                    expires_at_ms: None,
+                },
+            )
+        };
+        keys.replace([
+            identity(ALPHA_KEY, "org_alpha"),
+            identity(BETA_KEY, "org_beta"),
+        ]);
+        keys
+    }
+
+    /// One gateway, two tenants, one shared set of tables -- which is the real
+    /// deployment shape and the one an isolation bug hides in. The pin table,
+    /// the prefix table and the health memo are all *shared*; what keeps the
+    /// two apart is that every key built from them carries a tenant.
+    fn two_org_app(pins: Arc<dyn PinTable>, health: Arc<LocalHealth>) -> Router {
+        let orgs = Orgs::default();
+        orgs.set(
+            "org_alpha",
+            crate::orgs::OrgState::Live(Arc::new(org_runtime(
+                branch_registry(),
+                Some(branch_tiers()),
+            ))),
+        );
+        orgs.set(
+            "org_beta",
+            crate::orgs::OrgState::Live(Arc::new(org_runtime(beta_registry(), None))),
+        );
+        router(AppState {
+            orgs,
+            pins,
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: two_org_keys(),
+            capture: None,
+            health,
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        })
+    }
+
+    async fn models_via(app: Router, key: &str) -> serde_json::Value {
+        use tower::ServiceExt;
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/v1/models")
+                    .header(GATEWAY_KEY_HEADER, key)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&body).expect("json")
+    }
+
+    #[tokio::test]
+    async fn a_key_reaches_its_own_organizations_registry_and_no_other() {
+        let ids = |listing: &serde_json::Value| -> Vec<String> {
+            listing["data"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|entry| entry["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let pins: Arc<dyn PinTable> = Arc::new(tuneloop_core::pin::LocalPins::new());
+        let health = Arc::new(LocalHealth::new());
+
+        let alpha = ids(&models_via(two_org_app(pins.clone(), health.clone()), ALPHA_KEY).await);
+        let beta = ids(&models_via(two_org_app(pins, health), BETA_KEY).await);
+
+        assert!(alpha.contains(&"claude-opus-5".to_string()), "{alpha:?}");
+        assert!(
+            !alpha.contains(&"glm-5.3".to_string()),
+            "alpha must not be able to see, let alone reach, beta's models: {alpha:?}"
+        );
+        assert_eq!(beta, vec!["glm-5.3".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_pin_one_organization_wrote_is_invisible_to_another() {
+        // The same session id in both requests, deliberately. Two developers at
+        // two companies can absolutely be on `sess-a` at the same time, and the
+        // only thing standing between them is the tenant in the pin key.
+        let (pins, _) = held_on_haiku_for("org_alpha").await;
+        let pins: Arc<dyn PinTable> = Arc::new(pins);
+        let health = Arc::new(LocalHealth::new());
+
+        let (status, alpha) = get_route_with(
+            two_org_app(pins.clone(), health.clone()),
+            "session_id=sess-a",
+            &[(GATEWAY_KEY_HEADER, ALPHA_KEY)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(alpha["model"], "claude-haiku-4-5");
+
+        let (status, beta) = get_route_with(
+            two_org_app(pins, health),
+            "session_id=sess-a",
+            &[(GATEWAY_KEY_HEADER, BETA_KEY)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            beta["state"], "no_decision",
+            "beta asked about its own `sess-a` and was told about alpha's: {beta}"
+        );
+    }
+
+    /// The same pin fixture as `held_on_haiku`, for a tenant the caller names.
+    async fn held_on_haiku_for(org_id: &str) -> (tuneloop_core::pin::LocalPins, HeaderMap) {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", "sess-a".parse().unwrap());
+        let pins = tuneloop_core::pin::LocalPins::new();
+        let flight = InFlight::begin(org_id, "tl_ab", "POST", "/v1/messages", &headers);
+        pins.write(
+            &PinKey::new(org_id, &flight.lineage),
+            &tuneloop_core::pin::Pin {
+                model: "claude-haiku-4-5".to_string(),
+                task_type: None,
+                complexity: None,
+                context_tokens: None,
+            },
+            5 * 60 * 1000,
+            flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+        (pins, headers)
+    }
+
+    #[tokio::test]
+    async fn one_organizations_rate_limit_does_not_take_the_other_down() {
+        // The memo is one table shared by every tenant, so this is the assertion
+        // that its key is doing the work: alpha walks into a 429 on
+        // `claude-opus-5`, and beta -- who happens to serve the same model id
+        // through its own provider and its own account -- must not inherit the
+        // cooldown.
+        let health = Arc::new(LocalHealth::new());
+        let now = now_ms();
+        health.mark_down(
+            &HealthKey::new("org_alpha", CredentialScope::Shared, "claude-opus-5"),
+            now,
+            60_000,
+        );
+
+        let registry = branch_registry();
+        let down_for = |org_id: &str| {
+            let models = RegistryModels::new(
+                &registry,
+                org_id,
+                Wire::AnthropicMessages,
+                health.as_ref(),
+                None,
+            );
+            models
+                .look_up("claude-opus-5")
+                .map(|facts| facts.down)
+                .expect("the model resolves in this registry")
+        };
+
+        assert!(down_for("org_alpha"), "alpha just saw it refuse");
+        assert!(
+            !down_for("org_beta"),
+            "beta shares a process with alpha and nothing else"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_whose_organization_has_nothing_to_serve_gets_503_not_401() {
+        use tower::ServiceExt;
+
+        let orgs = Orgs::default();
+        orgs.set(
+            "org_alpha",
+            crate::orgs::OrgState::Broken {
+                wanted: Some(4),
+                error: "tier t2 names `glm-5.3`, which no provider serves".into(),
+            },
+        );
+        let app = router(AppState {
+            orgs,
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: two_org_keys(),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/v1/models")
+                    .header(GATEWAY_KEY_HEADER, ALPHA_KEY)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("the router answers");
+
+        // Not a 401. The caller's key is fine and re-minting it would not help;
+        // what is broken is on our side, and a harness is right to retry a 503
+        // where it is right to give up on a 401.
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("glm-5.3"),
+            "the reason has to reach whoever can act on it: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn healthz_says_how_many_organizations_are_refusing_without_naming_one() {
+        use tower::ServiceExt;
+
+        let orgs = Orgs::default();
+        orgs.set(
+            "org_alpha",
+            crate::orgs::OrgState::Live(Arc::new(org_runtime(branch_registry(), None))),
+        );
+        orgs.set(
+            "org_beta",
+            crate::orgs::OrgState::Stale {
+                runtime: Arc::new(org_runtime(beta_registry(), None)),
+                wanted: Some(9),
+                since_ms: 0,
+            },
+        );
+        orgs.set(
+            "org_gamma",
+            crate::orgs::OrgState::Broken {
+                wanted: None,
+                error: "nothing published".into(),
+            },
+        );
+        let app = router(AppState {
+            orgs,
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: two_org_keys(),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("the router answers");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+
+        assert_eq!(body["orgs_serving"], 2, "live and stale both serve: {body}");
+        assert_eq!(
+            body["orgs_stale"], 1,
+            "a rollback is invisible without this number: {body}"
+        );
+        assert_eq!(body["orgs_refusing"], 1, "{body}");
+        assert_eq!(body["status"], "degraded");
+
+        // The same invariant R0 established for the health memo, restated for
+        // the thing this milestone added: counts, never names.
+        let rendered = body.to_string();
+        for named in ["org_alpha", "org_beta", "org_gamma", "glm-5.3"] {
+            assert!(
+                !rendered.contains(named),
+                "`/healthz` takes no gateway key and must name nothing: {rendered}"
+            );
+        }
     }
 }

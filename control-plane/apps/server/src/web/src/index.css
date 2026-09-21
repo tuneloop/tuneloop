@@ -1,0 +1,48 @@
+@import 'tailwindcss';
+
+/*
+ * The palette, as CSS variables so a component names a role -- "border",
+ * "muted-foreground" -- rather than a colour. Light and dark are the same
+ * variable set with different values, which is what makes the dark theme a
+ * media query and not a second stylesheet.
+ */
+@theme {
+  --color-bg: oklch(99% 0.002 264);
+  --color-surface: oklch(100% 0 0);
+  --color-fg: oklch(20% 0.01 264);
+  --color-muted: oklch(96% 0.003 264);
+  --color-muted-fg: oklch(52% 0.014 264);
+  --color-border: oklch(91% 0.005 264);
+  --color-primary: oklch(52% 0.18 265);
+  --color-primary-fg: oklch(99% 0.002 264);
+  --color-danger: oklch(54% 0.2 25);
+  --color-danger-fg: oklch(99% 0.002 264);
+  --color-ring: oklch(62% 0.16 265);
+}
+
+@media (prefers-color-scheme: dark) {
+  @theme {
+    --color-bg: oklch(17% 0.011 264);
+    --color-surface: oklch(21% 0.012 264);
+    --color-fg: oklch(96% 0.003 264);
+    --color-muted: oklch(26% 0.013 264);
+    --color-muted-fg: oklch(70% 0.014 264);
+    --color-border: oklch(31% 0.014 264);
+    --color-primary: oklch(70% 0.15 265);
+    --color-primary-fg: oklch(17% 0.011 264);
+    --color-danger: oklch(65% 0.18 25);
+    --color-danger-fg: oklch(17% 0.011 264);
+    --color-ring: oklch(62% 0.16 265);
+  }
+}
+
+html,
+body {
+  background-color: var(--color-bg);
+  color: var(--color-fg);
+}
+
+body {
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  -webkit-font-smoothing: antialiased;
+}

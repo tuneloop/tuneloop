@@ -1,0 +1,484 @@
+/**
+ * The API client.
+ *
+ * One `request` so every call handles a refusal the same way: a non-2xx
+ * becomes an `ApiError` carrying the status, the server's sentence, and the
+ * per-field problems when the server sent any. Forms bind to `fields`; a
+ * banner renders `message`.
+ *
+ * `credentials: 'same-origin'` is the default for same-origin fetch and is
+ * written out anyway, because the session cookie is the entire authentication
+ * story here and a future move to a different origin should fail loudly at
+ * this line rather than quietly at the server.
+ */
+export interface FieldProblem {
+  path: string
+  message: string
+}
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly fields: FieldProblem[] = [],
+    /**
+     * The whole refused body. A 422 from `/api/config/publish` carries an
+     * `errors` array of tagged validator refusals, which a caller renders
+     * rather than reduces to one sentence.
+     */
+    readonly payload: Record<string, unknown> = {},
+  ) {
+    super(message)
+    this.name = 'ApiError'
+  }
+
+  /** The problem for one field, for an inline message under an input. */
+  field(path: string): string | undefined {
+    return this.fields.find((f) => f.path === path)?.message
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    headers: body === undefined ? {} : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  const text = await res.text()
+  const payload = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+  if (!res.ok) {
+    throw new ApiError(
+      res.status,
+      typeof payload.error === 'string' ? payload.error : `request failed (${res.status})`,
+      Array.isArray(payload.fields) ? (payload.fields as FieldProblem[]) : [],
+      payload,
+    )
+  }
+  return payload as T
+}
+
+export const api = {
+  get: <T>(path: string) => request<T>('GET', path),
+  post: <T>(path: string, body?: unknown) => request<T>('POST', path, body ?? {}),
+}
+
+export type OrgRole = 'owner' | 'admin' | 'member'
+
+export interface Me {
+  user: { id: string; email: string; name: string | null; role: OrgRole }
+  org: {
+    id: string
+    name: string
+    slug: string
+    activeConfigVersion: number | null
+    routingSource: 'template' | 'forked'
+  } | null
+}
+
+export interface Member {
+  id: string
+  email: string
+  name: string | null
+  role: OrgRole
+  status: 'pending' | 'active'
+  createdAt: string
+  activatedAt: string | null
+  inviteExpiresAt: string | null
+}
+
+export const auth = {
+  me: () => api.get<Me>('/api/auth/me'),
+  bootstrap: () => api.get<{ anyOrgs: boolean }>('/api/auth/bootstrap'),
+  login: (email: string, password: string) => api.post<Me>('/api/auth/login', { email, password }),
+  signup: (input: { email: string; password: string; orgName: string; name?: string }) =>
+    api.post<Me>('/api/auth/signup', input),
+  logout: () => api.post<{ ok: true }>('/api/auth/logout'),
+}
+
+export const members = {
+  list: () => api.get<{ members: Member[] }>('/api/members'),
+  invite: (email: string, role: OrgRole) =>
+    api.post<{ userId: string; email: string; role: OrgRole; expiresAt: string; acceptUrl: string }>(
+      '/api/members/invite',
+      { email, role },
+    ),
+  revoke: (userId: string) => api.post<{ ok: true }>('/api/members/invite/revoke', { userId }),
+  setRole: (userId: string, role: OrgRole) => api.post<{ ok: true }>('/api/members/role', { userId, role }),
+  remove: (userId: string) => api.post<{ ok: true }>('/api/members/remove', { userId }),
+}
+
+// ---- gateway keys -------------------------------------------------------
+
+/** Revoked wins over expired: one of the two was somebody's decision. */
+export type KeyState = 'active' | 'expired' | 'revoked'
+
+/**
+ * **There is no `key` field, and that is the contract.** Only a sha256 was
+ * stored, so no route can return the material -- the one response that carries
+ * it is the 201 from `create`, below.
+ */
+export interface GatewayKey {
+  id: string
+  name: string
+  prefix: string
+  createdAt: string
+  /** Null means no expiry. */
+  expiresAt: string | null
+  revokedAt: string | null
+  state: KeyState
+}
+
+export interface MintedKey extends GatewayKey {
+  /** The raw key, exactly once. It is not recoverable afterwards. */
+  key: string
+}
+
+export const keys = {
+  list: () => api.get<{ keys: GatewayKey[]; reconcileSeconds: number }>('/api/keys'),
+  create: (name: string, expiresInDays: number | null) =>
+    api.post<MintedKey & { reconcileSeconds: number }>('/api/keys', { name, expiresInDays }),
+  revoke: (id: string) =>
+    api.post<{ ok: true; alreadyRevoked: boolean; reconcileSeconds: number }>(
+      `/api/keys/${encodeURIComponent(id)}/revoke`,
+    ),
+}
+
+export const invites = {
+  preview: (token: string) =>
+    api.get<{ email: string; role: OrgRole; orgName: string; expiresAt: string }>(
+      `/api/invites/preview?token=${encodeURIComponent(token)}`,
+    ),
+  accept: (token: string, password: string, name?: string) =>
+    api.post<{ user: { id: string } }>('/api/invites/accept', { token, password, name }),
+}
+
+export const org = {
+  rename: (name: string) => api.post<{ ok: true }>('/api/org/name', { name }),
+}
+
+export const account = {
+  rename: (name: string) => api.post<{ ok: true }>('/api/account/name', { name }),
+  password: (currentPassword: string, newPassword: string) =>
+    api.post<{ ok: true }>('/api/account/password', { currentPassword, newPassword }),
+}
+
+// ---- configuration -----------------------------------------------------
+
+export interface Vocabulary {
+  task_type: string[]
+  complexity: string[]
+  harness_prompt: string[]
+  wire: string[]
+  transport: string[]
+  billing: string[]
+  credential_kind: string[]
+  reasoning_effort: string[]
+}
+
+/**
+ * A capability, as three states. `null` is "no known restriction" and is the
+ * default; the UI must render it as its own choice rather than as an unchecked
+ * box, because the recorded failure mode is an *omitted* capability attracting
+ * traffic the model cannot serve.
+ */
+export type Capability = boolean | null
+
+/** The `kind` tag on a sealed credential, as the gateway's vocabulary serves it. */
+export type CredentialKind = 'api_key' | 'bedrock_bearer' | 'aws'
+
+/**
+ * What a credential form sends. camelCase, because it never reaches Rust -- the
+ * sealed shapes on the server are snake_case for exactly that reason.
+ */
+export type CredentialBody =
+  | { kind: 'api_key'; key: string }
+  | { kind: 'bedrock_bearer'; token: string }
+  | { kind: 'aws'; accessKey: string; secretKey: string; sessionToken: string | null }
+
+export interface ModelRow {
+  id: string
+  modelId: string
+  upstreamId: string | null
+  context1m: boolean
+  supportsEffort: Capability
+  supportsAdaptiveThinking: Capability
+  supportsNativeStructuredOutput: Capability
+  supportsMidConversationSystem: Capability
+  reasoningEffortLevels: string[] | null
+  maxInputTokens: number | null
+  position: number
+}
+
+export interface ProviderRow {
+  id: string
+  providerKey: string
+  wire: string
+  transport: string
+  baseUrl: string | null
+  region: string | null
+  /**
+   * **There is no `credential` field, and that is the contract.** No API path
+   * returns one -- not the plaintext, not the ciphertext. What the surface can
+   * say about material nobody can look at is that it is there, what kind it is,
+   * which master key sealed it, and who set it when.
+   */
+  credentialSet: boolean
+  credentialKind: CredentialKind | null
+  credentialKeyVersion: number | null
+  credentialSetAt: string | null
+  credentialSetBy: string | null
+  allowClientCredential: boolean
+  stripPathPrefix: string | null
+  optional: boolean
+  billing: string
+  priceList: string | null
+  position: number
+  models: ModelRow[]
+}
+
+export interface TierRow {
+  id: string
+  tierId: string
+  position: number
+  options: Array<{ model: string; position: number }>
+}
+
+export interface RuleRow {
+  id: string
+  tierId: string
+  matchTaskType: string[]
+  matchHarnessPrompt: string[]
+  matchComplexity: string[]
+  position: number
+}
+
+export interface RoutingRow {
+  modelId: string
+  defaultTier: string
+  horizonCalls: number
+  outputTokensPerCall: number
+  switchThresholdUsd: number
+  healthCooldownMs: number
+  classifierModel: string | null
+  classifierTimeoutMs: number
+}
+
+export interface VersionRow {
+  version: number
+  publishedBy: string | null
+  publishedAt: string
+  label: string | null
+  active: boolean
+}
+
+export interface Draft {
+  rows: {
+    providers: ProviderRow[]
+    routing: RoutingRow | null
+    tiers: TierRow[]
+    rules: RuleRow[]
+  }
+  compiled: Record<string, unknown>
+  routingSource: 'template' | 'forked'
+  activeConfigVersion: number | null
+  templateVersion: number | null
+  versions: VersionRow[]
+}
+
+export interface ValidationError {
+  kind: string
+  message: string
+  [field: string]: unknown
+}
+
+/** What `POST /api/config/import` answers with, at each of its four stages. */
+export interface ImportResult {
+  ok?: boolean
+  dryRun?: boolean
+  applied?: {
+    providers: {
+      created: string[]
+      updated: string[]
+      removed: string[]
+      credentialsKept: string[]
+      credentialsMissing: string[]
+    } | null
+    routing: { tiers: number; rules: number } | null
+  } | null
+  warnings?: string[]
+  /**
+   * The gateway's verdict on the result. **Reported, not enforced** -- a draft
+   * is allowed to be invalid, and Publish is the gate. `ok: false` here after
+   * pasting a pre-R5 file usually means a credential nobody has set yet.
+   */
+  validation?: { ok: boolean; errors: ValidationError[] }
+  compiled?: Record<string, unknown>
+}
+
+export const config = {
+  vocabulary: () => api.get<Vocabulary>('/api/config/vocabulary'),
+  /** `dryRun` writes, validates and rolls back, so the preview is produced by
+   * the same path that would apply it rather than by a second one. */
+  import: (source: string, dryRun: boolean) =>
+    api.post<ImportResult>('/api/config/import', { source, dryRun }),
+  draft: () => api.get<Draft>('/api/config/draft'),
+  validate: () =>
+    api.post<{ ok: boolean; errors: ValidationError[]; compiled: unknown }>('/api/config/validate'),
+  publish: (label: string | null) => api.post<{ version: number }>('/api/config/publish', { label }),
+  rollback: (version: number) => api.post<{ ok: true }>('/api/config/rollback', { version }),
+
+  createProvider: (body: unknown) => api.post<{ id: string }>('/api/providers', body),
+  updateProvider: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/providers/${id}`, body),
+  deleteProvider: (id: string) => api.post<{ ok: true }>(`/api/providers/${id}/delete`),
+
+  setCredential: (id: string, body: CredentialBody) =>
+    api.post<{ credentialSet: true; credentialKind: CredentialKind }>(
+      `/api/providers/${id}/credential`,
+      body,
+    ),
+  clearCredential: (id: string) =>
+    api.post<{ credentialSet: false; warning: string | null }>(
+      `/api/providers/${id}/credential/delete`,
+    ),
+
+  createModel: (providerId: string, body: unknown) =>
+    api.post<{ id: string }>(`/api/providers/${providerId}/models`, body),
+  updateModel: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/models/${id}`, body),
+  deleteModel: (id: string) => api.post<{ ok: true }>(`/api/models/${id}/delete`),
+
+  enableRouting: () => api.post<{ created: boolean }>('/api/routing/enable'),
+  disableRouting: () => api.post<{ ok: true }>('/api/routing/disable'),
+  updateRouting: (body: unknown) => api.post<{ ok: true }>('/api/routing', body),
+
+  createTier: (body: unknown) => api.post<{ id: string }>('/api/tiers', body),
+  updateTier: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/tiers/${id}`, body),
+  deleteTier: (id: string) => api.post<{ ok: true }>(`/api/tiers/${id}/delete`),
+
+  createRule: (body: unknown) => api.post<{ id: string }>('/api/rules', body),
+  updateRule: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/rules/${id}`, body),
+  deleteRule: (id: string) => api.post<{ ok: true }>(`/api/rules/${id}/delete`),
+}
+
+// ---- usage --------------------------------------------------------------
+
+export interface TokenTotals {
+  input: number
+  output: number
+  cacheRead: number
+  cacheCreation: number
+  thinking: number
+}
+
+/**
+ * **There is no total spend, and there is not meant to be.** `billedUsd` is
+ * money owed and `notionalUsd` is a subscription plan's consumption; the
+ * gateway's own `005_cost_basis.sql` says a figure that adds them "is neither
+ * spend nor usage". `unpriced` is the count of rows carrying no figure at all,
+ * which is why the two sums above are not the whole story either.
+ */
+export interface UsageSummary {
+  requests: number
+  errors: number
+  clientAborted: number
+  tokens: TokenTotals
+  billedUsd: number
+  notionalUsd: number
+  /** What routing decisions cost. Folded into neither figure above. */
+  classifierUsd: number
+  unpriced: number
+  p50DurationMs: number | null
+  p95DurationMs: number | null
+}
+
+export interface UsageDay {
+  day: string
+  requests: number
+  errors: number
+  tokens: TokenTotals
+  billedUsd: number
+  notionalUsd: number
+  unpriced: number
+}
+
+export interface UsageModel {
+  model: string
+  routed: number
+  requests: number
+  errors: number
+  tokens: TokenTotals
+  billedUsd: number
+  notionalUsd: number
+  unpriced: number
+}
+
+export interface UsageKey {
+  keyPrefix: string
+  name: string | null
+  revoked: boolean
+  requests: number
+  tokens: TokenTotals
+  billedUsd: number
+  notionalUsd: number
+  unpriced: number
+  lastSeen: string
+}
+
+export interface UnpricedReason {
+  reason: string
+  requests: number
+  models: string[]
+}
+
+export interface UsageReport {
+  window: { from: string; to: string }
+  summary: UsageSummary
+  byDay: UsageDay[]
+  byModel: UsageModel[]
+  byKey: UsageKey[]
+  unpriced: UnpricedReason[]
+}
+
+export interface UsageRequest {
+  id: string
+  receivedAt: string
+  keyPrefix: string
+  model: string | null
+  routeTier: string | null
+  routeModel: string | null
+  providerId: string
+  status: number
+  errorKind: string | null
+  clientAborted: boolean
+  stream: boolean
+  durationMs: number
+  ttftMs: number | null
+  inputTokens: number
+  outputTokens: number
+  costUsd: number | null
+  costBasis: string | null
+  costAbsent: string | null
+  harness: string | null
+  sessionId: string | null
+  taskType: string | null
+  predictedComplexity: string | null
+}
+
+export interface RequestCursor {
+  beforeAt: string
+  beforeId: string
+}
+
+export const usage = {
+  report: (window: { from: string; to: string }) =>
+    api.get<UsageReport>(
+      `/api/usage?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`,
+    ),
+  requests: (window: { from: string; to: string }, cursor?: RequestCursor | null) =>
+    api.get<{ requests: UsageRequest[]; nextCursor: RequestCursor | null }>(
+      `/api/usage/requests?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}` +
+        (cursor
+          ? `&beforeAt=${encodeURIComponent(cursor.beforeAt)}&beforeId=${encodeURIComponent(cursor.beforeId)}`
+          : ''),
+    ),
+}

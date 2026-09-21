@@ -44,8 +44,9 @@ use std::sync::{Arc, RwLock};
 /// alone, and this gateway serves both shapes at once. `allow_client_credential`
 /// providers forward the caller's own `Authorization` upstream, so two
 /// developers on one gateway bill two different Anthropic subscriptions — and
-/// `router.config.yaml` records that a subscription's 5-hour and 7-day windows
-/// are one pool *per account*. One developer exhausting their window says
+/// measurement against 4,742 captured rows carrying Anthropic's own limit
+/// headers records that a subscription's 5-hour and 7-day windows are one pool
+/// *per account*. One developer exhausting their window says
 /// nothing whatsoever about another's.
 ///
 /// Keying the memo on the model alone therefore made one caller's quota
@@ -118,15 +119,13 @@ pub struct HealthKey {
 }
 
 impl HealthKey {
-    /// `tenant` is [`crate::cache::CacheScope::SELF_HOSTED`] everywhere today,
-    /// exactly as it is for [`crate::pin::PinKey`] and every `CacheScope`: this
-    /// gateway serves one credential-owning account, so the partition does
-    /// nothing and is meant to. It is a parameter rather than an assumption
-    /// because of what [`CredentialScope::Shared`] is *claiming* — that the one
-    /// account behind a shared entry is the same for every caller. That claim
-    /// holds while the gateway's own credential is per-provider config; it
-    /// stops holding the day a tenant supplies their own, and on that day this
-    /// key already has the part that keeps the two apart.
+    /// `tenant` is the organization the request was authenticated as, exactly
+    /// as it is for [`crate::pin::PinKey`] and every `CacheScope`. It carries
+    /// the whole weight of what [`CredentialScope::Shared`] *claims* — that the
+    /// one account behind a shared entry is the same for every caller. Shared
+    /// is shared **within a tenant**: two organizations each configuring their
+    /// own Anthropic key both produce `Shared` entries, and without the tenant
+    /// here one org's rate limit would park the model for the other.
     ///
     /// `gateway_model` is the **gateway** id, not the upstream one: two tiers
     /// may reach the same upstream model through different providers, and it is
@@ -252,9 +251,18 @@ impl Health for AlwaysUp {
     fn mark_down(&self, _key: &HealthKey, _now_ms: u64, _cooldown_ms: u64) {}
 }
 
-/// One model being routed around, as `/healthz` reports it.
+/// One model being routed around.
+///
+/// No longer what `/healthz` reports. That endpoint is unauthenticated and the
+/// memo now holds every organization's rows, so enumerating it there would hand
+/// whoever can reach the port a list of which orgs are in trouble and on which
+/// models. `/healthz` counts these; only a caller who has authenticated as the
+/// tenant may ever be told which.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownModel {
+    /// The organization whose cooldown this is. Two orgs hitting the same
+    /// model's rate limit leave two rows here, not one.
+    pub tenant: String,
     pub model: String,
     pub until_ms: u64,
     /// Whether this cooldown is on the gateway's own credential, and so applies
@@ -274,21 +282,26 @@ impl LocalHealth {
         Self::default()
     }
 
-    /// What is currently in cooldown, newest expiry first — for `/healthz` and
-    /// for a test that wants to assert on the memo rather than through it.
+    /// What is currently in cooldown, newest expiry first — for the `/healthz`
+    /// counts and for a test that wants to assert on the memo rather than
+    /// through it.
+    ///
+    /// Returns **every** tenant's rows, which is why `/healthz` may only count
+    /// them. A caller-facing view has to filter on the tenant the caller
+    /// authenticated as; there is no such view today.
     ///
     /// Deliberately carries `shared` rather than the caller prefix itself.
-    /// `/healthz` is unauthenticated, and "key prefix `tl_sk_abcd` is out of
-    /// quota" is not a fact this gateway should hand to anyone who can reach
-    /// the port. `shared` is the part an operator debugging moved traffic
-    /// actually needs: whether the cooldown is on the gateway's own credential
-    /// and therefore applies to everybody.
+    /// "key prefix `tl_sk_abcd` is out of quota" is not a fact worth putting in
+    /// a struct that an unauthenticated handler reads. `shared` is the part an
+    /// operator debugging moved traffic actually needs: whether the cooldown is
+    /// on the org's own credential and therefore applies to all of its callers.
     pub fn down(&self, now_ms: u64) -> Vec<DownModel> {
         let mut out: Vec<_> = self
             .read()
             .iter()
             .filter(|(_, &until)| until > now_ms)
             .map(|(key, &until)| DownModel {
+                tenant: key.tenant.clone(),
                 model: key.model.clone(),
                 until_ms: until,
                 shared: key.caller.is_none(),
@@ -297,6 +310,7 @@ impl LocalHealth {
         out.sort_by(|a, b| {
             b.until_ms
                 .cmp(&a.until_ms)
+                .then_with(|| a.tenant.cmp(&b.tenant))
                 .then_with(|| a.model.cmp(&b.model))
                 .then_with(|| b.shared.cmp(&a.shared))
         });
@@ -352,9 +366,9 @@ mod tests {
     /// The gateway's own credential, which is what most of these are about.
     const SHARED: CredentialScope<'static> = CredentialScope::Shared;
 
-    /// The one tenant a self-hosted deployment has. Spelled out rather than
+    /// The organization most of these tests are about. Spelled out rather than
     /// imported so a test that wants two of them can just pass another string.
-    const TENANT: &str = crate::cache::CacheScope::SELF_HOSTED;
+    const TENANT: &str = "org_test";
 
     /// Most tests here vary the credential, not the tenant.
     fn key(credential: CredentialScope<'_>, model: &str) -> HealthKey {
@@ -500,6 +514,7 @@ mod tests {
         health.mark_down(&key(SHARED, "claude-haiku-4-5"), 0, 2 * MINUTE);
 
         let shared = |model: &str, until_ms: u64| DownModel {
+            tenant: TENANT.to_string(),
             model: model.to_string(),
             until_ms,
             shared: true,
@@ -519,10 +534,9 @@ mod tests {
         assert!(health.down(2 * MINUTE).is_empty());
     }
 
-    /// `/healthz` is unauthenticated, so the report says *that* a caller is in
-    /// cooldown without saying which one. An operator reading it still learns
-    /// the thing they came for — whether the model is being routed around for
-    /// everybody or for one account.
+    /// The report says *that* a caller is in cooldown without saying which one.
+    /// An operator reading it still learns the thing they came for — whether
+    /// the model is being routed around for the whole org or for one account.
     #[test]
     fn the_report_distinguishes_a_shared_cooldown_without_naming_a_caller() {
         let health = LocalHealth::new();
@@ -538,11 +552,13 @@ mod tests {
             down,
             vec![
                 DownModel {
+                    tenant: TENANT.to_string(),
                     model: "claude-haiku-4-5".to_string(),
                     until_ms: 2 * MINUTE,
                     shared: true,
                 },
                 DownModel {
+                    tenant: TENANT.to_string(),
                     model: "claude-opus-5".to_string(),
                     until_ms: MINUTE,
                     shared: false,

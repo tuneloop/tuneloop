@@ -28,6 +28,9 @@ import sys
 import tempfile
 import time
 import urllib.error
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -363,32 +366,54 @@ ROWS = [
 ]
 
 
+# The configuration this suite publishes.
+#
+# Every row below asks for `claude-haiku-4-5` or `claude-sonnet-5` against the
+# real Anthropic API, so one provider covers the whole matrix. It used to
+# publish the repository's own `router.config.yaml` -- "the configuration that
+# actually ships" -- and R5 deleted that file along with the idea that this
+# repository owns a deployment's configuration. What ships now is whatever an
+# organization published, so a suite that asserted against a repo file would be
+# asserting against nothing.
+#
+# `ANTHROPIC_API_KEY` has to be in the environment for the *publish*: `router
+# publish` reads it, seals it, and what lands in the database is sealed
+# material. Nothing here reaches the environment afterwards.
+CONFIG = """providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    models:
+      - claude-sonnet-5
+      - id: claude-haiku-4-5
+        supports_adaptive_thinking: false
+        supports_effort: false
+        supports_mid_conversation_system: false
+        supports_native_structured_output: true
+        max_input_tokens: 200000
+"""
+
+
 def start_gateway(port, spool):
-    key = "tl_sk_compat_" + base64.b16encode(os.urandom(8)).decode().lower()
+    """Publish a configuration for the models these rows ask for, and stand a
+    gateway on it.
+
+    Real upstream, real credential, real money -- the point of this suite is
+    that Claude Code's own feature matrix survives the proxy, which only a live
+    Anthropic endpoint can answer.
+    """
+    config = CONFIG
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": f"127.0.0.1:{port}",
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": key,
         "RUST_LOG": "warn",
     })
-    # No DATABASE_URL: the suite asserts against the spool, so it needs no
-    # database and cannot disturb one.
-    env.pop("DATABASE_URL", None)
-    proc = subprocess.Popen(
-        [os.path.join(ROOT, "target/debug/tuneloop-gateway")],
-        cwd=ROOT, env=env,
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-    )
-    for _ in range(200):
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1):
-                return Gateway(port, key, spool, proc)
-        except Exception:
-            if proc.poll() is not None:
-                raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-            time.sleep(0.1)
-    raise SystemExit("gateway did not become healthy")
+    org = gateway.org_id("compat")
+    key, env = gateway.provision(config, org, env)
+    proc = gateway.start(env, port)
+    return Gateway(port, key, spool, proc)
 
 
 def main():

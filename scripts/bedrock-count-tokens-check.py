@@ -29,6 +29,9 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_ID = "us.anthropic.claude-opus-4-5-v1:0"
 INPUT_TOKENS = 137
@@ -69,50 +72,36 @@ def run(credential_mode):
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-ct-")
-    config = os.path.join(spool, "config.yaml")
     credential = ("    bearer_token_env: MOCK_BEDROCK_TOKEN\n" if credential_mode == "api key"
                   else "    access_key_env: MOCK_AWS_ACCESS_KEY\n"
                        "    secret_key_env: MOCK_AWS_SECRET_KEY\n")
-    with open(config, "w") as f:
-        f.write(f"""providers:
+    config = f"""providers:
   - id: bedrock
     wire: anthropic_messages
     transport: bedrock
     base_url: http://127.0.0.1:{port}
     region: us-east-1
-{credential}    default: true
-    models:
+{credential}    models:
       - id: "claude-opus-*"
         upstream_id: "{MODEL_ID}"
-""")
+"""
 
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": "127.0.0.1:4334",
-        "ROUTER_CONFIG": config,
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": "tl_sk_ctcheck",
         "MOCK_AWS_ACCESS_KEY": "AKIDEXAMPLE",
         "MOCK_AWS_SECRET_KEY": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
         "MOCK_BEDROCK_TOKEN": "bedrock-api-key-value",
         "RUST_LOG": "warn",
     })
-    env.pop("DATABASE_URL", None)
 
-    proc = subprocess.Popen([os.path.join(ROOT, "target/debug/tuneloop-gateway")],
-                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    org = gateway.org_id("ctcheck")
+    key, env = gateway.provision(config, org, env)
+
+    proc = gateway.start(env, 4334)
     failures = []
     try:
-        for _ in range(200):
-            try:
-                urllib.request.urlopen("http://127.0.0.1:4334/healthz", timeout=1)
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-                time.sleep(0.1)
-
         # Claude Code sends this shape; the gateway rewrites it on the way out.
         request_body = {
             "model": "claude-opus-5",
@@ -124,7 +113,7 @@ def run(credential_mode):
             method="POST",
         )
         request.add_header("content-type", "application/json")
-        request.add_header("x-api-key", "tl_sk_ctcheck")
+        request.add_header("x-api-key", key)
         request.add_header("anthropic-version", "2023-06-01")
         with urllib.request.urlopen(request, timeout=30) as response:
             client_response_body = json.loads(response.read().decode())

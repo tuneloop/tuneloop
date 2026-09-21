@@ -1,3 +1,20 @@
+# An example configuration, and the fixture the paste box is tested against.
+#
+# This is `router.config.yaml` as it stood before R5 deleted it -- a complete,
+# working document, kept because a format needs an example somebody can copy
+# and because "the old file still pastes" is a promise worth having a test for.
+# Nothing reads this file at runtime: `router publish --config` takes a path
+# with no default, and the control plane takes a paste.
+#
+# It still carries the five `*_env` fields R5 removed from `Provider`. That is
+# deliberate: it is what a person actually has in front of them, and both entry
+# points handle it. `router publish` reads those variables and seals what they
+# hold; the control plane's import strips them and says which providers now
+# need a credential set. Neither leaves an environment variable name in a
+# published configuration, because a published one is a document any tenant can
+# write and there must be no spelling of it that reads this process's
+# environment.
+
 # Which model answers classification calls (`router classify`).
 #
 # Named as a gateway model id so it resolves through the same registry the

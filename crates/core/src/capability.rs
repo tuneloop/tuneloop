@@ -603,8 +603,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// What `router.config.yaml` declares for the tier-1 model, which is the
-    /// only annotated model in the corpus below.
+    /// What the cluster declares for the tier-1 model, which is the only
+    /// annotated model in the corpus below. Measured from captured 400s: see
+    /// `docs/tier-fallback.md`.
     fn haiku() -> Capabilities {
         Capabilities {
             supports_adaptive_thinking: Some(false),
@@ -721,7 +722,8 @@ mod tests {
 
     // --- context windows ---------------------------------------------------
 
-    /// A 200K model, which is what `router.config.yaml` declares for t1.
+    /// A 200K model, which is what the cluster declares for t1 -- Haiku 4.5
+    /// is the one model in the ladder whose window is not 1M.
     fn small() -> Capabilities {
         Capabilities {
             max_input_tokens: Some(200_000),

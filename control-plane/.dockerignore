@@ -1,0 +1,11 @@
+# Everything the build produces or that belongs to a developer's machine.
+# `node_modules` above all: the image installs its own, because `argon2` is a
+# native addon and a macOS build of it does not load in a linux/amd64 image.
+node_modules
+**/node_modules
+dist
+**/dist
+.vite
+**/.vite
+*.log
+.DS_Store

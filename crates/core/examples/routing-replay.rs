@@ -56,12 +56,22 @@ use tuneloop_core::lineage::Lineage;
 use tuneloop_core::pin::{pin_ttl_ms, Pin, PinKey, PinStore};
 use tuneloop_core::turn::{self, HarnessPrompt, Turn};
 
+/// The organization this corpus belongs to.
+///
+/// A replay scores one captured account against itself, so every row shares a
+/// tenant and the partition does nothing here — which is the one place that is
+/// still true. It is a literal rather than a read of `requests.org_id` because
+/// the corpus predates that column: rows captured before it existed carry no
+/// org, and inventing per-row tenants would split pin and cache scopes that
+/// were one scope when the traffic actually ran.
+const TENANT: &str = "org_replay";
+
 #[derive(serde::Deserialize)]
 struct Row {
     wire: String,
     /// The provider's own identity for the model, not the name the client
     /// asked for — see `CacheScope`. The corpus is one account, so the
-    /// replay supplies the self-hosted tenant.
+    /// replay supplies [`TENANT`] for every row.
     provider_id: String,
     upstream_model: String,
     at_ms: u64,
@@ -190,7 +200,7 @@ fn main() {
 
         // --- the pin, on the same pass ------------------------------------
         let lineage = Lineage::read(|name| row.headers.get(name).map(String::as_str));
-        let pin_key = PinKey::new(CacheScope::SELF_HOSTED, &lineage);
+        let pin_key = PinKey::new(TENANT, &lineage);
         if let Some(thread) = raw_thread(&row.headers) {
             rows_with_a_thread += 1;
             threads_per_key
@@ -317,11 +327,7 @@ fn main() {
             suggestions_that_would_have_stomped += 1;
         }
 
-        let scope = CacheScope::new(
-            CacheScope::SELF_HOSTED,
-            &row.provider_id,
-            &row.upstream_model,
-        );
+        let scope = CacheScope::new(TENANT, &row.provider_id, &row.upstream_model);
         let score = per_wire.entry(row.wire.clone()).or_default();
         if anchors.is_empty() {
             score.unmarked += 1;

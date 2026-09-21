@@ -27,8 +27,12 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target/release")
+gateway.use(BIN)
 PORT = 4335
 
 received = {}
@@ -137,9 +141,7 @@ def main():
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-xproto-")
-    config = os.path.join(spool, "config.yaml")
-    with open(config, "w") as f:
-        f.write(f"""providers:
+    config = f"""providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: http://127.0.0.1:{upstream_port}
@@ -150,42 +152,30 @@ def main():
     wire: openai_responses
     base_url: http://127.0.0.1:{upstream_port}
     api_key_env: MOCK_OPENAI_KEY
-    default: true
     models:
       - "gpt-*"
-""")
+"""
 
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": f"127.0.0.1:{PORT}",
-        "ROUTER_CONFIG": config,
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": "tl_sk_xprotocheck",
         "MOCK_ANTHROPIC_KEY": "sk-ant-mock",
         "MOCK_OPENAI_KEY": "sk-openai-mock",
         "RUST_LOG": "warn",
     })
-    env.pop("DATABASE_URL", None)
 
-    proc = subprocess.Popen([os.path.join(BIN, "tuneloop-gateway")],
-                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    org = gateway.org_id("xprotocheck")
+    key, env = gateway.provision(config, org, env)
+
+    proc = gateway.start(env, PORT)
     failures = []
     try:
-        for _ in range(200):
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{PORT}/healthz", timeout=1)
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-                time.sleep(0.1)
-
         request = urllib.request.Request(
             f"http://127.0.0.1:{PORT}/v1/responses",
             data=json.dumps(CODEX_REQUEST).encode(), method="POST")
         request.add_header("content-type", "application/json")
-        request.add_header("authorization", "Bearer tl_sk_xprotocheck")
+        request.add_header("authorization", f"Bearer {key}")
         request.add_header("session-id", "01a08239-be14-7503")
         request.add_header("user-agent", "codex-tui/0.153.4 (Mac OS 14.7.3)")
         with urllib.request.urlopen(request, timeout=30) as response:

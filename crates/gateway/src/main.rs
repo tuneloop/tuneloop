@@ -9,29 +9,30 @@ mod client;
 mod error;
 mod forward;
 mod headers;
+mod orgs;
+mod reconcile;
 mod shadow;
 mod translate;
 
 use std::sync::Arc;
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use tuneloop_core::blob::{AnyBlobStore, LocalFs, S3BlobStore};
 use tuneloop_core::cache::{LocalTable, PrefixTable};
 use tuneloop_core::cache_redis::RedisTable;
-use tuneloop_core::constants::DEFAULT_HEALTH_COOLDOWN_MS;
 use tuneloop_core::health::LocalHealth;
 use tuneloop_core::pin::{LocalPins, PinTable};
 use tuneloop_core::pin_redis::RedisPins;
+use tuneloop_core::sealed::{ConfigKey, CONFIG_KEY_ENV};
 use tuneloop_core::store::Store;
 use tuneloop_core::writer::Writer;
-use tuneloop_core::{Config, Registry};
 
-const DEFAULT_CONFIG_PATH: &str = "router.config.yaml";
 const DEFAULT_BIND: &str = "127.0.0.1:4318";
 const DEFAULT_SPOOL_DIR: &str = "spool";
 const DEFAULT_BLOB_DIR: &str = "blobs";
 const DRAIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-const KEY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a publish or a revocation takes to reach this process.
+const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -44,106 +45,70 @@ async fn main() -> anyhow::Result<()> {
 
     client::install_crypto_provider();
 
-    let config_path =
-        std::env::var("ROUTER_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
-    let config = Config::load(&config_path).with_context(|| format!("loading {config_path}"))?;
-    // `resolve` consumes the config and hands back providers, and the model ids
-    // it names cannot be checked until those providers are a registry. So the
-    // config outlives the call, at the cost of one clone per process start.
-    let providers = config
-        .clone()
-        .resolve(&|name| std::env::var(name).ok())
-        .context("resolving provider credentials")?;
+    // Both required, and the process will not start without them.
+    //
+    // Configuration and keys live in Postgres, and `org_id` -- which every pin,
+    // cache and health key is built from and which every captured request
+    // carries -- has no source but the key-to-organization map. A gateway that
+    // started without a database would have nothing to serve and no way to say
+    // whose traffic it was not serving, so it says so here instead of answering
+    // 503 to everything.
+    //
+    // **The spool does not go away.** It is still the durable buffer in front of
+    // the writer, and a Postgres outage *while running* still degrades to
+    // spooling rather than dropping traces. What goes away is the database-less
+    // start. The cost is real and worth naming: an outage at boot is now fatal
+    // where it used to degrade.
+    let database_url = std::env::var("DATABASE_URL").context(
+        "DATABASE_URL is required. Configuration and gateway keys live in Postgres; \
+         a gateway with no database has nothing to serve and no way to say whose \
+         traffic it is refusing",
+    )?;
+    let config_key = ConfigKey::from_env().with_context(|| {
+        format!(
+            "{CONFIG_KEY_ENV} is required: published provider credentials are sealed with it, \
+             and without it every organization's configuration would fail to load"
+        )
+    })?;
 
-    for provider in &providers {
-        tracing::info!(
-            id = %provider.id,
-            wire = %provider.wire,
-            transport = %provider.transport,
-            base_url = %provider.base_url,
-            "provider configured"
-        );
-    }
-
-    let base_urls: Vec<String> = providers.iter().map(|p| p.base_url.clone()).collect();
-    let routing = config.routing.clone().map(Arc::new);
-    let registry = Registry::build(providers)
-        .context("building the model registry")?
-        // Advertised, never resolvable: `proxy` replaces the id with a real
-        // model before the registry is asked. See `Registry::advertising`.
-        .advertising(routing.as_ref().map(|r| r.model_id.clone()));
-
-    // Every model id the config names, checked against the registry that would
-    // have to serve it -- `classifier:` and every tier under `routing:`. A tier
-    // naming a model nobody serves stops the process here, rather than 404ing
-    // the first developer who sends `tuneloop-auto`.
-    config
-        .check_models(&registry)
-        .context("checking the model ids this config names")?;
-
-    match &routing {
-        Some(routing) => tracing::info!(
-            model_id = %routing.model_id,
-            default_tier = %routing.default_tier,
-            tiers = routing.tiers.len(),
-            "routing configured"
-        ),
-        None => tracing::info!("no `routing:` section: every request is served the model it names"),
-    }
+    let store = Store::connect(&database_url)
+        .await
+        .context("connecting to postgres")?;
 
     let client = client::build();
-    client::prewarm(&client, &base_urls).await;
+    let orgs = orgs::Orgs::default();
+    let keys = auth::KeySet::default();
 
-    // The request-path classifier, built only when this gateway does both. A
-    // `classifier:` section alone belongs to the offline worker and must not
-    // start failing a gateway that never routes; `routing:` alone is R3's
-    // behaviour, where every decision is the default tier and no call is made.
-    //
-    // Resolved here rather than on the first request that needs a label,
-    // because the alternative is a developer's ask discovering that the
-    // classifier provider has no usable credential — 900ms of deadline, a
-    // fall-through, and nothing anywhere saying why.
-    let classifier = match (&routing, &config.classifier) {
-        (Some(_), Some(configured)) => {
-            let resolved = registry
-                .resolve(
-                    &configured.model,
-                    tuneloop_core::config::Wire::AnthropicMessages,
-                )
-                .with_context(|| {
-                    format!("resolving the classifier model `{}`", configured.model)
-                })?;
-            let deadline = std::time::Duration::from_millis(configured.timeout_ms);
-            let classifier =
-                classifier::Classifier::new(client.clone(), &configured.model, &resolved, deadline)
-                    .context("building the request-path classifier")?;
-            tracing::info!(
-                model = %classifier.model_id(),
-                deadline_ms = configured.timeout_ms,
-                "classifier on the request path"
-            );
-            Some(Arc::new(classifier))
-        }
-        (Some(_), None) => {
-            tracing::info!(
-                "no `classifier:` section: routed turns take the default tier without a label"
-            );
-            None
-        }
-        (None, _) => None,
-    };
+    // The first pass runs before the listener binds, so a gateway that comes up
+    // healthy is one that has configuration. Its failures are not fatal, though:
+    // an organization that cannot load is refused per-organization, and that is
+    // as true of the first pass as of every one after it.
+    // Derived before the key is handed to the reconcile loop, which takes
+    // ownership of it. The token is what `AppState` carries; the key itself
+    // never goes near a request handler.
+    let validator_token: std::sync::Arc<str> =
+        config_key.derive_token(app::VALIDATOR_TOKEN_LABEL).into();
 
-    // Keys come from the database when there is one, with ROUTER_API_KEYS as an
-    // additive escape hatch for CI and first boot. Refusing to start with none
-    // is deliberate: an unauthenticated proxy holding provider credentials is
-    // worse than a proxy that will not boot.
-    let keys = auth::KeySet::from_raw_keys(
-        std::env::var("ROUTER_API_KEYS")
-            .unwrap_or_default()
-            .split(',')
-            .filter(|key| !key.trim().is_empty())
-            .collect::<Vec<_>>(),
+    let first = reconcile::reconcile(&store, &orgs, &keys, &config_key, &client).await;
+    if first.pointers_failed {
+        anyhow::bail!(
+            "could not read organizations from {database_url_redacted}. The gateway needs its \
+             configuration to start; a database that goes away later degrades instead",
+            database_url_redacted = "the configured database"
+        );
+    }
+    tracing::info!(
+        orgs = orgs.len(),
+        loaded = first.loaded,
+        broken = first.broken,
+        keys = keys.len(),
+        "configuration loaded"
     );
+
+    // Warm a TLS session to every upstream any organization configures. Per-org
+    // now, and deduplicated, because two tenants pointing at the same provider
+    // should cost one handshake rather than two.
+    client::prewarm(&client, &orgs.base_urls()).await;
 
     let prefix_table = open_prefix_table().await?;
     let pin_table = open_pin_table().await?;
@@ -151,101 +116,61 @@ async fn main() -> anyhow::Result<()> {
     let spool_dir =
         std::env::var("ROUTER_SPOOL_DIR").unwrap_or_else(|_| DEFAULT_SPOOL_DIR.to_string());
     let health = Arc::new(LocalHealth::new());
-    // A gateway with no `routing:` section never reads the memo, so the value
-    // it would have read is immaterial -- but taking the configured one here
-    // keeps the number an operator sets and the number the writer uses the same
-    // one, rather than two that agree until someone edits the file.
-    let cooldown_ms = routing
-        .as_deref()
-        .map_or(DEFAULT_HEALTH_COOLDOWN_MS, |routing| {
-            routing.health_cooldown_ms
-        });
     let (capture, _writer) = capture::start(
         &spool_dir,
         prefix_table.clone(),
         pin_table.clone(),
         health.clone(),
-        cooldown_ms,
     )
     .with_context(|| format!("opening the capture spool at {spool_dir}"))?;
 
-    // The writer is optional. Without a database the gateway still captures
-    // everything -- the spool is the durable store, and Postgres is the
-    // queryable projection of it.
-    match std::env::var("DATABASE_URL") {
-        Ok(url) => {
-            let store = Store::connect(&url)
-                .await
-                .context("connecting to postgres")?;
+    // One pass every interval, for as long as the process runs. A publish or a
+    // revocation reaches this gateway here and nowhere else.
+    {
+        let store = Store::connect(&database_url)
+            .await
+            .context("connecting to postgres for the reconcile loop")?;
+        let orgs = orgs.clone();
+        let keys = keys.clone();
+        let client = client.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(RECONCILE_INTERVAL).await;
+                reconcile::reconcile(&store, &orgs, &keys, &config_key, &client).await;
+            }
+        });
+    }
 
-            // The keys the database holds, refreshed on a timer so a
-            // revocation takes effect without a restart.
-            let env_hashes: Vec<String> = std::env::var("ROUTER_API_KEYS")
-                .unwrap_or_default()
-                .split(',')
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty())
-                .map(|k| tuneloop_core::keys::hash_hex(&k))
-                .collect();
-            refresh_keys(&store, &keys, &env_hashes).await;
-            tracing::info!(keys = keys.len(), "gateway keys loaded");
-
-            let key_store = Store::connect(&url)
-                .await
-                .context("connecting to postgres for key refresh")?;
-            let key_set = keys.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(KEY_REFRESH_INTERVAL).await;
-                    refresh_keys(&key_store, &key_set, &env_hashes).await;
-                }
-            });
-
-            let blobs = open_blob_store().await?;
-            let mut writer = Writer::new(&spool_dir, blobs, store);
-            tokio::spawn(async move {
-                loop {
-                    match writer.drain_once().await {
-                        Ok(report) if report.read > 0 => tracing::info!(
-                            read = report.read,
-                            written = report.written,
-                            duplicates = report.duplicates,
-                            "drained"
-                        ),
-                        Ok(_) => {}
-                        // The checkpoint did not advance past the failure, so
-                        // the next pass retries it. Nothing is lost meanwhile.
-                        Err(error) => tracing::error!(%error, "drain failed; will retry"),
-                    }
-                    tokio::time::sleep(DRAIN_INTERVAL).await;
-                }
-            });
+    let blobs = open_blob_store().await?;
+    let mut writer = Writer::new(&spool_dir, blobs, store);
+    tokio::spawn(async move {
+        loop {
+            match writer.drain_once().await {
+                Ok(report) if report.read > 0 => tracing::info!(
+                    read = report.read,
+                    written = report.written,
+                    duplicates = report.duplicates,
+                    "drained"
+                ),
+                Ok(_) => {}
+                // The checkpoint did not advance past the failure, so the next
+                // pass retries it. Nothing is lost meanwhile.
+                Err(error) => tracing::error!(%error, "drain failed; will retry"),
+            }
+            tokio::time::sleep(DRAIN_INTERVAL).await;
         }
-        Err(_) => tracing::info!("DATABASE_URL unset: capturing to the spool only"),
-    }
-
-    if keys.is_empty() {
-        bail!(
-            "no gateway keys. Run `router keys create --name <name>`, or set ROUTER_API_KEYS \
-             to one or more comma-separated keys"
-        );
-    }
+    });
 
     let state = app::AppState {
-        registry: Arc::new(registry),
-        routing,
-        // The same table the capture task holds. R3 splits the two halves of
-        // the pin across the request boundary: the request path reads it, where
+        orgs,
+        // The same table the capture task holds. The two halves of the pin are
+        // split across the request boundary: the request path reads it, where
         // the decision is acted on, and the capture task writes and refreshes
         // it, which is where §8 requires the write to be -- after a dispatch
         // that actually succeeded.
         pins: pin_table,
-        // And the same prefix table, split the same way. The capture task
-        // writes an entry from `message_start`; R5 makes the request path a
-        // reader of it, because §2 prices a downgrade against the incumbent's
-        // live cache and cannot ask that question after the fact.
+        // And the same prefix table, split the same way.
         prefixes: prefix_table,
-        classifier,
         client,
         keys,
         capture: Some(capture),
@@ -255,7 +180,18 @@ async fn main() -> anyhow::Result<()> {
         // handful of model ids and an expiry each is not worth a round trip on
         // the path §4 guards most jealously. See `tier-fallback.md` §3.12.
         health,
+        // Derived rather than configured: both processes already hold
+        // `TUNELOOP_CONFIG_KEY`, and a second shared secret is one more thing
+        // to generate, distribute and rotate in step -- and one more thing a
+        // deployment can end up running without.
+        validator_token,
     };
+
+    // No `bail!` on an empty key set, and that is the zero-organization
+    // behaviour rather than an oversight. A gateway nobody has signed up on yet
+    // holds no keys, `identify` returns `None`, and the extractor's existing 401
+    // answers everything -- which is exactly right, and needs no code.
+    tracing::info!(orgs = state.orgs.len(), keys = state.keys.len(), "serving");
 
     let bind = std::env::var("ROUTER_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
     let listener = tokio::net::TcpListener::bind(&bind)
@@ -355,18 +291,6 @@ async fn open_blob_store() -> anyhow::Result<AnyBlobStore> {
             Ok(AnyBlobStore::Local(LocalFs::open(&dir).with_context(
                 || format!("opening the blob store at {dir}"),
             )?))
-        }
-    }
-}
-
-/// Pull the active key hashes from the database, keeping any supplied by the
-/// environment. A failed refresh leaves the previous set in place: a database
-/// blip must not lock every developer out mid-session.
-async fn refresh_keys(store: &Store, keys: &auth::KeySet, env_hashes: &[String]) {
-    match store.active_key_hashes().await {
-        Ok(hashes) => keys.replace_hashes(hashes.into_iter().chain(env_hashes.iter().cloned())),
-        Err(error) => {
-            tracing::warn!(%error, "could not refresh gateway keys; keeping the current set")
         }
     }
 }

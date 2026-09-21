@@ -13,8 +13,8 @@ limited, temporarily unavailable, unreachable, or refused before dispatch — a
 later option in the same tier serves instead, the lineage follows it for the
 rest of the turn, and every request records which option answered and why.
 
-`router.config.yaml` already declares the shape, with a comment admitting the
-list is aspirational:
+The configuration this repository shipped until R5 already declared the shape,
+with a comment admitting the list was aspirational:
 
 ```yaml
 # One model per tier for now; `options` is a list because choosing among
@@ -290,8 +290,12 @@ reads the environment — so the cooldown's default goes there beside
 `DEFAULT_KEY_CACHE_TTL`, with an override under `routing:` and a serde default
 so no existing config breaks.
 
-Three mirrors must move together: `router.config.yaml`,
-`deploy/k8s/gateway.yaml:43-53`, `scripts/routing-check.py:264-285`.
+Three mirrors had to move together: `router.config.yaml`, its copy in
+`deploy/k8s/gateway.yaml`, and `scripts/routing-check.py`. **R5 removed the
+first two**: configuration is published per organization now, and the harness
+compiles its own. One mirror is left, and the drift tests that guarded the
+other two are gone with them — see `docs/control-plane.md`'s R5 notes for what
+that costs.
 
 ## 5. Milestones
 
@@ -331,7 +335,7 @@ Each independently shippable and observable, smallest first.
 | `crates/gateway/src/capture.rs` | failover timing; attribution for the failed attempt; `InFlight::health_scope` reading `credential_mode` (R11) |
 | `crates/core/src/health.rs` (new) | the memo type and trait, shaped like `pin.rs`'s `PinTable`; `CredentialScope` and the `(tenant, credential, model)` `HealthKey` (R11) |
 | `crates/core/src/constants.rs` | `DEFAULT_` cooldown, beside `DEFAULT_KEY_CACHE_TTL` |
-| `router.config.yaml` + `deploy/k8s/gateway.yaml` + `scripts/routing-check.py` | the cooldown field and multi-option tiers, kept in sync |
+| `scripts/routing-check.py` | the cooldown field and multi-option tiers. Was three files until R5, two of which no longer exist |
 | `migrations/` | only if attribution needs a column; `011_predicted.sql` is still untracked, so the next number may shift |
 
 ## 7. Verification
@@ -361,7 +365,7 @@ Each independently shippable and observable, smallest first.
 
 ## 8. One thing worth measuring before R8
 
-`router.config.yaml` already flags it, as the reason `quota_probe` is absent
+The shipped configuration flagged it, as the reason `quota_probe` was absent
 from the rules: *"if rate-limit headers turn out to be per-model, routing the
 probe changes what it measures."* The same unknown decides how much of this
 feature works.
@@ -375,7 +379,7 @@ configure. If they are **per-model**, a same-provider sibling is enough.
 `AnthropicLimits` (`record.rs:299-376`) already captures the headers as jsonb on
 every row and nothing but `cli/src/main.rs:584` reads them. So this is a query
 against data already on disk, not an experiment — and worth running before R8,
-because it changes what the shipped `router.config.yaml` example should say.
+because it changes what a published routing ladder should say.
 
 ## 9. What R8's cooldown got wrong
 

@@ -28,8 +28,12 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target/release")
+gateway.use(BIN)
 PORT = 4337
 
 # Long enough to clear a real provider's minimum cacheable prefix, so the
@@ -188,12 +192,20 @@ def system(marked=True, text=None):
     return [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.263;"}, block]
 
 
+# The minted key, set once the gateway has been provisioned.
+#
+# A module-level binding because the request helpers below are module-level and
+# the key is no longer a constant anybody can write down: it is minted against
+# an organization at the start of the run, and only then does anything know it.
+KEY = None
+
+
 def post(payload, path="/v1/messages"):
     request = urllib.request.Request(
         "http://127.0.0.1:{}{}".format(PORT, path),
         data=json.dumps(payload).encode(),
         headers={"content-type": "application/json",
-                 "x-api-key": "tl_sk_shadowcheck",
+                 "x-api-key": KEY,
                  "anthropic-version": "2023-06-01",
                  "user-agent": "claude-cli/2.1.263 (external, cli)"},
     )
@@ -207,9 +219,7 @@ def main():
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-shadow-")
-    config = os.path.join(spool, "config.yaml")
-    with open(config, "w") as f:
-        f.write("""providers:
+    config = """providers:
   - id: anthropic
     wire: anthropic_messages
     base_url: http://127.0.0.1:{}
@@ -223,34 +233,24 @@ def main():
       - id: shadow-haiku
         upstream_id: claude-haiku-4-5
       - "claude-*"
-""".format(upstream_port))
+""".format(upstream_port)
 
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": "127.0.0.1:{}".format(PORT),
-        "ROUTER_CONFIG": config,
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": "tl_sk_shadowcheck",
         "MOCK_ANTHROPIC_KEY": "sk-mock-upstream-key",
         "RUST_LOG": "warn",
     })
-    env.pop("DATABASE_URL", None)
 
-    proc = subprocess.Popen([os.path.join(BIN, "tuneloop-gateway")],
-                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    org = gateway.org_id("shadowcheck")
+    key, env = gateway.provision(config, org, env)
+    global KEY
+    KEY = key
+
+    proc = gateway.start(env, PORT)
     failures = []
     try:
-        for _ in range(200):
-            try:
-                urllib.request.urlopen(
-                    "http://127.0.0.1:{}/healthz".format(PORT), timeout=1)
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-                time.sleep(0.1)
-
         base = {"model": "claude-haiku-4-5", "max_tokens": 16, "system": system()}
 
         # One session, appending -- which is what Claude Code actually sends.

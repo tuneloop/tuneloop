@@ -25,8 +25,12 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gateway  # noqa: E402  -- the path has to be set first
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "target/release")
+gateway.use(BIN)
 
 received = {}
 
@@ -93,7 +97,7 @@ def check(name, ok, detail=""):
     return ok
 
 
-def post(port, path, payload, key="tl_sk_codexcheck"):
+def post(port, path, payload, key):
     request = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}",
         data=json.dumps(payload).encode(), method="POST")
@@ -119,44 +123,30 @@ def main():
     threading.Thread(target=mock.serve_forever, daemon=True).start()
 
     spool = tempfile.mkdtemp(prefix="tlr-codex-")
-    config = os.path.join(spool, "config.yaml")
-    with open(config, "w") as f:
-        f.write(f"""providers:
+    config = f"""providers:
   - id: openai
     wire: openai_responses
     base_url: http://127.0.0.1:{upstream_port}
     api_key_env: MOCK_OPENAI_KEY
-    default: true
     models:
       - gpt-5.3-codex
       - "gpt-*"
-""")
+"""
 
     env = dict(os.environ)
     env.update({
         "ROUTER_BIND": "127.0.0.1:4334",
-        "ROUTER_CONFIG": config,
         "ROUTER_SPOOL_DIR": spool,
-        "ROUTER_API_KEYS": "tl_sk_codexcheck",
         "MOCK_OPENAI_KEY": "sk-mock-upstream-key",
         "RUST_LOG": "warn",
     })
-    env.pop("DATABASE_URL", None)
 
-    proc = subprocess.Popen([os.path.join(BIN, "tuneloop-gateway")],
-                            cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.PIPE)
+    org = gateway.org_id("codexcheck")
+    key, env = gateway.provision(config, org, env)
+
+    proc = gateway.start(env, 4334)
     failures = []
     try:
-        for _ in range(200):
-            try:
-                urllib.request.urlopen("http://127.0.0.1:4334/healthz", timeout=1)
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise SystemExit("gateway exited:\n" + proc.stderr.read().decode())
-                time.sleep(0.1)
-
         # ---- the Responses API, the shape Codex actually sends ----
         request_payload = {
             "model": "gpt-5.3-codex",
@@ -169,7 +159,7 @@ def main():
             "store": False,
             "previous_response_id": "resp_previous_turn",
         }
-        sse = post(4334, "/v1/responses", request_payload)
+        sse = post(4334, "/v1/responses", request_payload, key)
 
         print("── what the gateway sent upstream ─────────────────")
         failures += [not check("path preserved", received["path"] == "/v1/responses",
@@ -181,7 +171,7 @@ def main():
         failures += [not check("provider credential substituted",
                                received["headers"].get("authorization") == "Bearer sk-mock-upstream-key")]
         failures += [not check("gateway key did not travel upstream",
-                               "tl_sk_codexcheck" not in json.dumps(received["headers"]))]
+                               key not in json.dumps(received["headers"]))]
 
         print("── what the client received ───────────────────────")
         kinds = [l[len("event: "):] for l in sse.splitlines() if l.startswith("event: ")]
@@ -233,7 +223,7 @@ def main():
 
         # ---- chat completions without include_usage ----
         print("── chat completions, no include_usage ─────────────")
-        post(4334, "/v1/chat/completions", {
+        post(4334, "/v1/chat/completions", key=key, payload={
             "model": "gpt-5.6-terra", "stream": True,
             "messages": [{"role": "system", "content": "be terse"},
                          {"role": "user", "content": "hi"}]})

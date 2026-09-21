@@ -9,3 +9,4 @@ deploy/k8s/secrets.yaml
 .codex.env
 .claude
 .DS_Store
+__pycache__/

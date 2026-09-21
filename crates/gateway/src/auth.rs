@@ -8,78 +8,98 @@
 //! Verification is an axum **extractor** rather than middleware, so a route
 //! opts in by naming it as an argument and cannot silently forget it.
 //!
-//! V0 loads keys from the environment at boot. The `router keys` CLI and a
-//! Postgres-backed set land with the capture milestone; the shape here — hash
-//! once, hold in memory, never touch a database on the request path — is what
-//! that will keep.
+//! Keys come from Postgres and nowhere else, refreshed on a timer. The shape —
+//! hash once, hold in memory, never touch a database on the request path — is
+//! what makes a per-request tenant lookup free. `ROUTER_API_KEYS` was an
+//! additive shim until R5, so that a deployment crossing the multi-tenant
+//! cutover kept working while its keys were re-minted; a key is now a row, and
+//! every row names the organization it authenticates as.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use axum::extract::FromRequestParts;
 use axum::response::{IntoResponse, Response};
 use http::request::Parts;
 use http::StatusCode;
-use subtle::ConstantTimeEq;
-use tuneloop_core::keys::{hash_hex, prefix_of};
+use tuneloop_core::keys::{hash_hex, prefix_of, KeyIdentity};
 
 use crate::error::api_error;
+use crate::orgs::{OrgRuntime, Orgs};
 
-/// The keys the gateway currently accepts.
+/// The keys the gateway currently accepts, and what each one authenticates as.
 ///
 /// Shared and swappable, so a key revoked in the database stops working
-/// without a restart. Cloning shares the set rather than copying it, which is
+/// without a restart. Cloning shares the map rather than copying it, which is
 /// what lets the axum extractor hold one and a refresh task update it.
+///
+/// A set of hashes became a map to identities because a key is no longer a
+/// yes/no question. It names the organization whose providers, credentials and
+/// routing serve the request, so the answer the request path needs is *which
+/// tenant*, not *is this known*.
 #[derive(Debug, Default, Clone)]
 pub struct KeySet {
-    hashes: Arc<RwLock<HashSet<String>>>,
+    keys: Arc<RwLock<HashMap<String, KeyIdentity>>>,
 }
 
 impl KeySet {
-    pub fn from_raw_keys<I, S>(keys: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let set = Self::default();
-        set.extend_hashes(keys.into_iter().map(|key| hash_hex(key.as_ref())));
-        set
-    }
-
-    pub fn extend_hashes<I: IntoIterator<Item = String>>(&self, hashes: I) {
-        if let Ok(mut guard) = self.hashes.write() {
-            guard.extend(hashes);
-        }
-    }
-
     /// Swap in a fresh set, dropping anything no longer valid. This is how a
     /// revocation takes effect.
-    pub fn replace_hashes<I: IntoIterator<Item = String>>(&self, hashes: I) {
-        if let Ok(mut guard) = self.hashes.write() {
-            *guard = hashes.into_iter().collect();
+    pub fn replace<I: IntoIterator<Item = (String, KeyIdentity)>>(&self, entries: I) {
+        if let Ok(mut guard) = self.keys.write() {
+            *guard = entries.into_iter().collect();
         }
     }
 
     pub fn len(&self) -> usize {
-        self.hashes.read().map(|g| g.len()).unwrap_or(0)
+        self.keys.read().map(|g| g.len()).unwrap_or(0)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn accepts(&self, presented: &str) -> bool {
+    /// Resolve a presented key to the identity it carries, or nothing.
+    ///
+    /// **This is a hash map lookup, where the previous set folded a
+    /// constant-time comparison over every known hash, and that change is
+    /// deliberate rather than overlooked.** What a map lookup leaks timing
+    /// about is the *hash* of the presented key, not the key: the lookup only
+    /// happens after SHA-256, so an attacker learning something about which
+    /// bucket their guess landed in learns about a value they already computed
+    /// themselves from a key they already hold. Walking a key out one byte at a
+    /// time -- the attack constant-time comparison exists to stop -- needs a
+    /// signal about the *secret*, and there is no longer a comparison against
+    /// the secret to leak one.
+    ///
+    /// Expiry is not checked here. `identify` answers "whose key is this", and
+    /// the caller decides what to do about a key that has expired, because
+    /// "expired" and "never heard of it" deserve different answers.
+    pub fn identify(&self, presented: &str) -> Option<KeyIdentity> {
         let candidate = hash_hex(presented);
-        let Ok(guard) = self.hashes.read() else {
+        let Ok(guard) = self.keys.read() else {
             // A poisoned lock must fail closed. Rejecting every request is
             // loud; accepting every request is a silent open door.
-            return false;
+            return None;
         };
-        // Folding over the whole set keeps the work independent of which key
-        // matched, rather than short-circuiting on the first hit.
-        guard.iter().fold(0u8, |seen, known| {
-            seen | known.as_bytes().ct_eq(candidate.as_bytes()).unwrap_u8()
-        }) == 1
+        guard.get(&candidate).cloned()
+    }
+
+    /// One raw key belonging to one organization, for tests.
+    ///
+    /// Test-only because production has exactly one source -- the database --
+    /// and every row names the organization it authenticates as. A convenience
+    /// that takes a bare key and invents an org for it is precisely the
+    /// accident this milestone removed.
+    #[cfg(test)]
+    pub fn for_tests(raw: &str, org_id: &str) -> Self {
+        let set = Self::default();
+        set.replace([(
+            hash_hex(raw),
+            KeyIdentity {
+                org_id: org_id.to_string(),
+                key_id: format!("k_test_{}", prefix_of(raw)),
+                prefix: prefix_of(raw),
+                expires_at_ms: None,
+            },
+        )]);
+        set
     }
 }
 
@@ -97,7 +117,13 @@ pub fn key_prefix(raw: &str) -> String {
 pub const GATEWAY_KEY_HEADER: &str = "x-tuneloop-key";
 
 /// The verified caller, carried into the handler.
-#[derive(Debug, Clone)]
+///
+/// **This is the tenancy choke point.** Every route that serves traffic already
+/// took an `ApiKey`, so resolving the organization here means no handler gained
+/// a parameter and none of them can forget to. A route that does not name an
+/// `ApiKey` cannot reach an `OrgRuntime` at all, which is a stronger guarantee
+/// than any amount of remembering to pass the right tenant down.
+#[derive(Clone)]
 pub struct ApiKey {
     /// First few characters of the presented key: safe to log, useless alone.
     pub prefix: String,
@@ -106,6 +132,27 @@ pub struct ApiKey {
     /// False when the gateway key *was* `Authorization` or `x-api-key`, in
     /// which case there is nothing of the caller's to forward.
     pub client_credential_available: bool,
+    /// Whose request this is. The same string every pin, cache and health key
+    /// built below is scoped by, and the one stamped on the capture record.
+    pub org_id: String,
+    /// What serves it: this organization's registry, tier ladder and
+    /// classifier. Held by `Arc` so a configuration swapped mid-request does not
+    /// change what this request is being served by half way through.
+    pub org: Arc<OrgRuntime>,
+}
+
+impl std::fmt::Debug for ApiKey {
+    /// Hand-written, and it has to be. `ApiKey` derived `Debug` when it held two
+    /// strings; it now holds an `OrgRuntime`, whose `Registry` holds every
+    /// provider's resolved credential in plaintext. A `?key` in a `tracing` call
+    /// would print all of them.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKey")
+            .field("prefix", &self.prefix)
+            .field("org_id", &self.org_id)
+            .field("version", &self.org.version)
+            .finish()
+    }
 }
 
 /// Where the gateway key was found, and therefore what else is ours to read.
@@ -153,12 +200,14 @@ impl<S> FromRequestParts<S> for ApiKey
 where
     S: Send + Sync,
     KeySet: axum::extract::FromRef<S>,
+    Orgs: axum::extract::FromRef<S>,
 {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         use axum::extract::FromRef;
         let keys = KeySet::from_ref(state);
+        let orgs = Orgs::from_ref(state);
 
         let Some(presented) = presented_key(parts) else {
             return Err(unauthorized(
@@ -167,13 +216,44 @@ where
             ));
         };
 
-        if !keys.accepts(&presented.key) {
+        let Some(identity) = keys.identify(&presented.key) else {
             return Err(unauthorized("invalid gateway key"));
+        };
+
+        // Exact, and on purpose. The set is refreshed on a timer, so enforcing
+        // expiry in the query that loads it would make a key work for up to one
+        // refresh interval past the moment it expired. Revocation carries that
+        // lag because nothing in the key itself says it was revoked; expiry
+        // does not have to.
+        if identity.has_expired(crate::capture::now_ms()) {
+            return Err(unauthorized(
+                "expired gateway key: mint a new one and update this client",
+            ));
         }
+
+        // Authenticated, and now the other half: what serves them.
+        //
+        // A 503 rather than a 401, because the caller's credential is fine and
+        // the thing that is missing is on our side. Conflating the two would
+        // have a team re-minting keys over a configuration that has not been
+        // published.
+        let org = match orgs.runtime(&identity.org_id) {
+            Ok(org) => org,
+            Err(unavailable) => {
+                tracing::warn!(
+                    org_id = %identity.org_id,
+                    prefix = %identity.prefix,
+                    "a key authenticated for an organization with nothing to serve from"
+                );
+                return Err(service_unavailable(&unavailable.to_string()));
+            }
+        };
 
         Ok(ApiKey {
             prefix: key_prefix(&presented.key),
             client_credential_available: presented.dedicated_header,
+            org_id: identity.org_id,
+            org,
         })
     }
 }
@@ -186,31 +266,96 @@ fn unauthorized(message: &str) -> Response {
         .into_response()
 }
 
+/// The caller is who they say they are; we cannot serve them.
+///
+/// Distinct from every 401 above on purpose. A 401 is something the caller can
+/// fix with a different key; this is something only whoever administers their
+/// organization can fix, and a harness retrying on a 503 is the correct
+/// behaviour where retrying a 401 is not.
+fn service_unavailable(message: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        api_error("service_unavailable", message),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Raw keys and the org each belongs to, in the shape the database hands
+    /// back.
+    fn key_set(entries: &[(&str, &str)]) -> KeySet {
+        let keys = KeySet::default();
+        keys.replace(entries.iter().map(|(raw, org)| {
+            (
+                hash_hex(raw),
+                KeyIdentity {
+                    org_id: (*org).to_string(),
+                    key_id: format!("k_{org}"),
+                    prefix: prefix_of(raw),
+                    expires_at_ms: None,
+                },
+            )
+        }));
+        keys
+    }
+
     #[test]
-    fn accepts_a_configured_key_and_rejects_anything_else() {
-        let keys = KeySet::from_raw_keys(["tl_sk_alpha", "tl_sk_beta"]);
-        assert!(keys.accepts("tl_sk_alpha"));
-        assert!(keys.accepts("tl_sk_beta"));
-        assert!(!keys.accepts("tl_sk_gamma"));
-        assert!(!keys.accepts(""));
+    fn identifies_a_configured_key_and_rejects_anything_else() {
+        let keys = key_set(&[("tl_sk_alpha", "org_a"), ("tl_sk_beta", "org_b")]);
+        assert!(keys.identify("tl_sk_alpha").is_some());
+        assert!(keys.identify("tl_sk_beta").is_some());
+        assert!(keys.identify("tl_sk_gamma").is_none());
+        assert!(keys.identify("").is_none());
+    }
+
+    #[test]
+    fn a_key_resolves_to_its_own_organization_and_no_other() {
+        // The property the whole milestone exists for: two tenants' keys in one
+        // process, each answering with itself. Nothing today can catch a
+        // cross-org key mix-up, and it is the failure with the worst
+        // consequences -- one customer's traffic billed to, and served with,
+        // another's credentials.
+        let keys = key_set(&[("tl_sk_alpha", "org_a"), ("tl_sk_beta", "org_b")]);
+        assert_eq!(keys.identify("tl_sk_alpha").unwrap().org_id, "org_a");
+        assert_eq!(keys.identify("tl_sk_beta").unwrap().org_id, "org_b");
     }
 
     #[test]
     fn surrounding_whitespace_does_not_change_a_key() {
-        let keys = KeySet::from_raw_keys(["  tl_sk_alpha  "]);
-        assert!(keys.accepts("tl_sk_alpha"));
+        // A key pasted out of a terminal often carries a trailing newline; the
+        // hash is taken over the trimmed value at both ends.
+        let keys = key_set(&[("  tl_sk_alpha  ", "org_a")]);
+        assert_eq!(keys.identify("tl_sk_alpha").unwrap().org_id, "org_a");
     }
 
     #[test]
-    fn an_empty_set_accepts_nothing() {
+    fn an_empty_set_identifies_nothing() {
         let keys = KeySet::default();
-        assert!(keys.is_empty());
-        assert!(!keys.accepts("tl_sk_alpha"));
-        assert!(!keys.accepts(""));
+        assert_eq!(keys.len(), 0);
+        assert!(keys.identify("tl_sk_alpha").is_none());
+        assert!(keys.identify("").is_none());
+    }
+
+    #[test]
+    fn expiry_travels_with_the_key_rather_than_the_set() {
+        let keys = KeySet::default();
+        keys.replace([(
+            hash_hex("tl_sk_alpha"),
+            KeyIdentity {
+                org_id: "org_a".into(),
+                key_id: "k_a".into(),
+                prefix: prefix_of("tl_sk_alpha"),
+                expires_at_ms: Some(1_000),
+            },
+        )]);
+        // `identify` still resolves it: an expired key is a known key, and the
+        // caller owes its holder a different answer than "invalid".
+        let found = keys.identify("tl_sk_alpha").expect("still identifiable");
+        assert!(found.has_expired(1_001));
+        assert!(!found.has_expired(999));
     }
 
     #[test]
@@ -222,32 +367,58 @@ mod tests {
 
     #[test]
     fn the_hash_is_what_is_stored_never_the_key() {
-        let keys = KeySet::from_raw_keys(["tl_sk_secret"]);
+        // A full-length key on purpose. `KeyIdentity` carries the prefix and
+        // prints it, which is safe only because a prefix is 12 characters of a
+        // 54-character key; a short fixture would pass this assertion by
+        // printing the entire secret and calling it a prefix.
+        let raw = "tl_sk_0123456789abcdef0123456789abcdef0123456789abcdef";
+        let keys = key_set(&[(raw, "org_a")]);
         let rendered = format!("{keys:?}");
-        assert!(!rendered.contains("tl_sk_secret"), "{rendered}");
+        assert!(!rendered.contains(raw), "{rendered}");
+        assert!(
+            rendered.contains("tl_sk_012345"),
+            "the prefix is meant to be printable -- that is what it is for: {rendered}"
+        );
     }
 
     #[test]
     fn replacing_the_set_is_how_a_revocation_takes_effect() {
-        let keys = KeySet::from_raw_keys(["tl_sk_alpha", "tl_sk_beta"]);
+        let keys = key_set(&[("tl_sk_alpha", "org_a"), ("tl_sk_beta", "org_b")]);
         let clone = keys.clone();
-        assert!(clone.accepts("tl_sk_beta"));
+        assert!(clone.identify("tl_sk_beta").is_some());
 
-        keys.replace_hashes([hash_hex("tl_sk_alpha")]);
-        assert!(clone.accepts("tl_sk_alpha"));
+        keys.replace([(
+            hash_hex("tl_sk_alpha"),
+            KeyIdentity {
+                org_id: "org_a".into(),
+                key_id: "k_a".into(),
+                prefix: prefix_of("tl_sk_alpha"),
+                expires_at_ms: None,
+            },
+        )]);
+        assert!(clone.identify("tl_sk_alpha").is_some());
         assert!(
-            !clone.accepts("tl_sk_beta"),
+            clone.identify("tl_sk_beta").is_none(),
             "a clone must see the revocation, not a stale copy"
         );
     }
 
     #[test]
-    fn extending_adds_without_dropping() {
-        let keys = KeySet::from_raw_keys(["tl_sk_alpha"]);
-        keys.extend_hashes([hash_hex("tl_sk_beta")]);
-        assert!(keys.accepts("tl_sk_alpha"));
-        assert!(keys.accepts("tl_sk_beta"));
-        assert_eq!(keys.len(), 2);
+    fn a_key_that_changes_organization_changes_what_it_serves() {
+        // Not a rename: the refresh replaces the map wholesale, so a row whose
+        // org_id was edited in the database takes effect on the next pass
+        // rather than keeping the identity the set was built with.
+        let keys = key_set(&[("tl_sk_alpha", "org_a")]);
+        keys.replace([(
+            hash_hex("tl_sk_alpha"),
+            KeyIdentity {
+                org_id: "org_b".into(),
+                key_id: "k_a".into(),
+                prefix: prefix_of("tl_sk_alpha"),
+                expires_at_ms: None,
+            },
+        )]);
+        assert_eq!(keys.identify("tl_sk_alpha").unwrap().org_id, "org_b");
     }
 
     fn parts_with(pairs: &[(&str, &str)]) -> Parts {

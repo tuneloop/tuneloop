@@ -18,12 +18,14 @@ pub mod pricing;
 pub mod record;
 pub mod registry;
 pub mod routing;
+pub mod sealed;
 pub mod sigv4;
 pub mod spool;
 pub mod store;
 pub mod time;
 pub mod translate;
 pub mod turn;
+pub mod validate;
 pub mod writer;
 
 pub use config::{Config, Credential, ModelSpec, Provider, Transport, Wire};
