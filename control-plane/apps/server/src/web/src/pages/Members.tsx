@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { members as membersApi, type Member, type OrgRole } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import { Panel } from '@/components/ui/panel'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
@@ -100,11 +101,11 @@ export function Members() {
             </form>
 
             {pendingLink && (
-              <div className="mt-4 rounded-md border border-border bg-muted px-3 py-3">
-                <div className="text-sm font-medium">Invitation link for {pendingLink.email}</div>
-                <div className="mt-1 text-xs text-muted-fg">
-                  Shown once. Copy it now — the token is not stored and cannot be shown again.
-                </div>
+              <Panel
+                className="mt-4"
+                title={`Invitation link for ${pendingLink.email}`}
+                caption="Shown once. Copy it now — the token is not stored and cannot be shown again."
+              >
                 <div className="mt-2 flex gap-2">
                   <Input readOnly value={pendingLink.url} onFocus={(e) => e.currentTarget.select()} />
                   <Button
@@ -115,7 +116,7 @@ export function Members() {
                     Copy
                   </Button>
                 </div>
-              </div>
+              </Panel>
             )}
           </CardBody>
         </Card>

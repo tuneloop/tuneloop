@@ -8,8 +8,8 @@
  */
 import { useEffect, useState, type FormEvent } from 'react'
 import { ApiError, invites } from '@/lib/api'
+import { AuthShell } from '@/components/AuthShell'
 import { Button } from '@/components/ui/button'
-import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 import { navigate, queryParam } from '@/router'
@@ -57,40 +57,33 @@ export function AcceptInvite() {
   const fieldError = (path: string) => (error instanceof ApiError ? error.field(path) : undefined)
 
   return (
-    <div className="flex min-h-full items-center justify-center p-6">
-      <div className="w-full max-w-md">
-        <Card>
-          <CardHeader>
-            <CardTitle>{preview ? `Join ${preview.orgName}` : 'Invitation'}</CardTitle>
-            <CardDescription>
-              {loading
-                ? 'Checking this link…'
-                : preview
-                  ? `Invited as ${preview.email}`
-                  : 'This invitation link is no longer valid. Ask whoever invited you for a new one.'}
-            </CardDescription>
-          </CardHeader>
-          {preview && (
-            <CardBody>
-              <form className="flex flex-col gap-4" onSubmit={submit}>
-                {error && <Alert>{error.message}</Alert>}
-                <div className="flex items-center gap-2 text-sm text-muted-fg">
-                  Role <Badge tone="primary">{preview.role}</Badge>
-                </div>
-                <Field label="Choose a password" hint="At least 12 characters." error={fieldError('password')}>
-                  <Input name="password" type="password" required autoComplete="new-password" />
-                </Field>
-                <Field label="Your name" error={fieldError('name')}>
-                  <Input name="name" autoComplete="name" />
-                </Field>
-                <Button type="submit" disabled={busy}>
-                  {busy ? 'Working…' : 'Accept invitation'}
-                </Button>
-              </form>
-            </CardBody>
-          )}
-        </Card>
-      </div>
-    </div>
+    <AuthShell
+      title={preview ? `Join ${preview.orgName}` : 'Invitation'}
+      description={
+        loading
+          ? 'Checking this link…'
+          : preview
+            ? `Invited as ${preview.email}`
+            : 'This invitation link is no longer valid. Ask whoever invited you for a new one.'
+      }
+    >
+      {preview && (
+        <form className="flex flex-col gap-4" onSubmit={submit}>
+          {error && <Alert>{error.message}</Alert>}
+          <div className="flex items-center gap-2 text-sm text-muted-fg">
+            Role <Badge tone="primary">{preview.role}</Badge>
+          </div>
+          <Field label="Choose a password" hint="At least 12 characters." error={fieldError('password')}>
+            <Input name="password" type="password" required autoComplete="new-password" />
+          </Field>
+          <Field label="Your name" error={fieldError('name')}>
+            <Input name="name" autoComplete="name" />
+          </Field>
+          <Button type="submit" disabled={busy}>
+            {busy ? 'Working…' : 'Accept invitation'}
+          </Button>
+        </form>
+      )}
+    </AuthShell>
   )
 }

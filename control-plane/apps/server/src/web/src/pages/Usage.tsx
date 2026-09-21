@@ -18,6 +18,9 @@ import { usage, type UsageReport, type UsageRequest, type RequestCursor } from '
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Alert, Badge } from '@/components/ui/misc'
+import { Seg } from '@/components/ui/seg'
+import { Table } from '@/components/ui/table'
+import { Tile, TileGrid } from '@/components/ui/tile'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const RANGES = [
@@ -80,40 +83,35 @@ export function Usage() {
   return (
     <div className={`flex flex-col gap-6 ${loading ? 'opacity-60' : ''}`}>
       <div className="flex flex-wrap items-center gap-2">
-        {RANGES.map((r) => (
-          <Button
-            key={r.days}
-            size="sm"
-            variant={r.days === days ? 'primary' : 'outline'}
-            onClick={() => setDays(r.days)}
-          >
-            {r.label}
-          </Button>
-        ))}
+        <Seg
+          options={RANGES.map((r) => ({ value: r.days, label: r.label }))}
+          value={days}
+          onChange={setDays}
+        />
         <span className="ml-auto text-xs text-muted-fg">
           to {new Date(report.window.to).toLocaleString()} · days are UTC
         </span>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Tile label="Requests" value={compact(s.requests)} note={`${s.errors} failed`} />
+      <TileGrid>
+        <Tile label="Requests" value={compact(s.requests)} sub={`${s.errors} failed`} />
         <Tile
           label="Billed"
           value={money(s.billedUsd)}
-          note="metered credit — money owed"
+          sub="metered credit — money owed"
           tone="primary"
         />
         <Tile
           label="Notional"
           value={money(s.notionalUsd)}
-          note="subscription plan consumed — nothing invoiced"
+          sub="subscription plan consumed — nothing invoiced"
         />
         <Tile
           label="Tokens"
           value={compact(tokens)}
-          note={`${compact(s.tokens.cacheRead)} read from cache`}
+          sub={`${compact(s.tokens.cacheRead)} read from cache`}
         />
-      </div>
+      </TileGrid>
 
       {s.unpriced > 0 && (
         <Alert>
@@ -132,23 +130,23 @@ export function Usage() {
         </Alert>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-3">
+      <TileGrid>
         <Tile
           label="Routing decisions"
           value={money(s.classifierUsd)}
-          note="what the classifier cost; counted in neither figure above"
+          sub="what the classifier cost; counted in neither figure above"
         />
         <Tile
           label="Latency p50"
           value={s.p50DurationMs === null ? '—' : `${s.p50DurationMs} ms`}
-          note={s.p95DurationMs === null ? 'no requests' : `p95 ${s.p95DurationMs} ms`}
+          sub={s.p95DurationMs === null ? 'no requests' : `p95 ${s.p95DurationMs} ms`}
         />
         <Tile
           label="Aborted"
           value={compact(s.clientAborted)}
-          note="the client hung up — not a failure"
+          sub="the client hung up — not a failure"
         />
-      </div>
+      </TileGrid>
 
       <DayChart report={report} />
 
@@ -162,7 +160,15 @@ export function Usage() {
         </CardHeader>
         <CardBody className="overflow-x-auto">
           <Table
-            head={['Model', 'Requests', 'Routed', 'Errors', 'Tokens', 'Billed', 'Notional']}
+            columns={[
+              { label: 'Model' },
+              { label: 'Requests', numeric: true },
+              { label: 'Routed', numeric: true },
+              { label: 'Errors', numeric: true },
+              { label: 'Tokens', numeric: true },
+              { label: 'Billed', numeric: true },
+              { label: 'Notional', numeric: true },
+            ]}
             rows={report.byModel.map((m) => [
               <span className="font-mono text-xs">{m.model}</span>,
               compact(m.requests),
@@ -186,7 +192,14 @@ export function Usage() {
         </CardHeader>
         <CardBody className="overflow-x-auto">
           <Table
-            head={['Key', 'Requests', 'Tokens', 'Billed', 'Notional', 'Last seen']}
+            columns={[
+              { label: 'Key' },
+              { label: 'Requests', numeric: true },
+              { label: 'Tokens', numeric: true },
+              { label: 'Billed', numeric: true },
+              { label: 'Notional', numeric: true },
+              { label: 'Last seen' },
+            ]}
             rows={report.byKey.map((k) => [
               <span className="flex flex-wrap items-center gap-2">
                 <span>{k.name ?? <span className="text-muted-fg">(deleted key)</span>}</span>
@@ -205,30 +218,6 @@ export function Usage() {
 
       <RequestList days={days} />
     </div>
-  )
-}
-
-function Tile({
-  label,
-  value,
-  note,
-  tone,
-}: {
-  label: string
-  value: string
-  note: string
-  tone?: 'primary'
-}) {
-  return (
-    <Card>
-      <CardBody className="flex flex-col gap-0.5">
-        <span className="text-xs text-muted-fg">{label}</span>
-        <span className={`text-2xl font-semibold ${tone === 'primary' ? 'text-primary' : ''}`}>
-          {value}
-        </span>
-        <span className="text-xs text-muted-fg">{note}</span>
-      </CardBody>
-    </Card>
   )
 }
 
@@ -262,7 +251,7 @@ function DayChart({ report }: { report: UsageReport }) {
           {days.map((d) => (
             <div
               key={d.day}
-              className="group relative flex-1 rounded-sm bg-primary/70 transition-colors hover:bg-primary"
+              className="flex-1 rounded-[2px] bg-primary transition-opacity hover:opacity-85"
               style={{ height: `${Math.max(2, (d.requests / peak) * 100)}%` }}
               title={`${d.day} · ${d.requests} requests · ${money(d.billedUsd)} billed`}
             />
@@ -317,7 +306,14 @@ function RequestList({ days }: { days: number }) {
       </CardHeader>
       <CardBody className="overflow-x-auto">
         <Table
-          head={['When', 'Model', 'Status', 'Tokens', 'Cost', 'Duration']}
+          columns={[
+            { label: 'When' },
+            { label: 'Model' },
+            { label: 'Status' },
+            { label: 'Tokens', numeric: true },
+            { label: 'Cost', numeric: true },
+            { label: 'Duration', numeric: true },
+          ]}
           rows={rows.map((r) => [
             <span className="whitespace-nowrap text-xs text-muted-fg">
               {new Date(r.receivedAt).toLocaleString()}
@@ -365,32 +361,5 @@ function RequestList({ days }: { days: number }) {
         )}
       </CardBody>
     </Card>
-  )
-}
-
-function Table({ head, rows }: { head: string[]; rows: React.ReactNode[][] }) {
-  return (
-    <table className="w-full text-sm">
-      <thead>
-        <tr className="text-left text-xs text-muted-fg">
-          {head.map((h) => (
-            <th key={h} className="pb-2 pr-4 font-medium">
-              {h}
-            </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((cells, i) => (
-          <tr key={i} className="border-t border-border">
-            {cells.map((cell, j) => (
-              <td key={j} className="py-2 pr-4 align-middle">
-                {cell}
-              </td>
-            ))}
-          </tr>
-        ))}
-      </tbody>
-    </table>
   )
 }

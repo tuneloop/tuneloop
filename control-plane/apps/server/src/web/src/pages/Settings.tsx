@@ -78,14 +78,16 @@ export function Settings() {
             )}
           </form>
 
-          <div className="flex flex-wrap items-center gap-6 border-t border-border pt-4 text-sm">
+          <div className="flex flex-wrap items-start gap-8 border-t border-border pt-4">
             <div>
-              <div className="text-xs text-muted-fg">Slug</div>
-              <div className="font-mono">{me.org.slug}</div>
+              <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Slug</div>
+              <div className="mt-1 font-mono text-[14px]">{me.org.slug}</div>
             </div>
             <div>
-              <div className="text-xs text-muted-fg">Published configuration</div>
-              <div>
+              <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">
+                Published configuration
+              </div>
+              <div className="mt-1">
                 {me.org.activeConfigVersion === null ? (
                   <Badge tone="warn">not published yet</Badge>
                 ) : (
@@ -94,8 +96,8 @@ export function Settings() {
               </div>
             </div>
             <div>
-              <div className="text-xs text-muted-fg">Routing</div>
-              <div>
+              <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Routing</div>
+              <div className="mt-1">
                 <Badge>{me.org.routingSource}</Badge>
               </div>
             </div>

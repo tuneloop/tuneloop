@@ -1,15 +1,30 @@
-import type { InputHTMLAttributes, SelectHTMLAttributes } from 'react'
+/**
+ * Form controls, matching enterprise's `.auth-in` / `.filters select`.
+ *
+ * Focus moves the border to emerald instead of drawing a ring: a 2px ring over
+ * the paper ground reads as a second border at these radii.
+ */
+import type { InputHTMLAttributes, SelectHTMLAttributes, TextareaHTMLAttributes } from 'react'
 import { cn } from '@/lib/utils'
 
 const base =
-  'flex h-9 w-full rounded-md border border-border bg-surface px-3 py-1 text-sm shadow-xs ' +
-  'placeholder:text-muted-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ' +
+  'w-full rounded-control border border-border bg-bg px-3 py-2 text-[14px] text-fg ' +
+  'placeholder:text-subtle focus-visible:outline-none focus-visible:border-primary ' +
   'disabled:cursor-not-allowed disabled:opacity-50'
 
 export function Input({ className, ...props }: InputHTMLAttributes<HTMLInputElement>) {
-  return <input className={cn(base, className)} {...props} />
+  return <input className={cn(base, 'h-9', className)} {...props} />
 }
 
 export function Select({ className, ...props }: SelectHTMLAttributes<HTMLSelectElement>) {
-  return <select className={cn(base, 'pr-8', className)} {...props} />
+  return <select className={cn(base, 'h-9 pr-8', className)} {...props} />
+}
+
+/**
+ * Multi-line input. This exists because `ImportYaml` was re-deriving `base` by
+ * hand, which is how it ended up as the only control in the app carrying a
+ * shadow.
+ */
+export function Textarea({ className, ...props }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
+  return <textarea className={cn(base, 'font-mono text-xs', className)} {...props} />
 }

@@ -27,6 +27,8 @@ import { useState } from 'react'
 import { ApiError, config, type ImportResult } from '@/lib/api'
 import { useConfig } from '@/config-state'
 import { Button } from '@/components/ui/button'
+import { Panel } from '@/components/ui/panel'
+import { Textarea } from '@/components/ui/input'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Alert, Badge } from '@/components/ui/misc'
 
@@ -58,7 +60,7 @@ function Applied({ result }: { result: ImportResult }) {
   const providers = result.applied?.providers
   const routing = result.applied?.routing
   return (
-    <div className="mt-4 rounded-md border border-border bg-muted px-3 py-3 text-sm">
+    <Panel className="mt-4 text-sm">
       <div className="font-medium">
         {result.dryRun ? 'This document would be accepted' : 'Imported'}
       </div>
@@ -105,7 +107,7 @@ function Applied({ result }: { result: ImportResult }) {
           This changed the draft, not what is running. Publish to put it in front of the gateway.
         </div>
       )}
-    </div>
+    </Panel>
   )
 }
 
@@ -167,13 +169,12 @@ export function ImportYaml() {
         </CardDescription>
       </CardHeader>
       <CardBody>
-        <textarea
+        <Textarea
           value={source}
           onChange={(event) => setSource(event.target.value)}
           spellCheck={false}
           rows={16}
           placeholder={'providers:\n  - id: anthropic\n    wire: anthropic_messages\n    base_url: https://api.anthropic.com\n    models:\n      - claude-opus-5\n'}
-          className="w-full rounded-md border border-border bg-surface px-3 py-2 font-mono text-xs shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         />
         <div className="mt-1 text-xs text-muted-fg">
           An <code className="font-mono">api_key_env:</code> line from an older file is removed and
