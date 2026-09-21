@@ -10,7 +10,11 @@
 import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
 import { Members } from '@/pages/Members'
+import { Providers } from '@/pages/Providers'
+import { Publish } from '@/pages/Publish'
+import { Routing } from '@/pages/Routing'
 import { Settings } from '@/pages/Settings'
+import { ConfigProvider } from '@/config-state'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/misc'
 import { navigate, usePath } from '@/router'
@@ -18,9 +22,15 @@ import { useSession } from '@/session'
 import { cn } from '@/lib/utils'
 
 const TABS = [
-  { path: '/', label: 'Members' },
+  { path: '/', label: 'Providers' },
+  { path: '/routing', label: 'Routing' },
+  { path: '/publish', label: 'Publish' },
+  { path: '/members', label: 'Members' },
   { path: '/settings', label: 'Settings' },
 ]
+
+/** The configuration pages share one loader; the rest do not need it. */
+const CONFIG_PATHS = new Set(['/', '/routing', '/publish'])
 
 export function App() {
   const path = usePath()
@@ -65,7 +75,15 @@ export function App() {
         </nav>
       </header>
       <main className="mx-auto max-w-4xl px-6 py-8">
-        {path === '/settings' ? <Settings /> : <Members />}
+        {CONFIG_PATHS.has(path) ? (
+          <ConfigProvider>
+            {path === '/routing' ? <Routing /> : path === '/publish' ? <Publish /> : <Providers />}
+          </ConfigProvider>
+        ) : path === '/settings' ? (
+          <Settings />
+        ) : (
+          <Members />
+        )}
       </main>
     </div>
   )

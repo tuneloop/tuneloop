@@ -6,6 +6,7 @@
  * `router migrate`. A server that migrates on boot races every other replica
  * of itself, and the first thing it would race on is a table it does not own.
  */
+import { deriveValidatorToken, httpValidator, type Validator } from '@tuneloop/cp-config'
 import { openDb } from '@tuneloop/cp-store'
 import { buildApp } from './app'
 import { loadServerConfig } from './config'
@@ -13,8 +14,25 @@ import { loadServerConfig } from './config'
 const config = loadServerConfig()
 const db = openDb(config.databaseUrl)
 
+// Null when either half is missing. The control plane then serves the
+// configuration surface read-only and refuses every write with a 503 naming the
+// two variables, which is better than editing against a vocabulary nobody
+// checked and publishing a document nobody validated.
+let validator: Validator | null = null
+if (config.gatewayUrl && config.configKeyHex) {
+  validator = httpValidator({
+    baseUrl: config.gatewayUrl,
+    token: deriveValidatorToken(config.configKeyHex),
+  })
+} else {
+  console.warn(
+    'configuration editing is disabled: set TUNELOOP_GATEWAY_URL and TUNELOOP_CONFIG_KEY',
+  )
+}
+
 const app = await buildApp({
   db,
+  validator,
   cookieSecure: config.cookieSecure,
   publicOrigin: config.publicOrigin,
   logLevel: config.logLevel,

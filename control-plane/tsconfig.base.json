@@ -14,6 +14,8 @@
     "forceConsistentCasingInFileNames": true,
     "noEmit": true,
     "paths": {
+      "@tuneloop/cp-config": ["./packages/config/src/index.ts"],
+      "@tuneloop/cp-config/*": ["./packages/config/src/*"],
       "@tuneloop/cp-store": ["./packages/store/src/index.ts"],
       "@tuneloop/cp-store/*": ["./packages/store/src/*"]
     }

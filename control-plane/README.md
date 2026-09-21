@@ -49,7 +49,49 @@ dev:web` runs Vite with hot reload, proxying `/api` to the API.
 | `PORT` / `HOST` | no | Default `4400` / `0.0.0.0` |
 | `CONTROL_PLANE_ORIGIN` | no | The external origin, for invitation links and the CSRF check. Needed only behind a proxy that rewrites `Host` |
 | `CONTROL_PLANE_COOKIE_INSECURE` | no | `1` for plain-HTTP localhost. A `Secure` cookie is never sent over `http://`, so login silently fails without this in development |
+| `TUNELOOP_GATEWAY_URL` | for editing | The gateway, for the configuration validator |
+| `TUNELOOP_CONFIG_KEY` | for editing | The same master key the gateway holds. Used **only** to derive the validator's bearer token — this process does not yet seal or open anything |
 | `LOG_LEVEL` | no | Default `info` |
+
+## The gateway decides what is valid
+
+Configuration is edited here as normalized rows, compiled into the `Config` document the gateway
+parses, and then **sent to the gateway to be judged** before anything is written:
+
+```
+zod (shape, per field)  ->  compile(rows)  ->  POST /internal/config/validate  ->  org_config_versions
+```
+
+Nothing in this app decides whether a configuration is acceptable. The ~15 invariants — a model in
+at most one tier, comparable rules, a servable tier model — live in `crates/core/src/validate.rs`
+and are the same functions the gateway loads with, so the two cannot drift. A refusal is a **422**
+you fix by editing; an unreachable gateway is a **503** an operator fixes, and the two are never
+collapsed.
+
+With no gateway configured the surface is read-only: it will show a configuration and refuse to
+change or publish one. That is deliberate — the closed label sets the forms offer come from the
+gateway too, and editing against a stale copy of them is how a rule ends up naming something
+nothing emits.
+
+The bearer is derived from `TUNELOOP_CONFIG_KEY` (HMAC-SHA256 with a domain-separating label), so
+there is no second secret to distribute. `crates/core/data/sealed-vectors.json` pins the derivation
+across both languages.
+
+### The compiled-snapshot fixture
+
+`crates/core/data/compiled-snapshots.json` holds documents **this** compiler produced, with the
+verdict the Rust validator must return and the facts the parsed document must still say. Regenerate
+it after changing the compiler:
+
+```sh
+pnpm emit-snapshots    # then commit the result
+```
+
+A test on each side fails if the checked-in copy has drifted, so neither language can move alone.
+The facts matter as much as the verdicts: a compiler that renames a field still produces a *valid*
+document — `ModelSpec` flattens an open capability map and serde cannot combine `flatten` with
+`deny_unknown_fields`, so a stray key is absorbed rather than refused — and the model quietly loses
+whatever that field said.
 
 ## Tests
 

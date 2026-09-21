@@ -162,8 +162,14 @@ snapshots.
 The authority is a stateless endpoint on the gateway, because the checks depend on nothing but the
 document:
 
+Shipped in C1 as `crates/core/src/validate.rs` behind two gateway routes, with a bearer derived
+from `TUNELOOP_CONFIG_KEY`. The sketch below wrote `tiers: ["t2","t3"]`; what shipped follows
+`RoutingError`'s own field names (`first` / `second`), because an endpoint with its own vocabulary
+is a second vocabulary to maintain.
+
 ```
-POST /internal/config/validate   { compiled: <candidate> }
+POST /internal/config/validate   { compiled: <candidate> }     Bearer <derived>
+GET  /internal/config/vocabulary                               Bearer <derived>
   -> { ok: true }
   -> { ok: false, errors: [
        { kind: "ModelInTwoTiers",     model: "claude-sonnet-5", tiers: ["t2","t3"] },
@@ -391,7 +397,93 @@ schema per test file.
 **Verify:** sign up, invite a second user, accept via the invite URL, log in as them, confirm they
 cannot reach another org's rows at any role.
 
-### C1 — Config editing surface + compiler
+### C1 — Config editing surface + compiler — **done**
+
+Ten things landed differently from the sketch below.
+
+- **The verdict alone was not enough, and that was established by breaking it.** The fixture below
+  started out asserting only what the validator *said* about each compiled document. Renaming
+  `upstream_id` to `upstreamId` in the TypeScript compiler left all 24 cases passing, with every
+  Bedrock model silently losing its inference-profile id — which the upstream answers with a 404 on
+  the first request. `ModelSpec`'s mapped arm carries a `#[serde(flatten)]` capability map, and
+  **serde cannot combine `flatten` with `deny_unknown_fields`**, so an unrecognised key is absorbed
+  rather than refused and the entry stays valid while meaning something else. This is the hazard the
+  typed capability columns were chosen for, reappearing one layer up. Each case now carries `facts`
+  derived by the TypeScript side from the **rows**, and the Rust test asserts the parsed document
+  still says them. Confirmed red against the same rename.
+- **The validator opens nothing.** `config::structural_opener` substitutes a placeholder for every
+  sealed blob, so `/internal/config/validate` needs neither a master key nor an organization id and
+  is stateless in the way this document claims. That is not a skipped check: whether a blob decrypts
+  is a property of a *key*, not of a document, and the only party that can answer holds it. Every
+  structural guard stays live — `WrongCredentialKind` reads the credential's variant, never its
+  material. The gap it leaves is real and in `TBD.md`: sealing under the wrong key produces a
+  snapshot this accepts and the gateway then refuses.
+- **The validator's bearer is derived from `TUNELOOP_CONFIG_KEY`, not a second secret.**
+  `ConfigKey::derive_token` is HMAC-SHA256 with a domain-separating label; a second shared secret
+  would be one more thing to generate, distribute and rotate in step, and one more thing a
+  deployment ends up running without. The endpoint is authenticated at all because compiling globs
+  to ranked regexes is real work, and an unauthenticated endpoint on the data plane that does it on
+  request is a lever anyone who can reach the port may pull. Pinned across both languages in
+  `sealed-vectors.json`, beside the AEAD vectors — the risk is far lower than the GCM tag's, and
+  "it is obviously the same on both sides" is what would have been said about that too.
+- **`system_routing_template` is one JSONB row, not a mirror of the four routing tables.** It is
+  never edited through the UI and *cannot be validated on its own* — it names models only an
+  organization's own providers can serve — so the only operation is forking it. Mirroring four
+  tables would double every future column change for a table nobody edits, to turn one parse into
+  one `INSERT ... SELECT`.
+- **"An org that edits anything forks its own copy" became an eager copy.** Enabling routing writes
+  the template's tiers and rules into the organization's rows straight away, and `routing_source`
+  records where they came from rather than where to read them from. The lazy reading would put a
+  second data path inside `compile`, the one function in this system that must have exactly one job,
+  and the routing screen would show a ladder that exists nowhere with a "fork to edit" button in
+  front of every control. What `routing_source` still buys is the thing the sketch asked for: an
+  organization still marked `'template'` can be offered a newer one, and a `'forked'` one is not.
+- **The seeded template drops the Bedrock fallback options.** The shipped `router.config.yaml`
+  listed each tier as the Anthropic id followed by the Bedrock alias for the same model, which is
+  the right ladder for a deployment holding both providers and an immediate `UnservableTierModel`
+  for a new organization holding neither. A template every new org fails to publish is not a
+  default.
+- **`serde_path_to_error` is a new dependency of `crates/core`**, so a parse failure says
+  `providers[0].api_key_env` rather than `unknown field api_key_env` with nothing to say which of
+  eight providers carries it. That field in particular is the one R5 turned from a silent drop into
+  a refusal, so its error is the one most likely to be read by somebody confused.
+- **Reads degrade, writes do not.** The vocabulary — the closed label sets the zod schemas are built
+  from — comes from the gateway too, so with the gateway unreachable the surface still *shows* a
+  configuration and refuses to change or publish one, with a 503 naming the two variables. A
+  built-in fallback copy would mean editing against a list that may no longer match the validator's,
+  which is the drift the endpoint exists to close. The 422/503 split is load-bearing throughout:
+  "the validator said no" is fixed by editing and "the validator is unreachable" is not, and
+  collapsing them would have somebody edit a configuration that was never wrong.
+- **Two bugs the route tests found, both worth naming.** The rules' composite foreign key needed
+  `on update cascade`: a tier rename was refused outright by the constraint, and the comment above
+  the code had predicted exactly that and then written the broken version anyway. And
+  `deps.validator!` on a control plane with no gateway configured threw a `TypeError` the error
+  handler masked as a 500 — turning "nobody set `TUNELOOP_GATEWAY_URL`" into "something broke here".
+- **One invariant the fixture structurally cannot cover.** `EffortUnsupported` fires on `effort:` on
+  a tier option, and there is no column for it — the control plane *cannot publish that field*. It
+  is covered by the validator's own tests against a hand-written document, which is the honest place
+  for a case this compiler cannot produce.
+
+The compiler is a **pure function of rows**, taking no database handle: the store reads the shapes
+and this turns them into a document. That seam is what lets its tests — where the hazards live —
+run without a Postgres, and it is why `compile.ts` has one job and must not grow a second. Every
+invariant is the validator's.
+
+*Coverage:* 105 TypeScript tests across nine files and 843 Rust tests. The load-bearing one is
+`crates/core/data/compiled-snapshots.json`: 24 documents this compiler produced, with the verdict
+the Rust validator must return and the facts the parsed document must still say — 19 distinct
+refusals among them, against the "~15" asked for below. A test on each side fails if the checked-in
+copy drifts from what the compiler would write today, so neither language can move alone. All nine
+`scripts/*-check.py` pass against release binaries. And the whole flow was driven through a **real
+gateway and a real control plane** in two processes: signup, a provider with three models, routing
+seeded from the template, publish, the gateway reconciling it, and a minted key reaching that
+organization's `/v1/models` — plus a deliberately bad ladder refused with `ModelInTwoTiers` and its
+full prose.
+
+---
+
+*The sketch this milestone was taken from:*
+
 Normalized provider/model/routing tables. zod schemas and `compile(orgId) -> Config JSON` in
 `packages/config`. Publish flow writing `org_config_versions` and moving the pointer. Seed
 `system_routing_template` from today's `router.config.yaml` routing block; `routing_source` flips to

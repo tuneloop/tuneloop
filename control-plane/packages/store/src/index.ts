@@ -1,4 +1,7 @@
 export * from './auth'
+export * from './config-routing'
+export * from './config-rows'
+export * from './config-versions'
 export * from './auth-sessions'
 export * from './db'
 export * from './gateway-schema'

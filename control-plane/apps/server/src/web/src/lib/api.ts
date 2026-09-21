@@ -21,6 +21,12 @@ export class ApiError extends Error {
     readonly status: number,
     message: string,
     readonly fields: FieldProblem[] = [],
+    /**
+     * The whole refused body. A 422 from `/api/config/publish` carries an
+     * `errors` array of tagged validator refusals, which a caller renders
+     * rather than reduces to one sentence.
+     */
+    readonly payload: Record<string, unknown> = {},
   ) {
     super(message)
     this.name = 'ApiError'
@@ -46,6 +52,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       res.status,
       typeof payload.error === 'string' ? payload.error : `request failed (${res.status})`,
       Array.isArray(payload.fields) ? (payload.fields as FieldProblem[]) : [],
+      payload,
     )
   }
   return payload as T
@@ -118,4 +125,141 @@ export const account = {
   rename: (name: string) => api.post<{ ok: true }>('/api/account/name', { name }),
   password: (currentPassword: string, newPassword: string) =>
     api.post<{ ok: true }>('/api/account/password', { currentPassword, newPassword }),
+}
+
+// ---- configuration -----------------------------------------------------
+
+export interface Vocabulary {
+  task_type: string[]
+  complexity: string[]
+  harness_prompt: string[]
+  wire: string[]
+  transport: string[]
+  billing: string[]
+  credential_kind: string[]
+  reasoning_effort: string[]
+}
+
+/**
+ * A capability, as three states. `null` is "no known restriction" and is the
+ * default; the UI must render it as its own choice rather than as an unchecked
+ * box, because the recorded failure mode is an *omitted* capability attracting
+ * traffic the model cannot serve.
+ */
+export type Capability = boolean | null
+
+export interface ModelRow {
+  id: string
+  modelId: string
+  upstreamId: string | null
+  context1m: boolean
+  supportsEffort: Capability
+  supportsAdaptiveThinking: Capability
+  supportsNativeStructuredOutput: Capability
+  supportsMidConversationSystem: Capability
+  reasoningEffortLevels: string[] | null
+  maxInputTokens: number | null
+  position: number
+}
+
+export interface ProviderRow {
+  id: string
+  providerKey: string
+  wire: string
+  transport: string
+  baseUrl: string | null
+  region: string | null
+  credential: Record<string, unknown> | null
+  allowClientCredential: boolean
+  stripPathPrefix: string | null
+  optional: boolean
+  billing: string
+  priceList: string | null
+  position: number
+  models: ModelRow[]
+}
+
+export interface TierRow {
+  id: string
+  tierId: string
+  position: number
+  options: Array<{ model: string; position: number }>
+}
+
+export interface RuleRow {
+  id: string
+  tierId: string
+  matchTaskType: string[]
+  matchHarnessPrompt: string[]
+  matchComplexity: string[]
+  position: number
+}
+
+export interface RoutingRow {
+  modelId: string
+  defaultTier: string
+  horizonCalls: number
+  outputTokensPerCall: number
+  switchThresholdUsd: number
+  healthCooldownMs: number
+  classifierModel: string | null
+  classifierTimeoutMs: number
+}
+
+export interface VersionRow {
+  version: number
+  publishedBy: string | null
+  publishedAt: string
+  label: string | null
+  active: boolean
+}
+
+export interface Draft {
+  rows: {
+    providers: ProviderRow[]
+    routing: RoutingRow | null
+    tiers: TierRow[]
+    rules: RuleRow[]
+  }
+  compiled: Record<string, unknown>
+  routingSource: 'template' | 'forked'
+  activeConfigVersion: number | null
+  templateVersion: number | null
+  versions: VersionRow[]
+}
+
+export interface ValidationError {
+  kind: string
+  message: string
+  [field: string]: unknown
+}
+
+export const config = {
+  vocabulary: () => api.get<Vocabulary>('/api/config/vocabulary'),
+  draft: () => api.get<Draft>('/api/config/draft'),
+  validate: () =>
+    api.post<{ ok: boolean; errors: ValidationError[]; compiled: unknown }>('/api/config/validate'),
+  publish: (label: string | null) => api.post<{ version: number }>('/api/config/publish', { label }),
+  rollback: (version: number) => api.post<{ ok: true }>('/api/config/rollback', { version }),
+
+  createProvider: (body: unknown) => api.post<{ id: string }>('/api/providers', body),
+  updateProvider: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/providers/${id}`, body),
+  deleteProvider: (id: string) => api.post<{ ok: true }>(`/api/providers/${id}/delete`),
+
+  createModel: (providerId: string, body: unknown) =>
+    api.post<{ id: string }>(`/api/providers/${providerId}/models`, body),
+  updateModel: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/models/${id}`, body),
+  deleteModel: (id: string) => api.post<{ ok: true }>(`/api/models/${id}/delete`),
+
+  enableRouting: () => api.post<{ created: boolean }>('/api/routing/enable'),
+  disableRouting: () => api.post<{ ok: true }>('/api/routing/disable'),
+  updateRouting: (body: unknown) => api.post<{ ok: true }>('/api/routing', body),
+
+  createTier: (body: unknown) => api.post<{ id: string }>('/api/tiers', body),
+  updateTier: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/tiers/${id}`, body),
+  deleteTier: (id: string) => api.post<{ ok: true }>(`/api/tiers/${id}/delete`),
+
+  createRule: (body: unknown) => api.post<{ id: string }>('/api/rules', body),
+  updateRule: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/rules/${id}`, body),
+  deleteRule: (id: string) => api.post<{ ok: true }>(`/api/rules/${id}/delete`),
 }

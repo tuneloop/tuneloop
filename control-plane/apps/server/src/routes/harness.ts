@@ -8,19 +8,98 @@
  * is the half that matters here.
  */
 import type { FastifyInstance, InjectOptions } from 'fastify'
+import {
+  ValidatorUnavailable,
+  type ValidationReport,
+  type Validator,
+  type Vocabulary,
+} from '@tuneloop/cp-config'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
 import { buildApp } from '../app'
+
+/**
+ * A stand-in for the gateway's validator.
+ *
+ * It answers whatever the test tells it to and records what it was asked. It
+ * deliberately does **not** implement any invariant: whether the rules are
+ * right is settled against the real thing, in Rust, by
+ * `crates/core/data/compiled-snapshots.json`. What these tests check is the
+ * plumbing around it -- that a refusal is a 422 and writes nothing, that an
+ * unreachable validator is a 503 and writes nothing, and that the document it
+ * receives is the compiled one.
+ */
+export interface FakeValidator extends Validator {
+  /** What the next `validate` returns. */
+  verdict: ValidationReport
+  /** Set to make every call throw `ValidatorUnavailable`. */
+  unavailable: boolean
+  /** Every document it was handed, newest last. */
+  seen: unknown[]
+}
+
+const VOCABULARY: Vocabulary = {
+  task_type: [
+    'coding:plan',
+    'coding:implement',
+    'coding:debug',
+    'coding:review',
+    'coding:explore',
+    'coding:testing',
+    'writing:doc',
+    'writing:email',
+    'writing:summary',
+    'other',
+  ],
+  complexity: ['trivial', 'routine', 'substantial', 'open-ended'],
+  harness_prompt: [
+    'security_monitor',
+    'next_prompt_suggestion',
+    'conversation_title',
+    'slash_command_echo',
+    'activity_summary',
+    'quota_probe',
+    'harness_thread',
+  ],
+  wire: ['anthropic_messages', 'openai_responses', 'openai_chat_completions'],
+  transport: ['http', 'bedrock'],
+  billing: ['metered', 'subscription'],
+  credential_kind: ['api_key', 'bedrock_bearer', 'aws'],
+  reasoning_effort: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+}
+
+export function fakeValidator(): FakeValidator {
+  const fake: FakeValidator = {
+    verdict: { ok: true, errors: [] },
+    unavailable: false,
+    seen: [],
+    async validate(compiled) {
+      if (fake.unavailable) throw new ValidatorUnavailable('the fake validator is down')
+      fake.seen.push(compiled)
+      return fake.verdict
+    },
+    async vocabulary() {
+      if (fake.unavailable) throw new ValidatorUnavailable('the fake validator is down')
+      return VOCABULARY
+    },
+  }
+  return fake
+}
 
 export interface Harness {
   app: FastifyInstance
   db: TestDb['db']
+  validator: FakeValidator
   close(): Promise<void>
 }
 
-export async function createHarness(): Promise<Harness> {
+export async function createHarness(options: { validator?: FakeValidator | null } = {}): Promise<Harness> {
   const test = await createTestDb()
+  // `null` is a distinct case from "a validator that is down": it is a control
+  // plane with no gateway configured at all.
+  const validator = options.validator === null ? null : (options.validator ?? fakeValidator())
   const app = await buildApp({
     db: test.db,
+    validator,
     // A test injects over plain HTTP, and a `Secure` cookie would be set but
     // never echoed back -- every authenticated assertion would fail for a
     // reason that has nothing to do with what it is testing.
@@ -31,6 +110,7 @@ export async function createHarness(): Promise<Harness> {
   return {
     app,
     db: test.db,
+    validator: (validator ?? fakeValidator()) as FakeValidator,
     async close() {
       await app.close()
       await test.close()

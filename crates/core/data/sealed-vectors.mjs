@@ -1,4 +1,4 @@
-import { createCipheriv } from 'node:crypto'
+import { createCipheriv, createHmac } from 'node:crypto'
 
 // Throwaway key, committed beside the vector on purpose: this pins the wire
 // format, not a secret.
@@ -19,8 +19,23 @@ function seal(plaintext, aad, nonceHex) {
   }
 }
 
+// A secondary secret derived from the same key, for a purpose that is not
+// encryption: the control plane proves it holds TUNELOOP_CONFIG_KEY when it
+// posts a candidate configuration to the gateway's validator. There is only one
+// spelling of HMAC-SHA256 over a key and a byte string, so this is far less
+// hazardous than the tag placement above -- and it is pinned here anyway,
+// because "it is obviously the same on both sides" is what was said about the
+// GCM tag.
+function derive(label) {
+  return createHmac('sha256', Buffer.from(KEY, 'hex')).update(label, 'utf8').digest('hex')
+}
+
 const vectors = {
   key: KEY,
+  tokens: [
+    { label: 'tuneloop-validator-v1', token: derive('tuneloop-validator-v1') },
+    { label: '', token: derive('') },
+  ],
   cases: [
     { name: 'api_key', aad: 'org_2abc', plaintext: 'sk-ant-api03-EXAMPLE-not-a-real-key',
       ...seal('sk-ant-api03-EXAMPLE-not-a-real-key', 'org_2abc', '101112131415161718191a1b') },

@@ -12,7 +12,8 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p apps/server/src/web/tsconfig.json",
     "test": "vitest run",
     "dev": "pnpm --filter @tuneloop/cp-server dev",
-    "migrate": "tsx packages/store/src/migrate-cli.ts"
+    "migrate": "tsx packages/store/src/migrate-cli.ts",
+    "emit-snapshots": "tsx scripts/emit-snapshots.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

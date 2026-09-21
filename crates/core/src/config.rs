@@ -114,6 +114,15 @@ pub enum Wire {
 }
 
 impl Wire {
+    /// Every format this gateway understands, for the control plane's provider
+    /// form. A dropdown built from a list in the other language is a list that
+    /// silently misses the next format added here.
+    pub const ALL: [Wire; 3] = [
+        Wire::AnthropicMessages,
+        Wire::OpenaiResponses,
+        Wire::OpenaiChatCompletions,
+    ];
+
     /// Which vendor's price list a provider serving this format bills against.
     ///
     /// A stand-in, and known to be wrong for third-party hosts: z.ai serving
@@ -179,6 +188,18 @@ pub enum Billing {
     Subscription,
 }
 
+impl Billing {
+    pub const ALL: [Billing; 2] = [Billing::Metered, Billing::Subscription];
+
+    /// The serde spelling, for the control plane's provider form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Billing::Metered => "metered",
+            Billing::Subscription => "subscription",
+        }
+    }
+}
+
 /// How the gateway reaches a provider, independent of what format it speaks.
 ///
 /// Split from [`Wire`] because the two are genuinely independent: Bedrock is an
@@ -197,6 +218,17 @@ pub enum Transport {
 }
 
 impl Transport {
+    pub const ALL: [Transport; 2] = [Transport::Http, Transport::Bedrock];
+
+    /// The serde spelling. `Display` delegates here, so the name a form offers
+    /// and the name an error prints cannot drift apart.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Transport::Http => "http",
+            Transport::Bedrock => "bedrock",
+        }
+    }
+
     /// Whether request and response bytes pass through untouched.
     ///
     /// False for Bedrock, and unavoidably so: SigV4 signs a hash of the body,
@@ -214,10 +246,7 @@ impl Transport {
 
 impl fmt::Display for Transport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Transport::Http => "http",
-            Transport::Bedrock => "bedrock",
-        })
+        f.write_str(self.as_str())
     }
 }
 
@@ -562,6 +591,28 @@ pub type Opener<'a> = &'a dyn Fn(&Sealed) -> Result<String, OpenError>;
 /// whatever the process environment holds — the platform's own credential, or
 /// another organization's. The refusal is now the absence of the field, which
 /// is the stronger form of it.
+/// An opener that opens nothing, for checking a document rather than serving
+/// one.
+///
+/// Every sealed blob resolves to the same placeholder. That is what makes
+/// [`crate::validate::validate`] a pure function of the document: it needs no
+/// master key and no organization id, so the endpoint in front of it is
+/// stateless in the way `docs/control-plane.md` claims.
+///
+/// It is not a way around the check it looks like it skips. Whether a blob
+/// decrypts is a property of a key, not of a document, and the only party that
+/// can answer it holds that key -- the gateway, per organization, with the org
+/// id as the AAD. Substituting a placeholder keeps every *structural* guard
+/// live: `WrongCredentialKind` reads the variant, not the material, and
+/// `credential_absent` turns on whether a credential was named at all.
+///
+/// **Never usable for serving.** The string it returns is not a credential, and
+/// a provider resolved through it would authenticate with the word
+/// `unopened-placeholder`. Nothing but validation may call it.
+pub fn structural_opener() -> impl Fn(&Sealed) -> Result<String, OpenError> {
+    |_sealed| Ok("unopened-placeholder".to_string())
+}
+
 pub fn snapshot_opener<'a>(
     key: &'a crate::sealed::ConfigKey,
     org_id: &'a str,

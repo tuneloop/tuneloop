@@ -22,6 +22,23 @@ export interface ServerConfig {
    */
   publicOrigin: string | null
   /**
+   * The gateway's base URL, for the configuration validator.
+   *
+   * Null disables configuration *editing and publishing* -- reads still work.
+   * That is a deliberate degradation rather than a fallback: the validator is
+   * the authority on whether a configuration is acceptable, and a control plane
+   * that published without asking it would be the second definition of "valid"
+   * this design exists to prevent.
+   */
+  gatewayUrl: string | null
+  /**
+   * The master key, used here only to derive the bearer the gateway's validator
+   * expects. **Nothing in this process seals or opens a credential yet** -- that
+   * is C2 -- so this is a shared secret and not yet a key.
+   */
+  configKeyHex: string | null
+
+  /**
    * Whether to set `Secure` on the session cookie. On behind TLS, off for
    * plain-HTTP localhost dev -- a `Secure` cookie is never sent over http://,
    * so leaving it on silently breaks login against http://localhost.
@@ -39,6 +56,8 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     host: env.HOST ?? '0.0.0.0',
     port: Number.isFinite(port) ? port : 4400,
     publicOrigin: env.CONTROL_PLANE_ORIGIN?.replace(/\/+$/, '') || null,
+    gatewayUrl: env.TUNELOOP_GATEWAY_URL?.replace(/\/+$/, '') || null,
+    configKeyHex: env.TUNELOOP_CONFIG_KEY || null,
     cookieSecure: env.CONTROL_PLANE_COOKIE_INSECURE !== '1',
     logLevel: env.LOG_LEVEL ?? 'info',
   }

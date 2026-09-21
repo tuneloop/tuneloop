@@ -83,6 +83,12 @@ async fn main() -> anyhow::Result<()> {
     // healthy is one that has configuration. Its failures are not fatal, though:
     // an organization that cannot load is refused per-organization, and that is
     // as true of the first pass as of every one after it.
+    // Derived before the key is handed to the reconcile loop, which takes
+    // ownership of it. The token is what `AppState` carries; the key itself
+    // never goes near a request handler.
+    let validator_token: std::sync::Arc<str> =
+        config_key.derive_token(app::VALIDATOR_TOKEN_LABEL).into();
+
     let first = reconcile::reconcile(&store, &orgs, &keys, &config_key, &client).await;
     if first.pointers_failed {
         anyhow::bail!(
@@ -174,6 +180,11 @@ async fn main() -> anyhow::Result<()> {
         // handful of model ids and an expiry each is not worth a round trip on
         // the path §4 guards most jealously. See `tier-fallback.md` §3.12.
         health,
+        // Derived rather than configured: both processes already hold
+        // `TUNELOOP_CONFIG_KEY`, and a second shared secret is one more thing
+        // to generate, distribute and rotate in step -- and one more thing a
+        // deployment can end up running without.
+        validator_token,
     };
 
     // No `bail!` on an empty key set, and that is the zero-organization

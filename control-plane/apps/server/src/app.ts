@@ -11,9 +11,11 @@ import { fileURLToPath } from 'node:url'
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify'
 import fastifyCookie from '@fastify/cookie'
 import fastifyStatic from '@fastify/static'
+import type { Validator } from '@tuneloop/cp-config'
 import type { PgHandle } from '@tuneloop/cp-store'
 import { registerGuards } from './auth-hook'
 import { registerAuthRoutes } from './routes/auth'
+import { registerConfigRoutes } from './routes/config'
 import { registerInviteRoutes } from './routes/invites'
 import { registerMemberRoutes } from './routes/members'
 import { registerOrgRoutes } from './routes/org'
@@ -24,6 +26,11 @@ export interface AppDeps {
   cookieSecure?: boolean
   /** The origin this control plane is reached at; null derives it per request. */
   publicOrigin?: string | null
+  /**
+   * The gateway's configuration validator. Null leaves the editing surface
+   * readable and refuses every write with a 503 -- see `routes/config.ts`.
+   */
+  validator?: Validator | null
   logLevel?: string
 }
 
@@ -60,6 +67,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerInviteRoutes(app, { db: deps.db, cookieSecure })
   registerMemberRoutes(app, { db: deps.db, publicOrigin })
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
+  registerConfigRoutes(app, { db: deps.db, validator: deps.validator ?? null })
 
   app.get('/api/health', async () => ({ ok: true }))
 

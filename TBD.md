@@ -64,7 +64,13 @@ because they were written to agree. No published configuration is checked for th
 principled automatic check to write: two entries for one model behind two hosts are two different
 ids, and the only thing linking them is an upstream name, so deriving "same model" from a document
 is a heuristic. It belongs in the control plane as a per-model view across providers, where a person
-can see the two rows side by side. *(C1)*
+can see the two rows side by side.
+
+**C1 did not build that view.** What it did build is the thing that makes the view possible and
+makes the omission visible: every capability is a typed, nullable column edited through a three-way
+control whose "Not stated" option says in words that the model is offered every request. A person
+comparing two providers still has to open both. *(open; C1 made it a UI problem rather than a
+format problem)*
 
 ### `optional` on bedrock changes what routing can see
 R1 made `credential_absent` reachable for the bedrock transport for the first time, so
@@ -127,6 +133,48 @@ invited account — replacing whoever was signed in on that browser. That is the
 common case, where the recipient opens their own link, and a surprising one for an admin who opens a
 link to check that it works. Nothing warns about it.
 
+### The validator cannot tell whether a credential will open
+`/internal/config/validate` substitutes a placeholder for every sealed blob
+(`config::structural_opener`), which is what makes it a pure function of the document and lets it
+run without a master key or an organization id. Every *structural* guard still fires —
+`WrongCredentialKind` reads the variant, not the material — but a credential sealed under the wrong
+key produces a snapshot the validator accepts and the gateway then refuses, moving the organization
+to `Broken` thirty seconds later.
+
+The control plane can close this on its own side, because it holds both the key and the org id: seal,
+then immediately open what was just sealed, and refuse to save a credential that does not round-trip.
+That is C2's, and it is the right place for it — the alternative is sending the org id to the
+validator and making a stateless endpoint stateful for a check the other side can do better. *(C2)*
+
+### Publishing needs the gateway to be reachable
+The gateway is the authority on whether a configuration is acceptable, so a control plane that
+cannot reach it refuses to publish — and, because the vocabulary comes from the same place, refuses
+to *edit* as well. Reads still work and the refusal is a 503 naming `TUNELOOP_GATEWAY_URL`, kept
+distinct from the 422 a real refusal gets.
+
+This is deliberate and it is also a new coupling: before C1 the control plane needed only Postgres.
+Caching the vocabulary on disk would let editing continue through a gateway outage; publishing could
+not, and should not. Not built.
+
+### Ordering is stored but cannot be changed after creation
+`position` columns exist on providers, models, tiers, tier options and rules, and the compiler sorts
+by them — which matters, because **the tier order is the rank** escalation compares and the option
+order is the fallback sequence. Nothing sets a position after the row is created: new rows go at the
+end, and the UI has no drag handle. Reordering a ladder today means deleting and re-adding, which
+for a tier means moving its rules twice.
+
+### `system_routing_template` has no way to be edited
+It is seeded by `005_routing.sql` and read by `enableRouting`. There is no platform-admin surface,
+no API, and no migration path for changing it — a platform edit is a hand-written `UPDATE`, and
+`version` is a column nothing bumps. An organization still on `'template'` is therefore trackable in
+principle and tracks nothing in practice.
+
+### Published versions accumulate
+`org_config_versions` is append-only by design — immutability is what makes rollback a pointer move
+and what lets a replay say which configuration served a request. Nothing prunes it, and the
+`compiled` column is a whole document per publish. Harmless at a publish a day; worth a retention
+rule before it is a publish a minute.
+
 ## Carried from the plan
 
 These are `docs/control-plane.md`'s own "Track in `TBD.md` from day one" list, restated here so one
@@ -143,8 +191,13 @@ them have not landed.
 - ~~A Postgres outage at boot is fatal after R4, where today it degrades to spool-only.~~ *Landed in
   R4, unmitigated and on purpose.* Caching the last good reconcile on disk beside the spool would
   restore the old behaviour. An outage *while running* still degrades to spooling.
-- `TaskType` (10), `Complexity` (4), `HarnessPrompt` (7) are closed Rust enums; the UI can only
-  offer what the validator accepts. *(C1)*
+- ~~`TaskType` (10), `Complexity` (4), `HarnessPrompt` (7) are closed Rust enums; the UI can only
+  offer what the validator accepts.~~ *Handled in C1, not removed:* `GET /internal/config/vocabulary`
+  serves them from the same enums the validator judges against, and the zod schemas are built from
+  what it returns, so a form cannot offer a label this binary does not know. Adding one is still a
+  Rust change and a redeploy. The inconsistency the tests found on the way is worth keeping in mind:
+  harness prompts use underscores (`security_monitor`) where task types use colons
+  (`coding:plan`), so a form that guessed would have been wrong.
 - The price table (`crates/core/data/models.json`, `PRICE_TABLE_VERSION`) stays compiled in, and a
   missing model silently prices as free.
 - Pin TTL (`MIN_PIN_TTL_MS`), health cooldown bounds, timeouts and pool sizes stay compiled-in

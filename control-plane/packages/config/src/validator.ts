@@ -1,0 +1,149 @@
+/**
+ * The client for the gateway's validator.
+ *
+ * `docs/control-plane.md` makes the gateway the authority on whether a
+ * configuration is acceptable, because the ~15 invariants depend on nothing but
+ * the document and because **the gateway must run the same function it will
+ * load with.** Reimplementing them here would put two definitions of "valid" in
+ * one system, and the failure would be a snapshot this side accepted and the
+ * gateway then refused, thirty seconds later, in a log nobody is reading.
+ *
+ * So this file deliberately contains no rules. It is a fetch, a timeout, and a
+ * translation of two failure modes into words a person can act on.
+ */
+import { createHmac } from 'node:crypto'
+
+/** Must match `crates/gateway/src/app.rs`'s `VALIDATOR_TOKEN_LABEL`. */
+export const VALIDATOR_TOKEN_LABEL = 'tuneloop-validator-v1'
+
+/**
+ * The bearer the gateway expects, derived from the master key both processes
+ * already hold.
+ *
+ * Derived rather than configured separately: a second shared secret is one more
+ * thing to generate, distribute and rotate in step with the first, and one more
+ * thing a deployment can end up running without. HMAC with a domain-separating
+ * label is the standard way to get a second key from one -- the token can be
+ * held by something that must not be able to decrypt credentials, and says
+ * nothing about the key it came from.
+ *
+ * `crates/core/data/sealed-vectors.json` pins this across the two languages,
+ * beside the AEAD vectors. There is only one spelling of HMAC-SHA256 over a key
+ * and a byte string, which makes it far less hazardous than the tag placement
+ * those vectors exist for -- and it is pinned anyway, because "it is obviously
+ * the same on both sides" is what would have been said about the GCM tag.
+ */
+export function deriveValidatorToken(configKeyHex: string, label = VALIDATOR_TOKEN_LABEL): string {
+  return createHmac('sha256', Buffer.from(configKeyHex.trim(), 'hex')).update(label, 'utf8').digest('hex')
+}
+
+/** One refusal, as `crates/core/src/validate.rs` tags it. */
+export interface ValidationError {
+  kind: string
+  /** The `Display` text of the Rust error -- several of these are the only
+   * place the *reason* is written down, so the UI renders it verbatim. */
+  message: string
+  [field: string]: unknown
+}
+
+export interface ValidationReport {
+  ok: boolean
+  errors: ValidationError[]
+}
+
+/** The closed sets the editing UI may offer, served by the validator itself. */
+export interface Vocabulary {
+  task_type: string[]
+  complexity: string[]
+  harness_prompt: string[]
+  wire: string[]
+  transport: string[]
+  billing: string[]
+  credential_kind: string[]
+  reasoning_effort: string[]
+}
+
+export interface Validator {
+  validate(compiled: unknown): Promise<ValidationReport>
+  vocabulary(): Promise<Vocabulary>
+}
+
+/**
+ * Thrown when the validator could not be reached or answered something this
+ * client cannot read.
+ *
+ * Its own class because the route above it must **not** treat it as a
+ * validation failure. "The validator said no" is a 422 the user fixes by
+ * editing; "the validator is unreachable" is a 503 the user fixes by telling an
+ * operator, and publishing anyway would put an unchecked document in front of
+ * every gateway.
+ */
+export class ValidatorUnavailable extends Error {
+  constructor(message: string, readonly cause?: unknown) {
+    super(message)
+    this.name = 'ValidatorUnavailable'
+  }
+}
+
+export interface HttpValidatorOptions {
+  /** The gateway's base URL, e.g. `http://tuneloop-gateway:4000`. */
+  baseUrl: string
+  /** From `deriveValidatorToken`. */
+  token: string
+  timeoutMs?: number
+  /** Injected for tests; defaults to the global. */
+  fetchImpl?: typeof fetch
+}
+
+export function httpValidator(options: HttpValidatorOptions): Validator {
+  const base = options.baseUrl.replace(/\/+$/, '')
+  const timeoutMs = options.timeoutMs ?? 5_000
+  const doFetch = options.fetchImpl ?? fetch
+
+  async function call<T>(path: string, body?: unknown): Promise<T> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    let response: Response
+    try {
+      response = await doFetch(`${base}${path}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: {
+          authorization: `Bearer ${options.token}`,
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+      })
+    } catch (err) {
+      throw new ValidatorUnavailable(`could not reach the configuration validator at ${base}`, err)
+    } finally {
+      clearTimeout(timer)
+    }
+
+    if (!response.ok) {
+      // A 401 here is the derived token disagreeing, which means the two
+      // processes hold different master keys -- worth saying, because the
+      // symptom is otherwise "publishing is broken" with a 401 from a service
+      // that is plainly up.
+      const detail =
+        response.status === 401
+          ? 'the validator rejected our token: the gateway and the control plane hold different $TUNELOOP_CONFIG_KEY values'
+          : `the validator answered ${response.status}`
+      throw new ValidatorUnavailable(detail)
+    }
+    return (await response.json()) as T
+  }
+
+  return {
+    async validate(compiled) {
+      const report = await call<ValidationReport>('/internal/config/validate', { compiled })
+      if (typeof report?.ok !== 'boolean' || !Array.isArray(report.errors)) {
+        throw new ValidatorUnavailable('the validator answered something this client cannot read')
+      }
+      return report
+    },
+    vocabulary() {
+      return call<Vocabulary>('/internal/config/vocabulary')
+    },
+  }
+}

@@ -127,6 +127,37 @@ impl ConfigKey {
         Self::from_hex(&raw, 1)
     }
 
+    /// A secondary secret derived from this key, for a purpose that is not
+    /// encryption.
+    ///
+    /// The control plane and the gateway both hold `TUNELOOP_CONFIG_KEY`, and
+    /// the control plane has to prove that to the gateway when it posts a
+    /// candidate configuration to `/internal/config/validate`. Deriving the
+    /// bearer token from the key they already share beats a second environment
+    /// variable that has to be generated, distributed and rotated in step with
+    /// the first -- and that a deployment would eventually be found running
+    /// without.
+    ///
+    /// HMAC with a domain-separating `label` rather than the key itself, which
+    /// is the standard way to get a second key from one: the token can be given
+    /// to a service that must not be able to decrypt credentials, and it tells
+    /// that service nothing about the key it came from.
+    ///
+    /// Unlike sealing, this crosses the language boundary with no room for
+    /// disagreement -- there is one spelling of HMAC-SHA256 over a key and a
+    /// byte string, and both sides emit lower-case hex. `data/sealed-vectors`
+    /// pins it anyway, beside the AEAD vectors, because "it is obviously the
+    /// same on both sides" is what was said about the GCM tag.
+    pub fn derive_token(&self, label: &str) -> String {
+        use hmac::Mac;
+        // Qualified: `aes_gcm::aead::KeyInit` is in scope for this module and
+        // also offers `new_from_slice`, so a bare call is ambiguous.
+        let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(&self.key)
+            .expect("HMAC accepts a key of any length");
+        mac.update(label.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
     pub fn version(&self) -> i32 {
         self.version
     }
@@ -210,6 +241,48 @@ mod tests {
 
     fn vector_key() -> ConfigKey {
         ConfigKey::from_hex(VECTOR_KEY, 1).unwrap()
+    }
+
+    /// The derived bearer token, pinned across the language boundary for the
+    /// same reason the AEAD blobs are.
+    ///
+    /// This one is genuinely less hazardous -- there is one spelling of
+    /// HMAC-SHA256 over a key and a byte string, and no separate tag to
+    /// misplace. It is pinned anyway. "It is obviously the same on both sides"
+    /// is what would have been said about the GCM tag, and the failure here is
+    /// the same shape: the control plane cannot publish at all, and the reason
+    /// would read as a 401 from a service that is up.
+    #[test]
+    fn the_typescript_derived_tokens_match() {
+        let key = vector_key();
+        let tokens = vectors()["tokens"]
+            .as_array()
+            .expect("the vectors carry derived tokens")
+            .clone();
+        assert!(!tokens.is_empty(), "no token vectors to check");
+        for token in tokens {
+            let label = token["label"].as_str().expect("a label");
+            let expected = token["token"].as_str().expect("a token");
+            assert_eq!(
+                key.derive_token(label),
+                expected,
+                "derived token for label `{label}` disagrees with the TypeScript one"
+            );
+        }
+    }
+
+    /// A derived token is not the key, and two labels do not share one.
+    #[test]
+    fn derivation_separates_by_label_and_hides_the_key() {
+        let key = vector_key();
+        let a = key.derive_token("tuneloop-validator-v1");
+        let b = key.derive_token("tuneloop-validator-v2");
+        assert_ne!(a, b, "domain separation is the whole point of the label");
+        assert!(
+            !a.contains(&VECTOR_KEY[..16]),
+            "the token leaks key material"
+        );
+        assert_eq!(a.len(), 64, "sha256 as lower-case hex");
     }
 
     /// The test this module exists for.
