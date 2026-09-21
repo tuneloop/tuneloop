@@ -28,6 +28,34 @@ Run it whenever a build ends in `denied: Your authorization token has expired`
 or `no basic auth credentials`, then re-run the build command below — the
 build is cached, so the retry goes straight to pushing.
 
+## Two images
+
+The gateway and the control plane are separate images from one repository, and
+`deploy/deploy.sh` builds and rolls both.
+
+| | Image | Built from | Runs |
+|---|---|---|---|
+| data plane | `tuneloop-router` | `Dockerfile` | `tuneloop-gateway`, `router migrate`, `router classify` |
+| control plane | `tuneloop-control-plane` | `control-plane/Dockerfile` | the Fastify API + the built SPA, and its own migrator |
+
+Separate because they are separate languages with independent release
+cadences: a change to a form should not roll the data plane. Create the second
+repository once:
+
+```bash
+aws ecr create-repository --repository-name tuneloop-control-plane \
+    --region us-east-1 --profile AdministratorAccess-762233744949
+```
+
+What the two share is one Postgres and one `TUNELOOP_CONFIG_KEY`. That sharing
+*is* the architecture — the control plane seals credentials and publishes
+snapshots, the gateway opens and reads them — and it has one operational
+consequence worth knowing in advance: **if the two ever hold different values
+of that key, the symptom is a 503 on the configuration screens naming the
+variable**, not a credential that silently fails to open half an hour later.
+The validator's bearer token is derived from the same key, so the mismatch is
+caught at the first edit.
+
 ## Build and push
 
 ```bash
@@ -101,17 +129,58 @@ dependency compilation into a real layer that registry cache can carry.
 
 ## Deploy
 
-Order matters when the ConfigMap and the Secret change together:
+`deploy/deploy.sh` does all of this with the checks around it. By hand:
 
 ```bash
-kubectl apply -f deploy/k8s/gateway.yaml     # ConfigMap + Deployment
 kubectl apply -f deploy/k8s/secrets.yaml     # not in git; see secrets.example.yaml
+kubectl apply -f deploy/k8s/gateway.yaml
 kubectl rollout restart deployment/gateway -n tuneloop
-kubectl rollout status deployment/gateway -n tuneloop
+kubectl rollout status  deployment/gateway -n tuneloop
+kubectl rollout restart deployment/classify -n tuneloop
+
+kubectl apply -f deploy/k8s/control-plane.yaml
+kubectl rollout restart deployment/control-plane -n tuneloop
+kubectl rollout status  deployment/control-plane -n tuneloop
 ```
 
 The restart is required, not hygiene: `secretKeyRef` values are injected at
 container start, so a Secret change never reaches a running pod on its own.
+
+Either half alone: `deploy/deploy.sh --only gateway` or
+`--only control-plane`.
+
+### The control plane goes after the gateway
+
+Not a preference. The control plane's migrate init container **refuses a
+database where `organizations` is missing** — the gateway owns that table —
+with a message naming `router migrate` rather than letting a foreign key fail
+three files later. On a fresh cluster, rolling it first means a crashloop
+until the gateway's own init container has run. It recovers by itself and says
+why in its logs, but a deploy that has to recover is a deploy somebody has to
+interpret.
+
+### First time only: DNS and the certificate
+
+Two things in `control-plane.yaml` cannot be checked from this repository.
+
+- **The ACM certificate must cover `control-int.tuneloop.io`.** The ARN in the
+  Ingress is the gateway's. If that certificate names `gateway-int.tuneloop.io`
+  alone, this host will not serve TLS — which presents as a browser warning
+  rather than as a misconfiguration. Reissue with both names as SANs, or add a
+  second ARN (the annotation takes a comma-separated list).
+- **The Ingress creates its own ALB**, so `control-int.tuneloop.io` needs a
+  record pointing at it once it exists. Sharing the gateway's would mean adding
+  `alb.ingress.kubernetes.io/group.name` to *both* Ingresses, and adding that
+  annotation to an existing one recreates its load balancer — a new DNS name,
+  and every client pointed at the old one broken until the record catches up.
+  Worth doing deliberately, not as a side effect of adding a second service.
+
+### Signing up is open
+
+Anyone who can reach `control-int.tuneloop.io` can create an organization. What
+they get is an empty one — no providers, no credentials, no keys, and no query
+in this codebase that reaches across `org_id` — but that is an argument rather
+than a control, and this Ingress is `internet-facing`. `TBD.md` carries it.
 
 ### Switching the Anthropic provider between subscription-only and fallback
 

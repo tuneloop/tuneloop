@@ -160,6 +160,32 @@ pub enum Effort {
 }
 
 impl Effort {
+    /// Ordered cheapest first, for the control plane's capability form:
+    /// `reasoning_effort_levels` is a subset of this and nothing else.
+    pub const ALL: [Effort; 7] = [
+        Effort::None,
+        Effort::Minimal,
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::XHigh,
+        Effort::Max,
+    ];
+
+    /// The serde spelling. `from_label` is the inverse and the two are checked
+    /// against each other in `validate`'s vocabulary test.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::None => "none",
+            Effort::Minimal => "minimal",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::XHigh => "xhigh",
+            Effort::Max => "max",
+        }
+    }
+
     pub fn from_label(label: &str) -> Option<Self> {
         Some(match label {
             "none" => Effort::None,

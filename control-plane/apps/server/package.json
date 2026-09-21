@@ -1,0 +1,37 @@
+{
+  "name": "@tuneloop/cp-server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build --config src/web/vite.config.ts && tsup",
+    "dev": "tsx watch src/main.ts",
+    "dev:web": "vite --config src/web/vite.config.ts",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.2",
+    "@fastify/static": "^8.0.4",
+    "@tuneloop/cp-config": "workspace:*",
+    "@tuneloop/cp-store": "workspace:*",
+    "argon2": "^0.45.0",
+    "fastify": "^5.2.1",
+    "pg": "^8.13.1",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^0.469.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwind-merge": "^2.6.0",
+    "tailwindcss": "^4.0.0",
+    "tsup": "^8.3.5",
+    "vite": "^6.0.7"
+  }
+}

@@ -28,3 +28,4 @@ redis = { version = "1.2.2", features = ["tokio-comp", "connection-manager"] }
 async-trait = "0.1.92"
 aes-gcm = "0.10"
 hex = "0.4"
+serde_path_to_error = "0.1.20"

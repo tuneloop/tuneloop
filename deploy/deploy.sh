@@ -13,14 +13,27 @@
 #     that do not exist, and every insert fails one at a time in a log nobody
 #     is reading (this is the 004 failure; see PLAN.md §1a)
 #
+# Two images are built and rolled: the gateway (Rust) and the control plane
+# (Node). They are deployed together because the preflight refuses a dirty
+# tree, so "this commit" is one thing -- but either half can be skipped when
+# only the other changed, which is most days.
+#
 # Usage:
-#   deploy/deploy.sh              build, push, roll out, verify
-#   deploy/deploy.sh --dry-run    print what it would do and stop
-#   deploy/deploy.sh --skip-build roll out the image already in ECR
+#   deploy/deploy.sh                    build, push, roll out, verify -- both
+#   deploy/deploy.sh --dry-run          print what it would do and stop
+#   deploy/deploy.sh --skip-build       roll out the images already in ECR
+#   deploy/deploy.sh --only gateway     leave the control plane alone
+#   deploy/deploy.sh --only control-plane   leave the data plane alone
 
 set -euo pipefail
 
 ECR=762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router
+# A second repository, because the control plane is a second image: Node and a
+# `node_modules` rather than two Rust binaries on debian-slim. Create it once:
+#
+#   aws ecr create-repository --repository-name tuneloop-control-plane \
+#       --region us-east-1 --profile AdministratorAccess-762233744949
+CP_ECR=762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-control-plane
 REGION=us-east-1
 NAMESPACE=tuneloop
 EXPECTED_CONTEXT=bbhat@tuneloop-router.us-east-1.eksctl.io
@@ -28,13 +41,25 @@ AWS_PROFILE=AdministratorAccess-762233744949
 
 DRY_RUN=false
 SKIP_BUILD=false
-for arg in "$@"; do
-  case "$arg" in
+ONLY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
     --dry-run)    DRY_RUN=true ;;
     --skip-build) SKIP_BUILD=true ;;
-    *) echo "unknown argument: $arg" >&2; exit 2 ;;
+    --only)
+      shift
+      case "${1:-}" in
+        gateway|control-plane) ONLY="$1" ;;
+        *) echo "--only takes 'gateway' or 'control-plane'" >&2; exit 2 ;;
+      esac
+      ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
+  shift
 done
+
+do_gateway()       { [ -z "$ONLY" ] || [ "$ONLY" = gateway ]; }
+do_control_plane() { [ -z "$ONLY" ] || [ "$ONLY" = control-plane ]; }
 
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 run()  { if $DRY_RUN; then printf '   would run: %s\n' "$*"; else "$@"; fi; }
@@ -103,17 +128,40 @@ if ! $SKIP_BUILD; then
     --push .
   )
 
-  say "build and push ${ECR}:latest"
-  run docker buildx build "${BUILD_ARGS[@]}"
+  if do_gateway; then
+    say "build and push ${ECR}:latest"
+    run docker buildx build "${BUILD_ARGS[@]}"
+  fi
+
+  if do_control_plane; then
+    # Built from `control-plane/` rather than the repository root: its
+    # Dockerfile copies the pnpm workspace, and a root context would ship the
+    # Rust tree and `target/` into the build.
+    CP_CACHE_FROM="type=registry,ref=${CP_ECR}:buildcache"
+    CP_BUILD_ARGS=(
+      --platform linux/amd64
+      --cache-from "$CP_CACHE_FROM"
+      --cache-to "${CP_CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
+      -t "${CP_ECR}:latest"
+      -t "${CP_ECR}:${COMMIT}"
+      --push control-plane
+    )
+    say "build and push ${CP_ECR}:latest"
+    run docker buildx build "${CP_BUILD_ARGS[@]}"
+  fi
 
   # `--push` is inside BUILD_ARGS, so a build that ran without pushing is a
   # broken invocation rather than a normal outcome. Confirm the tag actually
   # landed in the registry instead of trusting that it did.
   if ! $DRY_RUN; then
-    aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" \
+    do_gateway && { aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" \
         --repository-name "${ECR#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
-      || die "no image tagged $COMMIT in ECR: the build did not push"
+      || die "no image tagged $COMMIT in ECR: the gateway build did not push"; }
+    do_control_plane && { aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" \
+        --repository-name "${CP_ECR#*/}" --image-ids imageTag="$COMMIT" \
+        --query 'imageDetails[0].imagePushedAt' --output text \
+      || die "no image tagged $COMMIT in ECR: the control-plane build did not push"; }
   fi
 
   # If this fails, re-run the script — every layer is a cache hit and it goes
@@ -126,29 +174,44 @@ fi
 # restart is required rather than hygiene: secretKeyRef values are injected at
 # container start, so a Secret change never reaches a running pod on its own.
 say "rollout"
-# Redis first, and waited for. The gateway is configured with REDIS_URL and
-# refuses to start when it cannot reach it, so a gateway rolled out ahead of
-# this one crashloops until Redis happens to come up. Applying is idempotent
-# and costs a second; getting the order wrong costs a failed deploy that looks
-# like a gateway bug.
-run kubectl apply -f deploy/k8s/redis.yaml
-run kubectl rollout status deployment/redis -n "$NAMESPACE" --timeout=5m
-run kubectl apply -f deploy/k8s/gateway.yaml
 if [ -f deploy/k8s/secrets.yaml ]; then
   run kubectl apply -f deploy/k8s/secrets.yaml
 else
   echo "   deploy/k8s/secrets.yaml absent (not in git) — skipping"
 fi
-run kubectl rollout restart deployment/gateway -n "$NAMESPACE"
-run kubectl rollout status deployment/gateway -n "$NAMESPACE" --timeout=10m
 
-# The classifier worker runs the same image and is restarted for the same
-# reason. Easy to leave out, and leaving it out fails quietly: the tag is
-# `:latest`, so a pod that is never restarted keeps serving whatever it pulled
-# first while the deploy reports success. Same class of silent staleness as an
-# expired ECR token or a build that did not push.
-run kubectl rollout restart deployment/classify -n "$NAMESPACE"
-run kubectl rollout status deployment/classify -n "$NAMESPACE" --timeout=5m
+if do_gateway; then
+  # Redis first, and waited for. The gateway is configured with REDIS_URL and
+  # refuses to start when it cannot reach it, so a gateway rolled out ahead of
+  # this one crashloops until Redis happens to come up. Applying is idempotent
+  # and costs a second; getting the order wrong costs a failed deploy that looks
+  # like a gateway bug.
+  run kubectl apply -f deploy/k8s/redis.yaml
+  run kubectl rollout status deployment/redis -n "$NAMESPACE" --timeout=5m
+  run kubectl apply -f deploy/k8s/gateway.yaml
+  run kubectl rollout restart deployment/gateway -n "$NAMESPACE"
+  run kubectl rollout status deployment/gateway -n "$NAMESPACE" --timeout=10m
+
+  # The classifier worker runs the same image and is restarted for the same
+  # reason. Easy to leave out, and leaving it out fails quietly: the tag is
+  # `:latest`, so a pod that is never restarted keeps serving whatever it pulled
+  # first while the deploy reports success. Same class of silent staleness as an
+  # expired ECR token or a build that did not push.
+  run kubectl rollout restart deployment/classify -n "$NAMESPACE"
+  run kubectl rollout status deployment/classify -n "$NAMESPACE" --timeout=5m
+fi
+
+if do_control_plane; then
+  # **After the gateway, and the order is load-bearing on a fresh database.**
+  # The control plane's migrate init container refuses a database where
+  # `organizations` is missing -- the gateway owns that table -- so rolling it
+  # first means a crashloop until the gateway's own init container has run.
+  # It recovers on its own and says why in its logs, but a deploy that has to
+  # recover is a deploy somebody has to interpret.
+  run kubectl apply -f deploy/k8s/control-plane.yaml
+  run kubectl rollout restart deployment/control-plane -n "$NAMESPACE"
+  run kubectl rollout status deployment/control-plane -n "$NAMESPACE" --timeout=10m
+fi
 
 $DRY_RUN && { say "dry run — stopping here"; exit 0; }
 
@@ -157,6 +220,7 @@ $DRY_RUN && { say "dry run — stopping here"; exit 0; }
 # say that.
 say "verify"
 
+if do_gateway; then
 POD=$(kubectl get pod -n "$NAMESPACE" -l app=gateway \
         -o jsonpath='{.items[0].metadata.name}')
 
@@ -198,6 +262,36 @@ echo
 echo "-- image actually running"
 kubectl get deployment/gateway -n "$NAMESPACE" \
   -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+fi
+
+if do_control_plane; then
+  echo
+  echo "-- control-plane migrations the init container applied"
+  CP_POD=$(kubectl get pod -n "$NAMESPACE" -l app=control-plane \
+             -o jsonpath='{.items[0].metadata.name}')
+  kubectl logs -n "$NAMESPACE" "$CP_POD" -c migrate 2>&1 | tail -3 \
+    || die "could not read the control plane's migrate init container's logs"
+
+  echo
+  # `rollout status` says the pod is running. This says the app inside it is
+  # answering -- which for this image is also the only check that the SPA
+  # bundle made it in, since `app.ts` serves API-only with a log line when
+  # `dist/client/index.html` is missing.
+  kubectl port-forward -n "$NAMESPACE" deployment/control-plane 18400:4400 >/dev/null 2>&1 &
+  CPF=$!
+  trap 'kill $CPF 2>/dev/null' EXIT
+  for _ in $(seq 20); do
+    curl -sf http://127.0.0.1:18400/api/health >/dev/null 2>&1 && break
+    sleep 0.3
+  done
+  curl -sf http://127.0.0.1:18400/api/health >/dev/null \
+    || die "the control plane is not answering /api/health"
+  CLIENT=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18400/)
+  kill $CPF 2>/dev/null || true
+  trap - EXIT
+  echo "   /api/health ok; SPA shell answered $CLIENT"
+  [ "$CLIENT" = "200" ] || die "the SPA bundle is missing from the image (GET / answered $CLIENT)"
+fi
 
 say "deployed — $COMMIT"
 cat <<'NEXT'

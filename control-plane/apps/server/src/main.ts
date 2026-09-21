@@ -1,0 +1,61 @@
+/**
+ * The control plane's entry point.
+ *
+ * It does not migrate. `migrate-cli.ts` is a separate entry in the same image,
+ * run once and gating the rest -- the pattern the gateway already uses for
+ * `router migrate`. A server that migrates on boot races every other replica
+ * of itself, and the first thing it would race on is a table it does not own.
+ */
+import { deriveValidatorToken, httpValidator, MasterKey, type Validator } from '@tuneloop/cp-config'
+import { openDb } from '@tuneloop/cp-store'
+import { buildApp } from './app'
+import { loadServerConfig } from './config'
+
+const config = loadServerConfig()
+const db = openDb(config.databaseUrl)
+
+// Null when either half is missing. The control plane then serves the
+// configuration surface read-only and refuses every write with a 503 naming the
+// two variables, which is better than editing against a vocabulary nobody
+// checked and publishing a document nobody validated.
+let validator: Validator | null = null
+
+// Parsed once, at boot, and deliberately not caught: a malformed key is a
+// deployment fault, and a process that started with one would refuse every
+// credential write later with something that reads like a bug.
+const configKey = config.configKeyHex ? MasterKey.fromHex(config.configKeyHex) : null
+if (!configKey) {
+  console.warn('credentials cannot be sealed: set TUNELOOP_CONFIG_KEY')
+}
+
+if (config.gatewayUrl && config.configKeyHex) {
+  validator = httpValidator({
+    baseUrl: config.gatewayUrl,
+    token: deriveValidatorToken(config.configKeyHex),
+  })
+} else {
+  console.warn(
+    'configuration editing is disabled: set TUNELOOP_GATEWAY_URL and TUNELOOP_CONFIG_KEY',
+  )
+}
+
+const app = await buildApp({
+  db,
+  validator,
+  configKey,
+  cookieSecure: config.cookieSecure,
+  publicOrigin: config.publicOrigin,
+  logLevel: config.logLevel,
+})
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    app.log.info(`${signal} -- closing`)
+    void app
+      .close()
+      .then(() => db.close())
+      .then(() => process.exit(0))
+  })
+}
+
+await app.listen({ host: config.host, port: config.port })

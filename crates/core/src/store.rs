@@ -99,6 +99,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "021_classifier_queue_org",
         include_str!("../../../migrations/021_classifier_queue_org.sql"),
     ),
+    (
+        "022_requests_org_usage",
+        include_str!("../../../migrations/022_requests_org_usage.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
