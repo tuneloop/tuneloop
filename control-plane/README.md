@@ -50,7 +50,7 @@ dev:web` runs Vite with hot reload, proxying `/api` to the API.
 | `CONTROL_PLANE_ORIGIN` | no | The external origin, for invitation links and the CSRF check. Needed only behind a proxy that rewrites `Host` |
 | `CONTROL_PLANE_COOKIE_INSECURE` | no | `1` for plain-HTTP localhost. A `Secure` cookie is never sent over `http://`, so login silently fails without this in development |
 | `TUNELOOP_GATEWAY_URL` | for editing | The gateway, for the configuration validator |
-| `TUNELOOP_CONFIG_KEY` | for editing | The same master key the gateway holds. Used **only** to derive the validator's bearer token — this process does not yet seal or open anything |
+| `TUNELOOP_CONFIG_KEY` | for editing and credentials | The same master key the gateway holds, 64 hex characters. It seals provider credentials under the organization's id, and it derives the validator's bearer token. Without it the surface works and the two credential routes answer 503 |
 | `LOG_LEVEL` | no | Default `info` |
 
 ## The gateway decides what is valid
@@ -75,7 +75,38 @@ nothing emits.
 
 The bearer is derived from `TUNELOOP_CONFIG_KEY` (HMAC-SHA256 with a domain-separating label), so
 there is no second secret to distribute. `crates/core/data/sealed-vectors.json` pins the derivation
-across both languages.
+across both languages — which also means a deployment whose two processes hold **different** keys
+finds out at the first edit, with a 503 saying so, rather than at the first request the gateway
+cannot authenticate.
+
+## Credentials are written and never read
+
+A provider's credential is sealed with AES-256-GCM under the **organization's id as the AAD**, so a
+blob lifted into another organization's row does not open. Nothing reads one back: there is no
+`getCredential`, and every route that answers with a provider goes through `publicProvider` first,
+which serves `credentialSet`, `credentialKind` and `credentialKeyVersion` and no material at any
+depth. The compiled preview keeps the document's shape with `<sealed>` where each blob was.
+
+Publishing opens every sealed leg first, under the key this process holds, and refuses with
+`CredentialWillNotOpen` rather than handing the gateway a snapshot it will reject thirty seconds
+later. The gateway's validator cannot do that check — it substitutes a placeholder for every blob,
+which is what makes it stateless — so it is this side's.
+
+### The crypto vector
+
+`crates/core/data/sealed-vectors.json` is generated from `packages/config/src/sealed.ts`, the sealer
+this app runs. Regenerate it after changing that module:
+
+```sh
+pnpm emit-vectors      # then commit the result
+```
+
+Node returns the GCM tag from a separate call and RustCrypto expects it appended to the ciphertext;
+getting that wrong fails to open every credential in every organization at once, with an error that
+says only "aead". `sealed.test.ts` fails if the checked-in copy has drifted from what this sealer
+would write, and `crates/core/src/sealed.rs` fails if Rust cannot open what is checked in. The
+vector carries whole `SealedCredential` envelopes as well as single blobs, because the blob cases
+pin three field names and would not notice `access_key` becoming `accessKey`.
 
 ### The compiled-snapshot fixture
 

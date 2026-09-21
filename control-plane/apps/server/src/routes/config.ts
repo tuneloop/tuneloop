@@ -21,18 +21,30 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import {
   compile,
+  credentialLegs,
+  credentialKeyVersion,
+  credentialSchema,
+  expectedKindFor,
+  kindFitsTransport,
   modelSchema,
   providerSchema,
+  publicRows,
   publishSchema,
+  redactCompiled,
   routingSchema,
   ruleSchema,
+  sealChecked,
+  SealError,
   tierSchema,
   ValidatorUnavailable,
+  type MasterKey,
+  type ValidationError,
   type Validator,
   type Vocabulary,
 } from '@tuneloop/cp-config'
 import {
   canEditConfig,
+  clearCredential,
   createModel,
   createProvider,
   createRule,
@@ -44,12 +56,14 @@ import {
   disableRouting,
   enableRouting,
   findOrg,
+  findProvider,
   listVersions,
   publishSnapshot,
   readConfigRows,
   readTemplate,
   rollbackTo,
   rulesNamingTier,
+  setCredential,
   updateModel,
   updateProvider,
   updateRouting,
@@ -64,6 +78,13 @@ export interface ConfigDeps {
   db: PgHandle
   /** Null when no gateway URL is configured -- see the module note. */
   validator: Validator | null
+  /**
+   * The master key credentials are sealed under. Null leaves every other route
+   * here working and refuses the two that touch credential material, which is
+   * the same degradation as an unreachable validator and for the same reason:
+   * an operator fixes it, and guessing would be worse than saying so.
+   */
+  configKey: MasterKey | null
 }
 
 /**
@@ -109,6 +130,68 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       )
     }
     return deps.validator
+  }
+
+  /**
+   * The master key, or a 503 naming what is missing.
+   *
+   * Separate from `requireValidator` because the two are different outages
+   * with different fixes, and a route that collapsed them would send an
+   * operator to restart a gateway that is fine.
+   */
+  function requireConfigKey(reply: FastifyReply): MasterKey | null {
+    if (!deps.configKey) {
+      reply.code(503).send({
+        error: 'credentials need the master key: set TUNELOOP_CONFIG_KEY',
+      })
+      return null
+    }
+    return deps.configKey
+  }
+
+  /**
+   * Whether the material this organization is about to publish opens under the
+   * key this deployment holds.
+   *
+   * **This is the check the validator structurally cannot do**, and it closes
+   * the gap `docs/control-plane.md` and `TBD.md` both name.
+   * `/internal/config/validate` substitutes a placeholder for every sealed blob
+   * (`config::structural_opener`), which is what makes it stateless -- whether a
+   * blob decrypts is a property of a *key*, not of a document. The control plane
+   * holds both the key and the organization id, so it is the side that can
+   * answer, and answering here turns "the org went Broken thirty seconds after
+   * publishing" into a refusal on the screen where the credential was typed.
+   *
+   * One refusal per provider rather than one per leg: an AWS triple sealed
+   * under a key that has since rotated produces three identical sentences, and
+   * the action is the same for all of them.
+   */
+  function credentialRefusals(
+    key: MasterKey,
+    orgId: string,
+    rows: Awaited<ReturnType<typeof readConfigRows>>,
+  ): ValidationError[] {
+    const refused = new Map<string, ValidationError>()
+    for (const { provider, leg, sealed } of credentialLegs(rows)) {
+      if (refused.has(provider)) continue
+      try {
+        key.open(sealed, orgId)
+      } catch (err) {
+        const why = err instanceof SealError ? err.message : 'it could not be opened'
+        refused.set(provider, {
+          // The control plane's own refusal, not one of the validator's tagged
+          // kinds -- named distinctly so the UI does not have to guess which
+          // side produced it, and rendered by the same list.
+          kind: 'CredentialWillNotOpen',
+          provider,
+          leg,
+          message:
+            `provider \`${provider}\`: the sealed ${leg} will not open under this ` +
+            `deployment's $TUNELOOP_CONFIG_KEY (${why}). Set the credential again.`,
+        })
+      }
+    }
+    return [...refused.values()]
   }
 
   /** Gate: may this viewer change configuration? A member may read it all. */
@@ -165,8 +248,11 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       readTemplate(deps.db),
     ])
     return {
-      rows,
-      compiled: compile(rows),
+      // **Redacted, both halves.** The rows carry the sealed credential because
+      // the compiler needs it; the compiled preview carries it one level
+      // further in. Neither leaves this process -- see `public.ts`.
+      rows: publicRows(rows),
+      compiled: redactCompiled(compile(rows)),
       routingSource: org?.routingSource ?? 'template',
       activeConfigVersion: org?.activeConfigVersion ?? null,
       templateVersion: template?.version ?? null,
@@ -192,6 +278,16 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     return reply.code(201).send({ id })
   })
 
+  /**
+   * Changing a provider, including its transport.
+   *
+   * A transport change is refused while a credential of the wrong kind is set,
+   * on the same principle as deleting a tier that rules point at: the database
+   * would not stop it, the validator would refuse the *publish* a week later,
+   * and the person who made the change is here now. The credential is never
+   * cleared automatically -- discarding material somebody pasted is not a
+   * repair, and there is a button for it.
+   */
   app.post('/api/providers/:id', async (request, reply) => {
     if (!requireEdit(request, reply)) return
     const vocab = await withValidator(reply, vocabulary)
@@ -200,10 +296,93 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     if (!body) return
     const viewer = viewerOf(request)
     const { id } = request.params as { id: string }
+
+    const existing = await findProvider(deps.db, viewer.orgId, id)
+    if (!existing) return reply.code(404).send({ error: 'no such provider' })
+    if (existing.credentialKind && !kindFitsTransport(existing.credentialKind, body.transport)) {
+      return reply.code(409).send({
+        error:
+          `this provider holds a \`${existing.credentialKind}\` credential and the ` +
+          `${body.transport} transport expects ${expectedKindFor(body.transport)}; ` +
+          'clear the credential first',
+      })
+    }
+
     if (!(await updateProvider(deps.db, viewer.orgId, id, body))) {
       return reply.code(404).send({ error: 'no such provider' })
     }
     return reply.send({ ok: true })
+  })
+
+  // ---- credentials -----------------------------------------------------
+
+  /**
+   * Seal a credential and store it. **Nothing reads one back.**
+   *
+   * The order is deliberate: find the provider (so another organization's id is
+   * a 404 before anything is encrypted), parse against the *provider's*
+   * transport, seal, and only then write. `sealChecked` opens what it just
+   * sealed and refuses a credential that does not come back -- see `sealed.ts`
+   * for what that catches and what it cannot.
+   */
+  app.post('/api/providers/:id/credential', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const vocab = await withValidator(reply, vocabulary)
+    if (!vocab) return
+    const key = requireConfigKey(reply)
+    if (!key) return
+    const viewer = viewerOf(request)
+    const { id } = request.params as { id: string }
+
+    const provider = await findProvider(deps.db, viewer.orgId, id)
+    if (!provider) return reply.code(404).send({ error: 'no such provider' })
+
+    const body = parseOr400(credentialSchema(vocab, provider.transport), request.body, reply)
+    if (!body) return
+
+    // Sealed under the organization id, which is the AAD: a blob lifted into
+    // another organization's row does not open. That is the whole of what the
+    // crypto contributes to isolation.
+    const sealed = sealChecked(key, viewer.orgId, body)
+    if (!(await setCredential(deps.db, viewer.orgId, id, {
+      credential: sealed,
+      keyVersion: credentialKeyVersion(sealed),
+      setBy: viewer.id,
+    }))) {
+      return reply.code(404).send({ error: 'no such provider' })
+    }
+    return reply.send({ credentialSet: true, credentialKind: sealed.kind })
+  })
+
+  /**
+   * Clear it.
+   *
+   * Not the same as removing the provider, and the reply says which of the two
+   * meanings the result has. Since R5 an absent credential means either "this
+   * upstream needs none" or "this account is switched off", and `optional:` is
+   * the only thing that tells them apart -- an unmarked provider left with no
+   * credential is called unauthenticated. `TBD.md` carries that as a standing
+   * hazard; warning here is the cheapest thing that makes it visible at the
+   * moment somebody creates it.
+   */
+  app.post('/api/providers/:id/credential/delete', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const viewer = viewerOf(request)
+    const { id } = request.params as { id: string }
+
+    const provider = await findProvider(deps.db, viewer.orgId, id)
+    if (!provider) return reply.code(404).send({ error: 'no such provider' })
+    if (!(await clearCredential(deps.db, viewer.orgId, id))) {
+      return reply.send({ credentialSet: false, warning: null })
+    }
+    return reply.send({
+      credentialSet: false,
+      warning:
+        provider.optional || provider.transport === 'bedrock'
+          ? null
+          : 'this provider is not marked optional, so it will now be called without ' +
+            'authentication rather than reported as switched off',
+    })
   })
 
   app.post('/api/providers/:id/delete', async (request, reply) => {
@@ -372,7 +551,17 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     const compiled = compile(rows)
     const report = await withValidator(reply, () => requireValidator().validate(compiled))
     if (!report) return
-    return reply.send({ ...report, compiled })
+    // The credential sweep needs the key; without one this still answers what
+    // the validator said, which is most of the question.
+    const opening = deps.configKey ? credentialRefusals(deps.configKey, viewer.orgId, rows) : []
+    return reply.send({
+      ok: report.ok && opening.length === 0,
+      errors: [...report.errors, ...opening],
+      // Redacted: this is a preview, and the *real* document is what went to
+      // the validator a line above. A preview that was validated and a document
+      // that was published would be two documents.
+      compiled: redactCompiled(compiled),
+    })
   })
 
   /**
@@ -389,13 +578,20 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     if (!body) return
     const viewer = viewerOf(request)
 
+    const key = requireConfigKey(reply)
+    if (!key) return
+
     const rows = await readConfigRows(deps.db, viewer.orgId)
     const compiled = compile(rows)
     const report = await withValidator(reply, () => requireValidator().validate(compiled))
     if (!report) return
-    if (!report.ok) {
+    // Both refusals in one answer. The validator's are about the document and
+    // this one is about the material, so a configuration wrong in both ways
+    // should say so once rather than twice, a round trip apart.
+    const errors = [...report.errors, ...credentialRefusals(key, viewer.orgId, rows)]
+    if (errors.length > 0) {
       // 422, not 400: the request was well formed and the *document* is not.
-      return reply.code(422).send({ error: 'this configuration was refused', errors: report.errors })
+      return reply.code(422).send({ error: 'this configuration was refused', errors })
     }
 
     const version = await publishSnapshot(deps.db, {

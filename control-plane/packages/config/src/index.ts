@@ -1,4 +1,6 @@
 export * from './compile'
+export * from './public'
 export * from './rows'
 export * from './schema'
+export * from './sealed'
 export * from './validator'

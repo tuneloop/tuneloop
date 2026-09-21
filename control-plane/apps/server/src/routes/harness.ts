@@ -9,6 +9,7 @@
  */
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import {
+  MasterKey,
   ValidatorUnavailable,
   type ValidationReport,
   type Validator,
@@ -85,21 +86,39 @@ export function fakeValidator(): FakeValidator {
   return fake
 }
 
+/**
+ * The key the route tests seal under.
+ *
+ * A real one rather than a stub, so every credential these tests write is
+ * material the production sealer produced and the production opener reads. The
+ * same throwaway value `crates/core/data/sealed-vectors.json` is built with --
+ * it protects a format, not a secret.
+ */
+export const TEST_CONFIG_KEY = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f'
+
 export interface Harness {
   app: FastifyInstance
   db: TestDb['db']
   validator: FakeValidator
+  configKey: MasterKey
   close(): Promise<void>
 }
 
-export async function createHarness(options: { validator?: FakeValidator | null } = {}): Promise<Harness> {
+export async function createHarness(
+  options: { validator?: FakeValidator | null; configKey?: MasterKey | null } = {},
+): Promise<Harness> {
   const test = await createTestDb()
   // `null` is a distinct case from "a validator that is down": it is a control
   // plane with no gateway configured at all.
   const validator = options.validator === null ? null : (options.validator ?? fakeValidator())
+  // Likewise: `null` is a deployment with no `TUNELOOP_CONFIG_KEY`, which can
+  // do everything here except touch credential material.
+  const configKey =
+    options.configKey === null ? null : (options.configKey ?? MasterKey.fromHex(TEST_CONFIG_KEY))
   const app = await buildApp({
     db: test.db,
     validator,
+    configKey,
     // A test injects over plain HTTP, and a `Secure` cookie would be set but
     // never echoed back -- every authenticated assertion would fail for a
     // reason that has nothing to do with what it is testing.
@@ -111,6 +130,7 @@ export async function createHarness(options: { validator?: FakeValidator | null 
     app,
     db: test.db,
     validator: (validator ?? fakeValidator()) as FakeValidator,
+    configKey: configKey ?? MasterKey.fromHex(TEST_CONFIG_KEY),
     async close() {
       await app.close()
       await test.close()

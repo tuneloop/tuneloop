@@ -148,6 +148,18 @@ export interface Vocabulary {
  */
 export type Capability = boolean | null
 
+/** The `kind` tag on a sealed credential, as the gateway's vocabulary serves it. */
+export type CredentialKind = 'api_key' | 'bedrock_bearer' | 'aws'
+
+/**
+ * What a credential form sends. camelCase, because it never reaches Rust -- the
+ * sealed shapes on the server are snake_case for exactly that reason.
+ */
+export type CredentialBody =
+  | { kind: 'api_key'; key: string }
+  | { kind: 'bedrock_bearer'; token: string }
+  | { kind: 'aws'; accessKey: string; secretKey: string; sessionToken: string | null }
+
 export interface ModelRow {
   id: string
   modelId: string
@@ -169,7 +181,17 @@ export interface ProviderRow {
   transport: string
   baseUrl: string | null
   region: string | null
-  credential: Record<string, unknown> | null
+  /**
+   * **There is no `credential` field, and that is the contract.** No API path
+   * returns one -- not the plaintext, not the ciphertext. What the surface can
+   * say about material nobody can look at is that it is there, what kind it is,
+   * which master key sealed it, and who set it when.
+   */
+  credentialSet: boolean
+  credentialKind: CredentialKind | null
+  credentialKeyVersion: number | null
+  credentialSetAt: string | null
+  credentialSetBy: string | null
   allowClientCredential: boolean
   stripPathPrefix: string | null
   optional: boolean
@@ -245,6 +267,16 @@ export const config = {
   createProvider: (body: unknown) => api.post<{ id: string }>('/api/providers', body),
   updateProvider: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/providers/${id}`, body),
   deleteProvider: (id: string) => api.post<{ ok: true }>(`/api/providers/${id}/delete`),
+
+  setCredential: (id: string, body: CredentialBody) =>
+    api.post<{ credentialSet: true; credentialKind: CredentialKind }>(
+      `/api/providers/${id}/credential`,
+      body,
+    ),
+  clearCredential: (id: string) =>
+    api.post<{ credentialSet: false; warning: string | null }>(
+      `/api/providers/${id}/credential/delete`,
+    ),
 
   createModel: (providerId: string, body: unknown) =>
     api.post<{ id: string }>(`/api/providers/${providerId}/models`, body),

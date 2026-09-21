@@ -1,6 +1,12 @@
 /**
  * The normalized configuration rows: reads for the compiler, CRUD for the UI.
  *
+ * **`readConfigRows` selects the sealed credential**, because `compile` needs
+ * it to produce a publishable document. It is therefore the one read in this
+ * file whose result must not be answered with directly: every route that serves
+ * a provider passes it through `publicProvider` first. See `packages/config`'s
+ * `public.ts`, and `credentials.ts` beside this file for the writes.
+ *
  * Every function takes an `orgId` and filters on it, including the ones that
  * reach a child table -- `deleteProviderModel` joins back through
  * `org_providers` rather than trusting the model id alone. A child row's id is
@@ -16,6 +22,9 @@ import { newConfigId } from './ids'
 
 const PROVIDER_COLUMNS = `id, provider_key AS "providerKey", wire, transport,
                           base_url AS "baseUrl", region, credential,
+                          credential_key_version AS "credentialKeyVersion",
+                          credential_set_at AS "credentialSetAt",
+                          credential_set_by AS "credentialSetBy",
                           allow_client_credential AS "allowClientCredential",
                           strip_path_prefix AS "stripPathPrefix", optional, billing,
                           price_list AS "priceList", position`

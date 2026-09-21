@@ -6,7 +6,7 @@
  * the help beside each says what absence means. See `capability.tsx`.
  */
 import { useState, type FormEvent } from 'react'
-import { config, type ModelRow, type ProviderRow } from '@/lib/api'
+import { config, type CredentialBody, type CredentialKind, type ModelRow, type ProviderRow } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select } from '@/components/ui/input'
@@ -82,8 +82,8 @@ export function Providers() {
               <Badge>{provider.transport}</Badge>
               {provider.optional && <Badge tone="warn">optional</Badge>}
               {provider.allowClientCredential && <Badge tone="primary">forwards client credential</Badge>}
-              <Badge tone={provider.credential ? 'primary' : 'warn'}>
-                {provider.credential ? 'credential set' : 'no credential'}
+              <Badge tone={provider.credentialSet ? 'primary' : 'warn'}>
+                {provider.credentialSet ? `credential set · ${provider.credentialKind}` : 'no credential'}
               </Badge>
               {canEdit && (
                 <Button
@@ -102,6 +102,7 @@ export function Providers() {
             </CardDescription>
           </CardHeader>
           <CardBody className="flex flex-col gap-3">
+            <CredentialPanel provider={provider} canEdit={canEdit} />
             {provider.models.length === 0 && (
               <p className="text-sm text-muted-fg">
                 No models. A provider that serves none is never chosen for anything.
@@ -149,6 +150,167 @@ export function Providers() {
             if (ok) setEditingModel(null)
           }}
         />
+      )}
+    </div>
+  )
+}
+
+/**
+ * The credential, which can be set and replaced and never read.
+ *
+ * The screen has to say that out loud, because every other field here shows
+ * what it holds and this one cannot: the material is sealed under the
+ * organization's id with a key this browser does not have, and no API path
+ * returns it. What it can show is that something is set, what kind, and when —
+ * so "replace it" is always the answer and "check what it is" never is.
+ *
+ * Which inputs appear follows the provider's transport rather than a choice,
+ * because the two are not independent: an HTTP provider takes an API key and a
+ * Bedrock one takes a bearer token or an AWS triple. Offering all three and
+ * refusing two of them would be a form that teaches nothing.
+ */
+function CredentialPanel({ provider, canEdit }: { provider: ProviderRow; canEdit: boolean }) {
+  const { run, busy } = useMutate()
+  const [editing, setEditing] = useState(false)
+  const [problem, setProblem] = useState<string | null>(null)
+  const [warning, setWarning] = useState<string | null>(null)
+
+  const kinds: CredentialKind[] =
+    provider.transport === 'bedrock' ? ['bedrock_bearer', 'aws'] : ['api_key']
+  const [kind, setKind] = useState<CredentialKind>(kinds[0]!)
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const f = new FormData(event.currentTarget)
+    const str = (k: string) => String(f.get(k) ?? '')
+    const body: CredentialBody =
+      kind === 'api_key'
+        ? { kind, key: str('key') }
+        : kind === 'bedrock_bearer'
+          ? { kind, token: str('token') }
+          : {
+              kind,
+              accessKey: str('accessKey'),
+              secretKey: str('secretKey'),
+              sessionToken: str('sessionToken') || null,
+            }
+    setProblem(null)
+    setWarning(null)
+    const ok = await run(async () => {
+      try {
+        return await config.setCredential(provider.id, body)
+      } catch (err) {
+        setProblem((err as Error).message)
+        throw err
+      }
+    })
+    if (ok) setEditing(false)
+  }
+
+  return (
+    <div className="rounded-md border border-border px-3 py-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-medium">Credential</span>
+        {provider.credentialSet ? (
+          <span className="text-xs text-muted-fg">
+            {provider.credentialKind} · sealed under key v{provider.credentialKeyVersion}
+            {provider.credentialSetAt
+              ? ` · set ${new Date(provider.credentialSetAt).toLocaleDateString()}`
+              : ''}
+          </span>
+        ) : (
+          <span className="text-xs text-muted-fg">
+            {provider.optional
+              ? 'none — this account reads as switched off, and its models are unavailable'
+              : provider.transport === 'bedrock'
+                ? 'none — Bedrock cannot be called unauthenticated, so this provider is unavailable'
+                : 'none — this upstream will be called without authentication'}
+          </span>
+        )}
+        {canEdit && (
+          <div className="ml-auto flex gap-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                setEditing((v) => !v)
+                setProblem(null)
+                setWarning(null)
+              }}
+            >
+              {editing ? 'Cancel' : provider.credentialSet ? 'Replace' : 'Set'}
+            </Button>
+            {provider.credentialSet && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    const res = await config.clearCredential(provider.id)
+                    setWarning(res.warning)
+                    return res
+                  })
+                }
+              >
+                Clear
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {warning && (
+        <p className="mt-2 text-xs text-danger">{warning}</p>
+      )}
+
+      {editing && (
+        <form className="mt-3 flex flex-col gap-3" onSubmit={submit}>
+          {kinds.length > 1 && (
+            <Field label="Kind">
+              <Select value={kind} onChange={(e) => setKind(e.target.value as CredentialKind)}>
+                {kinds.map((k) => (
+                  <option key={k} value={k}>
+                    {k === 'aws' ? 'AWS access key' : 'Bedrock bearer token'}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          )}
+          {kind === 'api_key' && (
+            <Field label="API key" hint="Sealed on save. It cannot be read back.">
+              <Input name="key" type="password" autoComplete="off" required />
+            </Field>
+          )}
+          {kind === 'bedrock_bearer' && (
+            <Field label="Bearer token" hint="Sealed on save. It cannot be read back.">
+              <Input name="token" type="password" autoComplete="off" required />
+            </Field>
+          )}
+          {kind === 'aws' && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Access key id">
+                <Input name="accessKey" autoComplete="off" required />
+              </Field>
+              <Field label="Secret access key">
+                <Input name="secretKey" type="password" autoComplete="off" required />
+              </Field>
+              <Field
+                label="Session token (optional)"
+                hint="Only for a temporary credential. Blank signs without one."
+              >
+                <Input name="sessionToken" type="password" autoComplete="off" />
+              </Field>
+            </div>
+          )}
+          {problem && <p className="text-xs text-danger">{problem}</p>}
+          <div>
+            <Button type="submit" size="sm" disabled={busy}>
+              Seal and save
+            </Button>
+          </div>
+        </form>
       )}
     </div>
   )
@@ -218,10 +380,10 @@ function ProviderForm({
       <CardHeader>
         <CardTitle>New provider</CardTitle>
         <CardDescription>
-          Credentials are added in a later milestone. A provider with none is reached
-          unauthenticated, which is correct for a local model server and wrong for anything else —
-          mark it <span className="font-medium">optional</span> to say the account is switched off
-          instead.
+          The credential is set after the provider exists, on its own card. A provider with none is
+          reached <span className="font-medium">unauthenticated</span>, which is correct for a local
+          model server and wrong for anything else — mark it{' '}
+          <span className="font-medium">optional</span> to say the account is switched off instead.
         </CardDescription>
       </CardHeader>
       <CardBody>

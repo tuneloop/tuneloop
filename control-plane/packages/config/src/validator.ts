@@ -11,7 +11,7 @@
  * So this file deliberately contains no rules. It is a fetch, a timeout, and a
  * translation of two failure modes into words a person can act on.
  */
-import { createHmac } from 'node:crypto'
+import { MasterKey } from './sealed'
 
 /** Must match `crates/gateway/src/app.rs`'s `VALIDATOR_TOKEN_LABEL`. */
 export const VALIDATOR_TOKEN_LABEL = 'tuneloop-validator-v1'
@@ -32,9 +32,15 @@ export const VALIDATOR_TOKEN_LABEL = 'tuneloop-validator-v1'
  * and a byte string, which makes it far less hazardous than the tag placement
  * those vectors exist for -- and it is pinned anyway, because "it is obviously
  * the same on both sides" is what would have been said about the GCM tag.
+ *
+ * Through `MasterKey` rather than a second `createHmac` here, so the derivation
+ * and the sealing read the key the same way: this now rejects a malformed
+ * `$TUNELOOP_CONFIG_KEY` at boot instead of deriving a token from whatever
+ * `Buffer.from(.., 'hex')` made of it and failing every publish with a 401 from
+ * a gateway that is plainly up.
  */
 export function deriveValidatorToken(configKeyHex: string, label = VALIDATOR_TOKEN_LABEL): string {
-  return createHmac('sha256', Buffer.from(configKeyHex.trim(), 'hex')).update(label, 'utf8').digest('hex')
+  return MasterKey.fromHex(configKeyHex).deriveToken(label)
 }
 
 /** One refusal, as `crates/core/src/validate.rs` tags it. */

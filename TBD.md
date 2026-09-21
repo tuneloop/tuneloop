@@ -15,6 +15,13 @@ was confirmed to fail against a tag-prepended blob. But this repo has no CI at a
 `.github/workflows`, and nothing runs `scripts/*-check.py` automatically either. Until that exists,
 "on every commit" is a person remembering to run `cargo test`.
 
+C2 widened what that costs. The vector is now **generated** from the control plane's own sealer
+(`pnpm emit-vectors`), and two tests hold the pair together: `sealed.test.ts` fails if the checked-in
+copy has drifted from what TypeScript would write today, and `sealed::tests` fails if Rust cannot
+open what is checked in. Both are real, neither runs unless somebody runs it, and they are in
+*different languages* — so the two commands that would catch a divergence are not the same
+command.
+
 ### ~~Two migration runners will share one database~~
 *Closed in C0, with the mechanism corrected.* The rule taken is **ownership by reader**: `router
 migrate` owns what the data plane queries and the control plane's runner owns `users`,
@@ -87,13 +94,29 @@ account that was switched off, and the second marks its models unavailable rathe
 upstream unauthenticated. It is the reading the 403's own text already assumed, and it fixed a live
 R4 bug — but it is a *convention* resting on one boolean, and a control plane that publishes a
 provider with a cleared credential and forgets the marker gets silent unauthenticated calls. The
-validator cannot catch it: both documents are valid, and which one is meant is not in them. *(C2)*
+validator cannot catch it: both documents are valid, and which one is meant is not in them.
+
+**C2 made it visible rather than closing it.** Clearing a credential on a provider that is not
+marked `optional` answers with a warning saying the upstream will now be called without
+authentication, and the provider card states which of the two meanings an absent credential
+currently has. That is a sentence at the moment somebody creates the situation, not a control:
+nothing refuses the combination, and nothing says anything to whoever reads that configuration a
+month later. *(open; C2 made it a warning rather than a silence)*
 
 ### Key rotation has a version but no procedure
 `Sealed.key_version` and `ConfigKey::version` exist and a mismatched version is refused with a named
 error rather than an opaque authentication failure. There is no second key slot, so the gateway
 holds exactly one version at a time and a rotation would be a flag day. Re-sealing on a schedule
 needs the control plane to hold both.
+
+C2 added the two things a procedure would be built from and stopped there. `org_providers` carries
+`credential_key_version` as a **column**, with a partial index, so "every provider still sealed under
+version N" is one query rather than a reach into the per-kind shape of a jsonb blob — a reach that
+has to know the union, and from which a new kind would silently drop out. And the pre-publish sweep
+refuses material that will not open rather than publishing it. Neither re-seals anything: there is
+no second key slot, no command that takes a from-version, and no way to give the control plane a key
+it reads with but does not write with. Material cannot be recovered from a blob the current key will
+not open, so a rotation without a second slot still means re-entering every credential by hand.
 
 ### `CONFIG_KEY_ENV` is read as version 1, always
 `ConfigKey::from_env` hardcodes version 1. Correct until a rotation exists; wrong the moment one
@@ -133,18 +156,41 @@ invited account — replacing whoever was signed in on that browser. That is the
 common case, where the recipient opens their own link, and a surprising one for an admin who opens a
 link to check that it works. Nothing warns about it.
 
-### The validator cannot tell whether a credential will open
-`/internal/config/validate` substitutes a placeholder for every sealed blob
-(`config::structural_opener`), which is what makes it a pure function of the document and lets it
-run without a master key or an organization id. Every *structural* guard still fires —
-`WrongCredentialKind` reads the variant, not the material — but a credential sealed under the wrong
-key produces a snapshot the validator accepts and the gateway then refuses, moving the organization
-to `Broken` thirty seconds later.
+### ~~The validator cannot tell whether a credential will open~~
+*Closed in C2, by a different mechanism than this entry proposed.* The proposal was to seal and
+immediately re-open, refusing a credential that does not round-trip. That check exists
+(`sealChecked`) and it does **not** close this gap: a control plane and a gateway holding different
+keys would each round-trip under their own. What closes it is a **pre-publish sweep** —
+`/api/config/publish` opens every sealed leg under the organization's id before it writes a version,
+and refuses with `CredentialWillNotOpen` naming the provider. The control plane holds both the key
+and the org id, so it is the side that can answer, and the stateless endpoint stays stateless.
 
-The control plane can close this on its own side, because it holds both the key and the org id: seal,
-then immediately open what was just sealed, and refuse to save a credential that does not round-trip.
-That is C2's, and it is the right place for it — the alternative is sending the org id to the
-validator and making a stateless endpoint stateful for a check the other side can do better. *(C2)*
+Part of the gap was already closed by C1 and nobody had noticed. The validator's bearer is derived
+from `TUNELOOP_CONFIG_KEY`, so two processes holding different keys fail at the *vocabulary* call
+with a sentence naming exactly that, before anything is sealed against the wrong key — verified
+against a running gateway, which answers 401 to a token derived from another key. The sweep
+therefore covers only the residual case, which is also the realistic one: the key was replaced in
+both processes and the rows still hold material sealed under the old one.
+
+What remains is narrower and belongs to the rotation entry above: the sweep *finds* material that
+will not open, and nothing re-seals it.
+
+### Rollback is not checked, and a re-sealed credential makes old versions unopenable
+`/api/config/rollback` moves the pointer and deliberately does not re-validate — the snapshot was
+validated when it was published and is immutable, and refusing here would leave an organization with
+no reachable good version at all. C2's pre-publish sweep runs at **publish**, for the same reason.
+
+That leaves a case the sweep cannot see. A published snapshot carries the sealed material as it was
+at publish time, so re-entering a credential makes every *earlier* version carry the previous blob —
+which still opens, since the key has not changed. Rotating the **master key** is the one that bites:
+every historical snapshot then carries material the gateway cannot open, and rolling back to one
+moves the organization to `Broken` rather than to a working configuration, which is the opposite of
+what a rollback is reached for. Nothing warns, and `credential_key_version` is a column on the
+editing rows rather than on the version, so nothing can currently even tell which versions are
+affected.
+
+The cheap partial fix is to record the key version on `org_config_versions` and mark a rollback
+target that predates a rotation. The real fix is the second key slot the rotation entry asks for.
 
 ### Publishing needs the gateway to be reachable
 The gateway is the authority on whether a configuration is acceptable, so a control plane that

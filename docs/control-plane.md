@@ -493,7 +493,100 @@ providers, models (capability polarity made explicit), tiers, rules.
 matches what the Rust validator accepts; then assert each of the ~15 invariants is rejected with the
 right structured error.
 
-### C2 — Credential sealing
+### C2 — Credential sealing — **done**
+
+Nine things landed differently from the sketch below.
+
+- **The vector moved into the control plane, and `sealed-vectors.mjs` is deleted.** R1 pulled the
+  test vector forward and shipped it as a standalone Node script beside the checked-in JSON, which
+  was right when there was no TypeScript sealer to generate it from. Once there is one, that script
+  pins a spelling nothing in production uses -- the same hazard as `snapshot_opener`'s three copies
+  before R6. `pnpm emit-vectors` now writes the file from `packages/config/src/sealed.ts`, the
+  module a provider form reaches, and `sealed.test.ts` fails when the checked-in copy drifts, on
+  `compiled-snapshots.json`'s precedent. The move was made safe by checking it: regenerating
+  reproduced **every existing blob and token byte for byte**, so the deletion lost nothing.
+- **The vector gained whole credential envelopes, and that is the half that was missing.** The blob
+  cases hand `nonce`, `ciphertext` and `key_version` to a `Sealed` the Rust test constructs, so they
+  pin three field names and say nothing about the envelope around them -- the `kind` tag,
+  `access_key`, `session_token`. A sealer emitting `accessKey` would have passed every case in the
+  file and produced a snapshot the gateway refuses on the first request. That is the C1 rename, one
+  layer down. `the_typescript_credentials_deserialize_and_open` parses each envelope as
+  `SealedCredential` -- which denies unknown fields -- and opens every leg; confirmed red against
+  exactly that rename.
+- **The round-trip check is real and does not do what `TBD.md` hoped, so the gap closed a different
+  way.** The ledger asked C2 to seal, immediately open, and refuse a credential that does not come
+  back, to close *the validator cannot tell whether a credential will open*. It cannot close it:
+  both deployments round-trip under their own key. What the check does catch is this module
+  disagreeing with itself, which is worth the four lines and is not the stated gap. The gap is
+  closed by a **pre-publish sweep** -- the control plane holds both the master key and the
+  organization id, so `publish` opens every sealed leg before it writes a version, and refuses with
+  `CredentialWillNotOpen` naming the provider. That is the check the validator is *structurally*
+  unable to do, because whether a blob decrypts is a property of a key and `structural_opener`
+  substitutes a placeholder by design.
+- **And a third of that gap turned out to be closed already, by C1, unnoticed.** The validator's
+  bearer is derived from `TUNELOOP_CONFIG_KEY`, so two processes holding *different* keys fail at
+  the vocabulary call with a sentence saying exactly that -- before anything is sealed against the
+  wrong one. Confirmed against a running gateway: a token derived from another key is a 401 from
+  `/internal/config/vocabulary`, which the control plane already renders as a 503 naming the
+  variable. So the sweep covers only the residual case, which is the one that actually happens: a
+  key replaced in both processes while the rows still hold material sealed under the old one.
+- **Redaction is two functions and not one recursive scrub.** The rows and the compiled preview are
+  redacted separately, and the preview keeps its shape -- `{kind: "aws", access_key: "<sealed>", …}`
+  -- because dropping the whole `credential` key would make the preview disagree with the snapshot
+  about how many legs a provider has. A scrubber that walked the document for anything hex-shaped
+  would eat a model id eventually. `publicProvider` is the rows' half: `credentialSet`,
+  `credentialKind` and `credentialKeyVersion`, and no `credential` field at any depth.
+- **The document the validator judges is the real one, never the preview.** The dry run answers with
+  a redacted `compiled` and sends the unredacted one. Collapsing those would make "what was
+  validated" and "what gets published" two documents, which is the failure this whole design is
+  arranged around -- and it would be invisible, because both would be accepted.
+- **`credential_key_version` is a column because of the query a rotation needs.** Reading it out of
+  the blob is `credential->'key'->>'key_version'` for an API key and
+  `credential->'access_key'->>'key_version'` for an AWS triple -- a query that has to know the union,
+  and from which a new kind silently drops out. A check constraint keeps the column and the blob
+  paired, so a half-cleared row cannot read as sealed to a sweep and unset to everything else.
+- **A transport change is refused while the wrong kind is held.** Turning an HTTP provider into a
+  Bedrock one makes its stored `api_key` a `WrongCredentialKind` at publish, a week later, in
+  somebody else's session. Refused with a 409 carrying the phrase `resolve_credential` itself uses,
+  on the precedent of the tier-delete refusal. **The credential is never cleared automatically** --
+  discarding material somebody pasted is not a repair, and there is a button for it.
+- **Material is trimmed, and clearing warns.** A key arrives by paste, and a newline inside an
+  `Authorization` header is either refused by the HTTP client as an invalid header value or sent and
+  rejected upstream; neither failure names whitespace. And clearing a credential on a provider *not*
+  marked `optional` warns, because since R5 that is the standing hazard `TBD.md` carries: an absent
+  credential means "this upstream needs none" or "this account is switched off", `optional:` is the
+  only tell, and the first is served unauthenticated. The validator cannot catch it -- both
+  documents are valid -- so the moment somebody creates it is the only place to say so.
+
+`deriveValidatorToken` now runs through `MasterKey` rather than its own `createHmac`, which is one
+spelling of the key rather than two and makes a malformed `TUNELOOP_CONFIG_KEY` fail at boot instead
+of deriving a token from whatever `Buffer.from(.., 'hex')` made of it.
+
+*Coverage:* 145 TypeScript tests across eleven files and 845 Rust tests, plus all nine
+`scripts/*-check.py` against release binaries and a real Postgres. Four sabotages were confirmed red
+before being relied on: the draft serving raw rows, the preview left unredacted, the publish sweep
+removed, and `sealCredential` sealing under a constant instead of the organization id — the last
+failing thirteen tests across both suites, which is what a tenancy boundary should do when it moves.
+The three properties this milestone was asked to verify each have a test named for them.
+
+And the whole chain was driven through **two real processes** against one Postgres, which neither
+suite can reach: a credential typed into the HTTP API, sealed under the organization id, published
+as a snapshot the real gateway validated, reconciled, opened by the Rust opener, and arriving at a
+mock upstream as the exact `x-api-key` string that was typed. The TypeScript tests prove the sealer
+round-trips and the Rust tests prove the opener reads a checked-in vector; only running both says
+the two meet.
+
+The provider screen was driven in a browser against the built bundle for the same reason C0 found
+its packaging bug that way: an API key and an AWS triple sealed through the form, the badge and the
+panel reading back `credential set · aws` and `sealed under key v1`, the clear warning rendering on
+an unmarked provider, and the stored row carrying three keys rather than four — the session token
+*absent* rather than sealed empty, which is the shape `skip_serializing_if` requires on the other
+side.
+
+---
+
+*The sketch this milestone was taken from:*
+
 AES-256-GCM per the crypto contract. **Emit the test vector the Rust tree will check in.**
 `credential_key_version` for rotation.
 **Verify:** assert no API response contains plaintext or ciphertext; assert a wrong-kind credential

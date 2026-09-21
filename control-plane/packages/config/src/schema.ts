@@ -155,3 +155,94 @@ export type ProviderInput = z.infer<ReturnType<typeof providerSchema>>
 export type RuleInput = z.infer<ReturnType<typeof ruleSchema>>
 export type TierInput = z.infer<typeof tierSchema>
 export type RoutingInput = z.infer<typeof routingSchema>
+
+/**
+ * Credential material, on its way to being sealed.
+ *
+ * **The material is trimmed, and that is a decision rather than a habit.** A
+ * key arrives by paste, and a paste carries a trailing newline often enough
+ * that it is the ordinary case; a newline inside an `Authorization` header is
+ * either refused by the HTTP client as an invalid header value or sent and
+ * rejected upstream, and neither failure names whitespace. Rust trims
+ * `$TUNELOOP_CONFIG_KEY` for the same reason. Nothing else about the material
+ * is touched -- it is not upper-cased, prefixed, or checked against a pattern,
+ * because a provider that changes its key format would then be unconfigurable.
+ *
+ * An empty string is refused rather than accepted as "switched off". The
+ * gateway does read blank material as absent, but the surface has a clear
+ * action for that -- clearing the credential -- and two spellings of the same
+ * intent is how one of them ends up meaning something else.
+ *
+ * `transport` is passed in because it is a property of the provider row rather
+ * than of the body, and it decides which kinds are acceptable. That check is
+ * here for the same reason `providerSchema` checks that an HTTP provider has a
+ * base URL: it attaches the message to the field somebody filled in. The
+ * authority is still the validator, which refuses the same combination as
+ * `WrongCredentialKind` at publish -- see `docs/control-plane.md`.
+ */
+const material = z.string().trim().min(1, 'a credential cannot be empty; clear it instead').max(8_192)
+
+/**
+ * Which kinds each transport can use, and the phrase Rust's
+ * `WrongCredentialKind` uses for the same statement.
+ *
+ * One table, read by the schema below and by the route that refuses a transport
+ * change while the wrong kind is stored. The `expected` strings are copied from
+ * `resolve_credential` in `crates/core/src/config.rs` on purpose: a person who
+ * sees this refused at the form and again at publish should read the same
+ * sentence, not two descriptions of one rule.
+ */
+const KINDS_BY_TRANSPORT: Record<string, { kinds: string[]; expected: string }> = {
+  http: { kinds: ['api_key'], expected: 'an API key' },
+  bedrock: {
+    kinds: ['bedrock_bearer', 'aws'],
+    expected: 'a Bedrock bearer token, or an AWS access key',
+  },
+}
+
+/** Whether a stored credential kind is one this transport can use. */
+export function kindFitsTransport(kind: string, transport: string): boolean {
+  const allowed = KINDS_BY_TRANSPORT[transport]
+  return allowed ? allowed.kinds.includes(kind) : false
+}
+
+/** What this transport expects instead, for the refusal's own words. */
+export function expectedKindFor(transport: string): string {
+  return KINDS_BY_TRANSPORT[transport]?.expected ?? 'no credential'
+}
+
+export function credentialSchema(vocabulary: Vocabulary, transport: string) {
+  const known = new Set(vocabulary.credential_kind)
+  const allowed = KINDS_BY_TRANSPORT[transport]
+  return z
+    .discriminatedUnion('kind', [
+      z.object({ kind: z.literal('api_key'), key: material }),
+      z.object({ kind: z.literal('bedrock_bearer'), token: material }),
+      z.object({
+        kind: z.literal('aws'),
+        accessKey: material,
+        secretKey: material,
+        // Absent and empty are the same thing here, and both mean "sign
+        // without one". Only a temporary credential has a session token.
+        sessionToken: z.string().trim().max(8_192).nullable().default(null),
+      }),
+    ])
+    // The vocabulary is the gateway's list of kinds; the union above is this
+    // file's. They agree today, and a kind the gateway has dropped must not
+    // stay reachable here just because a `z.literal` still names it.
+    .refine((c) => known.has(c.kind), {
+      message: 'not a credential kind this gateway knows',
+      path: ['kind'],
+    })
+    .refine((c) => !allowed || allowed.kinds.includes(c.kind), {
+      message: allowed
+        ? `a ${transport} provider expects ${allowed.expected}`
+        : 'this transport takes no credential',
+      path: ['kind'],
+    })
+    .transform((c) =>
+      c.kind === 'aws' ? { ...c, sessionToken: c.sessionToken || null } : c,
+    )
+}
+
+export type CredentialBody = z.infer<ReturnType<typeof credentialSchema>>

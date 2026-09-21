@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify'
 import fastifyCookie from '@fastify/cookie'
 import fastifyStatic from '@fastify/static'
-import type { Validator } from '@tuneloop/cp-config'
+import type { MasterKey, Validator } from '@tuneloop/cp-config'
 import type { PgHandle } from '@tuneloop/cp-store'
 import { registerGuards } from './auth-hook'
 import { registerAuthRoutes } from './routes/auth'
@@ -31,6 +31,12 @@ export interface AppDeps {
    * readable and refuses every write with a 503 -- see `routes/config.ts`.
    */
   validator?: Validator | null
+  /**
+   * The master key credentials are sealed under. Null leaves the configuration
+   * surface working and refuses the routes that touch credential material with
+   * a 503 -- see `routes/config.ts`.
+   */
+  configKey?: MasterKey | null
   logLevel?: string
 }
 
@@ -67,7 +73,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerInviteRoutes(app, { db: deps.db, cookieSecure })
   registerMemberRoutes(app, { db: deps.db, publicOrigin })
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
-  registerConfigRoutes(app, { db: deps.db, validator: deps.validator ?? null })
+  registerConfigRoutes(app, {
+    db: deps.db,
+    validator: deps.validator ?? null,
+    configKey: deps.configKey ?? null,
+  })
 
   app.get('/api/health', async () => ({ ok: true }))
 
