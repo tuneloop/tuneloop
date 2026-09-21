@@ -73,6 +73,16 @@ pub struct Resolved {
     /// adapter stands between them. `None` is the passthrough case, where the
     /// bytes the client sent are the bytes the upstream receives.
     pub translate: Option<Translation>,
+    /// What this model declines, carried alongside the route rather than looked
+    /// up again downstream.
+    ///
+    /// Routing reads the same facts through [`Registry::capabilities`] to
+    /// *choose* a model; this copy is for the steps after the choice, which
+    /// have the resolution and not the registry. Both read the one map, so
+    /// there is no second source to drift from — see
+    /// [`Capabilities::declines_long_context`], the first caller on this side
+    /// of the decision.
+    pub capabilities: Capabilities,
 }
 
 struct Pattern {
@@ -305,7 +315,7 @@ impl Registry {
             });
         };
 
-        Ok(self.build_with(index, upstream_model, translate))
+        Ok(self.build_with(index, model, upstream_model, translate))
     }
 
     /// Which provider serves this name, and under what name upstream.
@@ -340,11 +350,17 @@ impl Registry {
     fn build_with(
         &self,
         index: usize,
+        // The **gateway** id, already stripped of `[1m]`. Capabilities are keyed
+        // by it and not by `upstream_model`: the same upstream model reached
+        // through two providers is two entries here, which is the whole point of
+        // annotating `bedrock-claude-haiku-4-5` separately from `claude-haiku-4-5`.
+        model: &str,
         upstream_model: String,
         translate: Option<Translation>,
     ) -> Resolved {
         let provider = &self.providers[index];
         Resolved {
+            capabilities: self.capabilities(model),
             provider_id: provider.id.clone(),
             wire: provider.wire,
             transport: provider.transport,
@@ -436,6 +452,67 @@ providers:
       - id: glm-5.2
         upstream_id: glm-5.2-turbo
 "#;
+
+    /// One provider, annotated the way the shipped config annotates it: the
+    /// small-window model declares its window, the 1M ones stay silent.
+    const ONE_LADDER: &str = r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models:
+      - claude-sonnet-5
+      - id: claude-haiku-4-5
+        max_input_tokens: 200000
+      # Advertised as 1M and silent about its window, which is how every model
+      # in the shipped ladder but Haiku is annotated.
+      - id: claude-opus-5
+        context_1m: true
+"#;
+
+    /// The link the header path depends on. `upstream_headers` reads
+    /// `Resolved::capabilities`, so if this were keyed on the upstream id — or
+    /// on the unstripped request — the removal would compile, pass its own unit
+    /// tests, and never fire in production.
+    #[test]
+    fn a_resolution_carries_the_models_own_capabilities() {
+        let r = registry(ONE_LADDER);
+
+        let haiku = r
+            .resolve("claude-haiku-4-5", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(haiku.capabilities.max_input_tokens, Some(200_000));
+        assert!(haiku.capabilities.declines_long_context());
+
+        // Absent is unbounded, so the 1M models keep the beta.
+        let sonnet = r
+            .resolve("claude-sonnet-5", Wire::AnthropicMessages)
+            .unwrap();
+        assert!(!sonnet.capabilities.declines_long_context());
+    }
+
+    /// The suffix is stripped before the capability lookup, not after. A client
+    /// that sends `[1m]` anyway must get the same answer as the bare id — which
+    /// for a 200K model means the beta still comes off, suffix or no suffix.
+    #[test]
+    fn the_1m_suffix_does_not_hide_a_models_window() {
+        let r = registry(ONE_LADDER);
+        let suffixed = r
+            .resolve("claude-haiku-4-5[1m]", Wire::AnthropicMessages)
+            .unwrap();
+        assert!(suffixed.capabilities.declines_long_context());
+    }
+
+    /// `context_1m` is advertising and `max_input_tokens` is the routing fact.
+    /// A model can carry the first without the second, and only the second is
+    /// read here — which is the whole reason this change needed no new field.
+    #[test]
+    fn context_1m_says_nothing_about_the_window() {
+        let r = registry(ONE_LADDER);
+        let got = r.resolve("claude-opus-5", Wire::AnthropicMessages).unwrap();
+        assert_eq!(got.capabilities.max_input_tokens, None);
+        assert!(!got.capabilities.declines_long_context());
+    }
 
     #[test]
     fn exact_match_wins_and_can_rename() {

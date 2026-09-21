@@ -11,6 +11,7 @@
 //! a client must not be able to override those by sending its own.
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
+use tuneloop_core::capability::{Capabilities, LONG_CONTEXT_BETA};
 use tuneloop_core::config::{Credential, Wire};
 
 /// Headers scoped to a single connection (RFC 9110 §7.6.1).
@@ -75,7 +76,19 @@ fn is_never_forward(name: &str) -> bool {
 /// Note that headers named in the client's own `Connection:` value are dropped
 /// too — that field lists further headers scoped to that connection, and
 /// forwarding one is a request-smuggling foothold.
-pub fn upstream_headers(inbound: &HeaderMap, plan: CredentialPlan<'_>, wire: Wire) -> HeaderMap {
+///
+/// `capabilities` belongs to the model this request is actually going to, which
+/// on a routed request is the one the router picked and not the one the client
+/// named. It is read for exactly one thing today — see
+/// [`drop_long_context_beta`] — and the removal happens here rather than at the
+/// capture site on purpose: the record must keep saying what the *client* sent,
+/// or the evidence that a beta was ever asked for disappears along with it.
+pub fn upstream_headers(
+    inbound: &HeaderMap,
+    plan: CredentialPlan<'_>,
+    wire: Wire,
+    capabilities: &Capabilities,
+) -> HeaderMap {
     let connection_scoped = connection_scoped_names(inbound);
     let forwarding = matches!(plan, CredentialPlan::ForwardClient);
 
@@ -93,10 +106,78 @@ pub fn upstream_headers(inbound: &HeaderMap, plan: CredentialPlan<'_>, wire: Wir
         out.append(name.clone(), value.clone());
     }
 
+    // Gated on the wire because `anthropic-beta` only means anything on it, and
+    // on the wire rather than the transport because Bedrock speaks it too. On
+    // that path the header is already inert -- `bedrock::betas_for` rebuilds the
+    // list into the body from a strict allowlist that does not carry this beta,
+    // and Bedrock reads the body -- so this is belt and braces there and the
+    // actual fix on the direct Anthropic path, which forwards the header as sent.
+    if wire == Wire::AnthropicMessages && capabilities.declines_long_context() {
+        drop_long_context_beta(&mut out);
+    }
+
     if let CredentialPlan::Provider(credential) = plan {
         apply_credential(&mut out, credential, wire);
     }
     out
+}
+
+/// Remove [`LONG_CONTEXT_BETA`] from `anthropic-beta`, leaving every other beta.
+///
+/// Anthropic refuses the whole request when a model is handed a beta it has no
+/// variant for — "The long context beta is not yet available for this
+/// subscription", which names the subscription and means the model: the same
+/// 400 arrives on a plain API key, and never on Sonnet or Opus through either.
+/// Claude Code attaches it for the life of a `[1m]` session, so a router free to
+/// send a small turn to Haiku will do exactly that and be refused.
+///
+/// Surgical rather than dropping the header: a session carrying this one also
+/// carries `fine-grained-tool-streaming`, `context-management` and others that
+/// the model does support, and taking the list down with it would trade one 400
+/// for a quieter set of broken features.
+///
+/// Absent is the common case and costs one scan with no allocation — the map is
+/// only rebuilt once the beta is actually found.
+fn drop_long_context_beta(out: &mut HeaderMap) {
+    let name = HeaderName::from_static("anthropic-beta");
+    let carries = |value: &HeaderValue| {
+        value
+            .to_str()
+            .is_ok_and(|text| text.split(',').any(|beta| beta.trim() == LONG_CONTEXT_BETA))
+    };
+    if !out.get_all(&name).iter().any(carries) {
+        return;
+    }
+
+    let kept: Vec<HeaderValue> = out
+        .get_all(&name)
+        .iter()
+        .filter_map(|value| match value.to_str() {
+            // Not UTF-8, so it cannot be the beta being removed and is not ours
+            // to rewrite. Forwarded exactly as it arrived.
+            Err(_) => Some(value.clone()),
+            Ok(text) => {
+                let remaining = text
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|beta| !beta.is_empty() && *beta != LONG_CONTEXT_BETA)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                // A header that held nothing else is dropped rather than sent
+                // empty: `anthropic-beta: ` is not the same request as one with
+                // no betas, and one upstream reading it as a malformed list is
+                // a worse failure than the one being fixed.
+                (!remaining.is_empty())
+                    .then(|| HeaderValue::from_str(&remaining).ok())
+                    .flatten()
+            }
+        })
+        .collect();
+
+    out.remove(&name);
+    for value in kept {
+        out.append(&name, value);
+    }
 }
 
 /// The header names listed inside a `Connection:` header value.
@@ -187,6 +268,30 @@ mod tests {
         out
     }
 
+    /// A model that declares nothing, which is every model but one. Absent is
+    /// permissive, so this is also what the default path does.
+    fn unrestricted() -> Capabilities {
+        Capabilities::default()
+    }
+
+    /// Haiku 4.5, as the shipped config annotates it: a 200K window and no 1M
+    /// variant to be moved to.
+    fn haiku() -> Capabilities {
+        Capabilities {
+            max_input_tokens: Some(200_000),
+            ..Capabilities::default()
+        }
+    }
+
+    fn betas(map: &HeaderMap) -> Vec<String> {
+        map.get_all("anthropic-beta")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .map(|beta| beta.trim().to_string())
+            .collect()
+    }
+
     #[test]
     fn forwards_the_headers_that_carry_signal() {
         let inbound = headers(&[
@@ -201,6 +306,7 @@ mod tests {
             &inbound,
             CredentialPlan::Provider(&Credential::None),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
 
         for name in [
@@ -228,6 +334,7 @@ mod tests {
             &inbound,
             CredentialPlan::Provider(&Credential::None),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert_eq!(names(&out), vec!["content-type"]);
     }
@@ -245,6 +352,7 @@ mod tests {
             &inbound,
             CredentialPlan::Provider(&Credential::None),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert_eq!(names(&out), vec!["content-type"]);
     }
@@ -260,6 +368,7 @@ mod tests {
             &inbound,
             CredentialPlan::Provider(&Credential::None),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert_eq!(names(&out), vec!["content-type"]);
     }
@@ -271,6 +380,7 @@ mod tests {
             &inbound,
             CredentialPlan::Provider(&Credential::None),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert!(out.is_empty(), "{:?}", names(&out));
     }
@@ -288,6 +398,7 @@ mod tests {
             &inbound,
             CredentialPlan::ForwardClient,
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
 
         assert_eq!(
@@ -318,6 +429,7 @@ mod tests {
             &inbound,
             CredentialPlan::ForwardClient,
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert_eq!(out.get("authorization").unwrap(), "Bearer users-own");
         assert!(out.get("x-api-key").is_none());
@@ -333,6 +445,7 @@ mod tests {
             &inbound,
             CredentialPlan::Provider(&Credential::ApiKey("sk-ant-real".into())),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         let sent = out.get("x-api-key").unwrap().to_str().unwrap();
         assert_eq!(sent, "sk-ant-real");
@@ -350,6 +463,7 @@ mod tests {
             &HeaderMap::new(),
             CredentialPlan::Provider(&credential),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert_eq!(anthropic.get("x-api-key").unwrap(), "k");
         assert!(anthropic.get("authorization").is_none());
@@ -358,6 +472,7 @@ mod tests {
             &HeaderMap::new(),
             CredentialPlan::Provider(&credential),
             Wire::OpenaiResponses,
+            &unrestricted(),
         );
         assert_eq!(openai.get("authorization").unwrap(), "Bearer k");
         assert!(openai.get("x-api-key").is_none());
@@ -375,6 +490,7 @@ mod tests {
             &HeaderMap::new(),
             CredentialPlan::Provider(&credential),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert!(out.is_empty(), "{:?}", names(&out));
     }
@@ -391,6 +507,7 @@ mod tests {
             &inbound,
             CredentialPlan::Provider(&Credential::None),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert_eq!(names(&out), vec!["content-type"]);
     }
@@ -401,6 +518,7 @@ mod tests {
             &HeaderMap::new(),
             CredentialPlan::Provider(&Credential::ApiKey("sk-ant-real".into())),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert!(out.get("x-api-key").unwrap().is_sensitive());
     }
@@ -416,6 +534,7 @@ mod tests {
             &inbound,
             CredentialPlan::Provider(&Credential::None),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert!(out.is_empty(), "{:?}", names(&out));
     }
@@ -430,7 +549,120 @@ mod tests {
             &inbound,
             CredentialPlan::Provider(&Credential::None),
             Wire::AnthropicMessages,
+            &unrestricted(),
         );
         assert_eq!(out.get_all("anthropic-beta").iter().count(), 2);
+    }
+
+    /// The exact list Claude Code sent on request `179001823424156ef0053`, a
+    /// `tuneloop-auto[1m]` session's first real turn. It routed to t1 and came
+    /// back 400 "The long context beta is not yet available for this
+    /// subscription"; the turn itself was trivial and well inside 200K, so the
+    /// beta was the only thing wrong with it.
+    const AS_CLAUDE_CODE_SENT_IT: &str = "claude-code-20250219,oauth-2025-04-20,\
+        context-1m-2025-08-07,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,\
+        thinking-token-count-2026-05-13,context-management-2025-06-27,\
+        prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,\
+        mid-conversation-tool-changes-2026-07-01,advisor-tool-2026-03-01,\
+        effort-2025-11-24,structured-outputs-2025-12-15";
+
+    #[test]
+    fn the_1m_beta_comes_off_a_model_whose_window_is_smaller() {
+        let inbound = headers(&[("anthropic-beta", AS_CLAUDE_CODE_SENT_IT)]);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::ForwardClient,
+            Wire::AnthropicMessages,
+            &haiku(),
+        );
+        assert!(
+            !betas(&out).contains(&LONG_CONTEXT_BETA.to_string()),
+            "still carrying the beta that 400s: {:?}",
+            betas(&out)
+        );
+    }
+
+    #[test]
+    fn every_other_beta_survives_the_removal() {
+        let inbound = headers(&[("anthropic-beta", AS_CLAUDE_CODE_SENT_IT)]);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::ForwardClient,
+            Wire::AnthropicMessages,
+            &haiku(),
+        );
+        let kept = betas(&out);
+        // One removed, twelve untouched -- the removal is surgical, not a drop
+        // of the whole list.
+        assert_eq!(kept.len(), 12, "{kept:?}");
+        for beta in [
+            "claude-code-20250219",
+            "oauth-2025-04-20",
+            "effort-2025-11-24",
+        ] {
+            assert!(kept.contains(&beta.to_string()), "lost {beta}: {kept:?}");
+        }
+    }
+
+    /// The polarity rule, on the path that matters most. Sonnet, Opus and Fable
+    /// declare no window, and a request that reaches one of them must arrive
+    /// with the beta intact or `[1m]` stops meaning anything at all.
+    #[test]
+    fn a_model_that_declares_no_window_keeps_the_beta() {
+        let inbound = headers(&[("anthropic-beta", AS_CLAUDE_CODE_SENT_IT)]);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::ForwardClient,
+            Wire::AnthropicMessages,
+            &unrestricted(),
+        );
+        assert!(betas(&out).contains(&LONG_CONTEXT_BETA.to_string()));
+    }
+
+    #[test]
+    fn the_header_goes_entirely_when_it_held_nothing_else() {
+        let inbound = headers(&[("anthropic-beta", LONG_CONTEXT_BETA)]);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::ForwardClient,
+            Wire::AnthropicMessages,
+            &haiku(),
+        );
+        assert!(
+            !out.contains_key("anthropic-beta"),
+            "left an empty header behind: {:?}",
+            out.get("anthropic-beta")
+        );
+    }
+
+    /// A client may split the list across several headers, and the one carrying
+    /// the beta is not necessarily the first.
+    #[test]
+    fn the_beta_is_found_whichever_header_carries_it() {
+        let inbound = headers(&[
+            ("anthropic-beta", "oauth-2025-04-20"),
+            ("anthropic-beta", "context-1m-2025-08-07, effort-2025-11-24"),
+        ]);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::ForwardClient,
+            Wire::AnthropicMessages,
+            &haiku(),
+        );
+        assert_eq!(betas(&out), vec!["oauth-2025-04-20", "effort-2025-11-24"]);
+    }
+
+    /// Nothing to do on a wire that has no such header. Gated rather than
+    /// merely inert so the intent survives someone adding an OpenAI-side beta.
+    #[test]
+    fn a_non_anthropic_wire_is_left_alone() {
+        let inbound = headers(&[("anthropic-beta", AS_CLAUDE_CODE_SENT_IT)]);
+        let out = upstream_headers(
+            &inbound,
+            CredentialPlan::Provider(&Credential::None),
+            Wire::OpenaiResponses,
+            &haiku(),
+        );
+        assert!(betas(&out).contains(&LONG_CONTEXT_BETA.to_string()));
     }
 }

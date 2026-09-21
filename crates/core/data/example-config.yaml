@@ -239,6 +239,14 @@ providers:
         # so Sonnet, Opus and Fable stay silent and unbounded. A session past
         # this routed to t1 is a guaranteed upstream 400, and the router now
         # escalates out of the tier instead -- see `docs/context-windows.md`.
+        #
+        # This number does a second job, and it is the reason not to write a
+        # separate `context_1m: false` next to it. A window under 1M also means
+        # the model cannot honour `anthropic-beta: context-1m-2025-08-07`, which
+        # Claude Code attaches to *every* request in a `[1m]` session whatever
+        # the turn weighs -- so the gateway removes that one beta on the way to
+        # this model and leaves the rest of the list alone. Two fields could
+        # disagree; one cannot. See `Capabilities::declines_long_context`.
         max_input_tokens: 200000
         # The *other* slot of `output_config`, and the opposite answer. The one
         # captured body that sent `format` without `effort` was served -- those

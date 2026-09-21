@@ -310,6 +310,7 @@ mod tests {
 
     fn bedrock() -> Resolved {
         Resolved {
+            capabilities: tuneloop_core::capability::Capabilities::default(),
             provider_id: "bedrock".to_string(),
             wire: Wire::AnthropicMessages,
             transport: Transport::Bedrock,

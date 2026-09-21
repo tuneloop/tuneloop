@@ -697,7 +697,12 @@ async fn bedrock_count_tokens(
         in_flight.credential_mode = "client";
     }
 
-    let mut headers = upstream_headers(&inbound_headers, plan, resolved.wire);
+    let mut headers = upstream_headers(
+        &inbound_headers,
+        plan,
+        resolved.wire,
+        &resolved.capabilities,
+    );
     if let Some(response) = sign_bedrock(&mut headers, &resolved, &uri, &path, &body) {
         return response;
     }
@@ -2271,7 +2276,8 @@ fn outbound_for(
     in_flight.event_stream = bedrock && wants_stream;
     in_flight.upstream_url = uri.to_string();
 
-    let mut headers = upstream_headers(inbound.headers, plan, resolved.wire);
+    let mut headers =
+        upstream_headers(inbound.headers, plan, resolved.wire, &resolved.capabilities);
     if bedrock {
         if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, &path_and_query, &body) {
             return Err(Refusal::new(response, "bedrock_signing"));
@@ -3128,6 +3134,7 @@ mod tests {
 
     fn provider(allow_client_credential: bool, credential: Credential) -> Resolved {
         Resolved {
+            capabilities: Capabilities::default(),
             provider_id: "anthropic".to_string(),
             wire: Wire::AnthropicMessages,
             transport: Transport::Http,
@@ -3796,6 +3803,7 @@ providers:
             }
         });
         let resolved = Resolved {
+            capabilities: Capabilities::default(),
             provider_id: "bedrock".to_string(),
             wire: Wire::AnthropicMessages,
             transport: Transport::Bedrock,
