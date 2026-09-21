@@ -592,8 +592,115 @@ AES-256-GCM per the crypto contract. **Emit the test vector the Rust tree will c
 **Verify:** assert no API response contains plaintext or ciphertext; assert a wrong-kind credential
 is refused at publish; assert a credential sealed for org A fails to open under org B's AAD.
 
-### C3 — Usage views
+### C3 — Usage views — **done**
+
+Eight things landed differently from the sketch below, or were decided by it and are worth keeping.
+
+- **The screen refuses to show a total spend, and that is its organising idea.** `cost_basis` says
+  whether a figure is metered credit or a subscription turn, and `005_cost_basis.sql` says plainly
+  that a number adding them "is neither spend nor usage". So `billedUsd` and `notionalUsd` are
+  separate in every cut, there is deliberately no `totalUsd` field for anybody to reach for, and a
+  test asserts its absence. A single big number would have been the most useful-looking thing on the
+  page and the only one that was wrong.
+- **An unpriced row is counted, not summed as zero.** `sum()` skips nulls, so a bare sum of
+  `cost_usd` *is* the trap `003_cost.sql` quotes LiteLLM's own table comment about: a missing price
+  entry makes spend "silently read as free". Every aggregate therefore carries the count of rows it
+  could not price, and `unpricedReasons` names the reason and up to twenty models — which turns "23
+  requests could not be priced" into a change somebody can make to `models.json`.
+- **The classifier's spend is reported and folded into neither figure.** `007_classifier.sql` notes
+  that a routing decision's model call "does not appear as a request row anywhere", so
+  `classifier_cost_usd` is the only record of it and a usage view without it under-reports. It gets
+  its own tile rather than joining a total, because there is no `classifier_cost_basis` column and
+  so nothing says which kind of money it is.
+- **`022_requests_org_usage.sql` is a gateway migration, not a control-plane one.** 020 added
+  `requests.org_id` and stopped, correctly — an index on a column nobody queries is write cost for
+  no read. C3 is the reader, so the index lands now, under the ownership-by-reader rule R2 settled:
+  `requests` is the gateway's table and the gateway's ledger migrates it. Partial on
+  `org_id is not null`, which makes 020's "null is not a tenant" structural rather than something
+  every query has to remember.
+- **"A member reads own usage" could not be implemented as written, and the reason is in the data.**
+  A captured request carries no person — it carries a `key_prefix`, and a gateway key belongs to the
+  organization rather than to whoever minted it: it is pasted into a shared config, used by CI, and
+  rotated by whoever is on call. Scoping a member to keys they created would show an empty screen in
+  the ordinary case where an admin minted every key, which reads as broken rather than as
+  restricted. Every role reads the organization's usage; a member still cannot see a credential,
+  mint a key or change a configuration.
+- **The rows are on the same screen as the figures, and that is the argument for having no rollup.**
+  "Fact tables only" buys exactly one thing over a pre-aggregate — that a figure which looks wrong
+  can be checked against what it was computed from — and that only holds if the facts are reachable.
+  Keyset paginated on `(received_at, id)` rather than `OFFSET`, because an append-only table is
+  being appended to while somebody reads page four.
+- **A weak test passed its own sabotage, which is the finding worth keeping.** `usageByKey` joins
+  `api_keys` on the prefix, and a prefix is not unique across organizations. The first version of
+  the test asserted `byKey.find(prefix).name` — and removing `org_id` from the join left it green,
+  because the `where` clause still limits the rows to one organization and the *first* of the two
+  matched key rows happened to be the right one. The real damage is a **duplicated** line that
+  double-counts one request, so the test now asserts one row for that prefix and that the by-key
+  totals reconcile with the summary. Confirmed red afterwards.
+- **The window is refused rather than clamped.** `from` after `to`, or a span over 366 days, is a
+  400. The borrowed policy module clamps instead of refusing, which is right for an authorization
+  limit nobody asked about; here the caller named a window explicitly, and quietly answering a
+  different one would put figures on screen that answer a question nobody asked. Half-open
+  `[from, to)` so consecutive windows tile, and days bucket in UTC explicitly rather than in
+  whatever time zone a pooled connection happens to hold.
+
+*Coverage:* 166 TypeScript tests across twelve files, 845 Rust tests, and all nine
+`scripts/*-check.py` against release binaries. Three sabotages were confirmed red: the by-key join
+without `org_id` (after the test was strengthened), `billed` summing every basis, and the org filter
+replaced with `($1 = $1)` — which failed four tests including the pagination one, since a cursor
+walking another organization's rows is the same bug wearing a different hat. `store.rs`'s
+`every_migration_file_is_registered` caught 022 being unregistered in `MIGRATIONS`, which is exactly
+the silent failure that guard exists for: the file would have shipped and never run.
+
+Driven in a browser against the built bundle, with 220 seeded rows across four models, both cost
+bases and two unpriced reasons — including the shared-prefix case from the sabotage above, live:
+two organizations holding a key with the same prefix, and the screen showing one row under its own
+organization's name.
+
+---
+
+*The sketch this milestone was taken from:*
+
 Per-org usage from `requests` filtered on `org_id`. Fact tables only, nothing pre-aggregated.
+
+### Deployment — **done**
+
+The control plane had no manifest until now: `deploy/k8s/` held the gateway, Postgres and Redis, and
+the control plane ran only on a developer's machine. It is `deploy/k8s/control-plane.yaml` and
+`control-plane/Dockerfile` now, and `deploy/deploy.sh` builds and rolls both halves — or either,
+with `--only gateway` / `--only control-plane`.
+
+- **A second image, not a second entrypoint.** The repository's pattern is one image with several
+  commands, and this image keeps it *internally* — the server and the migrator are two commands over
+  one build. It stops at the language boundary: putting a Node runtime and a `node_modules` into the
+  gateway's debian-slim image would grow the data plane for something it never runs and couple two
+  release cadences that are genuinely independent.
+- **`pnpm install --prod` over the builder's tree does not do what it looks like**, and only
+  measuring found it. It unlinks the dev packages from each project's `node_modules` — so nothing
+  can import them — and leaves all of them extracted in the virtual store at `node_modules/.pnpm`.
+  The image was 422MB with vitest and typescript inside it, and it ran perfectly. A clean install in
+  a stage of its own is the only thing that moves the bytes: 268MB, and a 33MB virtual store instead
+  of 202MB. It also asks an interactive question first, which a non-interactive build auto-answers
+  and then does nothing at all.
+- **Ordering between the two migrators is not expressed in Kubernetes, and does not need to be.**
+  The control plane's init container refuses a database where `organizations` is missing — the
+  gateway owns that table — with a sentence naming `router migrate`. On a fresh cluster, rolling it
+  first is a crashloop that resolves itself and says why. `deploy.sh` rolls the gateway first anyway,
+  because a deploy that has to recover is a deploy somebody has to interpret.
+- **Two things in the manifest cannot be checked from this repository**, and both are in
+  `deploy/README.md`: the ACM certificate has to cover `control-int.tuneloop.io` (the ARN in the
+  Ingress is the gateway's, and a certificate that does not name this host presents as a browser
+  warning rather than as a misconfiguration), and the Ingress creates its own ALB that needs a DNS
+  record. Sharing the gateway's would mean adding `group.name` to *both* Ingresses, and adding that
+  annotation to an existing one recreates its load balancer — a change to make deliberately, not as
+  a side effect of adding a second service.
+- **The deploy's verification checks that the SPA is in the image**, because `app.ts` serves
+  API-only with a log line when `dist/client/index.html` is missing — which would deploy as "the
+  control plane is up and every page is a 404".
+
+Both entrypoints were run from the built image against a real Postgres: the migrator reported
+`control plane: up to date (6 applied)`, and the server answered `/api/health`, `/` and
+`/api/auth/bootstrap`.
 
 ## Gateway track
 

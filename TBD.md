@@ -135,7 +135,9 @@ Closing it means either an organization picker at the sign-in form or a person/m
 neither is worth building before anybody has asked. *(C0)*
 
 ### Signup is open, including on a self-hosted deployment
-Anyone who can reach the port can create an organization. That is the correct behaviour for a hosted
+Anyone who can reach the port can create an organization. **This is no longer only a local concern:**
+`deploy/k8s/control-plane.yaml` puts the control plane behind an `internet-facing` ALB at
+`control-int.tuneloop.io`, so the port is the internet. That is the correct behaviour for a hosted
 control plane and an uncomfortable one for a box on somebody's network, and there is deliberately no
 mode flag distinguishing the two — a mode flag is exactly what `docs/control-plane.md` deletes.
 
@@ -214,6 +216,38 @@ It is seeded by `005_routing.sql` and read by `enableRouting`. There is no platf
 no API, and no migration path for changing it — a platform edit is a hand-written `UPDATE`, and
 `version` is a column nothing bumps. An organization still on `'template'` is therefore trackable in
 principle and tracks nothing in practice.
+
+### Gateway keys cannot be minted from the UI
+`docs/control-plane.md`'s own Context says onboarding "its providers, credentials, models, routing
+tiers and rules, **gateway keys**, and users -- must be self-service through a web UI, not a
+redeploy". Every other item on that list is done. Keys are not: `canManageKeys` sits in `policy.ts`
+with no caller, and the only way to mint one is `router keys create --org <id>` from a shell with
+`DATABASE_URL`.
+
+C3 made the gap more visible rather than closing it. The usage screen reports spend by key and reads
+`api_keys.name` for the label, so an organization can now see exactly which key is spending its
+money and still cannot create, name, rotate or revoke one without an operator. No milestone in the
+plan covers it; it is the obvious next one.
+
+### A usage query scans the window, and the rows are wide
+Every figure is aggregated at read time from `requests`, which is what "fact tables only" asks for
+and what makes a number checkable against the rows under it. The cost is that each of the five
+aggregates on the usage screen is an index range scan plus heap fetches over the whole window, on a
+table carrying the full `CaptureRecord` as jsonb on every row -- so it is expensive in a way the row
+count alone does not suggest.
+
+`022_requests_org_usage.sql` makes the range cheap to find; nothing makes it cheap to read. At one
+organization's traffic over 90 days this is fine. The first thing to try if it stops being fine is a
+covering index or a narrow companion table, **not** a rollup: a pre-aggregate is a second copy of
+the truth that goes stale, and the first thing anybody asks of a usage screen is a cut nobody
+pre-computed.
+
+### The usage screen has no cut by person, session or task type
+`requests` carries `session_id`, `agent_id`, `harness`, `task_type` and `predicted_complexity`, and
+C3 surfaces the last two on individual rows and groups by none of them. "Which task types cost the
+most", "what did this session spend" and "how much of our traffic is subagents" are all one
+`GROUP BY` away and none of them shipped. Deliberate scope, not an oversight -- the milestone asked
+for per-org usage and the cuts above are the ones a bill is read from.
 
 ### Published versions accumulate
 `org_config_versions` is append-only by design — immutability is what makes rollback a pointer move

@@ -295,3 +295,126 @@ export const config = {
   updateRule: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/rules/${id}`, body),
   deleteRule: (id: string) => api.post<{ ok: true }>(`/api/rules/${id}/delete`),
 }
+
+// ---- usage --------------------------------------------------------------
+
+export interface TokenTotals {
+  input: number
+  output: number
+  cacheRead: number
+  cacheCreation: number
+  thinking: number
+}
+
+/**
+ * **There is no total spend, and there is not meant to be.** `billedUsd` is
+ * money owed and `notionalUsd` is a subscription plan's consumption; the
+ * gateway's own `005_cost_basis.sql` says a figure that adds them "is neither
+ * spend nor usage". `unpriced` is the count of rows carrying no figure at all,
+ * which is why the two sums above are not the whole story either.
+ */
+export interface UsageSummary {
+  requests: number
+  errors: number
+  clientAborted: number
+  tokens: TokenTotals
+  billedUsd: number
+  notionalUsd: number
+  /** What routing decisions cost. Folded into neither figure above. */
+  classifierUsd: number
+  unpriced: number
+  p50DurationMs: number | null
+  p95DurationMs: number | null
+}
+
+export interface UsageDay {
+  day: string
+  requests: number
+  errors: number
+  tokens: TokenTotals
+  billedUsd: number
+  notionalUsd: number
+  unpriced: number
+}
+
+export interface UsageModel {
+  model: string
+  routed: number
+  requests: number
+  errors: number
+  tokens: TokenTotals
+  billedUsd: number
+  notionalUsd: number
+  unpriced: number
+}
+
+export interface UsageKey {
+  keyPrefix: string
+  name: string | null
+  revoked: boolean
+  requests: number
+  tokens: TokenTotals
+  billedUsd: number
+  notionalUsd: number
+  unpriced: number
+  lastSeen: string
+}
+
+export interface UnpricedReason {
+  reason: string
+  requests: number
+  models: string[]
+}
+
+export interface UsageReport {
+  window: { from: string; to: string }
+  summary: UsageSummary
+  byDay: UsageDay[]
+  byModel: UsageModel[]
+  byKey: UsageKey[]
+  unpriced: UnpricedReason[]
+}
+
+export interface UsageRequest {
+  id: string
+  receivedAt: string
+  keyPrefix: string
+  model: string | null
+  routeTier: string | null
+  routeModel: string | null
+  providerId: string
+  status: number
+  errorKind: string | null
+  clientAborted: boolean
+  stream: boolean
+  durationMs: number
+  ttftMs: number | null
+  inputTokens: number
+  outputTokens: number
+  costUsd: number | null
+  costBasis: string | null
+  costAbsent: string | null
+  harness: string | null
+  sessionId: string | null
+  taskType: string | null
+  predictedComplexity: string | null
+}
+
+export interface RequestCursor {
+  beforeAt: string
+  beforeId: string
+}
+
+export const usage = {
+  report: (window: { from: string; to: string }) =>
+    api.get<UsageReport>(
+      `/api/usage?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`,
+    ),
+  requests: (window: { from: string; to: string }, cursor?: RequestCursor | null) =>
+    api.get<{ requests: UsageRequest[]; nextCursor: RequestCursor | null }>(
+      `/api/usage/requests?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}` +
+        (cursor
+          ? `&beforeAt=${encodeURIComponent(cursor.beforeAt)}&beforeId=${encodeURIComponent(cursor.beforeId)}`
+          : ''),
+    ),
+}

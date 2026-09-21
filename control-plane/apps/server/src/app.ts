@@ -19,6 +19,7 @@ import { registerConfigRoutes } from './routes/config'
 import { registerInviteRoutes } from './routes/invites'
 import { registerMemberRoutes } from './routes/members'
 import { registerOrgRoutes } from './routes/org'
+import { registerUsageRoutes } from './routes/usage'
 
 export interface AppDeps {
   db: PgHandle
@@ -73,6 +74,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerInviteRoutes(app, { db: deps.db, cookieSecure })
   registerMemberRoutes(app, { db: deps.db, publicOrigin })
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
+  registerUsageRoutes(app, { db: deps.db })
   registerConfigRoutes(app, {
     db: deps.db,
     validator: deps.validator ?? null,

@@ -35,6 +35,26 @@ export function canReadConfig(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'member')
 }
 
+/**
+ * Read the organization's usage and spend.
+ *
+ * Every role, and that is a departure from `docs/control-plane.md`'s sketch,
+ * which says a member reads *own* usage. It could not be implemented as
+ * written: a captured request carries no person. It carries a `key_prefix`,
+ * and a gateway key belongs to the organization rather than to whoever minted
+ * it -- it is pasted into a shared config, used by CI, and rotated by whoever
+ * is on call. Scoping a member to keys they created would show nothing at all
+ * in the ordinary case where an admin minted every key, which is a feature
+ * that reads as broken rather than as restricted.
+ *
+ * What a member still cannot do is see a credential, mint a key or change a
+ * configuration. Usage is the evidence of what the organization spent, and
+ * somebody who cannot see it cannot tell you it is wrong.
+ */
+export function canReadUsage(viewer: Viewer): boolean {
+  return atLeast(viewer.role, 'member')
+}
+
 /** Edit providers, models, routing, and publish. */
 export function canEditConfig(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'admin')

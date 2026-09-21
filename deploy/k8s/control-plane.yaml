@@ -1,0 +1,197 @@
+# The control plane: where an organization configures the gateway.
+#
+# A separate Deployment from `gateway.yaml`, and a separate image, because it
+# is a separate language with its own release cadence -- a change to a form
+# should not roll the data plane. What the two share is one Postgres and one
+# `TUNELOOP_CONFIG_KEY`, and that sharing is the whole architecture: the
+# control plane seals credentials and writes snapshots, the gateway opens and
+# reads them.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control-plane
+  namespace: tuneloop
+spec:
+  # One. Sessions and everything else are rows, and publishing takes a
+  # per-organization advisory lock, so more would be safe -- there is simply
+  # no reason for more. A control plane serves a handful of people typing into
+  # forms, not traffic.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: control-plane
+  template:
+    metadata:
+      labels:
+        app: control-plane
+    spec:
+      initContainers:
+        # The control plane's own migration ledger, `control_plane_migrations`.
+        # **It is not the gateway's**, and the split is ownership by reader:
+        # `router migrate` owns what the data plane queries -- `organizations`,
+        # `org_config_versions`, `api_keys`, `requests` -- and this owns
+        # `users`, `auth_sessions`, `invites` and the configuration editing
+        # tables. Two runners, two ledgers, one database.
+        #
+        # **Ordering with the gateway's migrate is not expressed here, and does
+        # not need to be.** This one refuses a database where `organizations`
+        # is missing, with a sentence naming `router migrate` rather than
+        # letting a foreign key fail three files later. On a fresh cluster it
+        # therefore crashloops until the gateway's init container has run,
+        # which is the correct behaviour and reports the real reason in its
+        # logs. Kubernetes has no cross-Deployment ordering primitive and
+        # inventing one with a wait-for job would hide that message.
+        - name: migrate
+          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-control-plane:latest
+          command: ["node", "apps/server/dist/migrate-cli.js"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: DATABASE_URL
+      containers:
+        - name: control-plane
+          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-control-plane:latest
+          ports:
+            - containerPort: 4400
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: DATABASE_URL
+            # **The same master key the gateway holds, and it does two jobs.**
+            # It seals every provider credential under the organization's id,
+            # and it derives the bearer the gateway's validator expects. Those
+            # being one variable is deliberate: a second shared secret is one
+            # more thing to rotate in step, and one more thing a deployment
+            # ends up running without.
+            #
+            # A consequence worth knowing at 3am: if this pod and the gateway
+            # ever hold *different* values, the symptom is a 503 on the
+            # configuration screens naming this variable -- not a credential
+            # that silently fails to open later.
+            - name: TUNELOOP_CONFIG_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: TUNELOOP_CONFIG_KEY
+            # In-cluster, not through the ALB. The gateway is the authority on
+            # whether a configuration is valid, and this is how the control
+            # plane asks -- a hop that should not leave the cluster or depend
+            # on the ingress being healthy.
+            #
+            # Unset, the configuration surface degrades to read-only with a 503
+            # naming this variable. That is deliberate: editing against a
+            # vocabulary nobody checked is how a rule ends up naming a label
+            # this binary does not know.
+            - name: TUNELOOP_GATEWAY_URL
+              value: http://gateway.tuneloop.svc.cluster.local:4318
+            # The external origin, for two things: the absolute URL in an
+            # invitation link, and the CSRF Origin check. It falls back to the
+            # request's own Host, which is right when a browser reaches the
+            # process directly and wrong behind anything that rewrites it --
+            # so it is stated rather than inferred.
+            - name: CONTROL_PLANE_ORIGIN
+              value: https://control-int.tuneloop.io
+            # Note what is NOT here: CONTROL_PLANE_COOKIE_INSECURE. The ALB
+            # terminates TLS, so the browser is on https:// and a `Secure`
+            # session cookie is both correct and required. Setting that
+            # variable in a deployed environment would make the session cookie
+            # travel over plain HTTP between a proxy and this pod.
+            - name: LOG_LEVEL
+              value: info
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 4400
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 4400
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              # Node plus Fastify plus a pg pool. Generous on purpose and
+              # unrelated to the gateway's 512Mi, which is a limit worth
+              # respecting for a different reason -- see `deploy/README.md` on
+              # never running the CLI inside the gateway pod.
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            # Nothing here writes to disk: sessions, configuration and
+            # credentials are all rows. The one exception is /tmp, mounted
+            # below as an emptyDir -- Node reaches for a temporary directory
+            # in enough places that denying it outright is a crash waiting for
+            # the right code path rather than a control worth having.
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: control-plane
+  namespace: tuneloop
+spec:
+  type: ClusterIP
+  selector:
+    app: control-plane
+  ports:
+    - port: 4400
+      targetPort: 4400
+---
+# Its own Ingress, its own host, and -- as written -- its own ALB.
+#
+# Sharing the gateway's would be `alb.ingress.kubernetes.io/group.name` on
+# *both* Ingresses, and adding that annotation to an existing one recreates its
+# load balancer: a new DNS name, and every client pointed at the old one
+# broken until the record catches up. That is a change to make deliberately on
+# a quiet afternoon, not as a side effect of adding a second service. A second
+# ALB costs about $16/month and nothing else.
+#
+# **The ACM certificate must cover `control-int.tuneloop.io`.** The ARN below
+# is the gateway's; if that certificate is issued for `gateway-int.tuneloop.io`
+# alone, this host will not serve TLS. Either reissue it with both names as
+# SANs, or add a second ARN -- the annotation takes a comma-separated list.
+# This is the one step in this file that cannot be checked from the repository,
+# and getting it wrong looks like a certificate warning rather than a
+# misconfiguration.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: control-plane
+  namespace: tuneloop
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:762233744949:certificate/41b8a902-3b44-4682-8655-4a70684ee9f2
+    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    # No 600s idle timeout here, unlike the gateway's. That one exists because
+    # a Bedrock stream goes silent while a model generates; nothing this
+    # process serves takes longer than a database query.
+spec:
+  ingressClassName: alb
+  rules:
+    - host: control-int.tuneloop.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: control-plane
+                port:
+                  number: 4400
