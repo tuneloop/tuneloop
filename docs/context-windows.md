@@ -313,6 +313,63 @@ Two consequences to expect rather than fix:
   case**. The §6 ratchet has to be solid before `[1m]` is safe to advertise;
   the two are not independently shippable in that order.
 
+### What *does* reach us from a `[1m]` session, and what it cost
+
+The id is stripped, but the session is not silent. Claude Code also attaches
+
+    anthropic-beta: context-1m-2025-08-07
+
+to **every request in a `[1m]` session**, whatever the turn actually weighs — the
+suffix is decided once when the session opens and the header follows from it, not
+from the conversation. The two facts are unrelated, which is the whole trap: a
+trivial first turn carries it too.
+
+That is not a second channel for the routing decision. Anything derived from it
+would be exactly the per-id behaviour the subsection above rules out, arrived at
+by a different route, and it would be wrong for the same reason — §7 opens by
+saying the suffix is not a tier restriction, and a beta that pinned every `[1m]`
+session to a 1M-capable model would make it one, permanently, for a 12K turn.
+
+It reached us as a 400. On 2026-09-21 a `tuneloop-auto[1m]` session opened with
+"What's this repo about?", classified `coding:explore` / `trivial`, routed to t1
+as it should have, and came back:
+
+    400 The long context beta is not yet available for this subscription.
+
+The wording names the subscription and means the **model**. The same refusal
+arrived on a plain API key, and never on Sonnet or Opus through either credential
+path — of roughly 17,000 captured requests carrying this beta, the only ones ever
+refused for it were Haiku. §4's rule applies to error text as much as to token
+counts: measure the scope before believing it.
+
+**The fix is a removal, not a veto.** A model whose `max_input_tokens` is under
+1M cannot honour the beta, so the gateway takes that one entry out of
+`anthropic-beta` on the way to it and leaves the rest of the list intact
+(`headers.rs::drop_long_context_beta`). Derived from the window rather than
+declared beside it — `Capabilities::declines_long_context` — because a second
+field saying "and also not 1M" could disagree with the number next to it, and the
+disagreement would be invisible until the next 400.
+
+The two halves compose, and neither is redundant:
+
+| Turn size | What happens |
+|---|---|
+| Fits t1's window | Served on t1, beta removed. The case above. |
+| Past t1's window | `Unmet::ContextWindow`, no remedy, escalated by §5 before any header is touched. |
+
+So there is no path that strips its way into an oversized prompt — §5 has already
+removed the model from the running by then.
+
+Scoped to the Anthropic wire. Bedrock reads betas from the **body** as
+`anthropic_beta`, rebuilt by `bedrock::betas_for` from a strict allowlist that
+has never contained this one, so that path was never exposed. Worth stating
+precisely, because the capture record makes it look otherwise: `record.betas` is
+read from the *client's* headers, so Bedrock rows show the beta having been
+**asked for**, not forwarded. The four Bedrock→Haiku 400s that carry it in the
+record decode to `role 'system' is not supported`, `adaptive thinking is not
+supported`, a `tool_addition` block and `output_config.effort` — §2's other
+refusals, not this one.
+
 ### Client-side mechanisms
 
 Surveyed against the Claude Code docs. Confidence is marked, because two of

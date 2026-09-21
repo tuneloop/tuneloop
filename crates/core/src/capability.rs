@@ -40,6 +40,19 @@ use serde_json::{json, Value};
 
 use crate::translate::Effort;
 
+/// The beta that asks an Anthropic model for its 1M-token context window.
+///
+/// Claude Code attaches this to *every* request in a session started against a
+/// `[1m]`-suffixed model id, whatever the conversation actually weighs — the
+/// suffix is a client-side budgeting label, decided once when the session opens
+/// and never revisited. A trivial first turn therefore carries it too, which is
+/// why the header and the request's real size are unrelated facts and the
+/// second cannot be used to infer the first.
+pub const LONG_CONTEXT_BETA: &str = "context-1m-2025-08-07";
+
+/// The window [`LONG_CONTEXT_BETA`] asks for.
+const LONG_CONTEXT_WINDOW: u64 = 1_000_000;
+
 /// What a model will not do, as its config declares it.
 ///
 /// Field names are LiteLLM's. Not because their data is authoritative — their
@@ -335,6 +348,31 @@ impl Capabilities {
     /// request path for every un-annotated model exactly as cheap as it was.
     pub fn declares_nothing(&self) -> bool {
         *self == Capabilities::default()
+    }
+
+    /// Whether [`LONG_CONTEXT_BETA`] must come off before this model sees it.
+    ///
+    /// Derived from `max_input_tokens` rather than stored beside it, for the
+    /// same reason [`Demands::output_reserve`] is: a second field saying "and
+    /// also not 1M" is a field that can disagree with the window sitting next
+    /// to it, and the disagreement would be invisible until an upstream 400.
+    /// The window *is* the answer — a model that tops out below 1M cannot
+    /// honour a beta that asks for 1M.
+    ///
+    /// Absent is unbounded, this file's one polarity rule, so an un-annotated
+    /// model keeps the header and nothing changes for it. Today that is every
+    /// model in the ladder except Haiku 4.5, which is also the only one that
+    /// has ever been refused for it.
+    ///
+    /// Note the two halves compose and neither is redundant. A conversation
+    /// that *fits* 200K is served on Haiku with the beta removed, which is what
+    /// this predicate does. One that does not fit raises
+    /// [`Unmet::ContextWindow`], which has no remedy and takes Haiku out of the
+    /// running before this is ever reached — so there is no path that strips
+    /// its way into an oversized prompt.
+    pub fn declines_long_context(&self) -> bool {
+        self.max_input_tokens
+            .is_some_and(|window| window < LONG_CONTEXT_WINDOW)
     }
 
     /// Whether this model serves the request exactly as sent.
@@ -1097,5 +1135,77 @@ mod tests {
             }
         }
         assert_eq!((refused, served), (21, 25));
+    }
+
+    /// Haiku 4.5 as the shipped config annotates it, window included.
+    fn haiku_with_window() -> Capabilities {
+        Capabilities {
+            max_input_tokens: Some(200_000),
+            ..haiku()
+        }
+    }
+
+    #[test]
+    fn a_window_under_1m_declines_the_long_context_beta() {
+        assert!(haiku_with_window().declines_long_context());
+    }
+
+    /// The polarity rule. Sonnet, Opus and Fable declare no window, and must
+    /// keep the beta -- stripping it there would quietly cap a 1M session at
+    /// 200K, which is a worse bug than the 400 being fixed because nothing
+    /// reports it.
+    #[test]
+    fn an_undeclared_window_keeps_the_beta() {
+        assert!(!Capabilities::default().declines_long_context());
+        assert!(!haiku().declines_long_context());
+    }
+
+    /// A model that genuinely has the window can honour the beta. The
+    /// comparison is `<`, not `<=`.
+    #[test]
+    fn a_1m_window_keeps_the_beta() {
+        let millionaire = Capabilities {
+            max_input_tokens: Some(1_000_000),
+            ..Capabilities::default()
+        };
+        assert!(!millionaire.declines_long_context());
+    }
+
+    /// The two halves compose, and this is the case that shows why stripping is
+    /// safe. A conversation too large for the window is refused outright --
+    /// `ContextWindow` has no remedy -- so routing drops the model before the
+    /// header is ever touched. There is no path that strips the beta and then
+    /// sends an oversized prompt to a 200K model.
+    #[test]
+    fn stripping_cannot_smuggle_an_oversized_prompt_into_a_small_window() {
+        let oversized = Demands {
+            context_tokens: 900_000,
+            ..Demands::default()
+        };
+        let capabilities = haiku_with_window();
+
+        // It would strip, if it were ever asked to.
+        assert!(capabilities.declines_long_context());
+        // But it is not eligible to be asked.
+        assert!(matches!(
+            capabilities.unmet(&oversized).as_slice(),
+            [Unmet::ContextWindow { .. }]
+        ));
+        assert!(capabilities.plan(&oversized).is_none());
+    }
+
+    /// The other half of the same composition: a turn that *fits* is served on
+    /// the small model, which is the case the strip exists for. The failing
+    /// request that prompted this was a trivial first turn in a `[1m]` session.
+    #[test]
+    fn a_turn_that_fits_is_served_once_the_beta_is_gone() {
+        let small = Demands {
+            context_tokens: 12_000,
+            ..Demands::default()
+        };
+        let capabilities = haiku_with_window();
+
+        assert!(capabilities.serves(&small));
+        assert!(capabilities.declines_long_context());
     }
 }

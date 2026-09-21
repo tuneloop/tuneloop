@@ -127,6 +127,24 @@ for _i in range(300):
 
 RECEIVED = []
 
+# The `anthropic-beta` list as each upstream call actually received it, index
+# for index with RECEIVED.
+BETAS_SEEN = []
+
+# The betas Claude Code attaches to a `tuneloop-auto[1m]` session, taken from
+# request 179001823424156ef0053 -- the one that came back 400 "The long context
+# beta is not yet available for this subscription" on a trivial first turn.
+# `context-1m-2025-08-07` sits third, exactly where the client put it.
+LONG_CONTEXT_BETA = "context-1m-2025-08-07"
+SESSION_BETAS = ",".join([
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    LONG_CONTEXT_BETA,
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "effort-2025-11-24",
+])
+
 # Which upstream model names the mock refuses with a 429, and the status each
 # refused request came back to the client as.
 #
@@ -222,6 +240,15 @@ class MockAnthropic(BaseHTTPRequestHandler):
             RECEIVED.append((self.path, json.loads(raw).get("model")))
         except ValueError:
             RECEIVED.append((self.path, None))
+        # Ground truth for the beta strip, recorded separately so the `(path,
+        # model)` pairing above keeps its arity. What the *client* sent is in
+        # the capture record; this is what survived the forward, and only the
+        # difference between the two shows the removal happened.
+        BETAS_SEEN.append([
+            beta.strip()
+            for beta in (self.headers.get("anthropic-beta") or "").split(",")
+            if beta.strip()
+        ])
 
         # The §3.6 shape: the model is up, it simply will not take this request
         # right now, and a sibling would. Sent as a real Anthropic error body so
@@ -428,7 +455,11 @@ providers:
     base_url: http://127.0.0.1:{upstream}
     api_key_env: MOCK_ANTHROPIC_KEY
     models:
-      - claude-haiku-4-5
+      # The window is declared here for the same reason the shipped config
+      # declares it: it is the only model in this ladder that is not 1M, and it
+      # is what makes the long-context beta come off on the way to t1.
+      - id: claude-haiku-4-5
+        max_input_tokens: 200000
       - claude-sonnet-5
       - claude-opus-5
       # The sibling t1 falls back onto. A distinct gateway id *and* a distinct
@@ -1035,6 +1066,61 @@ def main():
             "the routed path added no blocking call",
             all(ms is not None and ms < 50 for ms in auto_ms),
             "{}".format(auto_ms))]
+
+        # ── the 1M beta, on a ladder where one rung cannot hold it ──
+        #
+        # A `tuneloop-auto[1m]` session attaches `context-1m-2025-08-07` to
+        # every request whatever the turn weighs, so the router is free to send
+        # a trivial one to t1 -- and t1 is the one model here with a 200K
+        # window. Anthropic answers that pairing with a 400, which is what this
+        # phase exists to make impossible.
+        #
+        # The unit tests in `headers.rs` prove the removal; only this proves the
+        # *plumbing* -- config to `Resolved::capabilities` to the wire. A lookup
+        # keyed on the wrong id would pass every one of those and still ship the
+        # header.
+        print("\n── the 1M beta, against a 200K rung ──────────────")
+        RATE_LIMITED.clear()
+        beta_start = len(RECEIVED)
+        # `coding:explore` routes to t1, `coding:plan` to t3 -- the two rules at
+        # the top of this config. Same session, same beta list, different rung.
+        post(turn("tuneloop-auto", ask("what does this repo do")),
+             path=MESSAGES, extra_headers={"anthropic-beta": SESSION_BETAS})
+        post(turn("tuneloop-auto", ask(
+                 PLAN_MARKER + ": now lay out the whole migration")),
+             path=MESSAGES, extra_headers={"anthropic-beta": SESSION_BETAS})
+        time.sleep(0.3)
+
+        landed = list(zip((model for _, model in RECEIVED[beta_start:]),
+                          BETAS_SEEN[beta_start:]))
+        for model, betas in landed:
+            print("     {:<24} {}".format(
+                model, LONG_CONTEXT_BETA if LONG_CONTEXT_BETA in betas else "(beta removed)"))
+
+        small = [betas for model, betas in landed if model == "claude-haiku-4-5"]
+        large = [betas for model, betas in landed if model == "claude-opus-5"]
+
+        failures += [not check(
+            "the beta never reaches the model that cannot hold it",
+            bool(small) and all(LONG_CONTEXT_BETA not in betas for betas in small),
+            "t1 saw {}".format(small))]
+        # The removal has to be surgical. A session carrying this beta carries
+        # a dozen the model *does* support, and dropping the header wholesale
+        # would trade one 400 for a set of quietly missing features.
+        failures += [not check(
+            "and every other beta in the list still does",
+            bool(small) and all(
+                {"claude-code-20250219", "oauth-2025-04-20",
+                 "effort-2025-11-24"} <= set(betas) for betas in small),
+            "{} kept".format(len(small[0]) if small else 0))]
+        # The other half, and the one that would make this a cost regression if
+        # it failed: a model with no declared window keeps the beta, so `[1m]`
+        # still means something once the router escalates.
+        failures += [not check(
+            "the model that can hold it still gets it",
+            bool(large) and all(LONG_CONTEXT_BETA in betas for betas in large),
+            "t3 saw {}".format(
+                LONG_CONTEXT_BETA if large and LONG_CONTEXT_BETA in large[0] else "nothing"))]
     finally:
         proc.terminate()
         proc.wait(timeout=5)
