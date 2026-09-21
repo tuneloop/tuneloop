@@ -640,7 +640,8 @@ async fn bedrock_count_tokens(
 
     // Transform the body: strip model/stream, inject anthropic_version, wrap
     // in the CountTokens envelope.
-    let transformed = match bedrock_req::transform_count_tokens_request(&body) {
+    let betas = bedrock_betas(&inbound_headers, &resolved.upstream_model);
+    let transformed = match bedrock_req::transform_count_tokens_request(&body, &betas) {
         Ok(t) => {
             if !t.dropped.is_empty() {
                 tracing::debug!(
@@ -1614,6 +1615,23 @@ impl Models for RegistryModels<'_> {
     }
 }
 
+/// The betas this request may carry into a Bedrock body.
+///
+/// Reads every `anthropic-beta` header the client sent -- plural, because a
+/// client may split one list across several -- and asks `betas_for` which of
+/// them Bedrock takes on *this* model. The header itself is still forwarded,
+/// like every other header, and Bedrock still ignores it; the body is what
+/// decides.
+fn bedrock_betas(headers: &HeaderMap, upstream_model: &str) -> Vec<String> {
+    tuneloop_core::bedrock::betas_for(
+        headers
+            .get_all("anthropic-beta")
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+        upstream_model,
+    )
+}
+
 /// Whose quota a refusal of *this* model would be about.
 ///
 /// The decision-path half of the pair whose other half is
@@ -2140,7 +2158,10 @@ fn outbound_for(
                 // `UnknownOperationException` and no frames at all -- a stream
                 // that closes before it starts, from the client's side.
                 if bedrock {
-                    match bedrock_req::transform_request(&converted) {
+                    match bedrock_req::transform_request(
+                        &converted,
+                        &bedrock_betas(inbound.headers, &resolved.upstream_model),
+                    ) {
                         Ok(transformed) => (
                             bedrock_req::upstream_path(
                                 &resolved.upstream_model,
@@ -2172,7 +2193,10 @@ fn outbound_for(
             }
         }
     } else if bedrock {
-        match bedrock_req::transform_request(client_body) {
+        match bedrock_req::transform_request(
+            client_body,
+            &bedrock_betas(inbound.headers, &resolved.upstream_model),
+        ) {
             Ok(transformed) => {
                 if !transformed.dropped.is_empty() {
                     // The client asked for something it is not getting. Visible

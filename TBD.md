@@ -308,6 +308,54 @@ two disagree — the shape `compiled-snapshots.json` already has for the compile
 asserts round-trip *idempotence* on a document that exercises most of the format, which catches a
 mapping that loses a field it was given and not a field nobody put in the fixture.
 
+### Fourteen of the fifteen betas Claude Code sends are inert on Bedrock
+Bedrock reads betas from `anthropic_beta` in the **body**; the first-party
+Anthropic API reads them from an `anthropic-beta` **header**. The gateway forwards the header like
+every other header — `headers.rs` lists it among the ones that "carry signal we need" — and Bedrock
+ignores it, so until now every beta a client asked for was transmitted and had no effect on that
+path. The symptom is never a refusal of the beta: it is a refusal of whatever the beta was going to
+make legal, which is how this surfaced as
+`Input tag 'tool_addition' ... does not match any of the expected tags` from a model AWS documents
+as supporting exactly that.
+
+`betas_for` now translates the header into the body, against an allowlist of **one**:
+`mid-conversation-tool-changes-2026-07-01`, on Opus 5 only, which is what AWS's documentation
+states. The other fourteen still do nothing on Bedrock. That is deliberate — a beta enabled on
+suspicion is a behaviour change nobody asked for, and `interleaved-thinking` and `effort` both alter
+what comes back — but it means the list is a standing gap rather than a finished feature, and
+nothing tracks which of the fourteen a Bedrock model would take.
+
+**`docs/litellm-notes.md` called this and it was deferred.** Line 133: *"`anthropic-beta` is a
+capability matrix, not a header to forward blindly … some betas are renamed per backend:
+`advanced-tool-use-2025-11-20` becomes `tool-search-tool-2025-10-19` on Bedrock and Vertex."* Line
+172 deferred adopting it "to when Bedrock/Vertex Claude arrives". Bedrock Claude arrived and the
+decision was not revisited. `BedrockBeta` has no rename field yet, deliberately, because nothing on
+the allowlist needs one — the first entry that does has to add it.
+
+### An application inference profile names no model, so nothing can be declared about it
+`betas_for` matches a beta's documented models against `pricing::bedrock_model_name`, which parses
+`us.anthropic.claude-opus-5-v1:0` down to `claude-opus-5`. An **application** inference profile ARN
+carries an opaque id and no model name at all, so it parses to nothing and no beta is sent to it —
+silently, and looking exactly like the behaviour every beta had before the allowlist existed.
+
+This is a known shape of blind spot rather than a new one: the price table reads the same id the
+same way, so a model reached through an application profile is already unpriced. Both would be
+closed by the same thing — a provider-level statement of which model an opaque profile points at —
+and neither is closed now.
+
+### `UNSUPPORTED_FIELDS` may be hiding the same bug it was written to fix
+`context_management` was added to `bedrock.rs`'s strip list from a live 400, with the comment *"the
+context-management-2025-06-27 beta, which Bedrock does not implement."* But that beta had never been
+enabled on the Bedrock path — no beta had — so "does not implement" and "was never switched on" were
+indistinguishable from the evidence in hand. The same doubt covers `safeguards: Extra inputs are not
+permitted`, observed on 2026-09-21 from a `dangerous-tool-use-2026-09-03` turn and not yet in the
+list.
+
+Each entry costs a feature if the diagnosis was wrong: the field is stripped, the request succeeds,
+and nobody ever sees that it could have worked. Re-testing one is cheap now that betas reach the
+body — send the turn with the beta enabled and see whether the field is still refused — and nothing
+in the strip list has been re-tested.
+
 ### Published versions accumulate
 `org_config_versions` is append-only by design — immutability is what makes rollback a pointer move
 and what lets a replay say which configuration served a request. Nothing prunes it, and the
