@@ -216,7 +216,7 @@ class MockBedrockClassifier(BaseHTTPRequestHandler):
                  # `task_type` alone is a `parse` failure and every routed
                  # assertion below falls through to the default tier.
                  "input": {"task_type": label,
-                           "predicted_complexity": COMPLEXITY}},
+                           "complexity": COMPLEXITY}},
             ],
             "usage": {"input_tokens": 1200, "output_tokens": 9},
         }).encode()
@@ -734,9 +734,9 @@ def main():
         # decision each time.
         failures += [not check(
             "a developer's ask takes a decision of its own",
-            row["fresh ask"].get("task_type") == "coding:explore"
+            (row["fresh ask"].get("signals") or {}).get("task_type") == "coding:explore"
             and row["fresh ask"].get("classifier_ms") is not None,
-            "{} / {}".format(row["fresh ask"].get("task_type"),
+            "{} / {}".format((row["fresh ask"].get("signals") or {}).get("task_type"),
                              row["fresh ask"].get("classifier_ms")))]
         # One call answers both fields, so the column lands on exactly the rows
         # `task_type` lands on. Nothing routes on it yet -- this is the check
@@ -744,8 +744,8 @@ def main():
         # actually being recorded.
         failures += [not check(
             "and both halves of the label are persisted",
-            row["fresh ask"].get("predicted_complexity") == COMPLEXITY,
-            str(row["fresh ask"].get("predicted_complexity")))]
+            (row["fresh ask"].get("signals") or {}).get("complexity") == COMPLEXITY,
+            str((row["fresh ask"].get("signals") or {}).get("complexity")))]
         failures += [not check(
             "and a rule naming the tier it is already on holds",
             served["fresh ask"] == "claude-haiku-4-5"
@@ -782,11 +782,11 @@ def main():
                                   row["security monitor"].get("route_reason")))]
         failures += [not check(
             "and it paid for no classification to get there",
-            row["security monitor"].get("task_type") is None
-            and row["security monitor"].get("predicted_complexity") is None
+            (row["security monitor"].get("signals") or {}).get("task_type") is None
+            and (row["security monitor"].get("signals") or {}).get("complexity") is None
             and row["security monitor"].get("classifier_ms") is None,
-            "{} / {} / {}".format(row["security monitor"].get("task_type"),
-                                  row["security monitor"].get("predicted_complexity"),
+            "{} / {} / {}".format((row["security monitor"].get("signals") or {}).get("task_type"),
+                                  (row["security monitor"].get("signals") or {}).get("complexity"),
                                   row["security monitor"].get("classifier_ms")))]
         # The kind §7 leaves without a rule on purpose. `default_tier` is the
         # *safe* tier, and a compaction turn is exactly where guessing cheap is
@@ -810,11 +810,11 @@ def main():
         failures += [not check(
             "a plan ask escalates to t3, and escalation is never cost-gated",
             served["plan ask"] == "claude-opus-5"
-            and row["plan ask"].get("task_type") == "coding:plan"
-            and row["plan ask"].get("predicted_complexity") == COMPLEXITY
+            and (row["plan ask"].get("signals") or {}).get("task_type") == "coding:plan"
+            and (row["plan ask"].get("signals") or {}).get("complexity") == COMPLEXITY
             and row["plan ask"].get("route_reason") == "rule_matched",
-            "{} / {} / {} / {}".format(served["plan ask"], row["plan ask"].get("task_type"),
-                                       row["plan ask"].get("predicted_complexity"),
+            "{} / {} / {} / {}".format(served["plan ask"], (row["plan ask"].get("signals") or {}).get("task_type"),
+                                       (row["plan ask"].get("signals") or {}).get("complexity"),
                                        row["plan ask"].get("route_reason")))]
         failures += [not check(
             "the classifier ran on the request path and was charged for",
@@ -847,10 +847,10 @@ def main():
             str(row["explore ask held"].get("predicted_model")))]
         failures += [not check(
             "it was classified -- the hold is the arithmetic, not a fall-through",
-            row["explore ask held"].get("task_type") == "coding:explore"
-            and row["explore ask held"].get("predicted_complexity") == COMPLEXITY,
-            "{} / {}".format(row["explore ask held"].get("task_type"),
-                             row["explore ask held"].get("predicted_complexity")))]
+            (row["explore ask held"].get("signals") or {}).get("task_type") == "coding:explore"
+            and (row["explore ask held"].get("signals") or {}).get("complexity") == COMPLEXITY,
+            "{} / {}".format((row["explore ask held"].get("signals") or {}).get("task_type"),
+                             (row["explore ask held"].get("signals") or {}).get("complexity")))]
         # Same rule, same target, same prefix -- a dearer incumbent is the only
         # thing that changed, and it is enough.
         failures += [not check(

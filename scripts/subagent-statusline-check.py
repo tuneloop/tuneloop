@@ -75,7 +75,7 @@ class MockBedrockClassifier(BaseHTTPRequestHandler):
             "content": [
                 {"type": "tool_use", "name": "classify_turn",
                  "input": {"task_type": label,
-                           "predicted_complexity": COMPLEXITY}},
+                           "complexity": COMPLEXITY}},
             ],
             "usage": {"input_tokens": 1200, "output_tokens": 9},
         }).encode()

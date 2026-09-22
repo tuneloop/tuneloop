@@ -809,8 +809,8 @@ fn build_record(captured: &Captured) -> CaptureRecord {
     // the row over, and setting them is what stops one turn being labelled and
     // billed twice.
     if let Some(outcome) = &in_flight.classified {
-        record.task_type = outcome.task_type.map(|t| t.as_str().to_string());
-        record.predicted_complexity = outcome.complexity.map(|c| c.as_str().to_string());
+        record.signals = outcome.labels.clone();
+        record.classifier_fingerprint = outcome.fingerprint.clone();
         record.classifier_status = Some(outcome.status.to_string());
         record.classifier_error = outcome.error.clone();
         record.classifier_model = Some(outcome.model.clone());
@@ -905,8 +905,10 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         anthropic_limits,
         // Filled by `build_record` (the classifier columns) and by the routing
         // shadow (the rest), both after this record is built.
-        task_type: None,
-        predicted_complexity: None,
+        signals: None,
+        classifier_fingerprint: None,
+        legacy_task_type: None,
+        legacy_predicted_complexity: None,
         classifier_status: None,
         classifier_error: None,
         classifier_model: None,
@@ -1142,8 +1144,10 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         anthropic_limits,
         // Filled by `build_record` (the classifier columns) and by the routing
         // shadow (the rest), both after this record is built.
-        task_type: None,
-        predicted_complexity: None,
+        signals: None,
+        classifier_fingerprint: None,
+        legacy_task_type: None,
+        legacy_predicted_complexity: None,
         classifier_status: None,
         classifier_error: None,
         classifier_model: None,

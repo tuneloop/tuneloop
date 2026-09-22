@@ -201,19 +201,11 @@ impl RoutingShadow {
                 // was taken on, and a value nothing acted on would make a
                 // `plan → implement` comparison in R5 read against a label that
                 // arrived after the fact.
-                task_type: in_flight
+                signals: in_flight
                     .classified
                     .as_ref()
-                    .and_then(|outcome| outcome.task_type)
-                    .map(|task_type| task_type.as_str().to_string()),
-                // The other half of the same label, under the same policy: what
-                // the decision was taken on, never backfilled. One call answers
-                // both, so this is null on exactly the turns `task_type` is.
-                complexity: in_flight
-                    .classified
-                    .as_ref()
-                    .and_then(|outcome| outcome.complexity)
-                    .map(|complexity| complexity.as_str().to_string()),
+                    .and_then(|outcome| outcome.labels.clone())
+                    .unwrap_or_default(),
                 // How much conversation the provider just read, for the next
                 // turn to be measured against before its own body is parsed.
                 context_tokens: context_tokens(usage),

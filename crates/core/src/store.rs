@@ -103,6 +103,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "022_requests_org_usage",
         include_str!("../../../migrations/022_requests_org_usage.sql"),
     ),
+    (
+        "023_signals",
+        include_str!("../../../migrations/023_signals.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -334,6 +338,10 @@ impl Store {
             &response_blob,
         ];
 
+        // jsonb, like `record`. Folded through `labels` so a frame spooled
+        // before signals existed still lands its two labels.
+        let signals = record.labels().map(|labels| serde_json::json!(labels));
+
         let mut all: Vec<&(dyn ToSql + Sync)> = params.to_vec();
         all.push(&document);
         all.push(&record.cost.usd);
@@ -357,8 +365,8 @@ impl Store {
         all.push(&record.route_reason);
         all.push(&record.predicted_model);
         all.push(&target_prefix_tokens);
-        all.push(&record.task_type);
-        all.push(&record.predicted_complexity);
+        all.push(&signals);
+        all.push(&record.classifier_fingerprint);
         all.push(&record.classifier_status);
         all.push(&record.classifier_error);
         all.push(&record.classifier_model);
@@ -771,7 +779,7 @@ insert into requests (
     -- worker: its claim predicate is `classifier_status is null`. The worker
     -- then fills these same columns by `update`, so one row is never written
     -- twice and one query covers both producers.
-    task_type, predicted_complexity, classifier_status, classifier_error, classifier_model,
+    signals, classifier_fingerprint, classifier_status, classifier_error, classifier_model,
     classifier_input_tokens, classifier_output_tokens, classifier_cost_usd,
     failover_ms, failover_status,
     -- Appended, not placed beside `key_prefix` where it belongs logically.
@@ -1453,5 +1461,94 @@ mod postgres_backed {
             "beta's worker is mid-flight on this row; sweeping it would pay for a \
              second classification of it"
         );
+    }
+
+    /// The distribution the typed columns answered, and the one `signals`
+    /// answers, as comparable rows.
+    async fn distribution(store: &Store, over: &str) -> Vec<(Option<String>, Option<String>, i64)> {
+        let sql = match over {
+            "columns" => {
+                "select task_type, predicted_complexity, count(*) from requests
+                 group by 1, 2 order by 1, 2"
+            }
+            _ => {
+                "select signals->>'task_type', signals->>'complexity', count(*) from requests
+                 group by 1, 2 order by 1, 2"
+            }
+        };
+        store
+            .client
+            .query(sql, &[])
+            .await
+            .expect("the distribution")
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect()
+    }
+
+    /// signals.md §12's S2 criterion, and the only thing that makes 024's drop
+    /// safe to take: the distribution over the backfilled `signals` reads the
+    /// same counts as the distribution over the columns, row for row.
+    ///
+    /// Rows are written the way the previous build wrote them -- typed columns
+    /// set, `signals` absent -- and 023 is run again over them, which is also
+    /// the proof that it is safe to re-run.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_backfill_reads_the_same_distribution_as_the_columns() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        let rows: [(&str, Option<&str>, Option<&str>); 6] = [
+            ("r1", Some("coding:plan"), Some("substantial")),
+            ("r2", Some("coding:plan"), Some("substantial")),
+            ("r3", Some("coding:debug"), Some("trivial")),
+            // A row labelled before R6, which had no complexity.
+            ("r4", Some("other"), None),
+            // Never labelled: must stay null rather than become `{}`.
+            ("r5", None, None),
+            ("r6", Some("writing:doc"), Some("open-ended")),
+        ];
+        for (id, task_type, complexity) in rows {
+            queued(&store, id, "org_alpha", 60).await;
+            store
+                .client
+                .execute(
+                    "update requests set task_type = $2, predicted_complexity = $3,
+                         signals = null where id = $1",
+                    &[&id, &task_type, &complexity],
+                )
+                .await
+                .expect("labelling the old way");
+        }
+        let before = distribution(&store, "columns").await;
+
+        let (_, backfill) = MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == "023_signals")
+            .expect("registered");
+        store
+            .client
+            .batch_execute(backfill)
+            .await
+            .expect("re-running 023");
+
+        assert_eq!(distribution(&store, "signals").await, before);
+        let unlabelled: Option<serde_json::Value> = store
+            .client
+            .query_one("select signals from requests where id = 'r5'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            unlabelled, None,
+            "an unlabelled row is null, not an empty object"
+        );
+        let partial: serde_json::Value = store
+            .client
+            .query_one("select signals from requests where id = 'r4'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(partial, serde_json::json!({ "task_type": "other" }));
     }
 }

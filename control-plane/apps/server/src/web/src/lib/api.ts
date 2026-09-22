@@ -483,6 +483,9 @@ export interface UsageRequest {
   sessionId: string | null
   taskType: string | null
   predictedComplexity: string | null
+  /** Every label on the row, keyed by signal name. `taskType` and
+   * `predictedComplexity` are the two seeded ones, read out of this. */
+  signals: Record<string, string> | null
 }
 
 export interface RequestCursor {

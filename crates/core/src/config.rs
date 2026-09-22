@@ -91,6 +91,10 @@ pub enum ConfigError {
     },
     #[error(transparent)]
     Routing(#[from] Box<crate::routing::RoutingError>),
+    #[error(transparent)]
+    Signal(#[from] crate::signal::SignalError),
+    #[error(transparent)]
+    Template(#[from] crate::classify::TemplateError),
     /// A routable model the price table does not cover. Refused at publish
     /// because the alternative is a request that reads as free.
     #[error(
@@ -532,6 +536,16 @@ pub struct Config {
     /// it meant -- see [`crate::registry`].
     #[serde(default)]
     pub aliases: Option<Vec<Alias>>,
+    /// The dimensions rules match on and the classifier answers. See
+    /// `docs/signals.md`.
+    ///
+    /// Top-level rather than under `classifier:`, because a `header` signal has
+    /// nothing to do with a classifier. **Absent means the seed** --
+    /// `task_type` and `complexity` with today's values -- so every document
+    /// written before signals existed keeps meaning what it meant. Read it
+    /// through [`Config::signals`].
+    #[serde(default, rename = "signals")]
+    pub declared_signals: Option<crate::signal::Signals>,
 }
 
 /// A bare model name and the namespaced ids that serve it, tried in order.
@@ -578,6 +592,14 @@ pub struct Classifier {
     /// deadline is the promise and the classification is the best effort.
     #[serde(default = "default_classifier_timeout_ms")]
     pub timeout_ms: u64,
+    /// The system prompt, with `{{signals}}` where the signal descriptions go.
+    /// Absent is [`crate::classify::DEFAULT_SYSTEM_TEMPLATE`].
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// The user message, with `{{conversation}}` exactly once. Absent is
+    /// [`crate::classify::DEFAULT_USER_TEMPLATE`].
+    #[serde(default)]
+    pub user_template: Option<String>,
 }
 
 /// The top of §4's 700–1200ms budget for a Haiku classification, which is the
@@ -801,10 +823,44 @@ impl Config {
     /// best-covered code in the repository and express a provider far more
     /// legibly as six lines of YAML than as a struct literal.
     pub fn from_yaml(text: &str, origin: &str) -> Result<Self, ConfigError> {
-        serde_yaml::from_str(text).map_err(|source| ConfigError::Parse {
-            path: origin.to_string(),
-            source,
-        })
+        serde_yaml::from_str::<Config>(text)
+            .map(Config::linked)
+            .map_err(|source| ConfigError::Parse {
+                path: origin.to_string(),
+                source,
+            })
+    }
+
+    /// Hand the signal list to `routing:`, which validates rules against it
+    /// and expands globs over it on the request path. Done once at parse so
+    /// the two can never disagree about which list is in force.
+    fn linked(mut self) -> Self {
+        let signals = self.signals();
+        if let Some(routing) = &mut self.routing {
+            routing.signals = signals;
+        }
+        self
+    }
+
+    /// What the classifier is asked, or `None` with no `classifier:`.
+    ///
+    /// Built from [`Config::signals`] and the two templates, and checked:
+    /// [`Config::check_models`] calls this, so a template the gateway would
+    /// refuse is refused at publish.
+    pub fn question(&self) -> Result<Option<crate::classify::Question>, ConfigError> {
+        let Some(classifier) = &self.classifier else {
+            return Ok(None);
+        };
+        Ok(Some(crate::classify::Question::new(
+            &self.signals(),
+            classifier.system_prompt.as_deref(),
+            classifier.user_template.as_deref(),
+        )?))
+    }
+
+    /// The signals in force: the document's own, or the seed when it has none.
+    pub fn signals(&self) -> crate::signal::Signals {
+        self.declared_signals.clone().unwrap_or_default()
     }
 
     /// A published snapshot, which is this same document as JSON.
@@ -821,7 +877,9 @@ impl Config {
     /// letting them drift is one tenant's configuration meaning something
     /// different depending on which path read it.
     pub fn from_json(value: serde_json::Value) -> Result<Self, ConfigError> {
-        serde_json::from_value(value).map_err(|source| ConfigError::ParseSnapshot { source })
+        serde_json::from_value::<Config>(value)
+            .map(Config::linked)
+            .map_err(|source| ConfigError::ParseSnapshot { source })
     }
 
     /// Validate, then turn every credential reference into material through
@@ -930,6 +988,7 @@ impl Config {
     }
 
     pub fn check_models(&self, registry: &Registry) -> Result<(), ConfigError> {
+        self.check_signals()?;
         if let Some(classifier) = &self.classifier {
             registry
                 .resolve(&classifier.model, Wire::AnthropicMessages)
@@ -941,6 +1000,26 @@ impl Config {
         if let Some(routing) = &self.routing {
             routing.check().map_err(Box::new)?;
             routing.check_servable(registry).map_err(Box::new)?;
+        }
+        Ok(())
+    }
+
+    /// The signal list on its own, and against `classifier:`.
+    ///
+    /// The seed is exempt from the classifier check: a document that never
+    /// wrote `signals:` and has no classifier is a gateway that labels nothing,
+    /// which is what it always meant. Signals someone *wrote* with no
+    /// classifier to answer them is the refusal (signals.md §10).
+    pub fn check_signals(&self) -> Result<(), ConfigError> {
+        self.question()?;
+        let Some(signals) = &self.declared_signals else {
+            return Ok(());
+        };
+        signals.check()?;
+        if self.classifier.is_none() {
+            if let Some(signal) = signals.llm().next() {
+                return Err(crate::signal::SignalError::NoClassifier(signal.name.clone()).into());
+            }
         }
         Ok(())
     }
@@ -1106,6 +1185,8 @@ mod tests {
             Some(Classifier {
                 model: "bedrock-claude-haiku-4-5".into(),
                 timeout_ms: 1_200,
+                system_prompt: None,
+                user_template: None,
             })
         );
     }

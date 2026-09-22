@@ -147,6 +147,9 @@ export interface RequestRow {
   sessionId: string | null
   taskType: string | null
   predictedComplexity: string | null
+  /** Every label on the row, keyed by signal name. `taskType` and
+   * `predictedComplexity` are the two seeded ones, read out of this. */
+  signals: Record<string, string> | null
 }
 
 /**
@@ -422,7 +425,8 @@ export async function recentRequests(
             input_tokens AS "inputTokens", output_tokens AS "outputTokens",
             cost_usd AS "costUsd", cost_basis AS "costBasis", cost_absent AS "costAbsent",
             harness, session_id AS "sessionId",
-            task_type AS "taskType", predicted_complexity AS "predictedComplexity"
+            signals->>'task_type' AS "taskType", signals->>'complexity' AS "predictedComplexity",
+            signals
        FROM requests
       WHERE ${SCOPE}
         ${cursor ? 'AND (received_at, id) < ($4, $5)' : ''}

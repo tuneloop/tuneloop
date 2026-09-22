@@ -39,10 +39,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tuneloop_core::blob::{BlobRef, BlobStore};
-use tuneloop_core::classify::{self, Complexity, TaskType};
+use tuneloop_core::classify::{self, Question};
 use tuneloop_core::config::Wire;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
+use tuneloop_core::signal::Labels;
 use tuneloop_core::store::{ClaimedTurn, Store};
 
 /// Rows claimed per pass. Small: the queue is polled on a timer, and a smaller
@@ -64,8 +65,7 @@ struct Evidence {
 /// a missing label always says why it is missing.
 enum Outcome {
     Ok {
-        task_type: TaskType,
-        complexity: Complexity,
+        labels: Labels,
         input_tokens: u64,
         output_tokens: u64,
         cost_usd: Option<f64>,
@@ -132,6 +132,8 @@ pub struct Worker<B: BlobStore> {
     /// The gateway model id, recorded as-is so a re-pointed config shows up as
     /// a change in the column rather than being folded into the upstream name.
     model_id: String,
+    /// What this organization asks: its `llm` signals and its templates.
+    question: Question,
 }
 
 impl<B: BlobStore> Worker<B> {
@@ -142,6 +144,7 @@ impl<B: BlobStore> Worker<B> {
         client: Arc<crate::http::Client>,
         resolved: Resolved,
         model_id: String,
+        question: Question,
     ) -> Result<Self> {
         let endpoint = classify::Endpoint::resolve(&model_id, &resolved)?;
         Ok(Self {
@@ -152,6 +155,7 @@ impl<B: BlobStore> Worker<B> {
             resolved,
             endpoint,
             model_id,
+            question,
         })
     }
 
@@ -208,18 +212,18 @@ impl<B: BlobStore> Worker<B> {
 
         // Recorded before the call, so a request that never comes back still
         // leaves behind what was asked.
-        evidence.prompt_system = Some(classify::system_prompt());
-        evidence.prompt_user = Some(classify::user_prompt(&context));
+        evidence.prompt_system = Some(self.question.system_prompt().to_string());
+        evidence.prompt_user = Some(self.question.user_prompt(&context));
 
         let started = Instant::now();
-        let response = match self.invoke(&classify::invoke_body(&context)).await {
+        let response = match self.invoke(&self.question.invoke_body(&context)).await {
             Ok(response) => response,
             Err(error) => return Outcome::Upstream(error.to_string()),
         };
         let took = started.elapsed();
         evidence.response = Some(response.clone());
 
-        let labels = match classify::labels_of(&response) {
+        let labels = match self.question.labels_of(&response) {
             Ok(labels) => labels,
             Err(error) => return Outcome::Parse(error.to_string()),
         };
@@ -245,8 +249,7 @@ impl<B: BlobStore> Worker<B> {
         );
 
         Outcome::Ok {
-            task_type: labels.task_type,
-            complexity: labels.complexity,
+            labels,
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cost_usd: cost.usd,
@@ -277,31 +280,32 @@ impl<B: BlobStore> Worker<B> {
     /// classification harmless: two workers racing the same row both call the
     /// model, and the second write lands on nothing.
     async fn record(&self, id: &str, outcome: &Outcome, evidence: &Evidence) -> Result<()> {
-        let (task_type, complexity, input, output, cost, ms) = match outcome {
+        let (signals, input, output, cost, ms) = match outcome {
             Outcome::Ok {
-                task_type,
-                complexity,
+                labels,
                 input_tokens,
                 output_tokens,
                 cost_usd,
                 took,
             } => (
-                Some(task_type.as_str()),
-                Some(complexity.as_str()),
+                Some(serde_json::json!(labels)),
                 Some(*input_tokens as i64),
                 Some(*output_tokens as i64),
                 *cost_usd,
                 Some(took.as_millis() as i64),
             ),
-            _ => (None, None, None, None, None, None),
+            _ => (None, None, None, None, None),
         };
+        // Which question was asked, on success and failure alike: a `parse`
+        // failure under an edited prompt is a fact about that prompt.
+        let fingerprint = self.question.fingerprint();
 
         self.store
             .client()
             .execute(
                 "update requests set
-                     task_type = $2,
-                     predicted_complexity = $3,
+                     signals = $2,
+                     classifier_fingerprint = $3,
                      classifier_status = $4,
                      classifier_error = $5,
                      classifier_model = $6,
@@ -312,8 +316,8 @@ impl<B: BlobStore> Worker<B> {
                  where id = $1 and classifier_status = 'running'",
                 &[
                     &id,
-                    &task_type,
-                    &complexity,
+                    &signals,
+                    &fingerprint,
                     &outcome.status(),
                     &outcome.error(),
                     &self.model_id.as_str(),
@@ -333,15 +337,15 @@ impl<B: BlobStore> Worker<B> {
             .client()
             .execute(
                 "insert into classifications (
-                     request_id, model, task_type, predicted_complexity, status, error,
+                     request_id, model, signals, fingerprint, status, error,
                      prompt_system, prompt_user, response,
                      input_tokens, output_tokens, cost_usd, took_ms
                  ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
                 &[
                     &id,
                     &self.model_id.as_str(),
-                    &task_type,
-                    &complexity,
+                    &signals,
+                    &fingerprint,
                     &outcome.status(),
                     &outcome.error(),
                     &evidence.prompt_system,

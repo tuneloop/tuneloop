@@ -122,7 +122,7 @@ class SlowBedrockClassifier(BaseHTTPRequestHandler):
                  # answering with `task_type` alone is a `parse` failure rather
                  # than a label.
                  "input": {"task_type": "coding:plan",
-                           "predicted_complexity": "substantial"}},
+                           "complexity": "substantial"}},
             ],
             "usage": {"input_tokens": 1200, "output_tokens": 9},
         }).encode()
@@ -515,10 +515,10 @@ providers:
 
         failures += [not check(
             "the label reached the row, both halves of it",
-            routed.get("task_type") == "coding:plan"
-            and routed.get("predicted_complexity") == "substantial",
-            "{} / {}".format(routed.get("task_type"),
-                             routed.get("predicted_complexity")))]
+            (routed.get("signals") or {}).get("task_type") == "coding:plan"
+            and (routed.get("signals") or {}).get("complexity") == "substantial",
+            "{} / {}".format((routed.get("signals") or {}).get("task_type"),
+                             (routed.get("signals") or {}).get("complexity")))]
         failures += [not check(
             "and the row says the classifier succeeded, so the queue skips it",
             routed.get("classifier_status") == "ok", str(routed.get("classifier_status")))]
@@ -569,10 +569,10 @@ providers:
             str(slow.get("classifier_status")))]
         failures += [not check(
             "no label was invented for it, in either field",
-            slow.get("task_type") is None
-            and slow.get("predicted_complexity") is None,
-            "{} / {}".format(slow.get("task_type"),
-                             slow.get("predicted_complexity")))]
+            (slow.get("signals") or {}).get("task_type") is None
+            and (slow.get("signals") or {}).get("complexity") is None,
+            "{} / {}".format((slow.get("signals") or {}).get("task_type"),
+                             (slow.get("signals") or {}).get("complexity")))]
         # The deadline is the promise. Waiting past it would mean the timeout is
         # not doing what it claims, which is the whole point of this case.
         slow_ms = slow.get("classifier_ms")

@@ -54,7 +54,6 @@ use serde::Deserialize;
 
 use crate::cache::Warmth;
 use crate::capability::{Capabilities, Demands};
-use crate::classify::{Complexity, TaskType};
 use crate::config::Wire;
 use crate::pricing::ModelPrice;
 use crate::registry::Registry;
@@ -789,21 +788,17 @@ pub enum Basis {
 /// inside them.
 ///
 /// The classifier runs on exactly the turns that [`crate::turn::Turn::pins`],
-/// which is why the label has somewhere to live: §3's pin value is
-/// `{model, task_type}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// which is why the label has somewhere to live: §3's pin value carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Classification {
-    /// The classifier answered, and from R5 the rules read this.
+    /// The classifier answered, and from R5 the rules read this: a value per
+    /// signal, keyed by the name the organization gave it.
     ///
-    /// Both fields, never one: the schema requires both and
-    /// [`crate::classify::labels_of`] refuses a half-read answer, so a turn
-    /// that has a `task_type` has a `complexity` too. Making the second an
-    /// `Option` here would invent a state the wire cannot produce, and every
-    /// rule that reads on complexity would need a policy for it.
-    Labelled {
-        task: TaskType,
-        complexity: Complexity,
-    },
+    /// Every `llm` signal, never some: the schema requires all of them and
+    /// [`crate::classify::Question::labels_of`] refuses a half-read answer.
+    /// Header signals ride in the same map once they are read, which is why a
+    /// rule on one is compared exactly like a rule on the other.
+    Labelled(Labels),
     /// Nothing was asked: a gateway with no `classifier:` section, or any
     /// deployment still on R3's behaviour. **No label to match on at all**,
     /// which is what [`RouteReason::DefaultTier`] now means and what separates
@@ -1415,10 +1410,7 @@ impl Routing {
         demands: &Demands,
     ) -> Route {
         let labels = match classification {
-            Classification::Labelled { task, complexity } => Some(Labels::from([
-                ("task_type".to_string(), task.as_str().to_string()),
-                ("complexity".to_string(), complexity.as_str().to_string()),
-            ])),
+            Classification::Labelled(labels) => Some(labels),
             // No label to match on at all, which is what `default_tier` now
             // means. The rules are still consulted -- they simply cannot read
             // on a dimension this turn does not have -- and with no
@@ -2241,7 +2233,7 @@ mod tests {
             },
         };
         let route = routing(TIERS).resolve(
-            asked(TaskType::Other, Incumbent::None),
+            asked("other", Incumbent::None),
             &refuses_schema,
             &Demands {
                 structured_output: true,
@@ -2259,7 +2251,7 @@ mod tests {
         // message and we know how to convert one, so the request stays on t1
         // instead of paying for Opus over a difference we can reconcile.
         let route = routing(TIERS).resolve(
-            asked(TaskType::Other, Incumbent::None),
+            asked("other", Incumbent::None),
             &refuses_system("bedrock-claude-haiku-4-5"),
             &carries_system(),
         );
@@ -2273,7 +2265,7 @@ mod tests {
         // The point of the reason being about the *request*: nothing is wrong
         // with the tier, and the next turn lands on it as usual.
         let route = routing(TIERS).resolve(
-            asked(TaskType::Other, Incumbent::None),
+            asked("other", Incumbent::None),
             &refuses_system("bedrock-claude-haiku-4-5"),
             &nothing(),
         );
@@ -2300,7 +2292,7 @@ rules:
     tier: t1
 "#;
         let route = routing(TWO).resolve(
-            asked(TaskType::Other, Incumbent::None),
+            asked("other", Incumbent::None),
             &refuses_system("picky"),
             &carries_system(),
         );
@@ -2314,7 +2306,7 @@ rules:
         // The permissive default, at the routing layer rather than the unit
         // one: an un-annotated gateway routes exactly as it did before.
         let route = routing(TIERS).resolve(
-            asked(TaskType::Other, Incumbent::None),
+            asked("other", Incumbent::None),
             &unpriced,
             &Demands {
                 adaptive_thinking: true,
@@ -2335,7 +2327,7 @@ rules:
         // outcome than being served, a better one than a gateway with no model
         // to name.
         let route = routing(TIERS).resolve(
-            asked(TaskType::CodingPlan, Incumbent::None),
+            asked("coding:plan", Incumbent::None),
             &refuses_system("bedrock-claude-opus-5"),
             &carries_system(),
         );
@@ -2406,7 +2398,7 @@ rules:
         ];
         for (down, model, reason, predicted, why) in table {
             let route = routing(PAIRS).resolve(
-                asked(TaskType::CodingExplore, Incumbent::None),
+                asked("coding:explore", Incumbent::None),
                 &Memo(down),
                 &nothing(),
             );
@@ -2438,7 +2430,7 @@ rules:
         ];
         for (down, model, reason) in table {
             let route = routing(PAIRS).resolve(
-                asked(TaskType::CodingExplore, warm("t1-first", 40_000)),
+                asked("coding:explore", warm("t1-first", 40_000)),
                 &Memo(down),
                 &nothing(),
             );
@@ -2510,7 +2502,7 @@ rules:
     #[test]
     fn a_fresh_ask_too_large_for_its_tier_lands_on_the_default_one() {
         let route = routing(TIERS).resolve(
-            asked(TaskType::Other, Incumbent::None),
+            asked("other", Incumbent::None),
             &holds("bedrock-claude-haiku-4-5", 200_000),
             &sized(400_000),
         );
@@ -2653,11 +2645,7 @@ rules:
         let models = holds("bedrock-claude-haiku-4-5", 200_000);
         let route = |requested: &str| {
             assert!(routing.routes(requested));
-            routing.resolve(
-                asked(TaskType::Other, Incumbent::None),
-                &models,
-                &sized(40_000),
-            )
+            routing.resolve(asked("other", Incumbent::None), &models, &sized(40_000))
         };
         let bare = route("tuneloop-auto");
         assert_eq!(bare.model, "bedrock-claude-haiku-4-5", "t1 is eligible");
@@ -2698,7 +2686,7 @@ rules:
             }
         }
         let route = routing(PAIRS).resolve(
-            asked(TaskType::CodingExplore, Incumbent::None),
+            asked("coding:explore", Incumbent::None),
             &NoCredential,
             &nothing(),
         );
@@ -2727,7 +2715,7 @@ rules:
     #[test]
     fn a_capability_step_over_is_not_reported_as_a_fallback() {
         let route = routing(PAIRS).resolve(
-            asked(TaskType::CodingExplore, Incumbent::None),
+            asked("coding:explore", Incumbent::None),
             &refuses_system("t1-first"),
             &carries_system(),
         );
@@ -2870,15 +2858,21 @@ rules:
         }
     }
 
-    fn asked(task: TaskType, incumbent: Incumbent) -> Basis {
-        asked_at(task, Complexity::Routine, incumbent)
+    fn asked(task: &str, incumbent: Incumbent) -> Basis {
+        asked_at(task, "routine", incumbent)
     }
 
     /// The same, when the test is about complexity rather than merely carrying
     /// it. `asked` fixes `routine` because most of these tests predate the
     /// field and are about the arithmetic past `by_rules`, which never reads it.
-    fn asked_at(task: TaskType, complexity: Complexity, incumbent: Incumbent) -> Basis {
-        decides(Classification::Labelled { task, complexity }, incumbent)
+    fn asked_at(task: &str, complexity: &str, incumbent: Incumbent) -> Basis {
+        decides(
+            Classification::Labelled(Labels::from([
+                ("task_type".to_string(), task.to_string()),
+                ("complexity".to_string(), complexity.to_string()),
+            ])),
+            incumbent,
+        )
     }
 
     fn warm(model: &str, tokens: u64) -> Incumbent {
@@ -3443,7 +3437,7 @@ rules:
         for rules in [format!("{NARROW}{WIDE}"), format!("{WIDE}{NARROW}")] {
             let routing = routing(&format!("{HEAD}{rules}"));
             let route = routing.resolve(
-                asked_at(TaskType::CodingPlan, Complexity::OpenEnded, Incumbent::None),
+                asked_at("coding:plan", "open-ended", Incumbent::None),
                 &priced,
                 &nothing(),
             );
@@ -3453,7 +3447,7 @@ rules:
             // the wide one, so "narrowest wins" has not become "narrowest
             // only".
             let route = routing.resolve(
-                asked_at(TaskType::CodingPlan, Complexity::Trivial, Incumbent::None),
+                asked_at("coding:plan", "trivial", Incumbent::None),
                 &priced,
                 &nothing(),
             );
@@ -3521,9 +3515,9 @@ tiers:
     fn a_classified_turn_takes_the_tier_its_rule_names() {
         let routing = routing(TIERS);
         for (task, tier, model) in [
-            (TaskType::CodingExplore, "t1", "bedrock-claude-haiku-4-5"),
-            (TaskType::CodingImplement, "t2", "bedrock-claude-sonnet-5"),
-            (TaskType::CodingPlan, "t3", "bedrock-claude-opus-5"),
+            ("coding:explore", "t1", "bedrock-claude-haiku-4-5"),
+            ("coding:implement", "t2", "bedrock-claude-sonnet-5"),
+            ("coding:plan", "t3", "bedrock-claude-opus-5"),
         ] {
             let route = routing.resolve(asked(task, Incumbent::None), &priced, &nothing());
             assert_eq!(route.tier, tier, "{task:?}");
@@ -3539,11 +3533,7 @@ tiers:
     fn a_classified_turn_matching_no_rule_says_no_rule() {
         let routing = routing(TIERS);
         // `coding:debug` is in no rule in TIERS.
-        let route = routing.resolve(
-            asked(TaskType::CodingDebug, Incumbent::None),
-            &priced,
-            &nothing(),
-        );
+        let route = routing.resolve(asked("coding:debug", Incumbent::None), &priced, &nothing());
         assert_eq!(route.tier, "t3", "the default tier is the safe tier");
         assert_eq!(
             route.reason,
@@ -3565,10 +3555,7 @@ tiers:
         // two rungs below the default tier, so a router that applied the
         // fallback would visibly escalate.
         let route = routing.resolve(
-            asked(
-                TaskType::CodingDebug,
-                warm("bedrock-claude-haiku-4-5", 100_000),
-            ),
+            asked("coding:debug", warm("bedrock-claude-haiku-4-5", 100_000)),
             &priced,
             &nothing(),
         );
@@ -3619,18 +3606,14 @@ rules:
     tier: t1
 "#,
         );
-        for task in [
-            TaskType::WritingDoc,
-            TaskType::WritingEmail,
-            TaskType::WritingSummary,
-        ] {
+        for task in ["writing:doc", "writing:email", "writing:summary"] {
             let route = routing.resolve(asked(task, Incumbent::None), &unpriced, &nothing());
             assert_eq!(route.tier, "t1", "{task:?}");
         }
         // …and it stops at the prefix. `coding:*` labels and `other` are not
         // writing, and a glob that leaked past its family would be worse than
         // no glob at all.
-        for task in [TaskType::CodingPlan, TaskType::Other] {
+        for task in ["coding:plan", "other"] {
             let route = routing.resolve(asked(task, Incumbent::None), &unpriced, &nothing());
             assert_eq!(route.tier, "t3", "{task:?} was caught by writing:*");
         }
@@ -3746,11 +3729,7 @@ rules:
         // TIERS' first rule is a `harness_prompt` rule naming t1. A classified
         // developer ask has no harness kind, so it must fall past it -- if an
         // absent dimension counted as a match, every ask would take t1.
-        let ask = routing.resolve(
-            asked(TaskType::CodingPlan, Incumbent::None),
-            &priced,
-            &nothing(),
-        );
+        let ask = routing.resolve(asked("coding:plan", Incumbent::None), &priced, &nothing());
         assert_eq!(
             ask.tier, "t3",
             "a harness rule fired for a developer ask; file order is now arbitrating"
@@ -3812,10 +3791,7 @@ rules:
     fn an_escalation_is_never_cost_gated() {
         let routing = routing(TIERS);
         let route = routing.resolve(
-            asked(
-                TaskType::CodingPlan,
-                warm("bedrock-claude-haiku-4-5", 200_000),
-            ),
+            asked("coding:plan", warm("bedrock-claude-haiku-4-5", 200_000)),
             &priced,
             &nothing(),
         );
@@ -3830,10 +3806,7 @@ rules:
     fn a_target_of_equal_rank_holds() {
         let routing = routing(TIERS);
         let route = routing.resolve(
-            asked(
-                TaskType::CodingImplement,
-                warm("bedrock-claude-sonnet-5", 100_000),
-            ),
+            asked("coding:implement", warm("bedrock-claude-sonnet-5", 100_000)),
             &priced,
             &nothing(),
         );
@@ -3850,10 +3823,7 @@ rules:
         let routing = routing(TIERS);
         for warmth in [Probe::Known(Warmth::Cold), Probe::Known(Warmth::Unmarked)] {
             let route = routing.resolve(
-                asked(
-                    TaskType::CodingExplore,
-                    running("bedrock-claude-opus-5", warmth),
-                ),
+                asked("coding:explore", running("bedrock-claude-opus-5", warmth)),
                 // Deliberately unpriced: if this branch consulted the
                 // arithmetic it would have to hold, and the assertion below
                 // would fail.
@@ -3876,10 +3846,7 @@ rules:
     fn the_horizon_decides_whether_a_downgrade_is_worth_it() {
         let short = routing(&format!("{TIERS}\nhorizon_calls: 1"));
         let held = short.resolve(
-            asked(
-                TaskType::CodingExplore,
-                warm("bedrock-claude-sonnet-5", 100_000),
-            ),
+            asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000)),
             &priced,
             &nothing(),
         );
@@ -3891,10 +3858,7 @@ rules:
 
         let long = routing(&format!("{TIERS}\nhorizon_calls: 20"));
         let moved = long.resolve(
-            asked(
-                TaskType::CodingExplore,
-                warm("bedrock-claude-sonnet-5", 100_000),
-            ),
+            asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000)),
             &priced,
             &nothing(),
         );
@@ -3914,10 +3878,7 @@ rules:
             ev.saving_usd() + 1.0
         ));
         let route = damped.resolve(
-            asked(
-                TaskType::CodingExplore,
-                warm("bedrock-claude-sonnet-5", 100_000),
-            ),
+            asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000)),
             &priced,
             &nothing(),
         );
@@ -3933,7 +3894,7 @@ rules:
     fn a_probe_that_did_not_answer_holds_and_says_so() {
         let route = routing(TIERS).resolve(
             asked(
-                TaskType::CodingExplore,
+                "coding:explore",
                 running("bedrock-claude-opus-5", Probe::Unavailable),
             ),
             &priced,
@@ -3950,7 +3911,7 @@ rules:
     fn a_probe_that_did_not_answer_still_lets_an_escalation_through() {
         let route = routing(TIERS).resolve(
             asked(
-                TaskType::CodingPlan,
+                "coding:plan",
                 running("bedrock-claude-haiku-4-5", Probe::Unavailable),
             ),
             &priced,
@@ -3966,10 +3927,7 @@ rules:
     #[test]
     fn a_downgrade_that_cannot_be_priced_holds() {
         let route = routing(TIERS).resolve(
-            asked(
-                TaskType::CodingExplore,
-                warm("bedrock-claude-opus-5", 100_000),
-            ),
+            asked("coding:explore", warm("bedrock-claude-opus-5", 100_000)),
             &unpriced,
             &nothing(),
         );
@@ -3984,7 +3942,7 @@ rules:
     #[test]
     fn a_decision_with_no_incumbent_just_applies_the_rule() {
         let route = routing(TIERS).resolve(
-            asked(TaskType::CodingExplore, Incumbent::None),
+            asked("coding:explore", Incumbent::None),
             &unpriced,
             &nothing(),
         );
@@ -3999,7 +3957,7 @@ rules:
     #[test]
     fn an_incumbent_outside_the_ladder_has_no_rank_to_compare() {
         let route = routing(TIERS).resolve(
-            asked(TaskType::CodingExplore, warm("gpt-5.6-sol", 100_000)),
+            asked("coding:explore", warm("gpt-5.6-sol", 100_000)),
             &priced,
             &nothing(),
         );
@@ -4024,11 +3982,7 @@ rules:
         let routing = routing(TIERS);
 
         // Applied: the rules chose and the choice stuck, so the two agree.
-        let moved = routing.resolve(
-            asked(TaskType::CodingPlan, Incumbent::None),
-            &priced,
-            &nothing(),
-        );
+        let moved = routing.resolve(asked("coding:plan", Incumbent::None), &priced, &nothing());
         assert_eq!(moved.predicted.as_deref(), Some("bedrock-claude-opus-5"));
         assert_eq!(moved.predicted.as_deref(), Some(moved.model.as_str()));
 
@@ -4036,10 +3990,7 @@ rules:
         // the rules had named. Here they happen to agree; the case below is the
         // one that matters.
         let equal = routing.resolve(
-            asked(
-                TaskType::CodingImplement,
-                warm("bedrock-claude-sonnet-5", 100_000),
-            ),
+            asked("coding:implement", warm("bedrock-claude-sonnet-5", 100_000)),
             &priced,
             &nothing(),
         );
@@ -4050,10 +4001,7 @@ rules:
         // `route_reason` says `inherited` exactly as a continuation would. This
         // field is the only thing that tells them apart.
         let held = short.resolve(
-            asked(
-                TaskType::CodingExplore,
-                warm("bedrock-claude-sonnet-5", 100_000),
-            ),
+            asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000)),
             &priced,
             &nothing(),
         );
@@ -4096,10 +4044,7 @@ rules:
     fn a_target_that_will_not_resolve_holds_on_the_incumbent() {
         let nothing_resolves = |_: &str| None;
         let route = routing(TIERS).resolve(
-            asked(
-                TaskType::CodingPlan,
-                warm("bedrock-claude-haiku-4-5", 50_000),
-            ),
+            asked("coding:plan", warm("bedrock-claude-haiku-4-5", 50_000)),
             &nothing_resolves,
             &nothing(),
         );
@@ -4119,10 +4064,7 @@ rules:
             })
         };
         let route = routing(TIERS).resolve(
-            asked(
-                TaskType::CodingPlan,
-                warm("bedrock-claude-haiku-4-5", 50_000),
-            ),
+            asked("coding:plan", warm("bedrock-claude-haiku-4-5", 50_000)),
             &no_credential,
             &nothing(),
         );
@@ -4136,7 +4078,7 @@ rules:
     fn an_unservable_target_with_no_incumbent_takes_the_default() {
         let nothing_resolves = |_: &str| None;
         let route = routing(TIERS).resolve(
-            asked(TaskType::CodingExplore, Incumbent::None),
+            asked("coding:explore", Incumbent::None),
             &nothing_resolves,
             &nothing(),
         );
@@ -4225,7 +4167,10 @@ rules:
             (Classification::Failed, RouteReason::ClassifierError),
         ] {
             let route = routing.resolve(
-                decides(classification, warm("bedrock-claude-haiku-4-5", 100_000)),
+                decides(
+                    classification.clone(),
+                    warm("bedrock-claude-haiku-4-5", 100_000),
+                ),
                 &priced,
                 &nothing(),
             );
@@ -4285,7 +4230,7 @@ rules:
             decides(Classification::NotAttempted, Incumbent::None),
             decides(Classification::TimedOut, Incumbent::None),
             decides(Classification::Failed, Incumbent::None),
-            asked(TaskType::CodingDebug, Incumbent::None),
+            asked("coding:debug", Incumbent::None),
             Basis::Harness(HarnessPrompt::HarnessThread),
             Basis::Inherited(PinLookup::Missing),
             Basis::Inherited(PinLookup::Unavailable),
@@ -4381,12 +4326,7 @@ rules:
     #[test]
     fn a_target_that_already_holds_the_prefix_is_not_charged_to_rebuild_it() {
         let routing = routing(&format!("{TIERS}\nhorizon_calls: 1"));
-        let basis = || {
-            asked(
-                TaskType::CodingExplore,
-                warm("bedrock-claude-sonnet-5", 100_000),
-            )
-        };
+        let basis = || asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000));
 
         let cold = routing.resolve(
             basis(),
@@ -4445,10 +4385,7 @@ rules:
     fn an_unavailable_probe_on_the_target_prices_as_cold() {
         let routing = routing(&format!("{TIERS}\nhorizon_calls: 1"));
         let route = routing.resolve(
-            asked(
-                TaskType::CodingExplore,
-                warm("bedrock-claude-sonnet-5", 100_000),
-            ),
+            asked("coding:explore", warm("bedrock-claude-sonnet-5", 100_000)),
             &holding("bedrock-claude-haiku-4-5", Probe::Unavailable),
             &nothing(),
         );

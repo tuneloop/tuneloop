@@ -90,33 +90,43 @@ impl Default for Signals {
 }
 
 impl Signals {
-    /// `task_type` and `complexity`, with today's values in today's order.
+    /// `task_type` and `complexity`, with the values and wording the
+    /// classifier has always used.
+    ///
+    /// **This is data, not a type.** Before signals.md these were the enums
+    /// `TaskType` and `Complexity`, ported exactly from `classify-turns.ts`;
+    /// they are now the list a migration copies into an organization once,
+    /// and after that the organization's own rows are the authority. An
+    /// organization may delete `other` or add `coding:migration`, and nothing
+    /// in this binary has an opinion about it.
     pub fn seed() -> Self {
-        use crate::classify::{Complexity, TaskType};
+        let values = |values: &[(&str, &str)]| {
+            values
+                .iter()
+                .map(|(name, description)| SignalValue {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                })
+                .collect()
+        };
         Signals(vec![
             Signal {
                 name: "task_type".into(),
                 method: Method::Llm,
-                description: String::new(),
-                values: TaskType::ALL
-                    .iter()
-                    .map(|t| SignalValue {
-                        name: t.as_str().into(),
-                        description: String::new(),
-                    })
-                    .collect(),
+                description: "the USER'S GOAL, not the agent's activity (an implement task\n\
+                              where the agent reads code all turn is still coding:implement)."
+                    .into(),
+                values: values(&SEED_TASK_TYPES.map(|t| (t, ""))),
             },
             Signal {
                 name: "complexity".into(),
                 method: Method::Llm,
-                description: String::new(),
-                values: Complexity::ALL
-                    .iter()
-                    .map(|c| SignalValue {
-                        name: c.as_str().into(),
-                        description: String::new(),
-                    })
-                    .collect(),
+                description: "how big the TASK this turn advances looked WHEN IT\n\
+                              WAS ASKED \u{2014} no hindsight. Complexity belongs to the task, so every turn\n\
+                              inside it inherits it: \"do phase 5 now\" inside a multi-phase build is\n\
+                              substantial, because the task is the build, not the phase."
+                    .into(),
+                values: values(&SEED_COMPLEXITIES),
             },
         ])
     }
@@ -134,5 +144,290 @@ impl Signals {
     }
 }
 
+/// `task_type`'s seed values, in `classify-turns.ts`'s order.
+pub const SEED_TASK_TYPES: [&str; 10] = [
+    "coding:plan",
+    "coding:implement",
+    "coding:debug",
+    "coding:review",
+    "coding:explore",
+    "coding:testing",
+    "writing:doc",
+    "writing:email",
+    "writing:summary",
+    "other",
+];
+
+/// `complexity`'s seed values, in `classify-turns.ts`'s order, with the
+/// descriptions the prompt has always carried under them.
+pub const SEED_COMPLEXITIES: [(&str, &str); 4] = [
+    (
+        "trivial",
+        "one-liner; no thought required (typo, rename, bump a constant)",
+    ),
+    ("routine", "clear scope, known shape, one or two files"),
+    (
+        "substantial",
+        "multi-file, design decisions needed, but bounded",
+    ),
+    ("open-ended", "ambiguous scope, exploratory, will iterate"),
+];
+
 /// What one turn carries: a value per signal it has, keyed by signal name.
 pub type Labels = BTreeMap<String, String>;
+
+/// At most this many `llm` signals. The one bound with teeth: the tool
+/// schema's output tokens scale with it, and so does the wait in front of a
+/// developer's first token (signals.md §10).
+pub const MAX_LLM_SIGNALS: usize = 8;
+pub const MAX_VALUES: usize = 32;
+pub const MAX_VALUE_LEN: usize = 64;
+
+/// Names a signal may not take, because `x-tuneloop-<name>` already means
+/// something or because the name is already a key in `match:`.
+///
+/// Checked on the name rather than at request time: a signal that cannot be
+/// read is a configuration error, not a runtime miss (§7).
+pub const RESERVED: [&str; 3] = [
+    // `x-tuneloop-key` is the gateway credential. A signal reading it would
+    // put a secret on the row and into a routing rule.
+    "key",
+    // `x-tuneloop-route-model` is a response header: what served the request.
+    "route_model",
+    // Already a key in `match:`, derived by the gateway rather than defined.
+    "harness_prompt",
+];
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SignalError {
+    #[error(
+        "signal `{0}`: names are [a-z][a-z0-9_]* -- a signal name is a key in `match:`, a key \
+         on the row, and (with `_` as `-`) a header name"
+    )]
+    BadName(String),
+    #[error("signal `{0}` is defined twice")]
+    Duplicate(String),
+    #[error(
+        "signal `{0}` is reserved: `x-tuneloop-{header}` or the `match:` key already means \
+         something else",
+        header = .0.replace('_', "-")
+    )]
+    Reserved(String),
+    #[error(
+        "signal `{0}` is an llm signal with no values. The value set is the classifier schema's \
+         enum; a classifier that may answer anything answers nothing a rule can be written \
+         against"
+    )]
+    NoValues(String),
+    #[error(
+        "signal `{0}` is a header signal with values. A header's values are whatever the client \
+         sends, so a declared list would be a second list nothing checks against reality"
+    )]
+    HeaderValues(String),
+    #[error("signal `{signal}` has {count} values; at most {MAX_VALUES}")]
+    TooManyValues { signal: String, count: usize },
+    #[error(
+        "signal `{signal}` value `{value}` is not usable: values are 1-{MAX_VALUE_LEN} printable \
+         characters with no `*`, which is the glob character in `match:`"
+    )]
+    BadValue { signal: String, value: String },
+    #[error("signal `{signal}` lists value `{value}` twice")]
+    DuplicateValue { signal: String, value: String },
+    #[error(
+        "{count} llm signals; at most {MAX_LLM_SIGNALS}. Every one is a field of the classifier's \
+         tool call, in front of a developer's first token"
+    )]
+    TooManyLlmSignals { count: usize },
+    #[error(
+        "signal `{0}` is an llm signal and there is no `classifier:`. A blank classifier means \
+         \"leave turns unlabelled\", and must not also mean \"and silently ignore the signals \
+         you defined\""
+    )]
+    NoClassifier(String),
+}
+
+impl SignalError {
+    /// The signal the error is about, for attaching it to a field. `None` for
+    /// the one error about the set as a whole.
+    pub fn signal(&self) -> Option<&str> {
+        match self {
+            SignalError::BadName(s)
+            | SignalError::Duplicate(s)
+            | SignalError::Reserved(s)
+            | SignalError::NoValues(s)
+            | SignalError::HeaderValues(s)
+            | SignalError::NoClassifier(s) => Some(s),
+            SignalError::TooManyValues { signal, .. }
+            | SignalError::BadValue { signal, .. }
+            | SignalError::DuplicateValue { signal, .. } => Some(signal),
+            SignalError::TooManyLlmSignals { .. } => None,
+        }
+    }
+}
+
+fn is_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn is_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_VALUE_LEN
+        && !value.contains('*')
+        && value.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+        && value.trim() == value
+}
+
+impl Signals {
+    /// Everything checkable about the list on its own.
+    pub fn check(&self) -> Result<(), SignalError> {
+        let mut seen = std::collections::HashSet::new();
+        for signal in &self.0 {
+            if !is_name(&signal.name) {
+                return Err(SignalError::BadName(signal.name.clone()));
+            }
+            if RESERVED.contains(&signal.name.as_str()) {
+                return Err(SignalError::Reserved(signal.name.clone()));
+            }
+            if !seen.insert(signal.name.as_str()) {
+                return Err(SignalError::Duplicate(signal.name.clone()));
+            }
+            match signal.method {
+                Method::Header if !signal.values.is_empty() => {
+                    return Err(SignalError::HeaderValues(signal.name.clone()));
+                }
+                Method::Header => {}
+                Method::Llm => {
+                    if signal.values.is_empty() {
+                        return Err(SignalError::NoValues(signal.name.clone()));
+                    }
+                    if signal.values.len() > MAX_VALUES {
+                        return Err(SignalError::TooManyValues {
+                            signal: signal.name.clone(),
+                            count: signal.values.len(),
+                        });
+                    }
+                    let mut values = std::collections::HashSet::new();
+                    for value in &signal.values {
+                        if !is_value(&value.name) {
+                            return Err(SignalError::BadValue {
+                                signal: signal.name.clone(),
+                                value: value.name.clone(),
+                            });
+                        }
+                        if !values.insert(value.name.as_str()) {
+                            return Err(SignalError::DuplicateValue {
+                                signal: signal.name.clone(),
+                                value: value.name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let llm = self.llm().count();
+        if llm > MAX_LLM_SIGNALS {
+            return Err(SignalError::TooManyLlmSignals { count: llm });
+        }
+        Ok(())
+    }
+
+    /// The signals the classifier answers, in order.
+    pub fn llm(&self) -> impl Iterator<Item = &Signal> {
+        self.0.iter().filter(|s| s.method == Method::Llm)
+    }
+
+    /// The signals read from request headers, in order.
+    pub fn header(&self) -> impl Iterator<Item = &Signal> {
+        self.0.iter().filter(|s| s.method == Method::Header)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signals(yaml: &str) -> Signals {
+        serde_yaml::from_str(yaml).expect("parses")
+    }
+
+    #[test]
+    fn the_seed_checks_out() {
+        Signals::seed()
+            .check()
+            .expect("the seed is a valid signal list");
+    }
+
+    #[test]
+    fn a_signal_list_parses_in_the_documented_shape() {
+        let parsed = signals(
+            r#"
+- name: complexity
+  method: llm
+  description: how big
+  values:
+    - {name: trivial, description: "one-liner"}
+    - {name: open-ended}
+- name: repo
+  method: header
+"#,
+        );
+        parsed.check().expect("valid");
+        assert_eq!(parsed.0[0].values[0].description, "one-liner");
+        assert_eq!(
+            parsed.header().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["repo"]
+        );
+    }
+
+    #[test]
+    fn each_refusal_fires() {
+        type Expect = fn(&SignalError) -> bool;
+        let cases: [(&str, Expect); 8] = [
+            ("- {name: Repo, method: header}", |e| {
+                matches!(e, SignalError::BadName(_))
+            }),
+            ("- {name: key, method: header}", |e| {
+                matches!(e, SignalError::Reserved(_))
+            }),
+            ("- {name: harness_prompt, method: header}", |e| {
+                matches!(e, SignalError::Reserved(_))
+            }),
+            (
+                "- {name: repo, method: header}\n- {name: repo, method: header}",
+                |e| matches!(e, SignalError::Duplicate(_)),
+            ),
+            ("- {name: domain, method: llm}", |e| {
+                matches!(e, SignalError::NoValues(_))
+            }),
+            ("- {name: repo, method: header, values: [{name: a}]}", |e| {
+                matches!(e, SignalError::HeaderValues(_))
+            }),
+            ("- {name: d, method: llm, values: [{name: \"a*\"}]}", |e| {
+                matches!(e, SignalError::BadValue { .. })
+            }),
+            (
+                "- {name: d, method: llm, values: [{name: a}, {name: a}]}",
+                |e| matches!(e, SignalError::DuplicateValue { .. }),
+            ),
+        ];
+        for (yaml, expected) in cases {
+            let error = signals(yaml).check().expect_err(yaml);
+            assert!(expected(&error), "{yaml}: {error:?}");
+        }
+
+        let nine: String = (0..9)
+            .map(|i| format!("- {{name: s{i}, method: llm, values: [{{name: a}}]}}\n"))
+            .collect();
+        assert_eq!(
+            signals(&nine).check(),
+            Err(SignalError::TooManyLlmSignals { count: 9 })
+        );
+        let many: String = (0..33).map(|i| format!("{{name: v{i}}},")).collect();
+        assert!(matches!(
+            signals(&format!("- {{name: d, method: llm, values: [{many}]}}")).check(),
+            Err(SignalError::TooManyValues { count: 33, .. })
+        ));
+    }
+}

@@ -485,8 +485,13 @@ async fn route(
 
     axum::Json(serde_json::json!({
         "model": pin.model,
-        "task_type": pin.task_type,
-        "predicted_complexity": pin.complexity,
+        // Top-level aliases, kept although the columns they were named for are
+        // gone: the statusline scripts read these names, and those scripts
+        // live on developer machines outside the deploy cycle (signals.md §9).
+        // `signals` below is the whole answer.
+        "task_type": pin.label("task_type"),
+        "predicted_complexity": pin.label("complexity"),
+        "signals": pin.signals,
         // `null` rather than absent: a model in no tier is the honest answer
         // (`tier_of` says so), and the renderer must show a line with no tier
         // rather than invent a rank for it.
@@ -503,6 +508,7 @@ fn route_state(state: &str) -> Response {
         "model": serde_json::Value::Null,
         "task_type": serde_json::Value::Null,
         "predicted_complexity": serde_json::Value::Null,
+        "signals": serde_json::Value::Null,
         "tier": serde_json::Value::Null,
         "state": state,
     }))
@@ -1688,11 +1694,10 @@ async fn route_auto(
             // the deadline, which is the number that says whether the deadline
             // is anywhere near right.
             timings.classified(outcome.took);
-            // Both fields or neither: `labels_of` reads one tool call and
-            // refuses a half-answer, so `zip` is matching the shape the
-            // classifier already guarantees rather than tolerating a new case.
-            let classification = match outcome.task_type.zip(outcome.complexity) {
-                Some((task, complexity)) => Classification::Labelled { task, complexity },
+            // Every field or none: `labels_of` reads one tool call and refuses
+            // a partial answer.
+            let classification = match outcome.labels.clone() {
+                Some(labels) => Classification::Labelled(labels),
                 None => {
                     tracing::warn!(
                         status = outcome.status,
@@ -3040,8 +3045,7 @@ impl ServedBy {
             task_type: in_flight
                 .classified
                 .as_ref()
-                .and_then(|outcome| outcome.task_type)
-                .map(|task_type| task_type.as_str().to_string()),
+                .and_then(|outcome| outcome.labels.as_ref()?.get("task_type").cloned()),
         }
     }
 
@@ -3745,8 +3749,7 @@ providers:
             &PinKey::new(TENANT, &flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-haiku-4-5".to_string(),
-                task_type: None,
-                complexity: None,
+                signals: Default::default(),
                 context_tokens,
             },
             5 * 60 * 1000,
@@ -4206,6 +4209,7 @@ providers:
             "bedrock-claude-haiku-4-5",
             &resolved,
             deadline,
+            tuneloop_core::classify::Question::seed(),
         )
         .expect("a bedrock provider with a bearer token")
     }
@@ -4370,7 +4374,7 @@ providers:
 
         let outcome = flight.classified.expect("a classification was attempted");
         assert_eq!(outcome.status, "timeout");
-        assert_eq!(outcome.task_type, None);
+        assert_eq!(outcome.labels, None);
         assert!(
             outcome.cost_usd.is_none(),
             "nothing was billed for an answer that never came"
@@ -5041,8 +5045,9 @@ providers:
             &PinKey::new(TENANT, &main_flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-opus-5".to_string(),
-                task_type: Some("coding:plan".to_string()),
-                complexity: Some("substantial".to_string()),
+                signals: [("task_type", "coding:plan"), ("complexity", "substantial")]
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .into(),
                 context_tokens: None,
             },
             5 * 60 * 1000,
@@ -5061,8 +5066,9 @@ providers:
             &PinKey::new(TENANT, &sub_flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-haiku-4-5".to_string(),
-                task_type: Some("coding:explore".to_string()),
-                complexity: Some("trivial".to_string()),
+                signals: [("task_type", "coding:explore"), ("complexity", "trivial")]
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .into(),
                 context_tokens: None,
             },
             5 * 60 * 1000,
@@ -5122,8 +5128,9 @@ providers:
             &PinKey::new(TENANT, &flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-opus-5".to_string(),
-                task_type: Some("coding:plan".to_string()),
-                complexity: Some("substantial".to_string()),
+                signals: [("task_type", "coding:plan"), ("complexity", "substantial")]
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .into(),
                 context_tokens: Some(41_928),
             },
             5 * 60 * 1000,
@@ -5211,8 +5218,9 @@ providers:
                 &PinKey::new(TENANT, &flight.lineage),
                 &tuneloop_core::pin::Pin {
                     model: "gpt-6-astra".to_string(),
-                    task_type: Some("coding:implement".to_string()),
-                    complexity: Some("routine".to_string()),
+                    signals: [("task_type", "coding:implement"), ("complexity", "routine")]
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .into(),
                     context_tokens: None,
                 },
                 5 * 60 * 1000,
@@ -5608,8 +5616,7 @@ providers:
             &PinKey::new(org_id, &flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-haiku-4-5".to_string(),
-                task_type: None,
-                complexity: None,
+                signals: Default::default(),
                 context_tokens: None,
             },
             5 * 60 * 1000,

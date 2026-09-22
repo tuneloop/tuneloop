@@ -257,6 +257,21 @@ pub enum ValidationError {
         message: String,
     },
 
+    /// Something about the `signals:` list itself -- a name, a value, a bound,
+    /// or an `llm` signal with no classifier to answer it. `signal` is the one
+    /// it is about, or null for a bound on the list as a whole.
+    InvalidSignal {
+        signal: Option<String>,
+        message: String,
+    },
+    /// A classifier prompt template with a placeholder missing, doubled or
+    /// unknown. `field` is `classifier.system_prompt` or
+    /// `classifier.user_template`.
+    InvalidTemplate {
+        field: String,
+        message: String,
+    },
+
     NoTiers {
         message: String,
     },
@@ -486,6 +501,14 @@ fn from_config_error(err: config::ConfigError) -> ValidationError {
             message,
         },
         E::Routing(source) => from_routing_error(*source),
+        E::Template(source) => ValidationError::InvalidTemplate {
+            field: source.field().to_string(),
+            message,
+        },
+        E::Signal(source) => ValidationError::InvalidSignal {
+            signal: source.signal().map(str::to_string),
+            message,
+        },
         E::MissingPrice {
             provider,
             model,
@@ -691,14 +714,8 @@ pub struct ProviderTypeEntry {
 
 pub fn vocabulary() -> Vocabulary {
     Vocabulary {
-        task_type: crate::classify::TaskType::ALL
-            .iter()
-            .map(|t| t.as_str())
-            .collect(),
-        complexity: crate::classify::Complexity::ALL
-            .iter()
-            .map(|c| c.as_str())
-            .collect(),
+        task_type: crate::signal::SEED_TASK_TYPES.to_vec(),
+        complexity: crate::signal::SEED_COMPLEXITIES.map(|(c, _)| c).to_vec(),
         harness_prompt: crate::turn::HarnessPrompt::ALL
             .iter()
             .map(|p| p.as_str())
