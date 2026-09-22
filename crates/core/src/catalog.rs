@@ -45,17 +45,20 @@ pub enum ProviderType {
     OpenCodeGo,
     #[serde(rename = "bedrock")]
     Bedrock,
+    #[serde(rename = "fireworks")]
+    Fireworks,
 }
 
 impl ProviderType {
     /// Every type, for the control plane's type picker.
-    pub const ALL: [ProviderType; 6] = [
+    pub const ALL: [ProviderType; 7] = [
         ProviderType::AnthropicSubscription,
         ProviderType::AnthropicPlatform,
         ProviderType::OpenaiSubscription,
         ProviderType::OpenaiPlatform,
         ProviderType::OpenCodeGo,
         ProviderType::Bedrock,
+        ProviderType::Fireworks,
     ];
 
     /// The spelling in a document, and this type's key in `providers.json`.
@@ -69,6 +72,7 @@ impl ProviderType {
             ProviderType::OpenaiPlatform => "openai-platform",
             ProviderType::OpenCodeGo => "opencode-go",
             ProviderType::Bedrock => "bedrock",
+            ProviderType::Fireworks => "fireworks",
         }
     }
 

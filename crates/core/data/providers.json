@@ -4,6 +4,9 @@
     "claude-fable-5-1": {
       "context_1m": true
     },
+    "claude-opus-5-5": {
+      "context_1m": true
+    },
     "claude-opus-5": {
       "context_1m": true
     },
@@ -31,6 +34,9 @@
       "models": [
         {
           "id": "claude-fable-5-1"
+        },
+        {
+          "id": "claude-opus-5-5"
         },
         {
           "id": "claude-opus-5"
@@ -69,6 +75,9 @@
       "models": [
         {
           "id": "claude-fable-5-1"
+        },
+        {
+          "id": "claude-opus-5-5"
         },
         {
           "id": "claude-opus-5"
@@ -111,6 +120,12 @@
           "id": "gpt-6-astra"
         },
         {
+          "id": "gpt-6-sol"
+        },
+        {
+          "id": "gpt-6-luna"
+        },
+        {
           "id": "gpt-5.6-sol"
         },
         {
@@ -141,6 +156,12 @@
       "models": [
         {
           "id": "gpt-6-astra"
+        },
+        {
+          "id": "gpt-6-sol"
+        },
+        {
+          "id": "gpt-6-luna"
         },
         {
           "id": "gpt-5.6-sol"
@@ -285,6 +306,11 @@
           "supports_native_structured_output": false
         },
         {
+          "id": "claude-opus-5-5",
+          "upstream_id": "us.anthropic.claude-opus-5-5",
+          "supports_native_structured_output": false
+        },
+        {
           "id": "claude-opus-5",
           "upstream_id": "us.anthropic.claude-opus-5",
           "supports_native_structured_output": false
@@ -301,6 +327,54 @@
         {
           "id": "claude-opus-4-8",
           "upstream_id": "us.anthropic.claude-opus-4-8"
+        }
+      ]
+    },
+    "fireworks": {
+      "wire": "openai_responses",
+      "base_url": "https://api.fireworks.ai/inference/v1",
+      "billing": "metered",
+      "price_list": "fireworks",
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash",
+          "upstream_id": "accounts/fireworks/models/deepseek-v4p1-flash",
+          "context_1m": true,
+          "price": {
+            "key": "deepseek-v4.1-flash"
+          }
+        },
+        {
+          "id": "qwen3.8-max",
+          "upstream_id": "accounts/fireworks/models/qwen3p8-max",
+          "context_1m": true,
+          "price": {
+            "key": "qwen3.8-max"
+          }
+        },
+        {
+          "id": "glm-5.3",
+          "upstream_id": "accounts/fireworks/models/glm-5p3",
+          "context_1m": true,
+          "price": {
+            "key": "glm-5.3"
+          }
+        },
+        {
+          "id": "glm-5.3-flash",
+          "upstream_id": "accounts/fireworks/models/glm-5p3-flash",
+          "context_1m": true,
+          "price": {
+            "key": "glm-5.3-flash"
+          }
+        },
+        {
+          "id": "kimi-k3",
+          "upstream_id": "accounts/fireworks/models/kimi-k3",
+          "context_1m": true,
+          "price": {
+            "key": "kimi-k3"
+          }
         }
       ]
     }
