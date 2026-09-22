@@ -201,11 +201,7 @@ impl RoutingShadow {
                 // was taken on, and a value nothing acted on would make a
                 // `plan → implement` comparison in R5 read against a label that
                 // arrived after the fact.
-                signals: in_flight
-                    .classified
-                    .as_ref()
-                    .and_then(|outcome| outcome.labels.clone())
-                    .unwrap_or_default(),
+                signals: in_flight.labels().unwrap_or_default(),
                 // How much conversation the provider just read, for the next
                 // turn to be measured against before its own body is parsed.
                 context_tokens: context_tokens(usage),

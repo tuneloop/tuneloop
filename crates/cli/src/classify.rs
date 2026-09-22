@@ -303,17 +303,7 @@ impl<B: BlobStore> Worker<B> {
         self.store
             .client()
             .execute(
-                "update requests set
-                     signals = $2,
-                     classifier_fingerprint = $3,
-                     classifier_status = $4,
-                     classifier_error = $5,
-                     classifier_model = $6,
-                     classifier_input_tokens = $7,
-                     classifier_output_tokens = $8,
-                     classifier_cost_usd = $9,
-                     classifier_ms = $10
-                 where id = $1 and classifier_status = 'running'",
+                tuneloop_core::store::RECORD_CLASSIFICATION,
                 &[
                     &id,
                     &signals,

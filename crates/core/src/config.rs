@@ -1373,6 +1373,7 @@ providers:
         let route = routing.resolve(
             crate::routing::Basis::Decides {
                 classification: crate::routing::Classification::NotAttempted,
+                headers: Default::default(),
                 incumbent: crate::routing::Incumbent::None,
             },
             &crate::routing::unpriced,

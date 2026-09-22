@@ -586,6 +586,18 @@ pub enum RouteReason {
     /// while "was there a decision in hand" is exactly `pin_hit`, recorded
     /// beside it and not lossy.
     ClassifierTimeout,
+    /// No rule reads an `llm` signal, so the blocking classifier call was not
+    /// made, and no rule matched on what the request did carry.
+    ///
+    /// signals.md §8. A header signal is known before the classifier would be
+    /// asked, so an organization whose rules read only headers never waits for
+    /// one on the request path -- the queue worker still labels the turn
+    /// afterwards, because a skipped turn leaves `classifier_status` null. A
+    /// reason of its own because §8's whole argument is that a fall-through
+    /// without one makes a working router and a broken one look identical:
+    /// this is neither `default_tier` (there may well be labels) nor
+    /// `classifier_timeout` (nothing was waited for).
+    ClassifierSkipped,
     /// The same fall-through, because the classifier answered with something
     /// unusable rather than late: an upstream error, a response with no tool
     /// call, a label outside the enum, or a body the extractor could not read
@@ -673,6 +685,7 @@ impl RouteReason {
             RouteReason::DefaultTier
                 | RouteReason::RuleMatched
                 | RouteReason::NoRule
+                | RouteReason::ClassifierSkipped
                 | RouteReason::Inherited
         )
     }
@@ -688,6 +701,7 @@ impl RouteReason {
             RouteReason::Indeterminate => "indeterminate",
             RouteReason::TargetUnresolvable => "target_unresolvable",
             RouteReason::ClassifierTimeout => "classifier_timeout",
+            RouteReason::ClassifierSkipped => "classifier_skipped",
             RouteReason::ClassifierError => "classifier_error",
             RouteReason::WarmthUnavailable => "warmth_unavailable",
             RouteReason::TargetUnavailable => "target_unavailable",
@@ -698,7 +712,7 @@ impl RouteReason {
 
     /// Every reason, so that "are they all distinct" is a test rather than a
     /// hope and a report can enumerate the column.
-    pub const ALL: [RouteReason; 14] = [
+    pub const ALL: [RouteReason; 15] = [
         RouteReason::DefaultTier,
         RouteReason::RuleMatched,
         RouteReason::NoRule,
@@ -709,6 +723,7 @@ impl RouteReason {
         RouteReason::TargetUnresolvable,
         RouteReason::TargetUnavailable,
         RouteReason::ClassifierTimeout,
+        RouteReason::ClassifierSkipped,
         RouteReason::ClassifierError,
         RouteReason::WarmthUnavailable,
         RouteReason::TierIncapable,
@@ -770,6 +785,11 @@ pub enum Basis {
     Decides {
         /// What the classifier managed to say about it.
         classification: Classification,
+        /// The `header` signals the request carried, read before the
+        /// classifier would be asked. Beside `classification` rather than in
+        /// it, because they are there whatever the classifier did -- which is
+        /// what lets an organization with no classifier route on them at all.
+        headers: Labels,
         /// What this lineage is already running on, and what leaving it would
         /// cost. §2's `current` and `warmth` in one value, because a warmth
         /// with no incumbent is not a state this design has.
@@ -804,6 +824,11 @@ pub enum Classification {
     /// which is what [`RouteReason::DefaultTier`] now means and what separates
     /// it from [`RouteReason::NoRule`].
     NotAttempted,
+    /// A classifier is configured and was not asked, because no rule reads an
+    /// `llm` signal (signals.md §8). The rules still run on the header signals
+    /// in [`Basis::Decides::headers`]; where none matches, the reason is
+    /// [`RouteReason::ClassifierSkipped`].
+    Skipped,
     /// It ran and did not answer in time. Hold.
     TimedOut,
     /// It ran and gave back nothing usable. Hold.
@@ -1285,6 +1310,20 @@ impl Routing {
         Ok(())
     }
 
+    /// Whether any rule reads an `llm` signal -- and so whether a deciding
+    /// turn has to wait for the classifier at all (signals.md §8).
+    ///
+    /// Checkable at publish, and the check is on names: a rule stating an
+    /// `llm` signal needs its answer on the request path; a rule on header
+    /// signals or `harness_prompt` alone does not.
+    pub fn reads_llm_signal(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.matches.signals.iter().any(|(name, patterns)| {
+                !patterns.is_empty() && self.signals.get(name).is_some_and(Signal::is_declared)
+            })
+        })
+    }
+
     /// Every model this could route to, resolved through the registry now
     /// rather than on the first request that needs it.
     ///
@@ -1374,8 +1413,9 @@ impl Routing {
             }
             Basis::Decides {
                 classification,
+                headers,
                 incumbent,
-            } => self.decide(classification, incumbent, models, demands),
+            } => self.decide(classification, headers, incumbent, models, demands),
             Basis::Inherited(pin) => self.inherit(pin, models, demands),
             Basis::Indeterminate(pin) => {
                 // Two of §8's rows apply at once here — "body unparseable" and,
@@ -1405,17 +1445,26 @@ impl Routing {
     fn decide(
         &self,
         classification: Classification,
+        headers: Labels,
         incumbent: Incumbent,
         models: &dyn Models,
         demands: &Demands,
     ) -> Route {
+        let skipped = classification == Classification::Skipped;
         let labels = match classification {
-            Classification::Labelled(labels) => Some(labels),
+            Classification::Labelled(mut labels) => {
+                labels.extend(headers);
+                Some(labels)
+            }
+            // Nothing was asked, or nothing needed asking: the rules read what
+            // the request carried, which may be nothing at all.
+            Classification::NotAttempted | Classification::Skipped => {
+                (!headers.is_empty()).then_some(headers)
+            }
             // No label to match on at all, which is what `default_tier` now
             // means. The rules are still consulted -- they simply cannot read
             // on a dimension this turn does not have -- and with no
             // `harness_prompt` either, nothing can match.
-            Classification::NotAttempted => None,
             // §8's fall-throughs: hold rather than deciding blind. Unknown
             // must default to hold, which is the same rule that makes an
             // unavailable probe read warm. A classifier that is down would
@@ -1453,7 +1502,12 @@ impl Routing {
             // shipped config no longer names it: the classifier says `other`
             // when there is not enough in the turn to tell, which is a
             // statement about our confidence and not about the work.
-            let mut held = self.hold_or_default(incumbent, target.reason, models, demands);
+            let reason = if skipped {
+                RouteReason::ClassifierSkipped
+            } else {
+                target.reason
+            };
+            let mut held = self.hold_or_default(incumbent, reason, models, demands);
             // The counterfactual still records where the rules came out, so
             // `predicted_model != route_model` keeps meaning "something held
             // this" whether the something was the arithmetic or the absence of
@@ -2854,6 +2908,7 @@ rules:
     fn decides(classification: Classification, incumbent: Incumbent) -> Basis {
         Basis::Decides {
             classification,
+            headers: Default::default(),
             incumbent,
         }
     }
@@ -3387,6 +3442,136 @@ rules:
         routing.rules.reverse();
         let (route, _) = routing.by_rules(Some(&labels), None, &unpriced, &nothing());
         assert_eq!(route.tier, "t3");
+    }
+
+    /// A routing document on `repo` alone, with the seed plus that header.
+    fn by_repo() -> Routing {
+        let mut routing: Routing = serde_yaml::from_str(
+            r#"
+model_id: tuneloop-auto
+default_tier: t3
+tiers:
+  - id: t1
+    options: [{model: bedrock-claude-haiku-4-5}]
+  - id: t3
+    options: [{model: bedrock-claude-opus-5}]
+rules:
+  - match: {repo: ["acme/docs-*"]}
+    tier: t1
+"#,
+        )
+        .expect("parses");
+        routing.signals = with_repo();
+        routing.check().expect("valid");
+        routing
+    }
+
+    fn sent_repo(repo: &str) -> Labels {
+        Labels::from([("repo".to_string(), repo.to_string())])
+    }
+
+    /// signals.md §8's precondition: whether any rule needs the classifier's
+    /// answer is a question about names, checkable at publish.
+    #[test]
+    fn only_a_rule_on_an_llm_signal_needs_the_classifier() {
+        assert!(!by_repo().reads_llm_signal());
+        assert!(routing(TIERS).reads_llm_signal());
+        let mut harness_only = routing(TIERS);
+        harness_only.rules.truncate(1);
+        assert!(
+            !harness_only.reads_llm_signal(),
+            "a harness_prompt rule is a string match on the request, not a classification"
+        );
+    }
+
+    /// A header rule fires on a turn the classifier was never asked about --
+    /// skipped, or with no classifier configured at all.
+    #[test]
+    fn a_header_rule_routes_a_turn_nothing_classified() {
+        let routing = by_repo();
+        for classification in [Classification::Skipped, Classification::NotAttempted] {
+            let route = routing.resolve(
+                Basis::Decides {
+                    classification: classification.clone(),
+                    headers: sent_repo("acme/docs-site"),
+                    incumbent: Incumbent::None,
+                },
+                &priced,
+                &nothing(),
+            );
+            assert_eq!(route.tier, "t1", "{classification:?}");
+            assert_eq!(route.reason, RouteReason::RuleMatched, "{classification:?}");
+        }
+    }
+
+    /// Skipped and matched nothing: its own reason, distinct from
+    /// `default_tier` and `classifier_timeout`, and it holds like any other
+    /// turn that found no rule.
+    #[test]
+    fn a_skipped_turn_matching_no_rule_says_so_and_holds() {
+        let routing = by_repo();
+        let route = routing.resolve(
+            Basis::Decides {
+                classification: Classification::Skipped,
+                headers: sent_repo("acme/api"),
+                incumbent: warm("bedrock-claude-haiku-4-5", 100_000),
+            },
+            &priced,
+            &nothing(),
+        );
+        assert_eq!(route.reason, RouteReason::ClassifierSkipped);
+        assert_eq!(
+            route.model, "bedrock-claude-haiku-4-5",
+            "held, not escalated"
+        );
+
+        let unheadered = routing.resolve(
+            Basis::Decides {
+                classification: Classification::Skipped,
+                headers: Labels::new(),
+                incumbent: Incumbent::None,
+            },
+            &priced,
+            &nothing(),
+        );
+        assert_eq!(unheadered.reason, RouteReason::ClassifierSkipped);
+        assert_eq!(unheadered.tier, "t3");
+    }
+
+    /// Headers and the classifier's answer are one set of labels to the rules.
+    #[test]
+    fn header_labels_join_the_classifiers() {
+        let mut routing = by_repo();
+        routing.rules.push(Rule {
+            matches: matching(&[("repo", &["acme/docs-*"]), ("task_type", &["coding:plan"])]),
+            tier: "t3".into(),
+        });
+        routing.check().expect("nested");
+        let mut labels = Labels::from([
+            ("task_type".to_string(), "coding:plan".to_string()),
+            ("complexity".to_string(), "routine".to_string()),
+        ]);
+        let route = routing.resolve(
+            Basis::Decides {
+                classification: Classification::Labelled(labels.clone()),
+                headers: sent_repo("acme/docs-site"),
+                incumbent: Incumbent::None,
+            },
+            &priced,
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t3", "the narrower rule reads both sources");
+        labels.insert("task_type".into(), "coding:debug".into());
+        let route = routing.resolve(
+            Basis::Decides {
+                classification: Classification::Labelled(labels),
+                headers: sent_repo("acme/docs-site"),
+                incumbent: Incumbent::None,
+            },
+            &priced,
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t1");
     }
 
     /// A dimension no signal defines is refused by name, the way a misspelled

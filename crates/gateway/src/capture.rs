@@ -173,6 +173,13 @@ pub struct InFlight {
     /// leaving it unset is not merely tidy, it is what schedules the row for
     /// the worker instead.
     pub classified: Option<crate::classifier::Outcome>,
+    /// The `header` signals a deciding turn carried (signals.md §7), read
+    /// before the classifier would be asked. Empty everywhere else.
+    ///
+    /// Recorded on the row and in the pin beside whatever the classifier
+    /// said, because a header value is a client's *claim* and a rule may route
+    /// on it -- the row is where that claim stays auditable.
+    pub header_labels: tuneloop_core::signal::Labels,
     pub upstream_url: String,
     pub stream: bool,
     /// Which wire shape arrived. Decides how the request body is measured and
@@ -212,6 +219,17 @@ pub struct InFlight {
 }
 
 impl InFlight {
+    /// Every label this turn carries: the headers it sent, and what the
+    /// request-path classifier answered. `None` when there is neither, so an
+    /// unlabelled row stays null rather than becoming `{}`.
+    pub fn labels(&self) -> Option<tuneloop_core::signal::Labels> {
+        let mut labels = self.header_labels.clone();
+        if let Some(answered) = self.classified.as_ref().and_then(|o| o.labels.as_ref()) {
+            labels.extend(answered.clone());
+        }
+        (!labels.is_empty()).then_some(labels)
+    }
+
     /// Carry a routing decision onto the record. A no-op for named traffic,
     /// where there is no decision to carry.
     pub fn record_route(&mut self, route: Option<tuneloop_core::routing::Route>) {
@@ -327,6 +345,7 @@ impl InFlight {
             pin_read: None,
             warmth_probe: None,
             classified: None,
+            header_labels: Default::default(),
             upstream_url: String::new(),
             stream: false,
             wire: Wire::AnthropicMessages,
@@ -808,8 +827,10 @@ fn build_record(captured: &Captured) -> CaptureRecord {
     // where `classifier_status is null`, so leaving these unset is what hands
     // the row over, and setting them is what stops one turn being labelled and
     // billed twice.
+    // Header labels are recorded whether or not a classifier ran -- including
+    // on a turn §8 skipped, which the worker labels later and merges into.
+    record.signals = in_flight.labels();
     if let Some(outcome) = &in_flight.classified {
-        record.signals = outcome.labels.clone();
         record.classifier_fingerprint = outcome.fingerprint.clone();
         record.classifier_status = Some(outcome.status.to_string());
         record.classifier_error = outcome.error.clone();

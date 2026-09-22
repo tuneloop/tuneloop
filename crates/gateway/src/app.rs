@@ -1160,6 +1160,7 @@ async fn proxy(
                     ..routing.resolve(
                         Basis::Decides {
                             classification: Classification::NotAttempted,
+                            headers: Default::default(),
                             incumbent: Incumbent::None,
                         },
                         &models,
@@ -1641,8 +1642,17 @@ async fn route_auto(
     // the turns §3's `{model, task_type}` has somewhere to put a label.
     let lineage = in_flight.lineage.clone();
     let now_ms = in_flight.received_at_ms;
+    // Header signals are known now, before any classifier is asked -- which is
+    // what makes §8's skip possible: when no rule reads an `llm` signal, the
+    // blocking call has nothing to contribute to this decision and is not
+    // made. The label is not lost; the row is left for the queue worker, which
+    // labels it off the path.
+    let headers = tuneloop_core::signal::read_headers(&routing.signals, header);
+    in_flight.header_labels = headers.clone();
+    let skipped = org.classifier.is_some() && !routing.reads_llm_signal();
+    let classifier = org.classifier.as_ref().filter(|_| !skipped);
     let (classified, standing) = tokio::join!(
-        classify_turn(org.classifier.as_ref(), wire, header, parsed.as_ref()),
+        classify_turn(classifier, wire, header, parsed.as_ref()),
         incumbent_of(
             pins,
             prefixes,
@@ -1715,12 +1725,14 @@ async fn route_auto(
             in_flight.classified = Some(outcome);
             classification
         }
+        None if skipped => Classification::Skipped,
         None => Classification::NotAttempted,
     };
 
     let route = routing.resolve(
         Basis::Decides {
             classification,
+            headers,
             incumbent,
         },
         &models,
@@ -3774,9 +3786,33 @@ providers:
         body: &str,
         headers: &HeaderMap,
     ) -> (Route, Option<PinLookup>, InFlight) {
+        // A classifier is only asked when a rule reads what it answers
+        // (signals.md §8), so a test that brings one brings a rule too. It
+        // names the default tier, so where it matches changes the reason and
+        // nothing else.
+        let mut tiers = branch_tiers();
+        if classifier.is_some() {
+            tiers.rules.push(tuneloop_core::routing::Rule {
+                matches: tuneloop_core::routing::Match {
+                    signals: [("task_type".to_string(), vec!["writing:email".to_string()])].into(),
+                    ..Default::default()
+                },
+                tier: "t3".to_string(),
+            });
+        }
+        routed_on(classifier, tiers, body, headers).await
+    }
+
+    /// [`routed_with`], on a ladder of the test's choosing.
+    async fn routed_on(
+        classifier: Option<crate::classifier::Classifier>,
+        tiers: Routing,
+        body: &str,
+        headers: &HeaderMap,
+    ) -> (Route, Option<PinLookup>, InFlight) {
         let org = OrgRuntime {
             classifier,
-            ..org_runtime(branch_registry(), Some(branch_tiers()))
+            ..org_runtime(branch_registry(), Some(tiers))
         };
         let routing = org.routing.as_ref().expect("a ladder");
         let (pins, _) = held_on_haiku().await;
@@ -4378,6 +4414,62 @@ providers:
         assert!(
             outcome.cost_usd.is_none(),
             "nothing was billed for an answer that never came"
+        );
+    }
+
+    /// signals.md §8: with no rule reading an `llm` signal the classifier has
+    /// nothing to contribute, so it is not asked -- here a silent one, which
+    /// would otherwise cost its whole deadline. The row is left unlabelled for
+    /// the worker, and the reason says why nothing matched.
+    #[tokio::test]
+    async fn a_turn_no_rule_needs_classified_does_not_wait_for_the_classifier() {
+        let classifier = silent_classifier(Duration::from_secs(30)).await;
+        let started = std::time::Instant::now();
+        let (route, _, flight) = routed_on(
+            Some(classifier),
+            branch_tiers(),
+            &ask("add a retry"),
+            &HeaderMap::new(),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(5), "it waited");
+        assert_eq!(route.reason, RouteReason::ClassifierSkipped);
+        assert!(
+            flight.classified.is_none(),
+            "a skipped turn leaves classifier_status null, which is what schedules the worker"
+        );
+    }
+
+    /// A header signal reaches the rules, the row and the pin -- and the
+    /// classifier is not asked, because the only rule reads a header.
+    #[tokio::test]
+    async fn a_header_signal_routes_and_is_recorded() {
+        let mut tiers = branch_tiers();
+        tiers.signals.0.push(tuneloop_core::signal::Signal {
+            name: "repo".into(),
+            method: tuneloop_core::signal::Method::Header,
+            description: String::new(),
+            values: Vec::new(),
+        });
+        tiers.rules.push(tuneloop_core::routing::Rule {
+            matches: tuneloop_core::routing::Match {
+                signals: [("repo".to_string(), vec!["acme/docs-*".to_string()])].into(),
+                ..Default::default()
+            },
+            tier: "t1".to_string(),
+        });
+        tiers.check().expect("valid");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tuneloop-repo", "acme/docs-site".parse().unwrap());
+        let classifier = silent_classifier(Duration::from_secs(30)).await;
+        let (route, _, flight) =
+            routed_on(Some(classifier), tiers, &ask("fix the typo"), &headers).await;
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+        assert_eq!(
+            flight.labels(),
+            Some([("repo".to_string(), "acme/docs-site".to_string())].into()),
+            "the claim is on the row, where it can be audited"
         );
     }
 

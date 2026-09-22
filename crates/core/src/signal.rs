@@ -176,6 +176,47 @@ pub const SEED_COMPLEXITIES: [(&str, &str); 4] = [
 /// What one turn carries: a value per signal it has, keyed by signal name.
 pub type Labels = BTreeMap<String, String>;
 
+/// The longest header value a `header` signal will carry.
+///
+/// **The cap is the whole defence** (signals.md §7), and it is enough because a
+/// header value never reaches the classifier prompt (§5): the value lands on a
+/// row, in a pin and in a string comparison, and nowhere a model reads it.
+pub const MAX_HEADER_VALUE_LEN: usize = 200;
+
+/// The request header a `header` signal reads: `x-tuneloop-<name>`, with `_`
+/// spelled `-`.
+///
+/// Not cosmetic. nginx drops header names containing underscores by default
+/// (`underscores_in_headers off`), and a self-hosted gateway behind one would
+/// see the signal as silently absent.
+pub fn header_name(signal: &str) -> String {
+    format!("x-tuneloop-{}", signal.replace('_', "-"))
+}
+
+/// Every `header` signal this request carries, read and cleaned.
+///
+/// A value is trimmed, and dropped rather than repaired if it is empty, longer
+/// than [`MAX_HEADER_VALUE_LEN`], or anything but printable ASCII. Dropped
+/// rather than truncated: a truncated value is a *different* value, and a rule
+/// that matched it would be routing on something the client never sent.
+///
+/// **Not a security boundary.** Any client can claim any value, and a rule on
+/// one routes whoever says so (§7) -- which is accepted, because a client that
+/// wants a model can already name it, and this value is recorded on the row
+/// where naming a model is not.
+pub fn read_headers<'a>(signals: &Signals, header: impl Fn(&str) -> Option<&'a str>) -> Labels {
+    signals
+        .header()
+        .filter_map(|signal| {
+            let value = header(&header_name(&signal.name))?.trim();
+            let usable = !value.is_empty()
+                && value.len() <= MAX_HEADER_VALUE_LEN
+                && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+            usable.then(|| (signal.name.clone(), value.to_string()))
+        })
+        .collect()
+}
+
 /// At most this many `llm` signals. The one bound with teeth: the tool
 /// schema's output tokens scale with it, and so does the wait in front of a
 /// developer's first token (signals.md §10).
@@ -350,6 +391,48 @@ mod tests {
 
     fn signals(yaml: &str) -> Signals {
         serde_yaml::from_str(yaml).expect("parses")
+    }
+
+    #[test]
+    fn a_header_signal_reads_its_own_header_and_nothing_else() {
+        let signals = signals(
+            "- {name: repo, method: header}\n\
+             - {name: deploy_target, method: header}\n\
+             - {name: task_type, method: llm, values: [{name: a}]}",
+        );
+        assert_eq!(header_name("deploy_target"), "x-tuneloop-deploy-target");
+        let sent = |name: &str| match name {
+            "x-tuneloop-repo" => Some("  acme/api \t"),
+            "x-tuneloop-deploy-target" => Some("prod"),
+            // An llm signal is asked, never read -- a client cannot claim one.
+            "x-tuneloop-task-type" => Some("coding:plan"),
+            _ => None,
+        };
+        assert_eq!(
+            read_headers(&signals, sent),
+            Labels::from([
+                ("repo".to_string(), "acme/api".to_string()),
+                ("deploy_target".to_string(), "prod".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_header_value_that_is_not_usable_is_absent_rather_than_repaired() {
+        let signals = signals("- {name: repo, method: header}");
+        let long = "a".repeat(MAX_HEADER_VALUE_LEN + 1);
+        let exact = "a".repeat(MAX_HEADER_VALUE_LEN);
+        for (value, kept) in [
+            ("   ", false),
+            (long.as_str(), false),
+            (exact.as_str(), true),
+            ("acme/\u{e9}", false),
+            ("acme\u{7}api", false),
+            ("acme api", true),
+        ] {
+            let read = read_headers(&signals, |_| Some(value));
+            assert_eq!(read.contains_key("repo"), kept, "{value:?}");
+        }
     }
 
     #[test]

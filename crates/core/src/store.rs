@@ -109,6 +109,30 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The queue worker's write-back of one classification, conditional on the
+/// row still being its claim.
+///
+/// `$1` id, `$2` signals (jsonb, null on a failure), `$3` fingerprint, `$4`
+/// status, `$5` error, `$6` model, `$7`/`$8` tokens, `$9` cost, `$10` ms.
+///
+/// **`signals` is merged, not replaced.** A turn the request path skipped
+/// (signals.md §8) already carries its header signals, and they are the one
+/// part of the row the worker cannot reproduce -- it reads the body from the
+/// blob store, not the request's headers. Here rather than beside the worker
+/// so the merge is tested against a real Postgres.
+pub const RECORD_CLASSIFICATION: &str = "update requests set
+     signals = case when $2::jsonb is null then signals
+                    else coalesce(signals, '{}'::jsonb) || $2::jsonb end,
+     classifier_fingerprint = $3,
+     classifier_status = $4,
+     classifier_error = $5,
+     classifier_model = $6,
+     classifier_input_tokens = $7,
+     classifier_output_tokens = $8,
+     classifier_cost_usd = $9,
+     classifier_ms = $10
+ where id = $1 and classifier_status = 'running'";
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("connecting to postgres: {0}")]
@@ -1550,5 +1574,82 @@ mod postgres_backed {
             .unwrap()
             .get(0);
         assert_eq!(partial, serde_json::json!({ "task_type": "other" }));
+    }
+
+    /// signals.md §12's S4 exit, on the database side: a turn the request path
+    /// skipped carries its header labels and a null status, and the worker's
+    /// later answer lands *beside* them rather than over them. A failure
+    /// leaves them alone too.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_workers_labels_join_a_skipped_turns_header_labels() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        for id in ["skipped", "failed"] {
+            queued(&store, id, "org_alpha", 60).await;
+            store
+                .client
+                .execute(
+                    "update requests set signals = '{\"repo\": \"acme/api\"}'::jsonb,
+                         classifier_status = 'running' where id = $1",
+                    &[&id],
+                )
+                .await
+                .unwrap();
+        }
+        let record =
+            |id: &'static str, signals: Option<serde_json::Value>, status: &'static str| {
+                let store = &store;
+                async move {
+                    store
+                        .client
+                        .execute(
+                            RECORD_CLASSIFICATION,
+                            &[
+                                &id,
+                                &signals,
+                                &"f00d",
+                                &status,
+                                &None::<String>,
+                                &"m",
+                                &Some(1_i64),
+                                &Some(1_i64),
+                                &Some(0.0_f64),
+                                &Some(1_i64),
+                            ],
+                        )
+                        .await
+                        .unwrap()
+                }
+            };
+        record(
+            "skipped",
+            Some(serde_json::json!({ "task_type": "coding:plan", "complexity": "routine" })),
+            "ok",
+        )
+        .await;
+        record("failed", None, "parse").await;
+
+        let signals = |id: &'static str| {
+            let store = &store;
+            async move {
+                store
+                    .client
+                    .query_one("select signals from requests where id = $1", &[&id])
+                    .await
+                    .unwrap()
+                    .get::<_, serde_json::Value>(0)
+            }
+        };
+        assert_eq!(
+            signals("skipped").await,
+            serde_json::json!({
+                "repo": "acme/api", "task_type": "coding:plan", "complexity": "routine"
+            })
+        );
+        assert_eq!(
+            signals("failed").await,
+            serde_json::json!({ "repo": "acme/api" })
+        );
     }
 }
