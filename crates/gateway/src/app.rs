@@ -3529,6 +3529,7 @@ mod tests {
             // only thing they can catch is a request allowed to decide that
             // should have inherited, or the reverse.
             rules: Vec::new(),
+            signals: Default::default(),
         }
     }
 

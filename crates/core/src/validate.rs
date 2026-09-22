@@ -282,17 +282,18 @@ pub enum ValidationError {
         tier: String,
         message: String,
     },
-    UnknownTaskType {
+    UnknownSignal {
         rule: usize,
+        name: String,
+        message: String,
+    },
+    UnknownSignalValue {
+        rule: usize,
+        signal: String,
         name: String,
         message: String,
     },
     UnknownHarnessPrompt {
-        rule: usize,
-        name: String,
-        message: String,
-    },
-    UnknownComplexity {
         rule: usize,
         name: String,
         message: String,
@@ -308,7 +309,7 @@ pub enum ValidationError {
     AmbiguousRules {
         first: usize,
         second: usize,
-        overlap: usize,
+        overlap: String,
         message: String,
     },
     ModelIdIsAProviderModel {
@@ -568,17 +569,23 @@ fn from_routing_error(err: RoutingError) -> ValidationError {
             tier,
             message,
         },
-        E::UnknownTaskType { index, name, .. } => ValidationError::UnknownTaskType {
+        E::UnknownSignal { index, name, .. } => ValidationError::UnknownSignal {
             rule: index,
+            name,
+            message,
+        },
+        E::UnknownSignalValue {
+            index,
+            signal,
+            name,
+            ..
+        } => ValidationError::UnknownSignalValue {
+            rule: index,
+            signal,
             name,
             message,
         },
         E::UnknownHarnessPrompt { index, name, .. } => ValidationError::UnknownHarnessPrompt {
-            rule: index,
-            name,
-            message,
-        },
-        E::UnknownComplexity { index, name, .. } => ValidationError::UnknownComplexity {
             rule: index,
             name,
             message,
@@ -1393,11 +1400,13 @@ mod tests {
         type Extract = fn(&ValidationError) -> Option<(usize, String)>;
         let cases: [(&str, &str, Extract); 3] = [
             ("task_type", "coding:refactor", |e| match e {
-                ValidationError::UnknownTaskType { rule, name, .. } => Some((*rule, name.clone())),
+                ValidationError::UnknownSignalValue { rule, name, .. } => {
+                    Some((*rule, name.clone()))
+                }
                 _ => None,
             }),
             ("complexity", "gnarly", |e| match e {
-                ValidationError::UnknownComplexity { rule, name, .. } => {
+                ValidationError::UnknownSignalValue { rule, name, .. } => {
                     Some((*rule, name.clone()))
                 }
                 _ => None,
@@ -1471,7 +1480,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!((first, second), (0, 1));
-                assert!(overlap > 0);
+                assert_eq!(overlap, "task_type, complexity");
             }
             other => panic!("expected AmbiguousRules, got {other:?}"),
         }

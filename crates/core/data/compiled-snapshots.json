@@ -1369,9 +1369,9 @@
       }
     },
     {
-      "name": "unknown_task_type",
-      "expect": "UnknownTaskType",
-      "note": "A label the classifier never emits routes nothing and looks configured.",
+      "name": "unknown_signal_value",
+      "expect": "UnknownSignalValue",
+      "note": "A label the classifier never emits routes nothing and looks configured -- on any signal.",
       "compiled": {
         "providers": [
           {
@@ -1414,74 +1414,6 @@
               "match": {
                 "task_type": [
                   "coding:refactor"
-                ]
-              },
-              "tier": "t1"
-            }
-          ]
-        }
-      },
-      "facts": {
-        "providers": [
-          {
-            "id": "anthropic",
-            "type": "anthropic-subscription",
-            "models": [
-              "claude-opus-5",
-              "claude-sonnet-5",
-              "claude-haiku-4-5"
-            ]
-          }
-        ],
-        "aliases": []
-      }
-    },
-    {
-      "name": "unknown_complexity",
-      "expect": "UnknownComplexity",
-      "note": "Same, on the dimension R6 added.",
-      "compiled": {
-        "providers": [
-          {
-            "id": "anthropic",
-            "type": "anthropic-subscription",
-            "credential": {
-              "kind": "api_key",
-              "key": {
-                "nonce": "101112131415161718191a1b",
-                "ciphertext": "00112233445566778899aabbccddeeff00112233",
-                "key_version": 1
-              }
-            },
-            "models": [
-              "claude-opus-5",
-              "claude-sonnet-5",
-              "claude-haiku-4-5"
-            ]
-          }
-        ],
-        "routing": {
-          "model_id": "tuneloop-auto",
-          "default_tier": "t1",
-          "horizon_calls": 3,
-          "output_tokens_per_call": 350,
-          "switch_threshold_usd": 0,
-          "health_cooldown_ms": 60000,
-          "tiers": [
-            {
-              "id": "t1",
-              "options": [
-                {
-                  "model": "anthropic/claude-opus-5"
-                }
-              ]
-            }
-          ],
-          "rules": [
-            {
-              "match": {
-                "complexity": [
-                  "gnarly"
                 ]
               },
               "tier": "t1"

@@ -386,16 +386,10 @@ export function snapshotCases(): SnapshotCase[] {
       rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t9', { matchTaskType: ['coding:plan'] }, 0)] }),
     ],
     [
-      'unknown_task_type',
-      'UnknownTaskType',
-      'A label the classifier never emits routes nothing and looks configured.',
+      'unknown_signal_value',
+      'UnknownSignalValue',
+      'A label the classifier never emits routes nothing and looks configured -- on any signal.',
       rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', { matchTaskType: ['coding:refactor'] }, 0)] }),
-    ],
-    [
-      'unknown_complexity',
-      'UnknownComplexity',
-      'Same, on the dimension R6 added.',
-      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', { matchComplexity: ['gnarly'] }, 0)] }),
     ],
     [
       'unknown_harness_prompt',

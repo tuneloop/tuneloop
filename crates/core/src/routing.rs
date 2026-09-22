@@ -48,7 +48,7 @@
 //! the Go router's `NormalizationNotes`: a field that parses and does nothing.
 //! So it is refused at load, by name, with the reason.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
@@ -58,6 +58,7 @@ use crate::classify::{Complexity, TaskType};
 use crate::config::Wire;
 use crate::pricing::ModelPrice;
 use crate::registry::Registry;
+use crate::signal::{Labels, Signal, Signals};
 use crate::turn::HarnessPrompt;
 
 /// How a `tuneloop-auto` request is routed.
@@ -145,16 +146,25 @@ pub struct Routing {
     /// two rules one turn genuinely satisfies. File order would answer that by
     /// whichever the operator happened to type first, which is not an answer.
     ///
-    /// So specificity is counted rather than assumed. The label space is
-    /// finite, so a rule covers a knowable number of turn-shapes
-    /// ([`Match::breadth`]) and the smaller number is the narrower rule. Two
-    /// things make the minimum meaningful, and [`Routing::check`] enforces
-    /// both at load: rules whose coverage overlaps must be **comparable** (one
-    /// a strict subset of the other, or both naming the same tier), and a rule
-    /// that covers nothing at all is refused. Given comparability, the
-    /// narrowest match is unique and file order never decides anything.
+    /// So specificity is a **subset test** (signals.md §6). It used to be a
+    /// count of turn-shapes, which a `header` signal breaks: its value set is
+    /// not declared, so there is nothing to count. What `by_rules` needs was
+    /// never the count but that matching rules form a chain under coverage, and
+    /// coverage compares per dimension — see [`Footprint`]. Two things make
+    /// "narrowest" meaningful, and [`Routing::check`] enforces both at load:
+    /// rules whose coverage overlaps must be **comparable** (one a strict
+    /// subset of the other, or both naming the same tier), and a rule that
+    /// covers nothing at all is refused. Given comparability, the narrowest
+    /// match is unique and file order never decides anything.
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// The dimensions `rules` may name, and — for `llm` ones — the values each
+    /// may take. Not part of the `routing:` block: `signals:` is top-level,
+    /// because a `header` signal has nothing to do with a classifier, and the
+    /// config load hands it over before [`Routing::check`] runs. Until then it
+    /// is the seed, which is what a document with no `signals:` block means.
+    #[serde(skip)]
+    pub signals: Signals,
 }
 
 /// The seed for [`Routing::horizon_calls`], and the number the cluster
@@ -215,32 +225,13 @@ pub struct Rule {
     pub tier: String,
 }
 
-/// What a rule matches on. `domain` and `repo` are §10 punts, waiting on a
-/// classifier that emits them; `complexity` arrived in R6 and is the first of
-/// the three to land.
-///
-/// Three dimensions, and each was added as **a match dimension rather than a
-/// second mechanism**. R4 settled that an own-lineage harness call decides
-/// without a classifier, which leaves it with no `task_type` and therefore no
-/// rule it could match — landing on `default_tier`, which on the shipped config
-/// is Opus, for the one class `turn.rs` says belongs on the cheapest tier
-/// always, on 34% of captured requests. A parallel `harness:` block would have
-/// fixed that and given an operator a second place to look and a precedence
-/// question to answer; one more field on the thing that already means "when the
-/// turn looks like this, use that tier" does not.
-///
-/// Stated dimensions are ANDed and an unstated one is "don't care". `task_type`
-/// and `complexity` describe the same turn and are routinely stated together;
-/// `harness_prompt` describes a turn that has neither, so a rule naming it
-/// alongside either of the others covers nothing and is refused at load. See
-/// [`Routing::rules`] for how two rules that both match are ordered.
 /// Whether a configured pattern covers a label.
 ///
 /// An exact name, or a trailing-`*` prefix: `writing:*` is every writing label
-/// there is and every one there will be. That second property is the reason to
-/// have globs at all — the alternative is a list that has to be edited every
-/// time the classifier's enum grows, and the failure of *not* editing it is
-/// silent, because an unlisted label simply matches no rule.
+/// there is. For an `llm` signal that is a convenience over a list the
+/// organization owns; for a `header` signal it is the only way to name a family
+/// of values that has no list at all — `acme/*` for every repository under an
+/// org (signals.md §6).
 ///
 /// A bare `*` is refused at load for the same reason an empty `match:` is.
 fn covers(pattern: &str, label: &str) -> bool {
@@ -250,19 +241,36 @@ fn covers(pattern: &str, label: &str) -> bool {
     }
 }
 
+/// What a rule matches on.
+///
+/// Every dimension was added as **a match dimension rather than a second
+/// mechanism**, and signals.md generalizes the dimension rather than breaking
+/// that: `harness_prompt` is still its own field, derived by the gateway from
+/// the request's shape, and everything else is a signal the organization
+/// defined, keyed by its name. A parallel `harness:` block would have given an
+/// operator a second place to look and a precedence question to answer; one
+/// more key on the thing that already means "when the turn looks like this,
+/// use that tier" does not.
+///
+/// Stated dimensions are ANDed and an unstated one is "don't care".
+/// `harness_prompt` describes a turn that is never classified and carries no
+/// client headers worth routing on, so a rule naming it alongside any signal
+/// covers nothing and is refused at load. See [`Routing::rules`] for how two
+/// rules that both match are ordered.
+//
+// No `deny_unknown_fields`: serde cannot combine it with `flatten`, and it is
+// not needed -- every key that is not `harness_prompt` lands in `signals`, and
+// `Routing::check` refuses a name no signal defines, by name.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Match {
-    /// Names from [`TaskType::ALL`], or a trailing-`*` prefix of one. Validated
-    /// at load.
-    #[serde(default)]
-    pub task_type: Vec<String>,
-    /// Names from [`HarnessPrompt::ALL`], same rules.
+    /// Names from [`HarnessPrompt::ALL`], or a trailing-`*` prefix of one.
+    /// Validated at load.
     #[serde(default)]
     pub harness_prompt: Vec<String>,
-    /// Names from [`Complexity::ALL`], same rules.
-    #[serde(default)]
-    pub complexity: Vec<String>,
+    /// Signal name to patterns. For an `llm` signal each pattern must cover a
+    /// declared value; for a `header` signal any pattern is accepted.
+    #[serde(flatten)]
+    pub signals: BTreeMap<String, Vec<String>>,
 }
 
 impl Match {
@@ -272,128 +280,213 @@ impl Match {
     /// states has to be present *and* covered. That second half is the part
     /// worth being careful about: a `Match` on `harness_prompt` must not fire
     /// for a classified developer ask merely because the ask has no harness
-    /// kind to disagree with.
-    fn reads(
-        &self,
-        task: Option<TaskType>,
-        complexity: Option<Complexity>,
-        prompt: Option<HarnessPrompt>,
-    ) -> bool {
-        let task_ok = self.task_type.is_empty()
-            || task.is_some_and(|t| self.task_type.iter().any(|p| covers(p, t.as_str())));
-        let complexity_ok = self.complexity.is_empty()
-            || complexity.is_some_and(|c| self.complexity.iter().any(|p| covers(p, c.as_str())));
+    /// kind to disagree with, and a `Match` on a header signal must not fire
+    /// for a turn that did not send the header.
+    fn reads(&self, labels: Option<&Labels>, prompt: Option<HarnessPrompt>) -> bool {
         let prompt_ok = self.harness_prompt.is_empty()
             || prompt.is_some_and(|p| self.harness_prompt.iter().any(|q| covers(q, p.as_str())));
-        task_ok && complexity_ok && prompt_ok
+        let signals_ok = self.signals.iter().all(|(name, patterns)| {
+            labels
+                .and_then(|labels| labels.get(name))
+                .is_some_and(|value| patterns.iter().any(|p| covers(p, value)))
+        });
+        prompt_ok && signals_ok
     }
 
     fn is_empty(&self) -> bool {
-        self.task_type.is_empty() && self.harness_prompt.is_empty() && self.complexity.is_empty()
+        self.harness_prompt.is_empty() && self.signals.values().all(Vec::is_empty)
     }
 
-    /// Every turn-shape this rule covers.
-    ///
-    /// The label space is finite, so "what does this rule match" is a set that
-    /// can be written down rather than a property that has to be reasoned
-    /// about. There are two kinds of turn and they share no labels: a harness
-    /// turn carries a [`HarnessPrompt`] and is never classified, and a
-    /// classified turn carries a `(TaskType, Complexity)` pair and has no
-    /// harness kind. So the universe is `HarnessPrompt::ALL` plus
-    /// `TaskType::ALL × Complexity::ALL`, and this expands the patterns over it.
-    ///
-    /// Used by [`Routing::check`] to compare two rules exactly. The request
-    /// path uses [`Match::breadth`], which is the size of this set without
-    /// building it.
-    fn shapes(&self) -> BTreeSet<Shape> {
-        let mut shapes = BTreeSet::new();
-
-        // A rule naming a classified dimension cannot describe a harness turn,
-        // which has neither label.
-        if self.task_type.is_empty() && self.complexity.is_empty() {
-            for prompt in HarnessPrompt::ALL {
-                if self.harness_prompt.is_empty()
-                    || self
-                        .harness_prompt
-                        .iter()
-                        .any(|q| covers(q, prompt.as_str()))
-                {
-                    shapes.insert(Shape::Harness(prompt.as_str()));
-                }
-            }
+    /// Every dimension this rule states, for naming them in an error.
+    fn dimensions(&self) -> Vec<&str> {
+        let mut named: Vec<&str> = Vec::new();
+        if !self.harness_prompt.is_empty() {
+            named.push("harness_prompt");
         }
-
-        // ...and the converse: a rule naming `harness_prompt` cannot describe a
-        // classified turn.
-        if self.harness_prompt.is_empty() {
-            for task in TaskType::ALL {
-                if !self.task_type.is_empty()
-                    && !self.task_type.iter().any(|p| covers(p, task.as_str()))
-                {
-                    continue;
-                }
-                for complexity in Complexity::ALL {
-                    if !self.complexity.is_empty()
-                        && !self
-                            .complexity
-                            .iter()
-                            .any(|p| covers(p, complexity.as_str()))
-                    {
-                        continue;
-                    }
-                    shapes.insert(Shape::Classified(task.as_str(), complexity.as_str()));
-                }
-            }
-        }
-
-        shapes
+        named.extend(
+            self.signals
+                .iter()
+                .filter(|(_, patterns)| !patterns.is_empty())
+                .map(|(name, _)| name.as_str()),
+        );
+        named
     }
 
-    /// How many turn-shapes this rule covers. Smaller is narrower.
+    /// The turns this rule covers, as something two rules can be compared by.
     ///
-    /// The same number as `shapes().len()`, arrived at by counting rather than
-    /// by building the set, because this one runs on the request path. The two
-    /// are asserted equal in the tests rather than left to agree by
-    /// inspection.
-    fn breadth(&self) -> usize {
-        let covered = |patterns: &[String], all: &[&str]| -> usize {
-            if patterns.is_empty() {
-                all.len()
-            } else {
-                all.iter()
-                    .filter(|label| patterns.iter().any(|p| covers(p, label)))
-                    .count()
+    /// The universe splits in two and the halves share nothing: a harness turn
+    /// carries a [`HarnessPrompt`] and no signals, and a classified turn
+    /// carries signals and no harness kind. A rule stating neither is refused
+    /// before this is asked, and one stating both covers nothing.
+    fn footprint<'a>(&'a self, signals: &'a Signals) -> Footprint<'a> {
+        let stated_signal = self.signals.values().any(|p| !p.is_empty());
+        if !self.harness_prompt.is_empty() {
+            if stated_signal {
+                return Footprint::Nothing;
             }
-        };
-
-        let prompts: Vec<&str> = HarnessPrompt::ALL.iter().map(|p| p.as_str()).collect();
-        let tasks: Vec<&str> = TaskType::ALL.iter().map(|t| t.as_str()).collect();
-        let complexities: Vec<&str> = Complexity::ALL.iter().map(|c| c.as_str()).collect();
-
-        let harness_side = if self.task_type.is_empty() && self.complexity.is_empty() {
-            covered(&self.harness_prompt, &prompts)
-        } else {
-            0
-        };
-        let classified_side = if self.harness_prompt.is_empty() {
-            covered(&self.task_type, &tasks) * covered(&self.complexity, &complexities)
-        } else {
-            0
-        };
-
-        harness_side + classified_side
+            return Footprint::Harness(
+                HarnessPrompt::ALL
+                    .iter()
+                    .map(|p| p.as_str())
+                    .filter(|p| self.harness_prompt.iter().any(|q| covers(q, p)))
+                    .collect(),
+            );
+        }
+        Footprint::Classified(
+            signals
+                .iter()
+                .map(|signal| {
+                    let stated = self
+                        .signals
+                        .get(&signal.name)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    (signal.name.as_str(), Coverage::of(signal, stated))
+                })
+                .collect(),
+        )
     }
 }
 
-/// One turn-shape: what a rule can be asked about. See [`Match::shapes`].
+/// What one rule covers, for comparing it with another. signals.md §6.
 ///
-/// Borrowed `&'static str` rather than the enums themselves so the two kinds
-/// sort into one set without either enum needing `Ord` for a reason that has
-/// nothing to do with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Shape {
-    Harness(&'static str),
-    Classified(&'static str, &'static str),
+/// `A ⊆ B` iff, on every dimension, A's covered set is inside B's. The
+/// comparison is per dimension and it is an AND, so mixing a declared signal
+/// and a header one in one rule costs nothing: the first is compared by
+/// expansion and the second symbolically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Footprint<'a> {
+    /// Names both `harness_prompt` and a signal: a turn that does not exist.
+    Nothing,
+    /// The harness kinds covered.
+    Harness(BTreeSet<&'a str>),
+    /// One entry per signal the organization defines, stated or not.
+    Classified(BTreeMap<&'a str, Coverage<'a>>),
+}
+
+/// One dimension's covered set.
+///
+/// **How it is computed depends on whether the values are declared**, and that
+/// is the part worth being exact about rather than reaching for one mechanism.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Coverage<'a> {
+    /// An `llm` signal: patterns expanded against the declared values, so
+    /// comparison is ordinary set algebra. Unstated means every value, and
+    /// that really is every classified turn — a labelled turn carries every
+    /// `llm` signal.
+    Values(BTreeSet<&'a str>),
+    /// A `header` signal the rule does not state. Covers every value *and* the
+    /// turn that sent no header at all, which no stated pattern list covers.
+    Anything,
+    /// A `header` signal the rule states. There is no set to expand against, so
+    /// the patterns themselves are compared.
+    Patterns(&'a [String]),
+}
+
+impl<'a> Coverage<'a> {
+    fn of(signal: &'a Signal, stated: &'a [String]) -> Self {
+        if signal.is_declared() {
+            Coverage::Values(
+                signal
+                    .value_names()
+                    .filter(|v| stated.is_empty() || stated.iter().any(|p| covers(p, v)))
+                    .collect(),
+            )
+        } else if stated.is_empty() {
+            Coverage::Anything
+        } else {
+            Coverage::Patterns(stated)
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Coverage::Values(values) => values.is_empty(),
+            Coverage::Anything => false,
+            Coverage::Patterns(patterns) => patterns.is_empty(),
+        }
+    }
+
+    fn is_subset(&self, other: &Coverage) -> bool {
+        match (self, other) {
+            (_, Coverage::Anything) => true,
+            (Coverage::Anything, _) => false,
+            (Coverage::Values(a), Coverage::Values(b)) => a.is_subset(b),
+            (Coverage::Patterns(p), Coverage::Patterns(q)) => {
+                p.iter().all(|p| pattern_within(p, q))
+            }
+            // One dimension is one signal, and a signal has one method.
+            _ => false,
+        }
+    }
+
+    fn intersects(&self, other: &Coverage) -> bool {
+        match (self, other) {
+            (Coverage::Anything, c) | (c, Coverage::Anything) => !c.is_empty(),
+            (Coverage::Values(a), Coverage::Values(b)) => !a.is_disjoint(b),
+            (Coverage::Patterns(p), Coverage::Patterns(q)) => {
+                p.iter().any(|p| q.iter().any(|q| patterns_meet(p, q)))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether everything `pattern` covers is covered by some member of `within`.
+///
+/// An exact name is covered if any pattern covers it. A glob `p*` is covered
+/// only by a glob `q*` with `q` a prefix of `p`: its language is infinite, so
+/// no finite list of exact names reaches it, and a union of globs covers it
+/// only if one of them does (the string `p` itself must be covered, which
+/// takes a `q*` with `q` a prefix of `p`, and that one covers all of `p*`).
+fn pattern_within(pattern: &str, within: &[String]) -> bool {
+    match pattern.strip_suffix('*') {
+        None => within.iter().any(|q| covers(q, pattern)),
+        Some(p) => within
+            .iter()
+            .any(|q| q.strip_suffix('*').is_some_and(|q| p.starts_with(q))),
+    }
+}
+
+/// Whether two patterns cover a value in common.
+fn patterns_meet(a: &str, b: &str) -> bool {
+    match (a.strip_suffix('*'), b.strip_suffix('*')) {
+        (None, None) => a == b,
+        (Some(p), None) => b.starts_with(p),
+        (None, Some(q)) => a.starts_with(q),
+        (Some(p), Some(q)) => p.starts_with(q) || q.starts_with(p),
+    }
+}
+
+impl Footprint<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Footprint::Nothing => true,
+            Footprint::Harness(prompts) => prompts.is_empty(),
+            Footprint::Classified(dimensions) => dimensions.values().any(Coverage::is_empty),
+        }
+    }
+
+    fn is_subset(&self, other: &Footprint) -> bool {
+        match (self, other) {
+            (Footprint::Nothing, _) => true,
+            (Footprint::Harness(a), Footprint::Harness(b)) => a.is_subset(b),
+            (Footprint::Classified(a), Footprint::Classified(b)) => a
+                .iter()
+                .all(|(name, coverage)| b.get(name).is_some_and(|c| coverage.is_subset(c))),
+            _ => false,
+        }
+    }
+
+    fn intersects(&self, other: &Footprint) -> bool {
+        match (self, other) {
+            (Footprint::Harness(a), Footprint::Harness(b)) => !a.is_disjoint(b),
+            (Footprint::Classified(a), Footprint::Classified(b)) => a
+                .iter()
+                .all(|(name, coverage)| b.get(name).is_some_and(|c| coverage.intersects(c))),
+            _ => false,
+        }
+    }
 }
 
 /// Why a request is being served by the model it is being served by.
@@ -918,11 +1011,22 @@ pub enum RoutingError {
     #[error("routing: rule {index} names tier `{tier}`, which is not configured")]
     UnknownRuleTier { index: usize, tier: String },
     #[error(
-        "routing: rule {index} matches on task_type `{name}`, which the classifier never \
+        "routing: rule {index} matches on `{name}`, which is not a signal this configuration \
+         defines. A rule on a dimension nothing fills routes nothing and looks configured. \
+         Defined: {known}"
+    )]
+    UnknownSignal {
+        index: usize,
+        name: String,
+        known: String,
+    },
+    #[error(
+        "routing: rule {index} matches on {signal} `{name}`, which the classifier never \
          emits. A name that matches nothing routes nothing and looks configured. Known: {known}"
     )]
-    UnknownTaskType {
+    UnknownSignalValue {
         index: usize,
+        signal: String,
         name: String,
         known: String,
     },
@@ -936,29 +1040,20 @@ pub enum RoutingError {
         known: String,
     },
     #[error(
-        "routing: rule {index} matches on complexity `{name}`, which the classifier never \
-         emits. A name that matches nothing routes nothing and looks configured. Known: {known}"
-    )]
-    UnknownComplexity {
-        index: usize,
-        name: String,
-        known: String,
-    },
-    #[error(
         "routing: rule {index} matches on nothing, so it would match every request and shadow \
          every rule after it. `default_tier` is where a request with nothing to match on \
          belongs; a second catch-all is a second place to look."
     )]
     EmptyMatch { index: usize },
     #[error(
-        "routing: rule {index} states a harness_prompt alongside task_type/complexity, so it \
-         describes a turn that does not exist -- a harness turn is never classified, and a \
-         classified turn carries no harness prompt. Every name in it is real, which is why it \
+        "routing: rule {index} states a harness_prompt alongside a signal, so it describes a \
+         turn that does not exist -- a harness turn is never classified and carries no signal, \
+         and a classified turn carries no harness prompt. Every name in it is real, which is why it \
          reads as configured while matching nothing. Split it into two rules."
     )]
     UnmatchableMatch { index: usize },
     #[error(
-        "routing: rules {first} and {second} overlap on {overlap} turn-shape(s) but neither is \
+        "routing: rules {first} and {second} overlap on {overlap} but neither is strictly \
          narrower than the other, and they name different tiers. The narrowest matching rule \
          wins, so a turn in the overlap has no answer. Either make one a strict subset of the \
          other, or split the overlap into its own rule."
@@ -966,7 +1061,11 @@ pub enum RoutingError {
     AmbiguousRules {
         first: usize,
         second: usize,
-        overlap: usize,
+        /// The dimensions the two rules intersect on. A count of turn-shapes
+        /// was the old field, and a count over a header signal's infinite
+        /// value set is not a number -- the dimensions are the more useful
+        /// thing to be told anyway.
+        overlap: String,
     },
     #[error(
         "routing: model_id `{0}` is also configured as a provider model. It is a routing \
@@ -1087,22 +1186,6 @@ impl Routing {
             if rule.matches.is_empty() {
                 return Err(RoutingError::EmptyMatch { index });
             }
-            // A pattern is checked by asking whether it covers anything the
-            // classifier can actually emit, which is the same question for an
-            // exact name and for a glob -- and the same failure either way: a
-            // rule that looks configured, matches nothing and routes nothing.
-            for name in &rule.matches.task_type {
-                if name == "*" {
-                    return Err(RoutingError::EmptyMatch { index });
-                }
-                if !TaskType::ALL.iter().any(|t| covers(name, t.as_str())) {
-                    return Err(RoutingError::UnknownTaskType {
-                        index,
-                        name: name.clone(),
-                        known: names(TaskType::ALL.iter().map(|t| t.as_str())),
-                    });
-                }
-            }
             for name in &rule.matches.harness_prompt {
                 if name == "*" {
                     return Err(RoutingError::EmptyMatch { index });
@@ -1115,16 +1198,32 @@ impl Routing {
                     });
                 }
             }
-            for name in &rule.matches.complexity {
-                if name == "*" {
-                    return Err(RoutingError::EmptyMatch { index });
-                }
-                if !Complexity::ALL.iter().any(|c| covers(name, c.as_str())) {
-                    return Err(RoutingError::UnknownComplexity {
+            for (signal_name, patterns) in &rule.matches.signals {
+                let Some(signal) = self.signals.get(signal_name) else {
+                    return Err(RoutingError::UnknownSignal {
                         index,
-                        name: name.clone(),
-                        known: names(Complexity::ALL.iter().map(|c| c.as_str())),
+                        name: signal_name.clone(),
+                        known: names(self.signals.names()),
                     });
+                };
+                for name in patterns {
+                    if name == "*" {
+                        return Err(RoutingError::EmptyMatch { index });
+                    }
+                    // A pattern on a declared signal is checked by asking
+                    // whether it covers anything the classifier can actually
+                    // emit, which is the same question for an exact name and
+                    // for a glob -- and the same failure either way: a rule
+                    // that looks configured, matches nothing and routes
+                    // nothing. A header signal declares nothing to ask.
+                    if signal.is_declared() && !signal.value_names().any(|v| covers(name, v)) {
+                        return Err(RoutingError::UnknownSignalValue {
+                            index,
+                            signal: signal_name.clone(),
+                            name: name.clone(),
+                            known: names(signal.value_names()),
+                        });
+                    }
                 }
             }
             // A rule whose names are all real but whose combination describes
@@ -1133,7 +1232,7 @@ impl Routing {
             // nothing carries both. Every name in it validates, which is
             // exactly why it needs its own check -- the failure is otherwise a
             // rule that reads as configured and can never fire.
-            if rule.matches.breadth() == 0 {
+            if rule.matches.footprint(&self.signals).is_empty() {
                 return Err(RoutingError::UnmatchableMatch { index });
             }
         }
@@ -1156,25 +1255,35 @@ impl Routing {
     /// name the same tier, because then the ambiguity has no consequence: the
     /// turn routes to that tier whichever rule is said to have won.
     fn check_comparable(&self) -> Result<(), RoutingError> {
-        let shapes: Vec<BTreeSet<Shape>> = self.rules.iter().map(|r| r.matches.shapes()).collect();
+        let footprints: Vec<Footprint> = self
+            .rules
+            .iter()
+            .map(|r| r.matches.footprint(&self.signals))
+            .collect();
         for first in 0..self.rules.len() {
             for second in (first + 1)..self.rules.len() {
                 if self.rules[first].tier == self.rules[second].tier {
                     continue;
                 }
-                let (a, b) = (&shapes[first], &shapes[second]);
-                // *Strict* subset. Equal coverage passes both subset tests, and
-                // then the breadths tie and `by_rules` falls back to file order
+                let (a, b) = (&footprints[first], &footprints[second]);
+                let (a_in_b, b_in_a) = (a.is_subset(b), b.is_subset(a));
+                // *Strictly* nested. Equal coverage passes both subset tests,
+                // and then neither rule is narrower and file order would decide
                 // -- two spellings of one rule sent to two tiers, which is
                 // exactly the ambiguity this check exists to refuse.
-                if a.is_disjoint(b) || (a != b && (a.is_subset(b) || b.is_subset(a))) {
+                if !a.intersects(b) || a_in_b != b_in_a {
                     continue;
                 }
-                let overlap = a.intersection(b).count();
+                let mut overlap = self.rules[first].matches.dimensions();
+                for dimension in self.rules[second].matches.dimensions() {
+                    if !overlap.contains(&dimension) {
+                        overlap.push(dimension);
+                    }
+                }
                 return Err(RoutingError::AmbiguousRules {
                     first,
                     second,
-                    overlap,
+                    overlap: overlap.join(", "),
                 });
             }
         }
@@ -1265,7 +1374,7 @@ impl Routing {
             // not share the developer's cache, so there is nothing of theirs
             // for it to hold or to break.
             Basis::Harness(prompt) => {
-                let (target, _) = self.by_rules(None, None, Some(prompt), models, demands);
+                let (target, _) = self.by_rules(None, Some(prompt), models, demands);
                 self.applied(target, models, None, demands)
             }
             Basis::Decides {
@@ -1305,13 +1414,16 @@ impl Routing {
         models: &dyn Models,
         demands: &Demands,
     ) -> Route {
-        let (task, complexity) = match classification {
-            Classification::Labelled { task, complexity } => (Some(task), Some(complexity)),
+        let labels = match classification {
+            Classification::Labelled { task, complexity } => Some(Labels::from([
+                ("task_type".to_string(), task.as_str().to_string()),
+                ("complexity".to_string(), complexity.as_str().to_string()),
+            ])),
             // No label to match on at all, which is what `default_tier` now
             // means. The rules are still consulted -- they simply cannot read
             // on a dimension this turn does not have -- and with no
             // `harness_prompt` either, nothing can match.
-            Classification::NotAttempted => (None, None),
+            Classification::NotAttempted => None,
             // §8's fall-throughs: hold rather than deciding blind. Unknown
             // must default to hold, which is the same rule that makes an
             // unavailable probe read warm. A classifier that is down would
@@ -1334,7 +1446,7 @@ impl Routing {
             }
         };
 
-        let (target, matched) = self.by_rules(task, complexity, None, models, demands);
+        let (target, matched) = self.by_rules(labels.as_ref(), None, models, demands);
         if !matched {
             // **Nothing chose a tier, so nothing is asking us to move.** This
             // is §8's rule everywhere else in this function -- unknown defaults
@@ -1363,12 +1475,13 @@ impl Routing {
     /// The rules, narrowest match wins. See [`Routing::rules`] for what that
     /// means and why file order stopped being an answer.
     ///
-    /// `min_by_key` rather than a sort: it keeps the **first** rule at the
-    /// winning breadth, so if `check` were ever to let an incomparable pair
-    /// through, the behaviour degrades to R5's file order rather than to
-    /// something arbitrary. That is a safety net on the request path, not a
-    /// second rule an operator has to know — `check` refuses the config that
-    /// would reach it.
+    /// A fold that takes a later match only when it is inside the one in hand,
+    /// so if `check` were ever to let an incomparable pair through, the
+    /// behaviour degrades to R5's file order rather than to something
+    /// arbitrary. That is a safety net on the request path, not a second rule
+    /// an operator has to know — `check` refuses the config that would reach
+    /// it. Given `check`, rules of different tiers that both match are nested,
+    /// so the fold ends on the narrowest.
     ///
     /// Returns **whether a rule matched** alongside the route, rather than
     /// leaving the caller to read that back off `reason == rule_matched`, which
@@ -1379,8 +1492,7 @@ impl Routing {
     /// and are now returned separately.
     fn by_rules(
         &self,
-        task: Option<TaskType>,
-        complexity: Option<Complexity>,
+        labels: Option<&Labels>,
         prompt: Option<HarnessPrompt>,
         models: &dyn Models,
         demands: &Demands,
@@ -1388,8 +1500,16 @@ impl Routing {
         let narrowest = self
             .rules
             .iter()
-            .filter(|rule| rule.matches.reads(task, complexity, prompt))
-            .min_by_key(|rule| rule.matches.breadth());
+            .filter(|rule| rule.matches.reads(labels, prompt))
+            .map(|rule| (rule, rule.matches.footprint(&self.signals)))
+            .reduce(|best, next| {
+                if next.1.is_subset(&best.1) {
+                    next
+                } else {
+                    best
+                }
+            })
+            .map(|(rule, _)| rule);
 
         if let Some(rule) = narrowest {
             // `check` proved the tier exists, so this is a lookup rather than a
@@ -1406,7 +1526,7 @@ impl Routing {
         // arrived with something to match on and found no rule is `no_rule`;
         // one that arrived with nothing is `default_tier`. R3 and R4 held that
         // distinction back so R5's arrival would be visible on the row.
-        let had_something_to_match_on = task.is_some() || prompt.is_some();
+        let had_something_to_match_on = labels.is_some() || prompt.is_some();
         let mut route = self.default_route(
             if had_something_to_match_on {
                 RouteReason::NoRule
@@ -2821,7 +2941,7 @@ rules:
             ]
         );
         assert_eq!(
-            routing.rules[1].matches.task_type,
+            routing.rules[1].matches.signals["task_type"],
             vec!["coding:explore".to_string(), "other".to_string()]
         );
     }
@@ -2964,8 +3084,8 @@ rules:
 "#,
         );
         assert!(
-            matches!(error, RoutingError::UnknownTaskType { index: 0, ref name, .. }
-                if name == "coding:refactor"),
+            matches!(error, RoutingError::UnknownSignalValue { index: 0, ref signal, ref name, .. }
+                if signal == "task_type" && name == "coding:refactor"),
             "{error:?}"
         );
         assert!(error.to_string().contains("coding:implement"), "{error}");
@@ -3010,8 +3130,8 @@ rules:
 "#,
         );
         assert!(
-            matches!(error, RoutingError::UnknownComplexity { index: 0, ref name, .. }
-                if name == "moderate"),
+            matches!(error, RoutingError::UnknownSignalValue { index: 0, ref signal, ref name, .. }
+                if signal == "complexity" && name == "moderate"),
             "{error:?}"
         );
         assert!(error.to_string().contains("substantial"), "{error}");
@@ -3069,8 +3189,8 @@ rules:
                 RoutingError::AmbiguousRules {
                     first: 0,
                     second: 1,
-                    overlap: 1
-                }
+                    ref overlap,
+                } if overlap == "task_type, complexity"
             ),
             "{error:?}"
         );
@@ -3155,40 +3275,147 @@ rules:
         );
     }
 
-    /// `breadth` is what the request path counts with and `shapes` is what
-    /// `check` compares with, and the whole precedence argument depends on them
-    /// being the same number. Asserted over the real universe rather than left
-    /// to agree by inspection.
-    #[test]
-    fn breadth_is_the_size_of_the_set_shapes_builds() {
-        let cases = [
-            Match::default(),
-            Match {
-                task_type: vec!["coding:plan".into()],
-                ..Default::default()
-            },
-            Match {
-                complexity: vec!["open-ended".into()],
-                ..Default::default()
-            },
-            Match {
-                task_type: vec!["coding:*".into()],
-                complexity: vec!["trivial".into(), "routine".into()],
-                ..Default::default()
-            },
-            Match {
-                harness_prompt: vec!["conversation_title".into()],
-                ..Default::default()
-            },
-            Match {
-                harness_prompt: vec!["conversation_title".into()],
-                task_type: vec!["coding:plan".into()],
-                ..Default::default()
-            },
-        ];
-        for m in cases {
-            assert_eq!(m.breadth(), m.shapes().len(), "{m:?}");
+    fn matching(pairs: &[(&str, &[&str])]) -> Match {
+        let mut m = Match::default();
+        for (name, patterns) in pairs {
+            let patterns = patterns.iter().map(|p| p.to_string()).collect();
+            if *name == "harness_prompt" {
+                m.harness_prompt = patterns;
+            } else {
+                m.signals.insert(name.to_string(), patterns);
+            }
         }
+        m
+    }
+
+    /// The seed plus a `repo` header signal, whose values are not declared.
+    fn with_repo() -> Signals {
+        let mut signals = Signals::seed();
+        signals.0.push(Signal {
+            name: "repo".into(),
+            method: crate::signal::Method::Header,
+            description: String::new(),
+            values: Vec::new(),
+        });
+        signals
+    }
+
+    /// signals.md §6: on a declared signal a glob is expanded, so two
+    /// spellings of one set are the same set.
+    #[test]
+    fn declared_values_compare_by_expansion() {
+        let signals = Signals::seed();
+        let glob = matching(&[("task_type", &["writing:*"])]);
+        let listed = matching(&[(
+            "task_type",
+            &["writing:doc", "writing:email", "writing:summary"],
+        )]);
+        let (a, b) = (glob.footprint(&signals), listed.footprint(&signals));
+        assert!(a.is_subset(&b) && b.is_subset(&a), "equal by expansion");
+
+        let narrower = matching(&[("task_type", &["writing:*"]), ("complexity", &["trivial"])]);
+        let n = narrower.footprint(&signals);
+        assert!(n.is_subset(&a) && !a.is_subset(&n));
+    }
+
+    /// ...and on a header signal, where there is no set to expand against,
+    /// the patterns themselves are compared.
+    #[test]
+    fn header_patterns_compare_symbolically() {
+        let signals = with_repo();
+        let repo = |patterns: &[&str]| matching(&[("repo", patterns)]);
+        let sub = |a: &Match, b: &Match| a.footprint(&signals).is_subset(&b.footprint(&signals));
+        let meet = |a: &Match, b: &Match| a.footprint(&signals).intersects(&b.footprint(&signals));
+
+        // An exact name inside a glob.
+        assert!(sub(&repo(&["acme/api"]), &repo(&["acme/*"])));
+        assert!(!sub(&repo(&["acme/*"]), &repo(&["acme/api"])));
+        // A glob inside a shorter glob, and never inside a list of names --
+        // its language is infinite.
+        assert!(sub(&repo(&["acme/infra-*"]), &repo(&["acme/*"])));
+        assert!(!sub(&repo(&["acme/*"]), &repo(&["acme/api", "acme/web"])));
+        // Disjoint families do not meet; nested ones do.
+        assert!(!meet(&repo(&["acme/*"]), &repo(&["globex/*"])));
+        assert!(meet(&repo(&["acme/*"]), &repo(&["acme/api"])));
+        // Two spellings of one language are equal.
+        let (a, b) = (repo(&["acme/*"]), repo(&["acme/*", "acme/api"]));
+        assert!(sub(&a, &b) && sub(&b, &a));
+
+        // Not stating a header signal covers the turn that sent no header,
+        // which no stated list does -- so stating it is always narrower.
+        let unstated = matching(&[("task_type", &["coding:plan"])]);
+        let stated = matching(&[("task_type", &["coding:plan"]), ("repo", &["acme/*"])]);
+        assert!(sub(&stated, &unstated) && !sub(&unstated, &stated));
+    }
+
+    /// Mixing is free: a rule naming `task_type` and `repo` is compared by
+    /// expansion on the first and symbolically on the second, and the two
+    /// overlap without nesting.
+    #[test]
+    fn a_header_rule_and_a_label_rule_that_merely_overlap_are_a_config_error() {
+        let mut routing: Routing = serde_yaml::from_str(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: cheap}]
+  - id: t3
+    options: [{model: dear}]
+rules:
+  - match: {repo: ["acme/infra"]}
+    tier: t3
+  - match: {complexity: [trivial]}
+    tier: t1
+"#,
+        )
+        .expect("parses");
+        routing.signals = with_repo();
+        let error = routing.check().expect_err("neither is narrower");
+        assert!(
+            matches!(error, RoutingError::AmbiguousRules { ref overlap, .. }
+                if overlap == "repo, complexity"),
+            "{error:?}"
+        );
+
+        // Nested, it is fine, and the narrower one wins in either order.
+        routing.rules[1].matches = matching(&[("repo", &["acme/*"])]);
+        routing.rules[1].tier = "t1".into();
+        routing.check().expect("nested");
+        let labels = Labels::from([
+            ("task_type".to_string(), "coding:plan".to_string()),
+            ("complexity".to_string(), "trivial".to_string()),
+            ("repo".to_string(), "acme/infra".to_string()),
+        ]);
+        let (route, matched) = routing.by_rules(Some(&labels), None, &unpriced, &nothing());
+        assert!(matched);
+        assert_eq!(route.tier, "t3");
+        routing.rules.reverse();
+        let (route, _) = routing.by_rules(Some(&labels), None, &unpriced, &nothing());
+        assert_eq!(route.tier, "t3");
+    }
+
+    /// A dimension no signal defines is refused by name, the way a misspelled
+    /// value is.
+    #[test]
+    fn a_rule_on_an_undefined_signal_is_a_config_error() {
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: m}]
+rules:
+  - match: {repo: [acme/api]}
+    tier: t1
+"#,
+        );
+        assert!(
+            matches!(error, RoutingError::UnknownSignal { index: 0, ref name, .. } if name == "repo"),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("task_type"), "{error}");
     }
 
     /// File order decides nothing. The same two rules, written in both orders,
@@ -3427,7 +3654,7 @@ rules:
 "#,
         );
         assert!(
-            matches!(error, RoutingError::UnknownTaskType { ref name, .. } if name == "writeing:*"),
+            matches!(error, RoutingError::UnknownSignalValue { ref name, .. } if name == "writeing:*"),
             "{error:?}"
         );
     }

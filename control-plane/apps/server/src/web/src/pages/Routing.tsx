@@ -218,7 +218,7 @@ export function Routing() {
           <CardTitle>Rules</CardTitle>
           <CardDescription>
             The <strong>narrowest matching rule wins</strong>. Two rules that overlap without one
-            being narrower are refused at publish, with the overlap counted.
+            being narrower are refused at publish, naming the dimensions they overlap on.
           </CardDescription>
         </CardHeader>
         <CardBody className="flex flex-col gap-3">
