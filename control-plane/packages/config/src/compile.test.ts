@@ -2,202 +2,87 @@
  * The compiler, which is pure and so can be tested exhaustively without a
  * database.
  *
- * The assertions that matter are about **shape**, because the shape is a
- * contract with a Rust type: `ModelSpec` is an untagged enum whose mapped arm
- * flattens a capability map, so an entry that should have been bare and is not
- * -- or a `null` written where a field should have been omitted -- lands
- * somewhere that parses and means something else. `compiled-snapshots.test.ts`
- * and the Rust side check the other half: that what comes out is accepted by
- * the thing that will load it.
+ * The assertions are about **shape**: this writes the authored document, and
+ * a typed provider refuses any field it does not take, so a key spelled wrong
+ * here is a refusal at publish rather than a silent drop. `snapshots.ts` and
+ * the Rust side check the other half -- that the gateway's compiler expands
+ * what comes out into what the rows meant.
  */
 import { describe, expect, it } from 'vitest'
 import { compile } from './compile'
-import type { ConfigRows, ModelRow, ProviderRow, SealedCredential } from './rows'
+import type { AliasRow, ConfigRows, ModelRow, ProviderRow, SealedCredential } from './rows'
 
-function model(overrides: Partial<ModelRow> = {}): ModelRow {
-  return {
-    id: 'mdl_1',
-    modelId: 'claude-opus-5',
-    upstreamId: null,
-    context1m: false,
-    supportsEffort: null,
-    supportsAdaptiveThinking: null,
-    supportsNativeStructuredOutput: null,
-    supportsMidConversationSystem: null,
-    reasoningEffortLevels: null,
-    maxInputTokens: null,
-    position: 0,
-    ...overrides,
-  }
+function model(modelId: string, position = 0): ModelRow {
+  return { id: `mdl_${modelId}`, modelId, position }
 }
 
 function provider(overrides: Partial<ProviderRow> = {}): ProviderRow {
   return {
     id: 'prv_1',
     providerKey: 'anthropic',
-    wire: 'anthropic_messages',
-    transport: 'http',
-    baseUrl: 'https://api.anthropic.com',
+    providerType: 'anthropic-subscription',
     region: null,
     credential: null,
     credentialKeyVersion: null,
     credentialSetAt: null,
     credentialSetBy: null,
-    allowClientCredential: false,
-    stripPathPrefix: null,
-    optional: false,
-    billing: 'metered',
-    priceList: null,
     position: 0,
-    models: [model()],
+    models: [model('claude-opus-5')],
     ...overrides,
   }
 }
 
 function rows(overrides: Partial<ConfigRows> = {}): ConfigRows {
-  return { providers: [provider()], routing: null, tiers: [], rules: [], ...overrides }
+  return {
+    providers: [provider()],
+    aliases: [],
+    bareAliasFallback: 'none',
+    routing: null,
+    tiers: [],
+    rules: [],
+    ...overrides,
+  }
 }
 
-describe('model entries', () => {
-  it('a model with nothing to declare is a bare string', () => {
-    // `ModelSpec::Bare` is the untagged enum's first arm. Emitting the narrow
-    // form where it fits keeps the mapped arm -- the one with the flattened
-    // capability map that can absorb a stray key -- off entries that need
-    // nothing from it.
+describe('providers', () => {
+  it('is its type, its name and its enabled catalog ids, and nothing it does not set', () => {
     const compiled = compile(rows()) as any
-    expect(compiled.providers[0].models).toEqual(['claude-opus-5'])
-  })
-
-  it('any declared capability makes it a mapping', () => {
-    const compiled = compile(
-      rows({ providers: [provider({ models: [model({ supportsEffort: false })] })] }),
-    ) as any
-    expect(compiled.providers[0].models[0]).toEqual({
-      id: 'claude-opus-5',
-      supports_effort: false,
+    expect(compiled.providers[0]).toEqual({
+      id: 'anthropic',
+      type: 'anthropic-subscription',
+      models: ['claude-opus-5'],
     })
   })
 
-  it('null is omitted and false is written -- the polarity is the whole point', () => {
-    // Absent means "no known restriction"; `false` means "this model refuses
-    // it". Writing `false` for a column nobody filled in would invent a
-    // restriction, and the reverse advertises a model for traffic it cannot
-    // serve, which is the recorded incident.
+  it('carries a region and the sealed credential verbatim', () => {
+    const credential = {
+      kind: 'bedrock_bearer',
+      token: { nonce: 'aa', ciphertext: 'bb', key_version: 1 },
+    } satisfies SealedCredential
     const compiled = compile(
       rows({
         providers: [
-          provider({
-            models: [
-              model({
-                supportsEffort: false,
-                supportsNativeStructuredOutput: true,
-                supportsAdaptiveThinking: null,
-                supportsMidConversationSystem: null,
-              }),
-            ],
-          }),
+          provider({ providerKey: 'bedrock', providerType: 'bedrock', region: 'us-east-1', credential }),
         ],
       }),
     ) as any
-    const entry = compiled.providers[0].models[0]
-    expect(entry).toHaveProperty('supports_effort', false)
-    expect(entry).toHaveProperty('supports_native_structured_output', true)
-    expect(entry).not.toHaveProperty('supports_adaptive_thinking')
-    expect(entry).not.toHaveProperty('supports_mid_conversation_system')
-  })
-
-  it('carries an upstream rename, a 1M window and a token ceiling', () => {
-    const compiled = compile(
-      rows({
-        providers: [
-          provider({
-            models: [
-              model({
-                modelId: 'bedrock-claude-sonnet-5',
-                upstreamId: 'us.anthropic.claude-sonnet-5',
-                context1m: true,
-                maxInputTokens: 200000,
-                reasoningEffortLevels: ['low', 'medium'],
-              }),
-            ],
-          }),
-        ],
-      }),
-    ) as any
-    expect(compiled.providers[0].models[0]).toEqual({
-      id: 'bedrock-claude-sonnet-5',
-      upstream_id: 'us.anthropic.claude-sonnet-5',
-      context_1m: true,
-      reasoning_effort_levels: ['low', 'medium'],
-      max_input_tokens: 200000,
+    expect(compiled.providers[0]).toEqual({
+      id: 'bedrock',
+      type: 'bedrock',
+      region: 'us-east-1',
+      credential,
+      models: ['claude-opus-5'],
     })
   })
 
   it('orders models by position, not by the order they arrived', () => {
     const compiled = compile(
-      rows({
-        providers: [
-          provider({
-            models: [
-              model({ id: 'b', modelId: 'second', position: 1 }),
-              model({ id: 'a', modelId: 'first', position: 0 }),
-            ],
-          }),
-        ],
-      }),
+      rows({ providers: [provider({ models: [model('second', 1), model('first', 0)] })] }),
     ) as any
     expect(compiled.providers[0].models).toEqual(['first', 'second'])
   })
-})
 
-describe('providers', () => {
-  it('omits what is not set rather than writing null', () => {
-    const compiled = compile(rows()) as any
-    expect(compiled.providers[0]).toEqual({
-      id: 'anthropic',
-      wire: 'anthropic_messages',
-      transport: 'http',
-      base_url: 'https://api.anthropic.com',
-      models: ['claude-opus-5'],
-    })
-  })
-
-  it('carries the flags that are set, and the sealed credential verbatim', () => {
-    const credential = {
-      kind: 'api_key',
-      key: { nonce: 'aa', ciphertext: 'bb', key_version: 1 },
-    } satisfies SealedCredential
-    const compiled = compile(
-      rows({
-        providers: [
-          provider({
-            transport: 'bedrock',
-            baseUrl: null,
-            region: 'us-east-1',
-            credential,
-            allowClientCredential: true,
-            optional: true,
-            billing: 'subscription',
-            priceList: 'anthropic',
-            stripPathPrefix: '/v1',
-          }),
-        ],
-      }),
-    ) as any
-    expect(compiled.providers[0]).toMatchObject({
-      transport: 'bedrock',
-      region: 'us-east-1',
-      credential,
-      allow_client_credential: true,
-      optional: true,
-      billing: 'subscription',
-      price_list: 'anthropic',
-      strip_path_prefix: '/v1',
-    })
-    expect(compiled.providers[0]).not.toHaveProperty('base_url')
-  })
-
-  it('orders providers by position -- the registry ranks by it', () => {
+  it('orders providers by position -- the first to enable a model owns its bare name', () => {
     const compiled = compile(
       rows({
         providers: [
@@ -207,6 +92,49 @@ describe('providers', () => {
       }),
     ) as any
     expect(compiled.providers.map((p: any) => p.id)).toEqual(['first', 'second'])
+  })
+})
+
+describe('aliases', () => {
+  const alias: AliasRow = {
+    id: 'als_1',
+    aliasId: 'glm',
+    context1m: false,
+    position: 0,
+    options: [
+      { model: 'zai/glm-5.3', position: 1 },
+      { model: 'opencode-go/glm-5.3', position: 0 },
+    ],
+  }
+
+  it('writes no `aliases:` key when nobody wrote one -- the compiler generates the table', () => {
+    expect(compile(rows())).not.toHaveProperty('aliases')
+  })
+
+  it('writes hand-written ones with their options in order', () => {
+    const compiled = compile(rows({ aliases: [{ ...alias, context1m: true }] })) as any
+    expect(compiled.aliases).toEqual([
+      {
+        id: 'glm',
+        context_1m: true,
+        options: [{ model: 'opencode-go/glm-5.3' }, { model: 'zai/glm-5.3' }],
+      },
+    ])
+  })
+})
+
+describe('bare alias fallback', () => {
+  it('is omitted at its default', () => {
+    expect(compile(rows())).not.toHaveProperty('routing')
+  })
+
+  it('is a `routing:` key, with or without the rest of routing', () => {
+    const alone = compile(rows({ bareAliasFallback: 'same_billing' })) as any
+    expect(alone.routing).toEqual({ bare_alias_fallback: 'same_billing' })
+  })
+
+  it('is not written for an organization with no providers, which should hear NoProviders', () => {
+    expect(compile(rows({ providers: [], bareAliasFallback: 'any' }))).not.toHaveProperty('routing')
   })
 })
 
@@ -226,6 +154,11 @@ describe('routing', () => {
     const compiled = compile(rows()) as any
     expect(compiled).not.toHaveProperty('routing')
     expect(compiled).not.toHaveProperty('classifier')
+  })
+
+  it('carries the fallback policy beside the ladder', () => {
+    const compiled = compile(rows({ routing, bareAliasFallback: 'any' })) as any
+    expect(compiled.routing).toMatchObject({ model_id: 'tuneloop-auto', bare_alias_fallback: 'any' })
   })
 
   it('orders tiers, options and rules by position', () => {

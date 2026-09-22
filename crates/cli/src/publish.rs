@@ -31,9 +31,10 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
+use tuneloop_core::catalog::ProviderType;
 use tuneloop_core::config;
 use tuneloop_core::sealed::ConfigKey;
-use tuneloop_core::{Config, Registry};
+use tuneloop_core::Config;
 
 /// Every `*_env` field, and what each one becomes once sealed.
 const BEARER: &str = "api_key_env";
@@ -64,8 +65,20 @@ pub fn compile(yaml: &str, org_id: &str, key: &ConfigKey) -> Result<Value> {
         seal_provider(object, org_id, key)?;
     }
 
-    validate(document.clone(), org_id, key)?;
-    Ok(document)
+    // Typed providers are expanded after sealing, so the compiler sees the
+    // `credential:` it keeps and never an environment variable name. A
+    // document with none passes through as it was.
+    let compiled = tuneloop_core::compile::compile(document)
+        .map_err(|e| anyhow::anyhow!("compiling the configuration: {e}"))?;
+    for alias in &compiled.aliases {
+        eprintln!("  alias    {alias}");
+    }
+    for warning in &compiled.warnings {
+        eprintln!("  warning  {warning}");
+    }
+
+    validate(compiled.document.clone(), org_id, key)?;
+    Ok(compiled.document)
 }
 
 /// Replace one provider's `*_env` fields with sealed material.
@@ -79,10 +92,17 @@ fn seal_provider(provider: &mut Map<String, Value>, org_id: &str, key: &ConfigKe
         .and_then(Value::as_str)
         .unwrap_or("<unnamed>")
         .to_string();
+    // A typed provider's `optional` is its type's, and naming it is refused
+    // by the compiler -- so it is read from the catalog here.
     let optional = provider
         .get("optional")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || provider
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(ProviderType::parse)
+            .is_some_and(|t| t.spec().optional);
 
     let named: Vec<&str> = [
         BEARER,
@@ -220,13 +240,15 @@ fn validate(document: Value, org_id: &str, key: &ConfigKey) -> Result<()> {
         .resolve(open)
         .context("resolving the sealed credentials this snapshot carries")?;
 
-    let routing = config.routing.clone();
-    let registry = Registry::build(providers)
-        .context("building the model registry")?
-        .advertising(routing.as_ref().map(|r| r.model_id.clone()));
+    let registry = config
+        .registry(providers)
+        .context("building the model registry")?;
     config
         .check_models(&registry)
         .context("checking the model ids this configuration names")?;
+    config
+        .check_prices(&registry)
+        .context("checking every model this configuration serves has a price")?;
     Ok(())
 }
 
@@ -312,6 +334,46 @@ providers:
             .replace("    models:", "    optional: true\n    models:");
         let compiled = compile(&yaml, ORG, &key()).expect("compiles");
         assert!(compiled["providers"][0].get("credential").is_none());
+    }
+
+    /// A typed source: the credential is still named by variable, and the
+    /// output is the expanded snapshot with its alias table.
+    #[test]
+    fn a_typed_provider_is_sealed_then_expanded() {
+        let yaml = r#"
+providers:
+  - id: anthropic
+    type: anthropic-platform
+    api_key_env: TEST_PUBLISH_TYPED
+    models: [claude-opus-5]
+"#;
+        let compiled = with_var("TEST_PUBLISH_TYPED", "sk-typed", || {
+            compile(yaml, ORG, &key()).expect("compiles")
+        });
+        let provider = &compiled["providers"][0];
+        assert_eq!(provider["base_url"], "https://api.anthropic.com");
+        assert_eq!(provider["credential"]["kind"], "api_key");
+        assert!(provider.get("type").is_none(), "the snapshot is expanded");
+        assert_eq!(
+            compiled["aliases"][0]["options"][0]["model"],
+            "anthropic/claude-opus-5"
+        );
+    }
+
+    /// `optional` belongs to the type on a typed provider, so a type that is
+    /// optional publishes without its credential the way a marked provider
+    /// always has.
+    #[test]
+    fn a_typed_provider_whose_type_is_optional_publishes_without_one() {
+        let yaml = r#"
+providers:
+  - type: opencode-go
+    api_key_env: TEST_PUBLISH_TYPED_ABSENT
+    models: [glm-5.3]
+"#;
+        let compiled = compile(yaml, ORG, &key()).expect("compiles");
+        assert!(compiled["providers"][0].get("credential").is_none());
+        assert_eq!(compiled["providers"][0]["optional"], true);
     }
 
     #[test]

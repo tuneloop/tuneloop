@@ -130,8 +130,8 @@ pub struct Classifier {
     /// a change in `classifier_model` rather than being folded into the
     /// upstream name.
     model_id: String,
-    upstream_model: String,
-    price_key: String,
+    /// The price list and key, as `Resolved::price_key` answers them.
+    price_key: (String, String),
     deadline: Duration,
 }
 
@@ -152,8 +152,10 @@ impl Classifier {
             client,
             endpoint: Endpoint::resolve(model_id, resolved)?,
             model_id: model_id.to_string(),
-            upstream_model: resolved.upstream_model.clone(),
-            price_key: classify::price_key(resolved).to_string(),
+            price_key: {
+                let (list, key) = resolved.price_key();
+                (list.to_string(), key.to_string())
+            },
             deadline,
         })
     }
@@ -246,8 +248,8 @@ impl Classifier {
         // spend is the easiest cost in this system to forget, and it is charged
         // per routed turn rather than per session.
         let cost = cost_of(
-            &self.price_key,
-            &self.upstream_model,
+            &self.price_key.0,
+            &self.price_key.1,
             Tokens {
                 input: usage.input_tokens,
                 output: usage.output_tokens,
@@ -310,6 +312,8 @@ mod tests {
 
     fn bedrock() -> Resolved {
         Resolved {
+            gateway_model: "test-model".to_string(),
+            price: None,
             capabilities: tuneloop_core::capability::Capabilities::default(),
             provider_id: "bedrock".to_string(),
             wire: Wire::AnthropicMessages,
@@ -344,7 +348,7 @@ mod tests {
     /// reads zero on every routed turn.
     #[test]
     fn a_bedrock_classifier_prices_under_the_bedrock_key() {
-        assert_eq!(classifier(&bedrock()).price_key, "bedrock");
+        assert_eq!(classifier(&bedrock()).price_key.0, "bedrock");
     }
 
     /// Bedrock takes the model from the URL, so the endpoint has to carry it.

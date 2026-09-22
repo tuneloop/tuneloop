@@ -975,6 +975,15 @@ pub enum RoutingError {
     )]
     ModelIdIsAProviderModel(String),
     #[error(
+        "routing: tier `{tier}` names `{model}`, which is an alias. A tier's options are already a \
+         fallback chain, so they name `provider/model` ids -- one of: {options}"
+    )]
+    TierNamesAlias {
+        tier: String,
+        model: String,
+        options: String,
+    },
+    #[error(
         "routing: model `{model}` is in both tier `{first}` and tier `{second}`. A model \
          belongs to the first tier that lists it, and that tier's position is its rank -- so \
          the duplicate does not add a fallback, it makes every request on this model read as \
@@ -1183,6 +1192,13 @@ impl Routing {
         }
         for tier in &self.tiers {
             for option in &tier.options {
+                if let Some(options) = registry.alias_options(&option.model) {
+                    return Err(RoutingError::TierNamesAlias {
+                        tier: tier.id.clone(),
+                        model: option.model.clone(),
+                        options: options.join(", "),
+                    });
+                }
                 for wire in [Wire::AnthropicMessages, Wire::OpenaiResponses] {
                     registry.resolve(&option.model, wire).map_err(|source| {
                         RoutingError::UnservableTierModel {
@@ -1786,67 +1802,17 @@ impl Routing {
     /// questions at the point of fixing, which is why [`ModelFacts`] keeps them
     /// apart and only this collapses them.
     fn is_servable(&self, models: &dyn Models, model: &str) -> bool {
-        models
-            .look_up(model)
-            .is_some_and(|facts| !facts.unavailable && !facts.down)
+        is_servable(models, model)
     }
 
     /// The option in this tier that serves this request, and what it stepped
-    /// over to get there.
-    ///
-    /// **Filtering only ever removes**, which is what lets this land without
-    /// settling the question `options` has been waiting on: choosing *among*
-    /// several still needs the family concept §10 holds back, and this does not
-    /// choose. One survivor needs no choice; several keep the existing "take the
-    /// first", so a tier whose options all serve behaves exactly as it did.
-    ///
-    /// Two axes, in this order of preference: **servable** beats capable,
-    /// because a model that declines part of a request still answers and one
-    /// that is rate-limited answers nothing; and *serves as sent* beats *serves
-    /// remedied*, because the cheapest remedy is the one not applied.
-    ///
-    /// The last two passes drop the servability requirement entirely, and that
-    /// is deliberate: the memo is a guess, and a guess that every option in a
-    /// tier is down must not be able to refuse to serve. When nothing is
-    /// believed up, this answers exactly what it answered before health
-    /// existed, and the retry deals with what actually happens.
+    /// over to get there. See [`pick_among`], which a bare alias's walk shares.
     ///
     /// `None` means every option declined something this request carries — not
     /// that the tier is empty, which `check` refuses at load.
     fn pick(&self, tier: &Tier, models: &dyn Models, demands: &Demands) -> Option<Pick> {
-        let as_sent = |option: &&TierOption| models.capabilities(&option.model).serves(demands);
-        // Eligible means *serves after the remedies we are willing to apply*,
-        // not *natively compatible* -- otherwise a model is passed over for a
-        // difference we know how to reconcile, and the request pays a tier for
-        // it.
-        let remedied =
-            |option: &&TierOption| models.capabilities(&option.model).plan(demands).is_some();
-        let up = |option: &&TierOption| self.is_servable(models, &option.model);
-
-        let chosen = tier
-            .options
-            .iter()
-            .find(|option| up(option) && as_sent(option))
-            .or_else(|| {
-                tier.options
-                    .iter()
-                    .find(|option| up(option) && remedied(option))
-            })
-            .or_else(|| tier.options.iter().find(&as_sent))
-            .or_else(|| tier.options.iter().find(&remedied))?;
-
-        // What the tier would have answered with had everything been up. Only
-        // a step-over for *servability* is reported: one taken for capability
-        // is a fact about the request rather than about the upstream, it is
-        // already this tier's own business, and calling it a fallback would put
-        // a reliability event on the row every time a client asked for a schema.
-        let head = tier.options.first()?;
-        let stepped_over = (chosen.model != head.model && !self.is_servable(models, &head.model))
-            .then(|| head.model.clone());
-        Some(Pick {
-            model: chosen.model.clone(),
-            stepped_over,
-        })
+        let options: Vec<&str> = tier.options.iter().map(|o| o.model.as_str()).collect();
+        pick_among(&options, models, demands)
     }
 
     /// Move a decided route off a model that cannot serve it, to one that can.
@@ -1979,12 +1945,68 @@ impl Routing {
 }
 
 /// What a tier answered with, and what it had to step over to answer.
-struct Pick {
-    model: String,
+pub struct Pick {
+    pub model: String,
     /// The option ahead of it that cannot be served right now, or `None` when
-    /// this is the tier's own first choice. See [`Routing::pick`] for why a
+    /// this is the list's own first choice. See [`pick_among`] for why a
     /// step-over taken for *capability* is not reported here.
-    stepped_over: Option<String>,
+    pub stepped_over: Option<String>,
+}
+
+/// Whether the memo and the configuration both let this model serve now.
+fn is_servable(models: &dyn Models, model: &str) -> bool {
+    models
+        .look_up(model)
+        .is_some_and(|facts| !facts.unavailable && !facts.down)
+}
+
+/// The option in an ordered list that serves this request, and what it
+/// stepped over to get there -- a tier's options, or a bare alias's
+/// (`docs/provider-types-and-catalog.md` §4, whose walk is this one).
+///
+/// **Filtering only ever removes**, which is what lets this land without
+/// settling the question `options` has been waiting on: choosing *among*
+/// several still needs the family concept §10 holds back, and this does not
+/// choose. One survivor needs no choice; several keep the existing "take the
+/// first", so a list whose options all serve behaves exactly as it did.
+///
+/// Two axes, in this order of preference: **servable** beats capable,
+/// because a model that declines part of a request still answers and one
+/// that is rate-limited answers nothing; and *serves as sent* beats *serves
+/// remedied*, because the cheapest remedy is the one not applied.
+///
+/// The last two passes drop the servability requirement entirely, and that
+/// is deliberate: the memo is a guess, and a guess that every option is down
+/// must not be able to refuse to serve. When nothing is believed up, this
+/// answers exactly what it answered before health existed, and the retry
+/// deals with what actually happens.
+pub fn pick_among(options: &[&str], models: &dyn Models, demands: &Demands) -> Option<Pick> {
+    let as_sent = |option: &&&str| models.capabilities(option).serves(demands);
+    // Eligible means *serves after the remedies we are willing to apply*,
+    // not *natively compatible* -- otherwise a model is passed over for a
+    // difference we know how to reconcile, and the request pays a tier for
+    // it.
+    let remedied = |option: &&&str| models.capabilities(option).plan(demands).is_some();
+    let up = |option: &&&str| is_servable(models, option);
+
+    let chosen = options
+        .iter()
+        .find(|option| up(option) && as_sent(option))
+        .or_else(|| options.iter().find(|option| up(option) && remedied(option)))
+        .or_else(|| options.iter().find(&as_sent))
+        .or_else(|| options.iter().find(&remedied))?;
+
+    // What the list would have answered with had everything been up. Only a
+    // step-over for *servability* is reported: one taken for capability is a
+    // fact about the request rather than about the upstream, and calling it a
+    // fallback would put a reliability event on the row every time a client
+    // asked for a schema.
+    let head = options.first()?;
+    let stepped_over = (chosen != head && !is_servable(models, head)).then(|| head.to_string());
+    Some(Pick {
+        model: chosen.to_string(),
+        stepped_over,
+    })
 }
 
 /// Record that `route.model` is serving in place of `instead_of`.

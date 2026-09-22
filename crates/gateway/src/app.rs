@@ -112,12 +112,13 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         .route("/v1/route", get(route))
-        // The control plane's three calls. Not part of the data plane: they
+        // The control plane's calls. Not part of the data plane: they
         // carry no organization, touch no store, and answer from the document
         // in front of them.
         .route("/internal/config/validate", post(validate_config))
         .route("/internal/config/vocabulary", get(config_vocabulary))
         .route("/internal/config/parse", post(parse_config_source))
+        .route("/internal/config/convert", post(convert_config))
         .fallback(catch_all)
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
         // that routinely, so this would fail on roughly request one.
@@ -214,6 +215,42 @@ async fn parse_config_source(
         Err(error) => (
             http::StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({ "error": error.message, "location": error.location })),
+        )
+            .into_response(),
+    }
+}
+
+/// A parsed document with its untyped providers converted to types.
+///
+/// The import tool's second step, after `parse`: a file written before
+/// provider types existed spells every provider out by hand, and recognising
+/// which type each one is needs the catalog, which only this binary has. See
+/// `tuneloop_core::convert`. A provider no type matches is a 422 naming the
+/// nearest types, and a document with nothing untyped comes back unchanged.
+async fn convert_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let request: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return bad_request(&format!("the request body is not JSON: {error}")),
+    };
+    let Some(document) = request.get("document") else {
+        return bad_request("the request body needs a `document` field");
+    };
+    match tuneloop_core::convert::convert(document.clone()) {
+        Ok(converted) => axum::Json(serde_json::json!({
+            "document": converted.document,
+            "notes": converted.notes,
+        }))
+        .into_response(),
+        Err(error) => (
+            http::StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(serde_json::json!({ "error": error.to_string(), "path": error.path() })),
         )
             .into_response(),
     }
@@ -647,6 +684,8 @@ async fn bedrock_count_tokens(
     in_flight.transport = resolved.transport.to_string();
     in_flight.provider_id = resolved.provider_id.clone();
     in_flight.upstream_wire = resolved.price_list.clone();
+    in_flight.price = Some(price_of(&resolved));
+    in_flight.served_model = Some(resolved.gateway_model.clone());
     in_flight.subscription = resolved.billing == Billing::Subscription;
     in_flight.model_upstream = resolved.upstream_model.clone();
 
@@ -1050,7 +1089,35 @@ async fn proxy(
         }
         _ => (None, Demands::default()),
     };
-    let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
+    // A bare alias with somewhere to fall back to: its options walked the way
+    // a tier's are, skipping what the memo has down (docs/provider-types-and-
+    // catalog.md §4). Not routing -- nothing is classified, pinned or priced
+    // against a ladder -- but the same walk, and the same one-hop retry below.
+    // A one-option alias is left to `resolve`, which is the verbatim path.
+    let alias = match route {
+        Some(_) => None,
+        None => key
+            .org
+            .registry
+            .alias_options(&model)
+            .filter(|options| options.len() > 1)
+            .map(|options| AliasWalk::new(&key.org.registry, options, &body)),
+    };
+    let alias_pick = alias.as_ref().map(|walk| {
+        let models = RegistryModels::new(
+            &key.org.registry,
+            &key.org_id,
+            protocol,
+            state.health.as_ref(),
+            caller,
+        );
+        walk.pick(&models)
+    });
+    let serving = match (&route, &alias_pick) {
+        (Some(route), _) => route.model.as_str(),
+        (None, Some(pick)) => pick.as_str(),
+        (None, None) => model.as_str(),
+    };
     let mut resolution = key.org.registry.resolve(serving, protocol);
 
     // A **tier** model that does not resolve is impossible: `check_models`
@@ -1123,9 +1190,10 @@ async fn proxy(
     // remedied for a stranger. `Bytes` is refcounted, so keeping it is a clone
     // of a pointer.
     let client_body = body.clone();
-    let body = match route.as_ref() {
-        Some(route) => reshape(&key.org.registry, &route.model, body),
-        None => body,
+    let body = match (route.as_ref(), &alias, &alias_pick) {
+        (Some(route), _, _) => reshape(&key.org.registry, &route.model, body),
+        (None, Some(walk), Some(pick)) => walk.reshape(&key.org.registry, pick, body),
+        _ => body,
     };
 
     in_flight.record_route(route.clone());
@@ -1148,6 +1216,22 @@ async fn proxy(
         Attempt::Done(response) => return response,
         Attempt::Refused(refused) => *refused,
     };
+
+    if let Some(walk) = alias {
+        return alias_failover(
+            &state,
+            &key,
+            caller,
+            protocol,
+            &method,
+            uri,
+            &headers,
+            client_body,
+            walk,
+            refused,
+        )
+        .await;
+    }
 
     // Everything below is R9, and every exit from it is `refused_upstream` --
     // the client gets exactly the answer it got before this milestone unless a
@@ -1262,6 +1346,150 @@ async fn proxy(
         uri,
         &headers,
         reshape(&key.org.registry, &next.model, client_body),
+        timings,
+    )
+    .await
+    {
+        Attempt::Done(response) => response,
+        Attempt::Refused(again) => refused_upstream(state.capture.as_ref(), *again),
+    }
+}
+
+/// A bare alias being walked: its options, and what the request needs of them.
+///
+/// `demands` is read once, from the client's own bytes, and kept for the
+/// retry for the reason `proxy` keeps a routed request's: by the time an
+/// option refuses, the body may have been reshaped for it.
+struct AliasWalk {
+    options: Vec<String>,
+    demands: Demands,
+}
+
+impl AliasWalk {
+    /// The body is parsed only when some option declares a restriction. An
+    /// alias whose options all declare nothing cannot decline anything, so
+    /// the common case pays no parse and keeps the verbatim relay.
+    fn new(registry: &Registry, options: &[String], body: &Bytes) -> Self {
+        let restricted = options
+            .iter()
+            .any(|option| !registry.capabilities(option).declares_nothing());
+        let demands = if restricted {
+            serde_json::from_slice::<serde_json::Value>(body)
+                .map(|parsed| Demands::of(&parsed))
+                .unwrap_or_default()
+        } else {
+            Demands::default()
+        };
+        Self {
+            options: options.to_vec(),
+            demands,
+        }
+    }
+
+    /// The option to try: the first that is up and serves the request, by
+    /// the walk a tier uses. Only ever `None` for an empty list, which the
+    /// registry refuses to build.
+    fn pick(&self, models: &dyn Models) -> String {
+        let options: Vec<&str> = self.options.iter().map(String::as_str).collect();
+        tuneloop_core::routing::pick_among(&options, models, &self.demands)
+            .map_or_else(|| self.options[0].clone(), |pick| pick.model)
+    }
+
+    /// Reshape for a sibling, never for the owner. A client that named the
+    /// bare id and reached its first option is the ordinary named request and
+    /// keeps its bytes; one moved onto a sibling consented to that sibling by
+    /// naming an alias with fallback, and gets a body it will accept.
+    fn reshape(&self, registry: &Registry, pick: &str, body: Bytes) -> Bytes {
+        if self.options.first().is_some_and(|head| head == pick) {
+            body
+        } else {
+            reshape(registry, pick, body)
+        }
+    }
+}
+
+/// A bare alias's option refused in a way a sibling could answer: mark it
+/// down, and try the next one up, once.
+///
+/// The same shape as R9's tier failover in `proxy`, and deliberately the same
+/// predicate -- `relay` only hands back a refusal `worth_avoiding` accepts
+/// (429, 529, 503, unreachable), so a 400 or 401 never reaches here: those
+/// fail the same way on the sibling, and falling over would hide a real
+/// misconfiguration.
+#[allow(clippy::too_many_arguments)]
+async fn alias_failover(
+    state: &AppState,
+    key: &ApiKey,
+    caller: Option<&str>,
+    protocol: Wire,
+    method: &Method,
+    uri: &http::Uri,
+    headers: &HeaderMap,
+    client_body: Bytes,
+    walk: AliasWalk,
+    refused: Refused,
+) -> Response {
+    // Marked before asking where to go, so the walk below already excludes
+    // it -- see the matching note in `proxy`.
+    let refused_model = refused.captured.in_flight.gateway_model();
+    let now = now_ms();
+    let cooldown = cooldown_ms(
+        anthropic_limits_from(&refused.captured.response_headers)
+            .as_ref()
+            .and_then(AnthropicLimits::recovers_at_ms),
+        now,
+        key.org.health_cooldown_ms(),
+    );
+    let scope = refused.captured.in_flight.health_scope();
+    state.health.mark_down(
+        &HealthKey::new(&key.org_id, scope, &refused_model),
+        now,
+        cooldown,
+    );
+    tracing::info!(
+        model = %refused_model,
+        status = refused.status,
+        cooldown_ms = cooldown,
+        "an alias option refused; trying the next one"
+    );
+
+    let models = RegistryModels::new(
+        &key.org.registry,
+        &key.org_id,
+        protocol,
+        state.health.as_ref(),
+        caller,
+    );
+    let next = walk.pick(&models);
+    if next == refused_model {
+        // Every other option is down too. Nothing was tried twice.
+        return refused_upstream(state.capture.as_ref(), refused);
+    }
+    let resolved = match key.org.registry.resolve(&next, protocol) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            tracing::warn!(model = %next, %error, "the alias option does not resolve");
+            return refused_upstream(state.capture.as_ref(), refused);
+        }
+    };
+
+    // One client request, one row: the refused attempt's identity carries
+    // onto this one, and its cost lands in `failover_ms`.
+    let mut in_flight = refused.captured.in_flight;
+    let mut timings = refused.timings;
+    timings.redispatched();
+    in_flight.failover_status = Some(refused.status);
+
+    match relay(
+        state,
+        &resolved,
+        in_flight,
+        key.client_credential_available,
+        key.org.version,
+        method,
+        uri,
+        headers,
+        walk.reshape(&key.org.registry, &next, client_body),
         timings,
     )
     .await
@@ -1690,12 +1918,16 @@ fn caller_of<'a>(key: &'a ApiKey, headers: &HeaderMap) -> Option<&'a str> {
 /// `None`; a `Some` carrying `unavailable` is `target_unavailable` -- it
 /// resolves, and the provider is missing the credential it asked for. The
 /// distinction survives because the two call for different fixes.
+/// The price reference a resolution carries, owned, for the capture row.
+fn price_of(resolved: &Resolved) -> (String, String) {
+    let (list, key) = resolved.price_key();
+    (list.to_string(), key.to_string())
+}
+
 fn model_facts(resolved: &Resolved) -> ModelFacts {
+    let (list, key) = resolved.price_key();
     ModelFacts {
-        price: tuneloop_core::pricing::price_for(
-            tuneloop_core::classify::price_key(resolved),
-            &resolved.upstream_model,
-        ),
+        price: tuneloop_core::pricing::price_for(list, key),
         unavailable: resolved.credential_absent,
         // Filled in by `RegistryModels`, which is the only thing that holds a
         // memo to ask. Left false here so that the registry's answer stays a
@@ -2112,6 +2344,8 @@ fn outbound_for(
 
     in_flight.provider_id = resolved.provider_id.clone();
     in_flight.upstream_wire = resolved.price_list.clone();
+    in_flight.price = Some(price_of(resolved));
+    in_flight.served_model = Some(resolved.gateway_model.clone());
     in_flight.subscription = resolved.billing == Billing::Subscription;
     in_flight.transport = resolved.transport.to_string();
     in_flight.model_upstream = resolved.upstream_model.clone();
@@ -3134,6 +3368,8 @@ mod tests {
 
     fn provider(allow_client_credential: bool, credential: Credential) -> Resolved {
         Resolved {
+            gateway_model: "test-model".to_string(),
+            price: None,
             capabilities: Capabilities::default(),
             provider_id: "anthropic".to_string(),
             wire: Wire::AnthropicMessages,
@@ -3775,6 +4011,151 @@ providers:
         );
     }
 
+    // ---- Bare-alias fallback (docs/provider-types-and-catalog.md §4) -------
+
+    /// Two providers behind one stub: `a` answers every message with
+    /// `a_status`, `b` with a 200. Returns the app, the paths asked in order,
+    /// the health memo, and the server to abort.
+    async fn alias_app(
+        a_status: u16,
+        aliases: &str,
+    ) -> (
+        Router,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        Arc<LocalHealth>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let (seen_a, seen_b) = (asked.clone(), asked.clone());
+        let stub = Router::new()
+            .route(
+                "/a/v1/messages",
+                post(move || async move {
+                    seen_a.lock().unwrap().push("a".into());
+                    (
+                        StatusCode::from_u16(a_status).unwrap(),
+                        axum::Json(serde_json::json!({"type": "error"})),
+                    )
+                }),
+            )
+            .route(
+                "/b/v1/messages",
+                post(move || async move {
+                    seen_b.lock().unwrap().push("b".into());
+                    axum::Json(serde_json::json!({
+                        "id": "msg_b", "type": "message", "role": "assistant",
+                        "content": [], "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                r#"
+providers:
+  - id: a
+    wire: anthropic_messages
+    base_url: http://127.0.0.1:{port}/a
+    models: [{{id: m, upstream_id: m}}]
+  - id: b
+    wire: anthropic_messages
+    base_url: http://127.0.0.1:{port}/b
+    models: [{{id: m, upstream_id: m}}]
+{aliases}
+"#
+            ),
+            "test",
+        )
+        .expect("parses");
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .expect("resolves");
+        let health = Arc::new(LocalHealth::new());
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).expect("builds"), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: health.clone(),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        (app, asked, health, server)
+    }
+
+    const FALLING_BACK: &str = "aliases:\n  - id: m\n    options: [{model: a/m}, {model: b/m}]";
+
+    async fn ask_for(app: &Router, model: &str) -> StatusCode {
+        use tower::ServiceExt;
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(format!(
+                r#"{{"model":"{model}","max_tokens":16,"messages":[{{"role":"user","content":"hi"}}]}}"#
+            )))
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    /// A 429 from the owner falls through to the next option, once; the next
+    /// request skips the owner at decision time, because the memo already
+    /// knows what the first one learned.
+    #[tokio::test]
+    async fn a_bare_alias_falls_over_on_a_rate_limit_and_then_routes_around_it() {
+        let (app, asked, health, server) = alias_app(429, FALLING_BACK).await;
+
+        assert_eq!(ask_for(&app, "m").await, StatusCode::OK);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["a", "b"]);
+        assert!(
+            health.is_down(&health_key(CredentialScope::Shared, "a/m"), now_ms()),
+            "the refusal is marked against the namespaced option, which is what the \
+             decision-time lookup asks about"
+        );
+
+        assert_eq!(ask_for(&app, "m").await, StatusCode::OK);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["a", "b", "b"]);
+        server.abort();
+    }
+
+    /// Not 400, not 401: those fail the same way on the sibling, and falling
+    /// over would hide a real misconfiguration.
+    #[tokio::test]
+    async fn a_bare_alias_does_not_fall_over_on_a_client_error() {
+        let (app, asked, _, server) = alias_app(400, FALLING_BACK).await;
+        assert_eq!(ask_for(&app, "m").await, StatusCode::BAD_REQUEST);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["a"]);
+        server.abort();
+    }
+
+    /// A namespaced id is the verbatim guarantee: the client named a provider,
+    /// so its refusal is the answer.
+    #[tokio::test]
+    async fn a_namespaced_id_never_falls_over() {
+        let (app, asked, _, server) = alias_app(429, FALLING_BACK).await;
+        assert_eq!(ask_for(&app, "a/m").await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["a"]);
+        server.abort();
+    }
+
+    /// `bare_alias_fallback: none` compiles to a one-option alias, and a
+    /// one-option alias has nowhere to go.
+    #[tokio::test]
+    async fn a_one_option_alias_returns_the_refusal() {
+        let (app, asked, _, server) =
+            alias_app(429, "aliases:\n  - id: m\n    options: [{model: a/m}]").await;
+        assert_eq!(ask_for(&app, "m").await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["a"]);
+        server.abort();
+    }
+
     /// A tool result coming back, which is what makes this a continuation
     /// rather than a developer ask -- so it inherits the pin instead of
     /// deciding, and takes the branch these tests are about.
@@ -3803,6 +4184,8 @@ providers:
             }
         });
         let resolved = Resolved {
+            gateway_model: "test-model".to_string(),
+            price: None,
             capabilities: Capabilities::default(),
             provider_id: "bedrock".to_string(),
             wire: Wire::AnthropicMessages,
@@ -4376,6 +4759,47 @@ providers:
             provider["models"][1]["supports_efort"],
             serde_json::json!(false)
         );
+    }
+
+    #[tokio::test]
+    async fn the_converter_types_an_untyped_document_and_refuses_an_unknown_host() {
+        let (status, _) = call_internal(
+            "/internal/config/convert",
+            None,
+            Some(serde_json::json!({ "document": { "providers": [] } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let untyped = serde_json::json!({ "providers": [{
+            "id": "bedrock", "wire": "anthropic_messages", "transport": "bedrock",
+            "region": "us-east-1",
+            "models": [{ "id": "bedrock-claude-opus-5", "upstream_id": "us.anthropic.claude-opus-5" }],
+        }]});
+        let (status, body) = call_internal(
+            "/internal/config/convert",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "document": untyped })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["document"]["providers"][0],
+            serde_json::json!({
+                "id": "bedrock", "type": "bedrock", "region": "us-east-1",
+                "models": ["claude-opus-5"],
+            })
+        );
+        assert!(body["notes"][0].is_string(), "{body}");
+
+        let (status, body) = call_internal(
+            "/internal/config/convert",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "document": candidate() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["path"], serde_json::json!("providers.0"));
     }
 
     #[tokio::test]

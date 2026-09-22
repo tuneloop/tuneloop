@@ -18,69 +18,36 @@ let h: Harness
 let owner: Session
 let member: Session
 
-/** Everything the old `router.config.yaml` could say, in one document. */
+/**
+ * Everything a typed document can say, in one. An untyped one goes through the
+ * gateway's converter first; the fake here refuses it, and the real converter
+ * is pinned by `crates/core/src/convert.rs` against `legacy-config.yaml`.
+ */
 const FULL = {
   providers: [
-    {
-      id: 'anthropic',
-      wire: 'anthropic_messages',
-      allow_client_credential: true,
-      base_url: 'https://api.anthropic.com',
-      models: [
-        'claude-opus-5',
-        {
-          id: 'claude-haiku-4-5',
-          supports_adaptive_thinking: false,
-          supports_effort: false,
-          supports_mid_conversation_system: false,
-          supports_native_structured_output: true,
-          max_input_tokens: 200000,
-        },
-        'claude-*',
-      ],
-    },
-    {
-      id: 'bedrock',
-      wire: 'anthropic_messages',
-      transport: 'bedrock',
-      region: 'us-east-1',
-      models: [
-        {
-          id: 'bedrock-claude-opus-5',
-          upstream_id: 'us.anthropic.claude-opus-5',
-          context_1m: true,
-          supports_native_structured_output: false,
-        },
-      ],
-    },
-    {
-      id: 'opencode-go',
-      wire: 'anthropic_messages',
-      base_url: 'https://opencode.ai/zen/go',
-      optional: true,
-      billing: 'subscription',
-      price_list: 'opencode-go',
-      strip_path_prefix: '/v1',
-      models: [{ id: 'opencode-go-kimi-k3', upstream_id: 'kimi-k3' }],
-    },
+    { id: 'anthropic', type: 'anthropic-subscription', models: ['claude-opus-5', 'claude-haiku-4-5'] },
+    { id: 'bedrock', type: 'bedrock', region: 'us-east-1', models: ['claude-opus-5'] },
+    { id: 'metered', type: 'anthropic-platform', models: ['claude-sonnet-5'] },
   ],
+  aliases: [{ id: 'opus', options: [{ model: 'bedrock/claude-opus-5' }, { model: 'anthropic/claude-opus-5' }] }],
   routing: {
     model_id: 'tuneloop-auto',
     default_tier: 't3',
+    bare_alias_fallback: 'same_billing',
     horizon_calls: 3,
     output_tokens_per_call: 350,
     switch_threshold_usd: 0,
     health_cooldown_ms: 60000,
     tiers: [
-      { id: 't1', options: [{ model: 'claude-haiku-4-5' }, { model: 'bedrock-claude-opus-5' }] },
-      { id: 't3', options: [{ model: 'claude-opus-5' }] },
+      { id: 't1', options: [{ model: 'anthropic/claude-haiku-4-5' }] },
+      { id: 't3', options: [{ model: 'anthropic/claude-opus-5' }, { model: 'bedrock/claude-opus-5' }] },
     ],
     rules: [
       { match: { harness_prompt: ['security_monitor', 'conversation_title'] }, tier: 't1' },
       { match: { task_type: ['coding:explore', 'writing:*'] }, tier: 't1' },
     ],
   },
-  classifier: { model: 'claude-haiku-4-5', timeout_ms: 1200 },
+  classifier: { model: 'anthropic/claude-haiku-4-5', timeout_ms: 1200 },
 }
 
 function importDoc(session: Session, document: unknown, extra: Record<string, unknown> = {}) {
@@ -131,11 +98,8 @@ describe('a whole document', () => {
     expect(res.statusCode).toBe(200)
 
     const { compiled } = await draft()
-    // The document the gateway would be handed, rebuilt from the rows. It is
-    // the *canonical* form -- the compiler states `transport` on every
-    // provider, where a hand-written file may leave the default implicit -- so
-    // the comparison is against what a second import would produce, which is
-    // the property that matters: nothing was lost on the way into the rows.
+    // The document the gateway would be handed, rebuilt from the rows, and
+    // imported again: nothing was lost on the way into the rows.
     const again = await importDoc(owner, compiled)
     expect(again.statusCode).toBe(200)
     const second = await draft()
@@ -145,36 +109,30 @@ describe('a whole document', () => {
   it('keeps every fact the document stated', async () => {
     await importDoc(owner, FULL)
     const { compiled } = await draft()
-    const providers = compiled.providers as Array<Record<string, unknown>>
+    // Everything but the `routing:` block's fallback key, which the rows keep
+    // apart and the compiler writes back beside the ladder.
+    expect(compiled.providers).toEqual(FULL.providers)
+    expect(compiled.aliases).toEqual(FULL.aliases)
+    expect(compiled.routing).toEqual(FULL.routing)
+    expect(compiled.classifier).toEqual(FULL.classifier)
+  })
 
-    const anthropic = providers.find((p) => p.id === 'anthropic')!
-    expect(anthropic.allow_client_credential).toBe(true)
-    const models = anthropic.models as unknown[]
-    expect(models[0]).toBe('claude-opus-5')
-    expect(models[2]).toBe('claude-*')
-    expect(models[1]).toMatchObject({
-      id: 'claude-haiku-4-5',
-      supports_effort: false,
-      supports_native_structured_output: true,
-      max_input_tokens: 200000,
+  it('refuses an untyped provider the converter does not recognise, at the convert stage', async () => {
+    const res = await importDoc(owner, {
+      providers: [{ id: 'local', wire: 'anthropic_messages', base_url: 'http://127.0.0.1:8000' }],
     })
-    // Never stated, so it must not appear at all: emitting `false` would
-    // invent a restriction and emitting `true` a permission.
-    expect(models[1]).not.toHaveProperty('supports_adaptive_thinking_typo')
-    expect(Object.keys(models[1] as object)).not.toContain('context_1m')
+    expect(res.statusCode).toBe(422)
+    expect(res.json()).toMatchObject({ stage: 'convert', path: 'providers.0' })
+  })
 
-    const bedrock = providers.find((p) => p.id === 'bedrock')!
-    expect(bedrock).toMatchObject({ transport: 'bedrock', region: 'us-east-1' })
-
-    const go = providers.find((p) => p.id === 'opencode-go')!
-    expect(go).toMatchObject({
-      optional: true,
-      billing: 'subscription',
-      price_list: 'opencode-go',
-      strip_path_prefix: '/v1',
-    })
-
-    expect(compiled.classifier).toMatchObject({ model: 'claude-haiku-4-5', timeout_ms: 1200 })
+  it('reports what converting did', async () => {
+    h.validator.conversionNotes = ['Converted to provider types: `anthropic` is `anthropic-subscription`.']
+    try {
+      const res = await importDoc(owner, FULL)
+      expect((res.json() as { warnings: string[] }).warnings[0]).toContain('Converted to provider types')
+    } finally {
+      h.validator.conversionNotes = []
+    }
   })
 
   /**
@@ -186,11 +144,11 @@ describe('a whole document', () => {
   it('takes its order from the document, for providers, tiers and options', async () => {
     await importDoc(owner, FULL)
     const { rows } = await draft()
-    expect(rows.providers.map((p) => p.providerKey)).toEqual(['anthropic', 'bedrock', 'opencode-go'])
+    expect(rows.providers.map((p) => p.providerKey)).toEqual(['anthropic', 'bedrock', 'metered'])
     expect(rows.tiers.map((t) => t.tierId)).toEqual(['t1', 't3'])
-    expect(rows.tiers[0]!.options.map((o) => o.model)).toEqual([
-      'claude-haiku-4-5',
-      'bedrock-claude-opus-5',
+    expect(rows.tiers[1]!.options.map((o) => o.model)).toEqual([
+      'anthropic/claude-opus-5',
+      'bedrock/claude-opus-5',
     ])
 
     // Reversed, and the rows follow rather than keeping the first order.
@@ -201,11 +159,7 @@ describe('a whole document', () => {
     }
     expect((await importDoc(owner, reversed)).statusCode).toBe(200)
     const after = await draft()
-    expect(after.rows.providers.map((p) => p.providerKey)).toEqual([
-      'opencode-go',
-      'bedrock',
-      'anthropic',
-    ])
+    expect(after.rows.providers.map((p) => p.providerKey)).toEqual(['metered', 'bedrock', 'anthropic'])
     expect(after.rows.tiers.map((t) => t.tierId)).toEqual(['t3', 't1'])
   })
 })
@@ -241,21 +195,24 @@ describe('credentials', () => {
     expect(same.models.map((m) => m.modelId)).toEqual(['claude-opus-5'])
   })
 
-  it('are reported as missing rather than silently absent', async () => {
+  it('are reported as missing, except where the type forwards the caller\'s own', async () => {
     const res = await importDoc(owner, {
-      providers: [{ id: 'fresh', wire: 'anthropic_messages', base_url: 'https://x.test', models: ['m'] }],
+      providers: [
+        { id: 'fresh', type: 'anthropic-platform', models: ['claude-opus-5'] },
+        { id: 'forwarded', type: 'anthropic-subscription', models: ['claude-opus-5'] },
+      ],
     })
     expect(res.statusCode).toBe(200)
-    expect((res.json() as { warnings: string[] }).warnings.join(' ')).toContain('fresh')
+    const warnings = (res.json() as { warnings: string[] }).warnings.join(' ')
+    expect(warnings).toContain('fresh')
+    expect(warnings).not.toContain('forwarded')
   })
 
   /** Matching `POST /api/providers/:id`: discarding material somebody pasted
    * is not a repair, so the conflict is refused rather than resolved. */
-  it('refuse a transport the held credential cannot serve', async () => {
+  it('refuse a type whose transport the held credential cannot serve', async () => {
     await importDoc(owner, {
-      providers: [
-        { id: 'flip', wire: 'anthropic_messages', base_url: 'https://x.test', models: ['m'] },
-      ],
+      providers: [{ id: 'flip', type: 'anthropic-platform', models: ['claude-opus-5'] }],
     })
     const { rows } = await draft()
     const flip = rows.providers.find((p) => p.providerKey === 'flip')!
@@ -267,7 +224,7 @@ describe('credentials', () => {
 
     const res = await importDoc(owner, {
       providers: [
-        { id: 'flip', wire: 'anthropic_messages', transport: 'bedrock', region: 'us-east-1', models: ['m'] },
+        { id: 'flip', type: 'bedrock', region: 'us-east-1', models: ['claude-opus-5'] },
       ],
     })
     expect(res.statusCode).toBe(409)
@@ -292,7 +249,7 @@ describe('nothing is written unless everything is', () => {
       errors: [{ kind: 'MissingCredential', message: 'provider `bedrock` names no credential' }],
     }
     const res = await importDoc(owner, {
-      providers: [{ id: 'other', wire: 'anthropic_messages', base_url: 'https://y.test', models: ['m'] }],
+      providers: [{ id: 'other', type: 'anthropic-platform', models: ['claude-opus-5'] }],
     })
     expect(res.statusCode).toBe(200)
     const body = res.json() as { validation: { ok: boolean; errors: unknown[] } }
@@ -313,8 +270,8 @@ describe('nothing is written unless everything is', () => {
 
     const res = await importDoc(owner, {
       providers: [
-        { id: 'twin', wire: 'anthropic_messages', base_url: 'https://a.test', models: ['m'] },
-        { id: 'twin', wire: 'anthropic_messages', base_url: 'https://b.test', models: ['m'] },
+        { id: 'twin', type: 'anthropic-platform', models: ['claude-opus-5'] },
+        { id: 'twin', type: 'anthropic-subscription', models: ['claude-opus-5'] },
       ],
     })
     expect(res.statusCode).toBe(422)
@@ -362,7 +319,7 @@ describe('sections', () => {
       routing: {
         model_id: 'tuneloop-auto',
         default_tier: 't1',
-        tiers: [{ id: 't1', options: [{ model: 'claude-opus-5' }] }],
+        tiers: [{ id: 't1', options: [{ model: 'anthropic/claude-opus-5' }] }],
       },
     })
     expect(res.statusCode).toBe(200)
@@ -382,12 +339,14 @@ describe('sections', () => {
     await importDoc(owner, FULL)
     const res = await importDoc(owner, {
       providers: [
-        { id: 'anthropic', wire: 'anthropic_messages', base_url: 'https://api.anthropic.com', models: ['claude-opus-5'] },
+        { id: 'anthropic', type: 'anthropic-subscription', models: ['claude-opus-5'] },
       ],
     })
     expect(res.statusCode).toBe(200)
     const after = await draft()
     expect(after.rows.providers).toHaveLength(1)
+    // Nor are the aliases, which are their own section.
+    expect(after.compiled.aliases).toEqual(FULL.aliases)
     expect(after.rows.routing!.defaultTier).toBe('t3')
     expect(after.rows.tiers.map((t) => t.tierId)).toEqual(['t1', 't3'])
   })
@@ -408,19 +367,12 @@ describe('refusals a person can act on', () => {
 
   it('names the unknown key rather than refusing the document in general', async () => {
     const res = await importDoc(owner, {
-      providers: [
-        {
-          id: 'anthropic',
-          wire: 'anthropic_messages',
-          base_url: 'https://api.anthropic.com',
-          models: [{ id: 'claude-opus-5', supports_efort: false }],
-        },
-      ],
+      providers: [{ id: 'anthropic', type: 'anthropic-platform', models: ['claude-opus-5'], base_url: 'https://x.test' }],
     })
     expect(res.statusCode).toBe(422)
     const body = res.json() as { error: string; stage: string }
     expect(body.stage).toBe('plan')
-    expect(body.error).toContain('supports_efort')
+    expect(body.error).toContain('base_url')
   })
 
   it('answers 503 when the gateway is unreachable, without touching anything', async () => {

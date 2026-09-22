@@ -88,6 +88,12 @@ org_routing_rules(id, org_id, tier_id, match_task_type[], match_harness_prompt[]
 system_routing_template(...)   -- same shape as org_routing/tiers/rules, one platform-managed copy
 ```
 
+> **Superseded for providers** by `docs/provider-types-and-catalog.md`. Migration
+> `007_typed_providers.sql` replaced the provider columns with `provider_type` and `region`, reduced
+> `org_provider_models` to a catalog id and a position (capabilities are the catalog's, declared
+> once per model), and added `org_aliases`, `org_alias_options` and `org_alias_settings`. The two
+> choices below still describe why the original columns were typed.
+
 Two deliberate choices:
 
 - **Capability columns are nullable booleans, not a JSONB blob.** This kills a real hazard:
@@ -793,7 +799,7 @@ and a paste box on both configuration screens.
   which is what the constraint is for.
 
 Verified against the real thing rather than only through `app.inject()`: the 533-line
-`router.config.yaml` from before R5 — kept as `crates/core/data/example-config.yaml` — pasted into a
+`router.config.yaml` from before R5 — kept as `crates/core/data/legacy-config.yaml` — pasted into a
 running control plane over a real gateway. Seven providers, 53 models, three tiers, six options and
 four rules, in document order, with the six `*_env` lines stripped and reported by provider name.
 The verdict came back `WrongCredentialKind` for `bedrock`, a credential was set on the provider

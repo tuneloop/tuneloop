@@ -19,6 +19,22 @@ const vocabulary: Vocabulary = {
   billing: ['metered', 'subscription'],
   credential_kind: ['api_key', 'bedrock_bearer', 'aws'],
   reasoning_effort: ['none', 'low', 'medium', 'high'],
+  provider_type: [
+    {
+      id: 'anthropic-subscription',
+      transport: 'http',
+      billing: 'subscription',
+      allow_client_credential: true,
+      models: ['claude-opus-5', 'claude-haiku-4-5'],
+    },
+    {
+      id: 'bedrock',
+      transport: 'bedrock',
+      billing: 'metered',
+      allow_client_credential: false,
+      models: ['claude-opus-5'],
+    },
+  ],
 }
 
 const plan = (document: unknown) => planImport(document, vocabulary)
@@ -33,76 +49,37 @@ function refusal(document: unknown): ImportRefused {
   throw new Error('expected a refusal')
 }
 
-const anthropic = {
-  id: 'anthropic',
-  wire: 'anthropic_messages',
-  base_url: 'https://api.anthropic.com',
-}
+const anthropic = { id: 'anthropic', type: 'anthropic-subscription' }
 
-describe('models', () => {
-  it('reads a bare name and a glob as entries that restrict nothing', () => {
-    const [provider] = plan({ providers: [{ ...anthropic, models: ['claude-opus-5', 'claude-*'] }] })
-      .providers!
-    expect(provider!.models.map((m) => m.modelId)).toEqual(['claude-opus-5', 'claude-*'])
-    // Every capability absent, which is the permissive state and not a `false`
-    // claim. Writing `false` here would invent a restriction the document
-    // never made.
-    expect(provider!.models[0]).toMatchObject({
-      upstreamId: null,
-      context1m: false,
-      supportsEffort: null,
-      supportsAdaptiveThinking: null,
-      supportsNativeStructuredOutput: null,
-      supportsMidConversationSystem: null,
-      reasoningEffortLevels: null,
-      maxInputTokens: null,
+describe('providers', () => {
+  it('reads a typed provider, taking the type from the vocabulary', () => {
+    const [provider] = plan({ providers: [{ ...anthropic, models: ['claude-opus-5'] }] }).providers!
+    expect(provider).toEqual({
+      providerKey: 'anthropic',
+      providerType: 'anthropic-subscription',
+      transport: 'http',
+      forwardsClientCredential: true,
+      region: null,
+      models: ['claude-opus-5'],
     })
   })
 
-  it('keeps the difference between an absent capability and a false one', () => {
-    const [provider] = plan({
-      providers: [
-        {
-          ...anthropic,
-          models: [
-            {
-              id: 'claude-haiku-4-5',
-              supports_effort: false,
-              supports_native_structured_output: true,
-              max_input_tokens: 200000,
-            },
-          ],
-        },
-      ],
-    }).providers!
-    expect(provider!.models[0]).toMatchObject({
-      supportsEffort: false,
-      supportsNativeStructuredOutput: true,
-      // Never stated, so it stays unstated.
-      supportsAdaptiveThinking: null,
-      maxInputTokens: 200000,
-    })
+  it('names an unnamed provider after its type, as the compiler would', () => {
+    const [provider] = plan({ providers: [{ type: 'bedrock', region: 'us-east-1' }] }).providers!
+    expect(provider).toMatchObject({ providerKey: 'bedrock', region: 'us-east-1', models: [] })
   })
 
-  /**
-   * The test this module exists for.
-   *
-   * `ModelSpec` is `#[serde(untagged)]` with a flattened capability map, so
-   * serde takes this key, puts it nowhere, and hands back a model entry that
-   * declares nothing -- which then claims it can serve every request. The
-   * gateway's validator sees a valid document and cannot help. Here it is a
-   * refusal that names the key.
-   */
-  it('refuses a misspelled capability rather than absorbing it', () => {
-    const error = refusal({
-      providers: [{ ...anthropic, models: [{ id: 'claude-opus-5', supports_efort: false }] }],
-    })
-    expect(error.message).toContain('supports_efort')
-    expect(error.path).toContain('models')
+  /** Every field a type fixes has no column any more, so it has nowhere to go.
+   * The gateway's converter is what turns an untyped provider into a typed one,
+   * before this runs; one that reaches here with `wire:` is refused by name. */
+  it('refuses a field the type fixes rather than dropping it', () => {
+    const error = refusal({ providers: [{ ...anthropic, wire: 'anthropic_messages' }] })
+    expect(error.message).toContain('wire')
+    expect(error.path).toBe('providers.0')
   })
 
-  it('refuses a bare `*`, which would claim every model', () => {
-    expect(() => plan({ providers: [{ ...anthropic, models: ['*'] }] })).toThrow(ImportRefused)
+  it('refuses a type the gateway does not know', () => {
+    expect(() => plan({ providers: [{ id: 'x', type: 'vertex' }] })).toThrow(ImportRefused)
   })
 })
 
@@ -113,11 +90,10 @@ describe('credentials', () => {
         { ...anthropic, api_key_env: 'ANTHROPIC_API_KEY', models: ['claude-opus-5'] },
         {
           id: 'bedrock',
-          wire: 'anthropic_messages',
-          transport: 'bedrock',
+          type: 'bedrock',
           region: 'us-east-1',
           bearer_token_env: 'AWS_BEARER_TOKEN_BEDROCK',
-          models: ['bedrock-claude-opus-5'],
+          models: ['claude-opus-5'],
         },
       ],
     })
@@ -167,6 +143,37 @@ describe('sections', () => {
       classifierModel: 'bedrock-claude-haiku-4-5',
       classifierTimeoutMs: 1200,
     })
+  })
+
+  it('reads hand-written aliases, and replaces them only when the document has the section', () => {
+    const { aliases } = plan({
+      aliases: [{ id: 'glm', context_1m: true, options: [{ model: 'opencode-go/glm-5.3' }] }],
+    })
+    expect(aliases).toEqual([
+      { aliasId: 'glm', context1m: true, options: [{ model: 'opencode-go/glm-5.3' }] },
+    ])
+    expect(plan({ providers: [] }).aliases).toBeNull()
+  })
+
+  it('sets the fallback policy from a routing block holding nothing else, leaving the ladder alone', () => {
+    const result = plan({ routing: { bare_alias_fallback: 'same_billing' } })
+    expect(result.bareAliasFallback).toBe('same_billing')
+    expect(result.routing).toBeNull()
+  })
+
+  /** `routing:` arrives whole, like every section: a ladder with no policy
+   * named is saying `none`, not "keep whatever was there". */
+  it('resets the fallback policy with a ladder that does not name one', () => {
+    const result = plan({
+      routing: { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'a/m' }] }] },
+    })
+    expect(result.bareAliasFallback).toBe('none')
+    expect(plan({ providers: [] }).bareAliasFallback).toBeNull()
+  })
+
+  it('refuses half a ladder', () => {
+    const error = refusal({ routing: { tiers: [{ id: 't1', options: [{ model: 'a/m' }] }] } })
+    expect(error.message).toContain('model_id')
   })
 
   it('refuses a top-level key nothing reads', () => {

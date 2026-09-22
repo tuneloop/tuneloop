@@ -1,0 +1,995 @@
+//! Authored configuration -> the snapshot the gateway serves.
+//!
+//! `docs/provider-types-and-catalog.md`. A person writes providers by
+//! [`ProviderType`]: an instance name, a credential, a region for Bedrock, and
+//! which of the type's models to enable. This expands each into the full
+//! [`crate::config::Provider`] the gateway has always read, and derives the
+//! `aliases:` table that decides which provider a bare model name reaches.
+//!
+//! **Expansion happens here, at publish, and the snapshot stores its output.**
+//! The gateway never reads the catalog. A gateway release that edits
+//! `providers.json` therefore changes nothing about an organization until it
+//! republishes -- the type is an input to publishing, not a runtime decision.
+//!
+//! ## Two kinds of document pass through unchanged
+//!
+//! A document in which no provider names a `type:` is either one written before
+//! types existed or a snapshot this function already produced (its providers are
+//! expanded and carry no type). Both are returned as they are, which keeps the
+//! control plane -- which still writes untyped providers -- publishing, and
+//! makes compiling idempotent. Whether such a document is *valid* is
+//! [`crate::validate`]'s question, same as ever.
+//!
+//! What is refused is a mixture: typed and untyped providers in one document
+//! would put hand-configured models into a namespaced alias table built from
+//! catalog ids, and there is no reading of that which is not a guess.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+
+use crate::catalog::{CatalogModel, ProviderType, TypeSpec};
+use crate::config::{Alias, AliasOption, Billing, Transport};
+
+/// What happens to the bare name of a model two providers both serve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BareAliasFallback {
+    /// The alias has exactly its owner.
+    #[default]
+    None,
+    /// Add the providers whose billing matches the owner's, so a subscription
+    /// never falls onto metered credit.
+    SameBilling,
+    /// Add every other provider with the model enabled.
+    Any,
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum CompileError {
+    #[error("the configuration is not a mapping with a `providers:` list")]
+    NotAConfiguration,
+    #[error("providers[{index}] is not a mapping")]
+    NotAProvider { index: usize },
+    #[error(
+        "provider `{provider}` names no `type:`, and {typed} other provider(s) do; every provider \
+         names one of: {known}"
+    )]
+    Untyped {
+        provider: String,
+        typed: usize,
+        known: String,
+    },
+    #[error("provider `{provider}` has type `{found}`, which is not one of: {known}")]
+    UnknownType {
+        provider: String,
+        found: String,
+        known: String,
+    },
+    #[error(
+        "provider `{provider}` is a `{provider_type}`, which fixes `{field}`; remove it from the \
+         configuration"
+    )]
+    FixedByType {
+        provider: String,
+        provider_type: ProviderType,
+        field: String,
+    },
+    #[error("provider `{provider}`: `{field}` is not a field a typed provider takes")]
+    UnknownField { provider: String, field: String },
+    #[error("provider `{provider}`: `{field}` {problem}")]
+    BadField {
+        provider: String,
+        field: String,
+        problem: String,
+    },
+    #[error(
+        "provider `{provider}` is a `{provider_type}`; only a `bedrock` provider takes a region"
+    )]
+    RegionNotApplicable {
+        provider: String,
+        provider_type: ProviderType,
+    },
+    #[error("provider `{provider}` is a `bedrock` provider and needs a `region:`")]
+    MissingRegion { provider: String },
+    #[error(
+        "provider `{provider}` enables `{model}`, which a `{provider_type}` does not serve; it \
+         serves: {known}"
+    )]
+    UnknownModel {
+        provider: String,
+        provider_type: ProviderType,
+        model: String,
+        known: String,
+    },
+    #[error("provider `{provider}` enables `{model}` twice")]
+    DuplicateModel { provider: String, model: String },
+    #[error("routing.bare_alias_fallback {problem}")]
+    BadFallback { problem: String },
+    #[error("aliases: {problem}")]
+    BadAliases { problem: String },
+}
+
+/// How one alias came to be, for the publish view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AliasSource {
+    /// Derived from the enabled model lists.
+    Generated,
+    /// Written under `aliases:`, taken as written.
+    HandWritten,
+}
+
+/// One row of the alias table a publish reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AliasReport {
+    pub id: String,
+    pub source: AliasSource,
+    /// The namespaced ids, in the order they are tried.
+    pub options: Vec<String>,
+    /// For a generated alias: the owner's position in `providers:`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_position: Option<usize>,
+    /// For a generated alias: the policy that chose the options after the
+    /// owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<BareAliasFallback>,
+}
+
+impl std::fmt::Display for AliasReport {
+    /// `claude-opus-5 → anthropic/claude-opus-5 (owner, position 0),
+    /// bedrock/claude-opus-5 (fallback: any)` -- the line the doc's §4 shows.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} → ", self.id)?;
+        for (i, option) in self.options.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(option)?;
+            match (&self.source, i, self.owner_position, self.fallback) {
+                (AliasSource::HandWritten, 0, _, _) => f.write_str(" (hand-written)")?,
+                (AliasSource::Generated, 0, Some(pos), _) if self.options.len() == 1 => {
+                    write!(f, " (owner, position {pos}, only option)")?
+                }
+                (AliasSource::Generated, 0, Some(pos), _) => write!(f, " (owner, position {pos})")?,
+                (AliasSource::Generated, _, _, Some(policy)) => {
+                    let name = match policy {
+                        BareAliasFallback::None => "none",
+                        BareAliasFallback::SameBilling => "same_billing",
+                        BareAliasFallback::Any => "any",
+                    };
+                    write!(f, " (fallback: {name})")?
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A compiled document and what compiling it decided.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Compiled {
+    /// The snapshot: `Config`'s shape, every provider expanded.
+    pub document: Value,
+    /// Empty when the document passed through unchanged.
+    pub aliases: Vec<AliasReport>,
+    /// Things that publish but will not do what a person probably expects.
+    pub warnings: Vec<String>,
+}
+
+/// The fields a typed provider may carry. Everything else on a `Provider` is
+/// the type's.
+const AUTHORED_FIELDS: [&str; 5] = ["id", "type", "credential", "region", "models"];
+
+/// `Provider` fields the type fixes, named so the refusal can say so rather
+/// than calling a familiar field unknown.
+const FIXED_FIELDS: [&str; 8] = [
+    "wire",
+    "transport",
+    "base_url",
+    "allow_client_credential",
+    "strip_path_prefix",
+    "optional",
+    "billing",
+    "price_list",
+];
+
+pub fn compile(document: Value) -> Result<Compiled, CompileError> {
+    let Value::Object(mut root) = document else {
+        return Err(CompileError::NotAConfiguration);
+    };
+    let Some(Value::Array(providers)) = root.get("providers") else {
+        return Err(CompileError::NotAConfiguration);
+    };
+
+    let typed = providers.iter().filter(|p| p.get("type").is_some()).count();
+    let fallback = take_fallback(&mut root)?;
+    if typed == 0 {
+        if fallback.is_some() {
+            return Err(CompileError::BadFallback {
+                problem: "only applies to typed providers, and no provider names a `type:`"
+                    .to_string(),
+            });
+        }
+        return Ok(Compiled {
+            document: Value::Object(root),
+            aliases: Vec::new(),
+            warnings: Vec::new(),
+        });
+    }
+    let fallback = fallback.unwrap_or_default();
+
+    let providers = match root.get("providers") {
+        Some(Value::Array(providers)) => providers.clone(),
+        _ => unreachable!("checked above"),
+    };
+    let mut expanded = Vec::with_capacity(providers.len());
+    for (index, provider) in providers.iter().enumerate() {
+        let Value::Object(provider) = provider else {
+            return Err(CompileError::NotAProvider { index });
+        };
+        expanded.push(expand(provider, typed)?);
+    }
+
+    let hand_written = match root.remove("aliases") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => {
+            serde_json::from_value::<Vec<Alias>>(value).map_err(|e| CompileError::BadAliases {
+                problem: e.to_string(),
+            })?
+        }
+    };
+    let (aliases, report) = alias_table(&expanded, fallback, hand_written);
+
+    let mut warnings = Vec::new();
+    for row in &report {
+        let Some(owner) = row.options.first() else {
+            continue;
+        };
+        let provider_id = owner.split('/').next().unwrap_or_default();
+        if let Some(provider) = expanded.iter().find(|p| p.id == provider_id) {
+            if provider.credential_missing && !provider.spec.allow_client_credential {
+                warnings.push(format!(
+                    "`{}` is owned by `{provider_id}`, which has no credential: the bare name will \
+                     be refused while `{owner}` is unavailable",
+                    row.id
+                ));
+            }
+        }
+    }
+
+    root.insert(
+        "providers".to_string(),
+        Value::Array(expanded.into_iter().map(|p| p.document).collect()),
+    );
+    root.insert(
+        "aliases".to_string(),
+        serde_json::to_value(aliases).expect("an alias is strings"),
+    );
+    Ok(Compiled {
+        document: Value::Object(root),
+        aliases: report,
+        warnings,
+    })
+}
+
+/// `routing.bare_alias_fallback`, removed from the document: it is an input to
+/// alias generation and `Routing` has no such field. A `routing:` section
+/// holding nothing else goes with it -- the key exists to configure aliases,
+/// and leaving an empty `routing:` would read as auto-routing half set up.
+fn take_fallback(root: &mut Map<String, Value>) -> Result<Option<BareAliasFallback>, CompileError> {
+    let Some(Value::Object(routing)) = root.get_mut("routing") else {
+        return Ok(None);
+    };
+    let Some(value) = routing.remove("bare_alias_fallback") else {
+        return Ok(None);
+    };
+    if routing.is_empty() {
+        root.remove("routing");
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(|e| CompileError::BadFallback {
+            problem: format!("must be one of none, same_billing, any: {e}"),
+        })
+}
+
+/// One provider, expanded, with what alias generation needs beside it.
+struct Expanded {
+    id: String,
+    spec: &'static TypeSpec,
+    /// Catalog ids, in the order enabled.
+    models: Vec<CatalogModel>,
+    credential_missing: bool,
+    document: Value,
+}
+
+fn known_types() -> String {
+    ProviderType::ALL
+        .iter()
+        .map(|t| t.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, CompileError> {
+    let named_id = provider.get("id").and_then(Value::as_str);
+    let label = named_id.unwrap_or("<unnamed>").to_string();
+
+    let provider_type = match provider.get("type") {
+        None => {
+            return Err(CompileError::Untyped {
+                provider: label,
+                typed,
+                known: known_types(),
+            })
+        }
+        Some(value) => {
+            let found = value.as_str().unwrap_or_default();
+            ProviderType::parse(found).ok_or_else(|| CompileError::UnknownType {
+                provider: label.clone(),
+                found: value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_string),
+                known: known_types(),
+            })?
+        }
+    };
+    // The instance name defaults to the type's, which is the common case of
+    // one account per type.
+    let id = named_id.unwrap_or(provider_type.as_str()).to_string();
+
+    for field in provider.keys() {
+        if FIXED_FIELDS.contains(&field.as_str()) {
+            return Err(CompileError::FixedByType {
+                provider: id,
+                provider_type,
+                field: field.clone(),
+            });
+        }
+        if !AUTHORED_FIELDS.contains(&field.as_str()) {
+            return Err(CompileError::UnknownField {
+                provider: id,
+                field: field.clone(),
+            });
+        }
+    }
+    let bad = |field: &str, problem: &str| CompileError::BadField {
+        provider: id.clone(),
+        field: field.to_string(),
+        problem: problem.to_string(),
+    };
+    if provider.get("id").is_some() && named_id.is_none() {
+        return Err(bad("id", "must be a string"));
+    }
+    if id.contains('/') {
+        return Err(bad(
+            "id",
+            "must not contain `/`: it is the `<provider>/` half of every model id this serves",
+        ));
+    }
+
+    let spec = provider_type.spec();
+    let region = match provider.get("region") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(region)) => Some(region.clone()),
+        Some(_) => return Err(bad("region", "must be a string")),
+    };
+    match (spec.transport, &region) {
+        (Transport::Bedrock, None) => return Err(CompileError::MissingRegion { provider: id }),
+        (Transport::Http, Some(_)) => {
+            return Err(CompileError::RegionNotApplicable {
+                provider: id,
+                provider_type,
+            })
+        }
+        _ => {}
+    }
+
+    let enabled: Vec<String> = match provider.get("models") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(models)) => models
+            .iter()
+            .map(|m| m.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or_else(|| bad("models", "must be a list of catalog model ids"))?,
+        Some(_) => return Err(bad("models", "must be a list of catalog model ids")),
+    };
+    let mut models = Vec::with_capacity(enabled.len());
+    for model in &enabled {
+        if models.iter().any(|m: &CatalogModel| &m.id == model) {
+            return Err(CompileError::DuplicateModel {
+                provider: id,
+                model: model.clone(),
+            });
+        }
+        let found = spec
+            .model(model)
+            .ok_or_else(|| CompileError::UnknownModel {
+                provider: id.clone(),
+                provider_type,
+                model: model.clone(),
+                known: spec.model_ids().collect::<Vec<_>>().join(", "),
+            })?;
+        models.push(found);
+    }
+
+    let credential = provider.get("credential").filter(|c| !c.is_null()).cloned();
+    let credential_missing = credential.is_none();
+
+    let mut out = Map::new();
+    out.insert("id".into(), json!(id));
+    out.insert("wire".into(), json!(spec.wire.as_str()));
+    if spec.transport != Transport::Http {
+        out.insert("transport".into(), json!(spec.transport.as_str()));
+    }
+    if let Some(base_url) = &spec.base_url {
+        out.insert("base_url".into(), json!(base_url));
+    }
+    if let Some(region) = region {
+        out.insert("region".into(), json!(region));
+    }
+    if let Some(credential) = credential {
+        out.insert("credential".into(), credential);
+    }
+    if spec.allow_client_credential {
+        out.insert("allow_client_credential".into(), json!(true));
+    }
+    if let Some(prefix) = &spec.strip_path_prefix {
+        out.insert("strip_path_prefix".into(), json!(prefix));
+    }
+    // A typed provider always wants its credential, so one published without
+    // it is an account switched off rather than a local model server that
+    // needs none: `optional` is what tells `Provider::wants_credential` so,
+    // and its models then answer 403 naming the fix instead of going upstream
+    // unauthenticated. Not on a type that forwards the caller's own
+    // credential, where the absence is the ordinary subscription setup and
+    // marking it would route subscription callers away.
+    if spec.optional || (credential_missing && !spec.allow_client_credential) {
+        out.insert("optional".into(), json!(true));
+    }
+    if spec.billing != Billing::Metered {
+        out.insert("billing".into(), json!(spec.billing.as_str()));
+    }
+    out.insert("price_list".into(), json!(spec.price_list));
+    out.insert(
+        "models".into(),
+        Value::Array(models.iter().map(model_document).collect()),
+    );
+
+    Ok(Expanded {
+        id,
+        spec,
+        models,
+        credential_missing,
+        document: Value::Object(out),
+    })
+}
+
+/// A catalog model as a `ModelSpec::Mapped` entry. `upstream_id` is always
+/// written, so the snapshot says what goes on the wire without the reader
+/// knowing the default.
+fn model_document(model: &CatalogModel) -> Value {
+    let mut out = Map::new();
+    out.insert("id".into(), json!(model.id));
+    out.insert("upstream_id".into(), json!(model.upstream_id));
+    if let Some(wire) = model.wire {
+        out.insert("wire".into(), json!(wire.as_str()));
+    }
+    if model.context_1m {
+        out.insert("context_1m".into(), json!(true));
+    }
+    if let Some(price) = &model.price {
+        out.insert(
+            "price".into(),
+            serde_json::to_value(price).expect("a price reference is strings"),
+        );
+    }
+    if let Value::Object(capabilities) =
+        serde_json::to_value(&model.capabilities).expect("capabilities serialize")
+    {
+        out.extend(capabilities);
+    }
+    Value::Object(out)
+}
+
+/// §4: one alias per catalog id enabled anywhere, owned by the first provider
+/// with it enabled; then the hand-written ones, each replacing a generated
+/// alias of the same id wholesale or adding a name no catalog uses.
+fn alias_table(
+    providers: &[Expanded],
+    fallback: BareAliasFallback,
+    hand_written: Vec<Alias>,
+) -> (Vec<Alias>, Vec<AliasReport>) {
+    // Catalog id -> positions of the providers enabling it, in position order.
+    // Ids are kept in first-enabled order so the table reads like the
+    // providers list does.
+    let mut order: Vec<&str> = Vec::new();
+    let mut servers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (position, provider) in providers.iter().enumerate() {
+        for model in &provider.models {
+            let entry = servers.entry(model.id.as_str()).or_default();
+            if entry.is_empty() {
+                order.push(model.id.as_str());
+            }
+            entry.push(position);
+        }
+    }
+
+    let mut hand: BTreeMap<String, Alias> = hand_written
+        .iter()
+        .map(|alias| (alias.id.clone(), alias.clone()))
+        .collect();
+    let mut aliases = Vec::new();
+    let mut report = Vec::new();
+
+    for id in order {
+        if let Some(alias) = hand.remove(id) {
+            report.push(hand_report(&alias));
+            aliases.push(alias);
+            continue;
+        }
+        let positions = &servers[id];
+        let owner = positions[0];
+        let chosen: Vec<usize> = positions
+            .iter()
+            .copied()
+            .filter(|&p| {
+                p == owner
+                    || match fallback {
+                        BareAliasFallback::None => false,
+                        BareAliasFallback::SameBilling => {
+                            providers[p].spec.billing == providers[owner].spec.billing
+                        }
+                        BareAliasFallback::Any => true,
+                    }
+            })
+            .collect();
+        let options: Vec<String> = chosen
+            .iter()
+            .map(|&p| format!("{}/{id}", providers[p].id))
+            .collect();
+        let context_1m = providers[owner]
+            .models
+            .iter()
+            .any(|m| m.id == id && m.context_1m);
+        report.push(AliasReport {
+            id: id.to_string(),
+            source: AliasSource::Generated,
+            options: options.clone(),
+            owner_position: Some(owner),
+            fallback: Some(fallback),
+        });
+        aliases.push(Alias {
+            id: id.to_string(),
+            context_1m,
+            options: options
+                .into_iter()
+                .map(|model| AliasOption { model })
+                .collect(),
+        });
+    }
+
+    // Names no catalog id generated, in the order written. Validity -- a `/`
+    // in the id, an option that resolves nowhere -- is the registry's to
+    // refuse, where the same rules hold for a snapshot however it was made.
+    for alias in hand_written {
+        if let Some(alias) = hand.remove(&alias.id) {
+            report.push(hand_report(&alias));
+            aliases.push(alias);
+        }
+    }
+    (aliases, report)
+}
+
+fn hand_report(alias: &Alias) -> AliasReport {
+    AliasReport {
+        id: alias.id.clone(),
+        source: AliasSource::HandWritten,
+        options: alias.options.iter().map(|o| o.model.clone()).collect(),
+        owner_position: None,
+        fallback: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::registry::Registry;
+    use crate::Wire;
+
+    fn compiled(yaml: &str) -> Compiled {
+        let document: Value = serde_yaml::from_str(yaml).expect("yaml");
+        compile(document).expect("compiles")
+    }
+
+    fn refused(yaml: &str) -> CompileError {
+        let document: Value = serde_yaml::from_str(yaml).expect("yaml");
+        compile(document).expect_err("refused")
+    }
+
+    fn registry(compiled: &Compiled) -> Registry {
+        let config = Config::from_json(compiled.document.clone()).expect("the output parses");
+        let aliases = config.aliases.clone();
+        let providers = config
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .expect("resolves");
+        Registry::build_with(providers, aliases.as_deref()).expect("builds")
+    }
+
+    fn options(compiled: &Compiled, id: &str) -> Vec<String> {
+        compiled
+            .aliases
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap_or_else(|| panic!("no alias `{id}`: {:?}", compiled.aliases))
+            .options
+            .clone()
+    }
+
+    const KEY: &str = "{kind: api_key, key: {nonce: '00', ciphertext: '00'}}";
+    const BEARER: &str = "{kind: bedrock_bearer, token: {nonce: '00', ciphertext: '00'}}";
+
+    /// Example 1: one subscription, three models.
+    #[test]
+    fn a_type_expands_to_the_provider_it_fixes() {
+        let out = compiled(&format!(
+            "providers:\n  - type: anthropic-subscription\n    credential: {KEY}\n    models: [claude-opus-5, claude-haiku-4-5]\n"
+        ));
+        let provider = &out.document["providers"][0];
+        assert_eq!(
+            provider["id"], "anthropic-subscription",
+            "the id defaults to the type"
+        );
+        assert_eq!(provider["wire"], "anthropic_messages");
+        assert_eq!(provider["base_url"], "https://api.anthropic.com");
+        assert_eq!(provider["allow_client_credential"], true);
+        assert_eq!(provider["billing"], "subscription");
+        assert_eq!(provider["price_list"], "anthropic");
+        assert_eq!(provider["models"][1]["id"], "claude-haiku-4-5");
+        assert_eq!(provider["models"][1]["max_input_tokens"], 200_000);
+        assert_eq!(provider["models"][1]["supports_effort"], false);
+
+        let r = registry(&out);
+        let got = r.resolve("claude-opus-5", Wire::AnthropicMessages).unwrap();
+        assert_eq!(got.gateway_model, "anthropic-subscription/claude-opus-5");
+        assert!(r
+            .resolve(
+                "anthropic-subscription/claude-haiku-4-5",
+                Wire::AnthropicMessages
+            )
+            .is_ok());
+        assert!(
+            r.resolve("claude-sonnet-5", Wire::AnthropicMessages)
+                .is_err(),
+            "a model the catalog offers and nobody enabled is not routable"
+        );
+    }
+
+    #[test]
+    fn a_models_own_wire_reaches_the_snapshot() {
+        let out = compiled(&format!(
+            "providers:\n  - type: opencode-go\n    credential: {KEY}\n    models: [deepseek-v4-pro, glm-5.3]\n"
+        ));
+        let r = registry(&out);
+        assert_eq!(
+            r.resolve("opencode-go/glm-5.3", Wire::AnthropicMessages)
+                .unwrap()
+                .wire,
+            Wire::OpenaiChatCompletions
+        );
+        assert_eq!(
+            r.resolve("opencode-go/deepseek-v4-pro", Wire::AnthropicMessages)
+                .unwrap()
+                .wire,
+            Wire::AnthropicMessages
+        );
+    }
+
+    const SUB_AND_BEDROCK: &str = "providers:
+  - id: anthropic
+    type: anthropic-subscription
+    models: [claude-opus-5, claude-sonnet-5]
+  - id: bedrock
+    type: bedrock
+    region: us-east-1
+    credential: BEARER
+    models: [claude-opus-5]
+";
+
+    fn sub_and_bedrock(fallback: Option<&str>) -> Compiled {
+        let mut yaml = SUB_AND_BEDROCK.replace("BEARER", BEARER);
+        if let Some(policy) = fallback {
+            yaml = format!("routing:\n  bare_alias_fallback: {policy}\n{yaml}");
+        }
+        compiled(&yaml)
+    }
+
+    /// Example 2, all three policies. The owner is the first provider by
+    /// position; `same_billing` will not fall from a subscription onto
+    /// metered credit; `any` will.
+    #[test]
+    fn the_fallback_policy_decides_what_follows_the_owner() {
+        for (policy, opus) in [
+            (None, vec!["anthropic/claude-opus-5"]),
+            (Some("none"), vec!["anthropic/claude-opus-5"]),
+            (Some("same_billing"), vec!["anthropic/claude-opus-5"]),
+            (
+                Some("any"),
+                vec!["anthropic/claude-opus-5", "bedrock/claude-opus-5"],
+            ),
+        ] {
+            let out = sub_and_bedrock(policy);
+            assert_eq!(options(&out, "claude-opus-5"), opus, "{policy:?}");
+            assert_eq!(
+                options(&out, "claude-sonnet-5"),
+                ["anthropic/claude-sonnet-5"],
+                "one provider has it enabled, whatever the policy"
+            );
+            assert!(
+                out.document.get("routing").is_none(),
+                "a routing section that only configured aliases is gone: {}",
+                out.document
+            );
+            assert!(
+                registry(&out)
+                    .resolve("bedrock/claude-opus-5", Wire::AnthropicMessages)
+                    .is_ok(),
+                "reachable by name either way"
+            );
+        }
+    }
+
+    /// Example 3: two instances of one type both bill as subscriptions, and
+    /// swapping them swaps the owner.
+    #[test]
+    fn two_instances_of_a_type_are_ordered_by_position() {
+        let yaml = |first: &str, second: &str| {
+            format!(
+                "routing:\n  bare_alias_fallback: same_billing\nproviders:\n  - id: {first}\n    type: anthropic-subscription\n    models: [claude-opus-5]\n  - id: {second}\n    type: anthropic-subscription\n    models: [claude-opus-5]\n"
+            )
+        };
+        assert_eq!(
+            options(
+                &compiled(&yaml("anthropic", "anthropic-team")),
+                "claude-opus-5"
+            ),
+            ["anthropic/claude-opus-5", "anthropic-team/claude-opus-5"]
+        );
+        assert_eq!(
+            options(
+                &compiled(&yaml("anthropic-team", "anthropic")),
+                "claude-opus-5"
+            ),
+            ["anthropic-team/claude-opus-5", "anthropic/claude-opus-5"]
+        );
+    }
+
+    /// Only enabled models count: the enabled list, not the catalog, decides
+    /// which account a bare name can bill.
+    #[test]
+    fn a_model_nobody_enabled_is_never_an_option() {
+        let out = compiled(&format!(
+            "routing:\n  bare_alias_fallback: any\nproviders:\n  - id: anthropic\n    type: anthropic-platform\n    credential: {KEY}\n    models: [claude-sonnet-5]\n  - id: bedrock\n    type: bedrock\n    region: us-east-1\n    credential: {BEARER}\n    models: [claude-opus-5]\n"
+        ));
+        assert_eq!(
+            options(&out, "claude-sonnet-5"),
+            ["anthropic/claude-sonnet-5"]
+        );
+        assert_eq!(options(&out, "claude-opus-5"), ["bedrock/claude-opus-5"]);
+    }
+
+    #[test]
+    fn a_hand_written_alias_replaces_the_generated_one_wholesale() {
+        let out = compiled(&format!(
+            "routing:\n  bare_alias_fallback: any\n{}aliases:\n  - id: claude-opus-5\n    options: [{{model: bedrock/claude-opus-5}}]\n  - id: glm\n    options: [{{model: bedrock/claude-opus-5}}]\n",
+            SUB_AND_BEDROCK.replace("BEARER", BEARER)
+        ));
+        assert_eq!(options(&out, "claude-opus-5"), ["bedrock/claude-opus-5"]);
+        let row = out
+            .aliases
+            .iter()
+            .find(|a| a.id == "claude-opus-5")
+            .unwrap();
+        assert_eq!(row.source, AliasSource::HandWritten);
+        assert_eq!(
+            options(&out, "glm"),
+            ["bedrock/claude-opus-5"],
+            "a name no catalog uses"
+        );
+        assert_eq!(
+            out.document["aliases"].as_array().unwrap().len(),
+            3,
+            "claude-opus-5, claude-sonnet-5, glm -- no duplicate: {}",
+            out.document["aliases"]
+        );
+    }
+
+    #[test]
+    fn the_report_reads_like_the_doc() {
+        let out = sub_and_bedrock(Some("any"));
+        let lines: Vec<String> = out.aliases.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "claude-opus-5 → anthropic/claude-opus-5 (owner, position 0), bedrock/claude-opus-5 (fallback: any)",
+                "claude-sonnet-5 → anthropic/claude-sonnet-5 (owner, position 0, only option)",
+            ]
+        );
+    }
+
+    /// The alias carries the owner's `context_1m`, so the bare name is
+    /// advertised the way the model it resolves to is.
+    #[test]
+    fn a_generated_alias_advertises_its_owners_window() {
+        let r = registry(&sub_and_bedrock(None));
+        let advertised = r.advertised_models();
+        assert!(
+            advertised.contains(&"claude-opus-5[1m]".to_string()),
+            "{advertised:?}"
+        );
+    }
+
+    #[test]
+    fn an_owner_without_a_credential_is_warned_about_unless_callers_bring_their_own() {
+        let out = compiled(
+            "providers:\n  - type: anthropic-platform\n    models: [claude-opus-5]\n  - type: anthropic-subscription\n    models: [claude-sonnet-5]\n",
+        );
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        assert!(
+            out.warnings[0].contains("`claude-opus-5`"),
+            "{:?}",
+            out.warnings
+        );
+        // Switched off rather than unauthenticated.
+        assert_eq!(out.document["providers"][0]["optional"], true);
+        assert!(out.document["providers"][1].get("optional").is_none());
+    }
+
+    /// Compiling a snapshot this already produced changes nothing, and neither
+    /// does compiling one written before types existed.
+    #[test]
+    fn an_untyped_document_passes_through_unchanged() {
+        let first = sub_and_bedrock(Some("any"));
+        let again = compile(first.document.clone()).unwrap();
+        assert_eq!(again.document, first.document);
+        assert!(again.aliases.is_empty());
+
+        let legacy: Value = serde_yaml::from_str(
+            "providers:\n  - id: a\n    wire: anthropic_messages\n    base_url: https://a.test\n    models: ['claude-*']\n",
+        )
+        .unwrap();
+        assert_eq!(compile(legacy.clone()).unwrap().document, legacy);
+    }
+
+    #[test]
+    fn typed_and_untyped_providers_do_not_mix() {
+        let error = refused(
+            "providers:\n  - type: anthropic-platform\n    models: []\n  - id: local\n    wire: anthropic_messages\n    base_url: http://localhost\n",
+        );
+        assert!(
+            matches!(error, CompileError::Untyped { ref provider, .. } if provider == "local"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn what_a_type_fixes_cannot_be_restated() {
+        let error = refused(
+            "providers:\n  - type: anthropic-platform\n    base_url: https://elsewhere.test\n",
+        );
+        assert!(
+            matches!(error, CompileError::FixedByType { ref field, .. } if field == "base_url"),
+            "{error}"
+        );
+        let error = refused("providers:\n  - type: anthropic-platform\n    colour: blue\n");
+        assert!(
+            matches!(error, CompileError::UnknownField { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_type_or_model_is_refused_by_name() {
+        let error = refused("providers:\n  - type: custom\n");
+        assert!(matches!(error, CompileError::UnknownType { .. }), "{error}");
+        assert!(
+            error.to_string().contains("opencode-go"),
+            "names the known types: {error}"
+        );
+
+        let error = refused("providers:\n  - type: bedrock\n    region: us-east-1\n    models: [bedrock-claude-opus-5]\n");
+        assert!(
+            matches!(error, CompileError::UnknownModel { .. }),
+            "{error}"
+        );
+
+        let error = refused("providers:\n  - type: anthropic-platform\n    models: [claude-opus-5, claude-opus-5]\n");
+        assert!(
+            matches!(error, CompileError::DuplicateModel { .. }),
+            "{error}"
+        );
+    }
+
+    /// The instance name is the `<provider>/` half of every model id it
+    /// serves, so a `/` in it would make `a/b/m` mean two things.
+    #[test]
+    fn an_instance_name_cannot_contain_a_slash() {
+        let error = refused("providers:\n  - id: team/a\n    type: anthropic-platform\n");
+        assert!(
+            matches!(error, CompileError::BadField { ref field, .. } if field == "id"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_region_belongs_to_bedrock_alone() {
+        assert!(matches!(
+            refused("providers:\n  - type: bedrock\n    models: []\n"),
+            CompileError::MissingRegion { .. }
+        ));
+        assert!(matches!(
+            refused("providers:\n  - type: anthropic-platform\n    region: us-east-1\n"),
+            CompileError::RegionNotApplicable { .. }
+        ));
+    }
+
+    #[test]
+    fn a_fallback_policy_is_one_of_three_and_needs_typed_providers() {
+        assert!(matches!(
+            refused("routing:\n  bare_alias_fallback: sometimes\nproviders:\n  - type: anthropic-platform\n"),
+            CompileError::BadFallback { .. }
+        ));
+        assert!(matches!(
+            refused("routing:\n  bare_alias_fallback: any\nproviders:\n  - id: a\n    wire: anthropic_messages\n    base_url: https://a.test\n"),
+            CompileError::BadFallback { .. }
+        ));
+    }
+
+    /// §6: every catalog entry resolves to a price. Enabling every model of
+    /// every type and asking the registry is the check publish runs, so this is
+    /// the whole catalog passing it.
+    #[test]
+    fn every_catalog_model_is_priced() {
+        let providers: Vec<String> = ProviderType::ALL
+            .iter()
+            .map(|ty| {
+                let region = if ty.spec().transport == Transport::Bedrock {
+                    "\n    region: us-east-1"
+                } else {
+                    ""
+                };
+                let credential = if ty.spec().transport == Transport::Bedrock {
+                    BEARER
+                } else {
+                    KEY
+                };
+                format!(
+                    "  - type: {ty}{region}\n    credential: {credential}\n    models: [{}]",
+                    ty.spec().model_ids().collect::<Vec<_>>().join(", ")
+                )
+            })
+            .collect();
+        let out = compiled(&format!("providers:\n{}\n", providers.join("\n")));
+        let r = registry(&out);
+        let models = r.exact_models();
+        assert_eq!(
+            models.len(),
+            ProviderType::ALL
+                .iter()
+                .map(|t| t.spec().model_ids().count())
+                .sum::<usize>()
+        );
+        for model in models {
+            let (list, key) = model.price_key();
+            assert!(
+                crate::pricing::price_for(list, key).is_some(),
+                "{} has no price at {list}/{key}",
+                model.gateway_model
+            );
+        }
+    }
+}

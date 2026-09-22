@@ -17,29 +17,32 @@ import type { SealedCredential } from './sealed'
 export type Wire = 'anthropic_messages' | 'openai_responses' | 'openai_chat_completions'
 export type Transport = 'http' | 'bedrock'
 export type Billing = 'metered' | 'subscription'
+/** `routing.bare_alias_fallback`: which providers a generated alias may fall to
+ * after its owner. `docs/provider-types-and-catalog.md` §4. */
+export type BareAliasFallback = 'none' | 'same_billing' | 'any'
 
 export type { SealedCredential }
 
+/**
+ * A catalog model enabled on a provider.
+ *
+ * Only the id: what the model is -- its upstream id, its wire, what it refuses
+ * -- is the catalog's, declared once for every provider serving it, and the
+ * gateway's compiler writes it into the snapshot at publish.
+ */
 export interface ModelRow {
   id: string
   modelId: string
-  upstreamId: string | null
-  context1m: boolean
-  supportsEffort: boolean | null
-  supportsAdaptiveThinking: boolean | null
-  supportsNativeStructuredOutput: boolean | null
-  supportsMidConversationSystem: boolean | null
-  reasoningEffortLevels: string[] | null
-  maxInputTokens: number | null
   position: number
 }
 
 export interface ProviderRow {
   id: string
   providerKey: string
-  wire: Wire
-  transport: Transport
-  baseUrl: string | null
+  /** One of the vocabulary's `provider_type` ids. Fixes everything about the
+   * provider except what is on this row. */
+  providerType: string
+  /** Bedrock only, where it is required. */
   region: string | null
   /**
    * The sealed material, as the compiled document carries it.
@@ -57,13 +60,17 @@ export interface ProviderRow {
   credentialKeyVersion: number | null
   credentialSetAt: Date | null
   credentialSetBy: string | null
-  allowClientCredential: boolean
-  stripPathPrefix: string | null
-  optional: boolean
-  billing: Billing
-  priceList: string | null
   position: number
   models: ModelRow[]
+}
+
+/** A hand-written bare alias. The compiler generates the rest. */
+export interface AliasRow {
+  id: string
+  aliasId: string
+  context1m: boolean
+  position: number
+  options: Array<{ model: string; position: number }>
 }
 
 export interface TierOptionRow {
@@ -101,6 +108,8 @@ export interface RoutingRow {
 /** Everything one organization's snapshot is compiled from. */
 export interface ConfigRows {
   providers: ProviderRow[]
+  aliases: AliasRow[]
+  bareAliasFallback: BareAliasFallback
   /** Null when this organization has not enabled routing. */
   routing: RoutingRow | null
   tiers: TierRow[]

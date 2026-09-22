@@ -22,7 +22,16 @@
  * a model id sooner or later.
  */
 import type { CompiledConfig } from './compile'
-import type { ConfigRows, ModelRow, ProviderRow, RoutingRow, RuleRow, TierRow } from './rows'
+import type {
+  AliasRow,
+  BareAliasFallback,
+  ConfigRows,
+  ModelRow,
+  ProviderRow,
+  RoutingRow,
+  RuleRow,
+  TierRow,
+} from './rows'
 import { credentialKeyVersion, sealedLegs, type CredentialKind, type Sealed } from './sealed'
 
 /** What replaces sealed material in the compiled preview. */
@@ -45,6 +54,8 @@ export interface ProviderView extends Omit<ProviderRow, 'credential'> {
 
 export interface ConfigRowsView {
   providers: ProviderView[]
+  aliases: AliasRow[]
+  bareAliasFallback: BareAliasFallback
   routing: RoutingRow | null
   tiers: TierRow[]
   rules: RuleRow[]

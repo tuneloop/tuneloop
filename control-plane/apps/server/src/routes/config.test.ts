@@ -9,7 +9,15 @@
  * refusal, and no route reaches another organization's rows.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
+import {
+  as,
+  createHarness,
+  EXPANDED_MARKER,
+  inviteAndAccept,
+  signup,
+  type Harness,
+  type Session,
+} from './harness'
 
 let h: Harness
 let owner: Session
@@ -37,12 +45,7 @@ async function addProvider(session: Session, key = 'anthropic') {
   const res = await as(h.app, session, {
     method: 'POST',
     url: '/api/providers',
-    payload: {
-      providerKey: key,
-      wire: 'anthropic_messages',
-      transport: 'http',
-      baseUrl: 'https://api.anthropic.com',
-    },
+    payload: { providerKey: key, providerType: 'anthropic-platform', models: ['claude-opus-5'] },
   })
   if (res.statusCode !== 201) throw new Error(`provider failed: ${res.statusCode} ${res.body}`)
   return (res.json() as { id: string }).id
@@ -52,7 +55,7 @@ async function draft(session: Session) {
   const res = await as(h.app, session, { method: 'GET', url: '/api/config/draft' })
   expect(res.statusCode).toBe(200)
   return res.json() as {
-    rows: { providers: unknown[]; tiers: unknown[]; rules: unknown[] }
+    rows: { providers: unknown[]; tiers: unknown[]; rules: unknown[]; bareAliasFallback: string }
     compiled: any
     routingSource: string
     activeConfigVersion: number | null
@@ -66,7 +69,8 @@ describe('who may edit', () => {
     expect(read.statusCode).toBe(200)
 
     for (const call of [
-      { url: '/api/providers', payload: { providerKey: 'x', wire: 'anthropic_messages', baseUrl: 'https://x.test' } },
+      { url: '/api/providers', payload: { providerType: 'anthropic-platform' } },
+      { url: '/api/config/aliasing', payload: { bareAliasFallback: 'any' } },
       { url: '/api/routing/enable', payload: {} },
       { url: '/api/config/publish', payload: {} },
       { url: '/api/config/rollback', payload: { version: 1 } },
@@ -83,49 +87,101 @@ describe('who may edit', () => {
   })
 })
 
-describe('providers and models', () => {
-  it('compiles what was entered into the document the gateway parses', async () => {
-    const providerId = await addProvider(owner, 'compiled')
-    const model = await as(h.app, owner, {
+describe('providers', () => {
+  it('compiles a typed provider into the authored document the gateway expands', async () => {
+    const res = await as(h.app, owner, {
       method: 'POST',
-      url: `/api/providers/${providerId}/models`,
+      url: '/api/providers',
       payload: {
-        modelId: 'claude-haiku-4-5',
-        supportsEffort: false,
-        maxInputTokens: 200000,
+        providerKey: 'compiled',
+        providerType: 'bedrock',
+        region: 'us-east-1',
+        models: ['claude-haiku-4-5', 'claude-opus-5'],
       },
     })
-    expect(model.statusCode).toBe(201)
+    expect(res.statusCode).toBe(201)
 
     const state = await draft(owner)
     const provider = state.compiled.providers.find((p: any) => p.id === 'compiled')
-    expect(provider.models).toContainEqual({
-      id: 'claude-haiku-4-5',
-      supports_effort: false,
-      max_input_tokens: 200000,
+    // The type, the account and the enabled catalog ids, in the order ticked.
+    // Everything else is the type's, written in by the gateway's compiler.
+    expect(provider).toEqual({
+      id: 'compiled',
+      type: 'bedrock',
+      region: 'us-east-1',
+      models: ['claude-haiku-4-5', 'claude-opus-5'],
     })
-    // Null capabilities are omitted, not written as false: absence is
-    // permissive, and inventing a restriction is as wrong as dropping one.
-    expect(provider.models[0]).not.toHaveProperty('supports_adaptive_thinking')
   })
 
-  it('refuses a provider whose transport and fields disagree, naming the field', async () => {
-    const res = await as(h.app, owner, {
+  it('names an unnamed provider after its type', async () => {
+    const org = await signup(h.app, { email: 'owner@unnamed.test', orgName: 'Unnamed Co' })
+    const res = await as(h.app, org, {
       method: 'POST',
       url: '/api/providers',
-      payload: { providerKey: 'nobase', wire: 'anthropic_messages', transport: 'http' },
+      payload: { providerType: 'anthropic-subscription', models: ['claude-opus-5'] },
     })
-    expect(res.statusCode).toBe(400)
-    expect((res.json() as { fields: { path: string }[] }).fields.map((f) => f.path)).toContain('baseUrl')
+    expect(res.statusCode).toBe(201)
+    expect((await draft(org)).compiled.providers[0].id).toBe('anthropic-subscription')
   })
 
-  it('refuses a wire the gateway does not serve', async () => {
+  it('changes the enabled models, and keeps their order', async () => {
+    const id = await addProvider(owner, 'reordered')
     const res = await as(h.app, owner, {
       method: 'POST',
-      url: '/api/providers',
-      payload: { providerKey: 'weird', wire: 'grpc', baseUrl: 'https://x.test' },
+      url: `/api/providers/${id}`,
+      payload: {
+        providerKey: 'reordered',
+        providerType: 'anthropic-platform',
+        models: ['claude-sonnet-5', 'claude-haiku-4-5'],
+      },
     })
-    expect(res.statusCode).toBe(400)
+    expect(res.statusCode).toBe(200)
+    const provider = (await draft(owner)).compiled.providers.find((p: any) => p.id === 'reordered')
+    expect(provider.models).toEqual(['claude-sonnet-5', 'claude-haiku-4-5'])
+  })
+
+  it('refuses, naming the field: a model the type does not serve, a missing or misplaced region', async () => {
+    for (const [payload, path] of [
+      [{ providerType: 'bedrock', region: 'us-east-1', models: ['claude-sonnet-5'] }, 'models.0'],
+      [{ providerType: 'bedrock', models: ['claude-opus-5'] }, 'region'],
+      [{ providerType: 'anthropic-platform', region: 'us-east-1' }, 'region'],
+      [{ providerType: 'anthropic-platform', models: ['claude-opus-5', 'claude-opus-5'] }, 'models.1'],
+    ] as const) {
+      const res = await as(h.app, owner, { method: 'POST', url: '/api/providers', payload })
+      expect(res.statusCode, JSON.stringify(payload)).toBe(400)
+      expect((res.json() as { fields: { path: string }[] }).fields.map((f) => f.path)).toContain(path)
+    }
+  })
+
+  it('refuses a type the gateway does not serve, and a name that would break a namespaced id', async () => {
+    for (const payload of [
+      { providerType: 'vertex' },
+      { providerType: 'anthropic-platform', providerKey: 'a/b' },
+    ]) {
+      const res = await as(h.app, owner, { method: 'POST', url: '/api/providers', payload })
+      expect(res.statusCode, JSON.stringify(payload)).toBe(400)
+    }
+  })
+
+  it('stores the bare-alias fallback policy, which compiles into `routing:` beside no ladder', async () => {
+    const org = await signup(h.app, { email: 'owner@aliasing.test', orgName: 'Aliasing Co' })
+    await addProvider(org)
+    const res = await as(h.app, org, {
+      method: 'POST',
+      url: '/api/config/aliasing',
+      payload: { bareAliasFallback: 'same_billing' },
+    })
+    expect(res.statusCode).toBe(200)
+    const state = await draft(org)
+    expect(state.rows.bareAliasFallback).toBe('same_billing')
+    expect(state.compiled.routing).toEqual({ bare_alias_fallback: 'same_billing' })
+
+    const bad = await as(h.app, org, {
+      method: 'POST',
+      url: '/api/config/aliasing',
+      payload: { bareAliasFallback: 'sometimes' },
+    })
+    expect(bad.statusCode).toBe(400)
   })
 })
 
@@ -150,6 +206,32 @@ describe('routing and the platform template', () => {
       'security_monitor',
       'conversation_title',
     ])
+  })
+
+  it('names each template model by the first provider serving it, and leaves the rest bare', async () => {
+    const org = await signup(h.app, { email: 'owner@resolved.test', orgName: 'Resolved Co' })
+    for (const payload of [
+      { providerKey: 'anthropic', providerType: 'anthropic-subscription', models: ['claude-sonnet-5', 'claude-opus-5'] },
+      { providerKey: 'bedrock', providerType: 'bedrock', region: 'us-east-1', models: ['claude-opus-5', 'claude-haiku-4-5'] },
+    ]) {
+      const res = await as(h.app, org, { method: 'POST', url: '/api/providers', payload })
+      expect(res.statusCode).toBe(201)
+    }
+    await as(h.app, org, { method: 'POST', url: '/api/routing/enable', payload: {} })
+
+    const tiers = (await draft(org)).compiled.routing.tiers
+    // A tier may not name a bare alias, so the template's bare names are
+    // resolved once, here, by the compiler's owner rule: first by position.
+    expect(tiers.map((t: any) => t.options.map((o: any) => o.model))).toEqual([
+      ['bedrock/claude-haiku-4-5'],
+      ['anthropic/claude-sonnet-5'],
+      ['anthropic/claude-opus-5'],
+    ])
+
+    // With no provider at all there is nothing to resolve against, and the
+    // validator names each tier at publish rather than this guessing.
+    const bare = (await draft(ladderOrg)).compiled.routing.tiers
+    expect(bare[0].options).toEqual([{ model: 'claude-haiku-4-5' }])
   })
 
   it('is idempotent, so a double submit does not double the ladder', async () => {
@@ -229,15 +311,7 @@ describe('publishing', () => {
 
   beforeAll(async () => {
     pub = await signup(h.app, { email: 'owner@publish.test', orgName: 'Publish Co' })
-    await as(h.app, pub, {
-      method: 'POST',
-      url: '/api/providers',
-      payload: {
-        providerKey: 'anthropic',
-        wire: 'anthropic_messages',
-        baseUrl: 'https://api.anthropic.com',
-      },
-    })
+    await addProvider(pub)
   }, 60_000)
 
   it('validates the compiled document, then writes a version and moves the pointer', async () => {
@@ -245,9 +319,17 @@ describe('publishing', () => {
     expect(res.statusCode).toBe(201)
     expect((res.json() as { version: number }).version).toBe(1)
 
-    // What it asked the validator is the document it published, not the rows.
+    // What it asked the validator is the authored document, compiled from the rows.
     expect(h.validator.seen).toHaveLength(1)
-    expect((h.validator.seen[0] as any).providers[0].id).toBe('anthropic')
+    expect((h.validator.seen[0] as any).providers[0]).toMatchObject({ id: 'anthropic', type: 'anthropic-platform' })
+
+    // What it stored is what the validator handed back -- the expanded
+    // snapshot -- because the gateway loads snapshots without the catalog.
+    const stored = await h.db.get<{ compiled: Record<string, unknown> }>(
+      `SELECT compiled FROM org_config_versions WHERE org_id = $1 AND version = 1`,
+      [pub.orgId],
+    )
+    expect(stored!.compiled[EXPANDED_MARKER]).toBe(true)
 
     const state = await draft(pub)
     expect(state.activeConfigVersion).toBe(1)
@@ -259,11 +341,7 @@ describe('publishing', () => {
     expect((second.json() as { version: number }).version).toBe(2)
 
     // A different organization publishing does not advance this one's numbers.
-    await as(h.app, other, {
-      method: 'POST',
-      url: '/api/providers',
-      payload: { providerKey: 'rival', wire: 'anthropic_messages', baseUrl: 'https://rival.test' },
-    })
+    await addProvider(other, 'rival')
     const rival = await as(h.app, other, { method: 'POST', url: '/api/config/publish', payload: {} })
     expect((rival.json() as { version: number }).version).toBe(1)
   })
@@ -285,6 +363,40 @@ describe('publishing', () => {
     const after = await draft(pub)
     expect(after.activeConfigVersion).toBe(before)
     expect(after.versions.some((v) => v.version > (before ?? 0))).toBe(false)
+  })
+
+  it('a validator that accepts and returns no snapshot is a 503, and writes nothing', async () => {
+    // A gateway older than this control plane: storing the authored document
+    // would give the gateway types it cannot expand.
+    const before = (await draft(pub)).activeConfigVersion
+    h.validator.verdict = { ok: true, errors: [], compiled: undefined }
+    const original = h.validator.validate
+    h.validator.validate = async () => ({ ok: true, errors: [] })
+    try {
+      const res = await as(h.app, pub, { method: 'POST', url: '/api/config/publish', payload: {} })
+      expect(res.statusCode).toBe(503)
+      expect((res.json() as { error: string }).error).toMatch(/older than this control plane/)
+    } finally {
+      h.validator.validate = original
+    }
+    expect((await draft(pub)).activeConfigVersion).toBe(before)
+  })
+
+  it('reports the alias table the validator generated', async () => {
+    h.validator.verdict = {
+      ok: true,
+      errors: [],
+      compiled: { providers: [], aliases: [] },
+      aliases: [{ id: 'claude-opus-5', source: 'generated', options: ['anthropic/claude-opus-5'], owner_position: 0, fallback: 'none' }],
+      warnings: ['a warning'],
+    }
+    const res = await as(h.app, pub, { method: 'POST', url: '/api/config/validate', payload: {} })
+    expect(res.statusCode).toBe(200)
+    const body = res.json() as { aliases: { id: string }[]; warnings: string[]; compiled: any }
+    expect(body.aliases.map((a) => a.id)).toEqual(['claude-opus-5'])
+    expect(body.warnings).toEqual(['a warning'])
+    // The preview is the snapshot publishing would store.
+    expect(body.compiled).toEqual({ providers: [], aliases: [] })
   })
 
   it('an unreachable validator is a 503, not a refusal, and writes nothing', async () => {
@@ -315,11 +427,11 @@ describe('configuration does not cross between organizations', () => {
     const state = await draft(owner)
     expect((state.rows.providers as any[]).some((p) => p.id === providerId)).toBe(true)
 
-    for (const url of [`/api/providers/${providerId}/delete`, `/api/providers/${providerId}/models`]) {
+    for (const url of [`/api/providers/${providerId}/delete`, `/api/providers/${providerId}`]) {
       const res = await as(h.app, other, {
         method: 'POST',
         url,
-        payload: { providerKey: 'stolen', wire: 'anthropic_messages', baseUrl: 'https://x.test', modelId: 'm' },
+        payload: { providerKey: 'stolen', providerType: 'anthropic-platform' },
       })
       expect(res.statusCode, url).toBe(404)
     }
@@ -348,7 +460,7 @@ describe('with no gateway configured at all', () => {
       const write = await as(bare.app, session, {
         method: 'POST',
         url: '/api/providers',
-        payload: { providerKey: 'x', wire: 'anthropic_messages', baseUrl: 'https://x.test' },
+        payload: { providerType: 'anthropic-platform' },
       })
       expect(write.statusCode).toBe(503)
       expect((write.json() as { error: string }).error).toMatch(/TUNELOOP_GATEWAY_URL/)

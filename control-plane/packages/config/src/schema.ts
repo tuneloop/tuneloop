@@ -16,15 +16,11 @@
  * next transport the gateway learns.
  */
 import { z } from 'zod'
-import type { Vocabulary } from './validator'
+import type { ProviderTypeEntry, Vocabulary } from './validator'
 
-/** A model id or a trailing-`*` glob. */
-const modelPattern = z
-  .string()
-  .trim()
-  .min(1, 'a model id is required')
-  .max(200)
-  .refine((v) => v !== '*', 'a bare `*` matches everything; name the models instead')
+/** A model id, as a tier or an alias names it. Namespaced (`provider/model`)
+ * in a configuration with typed providers; the validator says so if not. */
+const modelName = z.string().trim().min(1, 'a model id is required').max(200)
 
 const identifier = z
   .string()
@@ -33,63 +29,66 @@ const identifier = z
   .max(64)
   .regex(/^[a-z0-9][a-z0-9._-]*$/i, 'use letters, digits, dots, dashes or underscores')
 
-/**
- * A capability, as three states rather than two.
- *
- * `null` is "no known restriction" and is the default; `true` and `false` are
- * claims. The UI must render all three, because the recorded failure mode is an
- * *omitted* capability attracting traffic the model cannot serve -- an omission
- * does worse than fail to protect, it advertises.
- */
-const capability = z.boolean().nullable().default(null)
-
-export function modelSchema(vocabulary: Vocabulary) {
-  return z.object({
-    modelId: modelPattern,
-    upstreamId: z.string().trim().max(400).nullable().default(null),
-    context1m: z.boolean().default(false),
-    supportsEffort: capability,
-    supportsAdaptiveThinking: capability,
-    supportsNativeStructuredOutput: capability,
-    supportsMidConversationSystem: capability,
-    // Null is "no known restriction". An empty array would say "accepts no
-    // rung at all", which is a different claim, so the two are kept apart.
-    reasoningEffortLevels: z
-      .array(z.enum(vocabulary.reasoning_effort as [string, ...string[]]))
-      .nullable()
-      .default(null),
-    maxInputTokens: z.number().int().positive().nullable().default(null),
-  })
+/** The vocabulary's entry for one provider type, or undefined. */
+export function providerTypeOf(vocabulary: Vocabulary, id: string): ProviderTypeEntry | undefined {
+  return vocabulary.provider_type.find((t) => t.id === id)
 }
 
+/**
+ * A provider, as a type and what the type leaves to a person.
+ *
+ * There is no wire, base URL, billing or capability here to get wrong: the
+ * type fixes them, and the gateway's compiler expands them at publish. What is
+ * left is which account (the instance name, and its credential, set
+ * separately), where (the region, for Bedrock) and which of the type's
+ * catalog models this account has.
+ *
+ * Membership of the catalog is checked here for the same reason a rule's
+ * labels are: the list is the vocabulary's, served by the thing that will
+ * judge it, and the message belongs on the checkbox rather than at publish.
+ */
 export function providerSchema(vocabulary: Vocabulary) {
+  const types = vocabulary.provider_type.map((t) => t.id)
   return z
     .object({
-      providerKey: identifier,
-      wire: z.enum(vocabulary.wire as [string, ...string[]]),
-      transport: z.enum(vocabulary.transport as [string, ...string[]]).default('http'),
-      baseUrl: z.string().trim().url('a base URL must be a URL').nullable().default(null),
+      providerType: z.enum(types as [string, ...string[]]),
+      // Defaults to the type's own name, which is the common case of one
+      // account per type. It is the `<provider>/` half of every model id this
+      // serves, so the identifier rule's refusal of `/` is load-bearing.
+      providerKey: identifier.nullable().default(null),
       region: z.string().trim().max(64).nullable().default(null),
-      allowClientCredential: z.boolean().default(false),
-      stripPathPrefix: z.string().trim().max(200).nullable().default(null),
-      optional: z.boolean().default(false),
-      billing: z.enum(vocabulary.billing as [string, ...string[]]).default('metered'),
-      priceList: z.string().trim().max(64).nullable().default(null),
+      models: z.array(z.string().trim().min(1).max(200)).default([]),
     })
-    // The one cross-field rule here, and it is shape rather than semantics: an
-    // HTTP provider with no base URL has nowhere to send a request. The Rust
-    // validator refuses it too (`MissingBaseUrl`); catching it here attaches
-    // the message to the field somebody left blank.
-    .refine((p) => p.transport !== 'http' || !!p.baseUrl, {
-      message: 'an HTTP provider needs a base URL',
-      path: ['baseUrl'],
+    .superRefine((p, ctx) => {
+      const type = providerTypeOf(vocabulary, p.providerType)!
+      if (type.transport === 'bedrock' && !p.region) {
+        ctx.addIssue({ code: 'custom', message: 'a Bedrock provider needs a region', path: ['region'] })
+      }
+      if (type.transport !== 'bedrock' && p.region) {
+        ctx.addIssue({ code: 'custom', message: 'only a Bedrock provider takes a region', path: ['region'] })
+      }
+      const seen = new Set<string>()
+      p.models.forEach((model, index) => {
+        if (!type.models.includes(model)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `a ${type.id} provider does not serve \`${model}\``,
+            path: ['models', index],
+          })
+        }
+        if (seen.has(model)) {
+          ctx.addIssue({ code: 'custom', message: `\`${model}\` is enabled twice`, path: ['models', index] })
+        }
+        seen.add(model)
+      })
     })
-    // Bedrock derives its URL from the region, so one of the two must be there.
-    .refine((p) => p.transport !== 'bedrock' || !!p.region || !!p.baseUrl, {
-      message: 'a Bedrock provider needs a region (or an explicit base URL)',
-      path: ['region'],
-    })
+    .transform((p) => ({ ...p, providerKey: p.providerKey ?? p.providerType }))
 }
+
+/** `routing.bare_alias_fallback`, on its own because it is not routing's. */
+export const aliasingSchema = z.object({
+  bareAliasFallback: z.enum(['none', 'same_billing', 'any']),
+})
 
 /**
  * A label a rule matches on: an exact name from the vocabulary, or a
@@ -131,7 +130,7 @@ export function ruleSchema(vocabulary: Vocabulary) {
 export const tierSchema = z.object({
   tierId: identifier,
   options: z
-    .array(z.object({ model: modelPattern }))
+    .array(z.object({ model: modelName }))
     .min(1, 'a tier with no model cannot serve anything'),
 })
 
@@ -166,7 +165,6 @@ export const publishSchema = z.object({
   label: z.string().trim().max(120).nullable().default(null),
 })
 
-export type ModelInput = z.infer<ReturnType<typeof modelSchema>>
 export type ProviderInput = z.infer<ReturnType<typeof providerSchema>>
 export type RuleInput = z.infer<ReturnType<typeof ruleSchema>>
 export type TierInput = z.infer<typeof tierSchema>

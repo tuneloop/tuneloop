@@ -14,32 +14,32 @@
  * and unsafe; it is the difference between a rule that holds by construction
  * and one that holds because every call site remembered.
  */
-import type { ConfigRows, ModelRow, ProviderRow, RoutingRow, RuleRow, TierRow } from '@tuneloop/cp-config'
-import type { DB, PgHandle } from './db'
+import type {
+  AliasRow,
+  BareAliasFallback,
+  ConfigRows,
+  ModelRow,
+  ProviderRow,
+  RoutingRow,
+  RuleRow,
+  TierRow,
+} from '@tuneloop/cp-config'
+import type { DB } from './db'
 import { newConfigId } from './ids'
 
 // ---- reads -------------------------------------------------------------
 
-const PROVIDER_COLUMNS = `id, provider_key AS "providerKey", wire, transport,
-                          base_url AS "baseUrl", region, credential,
+const PROVIDER_COLUMNS = `id, provider_key AS "providerKey", provider_type AS "providerType",
+                          region, credential,
                           credential_key_version AS "credentialKeyVersion",
                           credential_set_at AS "credentialSetAt",
-                          credential_set_by AS "credentialSetBy",
-                          allow_client_credential AS "allowClientCredential",
-                          strip_path_prefix AS "stripPathPrefix", optional, billing,
-                          price_list AS "priceList", position`
+                          credential_set_by AS "credentialSetBy", position`
 
-const MODEL_COLUMNS = `id, provider_id AS "providerId", model_id AS "modelId",
-                       upstream_id AS "upstreamId", context_1m AS "context1m",
-                       supports_effort AS "supportsEffort",
-                       supports_adaptive_thinking AS "supportsAdaptiveThinking",
-                       supports_native_structured_output AS "supportsNativeStructuredOutput",
-                       supports_mid_conversation_system AS "supportsMidConversationSystem",
-                       reasoning_effort_levels AS "reasoningEffortLevels",
-                       max_input_tokens AS "maxInputTokens", position`
+const MODEL_COLUMNS = `id, provider_id AS "providerId", model_id AS "modelId", position`
 
 /**
- * Everything one organization's snapshot is compiled from, in four queries.
+ * Everything one organization's snapshot is compiled from, in a handful of
+ * ordered queries.
  *
  * Not one join: a provider with eight models and a tier with two options would
  * multiply into a grid that has to be de-duplicated in TypeScript, and the
@@ -75,7 +75,12 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
   )
 
   return {
-    providers: providers.map((p) => ({ ...p, models: byProvider.get(p.id) ?? [] })),
+    providers: providers.map((p) => ({
+      ...p,
+      models: (byProvider.get(p.id) ?? []).map(({ id, modelId, position }) => ({ id, modelId, position })),
+    })),
+    aliases: await readAliases(db, orgId),
+    bareAliasFallback: await readBareAliasFallback(db, orgId),
     routing,
     tiers,
     rules,
@@ -114,6 +119,47 @@ export async function readTiers(db: DB, orgId: string): Promise<TierRow[]> {
   return tiers.map((t) => ({ ...t, options: byTier.get(t.id) ?? [] }))
 }
 
+export async function readAliases(db: DB, orgId: string): Promise<AliasRow[]> {
+  const aliases = await db.all<Omit<AliasRow, 'options'>>(
+    `SELECT id, alias_id AS "aliasId", context_1m AS "context1m", position
+       FROM org_aliases WHERE org_id = $1 ORDER BY position, alias_id`,
+    [orgId],
+  )
+  if (aliases.length === 0) return []
+  const options = await db.all<{ aliasRowId: string; model: string; position: number }>(
+    `SELECT alias_id AS "aliasRowId", model, position FROM org_alias_options
+      WHERE alias_id = ANY($1::text[]) ORDER BY position, model`,
+    [aliases.map((a) => a.id)],
+  )
+  return aliases.map((alias) => ({
+    ...alias,
+    options: options
+      .filter((o) => o.aliasRowId === alias.id)
+      .map(({ model, position }) => ({ model, position })),
+  }))
+}
+
+/** `none` for an organization that never chose, which is the compiler's default. */
+export async function readBareAliasFallback(db: DB, orgId: string): Promise<BareAliasFallback> {
+  const row = await db.get<{ fallback: BareAliasFallback }>(
+    `SELECT bare_alias_fallback AS fallback FROM org_alias_settings WHERE org_id = $1`,
+    [orgId],
+  )
+  return row?.fallback ?? 'none'
+}
+
+export async function setBareAliasFallback(
+  db: DB,
+  orgId: string,
+  fallback: BareAliasFallback,
+): Promise<void> {
+  await db.run(
+    `INSERT INTO org_alias_settings (org_id, bare_alias_fallback) VALUES ($1, $2)
+     ON CONFLICT (org_id) DO UPDATE SET bare_alias_fallback = EXCLUDED.bare_alias_fallback`,
+    [orgId, fallback],
+  )
+}
+
 export async function listProviders(db: DB, orgId: string): Promise<ProviderRow[]> {
   const rows = await readConfigRows(db, orgId)
   return rows.providers
@@ -132,168 +178,66 @@ async function nextPosition(db: DB, table: string, column: string, value: string
 
 export interface ProviderInputRow {
   providerKey: string
-  wire: string
-  transport: string
-  baseUrl: string | null
+  providerType: string
   region: string | null
-  allowClientCredential: boolean
-  stripPathPrefix: string | null
-  optional: boolean
-  billing: string
-  priceList: string | null
+  /** Catalog ids, in the order enabled. */
+  models: string[]
+}
+
+/**
+ * Replace a provider's enabled models with this list, in this order.
+ *
+ * Wholesale rather than matched up: a model row is a catalog id and a
+ * position, and nothing points at one, so there is nothing to preserve.
+ */
+async function writeModels(db: DB, providerId: string, models: string[]): Promise<void> {
+  await db.run(`DELETE FROM org_provider_models WHERE provider_id = $1`, [providerId])
+  for (const [position, modelId] of models.entries()) {
+    await db.run(
+      `INSERT INTO org_provider_models (id, provider_id, model_id, position) VALUES ($1,$2,$3,$4)`,
+      [newConfigId('mdl'), providerId, modelId, position],
+    )
+  }
 }
 
 export async function createProvider(db: DB, orgId: string, input: ProviderInputRow): Promise<string> {
   const id = newConfigId('prv')
-  const position = await nextPosition(db, 'org_providers', 'org_id', orgId)
-  await db.run(
-    `INSERT INTO org_providers
-       (id, org_id, provider_key, wire, transport, base_url, region, allow_client_credential,
-        strip_path_prefix, optional, billing, price_list, position)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-    [
-      id,
-      orgId,
-      input.providerKey,
-      input.wire,
-      input.transport,
-      input.baseUrl,
-      input.region,
-      input.allowClientCredential,
-      input.stripPathPrefix,
-      input.optional,
-      input.billing,
-      input.priceList,
-      position,
-    ],
-  )
+  await db.tx(async (tx) => {
+    const position = await nextPosition(tx, 'org_providers', 'org_id', orgId)
+    await tx.run(
+      `INSERT INTO org_providers (id, org_id, provider_key, provider_type, region, position)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [id, orgId, input.providerKey, input.providerType, input.region, position],
+    )
+    await writeModels(tx, id, input.models)
+  })
   return id
 }
 
+/**
+ * Change a provider: its name, type, region or enabled models.
+ *
+ * The credential columns are not in this statement. The route refuses a type
+ * change that would leave a held credential of the wrong kind, before this.
+ */
 export async function updateProvider(
   db: DB,
   orgId: string,
   providerId: string,
   input: ProviderInputRow,
 ): Promise<boolean> {
-  const n = await db.run(
-    `UPDATE org_providers
-        SET provider_key = $3, wire = $4, transport = $5, base_url = $6, region = $7,
-            allow_client_credential = $8, strip_path_prefix = $9, optional = $10,
-            billing = $11, price_list = $12
-      WHERE org_id = $1 AND id = $2`,
-    [
-      orgId,
-      providerId,
-      input.providerKey,
-      input.wire,
-      input.transport,
-      input.baseUrl,
-      input.region,
-      input.allowClientCredential,
-      input.stripPathPrefix,
-      input.optional,
-      input.billing,
-      input.priceList,
-    ],
-  )
-  return n > 0
+  return db.tx(async (tx) => {
+    const n = await tx.run(
+      `UPDATE org_providers SET provider_key = $3, provider_type = $4, region = $5
+        WHERE org_id = $1 AND id = $2`,
+      [orgId, providerId, input.providerKey, input.providerType, input.region],
+    )
+    if (n === 0) return false
+    await writeModels(tx, providerId, input.models)
+    return true
+  })
 }
 
 export async function deleteProvider(db: DB, orgId: string, providerId: string): Promise<boolean> {
   return (await db.run(`DELETE FROM org_providers WHERE org_id = $1 AND id = $2`, [orgId, providerId])) > 0
-}
-
-// ---- models ------------------------------------------------------------
-
-export interface ModelInputRow {
-  modelId: string
-  upstreamId: string | null
-  context1m: boolean
-  supportsEffort: boolean | null
-  supportsAdaptiveThinking: boolean | null
-  supportsNativeStructuredOutput: boolean | null
-  supportsMidConversationSystem: boolean | null
-  reasoningEffortLevels: string[] | null
-  maxInputTokens: number | null
-}
-
-/** Whether this provider belongs to this org. Every model write goes through
- * it, so a model id alone never reaches a table. */
-async function ownsProvider(db: DB, orgId: string, providerId: string): Promise<boolean> {
-  const row = await db.get(`SELECT 1 FROM org_providers WHERE org_id = $1 AND id = $2`, [orgId, providerId])
-  return row !== undefined
-}
-
-export async function createModel(
-  db: DB,
-  orgId: string,
-  providerId: string,
-  input: ModelInputRow,
-): Promise<string | null> {
-  if (!(await ownsProvider(db, orgId, providerId))) return null
-  const id = newConfigId('mdl')
-  const position = await nextPosition(db, 'org_provider_models', 'provider_id', providerId)
-  await db.run(
-    `INSERT INTO org_provider_models
-       (id, provider_id, model_id, upstream_id, context_1m, supports_effort,
-        supports_adaptive_thinking, supports_native_structured_output,
-        supports_mid_conversation_system, reasoning_effort_levels, max_input_tokens, position)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-    [
-      id,
-      providerId,
-      input.modelId,
-      input.upstreamId,
-      input.context1m,
-      input.supportsEffort,
-      input.supportsAdaptiveThinking,
-      input.supportsNativeStructuredOutput,
-      input.supportsMidConversationSystem,
-      input.reasoningEffortLevels,
-      input.maxInputTokens,
-      position,
-    ],
-  )
-  return id
-}
-
-export async function updateModel(
-  db: DB,
-  orgId: string,
-  modelId: string,
-  input: ModelInputRow,
-): Promise<boolean> {
-  const n = await db.run(
-    `UPDATE org_provider_models
-        SET model_id = $3, upstream_id = $4, context_1m = $5, supports_effort = $6,
-            supports_adaptive_thinking = $7, supports_native_structured_output = $8,
-            supports_mid_conversation_system = $9, reasoning_effort_levels = $10,
-            max_input_tokens = $11
-      WHERE id = $2
-        AND provider_id IN (SELECT id FROM org_providers WHERE org_id = $1)`,
-    [
-      orgId,
-      modelId,
-      input.modelId,
-      input.upstreamId,
-      input.context1m,
-      input.supportsEffort,
-      input.supportsAdaptiveThinking,
-      input.supportsNativeStructuredOutput,
-      input.supportsMidConversationSystem,
-      input.reasoningEffortLevels,
-      input.maxInputTokens,
-    ],
-  )
-  return n > 0
-}
-
-export async function deleteModel(db: DB, orgId: string, modelId: string): Promise<boolean> {
-  const n = await db.run(
-    `DELETE FROM org_provider_models
-      WHERE id = $2 AND provider_id IN (SELECT id FROM org_providers WHERE org_id = $1)`,
-    [orgId, modelId],
-  )
-  return n > 0
 }

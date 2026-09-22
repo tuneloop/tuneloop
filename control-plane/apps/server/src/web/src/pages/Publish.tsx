@@ -8,7 +8,7 @@
  * would have somebody edit a configuration that was never wrong.
  */
 import { useState } from 'react'
-import { ApiError, config, type ValidationError } from '@/lib/api'
+import { ApiError, config, type AliasReport, type ValidationError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -25,6 +25,11 @@ export function Publish() {
   const [outcome, setOutcome] = useState<string | null>(null)
   const [unavailable, setUnavailable] = useState<string | null>(null)
   const [label, setLabel] = useState('')
+  // What the gateway's compiler made of the draft, from the last check or
+  // publish: the bare-name table, what it warned about, and the snapshot.
+  const [aliases, setAliases] = useState<AliasReport[] | null>(null)
+  const [warnings, setWarnings] = useState<string[]>([])
+  const [snapshot, setSnapshot] = useState<Record<string, unknown> | null>(null)
 
   const canEdit = me?.user.role === 'owner' || me?.user.role === 'admin'
   if (!draft) return <div className="text-sm text-muted-fg">Loading…</div>
@@ -33,14 +38,21 @@ export function Publish() {
     setErrors(null)
     setOutcome(null)
     setUnavailable(null)
+    setAliases(null)
+    setWarnings([])
+    setSnapshot(null)
   }
 
   async function check() {
     clear()
     try {
       const report = await config.validate()
-      if (report.ok) setOutcome('This configuration is acceptable. Nothing has been published.')
-      else setErrors(report.errors)
+      if (report.ok) {
+        setOutcome('This configuration is acceptable. Nothing has been published.')
+        setAliases(report.aliases)
+        setWarnings(report.warnings)
+        setSnapshot(report.compiled)
+      } else setErrors(report.errors)
     } catch (err) {
       handle(err)
     }
@@ -49,8 +61,10 @@ export function Publish() {
   async function publish() {
     clear()
     try {
-      const { version } = await config.publish(label.trim() || null)
-      setOutcome(`Published version ${version}. Gateways pick it up within about 30 seconds.`)
+      const published = await config.publish(label.trim() || null)
+      setOutcome(`Published version ${published.version}. Gateways pick it up within about 30 seconds.`)
+      setAliases(published.aliases)
+      setWarnings(published.warnings)
       setLabel('')
       await reload()
     } catch (err) {
@@ -112,12 +126,26 @@ export function Publish() {
         </Card>
       )}
 
+      {warnings.length > 0 && (
+        <Panel>
+          <div className="text-sm font-medium">Accepted, and probably not what you meant</div>
+          <ul className="mt-2 flex list-disc flex-col gap-1 pl-4 text-sm">
+            {warnings.map((warning, i) => (
+              <li key={i}>{warning}</li>
+            ))}
+          </ul>
+        </Panel>
+      )}
+
+      {aliases && aliases.length > 0 && <AliasTable aliases={aliases} />}
+
       <Card>
         <CardHeader>
           <CardTitle>Publish</CardTitle>
           <CardDescription>
-            Publishing compiles these rows into the document the gateway reads, has the gateway
-            validate it, writes it as an immutable version, and points this organization at it.
+            Publishing compiles these rows into a document, has the gateway expand each provider
+            from its type and validate the result, writes that as an immutable version, and points
+            this organization at it.
           </CardDescription>
         </CardHeader>
         <CardBody className="flex flex-wrap items-end gap-3">
@@ -178,15 +206,57 @@ export function Publish() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Compiled document</CardTitle>
-          <CardDescription>What the gateway will parse. This is the whole snapshot.</CardDescription>
+          <CardTitle>{snapshot ? 'Snapshot' : 'Authored document'}</CardTitle>
+          <CardDescription>
+            {snapshot
+              ? 'What publishing would store: every provider expanded from its type, and the bare-name table. This is the whole snapshot.'
+              : 'What these rows compile to. The gateway expands each provider from its type at publish — check the configuration to see the snapshot it would store.'}
+          </CardDescription>
         </CardHeader>
         <CardBody>
           <pre className="max-h-96 overflow-auto rounded-control bg-muted p-3 text-xs">
-            {JSON.stringify(draft.compiled, null, 2)}
+            {JSON.stringify(snapshot ?? draft.compiled, null, 2)}
           </pre>
         </CardBody>
       </Card>
     </div>
+  )
+}
+
+/**
+ * The bare-name table the gateway's compiler produced: which provider each
+ * bare model name reaches, and what it falls to. Computed there, from the
+ * enabled models and the providers' order, and shown here because a bare name
+ * decides which account is billed.
+ */
+function AliasTable({ aliases }: { aliases: AliasReport[] }) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Bare model names</CardTitle>
+        <CardDescription>
+          A client asking for a bare name reaches the first option, and falls to the next only on a
+          429, 529, 503 or an unreachable upstream.
+        </CardDescription>
+      </CardHeader>
+      <div className="divide-y divide-border">
+        {aliases.map((alias) => (
+          <div key={alias.id} className="flex flex-wrap items-center gap-2 px-5 py-2.5">
+            <span className="min-w-44 font-mono text-sm">{alias.id}</span>
+            <span className="text-muted-fg">→</span>
+            {alias.options.map((option, i) => (
+              <span key={option} className="flex items-center gap-1">
+                <span className="font-mono text-xs">{option}</span>
+                {i === 0 && alias.source === 'generated' && (
+                  <Badge>owner · position {alias.owner_position}</Badge>
+                )}
+                {i > 0 && alias.fallback && <Badge tone="primary">fallback: {alias.fallback}</Badge>}
+                {i === 0 && alias.source === 'hand_written' && <Badge tone="warn">hand-written</Badge>}
+              </span>
+            ))}
+          </div>
+        ))}
+      </div>
+    </Card>
   )
 }

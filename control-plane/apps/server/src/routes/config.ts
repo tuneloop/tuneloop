@@ -20,7 +20,9 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import {
+  aliasingSchema,
   compile,
+  ConversionRefused,
   credentialLegs,
   credentialKeyVersion,
   credentialSchema,
@@ -29,8 +31,8 @@ import {
   ImportRefused,
   kindFitsTransport,
   planImport,
-  modelSchema,
   providerSchema,
+  providerTypeOf,
   publicRows,
   publishSchema,
   redactCompiled,
@@ -44,18 +46,17 @@ import {
   type ImportPlan,
   type MasterKey,
   type ValidationError,
+  type ValidationReport,
   type Validator,
   type Vocabulary,
 } from '@tuneloop/cp-config'
 import {
   canEditConfig,
   clearCredential,
-  createModel,
   CredentialKindConflict,
   createProvider,
   createRule,
   createTier,
-  deleteModel,
   deleteProvider,
   deleteRule,
   deleteTier,
@@ -68,12 +69,13 @@ import {
   publishSnapshot,
   readConfigRows,
   readTemplate,
+  replaceAliases,
   replaceProviders,
   replaceRouting,
   rollbackTo,
   rulesNamingTier,
+  setBareAliasFallback,
   setCredential,
-  updateModel,
   updateProvider,
   updateRouting,
   updateRule,
@@ -103,12 +105,10 @@ class ImportRolledBack extends Error {
 /**
  * Providers the import left with no credential.
  *
- * A warning rather than a refusal, because both meanings are real: an HTTP
- * upstream that needs no authentication is a valid provider with no
- * credential, and so is an account somebody has not set one on yet. `TBD.md`
- * carries that ambiguity -- `optional:` is the only thing that tells the two
- * apart -- and this is the moment a person can act on it, holding the document
- * they just pasted.
+ * A warning rather than a refusal: a draft may be incomplete, and a typed
+ * provider published without one is an account switched off, whose models
+ * answer 403 naming the fix. Types that forward the caller's own credential
+ * are not listed, because for them having none is the ordinary setup.
  */
 function credentialWarnings(outcome: ProviderImportOutcome | null): string[] {
   if (!outcome || outcome.credentialsMissing.length === 0) return []
@@ -208,6 +208,30 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       )
     }
     return deps.validator
+  }
+
+  /**
+   * The expanded snapshot from an accepting report.
+   *
+   * **This, not `compile(rows)`, is what gets stored.** The rows compile to
+   * the authored document -- providers by type, models by catalog id -- and
+   * the gateway's compiler expands it: every type into the full provider it
+   * fixes, every model into its upstream id, wire and capabilities, and the
+   * alias table. The gateway loads snapshots without reading the catalog, so a
+   * snapshot that was not expanded would name types nothing on the request
+   * path understands.
+   *
+   * A validator that accepted and sent nothing back is one older than this
+   * control plane, which is a deployment to fix rather than a document to
+   * store.
+   */
+  function snapshotOf(report: ValidationReport): Record<string, unknown> {
+    if (!report.compiled) {
+      throw new ValidatorUnavailable(
+        'the gateway accepted the configuration but returned no compiled snapshot; it is older than this control plane',
+      )
+    }
+    return report.compiled
   }
 
   /**
@@ -357,9 +381,10 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
   })
 
   /**
-   * Changing a provider, including its transport.
+   * Changing a provider: its name, type, region or enabled models.
    *
-   * A transport change is refused while a credential of the wrong kind is set,
+   * A type change onto another transport is refused while a credential of the
+   * wrong kind is set,
    * on the same principle as deleting a tier that rules point at: the database
    * would not stop it, the validator would refuse the *publish* a week later,
    * and the person who made the change is here now. The credential is never
@@ -377,11 +402,12 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
 
     const existing = await findProvider(deps.db, viewer.orgId, id)
     if (!existing) return reply.code(404).send({ error: 'no such provider' })
-    if (existing.credentialKind && !kindFitsTransport(existing.credentialKind, body.transport)) {
+    const transport = providerTypeOf(vocab, body.providerType)!.transport
+    if (existing.credentialKind && !kindFitsTransport(existing.credentialKind, transport)) {
       return reply.code(409).send({
         error:
-          `this provider holds a \`${existing.credentialKind}\` credential and the ` +
-          `${body.transport} transport expects ${expectedKindFor(body.transport)}; ` +
+          `this provider holds a \`${existing.credentialKind}\` credential and a ` +
+          `${body.providerType} provider expects ${expectedKindFor(transport)}; ` +
           'clear the credential first',
       })
     }
@@ -415,7 +441,8 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     const provider = await findProvider(deps.db, viewer.orgId, id)
     if (!provider) return reply.code(404).send({ error: 'no such provider' })
 
-    const body = parseOr400(credentialSchema(vocab, provider.transport), request.body, reply)
+    const transport = providerTypeOf(vocab, provider.providerType)?.transport ?? 'http'
+    const body = parseOr400(credentialSchema(vocab, transport), request.body, reply)
     if (!body) return
 
     // Sealed under the organization id, which is the AAD: a blob lifted into
@@ -435,13 +462,9 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
   /**
    * Clear it.
    *
-   * Not the same as removing the provider, and the reply says which of the two
-   * meanings the result has. Since R5 an absent credential means either "this
-   * upstream needs none" or "this account is switched off", and `optional:` is
-   * the only thing that tells them apart -- an unmarked provider left with no
-   * credential is called unauthenticated. `TBD.md` carries that as a standing
-   * hazard; warning here is the cheapest thing that makes it visible at the
-   * moment somebody creates it.
+   * Not the same as removing the provider: a typed provider with no credential
+   * publishes as an account switched off, and its models answer 403 naming the
+   * fix rather than going upstream unauthenticated.
    */
   app.post('/api/providers/:id/credential/delete', async (request, reply) => {
     if (!requireEdit(request, reply)) return
@@ -450,17 +473,8 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
 
     const provider = await findProvider(deps.db, viewer.orgId, id)
     if (!provider) return reply.code(404).send({ error: 'no such provider' })
-    if (!(await clearCredential(deps.db, viewer.orgId, id))) {
-      return reply.send({ credentialSet: false, warning: null })
-    }
-    return reply.send({
-      credentialSet: false,
-      warning:
-        provider.optional || provider.transport === 'bedrock'
-          ? null
-          : 'this provider is not marked optional, so it will now be called without ' +
-            'authentication rather than reported as switched off',
-    })
+    await clearCredential(deps.db, viewer.orgId, id)
+    return reply.send({ credentialSet: false })
   })
 
   app.post('/api/providers/:id/delete', async (request, reply) => {
@@ -473,40 +487,18 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     return reply.send({ ok: true })
   })
 
-  app.post('/api/providers/:id/models', async (request, reply) => {
+  /**
+   * `routing.bare_alias_fallback`: which further providers a bare name the
+   * compiler generates may fall to after its owner. Its own route because it
+   * is not the ladder's -- an organization that has not turned auto-routing on
+   * still has bare names.
+   */
+  app.post('/api/config/aliasing', async (request, reply) => {
     if (!requireEdit(request, reply)) return
-    const vocab = await withValidator(reply, vocabulary)
-    if (!vocab) return
-    const body = parseOr400(modelSchema(vocab), request.body, reply)
+    const body = parseOr400(aliasingSchema, request.body, reply)
     if (!body) return
     const viewer = viewerOf(request)
-    const { id } = request.params as { id: string }
-    const modelId = await createModel(deps.db, viewer.orgId, id, body)
-    if (!modelId) return reply.code(404).send({ error: 'no such provider' })
-    return reply.code(201).send({ id: modelId })
-  })
-
-  app.post('/api/models/:id', async (request, reply) => {
-    if (!requireEdit(request, reply)) return
-    const vocab = await withValidator(reply, vocabulary)
-    if (!vocab) return
-    const body = parseOr400(modelSchema(vocab), request.body, reply)
-    if (!body) return
-    const viewer = viewerOf(request)
-    const { id } = request.params as { id: string }
-    if (!(await updateModel(deps.db, viewer.orgId, id, body))) {
-      return reply.code(404).send({ error: 'no such model' })
-    }
-    return reply.send({ ok: true })
-  })
-
-  app.post('/api/models/:id/delete', async (request, reply) => {
-    if (!requireEdit(request, reply)) return
-    const viewer = viewerOf(request)
-    const { id } = request.params as { id: string }
-    if (!(await deleteModel(deps.db, viewer.orgId, id))) {
-      return reply.code(404).send({ error: 'no such model' })
-    }
+    await setBareAliasFallback(deps.db, viewer.orgId, body.bareAliasFallback)
     return reply.send({ ok: true })
   })
 
@@ -635,10 +627,13 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     return reply.send({
       ok: report.ok && opening.length === 0,
       errors: [...report.errors, ...opening],
-      // Redacted: this is a preview, and the *real* document is what went to
-      // the validator a line above. A preview that was validated and a document
-      // that was published would be two documents.
-      compiled: redactCompiled(compiled),
+      // The expanded snapshot when the validator accepted, since that is what
+      // publishing would store; the authored document otherwise, which is all
+      // there is. Redacted either way: this is a preview, and the *real*
+      // document is what went to the validator a line above.
+      compiled: redactCompiled(report.compiled ?? compiled),
+      aliases: report.aliases ?? [],
+      warnings: report.warnings ?? [],
     })
   })
 
@@ -672,13 +667,15 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       return reply.code(422).send({ error: 'this configuration was refused', errors })
     }
 
+    const snapshot = await withValidator(reply, async () => snapshotOf(report))
+    if (!snapshot) return
     const version = await publishSnapshot(deps.db, {
       orgId: viewer.orgId,
-      compiled,
+      compiled: snapshot,
       publishedBy: viewer.id,
       label: body.label,
     })
-    return reply.code(201).send({ version })
+    return reply.code(201).send({ version, aliases: report.aliases ?? [], warnings: report.warnings ?? [] })
   })
 
   /**
@@ -690,17 +687,21 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
    * `router publish --config` accepts. This is that format arriving through a
    * browser instead of a shell.
    *
-   * Four stages, and each has its own kind of refusal:
+   * Five stages, and each has its own kind of refusal:
    *
    * 1. **Parse**, on the gateway -- the one YAML parser in the system. A
    *    failure is a 400 carrying a line and column, because the caller has a
    *    textarea and a caret to put somewhere.
-   * 2. **Plan**, here -- does every field have a column? A failure is a 422
+   * 2. **Convert**, on the gateway too, because it needs the catalog: a
+   *    provider written before types existed is recognised as its type, its
+   *    model ids mapped onto the catalog's, and the routing section renamed
+   *    to match. A provider no type matches is a 422 naming the nearest.
+   * 3. **Plan**, here -- does every field have a column? A failure is a 422
    *    naming the path, and the one that matters is an unknown key under a
    *    model, which serde would have absorbed in silence.
-   * 3. **Write**, in a transaction, preserving every credential by
+   * 4. **Write**, in a transaction, preserving every credential by
    *    `provider_key`.
-   * 4. **Validate**, inside the same transaction, through the same validator
+   * 5. **Validate**, inside the same transaction, through the same validator
    *    publishing uses -- and **report** the verdict without refusing on it.
    *
    * That last one is the decision worth writing down, because refusing looks
@@ -756,6 +757,19 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       throw error
     }
 
+    let notes: string[]
+    try {
+      const converted = await withValidator(reply, () => requireValidator().convert(document))
+      if (!converted) return
+      document = converted.document
+      notes = converted.notes
+    } catch (error) {
+      if (error instanceof ConversionRefused) {
+        return reply.code(422).send({ error: error.message, path: error.path, stage: 'convert' })
+      }
+      throw error
+    }
+
     let plan: ImportPlan
     try {
       plan = planImport(document, vocab)
@@ -766,12 +780,13 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       throw error
     }
 
-    if (!plan.providers && !plan.routing) {
+    if (!plan.providers && !plan.routing && !plan.aliases && !plan.bareAliasFallback) {
       return reply.code(400).send({
-        error: 'this document changes nothing: it carries neither `providers:` nor `routing:`',
+        error: 'this document changes nothing: it carries none of `providers:`, `aliases:` or `routing:`',
         stage: 'plan',
       })
     }
+    const warnings = [...notes, ...plan.warnings]
 
     // Everything below is one transaction, and the two deliberate throws are
     // how it gets rolled back. `tx` has no "abort without failing", so a
@@ -782,6 +797,10 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
         const providers = plan.providers
           ? await replaceProviders(tx, viewer.orgId, plan.providers)
           : null
+        if (plan.aliases) await replaceAliases(tx, viewer.orgId, plan.aliases)
+        if (plan.bareAliasFallback) {
+          await setBareAliasFallback(tx, viewer.orgId, plan.bareAliasFallback)
+        }
         if (plan.routing) {
           await replaceRouting(tx, viewer.orgId, plan.routing)
           // An organization editing its ladder owns it, and stops tracking a
@@ -795,20 +814,18 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
         const rows = await readConfigRows(tx, viewer.orgId)
         const compiled = compile(rows)
         const validation = await requireValidator().validate(compiled)
+        const preview = redactCompiled(validation.compiled ?? compiled)
         if (body.dryRun) {
-          throw new ImportRolledBack(200, {
-            dryRun: true,
-            validation,
-            compiled: redactCompiled(compiled),
-          })
+          throw new ImportRolledBack(200, { dryRun: true, validation, compiled: preview })
         }
-        return { providers, validation, compiled: redactCompiled(compiled) }
+        return { providers, validation, compiled: preview }
       })
 
       return reply.send({
         ok: true,
         applied: {
           providers: plan.providers ? outcome.providers : null,
+          aliases: plan.aliases ? plan.aliases.length : null,
           routing: plan.routing
             ? { tiers: plan.routing.tiers.length, rules: plan.routing.rules.length }
             : null,
@@ -817,12 +834,12 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
         // this is what makes "you still have to set a credential" visible now
         // rather than at the end of the next thing somebody does.
         validation: outcome.validation,
-        warnings: [...plan.warnings, ...credentialWarnings(outcome.providers)],
+        warnings: [...warnings, ...credentialWarnings(outcome.providers)],
         compiled: outcome.compiled,
       })
     } catch (error) {
       if (error instanceof ImportRolledBack) {
-        return reply.send({ ok: true, ...error.payload, warnings: plan.warnings, applied: null })
+        return reply.send({ ok: true, ...error.payload, warnings, applied: null })
       }
       if (error instanceof CredentialKindConflict) {
         return reply.code(409).send({ error: error.message, stage: 'write' })
