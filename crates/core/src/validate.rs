@@ -45,8 +45,9 @@ use std::fmt;
 
 use serde::Serialize;
 
+use crate::compile::{self, AliasReport, CompileError, Compiled};
 use crate::config::{self, Config};
-use crate::registry::{Registry, ResolveError};
+use crate::registry::ResolveError;
 use crate::routing::RoutingError;
 
 /// The verdict on one candidate document.
@@ -55,13 +56,29 @@ pub struct ValidationReport {
     pub ok: bool,
     /// At most one entry today — see the module note.
     pub errors: Vec<ValidationError>,
+    /// The snapshot to store, when the document is accepted: typed providers
+    /// expanded and the alias table derived (`crate::compile`). A document
+    /// with no typed providers comes back as it was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compiled: Option<serde_json::Value>,
+    /// The alias table compiling produced, one row per bare name, for the
+    /// publish view. Empty for a document with no typed providers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<AliasReport>,
+    /// Accepted, and probably not what was meant -- a bare name owned by a
+    /// provider with no credential, most of all.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl ValidationReport {
-    fn accepted() -> Self {
+    fn accepted(compiled: Compiled) -> Self {
         Self {
             ok: true,
             errors: Vec::new(),
+            compiled: Some(compiled.document),
+            aliases: compiled.aliases,
+            warnings: compiled.warnings,
         }
     }
 
@@ -69,6 +86,9 @@ impl ValidationReport {
         Self {
             ok: false,
             errors: vec![error],
+            compiled: None,
+            aliases: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -132,6 +152,90 @@ pub enum ValidationError {
     BadPattern {
         provider: String,
         pattern: String,
+        message: String,
+    },
+    /// A provider with no `type:` beside providers that have one.
+    Untyped {
+        provider: String,
+        message: String,
+    },
+    UnknownType {
+        provider: String,
+        found: String,
+        message: String,
+    },
+    /// A typed provider restating something its type fixes.
+    FixedByType {
+        provider: String,
+        field: String,
+        message: String,
+    },
+    UnknownProviderField {
+        provider: String,
+        field: String,
+        message: String,
+    },
+    BadProviderField {
+        provider: String,
+        field: String,
+        message: String,
+    },
+    RegionNotApplicable {
+        provider: String,
+        message: String,
+    },
+    /// A model the provider's type does not serve.
+    UnknownCatalogModel {
+        provider: String,
+        model: String,
+        message: String,
+    },
+    BadAliasFallback {
+        message: String,
+    },
+    BadAliases {
+        message: String,
+    },
+    /// A tier option naming an alias rather than a `provider/model` id.
+    TierNamesAlias {
+        tier: String,
+        model: String,
+        message: String,
+    },
+    /// A routable model with no rate in the price table.
+    MissingPrice {
+        provider: String,
+        model: String,
+        list: String,
+        key: String,
+        message: String,
+    },
+    /// A glob in a namespaced configuration, where every model is enumerated.
+    GlobNotAllowed {
+        provider: String,
+        pattern: String,
+        message: String,
+    },
+    DuplicateModel {
+        provider: String,
+        model: String,
+        message: String,
+    },
+    DuplicateAlias {
+        alias: String,
+        message: String,
+    },
+    NamespacedAlias {
+        alias: String,
+        message: String,
+    },
+    EmptyAlias {
+        alias: String,
+        message: String,
+    },
+    UnknownAliasOption {
+        alias: String,
+        option: String,
         message: String,
     },
     /// A model named somewhere (a tier, the classifier) that no provider serves.
@@ -237,6 +341,15 @@ pub enum ValidationError {
 /// an HTTP handler that has just deserialized a body and has no further use for
 /// it.
 pub fn validate(document: serde_json::Value) -> ValidationReport {
+    // Typed providers are expanded first, so everything below judges the
+    // document the gateway will actually load -- and the report hands that
+    // document back, because it, not what was authored, is what gets stored.
+    let compiled = match compile::compile(document) {
+        Ok(compiled) => compiled,
+        Err(err) => return ValidationReport::refused(from_compile_error(err)),
+    };
+    let document = compiled.document.clone();
+
     // `serde_path_to_error` wraps the deserializer so a failure says *where*.
     // Without it the message is `unknown field `api_key_env`` with nothing to
     // say which of eight providers carries it -- and that field in particular
@@ -254,20 +367,82 @@ pub fn validate(document: serde_json::Value) -> ValidationReport {
         }
     };
 
-    let routing_model_id = config.routing.as_ref().map(|r| r.model_id.clone());
     let providers = match config.clone().resolve(&config::structural_opener()) {
         Ok(providers) => providers,
         Err(err) => return ValidationReport::refused(from_config_error(err)),
     };
 
-    let registry = match Registry::build(providers) {
-        Ok(registry) => registry.advertising(routing_model_id),
+    let registry = match config.registry(providers) {
+        Ok(registry) => registry,
         Err(err) => return ValidationReport::refused(from_resolve_error(err)),
     };
 
-    match config.check_models(&registry) {
-        Ok(()) => ValidationReport::accepted(),
+    match config
+        .check_models(&registry)
+        .and_then(|()| config.check_prices(&registry))
+    {
+        Ok(()) => ValidationReport::accepted(compiled),
         Err(err) => ValidationReport::refused(from_config_error(err)),
+    }
+}
+
+fn from_compile_error(err: CompileError) -> ValidationError {
+    let message = err.to_string();
+    use CompileError as E;
+    match err {
+        E::NotAConfiguration => ValidationError::Parse {
+            path: String::new(),
+            message,
+        },
+        E::NotAProvider { index } => ValidationError::Parse {
+            path: format!("providers[{index}]"),
+            message,
+        },
+        E::Untyped { provider, .. } => ValidationError::Untyped { provider, message },
+        E::UnknownType {
+            provider, found, ..
+        } => ValidationError::UnknownType {
+            provider,
+            found,
+            message,
+        },
+        E::FixedByType {
+            provider, field, ..
+        } => ValidationError::FixedByType {
+            provider,
+            field,
+            message,
+        },
+        E::UnknownField { provider, field } => ValidationError::UnknownProviderField {
+            provider,
+            field,
+            message,
+        },
+        E::BadField {
+            provider, field, ..
+        } => ValidationError::BadProviderField {
+            provider,
+            field,
+            message,
+        },
+        E::RegionNotApplicable { provider, .. } => {
+            ValidationError::RegionNotApplicable { provider, message }
+        }
+        E::MissingRegion { provider } => ValidationError::MissingRegion { provider, message },
+        E::UnknownModel {
+            provider, model, ..
+        } => ValidationError::UnknownCatalogModel {
+            provider,
+            model,
+            message,
+        },
+        E::DuplicateModel { provider, model } => ValidationError::DuplicateModel {
+            provider,
+            model,
+            message,
+        },
+        E::BadFallback { .. } => ValidationError::BadAliasFallback { message },
+        E::BadAliases { .. } => ValidationError::BadAliases { message },
     }
 }
 
@@ -310,6 +485,18 @@ fn from_config_error(err: config::ConfigError) -> ValidationError {
             message,
         },
         E::Routing(source) => from_routing_error(*source),
+        E::MissingPrice {
+            provider,
+            model,
+            list,
+            key,
+        } => ValidationError::MissingPrice {
+            provider,
+            model,
+            list,
+            key,
+            message,
+        },
     }
 }
 
@@ -336,6 +523,28 @@ fn from_resolve_error(err: ResolveError) -> ValidationError {
         } => ValidationError::BadPattern {
             provider,
             pattern,
+            message,
+        },
+        ResolveError::GlobNotAllowed { provider, pattern } => ValidationError::GlobNotAllowed {
+            provider,
+            pattern,
+            message,
+        },
+        ResolveError::DuplicateModel { provider, model } => ValidationError::DuplicateModel {
+            provider,
+            model,
+            message,
+        },
+        ResolveError::DuplicateAlias { alias } => {
+            ValidationError::DuplicateAlias { alias, message }
+        }
+        ResolveError::NamespacedAlias { alias } => {
+            ValidationError::NamespacedAlias { alias, message }
+        }
+        ResolveError::EmptyAlias { alias } => ValidationError::EmptyAlias { alias, message },
+        ResolveError::UnknownAliasOption { alias, option } => ValidationError::UnknownAliasOption {
+            alias,
+            option,
             message,
         },
     }
@@ -395,6 +604,11 @@ fn from_routing_error(err: RoutingError) -> ValidationError {
         E::ModelIdIsAProviderModel(model) => {
             ValidationError::ModelIdIsAProviderModel { model, message }
         }
+        E::TierNamesAlias { tier, model, .. } => ValidationError::TierNamesAlias {
+            tier,
+            model,
+            message,
+        },
         E::ModelInTwoTiers {
             model,
             first,
@@ -449,6 +663,19 @@ pub struct Vocabulary {
     pub credential_kind: Vec<&'static str>,
     /// The rungs a model's `reasoning_effort_levels` may name.
     pub reasoning_effort: Vec<&'static str>,
+    /// Every provider type, with the models each serves -- the type picker
+    /// and its model checkboxes. See `crate::catalog`.
+    pub provider_type: Vec<ProviderTypeEntry>,
+}
+
+/// One provider type as the provider form offers it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProviderTypeEntry {
+    pub id: &'static str,
+    pub transport: &'static str,
+    pub billing: &'static str,
+    /// Catalog model ids, in catalog order.
+    pub models: Vec<&'static str>,
 }
 
 pub fn vocabulary() -> Vocabulary {
@@ -477,6 +704,18 @@ pub fn vocabulary() -> Vocabulary {
         reasoning_effort: crate::translate::Effort::ALL
             .iter()
             .map(|e| e.as_str())
+            .collect(),
+        provider_type: crate::catalog::ProviderType::ALL
+            .iter()
+            .map(|ty| {
+                let spec = ty.spec();
+                ProviderTypeEntry {
+                    id: ty.as_str(),
+                    transport: spec.transport.as_str(),
+                    billing: spec.billing.as_str(),
+                    models: spec.model_ids().collect(),
+                }
+            })
             .collect(),
     }
 }
@@ -691,7 +930,7 @@ mod tests {
 
         /// The document this feature exists for.
         ///
-        /// `data/example-config.yaml` is the configuration this repository
+        /// `data/legacy-config.yaml` is the configuration this repository
         /// shipped until R5 deleted it, kept whole. A person migrating has this
         /// file, and both ways in have to read it: `router publish --config`
         /// does, and the control plane's paste box does. So it is parsed here
@@ -700,7 +939,7 @@ mod tests {
         /// all, and that the `*_env` fields are still in it to be stripped.
         #[test]
         fn the_example_configuration_parses_and_still_names_its_credentials() {
-            let document = parse_source(include_str!("../data/example-config.yaml"))
+            let document = parse_source(include_str!("../data/legacy-config.yaml"))
                 .expect("the checked-in example parses");
             let providers = document["providers"]
                 .as_array()
@@ -732,6 +971,53 @@ mod tests {
 
             assert!(document["routing"]["tiers"].is_array());
             assert!(document["classifier"]["model"].is_string());
+        }
+
+        /// The typed example is what a person copies, so it has to publish.
+        /// `router publish` seals each `*_env` into a `credential:`; this does
+        /// the same with placeholder material and then runs the validator,
+        /// which compiles it exactly as a publish would.
+        #[test]
+        fn the_typed_example_configuration_validates() {
+            let mut document = parse_source(include_str!("../data/example-config.yaml"))
+                .expect("the checked-in example parses");
+            for provider in document["providers"].as_array_mut().unwrap() {
+                let provider = provider.as_object_mut().unwrap();
+                let sealed = json!({ "nonce": "00", "ciphertext": "00" });
+                if provider.remove("api_key_env").is_some() {
+                    provider.insert(
+                        "credential".into(),
+                        json!({ "kind": "api_key", "key": sealed }),
+                    );
+                } else if provider.remove("bearer_token_env").is_some() {
+                    provider.insert(
+                        "credential".into(),
+                        json!({ "kind": "bedrock_bearer", "token": sealed }),
+                    );
+                }
+            }
+            let report = validate(document);
+            assert!(report.ok, "{:?}", report.errors);
+            assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+            let options = |id: &str| -> Vec<String> {
+                report
+                    .aliases
+                    .iter()
+                    .find(|a| a.id == id)
+                    .unwrap_or_else(|| panic!("no alias {id}"))
+                    .options
+                    .clone()
+            };
+            // `same_billing`: the subscription owns the bare Claude names and
+            // does not fall onto metered Bedrock; two subscriptions serving
+            // one model do fall onto each other.
+            assert_eq!(options("claude-opus-5"), ["anthropic/claude-opus-5"]);
+            assert_eq!(
+                options("gpt-5.6-luna"),
+                ["openai/gpt-5.6-luna", "opencode-go/gpt-5.6-luna"]
+            );
+            assert_eq!(options("gpt-5.5"), ["openai/gpt-5.5"]);
         }
 
         #[test]
@@ -805,7 +1091,11 @@ mod tests {
             validate(base()),
             ValidationReport {
                 ok: true,
-                errors: vec![]
+                errors: vec![],
+                // Untyped, so it comes back as sent, with no alias table.
+                compiled: Some(base()),
+                aliases: vec![],
+                warnings: vec![],
             }
         );
     }
@@ -1384,6 +1674,15 @@ mod tests {
         assert_eq!(vocabulary.task_type.len(), 10);
         assert_eq!(vocabulary.complexity.len(), 4);
         assert_eq!(vocabulary.harness_prompt.len(), 7);
+        // Every type the picker offers, with every model it offers, compiles.
+        for ty in &vocabulary.provider_type {
+            let mut provider = json!({ "type": ty.id, "models": ty.models });
+            if ty.transport == "bedrock" {
+                provider["region"] = json!("us-east-1");
+            }
+            let report = validate(json!({ "providers": [provider] }));
+            assert!(report.ok, "type `{}` was refused: {report:?}", ty.id);
+        }
 
         // The real assertion: every name it offers survives rule validation.
         // A form that offers a label this binary does not know produces a
@@ -1440,6 +1739,139 @@ mod tests {
             serde_json::from_value::<config::SealedCredential>(payload)
                 .unwrap_or_else(|e| panic!("credential kind `{kind}`: {e}"));
         }
+    }
+
+    // ---- typed providers (docs/provider-types-and-catalog.md) --------------
+
+    fn typed() -> Value {
+        json!({
+            "routing": {
+                "bare_alias_fallback": "any",
+                "model_id": "tuneloop-auto",
+                "default_tier": "t3",
+                "tiers": [
+                    { "id": "t1", "options": [{ "model": "anthropic/claude-haiku-4-5" }] },
+                    { "id": "t3", "options": [
+                        { "model": "anthropic/claude-opus-5" },
+                        { "model": "bedrock/claude-opus-5" },
+                    ] },
+                ],
+                "rules": [],
+            },
+            "providers": [
+                {
+                    "id": "anthropic",
+                    "type": "anthropic-subscription",
+                    "models": ["claude-opus-5", "claude-haiku-4-5"],
+                },
+                {
+                    "id": "bedrock",
+                    "type": "bedrock",
+                    "region": "us-east-1",
+                    "credential": sealed_bearer(),
+                    "models": ["claude-opus-5"],
+                },
+            ],
+        })
+    }
+
+    fn sealed_bearer() -> Value {
+        json!({ "kind": "bedrock_bearer", "token": { "nonce": "00", "ciphertext": "00" } })
+    }
+
+    /// Publish answers with the document to store: expanded, with the alias
+    /// table the compiler derived, and the table itself for a person to read.
+    #[test]
+    fn a_typed_document_is_accepted_and_answered_with_its_compiled_form() {
+        let report = validate(typed());
+        assert!(report.ok, "{report:?}");
+        let compiled = report.compiled.expect("an accepted document is compiled");
+        assert_eq!(compiled["providers"][1]["transport"], json!("bedrock"));
+        assert!(compiled["routing"].get("bare_alias_fallback").is_none());
+        assert_eq!(
+            compiled["aliases"][0],
+            json!({
+                "id": "claude-opus-5",
+                "context_1m": true,
+                "options": [
+                    { "model": "anthropic/claude-opus-5" },
+                    { "model": "bedrock/claude-opus-5" },
+                ],
+            })
+        );
+        assert_eq!(report.aliases.len(), 2);
+        // What was stored is what the gateway will load.
+        assert!(
+            validate(compiled).ok,
+            "a compiled document validates as it is"
+        );
+    }
+
+    /// A tier's chain is already a fallback chain; nesting an alias's inside it
+    /// would make the order a request is tried in depend on two tables.
+    #[test]
+    fn a_tier_names_namespaced_ids_not_aliases() {
+        let mut document = typed();
+        document["routing"]["tiers"][0]["options"][0]["model"] = json!("claude-haiku-4-5");
+        match refusal(document) {
+            ValidationError::TierNamesAlias { tier, model, .. } => {
+                assert_eq!((tier.as_str(), model.as_str()), ("t1", "claude-haiku-4-5"))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// §6: a missing price is a publish error, not a silent zero. Shown on a
+    /// hand-compiled namespaced snapshot, since the catalog itself is held to
+    /// being fully priced by a test of its own.
+    #[test]
+    fn a_namespaced_model_with_no_price_is_refused() {
+        let document = json!({
+            "providers": [{
+                "id": "local",
+                "wire": "anthropic_messages",
+                "base_url": "https://local.test",
+                "models": [{ "id": "nonesuch-9", "upstream_id": "nonesuch-9" }],
+            }],
+            "aliases": [],
+        });
+        match refusal(document) {
+            ValidationError::MissingPrice {
+                model, list, key, ..
+            } => assert_eq!(
+                (model.as_str(), list.as_str(), key.as_str()),
+                ("local/nonesuch-9", "anthropic", "nonesuch-9")
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_compile_refusal_names_its_provider_and_field() {
+        let mut document = typed();
+        document["providers"][0]["wire"] = json!("openai_responses");
+        match refusal(document) {
+            ValidationError::FixedByType {
+                provider, field, ..
+            } => assert_eq!((provider.as_str(), field.as_str()), ("anthropic", "wire")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_alias_owned_by_a_provider_with_no_credential_is_a_warning_not_a_refusal() {
+        let mut document = typed();
+        document["providers"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("credential");
+        document.as_object_mut().unwrap().remove("routing");
+        // Bedrock now owns `claude-opus-5`. A subscription owner would not be
+        // warned about: its callers bring their own credential.
+        document["providers"][0]["models"] = json!(["claude-haiku-4-5"]);
+        let report = validate(document);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
     }
 
     #[test]

@@ -8,13 +8,23 @@
 //! Matching is by inbound [`Wire`], not by [`Transport`]: an Anthropic-
 //! speaking client can be served by an `anthropic` upstream or a `bedrock` one,
 //! and the difference is the forwarder's problem, not the caller's.
+//!
+//! ## Two shapes of snapshot
+//!
+//! A snapshot compiled from typed providers (`docs/provider-types-and-catalog.md`)
+//! carries an `aliases:` section, and that is what selects the **namespaced**
+//! registry: every model is `<provider>/<model>`, a bare name reaches one only
+//! through an alias, and there are no globs. A snapshot without one was written
+//! before any of that existed and keeps its original meaning -- bare ids,
+//! first-writer-wins, and globs -- so no organization's routing changes under
+//! it until it republishes.
 
 use std::collections::HashMap;
 
 use regex::Regex;
 
 use crate::capability::Capabilities;
-use crate::config::{Billing, Credential, ResolvedProvider, Transport, Wire};
+use crate::config::{Alias, Billing, Credential, PriceRef, ResolvedProvider, Transport, Wire};
 use crate::translate::{adapter_exists, Translation};
 
 #[derive(Debug, thiserror::Error)]
@@ -38,12 +48,38 @@ pub enum ResolveError {
         #[source]
         source: regex::Error,
     },
+    /// A glob in a namespaced snapshot. Every routable name is enumerated
+    /// there, which is also what makes every routable name priceable.
+    #[error(
+        "provider `{provider}` names the pattern `{pattern}`; a configuration with aliases \
+         enumerates every model it serves"
+    )]
+    GlobNotAllowed { provider: String, pattern: String },
+    #[error("provider `{provider}` lists the model `{model}` twice")]
+    DuplicateModel { provider: String, model: String },
+    #[error("the alias `{alias}` is defined twice")]
+    DuplicateAlias { alias: String },
+    #[error("the alias `{alias}` contains a `/`, so it could shadow a `provider/model` id")]
+    NamespacedAlias { alias: String },
+    #[error("the alias `{alias}` has no options, so it can serve nothing")]
+    EmptyAlias { alias: String },
+    #[error(
+        "the alias `{alias}` names `{option}`, which is not a `provider/model` id this \
+         configuration serves"
+    )]
+    UnknownAliasOption { alias: String, option: String },
 }
 
 /// Where a request is going, under what name, and how to talk to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
+    /// The gateway id that answered: the namespaced `provider/model` when the
+    /// request named an alias, and otherwise the name it asked for with any
+    /// `[1m]` removed. What a health mark and a capability lookup are keyed on.
+    pub gateway_model: String,
     pub provider_id: String,
+    /// The wire this *model* is served over -- its own, or its provider's
+    /// default when it names none.
     pub wire: Wire,
     pub transport: Transport,
     pub base_url: String,
@@ -52,6 +88,9 @@ pub struct Resolved {
     /// rather than derived from `wire`, because a third-party host serving an
     /// Anthropic-format endpoint is not billed at Anthropic's rates.
     pub price_list: String,
+    /// The model's explicit price reference, when it has one. Read through
+    /// [`Resolved::price_key`], never directly.
+    pub price: Option<PriceRef>,
     /// Metered or subscription. Decides whether a recorded cost is an invoice
     /// or plan consumption; see `config::Billing`.
     pub billing: Billing,
@@ -85,6 +124,47 @@ pub struct Resolved {
     pub capabilities: Capabilities,
 }
 
+impl Resolved {
+    /// The price list and the key in it that this model's usage is priced at.
+    ///
+    /// The one place the rule lives, read by the request path, the classifier
+    /// and publish-time validation alike -- so a model publish accepted as
+    /// priced is priced by exactly the lookup the gateway then runs.
+    ///
+    /// An explicit reference wins, its missing half defaulting to the
+    /// provider's list and the upstream id.
+    ///
+    /// Without one, a Bedrock model prices under the literal `bedrock` key
+    /// rather than its provider's list: `price_for` uses that key to recognise
+    /// an inference-profile id and unwrap it to the vendor and model it charges
+    /// for. Handing it the list instead looks up
+    /// `us.anthropic.claude-haiku-4-5-20251001-v1:0` in the `anthropic` table,
+    /// which holds `claude-haiku-4-5`, and silently finds no price at all. An
+    /// explicit key is already the vendor's name, so it takes the list as is.
+    pub fn price_key(&self) -> (&str, &str) {
+        match &self.price {
+            Some(price) => (
+                price.list.as_deref().unwrap_or(&self.price_list),
+                price.key.as_deref().unwrap_or(&self.upstream_model),
+            ),
+            None if self.transport == Transport::Bedrock => ("bedrock", &self.upstream_model),
+            None => (&self.price_list, &self.upstream_model),
+        }
+    }
+}
+
+/// One exactly-named model, and everything its declaration said about it.
+struct Entry {
+    provider: usize,
+    /// `None` means "send whatever the client asked for, unchanged", which only
+    /// a legacy bare id can mean. A namespaced entry always carries one.
+    upstream: Option<String>,
+    context_1m: bool,
+    wire: Wire,
+    capabilities: Capabilities,
+    price: Option<PriceRef>,
+}
+
 struct Pattern {
     /// The glob as written in config. Kept because `regex.as_str()` is the
     /// compiled form, and showing `^claude\-(.*)$` to a client's model picker
@@ -93,25 +173,32 @@ struct Pattern {
     regex: Regex,
     provider: usize,
     upstream_template: Option<String>,
+    wire: Wire,
     /// Count of literal (non-wildcard) characters. More literal detail wins,
     /// so `claude-opus-*` beats `claude-*`.
     specificity: usize,
 }
 
+struct AliasEntry {
+    options: Vec<String>,
+    context_1m: bool,
+}
+
 pub struct Registry {
     providers: Vec<ResolvedProvider>,
-    /// Exact model name -> (provider index, upstream template, advertise as `[1m]`).
-    exact: HashMap<String, (usize, Option<String>, bool)>,
-    /// What a model declines to serve, by exact id.
+    /// Exact model name -> what serves it.
     ///
-    /// A separate map rather than a fourth slot on `exact` because only an
-    /// exact entry can carry one: a glob is a `ModelSpec::Bare` and has nowhere
-    /// to write a restriction, so `claude-*` and `o*` declare nothing and are
-    /// therefore permissive. See `crate::capability` for why absent is
-    /// permissive rather than unknown-and-refused.
-    capabilities: HashMap<String, Capabilities>,
-    /// Wildcard patterns, most specific first.
+    /// Capabilities live on the entry, so only an exact id can carry one: a
+    /// glob is a `ModelSpec::Bare` and has nowhere to write a restriction, so
+    /// `claude-*` and `o*` declare nothing and are therefore permissive. See
+    /// `crate::capability` for why absent is permissive rather than
+    /// unknown-and-refused.
+    exact: HashMap<String, Entry>,
+    /// Wildcard patterns, most specific first. Always empty when namespaced.
     patterns: Vec<Pattern>,
+    /// Bare name -> the namespaced ids it may be served by, in order. Always
+    /// empty on a legacy snapshot.
+    aliases: HashMap<String, AliasEntry>,
     /// The id that means "route this", when routing is configured.
     ///
     /// Held here only to be *advertised*: it is not a model, it resolves to
@@ -121,17 +208,34 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// A legacy registry: bare ids, first writer wins, globs allowed. What a
+    /// snapshot with no `aliases:` section builds.
     pub fn build(providers: Vec<ResolvedProvider>) -> Result<Self, ResolveError> {
-        let mut exact = HashMap::new();
-        let mut capabilities: HashMap<String, Capabilities> = HashMap::new();
+        Self::build_with(providers, None)
+    }
+
+    /// The registry a snapshot describes: namespaced when it carries
+    /// `aliases:` (even an empty list), legacy otherwise.
+    pub fn build_with(
+        providers: Vec<ResolvedProvider>,
+        aliases: Option<&[Alias]>,
+    ) -> Result<Self, ResolveError> {
+        let mut exact: HashMap<String, Entry> = HashMap::new();
         let mut patterns = Vec::new();
+        let namespaced = aliases.is_some();
 
         for (index, provider) in providers.iter().enumerate() {
             for spec in &provider.models {
                 let pattern = spec.pattern();
-                let template = spec.upstream_template().map(str::to_string);
+                let wire = spec.wire().unwrap_or(provider.wire);
 
                 if pattern.contains('*') {
+                    if namespaced {
+                        return Err(ResolveError::GlobNotAllowed {
+                            provider: provider.id.clone(),
+                            pattern: pattern.to_string(),
+                        });
+                    }
                     let regex =
                         compile_glob(pattern).map_err(|source| ResolveError::BadPattern {
                             provider: provider.id.clone(),
@@ -142,34 +246,90 @@ impl Registry {
                         source: pattern.to_string(),
                         regex,
                         provider: index,
-                        upstream_template: template,
+                        upstream_template: spec.upstream_template().map(str::to_string),
+                        wire,
                         specificity: pattern.chars().filter(|c| *c != '*').count(),
                     });
+                    continue;
+                }
+
+                let (key, upstream) = if namespaced {
+                    // The upstream name is the model's own id when it names no
+                    // other -- never the lookup key, which would send the
+                    // `<provider>/` prefix upstream verbatim.
+                    (
+                        format!("{}/{}", provider.id, pattern),
+                        Some(spec.upstream_template().unwrap_or(pattern).to_string()),
+                    )
                 } else {
+                    (
+                        pattern.to_string(),
+                        spec.upstream_template().map(str::to_string),
+                    )
+                };
+                if exact.contains_key(&key) {
+                    if namespaced {
+                        return Err(ResolveError::DuplicateModel {
+                            provider: provider.id.clone(),
+                            model: pattern.to_string(),
+                        });
+                    }
                     // First writer wins, so an earlier provider in the file
                     // takes precedence for a name two providers both claim.
-                    // First writer wins here too, so the capability entry and
-                    // the resolution entry cannot disagree about which
-                    // provider's declaration applies.
-                    if !exact.contains_key(pattern) {
-                        capabilities.insert(pattern.to_string(), spec.capabilities());
-                    }
-                    exact.entry(pattern.to_string()).or_insert((
-                        index,
-                        template,
-                        spec.context_1m(),
-                    ));
+                    continue;
                 }
+                exact.insert(
+                    key,
+                    Entry {
+                        provider: index,
+                        upstream,
+                        context_1m: spec.context_1m(),
+                        wire,
+                        capabilities: spec.capabilities(),
+                        price: spec.price().cloned(),
+                    },
+                );
             }
         }
 
         patterns.sort_by_key(|p| std::cmp::Reverse(p.specificity));
 
+        let mut alias_map = HashMap::new();
+        for alias in aliases.unwrap_or_default() {
+            if alias.id.contains('/') {
+                return Err(ResolveError::NamespacedAlias {
+                    alias: alias.id.clone(),
+                });
+            }
+            if alias.options.is_empty() {
+                return Err(ResolveError::EmptyAlias {
+                    alias: alias.id.clone(),
+                });
+            }
+            for option in &alias.options {
+                if !exact.contains_key(&option.model) {
+                    return Err(ResolveError::UnknownAliasOption {
+                        alias: alias.id.clone(),
+                        option: option.model.clone(),
+                    });
+                }
+            }
+            let entry = AliasEntry {
+                options: alias.options.iter().map(|o| o.model.clone()).collect(),
+                context_1m: alias.context_1m,
+            };
+            if alias_map.insert(alias.id.clone(), entry).is_some() {
+                return Err(ResolveError::DuplicateAlias {
+                    alias: alias.id.clone(),
+                });
+            }
+        }
+
         Ok(Self {
             providers,
             exact,
-            capabilities,
             patterns,
+            aliases: alias_map,
             routed: None,
         })
     }
@@ -194,7 +354,7 @@ impl Registry {
         &self.providers
     }
 
-    /// Whether a provider names this model id exactly.
+    /// Whether a provider names this model id exactly, or an alias does.
     ///
     /// Exact entries only, and deliberately not globs. An exact id in a
     /// provider's list is a statement that *this* provider serves *this*
@@ -202,21 +362,32 @@ impl Registry {
     /// `model_id` colliding with the first is a configuration mistake worth
     /// refusing (see `routing::Routing::check_servable`); overlapping the
     /// second is not, since the interception runs before any resolution and a
-    /// catch-all provider never sees the id.
+    /// catch-all provider never sees the id. An alias is a name a client may
+    /// send, so colliding with one is the same mistake.
     pub fn configures_model(&self, id: &str) -> bool {
-        self.exact.contains_key(id)
+        self.exact.contains_key(id) || self.aliases.contains_key(id)
+    }
+
+    /// The namespaced ids a bare alias may be served by, in the order they are
+    /// tried. `None` for anything that is not an alias.
+    pub fn alias_options(&self, model: &str) -> Option<&[String]> {
+        self.aliases
+            .get(strip_1m_suffix(model))
+            .map(|a| a.options.as_slice())
     }
 
     /// Everything configured, patterns included. For diagnostics — the body of
     /// an unknown-model error, where seeing the globs is what explains the miss.
     pub fn model_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.exact.keys().cloned().collect();
+        names.extend(self.aliases.keys().cloned());
         names.extend(self.patterns.iter().map(|p| p.source.clone()));
         names.sort();
         names
     }
 
-    /// Only the concrete names, for `GET /v1/models`.
+    /// Only the concrete names, for `GET /v1/models`: every exact id and every
+    /// alias.
     ///
     /// A glob is a routing rule, not a model. A client reads this list as
     /// "things I may ask for" and will happily send one back verbatim, so
@@ -247,16 +418,22 @@ impl Registry {
     /// hold it. Advertising both without that filter would be a promise we
     /// could not keep.
     pub fn advertised_models(&self) -> Vec<String> {
+        let spelled = |name: &String, context_1m: bool| {
+            if context_1m {
+                format!("{name}[1m]")
+            } else {
+                name.clone()
+            }
+        };
         let mut names: Vec<String> = self
             .exact
             .iter()
-            .map(|(name, (_, _, context_1m))| {
-                if *context_1m {
-                    format!("{name}[1m]")
-                } else {
-                    name.clone()
-                }
-            })
+            .map(|(name, entry)| spelled(name, entry.context_1m))
+            .chain(
+                self.aliases
+                    .iter()
+                    .map(|(name, alias)| spelled(name, alias.context_1m)),
+            )
             .collect();
         names.sort();
         names.extend(
@@ -269,17 +446,28 @@ impl Registry {
 
     /// What this model declines to serve, as its config declared it.
     ///
-    /// An id nothing declared for — including anything reached through a glob —
-    /// comes back declaring nothing, which restricts nothing.
+    /// An alias answers for its first option, which is what it resolves to
+    /// when nothing is down. An id nothing declared for — including anything
+    /// reached through a glob — comes back declaring nothing, which restricts
+    /// nothing.
     pub fn capabilities(&self, model: &str) -> Capabilities {
-        self.capabilities.get(model).cloned().unwrap_or_default()
+        let model = strip_1m_suffix(model);
+        let model = self
+            .aliases
+            .get(model)
+            .map_or(model, |alias| alias.options[0].as_str());
+        self.exact
+            .get(model)
+            .map(|entry| entry.capabilities.clone())
+            .unwrap_or_default()
     }
 
-    /// Resolve a requested model name: exact, then the most specific glob.
+    /// Resolve a requested model name: exact, then an alias's first option,
+    /// then the most specific glob.
     ///
     /// The caller's wire plays no part in *which* provider serves a name. It
-    /// decides only what happens afterwards — relay if the provider speaks the
-    /// same wire, convert if an adapter exists, refuse if neither.
+    /// decides only what happens afterwards — relay if the model is served
+    /// over the same wire, convert if an adapter exists, refuse if neither.
     ///
     /// Matching used to filter on wire-nativeness first and specificity second,
     /// to keep a translation from redirecting traffic that already worked. It
@@ -288,93 +476,119 @@ impl Registry {
     /// What the filter did instead was let a *glob* on a natively-speaking
     /// provider beat an *exact* id needing a conversion.
     ///
+    /// An alias resolves to its first option here, unconditionally. Walking
+    /// past an option that is down is the request path's job, because only it
+    /// holds the health memo; it asks [`Registry::alias_options`] and resolves
+    /// each namespaced id it settles on.
+    ///
     /// Nothing matching is an answer too. Falling back to the wire's default
     /// turned "no provider configures this" into a 404 from whichever upstream
     /// received it, which reads as the provider's fault rather than the
     /// config's.
+    ///
+    /// A trailing `[1m]` is stripped before matching. Claude Code documents
+    /// stripping it itself before the model id reaches a provider, but a
+    /// client sending it anyway must still land on the same provider as the
+    /// bare id -- an unstripped suffix silently missing the exact match would
+    /// route a Bedrock-picked model straight past Bedrock.
     pub fn resolve(&self, model: &str, wire: Wire) -> Result<Resolved, ResolveError> {
         let model = strip_1m_suffix(model);
-        let Some((index, upstream_model)) = self.provider_for(model) else {
+        let model = self
+            .aliases
+            .get(model)
+            .map_or(model, |alias| alias.options[0].as_str());
+
+        let found = if let Some(entry) = self.exact.get(model) {
+            Some(Found {
+                provider: entry.provider,
+                upstream: entry.upstream.clone().unwrap_or_else(|| model.to_string()),
+                wire: entry.wire,
+                capabilities: entry.capabilities.clone(),
+                price: entry.price.clone(),
+            })
+        } else {
+            self.patterns.iter().find_map(|pattern| {
+                let captures = pattern.regex.captures(model)?;
+                Some(Found {
+                    provider: pattern.provider,
+                    upstream: match &pattern.upstream_template {
+                        Some(template) => substitute(template, &captures),
+                        None => model.to_string(),
+                    },
+                    wire: pattern.wire,
+                    capabilities: Capabilities::default(),
+                    price: None,
+                })
+            })
+        };
+        let Some(found) = found else {
             return Err(ResolveError::UnknownModel {
                 model: model.to_string(),
                 configured: self.model_names().join(", "),
             });
         };
 
-        let provider_wire = self.providers[index].wire;
-        let translate = if provider_wire == wire {
+        let provider = &self.providers[found.provider];
+        let translate = if found.wire == wire {
             None
-        } else if adapter_exists(wire, provider_wire) {
-            Some(Translation::new(wire, provider_wire))
+        } else if adapter_exists(wire, found.wire) {
+            Some(Translation::new(wire, found.wire))
         } else {
             return Err(ResolveError::NoAdapter {
                 model: model.to_string(),
-                provider: self.providers[index].id.clone(),
+                provider: provider.id.clone(),
                 from: wire,
-                to: provider_wire,
+                to: found.wire,
             });
         };
 
-        Ok(self.build_with(index, model, upstream_model, translate))
-    }
-
-    /// Which provider serves this name, and under what name upstream.
-    fn provider_for(&self, model: &str) -> Option<(usize, String)> {
-        if let Some((index, template, _)) = self.exact.get(model) {
-            return Some((
-                *index,
-                template.clone().unwrap_or_else(|| model.to_string()),
-            ));
-        }
-        for pattern in &self.patterns {
-            if let Some(captures) = pattern.regex.captures(model) {
-                let upstream = match &pattern.upstream_template {
-                    Some(template) => substitute(template, &captures),
-                    None => model.to_string(),
-                };
-                return Some((pattern.provider, upstream));
-            }
-        }
-        None
-    }
-
-    /// One resolution pass. `translated` selects which providers are eligible:
-    /// those speaking `wire` natively, or those an adapter can reach.
-    ///
-    /// A trailing `[1m]` is stripped before matching. Claude Code documents
-    /// stripping it itself before the model id reaches a provider, but a
-    /// client sending it anyway must still land on the same provider as the
-    /// bare id -- an unstripped suffix silently missing the exact match and
-    /// falling through to the wire's default provider would route a
-    /// Bedrock-picked model straight past Bedrock.
-    fn build_with(
-        &self,
-        index: usize,
-        // The **gateway** id, already stripped of `[1m]`. Capabilities are keyed
-        // by it and not by `upstream_model`: the same upstream model reached
-        // through two providers is two entries here, which is the whole point of
-        // annotating `bedrock-claude-haiku-4-5` separately from `claude-haiku-4-5`.
-        model: &str,
-        upstream_model: String,
-        translate: Option<Translation>,
-    ) -> Resolved {
-        let provider = &self.providers[index];
-        Resolved {
-            capabilities: self.capabilities(model),
+        Ok(Resolved {
+            gateway_model: model.to_string(),
+            // Keyed by the **gateway** id, not the upstream one: the same
+            // upstream model reached through two providers is two entries,
+            // which is the whole point of annotating each separately.
+            capabilities: found.capabilities,
             provider_id: provider.id.clone(),
-            wire: provider.wire,
+            wire: found.wire,
             transport: provider.transport,
             base_url: provider.base_url.clone(),
             credential: provider.credential.clone(),
             price_list: provider.price_list.clone(),
+            price: found.price,
             billing: provider.billing,
             credential_absent: provider.credential_absent,
             allow_client_credential: provider.allow_client_credential,
             strip_path_prefix: provider.strip_path_prefix.clone(),
-            upstream_model,
+            upstream_model: found.upstream,
             translate,
-        }
+        })
     }
+
+    /// Every exactly-named model, resolved as an Anthropic-speaking client
+    /// would reach it -- for publish-time checks that need what the request
+    /// path would compute (the price key, most of all) rather than a second
+    /// derivation of it. Sorted by id.
+    pub fn exact_models(&self) -> Vec<Resolved> {
+        let mut ids: Vec<&String> = self.exact.keys().collect();
+        ids.sort();
+        ids.into_iter()
+            .filter_map(|id| {
+                let entry = &self.exact[id];
+                // Resolved at the model's own wire so no adapter question
+                // arises; this is about the model, not a caller.
+                self.resolve(id, entry.wire).ok()
+            })
+            .collect()
+    }
+}
+
+/// What a lookup found, before it is joined with its provider.
+struct Found {
+    provider: usize,
+    upstream: String,
+    wire: Wire,
+    capabilities: Capabilities,
+    price: Option<PriceRef>,
 }
 
 /// Strip a trailing `[1m]` (any casing), the marker Claude Code appends to a
@@ -973,6 +1187,274 @@ providers:
             "the forwarder must know it has to rewrite and transcode"
         );
         assert!(matches!(via_bedrock.credential, Credential::Aws { .. }));
+    }
+
+    /// §2 of `docs/provider-types-and-catalog.md`: one host, several wires.
+    /// OpenCode Go serves GLM over chat completions and DeepSeek over Messages
+    /// from one base URL and one key, so the wire is the model's and the
+    /// provider's is only the default for models that name none.
+    #[test]
+    fn a_model_that_names_its_own_wire_is_served_over_it() {
+        let r = registry(
+            r#"
+providers:
+  - id: opencode-go
+    wire: anthropic_messages
+    base_url: https://opencode.ai/zen/go
+    models:
+      - deepseek-v4-pro
+      - id: glm-5.3
+        wire: openai_chat_completions
+"#,
+        );
+        let glm = r.resolve("glm-5.3", Wire::AnthropicMessages).unwrap();
+        assert_eq!(glm.wire, Wire::OpenaiChatCompletions);
+        assert_eq!(
+            glm.translate,
+            Some(Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiChatCompletions
+            ))
+        );
+
+        let deepseek = r
+            .resolve("deepseek-v4-pro", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(deepseek.wire, Wire::AnthropicMessages);
+        assert_eq!(deepseek.translate, None);
+    }
+
+    // ---- Namespaced: a snapshot that carries `aliases:` --------------------
+
+    fn namespaced(yaml: &str) -> Registry {
+        let config = Config::from_yaml(yaml, "test").expect("parses");
+        let aliases = config.aliases.clone();
+        let providers = config
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .expect("resolves");
+        Registry::build_with(providers, aliases.as_deref()).expect("builds")
+    }
+
+    /// Example 2 of the design doc: one model, two hosts, neither renamed.
+    const SUBSCRIPTION_AND_BEDROCK: &str = r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models:
+      - claude-opus-5
+      - id: claude-haiku-4-5
+        max_input_tokens: 200000
+  - id: bedrock
+    wire: anthropic_messages
+    transport: bedrock
+    region: us-east-1
+    credential: {kind: bedrock_bearer, token: {nonce: "00", ciphertext: "00"}}
+    models:
+      - id: claude-opus-5
+        upstream_id: us.anthropic.claude-opus-5
+        context_1m: true
+aliases:
+  - id: claude-opus-5
+    context_1m: true
+    options: [{model: anthropic/claude-opus-5}, {model: bedrock/claude-opus-5}]
+  - id: claude-haiku-4-5
+    options: [{model: anthropic/claude-haiku-4-5}]
+"#;
+
+    #[test]
+    fn a_namespaced_id_resolves_exactly_and_sends_the_bare_name_upstream() {
+        let r = namespaced(SUBSCRIPTION_AND_BEDROCK);
+        let direct = r
+            .resolve("anthropic/claude-opus-5", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(direct.provider_id, "anthropic");
+        assert_eq!(
+            direct.upstream_model, "claude-opus-5",
+            "the `<provider>/` prefix is ours and must never reach the upstream"
+        );
+        assert_eq!(direct.gateway_model, "anthropic/claude-opus-5");
+
+        let bedrock = r
+            .resolve("bedrock/claude-opus-5[1m]", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(bedrock.provider_id, "bedrock");
+        assert_eq!(bedrock.upstream_model, "us.anthropic.claude-opus-5");
+    }
+
+    #[test]
+    fn a_bare_name_reaches_a_model_only_through_its_alias() {
+        let r = namespaced(SUBSCRIPTION_AND_BEDROCK);
+        let got = r.resolve("claude-opus-5", Wire::AnthropicMessages).unwrap();
+        assert_eq!(got.gateway_model, "anthropic/claude-opus-5", "the owner");
+        assert_eq!(
+            r.alias_options("claude-opus-5[1m]").unwrap(),
+            ["anthropic/claude-opus-5", "bedrock/claude-opus-5"]
+        );
+        // An alias answers capability questions for the option it resolves to.
+        assert_eq!(
+            r.capabilities("claude-haiku-4-5").max_input_tokens,
+            Some(200_000)
+        );
+    }
+
+    /// A bare id a provider lists is not routable on its own in a namespaced
+    /// snapshot: the alias table, not the provider list, decides which
+    /// account a bare name bills.
+    #[test]
+    fn a_bare_name_with_no_alias_is_unknown() {
+        let r = namespaced(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models: [claude-opus-5]
+aliases: []
+"#,
+        );
+        let error = r
+            .resolve("claude-opus-5", Wire::AnthropicMessages)
+            .unwrap_err();
+        assert!(
+            matches!(error, ResolveError::UnknownModel { .. }),
+            "{error:?}"
+        );
+        assert!(r
+            .resolve("anthropic/claude-opus-5", Wire::AnthropicMessages)
+            .is_ok());
+    }
+
+    #[test]
+    fn namespaced_ids_and_aliases_are_both_advertised() {
+        let r = namespaced(SUBSCRIPTION_AND_BEDROCK);
+        assert_eq!(
+            r.advertised_models(),
+            [
+                "anthropic/claude-haiku-4-5",
+                "anthropic/claude-opus-5",
+                "bedrock/claude-opus-5[1m]",
+                "claude-haiku-4-5",
+                "claude-opus-5[1m]",
+            ]
+        );
+    }
+
+    fn namespaced_error(yaml: &str) -> ResolveError {
+        let config = Config::from_yaml(yaml, "test").expect("parses");
+        let aliases = config.aliases.clone();
+        let providers = config
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .expect("resolves");
+        match Registry::build_with(providers, aliases.as_deref()) {
+            Ok(_) => panic!("expected the registry to refuse this"),
+            Err(error) => error,
+        }
+    }
+
+    const ONE_PROVIDER: &str = r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models: [claude-opus-5]
+"#;
+
+    #[test]
+    fn a_namespaced_snapshot_has_no_globs() {
+        let error = namespaced_error(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models: ["claude-*"]
+aliases: []
+"#,
+        );
+        assert!(
+            matches!(error, ResolveError::GlobNotAllowed { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_alias_must_name_namespaced_ids_that_resolve() {
+        let bare_option = namespaced_error(&format!(
+            "{ONE_PROVIDER}aliases:\n  - id: opus\n    options: [{{model: claude-opus-5}}]\n"
+        ));
+        assert!(
+            matches!(bare_option, ResolveError::UnknownAliasOption { .. }),
+            "an alias option is never another alias or a bare id: {bare_option:?}"
+        );
+
+        let slashed = namespaced_error(&format!(
+            "{ONE_PROVIDER}aliases:\n  - id: a/b\n    options: [{{model: anthropic/claude-opus-5}}]\n"
+        ));
+        assert!(
+            matches!(slashed, ResolveError::NamespacedAlias { .. }),
+            "{slashed:?}"
+        );
+
+        let empty = namespaced_error(&format!(
+            "{ONE_PROVIDER}aliases:\n  - id: opus\n    options: []\n"
+        ));
+        assert!(
+            matches!(empty, ResolveError::EmptyAlias { .. }),
+            "{empty:?}"
+        );
+
+        let twice = namespaced_error(&format!(
+            "{ONE_PROVIDER}aliases:\n  - id: opus\n    options: [{{model: anthropic/claude-opus-5}}]\n  - id: opus\n    options: [{{model: anthropic/claude-opus-5}}]\n"
+        ));
+        assert!(
+            matches!(twice, ResolveError::DuplicateAlias { .. }),
+            "{twice:?}"
+        );
+    }
+
+    /// The publish-time price check reads this, so it must be the request
+    /// path's own lookup: a Bedrock model with no explicit reference unwraps
+    /// its inference profile, and one with a reference uses it verbatim.
+    #[test]
+    fn the_price_key_follows_the_explicit_reference_else_the_transport() {
+        let r = namespaced(
+            r#"
+providers:
+  - id: bedrock
+    wire: anthropic_messages
+    transport: bedrock
+    region: us-east-1
+    price_list: anthropic
+    credential: {kind: bedrock_bearer, token: {nonce: "00", ciphertext: "00"}}
+    models:
+      - id: claude-opus-5
+        upstream_id: us.anthropic.claude-opus-5
+        price: {key: claude-opus-5}
+      - id: claude-haiku-4-5
+        upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
+aliases: []
+"#,
+        );
+        let opus = r
+            .resolve("bedrock/claude-opus-5", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(
+            opus.price_key(),
+            ("anthropic", "claude-opus-5"),
+            "an explicit key is a vendor name, so its list is the provider's, not `bedrock`"
+        );
+        let (list, key) = opus.price_key();
+        assert!(crate::pricing::price_for(list, key).is_some());
+        let haiku = r
+            .resolve("bedrock/claude-haiku-4-5", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(
+            haiku.price_key(),
+            ("bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0")
+        );
+        let (list, key) = haiku.price_key();
+        assert!(crate::pricing::price_for(list, key).is_some());
     }
 
     /// The routed id is advertised and is not a model. A client reads this list

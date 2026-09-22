@@ -228,9 +228,10 @@ impl<B: BlobStore> Worker<B> {
         // Priced through the same table as served traffic, keyed on the
         // provider's list and the upstream id, so the classifier's own spend is
         // measured the way everything else is.
+        let (price_list, price_model) = self.resolved.price_key();
         let cost = cost_of(
-            classify::price_key(&self.resolved),
-            &self.resolved.upstream_model,
+            price_list,
+            price_model,
             Tokens {
                 input: usage.input_tokens,
                 output: usage.output_tokens,

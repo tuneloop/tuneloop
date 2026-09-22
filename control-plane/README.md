@@ -128,8 +128,9 @@ whatever that field said.
 
 The Providers and Routing screens both carry a paste box that takes the same YAML the gateway reads
 and `router publish --config` accepts — `providers:`, `routing:`, `classifier:`, or any subset.
-`crates/core/data/example-config.yaml` is a complete one to copy, and is the configuration this
-repository shipped until R5 deleted it.
+`crates/core/data/legacy-config.yaml` is a complete one to copy, and is the configuration this
+repository shipped until R5 deleted it. It is untyped; the typed form (`example-config.yaml`,
+`docs/provider-types-and-catalog.md`) is not yet something the import understands.
 
 ```
 paste -> gateway parses -> strict schema -> rows -> compile -> validator

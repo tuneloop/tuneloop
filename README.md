@@ -86,8 +86,10 @@ For frontend work, `pnpm dev` runs the API under `tsx watch` and
 
 In the UI: add a provider and its credential, add models, set the routing
 ladder, then **Publish**. Or paste the whole thing — the Providers and Routing
-screens both take the same YAML the gateway reads, and
-`crates/core/data/example-config.yaml` is a complete one to copy. A pasted
+screens both take the untyped YAML the gateway reads, and
+`crates/core/data/legacy-config.yaml` is a complete one to copy. (The typed form in
+`example-config.yaml`, where each provider names a `type:` from the catalog, is what
+`router publish --config` reads; the paste box learns it in a follow-up.) A pasted
 document cannot carry a credential (set those on the provider card afterwards),
 and a `providers:` or `routing:` block replaces that section entirely. The gateway must be reachable to *edit* as well as to
 publish — the vocabulary the forms offer and the ~15 invariants are both its,

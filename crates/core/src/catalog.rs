@@ -1,0 +1,343 @@
+//! The provider-type catalog: `docs/provider-types-and-catalog.md` §1.
+//!
+//! A provider used to be ten-odd fields spelled out by hand -- `wire`,
+//! `transport`, `base_url`, `billing`, `price_list`, and a model list with
+//! capability flags copied onto every entry. A [`ProviderType`] fixes all of
+//! them, and `data/providers.json` holds what each type serves. What is left
+//! for a person is a credential, a region for Bedrock, an instance name, and
+//! which of the type's models to enable.
+//!
+//! **Model ids here are canonical, shared across types.** Bedrock's Opus is
+//! `claude-opus-5` with the host's own name in `upstream_id`, not
+//! `bedrock-claude-opus-5`. That is what lets the compiler see that two
+//! providers serve the same model, and it is why capabilities are declared once
+//! per model rather than once per provider: two entries for one model cannot
+//! disagree about what it refuses if there is only one declaration.
+//!
+//! This module only *describes* the types. Turning an authored provider into a
+//! [`crate::config::Provider`] is [`crate::compile`]'s job, because generating
+//! aliases needs to see every provider at once.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use serde::Deserialize;
+
+use crate::capability::Capabilities;
+use crate::config::{Billing, PriceRef, Transport, Wire};
+
+const CATALOG_JSON: &str = include_str!("../data/providers.json");
+
+/// A curated provider type. Every provider in an authored configuration names
+/// one; a host this does not list is a new variant and a catalog entry, never
+/// a hand-configured provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
+pub enum ProviderType {
+    #[serde(rename = "anthropic-subscription")]
+    AnthropicSubscription,
+    #[serde(rename = "anthropic-platform")]
+    AnthropicPlatform,
+    #[serde(rename = "openai-subscription")]
+    OpenaiSubscription,
+    #[serde(rename = "openai-platform")]
+    OpenaiPlatform,
+    #[serde(rename = "opencode-go")]
+    OpenCodeGo,
+    #[serde(rename = "bedrock")]
+    Bedrock,
+}
+
+impl ProviderType {
+    /// Every type, for the control plane's type picker.
+    pub const ALL: [ProviderType; 6] = [
+        ProviderType::AnthropicSubscription,
+        ProviderType::AnthropicPlatform,
+        ProviderType::OpenaiSubscription,
+        ProviderType::OpenaiPlatform,
+        ProviderType::OpenCodeGo,
+        ProviderType::Bedrock,
+    ];
+
+    /// The spelling in a document, and this type's key in `providers.json`.
+    /// One method for both, and a test walks [`ProviderType::ALL`] through
+    /// serde to hold the two together.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderType::AnthropicSubscription => "anthropic-subscription",
+            ProviderType::AnthropicPlatform => "anthropic-platform",
+            ProviderType::OpenaiSubscription => "openai-subscription",
+            ProviderType::OpenaiPlatform => "openai-platform",
+            ProviderType::OpenCodeGo => "opencode-go",
+            ProviderType::Bedrock => "bedrock",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<ProviderType> {
+        Self::ALL.into_iter().find(|t| t.as_str() == name)
+    }
+
+    /// What this type fixes. Every variant has an entry; a test holds that.
+    pub fn spec(self) -> &'static TypeSpec {
+        catalog()
+            .types
+            .get(self.as_str())
+            .unwrap_or_else(|| panic!("providers.json has no entry for `{self}`"))
+    }
+}
+
+impl std::fmt::Display for ProviderType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    #[serde(rename = "_comment", default)]
+    _comment: String,
+    /// Declarations shared by every type serving a model, keyed by its
+    /// canonical id.
+    models: BTreeMap<String, SharedModel>,
+    types: BTreeMap<String, TypeSpec>,
+}
+
+/// What a model is, independent of who hosts it.
+#[derive(Debug, Default, Deserialize)]
+struct SharedModel {
+    #[serde(default)]
+    context_1m: Option<bool>,
+    #[serde(flatten)]
+    capabilities: Capabilities,
+}
+
+/// Everything one provider type fixes for every instance of it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeSpec {
+    /// The default for a model that names no wire of its own.
+    pub wire: Wire,
+    #[serde(default)]
+    pub transport: Transport,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub strip_path_prefix: Option<String>,
+    #[serde(default)]
+    pub allow_client_credential: bool,
+    pub billing: Billing,
+    pub price_list: String,
+    /// Whether an instance may publish with no credential and serve its
+    /// models as unavailable, rather than refuse.
+    #[serde(default)]
+    pub optional: bool,
+    models: Vec<TypeModel>,
+}
+
+/// One model as a type serves it: the host's name for it, and anything about it
+/// that differs on this host.
+#[derive(Debug, Deserialize)]
+struct TypeModel {
+    id: String,
+    #[serde(default)]
+    upstream_id: Option<String>,
+    #[serde(default)]
+    wire: Option<Wire>,
+    #[serde(default)]
+    context_1m: Option<bool>,
+    #[serde(default)]
+    price: Option<PriceRef>,
+    /// Overrides onto the shared declaration, field by field.
+    #[serde(flatten)]
+    capabilities: Capabilities,
+}
+
+/// A catalog model with the shared declaration and the type's overrides
+/// merged, and every default filled in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogModel {
+    pub id: String,
+    pub upstream_id: String,
+    /// `Some` only when it differs from the type's default wire.
+    pub wire: Option<Wire>,
+    pub context_1m: bool,
+    pub capabilities: Capabilities,
+    /// As declared, if declared; `None` is {list: the type's, key: upstream id}.
+    pub price: Option<PriceRef>,
+}
+
+impl TypeSpec {
+    /// The ids this type serves, in catalog order.
+    pub fn model_ids(&self) -> impl Iterator<Item = &str> {
+        self.models.iter().map(|m| m.id.as_str())
+    }
+
+    /// One of this type's models, merged, or `None` if it serves no such id.
+    pub fn model(&self, id: &str) -> Option<CatalogModel> {
+        let own = self.models.iter().find(|m| m.id == id)?;
+        let shared = catalog().models.get(id);
+        let base = shared.map(|s| s.capabilities.clone()).unwrap_or_default();
+        Some(CatalogModel {
+            id: own.id.clone(),
+            upstream_id: own.upstream_id.clone().unwrap_or_else(|| own.id.clone()),
+            wire: own.wire.filter(|wire| *wire != self.wire),
+            context_1m: own
+                .context_1m
+                .or_else(|| shared.and_then(|s| s.context_1m))
+                .unwrap_or(false),
+            capabilities: base.overlaid(&own.capabilities),
+            price: own.price.clone(),
+        })
+    }
+}
+
+fn catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        // A malformed catalog is a build defect, not a runtime condition: the
+        // file is compiled in, and a test parses it.
+        serde_json::from_str(CATALOG_JSON).expect("data/providers.json parses")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn every_type_round_trips_through_serde_and_has_a_catalog_entry() {
+        for ty in ProviderType::ALL {
+            let parsed: ProviderType =
+                serde_json::from_value(Value::String(ty.as_str().into())).unwrap();
+            assert_eq!(parsed, ty);
+            assert_eq!(ProviderType::parse(ty.as_str()), Some(ty));
+            assert!(ty.spec().model_ids().count() > 0, "{ty} serves nothing");
+        }
+        assert_eq!(
+            catalog().types.len(),
+            ProviderType::ALL.len(),
+            "an entry in providers.json that no variant names is unreachable"
+        );
+    }
+
+    /// §5: two providers serving one model get one declaration. Haiku's
+    /// restrictions are written once, under `models`, and every type that
+    /// serves it inherits them.
+    #[test]
+    fn a_shared_declaration_reaches_every_type_serving_the_model() {
+        for ty in [ProviderType::AnthropicSubscription, ProviderType::Bedrock] {
+            let haiku = ty.spec().model("claude-haiku-4-5").unwrap();
+            assert_eq!(haiku.capabilities.max_input_tokens, Some(200_000), "{ty}");
+            assert_eq!(haiku.capabilities.supports_effort, Some(false), "{ty}");
+        }
+    }
+
+    /// The per-type override is field by field: Bedrock's refusal of native
+    /// structured output on Opus adds a restriction without erasing the shared
+    /// `context_1m`.
+    #[test]
+    fn a_type_override_replaces_only_the_fields_it_states() {
+        let direct = ProviderType::AnthropicPlatform
+            .spec()
+            .model("claude-opus-5")
+            .unwrap();
+        let bedrock = ProviderType::Bedrock.spec().model("claude-opus-5").unwrap();
+        assert_eq!(direct.capabilities.supports_native_structured_output, None);
+        assert_eq!(
+            bedrock.capabilities.supports_native_structured_output,
+            Some(false)
+        );
+        assert!(direct.context_1m && bedrock.context_1m);
+        assert_eq!(bedrock.upstream_id, "us.anthropic.claude-opus-5");
+        assert_eq!(direct.upstream_id, "claude-opus-5", "defaults to the id");
+    }
+
+    #[test]
+    fn a_models_wire_is_recorded_only_where_it_differs_from_the_types() {
+        let go = ProviderType::OpenCodeGo.spec();
+        assert_eq!(go.model("deepseek-v4-pro").unwrap().wire, None);
+        assert_eq!(
+            go.model("glm-5.3").unwrap().wire,
+            Some(Wire::OpenaiChatCompletions)
+        );
+        assert_eq!(
+            go.model("gpt-5.6-luna").unwrap().wire,
+            Some(Wire::OpenaiResponses)
+        );
+    }
+
+    /// `Capabilities` is flattened into each entry, and a flatten cannot deny
+    /// unknown fields -- so a misspelled capability here would parse, declare
+    /// nothing, and fail open. This walks the raw file instead. The known keys
+    /// are checked against the struct too, by showing each one changes what
+    /// deserializes, so the list cannot go stale in the permissive direction.
+    #[test]
+    fn every_key_in_the_catalog_is_one_something_reads() {
+        const CAPABILITY_KEYS: [(&str, &str); 6] = [
+            ("supports_adaptive_thinking", "false"),
+            ("supports_effort", "false"),
+            ("supports_native_structured_output", "false"),
+            ("supports_mid_conversation_system", "false"),
+            ("reasoning_effort_levels", "[\"low\"]"),
+            ("max_input_tokens", "1"),
+        ];
+        for (key, value) in CAPABILITY_KEYS {
+            let parsed: Capabilities =
+                serde_json::from_str(&format!("{{\"{key}\": {value}}}")).unwrap();
+            assert_ne!(
+                parsed,
+                Capabilities::default(),
+                "`{key}` is not a capability"
+            );
+        }
+        let capability = |k: &str| CAPABILITY_KEYS.iter().any(|(c, _)| *c == k);
+
+        let raw: Value = serde_json::from_str(CATALOG_JSON).unwrap();
+        for (id, model) in raw["models"].as_object().unwrap() {
+            for key in model.as_object().unwrap().keys() {
+                assert!(
+                    key == "context_1m" || capability(key),
+                    "models.{id}.{key} is read by nothing"
+                );
+            }
+        }
+        for (ty, spec) in raw["types"].as_object().unwrap() {
+            for model in spec["models"].as_array().unwrap() {
+                for key in model.as_object().unwrap().keys() {
+                    assert!(
+                        ["id", "upstream_id", "wire", "context_1m", "price"]
+                            .contains(&key.as_str())
+                            || capability(key),
+                        "types.{ty}: {key} on {} is read by nothing",
+                        model["id"]
+                    );
+                }
+            }
+        }
+    }
+
+    /// A shared declaration for a model no type serves is dead weight that
+    /// reads like a fact.
+    #[test]
+    fn every_shared_declaration_is_for_a_model_some_type_serves() {
+        for id in catalog().models.keys() {
+            assert!(
+                ProviderType::ALL
+                    .iter()
+                    .any(|ty| ty.spec().model(id).is_some()),
+                "models.{id} is declared and served by no type"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_lists_each_model_once() {
+        for ty in ProviderType::ALL {
+            let mut seen = std::collections::HashSet::new();
+            for id in ty.spec().model_ids() {
+                assert!(seen.insert(id), "{ty} lists {id} twice");
+            }
+        }
+    }
+}

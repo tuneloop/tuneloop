@@ -147,7 +147,7 @@ pub struct Translated {
 /// (`bedrock/common_utils.py:82-88`), the opposite pair. We align to their
 /// *budget thresholds* deliberately (see `from_thinking_budget`) and not to that
 /// table — so adopting a ceiling value from it verbatim would invert two rungs.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     None,

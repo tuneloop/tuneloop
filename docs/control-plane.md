@@ -793,7 +793,7 @@ and a paste box on both configuration screens.
   which is what the constraint is for.
 
 Verified against the real thing rather than only through `app.inject()`: the 533-line
-`router.config.yaml` from before R5 — kept as `crates/core/data/example-config.yaml` — pasted into a
+`router.config.yaml` from before R5 — kept as `crates/core/data/legacy-config.yaml` — pasted into a
 running control plane over a real gateway. Seven providers, 53 models, three tiers, six options and
 four rules, in document order, with the six `*_env` lines stripped and reported by provider name.
 The verdict came back `WrongCredentialKind` for `bedrock`, a credential was set on the provider

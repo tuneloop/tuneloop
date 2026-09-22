@@ -91,6 +91,18 @@ pub enum ConfigError {
     },
     #[error(transparent)]
     Routing(#[from] Box<crate::routing::RoutingError>),
+    /// A routable model the price table does not cover. Refused at publish
+    /// because the alternative is a request that reads as free.
+    #[error(
+        "model `{model}` (provider `{provider}`) has no price: `{list}` lists nothing under \
+         `{key}`. Add it to data/models.json, or give the model a `price:` reference"
+    )]
+    MissingPrice {
+        provider: String,
+        model: String,
+        list: String,
+        key: String,
+    },
 }
 
 /// A message-API wire format.
@@ -272,6 +284,20 @@ pub enum ModelSpec {
         /// model that actually has a native 1M context window upstream.
         #[serde(default)]
         context_1m: bool,
+        /// The format this model is served over, when it is not the provider's.
+        ///
+        /// Some hosts serve different models over different wires from one base
+        /// URL and one key -- OpenCode Go 500s a model asked for in any format
+        /// but its own -- so the wire is the model's, and the provider's `wire`
+        /// is only the default for a model that names none. Every snapshot
+        /// written before this field existed names none, and so means what it
+        /// always did.
+        #[serde(default)]
+        wire: Option<Wire>,
+        /// Where this model's rates are, when not at the provider's price list
+        /// under its upstream id. See [`PriceRef`].
+        #[serde(default)]
+        price: Option<PriceRef>,
         /// What this model declines to serve. See [`crate::capability`] for the
         /// polarity: absent is permissive, and only an explicit `false`
         /// restricts, so a model entry without these behaves as it always did.
@@ -308,6 +334,23 @@ impl ModelSpec {
         }
     }
 
+    /// The wire this model names for itself, if any. `None` is the provider's.
+    pub fn wire(&self) -> Option<Wire> {
+        match self {
+            ModelSpec::Bare(_) => None,
+            ModelSpec::Mapped { wire, .. } => *wire,
+        }
+    }
+
+    /// The explicit price reference, if any. `None` is the provider's list
+    /// under the upstream id.
+    pub fn price(&self) -> Option<&PriceRef> {
+        match self {
+            ModelSpec::Bare(_) => None,
+            ModelSpec::Mapped { price, .. } => price.as_ref(),
+        }
+    }
+
     /// What this model declines to serve.
     ///
     /// A bare entry — a plain name, and every glob — has nowhere to write a
@@ -321,6 +364,23 @@ impl ModelSpec {
             ModelSpec::Mapped { capabilities, .. } => capabilities.clone(),
         }
     }
+}
+
+/// Where a model's rates live in `data/models.json`: a price list and a key in
+/// it.
+///
+/// Either half may be omitted. `list` defaults to the provider's price list and
+/// `key` to the model's upstream id -- which is right for nearly every model,
+/// and wrong exactly where a host's own name for a model is not the vendor's:
+/// Bedrock's `us.anthropic.claude-opus-5` is priced as Anthropic's
+/// `claude-opus-5`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriceRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -463,6 +523,39 @@ pub struct Config {
     /// 404 a developer whose session is already running.
     #[serde(default)]
     pub routing: Option<crate::routing::Routing>,
+    /// Bare names, each an ordered list of the `provider/model` ids that may
+    /// serve it. See `docs/provider-types-and-catalog.md` §4.
+    ///
+    /// **Its presence is what makes a snapshot namespaced**, even as an empty
+    /// list: the compiler always writes one, and a snapshot without one was
+    /// published before model ids had a provider prefix and keeps meaning what
+    /// it meant -- see [`crate::registry`].
+    #[serde(default)]
+    pub aliases: Option<Vec<Alias>>,
+}
+
+/// A bare model name and the namespaced ids that serve it, tried in order.
+///
+/// Shaped like `tiers[].options[]` on purpose: the walk is the same one --
+/// skip what is down, and on a 429/529/503 or an unreachable upstream, hop to
+/// the next -- and a person who has read one has read the other.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Alias {
+    /// A bare name. Never contains a `/`, so it can never shadow a
+    /// namespaced id.
+    pub id: String,
+    /// Advertise this alias with a `[1m]` suffix. See `ModelSpec::context_1m`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_1m: bool,
+    pub options: Vec<AliasOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasOption {
+    /// A namespaced id: `<provider>/<model>`.
+    pub model: String,
 }
 
 /// Which model answers classification calls.
@@ -797,6 +890,45 @@ impl Config {
     /// remember to. One function, both sections, called from both binaries:
     /// the failure this prevents is a model that resolves nowhere being
     /// discovered by the first request that needs it.
+    /// The registry this document describes, with its routed id advertised:
+    /// namespaced when it carries `aliases:`, legacy otherwise. The one way the
+    /// gateway, the validator and the publishing CLI build one, so the three
+    /// cannot read the same snapshot two ways.
+    pub fn registry(
+        &self,
+        providers: Vec<ResolvedProvider>,
+    ) -> Result<Registry, crate::registry::ResolveError> {
+        Ok(Registry::build_with(providers, self.aliases.as_deref())?
+            .advertising(self.routing.as_ref().map(|r| r.model_id.clone())))
+    }
+
+    /// Every model a namespaced snapshot serves resolves to a price, through
+    /// the same lookup the request path prices with.
+    ///
+    /// A publish-time check and not a load-time one. Every name such a
+    /// snapshot routes is enumerated, so every one of them can be held to
+    /// this; a legacy snapshot routes globs, which cannot, and is exempt. It is
+    /// not repeated at load because the price table ships in the binary: a
+    /// gateway release that dropped a rate would otherwise take organizations
+    /// out of service for a bookkeeping gap rather than record `unknown_model`.
+    pub fn check_prices(&self, registry: &Registry) -> Result<(), ConfigError> {
+        if self.aliases.is_none() {
+            return Ok(());
+        }
+        for model in registry.exact_models() {
+            let (list, key) = model.price_key();
+            if crate::pricing::price_for(list, key).is_none() {
+                return Err(ConfigError::MissingPrice {
+                    provider: model.provider_id.clone(),
+                    model: model.gateway_model.clone(),
+                    list: list.to_string(),
+                    key: key.to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn check_models(&self, registry: &Registry) -> Result<(), ConfigError> {
         if let Some(classifier) = &self.classifier {
             registry

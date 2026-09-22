@@ -1000,24 +1000,6 @@ impl Endpoint {
     }
 }
 
-/// Which price list a classifier call bills against.
-///
-/// A Bedrock provider prices under the literal `bedrock` key rather than under
-/// its `price_list`, because `price_for` uses that key to recognise an
-/// inference-profile id and unwrap it to the vendor and model it is really
-/// charging for. Handing it the wire's list instead looks up
-/// `us.anthropic.claude-haiku-4-5-20251001-v1:0` in the `anthropic` table, which
-/// holds `claude-haiku-4-5` — no exact hit, no date-stripped hit and no prefix
-/// hit, so it silently returns no price at all. The same rule
-/// `InFlight::price_key` applies on the request path, stated once for both
-/// classifier callers.
-pub fn price_key(resolved: &Resolved) -> &str {
-    match resolved.transport {
-        Transport::Bedrock => "bedrock",
-        _ => &resolved.price_list,
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClassifyError {
     /// The response carried no `tool_use` block for our tool.

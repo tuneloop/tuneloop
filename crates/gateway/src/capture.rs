@@ -81,6 +81,11 @@ pub struct InFlight {
     /// answers and the two are different item types going back.
     pub custom_tools: Vec<String>,
     pub upstream_wire: String,
+    /// The price list and key this turn is priced at, from
+    /// `Resolved::price_key` at dispatch -- the same lookup publish checked
+    /// every model against. `None` only on rows built before a resolution
+    /// existed, which fall back to [`InFlight::price_key`]'s older rule.
+    pub price: Option<(String, String)>,
     /// The provider charges a flat subscription, so a priced turn is plan
     /// consumption rather than money owed. See `config::Billing`.
     pub subscription: bool,
@@ -98,6 +103,11 @@ pub struct InFlight {
     /// counterpart, and the one a pin stores. Not `model_upstream`, which is
     /// the provider's own name for it.
     pub route_model: Option<String>,
+    /// The gateway id the registry resolved this request to, set at dispatch:
+    /// the namespaced `provider/model` a bare alias reached, or the name
+    /// asked for with any `[1m]` removed. Not a column; it is what a health
+    /// mark and the served-by header need to name when nothing was routed.
+    pub served_model: Option<String>,
     /// Why this model and not another. One value in R2 (`default_tier`) and a
     /// table of them in §8, several of which are failures: a routing decision
     /// that fell back because Redis was unreachable and one that fell back
@@ -224,6 +234,7 @@ impl InFlight {
     pub fn gateway_model(&self) -> String {
         self.route_model
             .clone()
+            .or_else(|| self.served_model.clone())
             .or_else(|| self.model_requested.clone())
             .unwrap_or_else(|| self.model_upstream.clone())
     }
@@ -248,15 +259,22 @@ impl InFlight {
         }
     }
 
-    /// Which price list this turn bills against.
+    /// The price list and the key in it this turn bills against.
     ///
-    /// `bedrock` is its own key because the price table unwraps an inference
-    /// profile id back to the vendor model before looking it up.
-    pub fn price_key(&self) -> String {
-        if self.transport == "bedrock" {
-            return "bedrock".to_string();
+    /// What the resolution carried, when there was one. The fallback is the
+    /// rule `Resolved::price_key` applies to a model with no explicit
+    /// reference: `bedrock` is its own list because the price table unwraps an
+    /// inference profile id back to the vendor model before looking it up.
+    pub fn price_key(&self) -> (String, String) {
+        if let Some(price) = &self.price {
+            return price.clone();
         }
-        self.upstream_wire.clone()
+        let list = if self.transport == "bedrock" {
+            "bedrock".to_string()
+        } else {
+            self.upstream_wire.clone()
+        };
+        (list, self.model_upstream.clone())
     }
 
     /// The shape to read the response back in.
@@ -294,12 +312,14 @@ impl InFlight {
             provider_id: String::new(),
             custom_tools: Vec::new(),
             upstream_wire: String::new(),
+            price: None,
             subscription: false,
             transport: String::new(),
             model_requested: None,
             model_upstream: String::new(),
             route_tier: None,
             route_model: None,
+            served_model: None,
             route_reason: None,
             predicted_model: None,
             target_prefix_tokens: None,
@@ -707,9 +727,10 @@ fn cost_and_limits(
     tuneloop_core::pricing::Cost,
     Option<tuneloop_core::record::AnthropicLimits>,
 ) {
+    let (price_list, price_model) = in_flight.price_key();
     let cost = cost_of(
-        &in_flight.price_key(),
-        &in_flight.model_upstream,
+        &price_list,
+        &price_model,
         Tokens {
             input: usage.input_tokens,
             output: usage.output_tokens,
@@ -1672,6 +1693,20 @@ mod tests {
         assert_eq!(record.shape.message_count, 1);
         assert_eq!(record.ttft_ms, Some(600));
         assert!(!record.client_aborted);
+    }
+
+    /// A model whose upstream id prices nowhere under its own name -- an
+    /// opaque host id -- is priced through the reference its resolution
+    /// carried, not re-derived from the transport and the upstream id.
+    #[test]
+    fn a_turn_is_priced_at_the_reference_its_resolution_carried() {
+        let json = br#"{"id":"msg_2","stop_reason":"end_turn","usage":{"input_tokens":13,"output_tokens":5}}"#;
+        let mut c = captured(false, json);
+        c.in_flight.upstream_wire = "anthropic".into();
+        c.in_flight.model_upstream = "arn:aws:bedrock:profile/opaque".into();
+        c.in_flight.price = Some(("anthropic".into(), "claude-haiku-4-5".into()));
+        let record = build_record(&c);
+        assert!(record.cost.usd.is_some(), "{:?}", record.cost);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Provider Types and Model Catalog
 
-**Status**: Proposed  
+**Status**: Implemented in the Rust core and gateway; control plane pending (see [Implementation notes](#implementation-notes))  
 **Date**: 2026-09-22 (revised after review on PR #34)
 
 Simplify how providers and models are configured in the gateway by introducing a curated catalog of provider types and their models. A user selecting a provider type gets a pre-configured set of transport, billing, price list, and other vendor-specific settings, plus a curated list of models with correct wires, capabilities and upstream ids. Only the credential and (for Bedrock) region remain user-configured.
@@ -205,7 +205,7 @@ The `Provider.price_list` field is removed from authored config (it becomes per-
 
 ### Catalog File
 
-`crates/core/data/providers.json` (one file for all provider types):
+`crates/core/data/providers.json` (one file for all provider types). As built, it has two sections: `models` holds the shared per-model declarations of §5, keyed by canonical id, and `types` holds one entry per type, each listing its models with any per-type override. The sketch below shows a type's entry.
 
 ```json
 {
@@ -431,7 +431,7 @@ The publish view shows the generated alias table (§4) alongside the validation 
 
 Every provider must name a `type:` from the enum; a provider without one, or with an unknown one, is refused at publish. There is no `custom` type. Every provider we run today (`crates/core/data/example-config.yaml`: anthropic, bedrock, openai, openai-platform, and the three OpenCode Go wire splits) maps onto a type, and the three OpenCode providers collapse into one.
 
-`example-config.yaml` and the gateway ConfigMap are rewritten in the typed form as part of this change.
+`example-config.yaml` is rewritten in the typed form as part of this change; the untyped original is kept as `legacy-config.yaml`, the import tool's fixture. (No gateway ConfigMap carries providers any more: `deploy/k8s/gateway.yaml` dropped `router-config` in R5, and a live organization's configuration is its published snapshot.)
 
 A host we don't support is a new enum variant and catalog entry, not a hand-configured provider.
 
@@ -463,3 +463,29 @@ After this change, `org_config_versions` gains a new row when published. Old sna
 - **Cache invalidation**: Renaming a provider key (which is part of `CacheScope`) rebuilds prefix caches on first request. Renaming a model id or adding fallback options does not. Document this in the migration guide.
 - **Client-sent ids change**: anyone who configured a client with today's renamed ids (`bedrock-claude-opus-5`, `openai-platform-gpt-5.5`, `opencode-go-glm-5.3`) moves to the namespaced form (`bedrock/claude-opus-5`, …). Claude Code's `/model` picker keeps discovered ids containing `claude` or `anthropic` (≥ 2.1.223), so the namespaced Claude ids still show there.
 - **Validation at publish**: Every detail — missing prices, alias options naming non-existent models, tiers naming aliases, untyped providers — must be caught and reported at publish time, before the compiled config reaches the gateway. This is what the existing validator endpoint does; the schema for the report grows new fields, including the generated alias table.
+
+## Implementation notes
+
+What was built, and where it departs from or adds to the sections above.
+
+**Scope.** This change covers the Rust core (`catalog.rs`, `compile.rs`, `registry.rs`, `config.rs`, `validate.rs`), the gateway (the alias walk, per-model wire and price keys) and `router publish`. The control plane (store migration, `compile.ts`, the type-picker form, the publish view's alias table, the import tool's type detection) is a follow-up.
+
+**Expansion happens at publish.** `compile::compile` expands typed providers and derives `aliases:`. The validator runs it first and returns the compiled document in its report (`compiled`, `aliases`, `warnings`); that document is what is stored and what the gateway loads. The gateway never reads the catalog, so a catalog edit reaches an organization only when it republishes.
+
+**Transition: untyped documents still pass.** A document in which no provider names a `type:` compiles to itself, unchanged. That is what keeps today's control plane (which can only write untyped providers) publishing, and it makes compiling idempotent. A document that *mixes* typed and untyped providers is refused. The "untyped is refused at publish" rule switches on with the control-plane follow-up.
+
+**A snapshot's `aliases:` key selects its semantics.** A snapshot with `aliases:` (even `[]`) loads namespaced: `provider/model` ids, bare names only through aliases, no globs. One without it is a legacy snapshot and keeps its old meaning (bare ids, first writer wins, globs), so no live organization's routing changes before it republishes.
+
+**Catalog shape.** The file has a shared `models` section plus `types`, as described under [Catalog File](#catalog-file). Per-type overrides are field by field, so Bedrock's `supports_native_structured_output: false` does not erase a shared `max_input_tokens`. A test holds every key in the file to one something reads, because a flattened capability map cannot deny unknown fields.
+
+**Authored typed provider.** It takes `id` (defaults to the type's name), `type`, `credential`, `region` (Bedrock only, where it is required) and `models`. Any field the type fixes is refused by name. A typed provider published without a credential is compiled with `optional: true`, so its models answer 403 naming the fix rather than going upstream unauthenticated. Types that forward the caller's own credential (`anthropic-subscription`, `openai-subscription`) are the exception, because there no key is the ordinary setup.
+
+**`routing.bare_alias_fallback`** is consumed by the compiler and removed from `routing:`. A `routing:` section that held nothing else is dropped.
+
+**The alias walk is the tier walk.** `routing::pick_among` serves both. At decision time the gateway skips options the health memo has down (per credential scope), then makes one hop on a refusal `worth_avoiding` accepts (429, 529, 503, unreachable), exactly as a tier does. A 400 or 401 never falls over, and neither does a namespaced id. The body is reshaped only when the alias lands on a sibling; a request served by the owner keeps its bytes.
+
+**Pricing.** `Resolved::price_key()` is the one rule. An explicit `price` wins, and its missing `list` defaults to the provider's list, not `bedrock`, because an explicit key is a vendor name. Without one, Bedrock prices under `bedrock` (unwrapping the inference-profile id) and everything else under its provider's list. Publish checks every model of a namespaced snapshot against that same lookup. The request path, the classifier and the capture row all price through it, so there is no second derivation to drift.
+
+**Vocabulary.** `GET /internal/config/vocabulary` now serves `provider_type`: each type with its transport, billing and catalog model ids, for the form's type picker and model checkboxes.
+
+**Not covered end to end.** A typed provider's `base_url` is fixed by its type, so `scripts/*-check.py` cannot point one at a mock upstream. The alias walk is covered in-process against a stub upstream (`app.rs`, `a_bare_alias_falls_over_…`), using the compiled form.

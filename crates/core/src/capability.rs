@@ -67,23 +67,32 @@ const LONG_CONTEXT_WINDOW: u64 = 1_000_000;
 /// declining it would take `format` down with `effort` — the one thing it
 /// must not do. The rest of this file already says `effort`: [`Effort`],
 /// [`Demands::effort`], [`Unmet::EffortUnsupported`].
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+///
+/// Serialized with every absent field omitted, never written as `null`: the
+/// provider-type compiler writes these into a snapshot, and there absence is
+/// the permissive claim while an explicit value is a restriction.
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct Capabilities {
     /// `thinking: {"type": "adaptive"}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_adaptive_thinking: Option<bool>,
     /// The `effort` slot of `output_config`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_effort: Option<bool>,
     /// The `format` slot of `output_config`. Orthogonal to the one above, and
     /// LiteLLM's map holds both counterexamples: their `claude-haiku-4-5` takes
     /// `format` and not `effort`, their `claude-sonnet-5` the reverse.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_native_structured_output: Option<bool>,
     /// A `role: "system"` message after the conversation has started.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_mid_conversation_system: Option<bool>,
     /// Which rungs the `effort` slot accepts, when it accepts any.
     ///
     /// A set rather than the five booleans LiteLLM spells this with, because
     /// they superseded those with a list of their own once it was clear the
     /// booleans could not say "medium but not max" without five more of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort_levels: Option<Vec<Effort>>,
     /// How much conversation this model can hold, in tokens.
     ///
@@ -104,7 +113,37 @@ pub struct Capabilities {
     /// The name is LiteLLM's, like the rest of these. Note that the comparison
     /// is not: [`Capabilities::unmet`] reserves the answer out of this number,
     /// because Anthropic's window covers input and output together.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<u64>,
+}
+
+impl Capabilities {
+    /// These declarations, with every field `over` states replacing this one's.
+    ///
+    /// Field by field rather than wholesale: a provider type's catalog entry
+    /// that restricts one thing about a model -- Bedrock declining native
+    /// structured output -- must not erase what the shared declaration says
+    /// about everything else, or the override would quietly lift a restriction
+    /// it never mentioned.
+    pub fn overlaid(&self, over: &Capabilities) -> Capabilities {
+        Capabilities {
+            supports_adaptive_thinking: over
+                .supports_adaptive_thinking
+                .or(self.supports_adaptive_thinking),
+            supports_effort: over.supports_effort.or(self.supports_effort),
+            supports_native_structured_output: over
+                .supports_native_structured_output
+                .or(self.supports_native_structured_output),
+            supports_mid_conversation_system: over
+                .supports_mid_conversation_system
+                .or(self.supports_mid_conversation_system),
+            reasoning_effort_levels: over
+                .reasoning_effort_levels
+                .clone()
+                .or_else(|| self.reasoning_effort_levels.clone()),
+            max_input_tokens: over.max_input_tokens.or(self.max_input_tokens),
+        }
+    }
 }
 
 /// What one request needs of whatever serves it.

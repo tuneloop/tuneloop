@@ -35,7 +35,7 @@ use tuneloop_core::config::{self, Opener};
 use tuneloop_core::keys::KeyIdentity;
 use tuneloop_core::sealed::ConfigKey;
 use tuneloop_core::store::{OrgPointer, Snapshot, Store, StoreError};
-use tuneloop_core::{Config, Registry};
+use tuneloop_core::Config;
 
 use crate::auth::KeySet;
 use crate::capture::now_ms;
@@ -306,9 +306,7 @@ fn build(
     let providers = config.clone().resolve(open).map_err(|e| e.to_string())?;
 
     let routing = config.routing.clone();
-    let registry = Registry::build(providers)
-        .map_err(|e| e.to_string())?
-        .advertising(routing.as_ref().map(|r| r.model_id.clone()));
+    let registry = config.registry(providers).map_err(|e| e.to_string())?;
 
     // The same check the file path runs at boot, moved to where a multi-tenant
     // gateway can survive it failing: a tier naming a model nobody serves marks
@@ -472,6 +470,36 @@ mod tests {
         let runtime = orgs.runtime(ORG).expect("serving");
         assert_eq!(runtime.version, Some(1));
         assert_eq!(runtime.registry.advertised_models(), vec!["claude-opus-5"]);
+    }
+
+    /// A snapshot compiled from typed providers carries `aliases:`, and loads
+    /// namespaced: the bare name reaches the model only through its alias.
+    #[tokio::test]
+    async fn a_snapshot_with_aliases_loads_namespaced() {
+        let orgs = Orgs::default();
+        let keys = KeySet::default();
+        let mut namespaced = snapshot(ORG, 1, "claude-opus-5");
+        namespaced.compiled["aliases"] = serde_json::json!([
+            { "id": "opus", "options": [{ "model": "anthropic/claude-opus-5" }] },
+        ]);
+        let source = Faked {
+            pointers: Some(vec![pointer(ORG, Some(1))]),
+            snapshots: vec![namespaced],
+            keys: Some(vec![identity(ORG)]),
+            ..Default::default()
+        };
+        assert_eq!(pass(&source, &orgs, &keys).await.loaded, 1);
+
+        let runtime = orgs.runtime(ORG).expect("serving");
+        assert_eq!(
+            runtime.registry.advertised_models(),
+            vec!["anthropic/claude-opus-5", "opus"]
+        );
+        let resolved = runtime
+            .registry
+            .resolve("opus", config::Wire::AnthropicMessages)
+            .expect("the alias resolves");
+        assert_eq!(resolved.upstream_model, "claude-opus-5");
     }
 
     #[tokio::test]

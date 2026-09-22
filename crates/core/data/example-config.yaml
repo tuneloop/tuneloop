@@ -1,19 +1,27 @@
-# An example configuration, and the fixture the paste box is tested against.
+# An example configuration, in the typed form `router publish --config` reads.
 #
-# This is `router.config.yaml` as it stood before R5 deleted it -- a complete,
-# working document, kept because a format needs an example somebody can copy
-# and because "the old file still pastes" is a promise worth having a test for.
-# Nothing reads this file at runtime: `router publish --config` takes a path
-# with no default, and the control plane takes a paste.
+# Every provider names a `type:` from the catalog (crates/core/data/
+# providers.json, docs/provider-types-and-catalog.md), which fixes its wire,
+# transport, base URL, billing and price list, and what each of its models is:
+# upstream id, wire, context window, capabilities. What is left here is an
+# instance name, a credential, a region for Bedrock, and which of the type's
+# models to enable.
 #
-# It still carries the five `*_env` fields R5 removed from `Provider`. That is
-# deliberate: it is what a person actually has in front of them, and both entry
-# points handle it. `router publish` reads those variables and seals what they
-# hold; the control plane's import strips them and says which providers now
-# need a credential set. Neither leaves an environment variable name in a
-# published configuration, because a published one is a document any tenant can
-# write and there must be no spelling of it that reads this process's
-# environment.
+# Model ids are `provider/model` -- `anthropic/claude-opus-5`,
+# `bedrock/claude-opus-5` -- and a bare `claude-opus-5` reaches one of them
+# through an alias the publisher derives from the lists below and prints.
+#
+# Credentials are still named by environment variable (`api_key_env`,
+# `bearer_token_env`, or the `access_key_env`/`secret_key_env` pair). That is
+# this *source* format only: `router publish` reads the variables, seals what
+# they hold, and publishes neither the name nor the plaintext. A published
+# configuration is a document any tenant can write, and there must be no
+# spelling of it that reads this process's environment.
+#
+# `legacy-config.yaml` beside this is the untyped document this one replaced,
+# kept as the fixture the control plane's paste box imports until it learns
+# types. Its comments hold the measurements behind the catalog's capability
+# flags.
 
 # Which model answers classification calls (`router classify`).
 #
@@ -37,7 +45,7 @@
 # Neither redoes the other's work: the gateway writes `classifier_status` on
 # rows it labelled, and the worker claims only rows where that is null.
 classifier:
-  model: bedrock-claude-haiku-4-5
+  model: bedrock/claude-haiku-4-5
   # How long the request path waits before giving up and holding whatever the
   # lineage was already running on (§8). The top of the design's 700-1200ms
   # budget for a Haiku classification, rather than a margin over the measured
@@ -68,6 +76,19 @@ classifier:
 # settings default both send the string regardless; the consequence to know is
 # that opening the picker mid-session cannot get you back to it.
 routing:
+  # What a bare model name reaches when two providers both serve it. Every
+  # catalog id enabled on some provider becomes an alias owned by the first
+  # provider, in the order below, that enables it; this decides what follows
+  # the owner. `same_billing` never falls from a subscription onto metered
+  # credit, so here `claude-opus-5` is the subscription alone and a 429 on it
+  # is the answer -- `any` would carry it on to Bedrock. `gpt-5.6-luna` falls
+  # from the ChatGPT subscription to OpenCode Go's, both flat-rate.
+  #
+  # A bare alias falls over the way a tier option does: once, and only on a
+  # 429, 529, 503 or an unreachable upstream. A `provider/model` id never falls
+  # over; naming the provider is naming the account.
+  bare_alias_fallback: same_billing
+
   model_id: tuneloop-auto
   default_tier: t3
   # How many API calls one decision is expected to govern. Seeded from the
@@ -140,12 +161,12 @@ routing:
   # refused at load. A model in two tiers corrupts its rank, which is what
   # escalation compares; put the fallback in the same tier's `options` instead.
   #
-  # Each tier heads with the Anthropic-API id and falls back to the Bedrock
-  # alias for the same model. Same family, so point 3 does not bite: a failover
+  # Each tier heads with the Anthropic-API model and falls back to Bedrock's
+  # copy of the same one. Same family, so point 3 does not bite: a failover
   # here keeps thinking-block signatures intact.
   #
   # The cost is point 2's, and it is paid deliberately. `anthropic` forwards a
-  # caller's own credential; the `bedrock-*` aliases accept none. So a developer
+  # caller's own credential; `bedrock` accepts none. So a developer
   # on a claude.ai subscription who gets diverted here bills that turn to the
   # org's AWS account instead of their subscription. Routing cannot avoid this
   # by being cleverer -- it has no notion of which credential paid, and
@@ -157,17 +178,20 @@ routing:
   # spend is findable afterwards -- `credential_mode` is on every row, which
   # makes this a reporting question rather than a silent one.
   #
-  # t1's pair is whole. On t2 and t3 the Bedrock alias declares
+  # Options name `provider/model` ids, never bare aliases: a tier's list is
+  # already a fallback chain, and nesting an alias's inside it is refused.
+  #
+  # t1's pair is whole. On t2 and t3 Bedrock's catalog entry declares
   # `supports_native_structured_output: false`, so `pick` rules it out for
   # structured-output traffic and those requests stay on the primary and fail
   # the way they do today. The fallback is real for everything else.
   tiers:
     - id: t1
-      options: [{model: claude-haiku-4-5}, {model: bedrock-claude-haiku-4-5}]
+      options: [{model: anthropic/claude-haiku-4-5}, {model: bedrock/claude-haiku-4-5}]
     - id: t2
-      options: [{model: claude-sonnet-5}, {model: bedrock-claude-sonnet-5}]
+      options: [{model: anthropic/claude-sonnet-5}, {model: bedrock/claude-sonnet-5}]
     - id: t3
-      options: [{model: claude-opus-5}, {model: bedrock-claude-opus-5}]
+      options: [{model: anthropic/claude-opus-5}, {model: bedrock/claude-opus-5}]
 
   # First match in file order wins, which is what "most specific match wins"
   # comes to once you ask what could collide: the two dimensions are disjoint
@@ -206,353 +230,97 @@ routing:
       tier: t3
 
 providers:
+  # First, so it owns the Claude bare names: a developer on a claude.ai
+  # subscription keeps paying with it. The key is optional -- with one set, it
+  # is the fallback for callers who bring none; without, this provider serves
+  # subscription callers only and the gateway 403s anyone else rather than
+  # billing the org account.
   - id: anthropic
-    wire: anthropic_messages
-    allow_client_credential: true
-    base_url: https://api.anthropic.com
-    # Optional. With a key set, it is the fallback for callers who bring none;
-    # empty or unset, this provider serves subscription callers only and the
-    # gateway 403s anyone else rather than billing the org account.
+    type: anthropic-subscription
     api_key_env: ANTHROPIC_API_KEY
     models:
-      # Concrete names are what GET /v1/models advertises, so these are what a
-      # client's model picker offers.
+      - claude-fable-5-1
       - claude-opus-5
       - claude-sonnet-5
-      # The only model here that declares a restriction, and the only one that
-      # needs to: every upstream 400 the cluster returned in the 24 hours to
-      # 2026-09-15 -- all 21 -- was this model refusing one of the three below,
-      # against zero on Sonnet or Opus. Absent is permissive, so every other
-      # entry declares nothing and routes exactly as it always has.
-      #
-      # Measured rather than copied from a vendor table: of the captured bodies,
-      # every one carrying `thinking: {type: adaptive}`, `output_config.effort`
-      # or a mid-conversation `role: system` was refused, and every one carrying
-      # none of them was served.
-      - id: claude-haiku-4-5
-        supports_adaptive_thinking: false
-        supports_effort: false
-        supports_mid_conversation_system: false
-        # The one model in the tier list whose window is not 1M, and it has no
-        # 1M variant to be moved to. Declared here rather than defaulted
-        # everywhere for the reason the flags above are: absent is permissive,
-        # so Sonnet, Opus and Fable stay silent and unbounded. A session past
-        # this routed to t1 is a guaranteed upstream 400, and the router now
-        # escalates out of the tier instead -- see `docs/context-windows.md`.
-        #
-        # This number does a second job, and it is the reason not to write a
-        # separate `context_1m: false` next to it. A window under 1M also means
-        # the model cannot honour `anthropic-beta: context-1m-2025-08-07`, which
-        # Claude Code attaches to *every* request in a `[1m]` session whatever
-        # the turn weighs -- so the gateway removes that one beta on the way to
-        # this model and leaves the rest of the list alone. Two fields could
-        # disagree; one cannot. See `Capabilities::declines_long_context`.
-        max_input_tokens: 200000
-        # The *other* slot of `output_config`, and the opposite answer. The one
-        # captured body that sent `format` without `effort` was served -- those
-        # are the conversation-title calls the rules deliberately send to t1, so
-        # dropping the whole container to be rid of `effort` would break the
-        # feature the call exists for.
-        supports_native_structured_output: true
-      - claude-fable-5-1
-      # A routing catch-all for anything not listed above. Never advertised:
-      # a client would send the pattern back verbatim.
-      - "claude-*"
+      - claude-haiku-4-5
+      - claude-opus-4-8
+      - claude-opus-4-7
+      - claude-opus-4-6
+      - claude-opus-4-5
+      - claude-sonnet-4-6
+      - claude-sonnet-4-5
+
   - id: bedrock
-    wire: anthropic_messages
-    transport: bedrock
+    type: bedrock
     region: us-east-1
     bearer_token_env: AWS_BEARER_TOKEN_BEDROCK
     models:
-      # Names carry `claude` because the Claude Code picker only surfaces
-      # models it recognises as Claude ones. The `bedrock-` prefix keeps them
-      # clear of the `claude-*` wildcard above, which anchors at the start.
-      #
-      # Inference-profile ids, not bare model ids: Bedrock refuses on-demand
-      # invocation of a bare id. The `us.` prefix is the cross-region profile;
-      # a `global.` variant also exists. Note the newer models carry no date
-      # suffix -- `aws bedrock list-inference-profiles` is the source of truth.
-      #
-      # `context_1m: true` on Sonnet 5, Opus 5, Opus 4.8, and Fable 5.1:
-      # those run with a 1M-token context window by default on the real API,
-      # but Claude Code can't verify that behind a gateway and sizes an id it
-      # doesn't recognize at 200K unless the id carries `[1m]` -- see "Sonnet
-      # 5 context window" and "Correct the window for a gateway or custom
-      # model ID" in the model-config docs. Haiku 4.5 has no 1M variant, so
-      # it's left off.
-      #
-      # `supports_native_structured_output` below is Bedrock's own restriction,
-      # not the model's: the same Claude reached through api.anthropic.com is
-      # not annotated, because this is a statement about what the *host*
-      # accepts. AWS documents structured outputs as working on "Claude Sonnet
-      # 4.5, Claude Haiku 4.5, Claude Opus 4.5, and Claude Opus 4.6", and
-      # LiteLLM's model map agrees with that list on every id here but one.
-      #
-      # Where they disagree, nothing is written. A wrong `false` is not a
-      # cosmetic error -- structured output is the one refusal with no remedy,
-      # so it makes the model ineligible and sends the request up a tier.
-      #
-      # Haiku 4.5 is the one entry here that mirrors its direct twin's
-      # restrictions, and it mirrors all of them. What `claude-haiku-4-5`
-      # refuses it refuses through this host too: these are facts about the
-      # model, which predates `effort`, adaptive thinking and mid-conversation
-      # `role: system` alike, and reaching it over Bedrock changes none of them.
-      # The newer models take all three on either host and stay silent.
-      #
-      # Keeping the two entries in step is not housekeeping. Absent is
-      # permissive, so a twin that omits what the direct entry declares reports
-      # no unmet demand, and `pick` sweeps the tier for an option that serves
-      # *as sent* before it will spend a remedy on anyone -- the honest entry
-      # loses that first pass to the silent one, and the field goes upstream
-      # verbatim. That is not hypothetical: on 2026-09-17 a session-title call
-      # carrying `output_config.effort` was diverted off `claude-haiku-4-5` onto
-      # this entry and came back
-      # `output_config.effort: Extra inputs are not permitted`. An omission here
-      # does not merely fail to protect, it *attracts* the request it cannot
-      # serve.
-      - id: bedrock-claude-haiku-4-5
-        upstream_id: us.anthropic.claude-haiku-4-5-20251001-v1:0
-        supports_adaptive_thinking: false
-        supports_effort: false
-        supports_mid_conversation_system: false
-        supports_native_structured_output: true
-        # The same 200K as the direct entry: this is the model's window, not the
-        # provider's. `context_1m` above is a different fact -- what `GET
-        # /v1/models` advertises to the client -- and the two Bedrock entries
-        # that carry it are the 1M models, which stay silent here.
-        max_input_tokens: 200000
-      - id: bedrock-claude-sonnet-5
-        upstream_id: us.anthropic.claude-sonnet-5
-        context_1m: true
-        supports_native_structured_output: false
-      - id: bedrock-claude-opus-5
-        upstream_id: us.anthropic.claude-opus-5
-        context_1m: true
-        supports_native_structured_output: false
-      # Deliberately unannotated. AWS's list stops at Opus 4.6 and so omits
-      # this, but LiteLLM's map marks it supported -- the list reads as stale
-      # rather than exclusive. Absent is permissive, which is what it does
-      # today, so leaving it is the change that cannot be wrong in the
-      # direction that costs a tier.
-      - id: bedrock-claude-opus-4-8
-        upstream_id: us.anthropic.claude-opus-4-8
-        context_1m: true
-      - id: bedrock-claude-fable-5-1
-        upstream_id: us.anthropic.claude-fable-5-1
-        context_1m: true
-        supports_native_structured_output: false
-  # The platform API, on the org's own key. No `allow_client_credential` and no
-  # `strip_path_prefix` on purpose, and both omissions are load-bearing:
-  #
-  # Forwarding would *win* over the org key rather than stand in for it --
-  # `credential_plan` prefers the caller's credential whenever one arrived --
-  # and every Codex caller now sends a ChatGPT token, which this endpoint
-  # rejects for scope. The whole point of this provider is that it bills us, so
-  # it must never see the caller's.
-  #
-  # And the platform API does use the `/v1` convention the client already
-  # speaks, so the inbound path is the upstream path unchanged. Stripping is for
-  # the ChatGPT backend below, which does not.
+      - claude-fable-5-1
+      - claude-opus-5
+      - claude-sonnet-5
+      - claude-haiku-4-5
+      - claude-opus-4-8
+
+  # The ChatGPT backend, on the caller's own Codex login. Ahead of
+  # `openai-platform` so the bare GPT names stay on the subscription.
+  - id: openai
+    type: openai-subscription
+    models:
+      - gpt-6-astra
+      - gpt-5.6-sol
+      - gpt-5.6-terra
+      - gpt-5.6-luna
+      - gpt-5.5
+      - gpt-5.4
+      - gpt-5.3-codex
+      - gpt-5.2
+
+  # The platform API on the org's key: reachable as `openai-platform/<model>`.
   - id: openai-platform
-    wire: openai_responses
-    base_url: https://api.openai.com
+    type: openai-platform
     api_key_env: OPENAI_API_KEY
     models:
-      # Codex has no gateway model discovery: `model` comes from
-      # ~/.codex/config.toml or `codex -m`, so these names are what you type
-      # there rather than what a picker offers. Listed to match what the Codex
-      # picker actually shows, in its order.
-      #
-      # Prefixed here because the bare ids belong to the ChatGPT-backend
-      # provider below, and a gateway id can only be claimed once. The prefix is
-      # ours alone -- `upstream_id` puts OpenAI's own name back on the wire,
-      # without which the upstream is asked for a model called
-      # `openai-platform-gpt-6-astra`.
-      - id: openai-platform-gpt-6-astra
-        upstream_id: gpt-6-astra
-      - id: openai-platform-gpt-5.6-sol
-        upstream_id: gpt-5.6-sol
-      - id: openai-platform-gpt-5.6-terra
-        upstream_id: gpt-5.6-terra
-      - id: openai-platform-gpt-5.6-luna
-        upstream_id: gpt-5.6-luna
-      - id: openai-platform-gpt-5.5
-        upstream_id: gpt-5.5
-      - id: openai-platform-gpt-5.2
-        upstream_id: gpt-5.2
-  - id: openai
-    wire: openai_responses
-    allow_client_credential: true
-    strip_path_prefix: /v1
-    base_url: https://chatgpt.com/backend-api/codex
-    models:
-      # Codex has no gateway model discovery: `model` comes from
-      # ~/.codex/config.toml or `codex -m`, so these names are what you type
-      # there rather than what a picker offers. Listed to match what the Codex
-      # picker actually shows, in its order.
       - gpt-6-astra
       - gpt-5.6-sol
       - gpt-5.6-terra
       - gpt-5.6-luna
       - gpt-5.5
       - gpt-5.2
-      # Catch-all. Never advertised, and it is what makes the legacy models
-      # (`gpt-5.3-codex` and friends, reachable with `codex -m`) still route.
-      #
-      # `codex-*` is the same case for the Codex-native models, which carry no
-      # `gpt-` prefix for the pattern above to catch them by. No collision with
-      # `o*`: the registry scores a match by its count of literal characters, so
-      # even where two patterns both matched the more specific one would win.
-      - "gpt-*"
-      - "o*"
-      - "codex-*"
+
+  # One provider where there used to be three: the catalog knows which wire
+  # each model is served over, so GLM goes out as chat completions and
+  # DeepSeek as Messages from the same key. An optional type -- published
+  # without its key, its models answer 403 rather than going upstream
+  # unauthenticated.
   - id: opencode-go
-    # An OpenCode Go subscription: one monthly plan, many open coding models,
-    # behind an endpoint that speaks Anthropic Messages natively. Structurally
-    # the z.ai case -- a third-party host serving someone else's wire format.
-    wire: anthropic_messages
-    base_url: https://opencode.ai/zen/go
+    type: opencode-go
     api_key_env: OPENCODE_GO_API_KEY
-    # Not everyone running this gateway has a Go subscription, and one person
-    # missing a personal plan should not stop it serving Bedrock and Anthropic.
-    # The provider stays routable either way: without the key its models 403
-    # naming the variable, rather than falling through to the wire default and
-    # reaching the org's Anthropic account.
-    optional: true
-    # A flat monthly plan, not metered credit: a priced turn here is what it
-    # consumed of the subscription, not money owed. Recorded as `cost_basis`
-    # so a spend total does not silently add the two together.
-    billing: subscription
-    # Not billed at Anthropic's rates, which is the whole reason this field
-    # exists. Without it a DeepSeek turn would price as Claude and over-report
-    # by more than an order of magnitude. See crates/core/data/models.json.
-    price_list: opencode-go
-    # Deliberately not `allow_client_credential`. On this provider that would
-    # forward whatever the caller happens to be carrying in `Authorization` --
-    # for a Claude Code user on a subscription, their Anthropic OAuth token --
-    # to opencode.ai. The caller's credential is provider-agnostic; the flag is
-    # only safe where the credential belongs to the upstream receiving it.
     models:
-      # Verified one by one against the live endpoint: these 13 are the models
-      # OpenCode Go actually serves over the Anthropic Messages API. The other
-      # 15 it documents are NOT here, and that is not an oversight -- see the
-      # `opencode-go-responses` provider below and the note at the end.
-      #
-      # Ids carry the provider so the same model from another host prices
-      # separately (`price_list` + upstream id is the lookup key). None appear
-      # in Claude Code's `/model` picker, which keeps only ids containing
-      # `claude` or `anthropic` -- set one explicitly instead.
-      # DeepSeek
-      - id: opencode-go-deepseek-v4.1-flash
-        upstream_id: deepseek-v4.1-flash
-      - id: opencode-go-deepseek-v4-pro
-        upstream_id: deepseek-v4-pro
-      - id: opencode-go-deepseek-v4-flash
-        upstream_id: deepseek-v4-flash
-      - id: opencode-go-deepseek-v4-flash-vision-exp
-        upstream_id: deepseek-v4-flash-vision-exp
-      # Kimi
-      - id: opencode-go-kimi-k3
-        upstream_id: kimi-k3
-      # MiniMax
-      - id: opencode-go-minimax-m3
-        upstream_id: minimax-m3
-      - id: opencode-go-minimax-m2.7
-        upstream_id: minimax-m2.7
-      - id: opencode-go-minimax-m2.5
-        upstream_id: minimax-m2.5
-      # Qwen
-      - id: opencode-go-qwen3.8-max
-        upstream_id: qwen3.8-max
-      - id: opencode-go-qwen3.8-flash
-        upstream_id: qwen3.8-flash
-      - id: opencode-go-qwen3.7-max
-        upstream_id: qwen3.7-max
-      - id: opencode-go-qwen3.7-plus
-        upstream_id: qwen3.7-plus
-      - id: opencode-go-qwen3.6-plus
-        upstream_id: qwen3.6-plus
-      # Not served over this wire, and each fails differently:
-      #
-      #   grok-4.6                    ModelError, "not supported for format
-      #                               anthropic" -- OpenCode gates it by format
-      #                               explicitly, which is the honest failure.
-      #   glm-5.3, glm-5.3-flash,     500 Internal server error. All of these
-      #   glm-5.2, glm-5.1,           work on /v1/chat/completions with the
-      #   kimi-k2.7-code, kimi-k2.6,  same key; the Anthropic endpoint simply
-      #   mimo-v2.5, mimo-v2.5-pro,   falls over for them rather than refusing
-      #   hy3, hy4-preview,           cleanly.
-      #   longcat-2.0,
-      #   muse-spark-1.2/1.3
-      #
-      # Reaching those needs an Anthropic <-> chat-completions adapter, which
-      # this gateway does not have (`Wire::OpenaiChatCompletions` is relayed
-      # but never converted). Configuring them anyway would advertise routes
-      # that resolve and then 500, so they stay out until the adapter exists.
-      # gpt-5.6-luna is the exception: it speaks the Responses API, which we
-      # *can* translate to, so it lives in its own provider below.
-  - id: opencode-go-responses
-    # The same subscription and the same key, reached over the Responses API.
-    #
-    # gpt-5.6-luna is documented as an `@ai-sdk/openai` model and 500s on the
-    # Anthropic endpoint, but answers cleanly here. A Claude Code request
-    # reaches it through the Anthropic -> Responses adapter (M2b), which is why
-    # this is worth a second provider entry rather than a dropped model.
-    wire: openai_responses
-    base_url: https://opencode.ai/zen/go
-    api_key_env: OPENCODE_GO_API_KEY
-    optional: true
-    billing: subscription
-    price_list: opencode-go
-    models:
-      - id: opencode-go-gpt-5.6-luna
-        upstream_id: gpt-5.6-luna
-      - id: opencode-go-grok-4.6
-        upstream_id: grok-4.6
-      - id: opencode-go-muse-spark-1.3-contributor
-        upstream_id: muse-spark-1.3-contributor
-      - id: opencode-go-muse-spark-1.2-contributor
-        upstream_id: muse-spark-1.2-contributor
-  - id: opencode-go-oai
-    # The same subscription and key again, over chat-completions.
-    #
-    # These fourteen 500 on /v1/messages and answer here, so they were
-    # unreachable until the Anthropic -> chat-completions adapter existed. A
-    # Claude Code request reaches them through it; nothing speaks this format
-    # natively, so this provider only ever answers by translation.
-    wire: openai_chat_completions
-    base_url: https://opencode.ai/zen/go
-    api_key_env: OPENCODE_GO_API_KEY
-    optional: true
-    billing: subscription
-    price_list: opencode-go
-    models:
-      # GLM
-      - id: opencode-go-glm-5.3
-        upstream_id: glm-5.3
-      - id: opencode-go-glm-5.3-flash
-        upstream_id: glm-5.3-flash
-      - id: opencode-go-glm-5.2
-        upstream_id: glm-5.2
-      - id: opencode-go-glm-5.1
-        upstream_id: glm-5.1
-      # Kimi
-      - id: opencode-go-kimi-k2.7-code
-        upstream_id: kimi-k2.7-code
-      - id: opencode-go-kimi-k2.6
-        upstream_id: kimi-k2.6
-      # MiMo -- streams chain-of-thought as inline <think> tags rather than
-      # reasoning_content, so its reasoning shows up as visible text until the
-      # splitter in docs/chat-completions-adapter.md §4 exists.
-      - id: opencode-go-mimo-v2.5-pro
-        upstream_id: mimo-v2.5-pro
-      - id: opencode-go-mimo-v2.5
-        upstream_id: mimo-v2.5
-      # Hunyuan
-      - id: opencode-go-hy4-preview
-        upstream_id: hy4-preview
-      - id: opencode-go-hy3
-        upstream_id: hy3
-      # Other hosts
-      - id: opencode-go-longcat-2.0
-        upstream_id: longcat-2.0
+      - deepseek-v4.1-flash
+      - deepseek-v4-pro
+      - deepseek-v4-flash
+      - deepseek-v4-flash-vision-exp
+      - kimi-k3
+      - minimax-m3
+      - minimax-m2.7
+      - minimax-m2.5
+      - qwen3.8-max
+      - qwen3.8-flash
+      - qwen3.7-max
+      - qwen3.7-plus
+      - qwen3.6-plus
+      - gpt-5.6-luna
+      - grok-4.6
+      - muse-spark-1.3-contributor
+      - muse-spark-1.2-contributor
+      - glm-5.3
+      - glm-5.3-flash
+      - glm-5.2
+      - glm-5.1
+      - kimi-k2.7-code
+      - kimi-k2.6
+      - mimo-v2.5-pro
+      - mimo-v2.5
+      - hy4-preview
+      - hy3
+      - longcat-2.0
