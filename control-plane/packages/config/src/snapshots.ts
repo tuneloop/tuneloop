@@ -281,6 +281,29 @@ export function snapshotCases(): SnapshotCase[] {
       }),
     ],
     [
+      'edited_signal_values',
+      'ok',
+      'Values an organization added to `task_type`, and rules on them: checked against its own list, not the seed.',
+      rows({
+        providers: [anthropic()],
+        ...ladder(),
+        tiers: [tier('t1', ['anthropic/claude-haiku-4-5'], 0), tier('t3', ['anthropic/claude-opus-5'], 1)],
+        routing: { ...ROUTING, classifierModel: 'anthropic/claude-haiku-4-5' },
+        signals: [
+          {
+            ...SIGNALS[0]!,
+            values: [
+              ...SIGNALS[0]!.values,
+              { value: 'strategy', description: '', position: 10 },
+              { value: 'model_training', description: '', position: 11 },
+            ],
+          },
+          SIGNALS[1]!,
+        ],
+        rules: [rule('t3', { task_type: ['strategy'] }, 0), rule('t1', { task_type: ['model_training'] }, 1)],
+      }),
+    ],
+    [
       'account_without_credential',
       'ok',
       'A metered account with no credential yet: published switched off, its models answering 403 rather than going upstream unauthenticated.',

@@ -508,8 +508,14 @@ impl Provider {
     }
 }
 
+// Deserialized *through* `ConfigDocument`, so that every way of reading one --
+// `from_yaml`, `from_json`, and the validator's own `serde_path_to_error`
+// deserializer -- hands `signals:` to `routing:` before anything can check a
+// rule. A `linked()` each entry point had to remember to call was skipped by the
+// validator, and every rule on an edited signal value was checked against the
+// seed at publish.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "ConfigDocument")]
 pub struct Config {
     pub providers: Vec<Provider>,
     /// Absent on a gateway that does no classification, which is every
@@ -546,6 +552,35 @@ pub struct Config {
     /// through [`Config::signals`].
     #[serde(default, rename = "signals")]
     pub declared_signals: Option<crate::signal::Signals>,
+}
+
+/// [`Config`] as it is written, before `signals:` is handed to `routing:`.
+/// Field for field the same; see `Config` for what each one means.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigDocument {
+    providers: Vec<Provider>,
+    #[serde(default)]
+    classifier: Option<Classifier>,
+    #[serde(default)]
+    routing: Option<crate::routing::Routing>,
+    #[serde(default)]
+    aliases: Option<Vec<Alias>>,
+    #[serde(default)]
+    signals: Option<crate::signal::Signals>,
+}
+
+impl From<ConfigDocument> for Config {
+    fn from(document: ConfigDocument) -> Self {
+        Config {
+            providers: document.providers,
+            classifier: document.classifier,
+            routing: document.routing,
+            aliases: document.aliases,
+            declared_signals: document.signals,
+        }
+        .linked()
+    }
 }
 
 /// A bare model name and the namespaced ids that serve it, tried in order.
@@ -823,17 +858,16 @@ impl Config {
     /// best-covered code in the repository and express a provider far more
     /// legibly as six lines of YAML than as a struct literal.
     pub fn from_yaml(text: &str, origin: &str) -> Result<Self, ConfigError> {
-        serde_yaml::from_str::<Config>(text)
-            .map(Config::linked)
-            .map_err(|source| ConfigError::Parse {
-                path: origin.to_string(),
-                source,
-            })
+        serde_yaml::from_str::<Config>(text).map_err(|source| ConfigError::Parse {
+            path: origin.to_string(),
+            source,
+        })
     }
 
     /// Hand the signal list to `routing:`, which validates rules against it
-    /// and expands globs over it on the request path. Done once at parse so
-    /// the two can never disagree about which list is in force.
+    /// and expands globs over it on the request path. Done by deserialization
+    /// itself -- see the note on [`Config`] -- so the two can never disagree
+    /// about which list is in force.
     fn linked(mut self) -> Self {
         let signals = self.signals();
         if let Some(routing) = &mut self.routing {
@@ -878,7 +912,6 @@ impl Config {
     /// different depending on which path read it.
     pub fn from_json(value: serde_json::Value) -> Result<Self, ConfigError> {
         serde_json::from_value::<Config>(value)
-            .map(Config::linked)
             .map_err(|source| ConfigError::ParseSnapshot { source })
     }
 
