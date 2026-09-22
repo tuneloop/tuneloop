@@ -107,6 +107,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "023_signals",
         include_str!("../../../migrations/023_signals.sql"),
     ),
+    (
+        "024_drop_label_columns",
+        include_str!("../../../migrations/024_drop_label_columns.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -1515,8 +1519,9 @@ mod postgres_backed {
     /// same counts as the distribution over the columns, row for row.
     ///
     /// Rows are written the way the previous build wrote them -- typed columns
-    /// set, `signals` absent -- and 023 is run again over them, which is also
-    /// the proof that it is safe to re-run.
+    /// set, `signals` absent -- and 023 and 024 are run over them: the first
+    /// proves 023 is safe to re-run, the second that 024 re-backfills what a
+    /// rolling deploy wrote before it drops anything.
     #[tokio::test]
     #[ignore = "needs a postgres; see the module doc"]
     async fn the_backfill_reads_the_same_distribution_as_the_columns() {
@@ -1532,6 +1537,18 @@ mod postgres_backed {
             ("r5", None, None),
             ("r6", Some("writing:doc"), Some("open-ended")),
         ];
+        // 024 has dropped the columns; put them back as the previous build
+        // had them, so rows can be written the way it wrote them.
+        store
+            .client
+            .batch_execute(
+                "alter table requests add column task_type text,
+                     add column predicted_complexity text;
+                 alter table classifications add column task_type text,
+                     add column predicted_complexity text",
+            )
+            .await
+            .expect("the columns as they were");
         for (id, task_type, complexity) in rows {
             queued(&store, id, "org_alpha", 60).await;
             store
@@ -1546,17 +1563,29 @@ mod postgres_backed {
         }
         let before = distribution(&store, "columns").await;
 
-        let (_, backfill) = MIGRATIONS
-            .iter()
-            .find(|(version, _)| *version == "023_signals")
-            .expect("registered");
-        store
-            .client
-            .batch_execute(backfill)
-            .await
-            .expect("re-running 023");
-
-        assert_eq!(distribution(&store, "signals").await, before);
+        for version in ["023_signals", "024_drop_label_columns"] {
+            let (_, sql) = MIGRATIONS
+                .iter()
+                .find(|(v, _)| *v == version)
+                .expect("registered");
+            if version.starts_with("024") {
+                // Rows an old pod wrote after 023 ran: labels in the columns
+                // only. 024 has to carry them over before it drops anything.
+                store
+                    .client
+                    .batch_execute("update requests set signals = null where id in ('r1', 'r3')")
+                    .await
+                    .unwrap();
+            }
+            store.client.batch_execute(sql).await.expect(version);
+            // Both must leave the distribution as the columns had it; 024 is
+            // also the one that removes them, so it is checked on what is left.
+            assert_eq!(
+                distribution(&store, "signals").await,
+                before,
+                "after {version}"
+            );
+        }
         let unlabelled: Option<serde_json::Value> = store
             .client
             .query_one("select signals from requests where id = 'r5'", &[])
