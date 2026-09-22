@@ -21,12 +21,13 @@
 //! [`Provider`] denies unknown fields, so naming one now fails the parse rather
 //! than being dropped in silence.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use serde::Deserialize;
 
 use crate::capability::Capabilities;
+use crate::catalog::{CatalogEntry, ProviderType};
 use crate::registry::Registry;
 use crate::sealed::Sealed;
 
@@ -56,6 +57,8 @@ pub enum ConfigError {
     DuplicateProvider(String),
     #[error("provider `{0}` needs a base_url")]
     MissingBaseUrl(String),
+    #[error("provider `{0}` needs a wire (or a `type:` that supplies one)")]
+    MissingWire(String),
     #[error(
         "provider `{0}` uses the bedrock transport and needs a region (or an explicit base_url)"
     )]
@@ -91,6 +94,53 @@ pub enum ConfigError {
     },
     #[error(transparent)]
     Routing(#[from] Box<crate::routing::RoutingError>),
+
+    // --- catalog (`Config::expand_catalog`) ---------------------------------
+    #[error(
+        "provider `{provider}` has type `{provider_type}`, which fixes `{field}`; remove it \
+         from the document rather than stating it again"
+    )]
+    CatalogOwnedField {
+        provider: String,
+        provider_type: &'static str,
+        field: &'static str,
+    },
+    #[error(
+        "provider `{provider}` (type `{provider_type}`) names `{model}`, which is not a model \
+         this type's catalog serves"
+    )]
+    UnknownCatalogModel {
+        provider: String,
+        provider_type: &'static str,
+        model: String,
+    },
+    #[error("the alias `{id}` has no options; every bare name needs at least one")]
+    EmptyAlias { id: String },
+    #[error("the alias `{id}` names `{model}` as an option, which is a glob; aliases resolve to one model, never a pattern")]
+    AliasOptionIsGlob { id: String, model: String },
+    #[error(
+        "the alias `{id}` names `{model}`, which is not `<provider>/<model>` — every option \
+         must be a namespaced id"
+    )]
+    AliasOptionNotNamespaced { id: String, model: String },
+    #[error("the alias `{id}` names `{model}`, but no provider serves that namespaced id")]
+    AliasOptionUnresolvable { id: String, model: String },
+    #[error(
+        "`{id}` is both a top-level alias and a name provider `{provider}` serves directly; \
+         pick one — a name reachable two ways can resolve two different places depending on \
+         which came first"
+    )]
+    AliasCollidesWithProviderModel { id: String, provider: String },
+    #[error(
+        "provider `{provider}`'s model `{model}` (catalog key `{key}` in list `{list}`) has \
+         no entry in the price table; add one to data/models.json before publishing"
+    )]
+    UnpricedModel {
+        provider: String,
+        model: String,
+        list: String,
+        key: String,
+    },
 }
 
 /// A message-API wire format.
@@ -280,6 +330,24 @@ pub enum ModelSpec {
         /// reads as one fact per line, the way `context_1m` above already does.
         #[serde(flatten, default)]
         capabilities: Capabilities,
+        /// Which price list and key this model resolves against, overriding the
+        /// provider's own default list and this entry's `upstream_id`.
+        ///
+        /// Checked at publish (`Config::check_prices`) so a typo here is a build
+        /// error rather than a silently-absent cost — but **not** read at
+        /// request time: every runtime price lookup still keys on the id
+        /// actually sent upstream, exactly as `classify::price_key` and
+        /// `capture::InFlight::price_key` already do, and neither reads this
+        /// field. It exists to *declare and check* a model's price key, most
+        /// usefully for a Bedrock entry whose `upstream_id` is a wrapped
+        /// inference-profile id — the runtime already recovers the vendor's own
+        /// key by unwrapping that id (`pricing::price_for`'s `bedrock` case),
+        /// this just checks the same fact at publish instead of at the first
+        /// request. A model whose runtime key would genuinely need to diverge
+        /// from its dispatched id, outside that already-handled case, is not
+        /// yet supported — a follow-up if a catalog entry ever needs it.
+        #[serde(default)]
+        price: Option<crate::catalog::PriceRef>,
     },
 }
 
@@ -321,18 +389,47 @@ impl ModelSpec {
             ModelSpec::Mapped { capabilities, .. } => capabilities.clone(),
         }
     }
+
+    /// This entry's declared price override, if any. See the field doc on
+    /// [`ModelSpec::Mapped`]'s `price` for what checks it and what does not.
+    pub fn price(&self) -> Option<&crate::catalog::PriceRef> {
+        match self {
+            ModelSpec::Bare(_) => None,
+            ModelSpec::Mapped { price, .. } => price.as_ref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub id: String,
+    /// A curated type from `crate::catalog`, or [`ProviderType::Custom`] — the
+    /// default when this is absent, which is every document written before this
+    /// field existed. A catalog type fixes `wire`/`transport`/`base_url`/
+    /// `billing`/`allow_client_credential`/`strip_path_prefix` (below) from its
+    /// catalog row rather than letting this document state them; see
+    /// `Config::expand_catalog`, which is where that happens and where setting
+    /// one anyway is refused.
+    #[serde(default, rename = "type")]
+    pub provider_type: ProviderType,
     /// The message format this provider's endpoint speaks.
-    pub wire: Wire,
-    /// How to reach it. Defaults to plain HTTPS with a bearer credential.
+    ///
+    /// Required on a [`ProviderType::Custom`] provider, exactly as today.
+    /// Catalog-owned otherwise — see [`Provider::provider_type`] — which is why
+    /// this is an `Option` rather than the `Wire` it used to be: the document is
+    /// the only thing that can tell "a custom provider forgot to say" and "a
+    /// catalog provider correctly said nothing" apart, and both parse the same
+    /// way once `wire:` is merely absent.
     #[serde(default)]
-    pub transport: Transport,
+    pub wire: Option<Wire>,
+    /// How to reach it. Catalog-owned on a typed provider; defaults to plain
+    /// HTTPS with a bearer credential on a custom one, same as `Transport`'s own
+    /// default did before this became an `Option`.
+    #[serde(default)]
+    pub transport: Option<Transport>,
     /// Optional for the `bedrock` transport, where it is derived from `region`.
+    /// Catalog-owned on a typed provider.
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
@@ -361,9 +458,9 @@ pub struct Provider {
     /// Code sends its OAuth token in `Authorization` and our gateway key in a
     /// header of its own, so the subscription pays rather than the org's API
     /// account. Off by default, because turning it on silently moves who is
-    /// billed.
+    /// billed. Catalog-owned on a typed provider, same reasoning as `wire`.
     #[serde(default)]
-    pub allow_client_credential: bool,
+    pub allow_client_credential: Option<bool>,
 
     /// Removed from the client's inbound path before it is joined to
     /// `base_url`, when present.
@@ -397,18 +494,58 @@ pub struct Provider {
     pub optional: bool,
 
     /// Whether this provider is metered credit or a flat subscription. Decides
-    /// whether a recorded cost is money owed or plan consumption.
+    /// whether a recorded cost is money owed or plan consumption. Catalog-owned
+    /// on a typed provider, same reasoning as `wire`.
     #[serde(default)]
-    pub billing: Billing,
+    pub billing: Option<Billing>,
 
-    /// Which price list this provider bills against, overriding the wire's
-    /// default. A third-party host serving an Anthropic-format endpoint is not
-    /// billed at Anthropic's rates, so the list belongs to the provider.
+    /// Which price list this provider bills against, overriding the wire's (or,
+    /// on a typed provider, the catalog row's own) default. A third-party host
+    /// serving an Anthropic-format endpoint is not billed at Anthropic's rates,
+    /// so the list belongs to the provider. Deliberately *not* catalog-owned —
+    /// see `Config::expand_catalog` — because a per-model `price:` override
+    /// already covers the catalog case and this field is what lets a hand-edited
+    /// document override a whole provider's list without repeating a price key
+    /// on every model.
     #[serde(default)]
     pub price_list: Option<String>,
 
+    /// A catalog-typed provider's model *selection*: a catalog id chosen bare
+    /// (every catalog fact for it) or as a [`ModelSpec::Mapped`] (a catalog id
+    /// with specific fields overridden). Empty means "every catalog model" — see
+    /// `Config::expand_catalog` — which is what lets the doc's "pick a type, name
+    /// a credential" story hold without enumerating a model list by hand.
+    ///
+    /// On a [`ProviderType::Custom`] provider this is unchanged: each entry *is*
+    /// the model, exactly as it always has been.
     #[serde(default)]
     pub models: Vec<ModelSpec>,
+
+    /// Which of this provider's own model entries are bare-indexed directly, in
+    /// addition to the `<id>/<model>` form every provider always gets.
+    ///
+    /// Never present in a document — `Config::expand_catalog` is the only writer,
+    /// and every provider starts at [`BareReachability::All`], today's unchanged
+    /// behavior. A catalog-typed provider narrows this to the glob entries its
+    /// type's bare-namespace claim won (`CatalogEntry::bare_namespace`); its
+    /// *exact* catalog names are never in this set; see the doc's §3 and §4 for
+    /// why those two are reached by different mechanisms — a generated
+    /// `aliases:` entry for a name, this field for a glob.
+    #[serde(skip)]
+    pub bare_reachable: BareReachability,
+}
+
+/// See [`Provider::bare_reachable`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum BareReachability {
+    /// Every model entry is bare-indexed. Every provider's starting state, and
+    /// a [`ProviderType::Custom`] provider's permanent one.
+    #[default]
+    All,
+    /// Only these patterns (a name or a glob, matched against
+    /// [`ModelSpec::pattern`]) are bare-indexed; everything else this provider
+    /// names is reachable only namespaced.
+    Only(Vec<String>),
 }
 
 impl Provider {
@@ -419,7 +556,12 @@ impl Provider {
     /// provider that expects none is an upstream needing no auth and must
     /// keep serving.
     pub fn wants_credential(&self) -> bool {
-        match self.transport {
+        // Read after `Config::expand_catalog`, which is every caller of this
+        // method: `transport` is always `Some` by then. `unwrap_or_default`
+        // rather than a panic for the same reason `Transport::default()` is
+        // `Http` — the least demanding transport is the safe reading of "we
+        // somehow don't know yet", not a crash.
+        match self.transport.unwrap_or_default() {
             // Bedrock cannot be called unauthenticated. The credential is a
             // property of the transport rather than of whether this document
             // happened to name one, so an `optional` bedrock provider with an
@@ -463,6 +605,51 @@ pub struct Config {
     /// 404 a developer whose session is already running.
     #[serde(default)]
     pub routing: Option<crate::routing::Routing>,
+    /// Bare model names, each naming the namespaced id(s) that may serve it.
+    ///
+    /// This is the *only* way a bare name reaches a catalog-typed provider's
+    /// model — see [`Provider::bare_reachable`] — and it is how a name two
+    /// providers could otherwise both claim gets one explicit, auditable owner
+    /// instead of silent first-writer-wins. `Config::expand_catalog` appends one
+    /// entry per bare-namespace claim a catalog type wins, skipping any id
+    /// already written here by hand: a hand-written entry always wins, never
+    /// silently replaced by a generated one.
+    ///
+    /// See `docs/provider-types-and-catalog.md` §4. Today's resolution walks the
+    /// list and takes the first option only — [`Registry::provider_for`] — a
+    /// health-aware walk onto a later option on 429/529/503/unreachable is a
+    /// follow-up, not this pass.
+    #[serde(default)]
+    pub aliases: Vec<Alias>,
+}
+
+/// One bare name, and the namespaced ids that may serve it, in preference order.
+/// See [`Config::aliases`].
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Alias {
+    pub id: String,
+    /// Advertise this bare id to `GET /v1/models` with a `[1m]` suffix. See
+    /// `ModelSpec::context_1m` — same meaning, same reason it lives beside the
+    /// id rather than on the option.
+    #[serde(default)]
+    pub context_1m: bool,
+    /// At least one, checked in `Config::check_models`. Each names a namespaced
+    /// id — `<provider-id>/<model-id>` — never a glob: seeing what a bare name
+    /// resolves to should not itself require resolving a pattern. The doc calls
+    /// this out twice (§4's "Globs are forbidden here" and the Aliases Section's
+    /// own validation list); a bare-namespace claim on a *glob* is carried
+    /// instead on [`Provider::bare_reachable`], a different mechanism for a
+    /// different shape of name.
+    pub options: Vec<AliasOption>,
+}
+
+/// One option in an [`Alias`]'s fallback chain.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AliasOption {
+    /// A namespaced id: `<provider-id>/<model-id>`.
+    pub model: String,
 }
 
 /// Which model answers classification calls.
@@ -688,6 +875,8 @@ pub struct ResolvedProvider {
     /// rather than a `export` and a restart. The 403 says so instead.
     pub credential_absent: bool,
     pub models: Vec<ModelSpec>,
+    /// See [`Provider::bare_reachable`].
+    pub bare_reachable: BareReachability,
 }
 
 /// Bedrock's runtime endpoint is a function of the region.
@@ -731,8 +920,8 @@ impl Config {
         serde_json::from_value(value).map_err(|source| ConfigError::ParseSnapshot { source })
     }
 
-    /// Validate, then turn every credential reference into material through
-    /// `open`.
+    /// Expand every catalog-typed provider, validate, then turn every credential
+    /// reference into material through `open`.
     ///
     /// The opener is injected rather than called directly for two reasons that
     /// have not changed since it held an environment lookup. The whole path
@@ -742,15 +931,44 @@ impl Config {
     /// sealed blobs without either era knowing about the other. The AAD a
     /// sealed blob needs is the organization id, and this function has no
     /// business knowing one.
+    ///
+    /// `Config::expand_catalog` runs first, unconditionally — every caller of
+    /// `resolve` gets it for free, so there is no code path that reaches the
+    /// rest of this function with a catalog-typed provider still carrying
+    /// `None` where its type owns the fact. See `docs/provider-types-and-catalog.md`.
+    ///
+    /// Returns only the providers. [`Config::resolve_with_aliases`] is the same
+    /// work plus the expanded `aliases:` list — most callers (every test that
+    /// builds a registry just to resolve a model or two, `check_facts` in
+    /// `validate.rs`) have no use for it, and this is the form they already
+    /// call.
     pub fn resolve(self, open: Opener<'_>) -> Result<Vec<ResolvedProvider>, ConfigError> {
-        if self.providers.is_empty() {
+        self.resolve_with_aliases(open)
+            .map(|(providers, _)| providers)
+    }
+
+    /// [`Config::resolve`], plus the fully expanded `aliases:` — hand-written
+    /// entries and whatever `Config::expand_catalog` generated for a
+    /// bare-namespace claim, in one list. A caller that builds a [`Registry`]
+    /// for real resolution (as opposed to a test that only checks a few
+    /// providers came out right) needs this form: [`Registry::with_aliases`]
+    /// is what makes a bare catalog name resolve at all, and the generated half
+    /// of that list exists only inside the expansion this performs, not on the
+    /// document as written.
+    pub fn resolve_with_aliases(
+        self,
+        open: Opener<'_>,
+    ) -> Result<(Vec<ResolvedProvider>, Vec<Alias>), ConfigError> {
+        let expanded = self.expand_catalog()?;
+        let aliases = expanded.aliases.clone();
+        if expanded.providers.is_empty() {
             return Err(ConfigError::NoProviders);
         }
 
         let mut seen_ids = HashSet::new();
-        let mut resolved = Vec::with_capacity(self.providers.len());
+        let mut resolved = Vec::with_capacity(expanded.providers.len());
 
-        for provider in self.providers {
+        for provider in expanded.providers {
             if !seen_ids.insert(provider.id.clone()) {
                 return Err(ConfigError::DuplicateProvider(provider.id));
             }
@@ -762,25 +980,143 @@ impl Config {
             // whether anything was *named*, not whether anything was got.
             let credential_absent =
                 provider.optional && credential == Credential::None && provider.wants_credential();
+            // A catalog-typed provider always has one by now — `expand_catalog`
+            // fills it from the type. A custom provider that simply never named
+            // one is the one case this is still reachable for, and it is exactly
+            // as much a config error as it was before `wire` became an `Option`
+            // to let a typed provider omit it.
+            let wire = provider
+                .wire
+                .ok_or_else(|| ConfigError::MissingWire(provider.id.clone()))?;
+            let price_list = provider
+                .price_list
+                .clone()
+                .unwrap_or_else(|| wire.price_list().to_string());
+            // Catalog data only, deliberately — not every hand-written
+            // `Provider`. A custom provider's model ids are the operator's own
+            // business and were never checked against a price table before this
+            // feature existed; a catalog entry is *this repository's* data, so
+            // `data/providers.json` naming a model `data/models.json` cannot
+            // price is a mistake here, not a fact worth asking every custom
+            // provider's fixture, spool test and local-model-server document to
+            // also carry a real price key for.
+            if provider.provider_type != ProviderType::Custom {
+                check_prices(
+                    &provider.id,
+                    provider.transport.unwrap_or_default(),
+                    &price_list,
+                    &provider.models,
+                )?;
+            }
 
             resolved.push(ResolvedProvider {
                 id: provider.id,
-                wire: provider.wire,
-                transport: provider.transport,
+                wire,
+                transport: provider.transport.unwrap_or_default(),
                 base_url,
                 credential,
-                allow_client_credential: provider.allow_client_credential,
+                allow_client_credential: provider.allow_client_credential.unwrap_or(false),
                 strip_path_prefix: provider.strip_path_prefix,
-                price_list: provider
-                    .price_list
-                    .unwrap_or_else(|| provider.wire.price_list().to_string()),
-                billing: provider.billing,
+                price_list,
+                billing: provider.billing.unwrap_or_default(),
                 credential_absent,
                 models: provider.models,
+                bare_reachable: provider.bare_reachable,
             });
         }
 
-        Ok(resolved)
+        Ok((resolved, aliases))
+    }
+
+    /// Expand every catalog-typed provider into the shape the rest of this
+    /// module already knows how to resolve, and assign bare-namespace ownership
+    /// across the whole document. See `docs/provider-types-and-catalog.md`.
+    ///
+    /// A [`ProviderType::Custom`] provider — the default, and every provider in
+    /// a document written before this feature existed — is untouched.
+    ///
+    /// Two passes over `self.providers`, because bare-namespace ownership is a
+    /// question about the *whole* document (first claimant by position wins) and
+    /// cannot be answered while still looking at one provider at a time. The
+    /// first pass fills each catalog-typed provider's fixed fields and model
+    /// list and records which bare names/globs it would claim; the second
+    /// resolves the claims — writing a generated `aliases:` entry for a name, or
+    /// narrowing [`Provider::bare_reachable`] for a glob — now that every
+    /// provider's position is known.
+    fn expand_catalog(mut self) -> Result<Self, ConfigError> {
+        let hand_written: HashSet<String> =
+            self.aliases.iter().map(|alias| alias.id.clone()).collect();
+        // Name/glob -> the index of the first provider, by position, whose
+        // type claims it. `BTreeMap` rather than `HashMap` only so the second
+        // pass (and therefore any generated `aliases:` order) is deterministic;
+        // "first by position" is already decided by `or_insert` below regardless
+        // of which order this map is walked in afterward.
+        let mut claims: BTreeMap<String, usize> = BTreeMap::new();
+
+        for index in 0..self.providers.len() {
+            let provider_type = self.providers[index].provider_type;
+            if provider_type == ProviderType::Custom {
+                continue;
+            }
+            let entry = provider_type.entry().unwrap_or_else(|| {
+                unreachable!("{provider_type} is not Custom and every other type has a catalog row")
+            });
+
+            reject_catalog_owned_fields(&self.providers[index], provider_type)?;
+            let selected = expand_models(&self.providers[index], provider_type, entry)?;
+
+            for name in &entry.bare_namespace {
+                if selected.iter().any(|model| model.pattern() == name) {
+                    claims.entry(name.clone()).or_insert(index);
+                }
+            }
+
+            let provider = &mut self.providers[index];
+            provider.wire = Some(entry.wire);
+            provider.transport = Some(entry.transport);
+            provider.base_url = provider.base_url.take().or_else(|| entry.base_url.clone());
+            provider.strip_path_prefix = provider
+                .strip_path_prefix
+                .take()
+                .or_else(|| entry.strip_path_prefix.clone());
+            provider.allow_client_credential = Some(
+                provider
+                    .allow_client_credential
+                    .unwrap_or(entry.allow_client_credential),
+            );
+            provider.billing = Some(provider.billing.unwrap_or(entry.billing));
+            provider.price_list = provider
+                .price_list
+                .take()
+                .or_else(|| entry.price_list.clone());
+            provider.optional = provider.optional || entry.optional;
+            provider.models = selected;
+            // No bare reachability of its own until the second pass below says
+            // otherwise — every name this provider serves is namespaced-only
+            // unless a glob it named is also a claim it won.
+            provider.bare_reachable = BareReachability::Only(Vec::new());
+        }
+
+        for (name, &owner) in &claims {
+            if name.contains('*') {
+                let BareReachability::Only(globs) = &mut self.providers[owner].bare_reachable
+                else {
+                    unreachable!("every catalog-typed provider was set to `Only` above")
+                };
+                globs.push(name.clone());
+            } else if !hand_written.contains(name) {
+                let provider_id = self.providers[owner].id.clone();
+                self.aliases.push(Alias {
+                    id: name.clone(),
+                    context_1m: false,
+                    options: vec![AliasOption {
+                        model: format!("{provider_id}/{name}"),
+                    }],
+                });
+            }
+        }
+
+        Ok(self)
     }
 
     /// Every model id this config names, checked against the registry that
@@ -810,12 +1146,67 @@ impl Config {
             routing.check().map_err(Box::new)?;
             routing.check_servable(registry).map_err(Box::new)?;
         }
+        self.check_aliases(registry)?;
+        Ok(())
+    }
+
+    /// The hand-written half of `Config::aliases` — the document's own
+    /// `aliases:`, before `Config::expand_catalog` added anything to it.
+    ///
+    /// A generated entry is not re-checked here: it is built from a name a
+    /// catalog-typed provider actually selected and that same provider's own
+    /// id, so it resolves by construction — checking it would only re-verify
+    /// `expand_catalog`'s own arithmetic against the registry it fed. Checking
+    /// a hand-written one is the real job, the same reason `check_models`
+    /// checks `routing:` rather than trusting whoever wrote it.
+    fn check_aliases(&self, registry: &Registry) -> Result<(), ConfigError> {
+        for alias in &self.aliases {
+            if alias.options.is_empty() {
+                return Err(ConfigError::EmptyAlias {
+                    id: alias.id.clone(),
+                });
+            }
+            if registry.configures_model(&alias.id) {
+                return Err(ConfigError::AliasCollidesWithProviderModel {
+                    id: alias.id.clone(),
+                    provider: registry
+                        .provider_of(&alias.id)
+                        .map(|id| id.to_string())
+                        .unwrap_or_default(),
+                });
+            }
+            for option in &alias.options {
+                if option.model.contains('*') {
+                    return Err(ConfigError::AliasOptionIsGlob {
+                        id: alias.id.clone(),
+                        model: option.model.clone(),
+                    });
+                }
+                if !option.model.contains('/') {
+                    return Err(ConfigError::AliasOptionNotNamespaced {
+                        id: alias.id.clone(),
+                        model: option.model.clone(),
+                    });
+                }
+                if !registry.configures_model(&option.model) {
+                    return Err(ConfigError::AliasOptionUnresolvable {
+                        id: alias.id.clone(),
+                        model: option.model.clone(),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 }
 
 fn resolve_base_url(provider: &Provider) -> Result<String, ConfigError> {
-    let raw = match (&provider.base_url, provider.transport, &provider.region) {
+    // `expand_catalog` has already filled `transport` for a typed provider and
+    // left a custom one exactly as written; `unwrap_or_default` reads a still-
+    // absent one as `Http`, same as `Transport`'s own default did before this
+    // became an `Option` — see `Provider::wire` for why the field had to move.
+    let transport = provider.transport.unwrap_or_default();
+    let raw = match (&provider.base_url, transport, &provider.region) {
         (Some(url), _, _) => url.clone(),
         (None, Transport::Bedrock, Some(region)) => bedrock_base_url(region),
         (None, Transport::Bedrock, None) => {
@@ -835,6 +1226,159 @@ fn resolve_credential(provider: &Provider, open: Opener<'_>) -> Result<Credentia
     match &provider.credential {
         Some(sealed) => sealed_credential(provider, sealed, open),
         None => no_credential(provider),
+    }
+}
+
+/// Every model a catalog-typed provider names must price, or this refuses
+/// rather than let the config publish and have the first request to it come
+/// back with a silently-absent cost. "Missing prices are a build error, not a
+/// silent zero" — `docs/provider-types-and-catalog.md` §5.
+///
+/// Catalog-typed providers only, deliberately — see the call site in
+/// [`Config::resolve`] for why a [`ProviderType::Custom`] provider's models are
+/// not checked here.
+///
+/// A glob is skipped: it names no model on its own, only a pattern a real
+/// request name is captured into at resolve time, so there is nothing to look
+/// up until then — same reasoning as
+/// `catalog::tests::every_catalog_model_resolves_a_price`.
+///
+/// Bedrock is checked the way it is actually priced at request time —
+/// `classify::price_key` and `capture::InFlight::price_key` both key on the
+/// literal string `"bedrock"` rather than this provider's `price_list`,
+/// because `pricing::price_for` recognises that key and unwraps the inference-
+/// profile id itself. Checking any other way would validate a fact the request
+/// path does not act on.
+fn check_prices(
+    provider_id: &str,
+    transport: Transport,
+    price_list: &str,
+    models: &[ModelSpec],
+) -> Result<(), ConfigError> {
+    for model in models {
+        if model.pattern().contains('*') {
+            continue;
+        }
+        let runtime_key = model.upstream_template().unwrap_or_else(|| model.pattern());
+        let (list, key): (&str, &str) = match transport {
+            Transport::Bedrock => ("bedrock", runtime_key),
+            Transport::Http => (
+                model
+                    .price()
+                    .and_then(|p| p.list.as_deref())
+                    .unwrap_or(price_list),
+                model
+                    .price()
+                    .and_then(|p| p.key.as_deref())
+                    .unwrap_or(runtime_key),
+            ),
+        };
+        if crate::pricing::price_for(list, key).is_none() {
+            return Err(ConfigError::UnpricedModel {
+                provider: provider_id.to_string(),
+                model: model.pattern().to_string(),
+                list: list.to_string(),
+                key: key.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a catalog-typed provider that also spelled out a field its type
+/// fixes. "Only the credential and region remain user-configured" is the doc's
+/// own phrasing; this is what enforces it rather than silently overwriting
+/// whatever the document said with the catalog's answer, which would make the
+/// document lie about what the running provider actually does.
+fn reject_catalog_owned_fields(
+    provider: &Provider,
+    provider_type: ProviderType,
+) -> Result<(), ConfigError> {
+    let owned: [(&'static str, bool); 6] = [
+        ("wire", provider.wire.is_some()),
+        ("transport", provider.transport.is_some()),
+        ("base_url", provider.base_url.is_some()),
+        ("billing", provider.billing.is_some()),
+        (
+            "allow_client_credential",
+            provider.allow_client_credential.is_some(),
+        ),
+        ("strip_path_prefix", provider.strip_path_prefix.is_some()),
+    ];
+    for (field, set) in owned {
+        if set {
+            return Err(ConfigError::CatalogOwnedField {
+                provider: provider.id.clone(),
+                provider_type: provider_type.as_str(),
+                field,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A catalog-typed provider's model *selection*, expanded to full
+/// [`ModelSpec`]s. Empty `models:` means every catalog model — see
+/// [`Provider::models`] — otherwise each entry names a catalog id, bare (every
+/// catalog fact) or as a [`ModelSpec::Mapped`] override (catalog facts with
+/// specific fields replaced).
+fn expand_models(
+    provider: &Provider,
+    provider_type: ProviderType,
+    entry: &CatalogEntry,
+) -> Result<Vec<ModelSpec>, ConfigError> {
+    if provider.models.is_empty() {
+        return Ok(entry.models.iter().map(catalog_model_to_spec).collect());
+    }
+
+    provider
+        .models
+        .iter()
+        .map(|requested| {
+            let catalog_model = entry
+                .models
+                .iter()
+                .find(|model| model.id == requested.pattern())
+                .ok_or_else(|| ConfigError::UnknownCatalogModel {
+                    provider: provider.id.clone(),
+                    provider_type: provider_type.as_str(),
+                    model: requested.pattern().to_string(),
+                })?;
+            Ok(merge_model(requested, catalog_model))
+        })
+        .collect()
+}
+
+fn catalog_model_to_spec(model: &crate::catalog::CatalogModel) -> ModelSpec {
+    ModelSpec::Mapped {
+        id: model.id.clone(),
+        upstream_id: Some(model.upstream_id.clone()),
+        context_1m: model.context_1m,
+        capabilities: model.capabilities.clone(),
+        price: model.price.clone(),
+    }
+}
+
+/// Layer a document's override onto a catalog model's defaults. See
+/// [`Capabilities::overriding`] for the same rule applied to capability flags.
+fn merge_model(requested: &ModelSpec, catalog: &crate::catalog::CatalogModel) -> ModelSpec {
+    match requested {
+        ModelSpec::Bare(_) => catalog_model_to_spec(catalog),
+        ModelSpec::Mapped {
+            upstream_id,
+            context_1m,
+            capabilities,
+            price,
+            ..
+        } => ModelSpec::Mapped {
+            id: catalog.id.clone(),
+            upstream_id: upstream_id
+                .clone()
+                .or_else(|| Some(catalog.upstream_id.clone())),
+            context_1m: *context_1m || catalog.context_1m,
+            capabilities: capabilities.overriding(&catalog.capabilities),
+            price: price.clone().or_else(|| catalog.price.clone()),
+        },
     }
 }
 
@@ -859,8 +1403,11 @@ fn sealed_credential(
             },
         })
     };
+    // See `resolve_base_url`: `expand_catalog` has already filled this for a
+    // typed provider, and a custom one keeps `Transport`'s old default.
+    let transport = provider.transport.unwrap_or_default();
 
-    match (provider.transport, sealed) {
+    match (transport, sealed) {
         (Transport::Bedrock, SealedCredential::BedrockBearer { token }) => {
             Ok(Credential::BedrockBearer(unseal(token, "bearer token")?))
         }
@@ -898,13 +1445,13 @@ fn sealed_credential(
         }
         (Transport::Bedrock, other) => Err(ConfigError::WrongCredentialKind {
             provider: provider.id.clone(),
-            transport: provider.transport,
+            transport,
             found: other.kind(),
             expected: "a Bedrock bearer token, or an AWS access key",
         }),
         (Transport::Http, other) => Err(ConfigError::WrongCredentialKind {
             provider: provider.id.clone(),
-            transport: provider.transport,
+            transport,
             found: other.kind(),
             expected: "an API key",
         }),
@@ -921,16 +1468,16 @@ fn sealed_credential(
 /// `ModelFacts.unavailable` can be true for bedrock and routing's decline path
 /// sees a case it never did before R1.
 fn no_credential(provider: &Provider) -> Result<Credential, ConfigError> {
-    if provider.optional || provider.allow_client_credential {
+    if provider.optional || provider.allow_client_credential.unwrap_or(false) {
         return Ok(Credential::None);
     }
-    match provider.transport {
+    match provider.transport.unwrap_or_default() {
         // An HTTP provider naming nothing is the local-model-server case: an
         // upstream that wants no credential, where attaching none is correct.
         Transport::Http => Ok(Credential::None),
         Transport::Bedrock => Err(ConfigError::WrongCredentialKind {
             provider: provider.id.clone(),
-            transport: provider.transport,
+            transport: provider.transport.unwrap_or_default(),
             found: "no credential",
             expected: "a Bedrock bearer token, or an AWS access key",
         }),
@@ -939,7 +1486,7 @@ fn no_credential(provider: &Provider) -> Result<Credential, ConfigError> {
 
 /// Absent material on a provider that has somewhere to fall back to.
 fn blank_or_refuse(provider: &Provider, reason: &str) -> Result<Credential, ConfigError> {
-    if provider.allow_client_credential || provider.optional {
+    if provider.allow_client_credential.unwrap_or(false) || provider.optional {
         Ok(Credential::None)
     } else {
         Err(ConfigError::CredentialUnavailable {
@@ -2305,5 +2852,249 @@ providers:
                 if found == "no credential"),
             "{err:?}"
         );
+    }
+
+    // ---- Provider types and the model catalog --------------------------
+    //
+    // docs/provider-types-and-catalog.md. `structural_opener()` throughout:
+    // every catalog type in this pass is HTTP with no `allow_client_credential`
+    // requirement forcing a real key, and Bedrock's own tests mark themselves
+    // `optional` for the same reason -- these are about expansion, not about
+    // the credential path already covered above.
+
+    #[test]
+    fn a_type_and_nothing_else_expands_to_every_catalog_model() {
+        let yaml = r#"
+providers:
+  - id: anthropic
+    type: anthropic-subscription
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&structural_opener())
+            .expect("a bare type expands");
+        let provider = &providers[0];
+        assert_eq!(provider.wire, Wire::AnthropicMessages);
+        assert_eq!(provider.base_url, "https://api.anthropic.com");
+        assert_eq!(provider.billing, Billing::Subscription);
+        assert!(provider.allow_client_credential);
+        let names: Vec<&str> = provider.models.iter().map(|m| m.pattern()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "claude-opus-5",
+                "claude-sonnet-5",
+                "claude-haiku-4-5",
+                "claude-*"
+            ],
+            "no `models:` means every catalog model, in catalog order"
+        );
+    }
+
+    #[test]
+    fn a_typed_provider_that_also_states_wire_is_refused() {
+        let yaml = r#"
+providers:
+  - id: anthropic
+    type: anthropic-subscription
+    wire: openai_responses
+"#;
+        let err = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&structural_opener())
+            .expect_err("wire belongs to the type");
+        match err {
+            ConfigError::CatalogOwnedField {
+                provider, field, ..
+            } => {
+                assert_eq!(provider, "anthropic");
+                assert_eq!(field, "wire");
+            }
+            other => panic!("expected CatalogOwnedField, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_typed_providers_model_list_restricts_to_what_it_names() {
+        let yaml = r#"
+providers:
+  - id: anthropic
+    type: anthropic-subscription
+    models: [claude-opus-5]
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&structural_opener())
+            .unwrap();
+        assert_eq!(providers[0].models.len(), 1);
+        assert_eq!(providers[0].models[0].pattern(), "claude-opus-5");
+    }
+
+    #[test]
+    fn naming_a_model_the_type_does_not_serve_is_refused() {
+        let yaml = r#"
+providers:
+  - id: anthropic
+    type: anthropic-subscription
+    models: [gpt-5.2]
+"#;
+        let err = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&structural_opener())
+            .expect_err("gpt-5.2 is not in anthropic-subscription's catalog");
+        assert!(
+            matches!(&err, ConfigError::UnknownCatalogModel { model, .. } if model == "gpt-5.2"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_mapped_override_merges_onto_the_catalog_default_rather_than_replacing_it() {
+        let yaml = r#"
+providers:
+  - id: anthropic
+    type: anthropic-subscription
+    models:
+      - id: claude-haiku-4-5
+        supports_effort: true
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&structural_opener())
+            .unwrap();
+        let haiku = &providers[0].models[0];
+        let caps = haiku.capabilities();
+        // Overridden explicitly.
+        assert_eq!(caps.supports_effort, Some(true));
+        // Left alone: the catalog's own restrictions for this model, not wiped
+        // out by writing one field.
+        assert_eq!(caps.supports_adaptive_thinking, Some(false));
+        assert_eq!(caps.supports_mid_conversation_system, Some(false));
+        assert_eq!(caps.max_input_tokens, Some(200_000));
+        assert_eq!(haiku.upstream_template(), Some("claude-haiku-4-5"));
+    }
+
+    #[test]
+    fn the_bare_namespace_goes_to_the_first_provider_by_position() {
+        let yaml = r#"
+providers:
+  - id: anthropic
+    type: anthropic-subscription
+    models: [claude-opus-5]
+  - id: anthropic-platform
+    type: anthropic-platform
+    models: [claude-opus-5]
+"#;
+        let (providers, aliases) = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve_with_aliases(&structural_opener())
+            .unwrap();
+
+        let alias = aliases
+            .iter()
+            .find(|a| a.id == "claude-opus-5")
+            .expect("a generated alias for the winning name");
+        assert_eq!(alias.options.len(), 1, "no fallback generated by default");
+        assert_eq!(alias.options[0].model, "anthropic/claude-opus-5");
+
+        let registry = Registry::build(providers).unwrap().with_aliases(&aliases);
+        // The winner: bare and namespaced both resolve.
+        assert!(registry
+            .resolve("claude-opus-5", Wire::AnthropicMessages)
+            .is_ok());
+        assert!(registry
+            .resolve("anthropic/claude-opus-5", Wire::AnthropicMessages)
+            .is_ok());
+        // The second provider of the same namespace-claiming type: reachable
+        // namespaced, but the bare name is the first provider's alone.
+        assert!(registry
+            .resolve("anthropic-platform/claude-opus-5", Wire::AnthropicMessages)
+            .is_ok());
+        let bare = registry
+            .resolve("claude-opus-5", Wire::AnthropicMessages)
+            .expect("the winner's own resolution");
+        assert_eq!(
+            bare.provider_id, "anthropic",
+            "position order: the first provider by position wins the bare name, \
+             never the second"
+        );
+    }
+
+    #[test]
+    fn a_hand_written_alias_is_not_replaced_by_a_generated_one() {
+        let yaml = r#"
+providers:
+  - id: opencode-go
+    type: opencode-go
+  - id: anthropic
+    type: anthropic-subscription
+    models: [claude-opus-5]
+
+aliases:
+  - id: claude-opus-5
+    options:
+      - model: opencode-go/glm-5.3
+"#;
+        let (_, aliases) = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve_with_aliases(&structural_opener())
+            .unwrap();
+        let matching: Vec<&Alias> = aliases.iter().filter(|a| a.id == "claude-opus-5").collect();
+        assert_eq!(matching.len(), 1, "the hand-written entry, not a duplicate");
+        assert_eq!(matching[0].options[0].model, "opencode-go/glm-5.3");
+    }
+
+    #[test]
+    fn a_type_naming_an_unknown_model_id_on_a_bedrock_provider_still_needs_a_region() {
+        // Bedrock's own catalog row has no `bare_namespace`, and `region:`
+        // stays user-configured -- the one field the doc names alongside the
+        // credential.
+        let yaml = r#"
+providers:
+  - id: bedrock
+    type: bedrock
+    region: us-east-1
+    optional: true
+"#;
+        let providers = Config::from_yaml(yaml, "test")
+            .unwrap()
+            .resolve(&structural_opener())
+            .expect("region is user-configured, not catalog-owned");
+        assert_eq!(providers[0].transport, Transport::Bedrock);
+        assert_eq!(
+            providers[0].base_url,
+            "https://bedrock-runtime.us-east-1.amazonaws.com"
+        );
+        assert!(
+            providers[0]
+                .models
+                .iter()
+                .any(|m| m.pattern() == "bedrock-claude-opus-5"),
+            "{:?}",
+            providers[0].models
+        );
+    }
+
+    #[test]
+    fn every_field_the_catalog_owns_is_refused_the_same_way() {
+        for (field, line) in [
+            ("transport", "transport: bedrock"),
+            ("base_url", "base_url: https://example.com"),
+            ("billing", "billing: metered"),
+            ("allow_client_credential", "allow_client_credential: true"),
+            ("strip_path_prefix", "strip_path_prefix: /v1"),
+        ] {
+            let yaml = format!(
+                "providers:\n  - id: anthropic\n    type: anthropic-subscription\n    {line}\n"
+            );
+            let err = Config::from_yaml(&yaml, "test")
+                .unwrap()
+                .resolve(&structural_opener())
+                .unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::CatalogOwnedField { field: f, .. } if *f == field),
+                "{field}: {err:?}"
+            );
+        }
     }
 }

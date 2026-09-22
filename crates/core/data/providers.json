@@ -1,0 +1,164 @@
+{
+  "_comment": "The provider-type catalog: docs/provider-types-and-catalog.md. Each top-level key is a ProviderType::catalog_key(). Picking a type and supplying a credential (plus, for bedrock, a region) is meant to be the whole of setting a provider up -- everything else here is fixed by the type. `bare_namespace` is the set of bare model names/globs this type claims if it is the first provider of a namespace-claiming type in the document (config::assign_bare_namespaces); an empty list means every model this type serves is reachable only as `<provider-id>/<model-id>`, never bare, by design (opencode-go and bedrock -- see the doc's collision and billing-surprise rationale). `price` on a model is optional and defaults to `{list: <this type's price_list, or the wire's own>, key: <upstream_id>}`; it exists to be overridden, not filled in for every entry -- see crates/core/src/pricing.rs and data/models.json, which this file's every price key must resolve against (crates/core/src/catalog.rs has a test for it).",
+  "anthropic-subscription": {
+    "wire": "anthropic_messages",
+    "transport": "http",
+    "base_url": "https://api.anthropic.com",
+    "allow_client_credential": true,
+    "billing": "subscription",
+    "bare_namespace": ["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5", "claude-*"],
+    "models": [
+      {
+        "id": "claude-opus-5",
+        "upstream_id": "claude-opus-5",
+        "context_1m": true
+      },
+      {
+        "id": "claude-sonnet-5",
+        "upstream_id": "claude-sonnet-5",
+        "context_1m": true
+      },
+      {
+        "id": "claude-haiku-4-5",
+        "upstream_id": "claude-haiku-4-5",
+        "max_input_tokens": 200000,
+        "supports_adaptive_thinking": false,
+        "supports_effort": false,
+        "supports_mid_conversation_system": false,
+        "supports_native_structured_output": true
+      },
+      {
+        "id": "claude-*",
+        "upstream_id": "claude-*"
+      }
+    ]
+  },
+  "anthropic-platform": {
+    "wire": "anthropic_messages",
+    "transport": "http",
+    "base_url": "https://api.anthropic.com",
+    "billing": "metered",
+    "bare_namespace": ["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5", "claude-*"],
+    "models": [
+      {
+        "id": "claude-opus-5",
+        "upstream_id": "claude-opus-5",
+        "context_1m": true
+      },
+      {
+        "id": "claude-sonnet-5",
+        "upstream_id": "claude-sonnet-5",
+        "context_1m": true
+      },
+      {
+        "id": "claude-haiku-4-5",
+        "upstream_id": "claude-haiku-4-5",
+        "max_input_tokens": 200000,
+        "supports_adaptive_thinking": false,
+        "supports_effort": false,
+        "supports_mid_conversation_system": false,
+        "supports_native_structured_output": true
+      },
+      {
+        "id": "claude-*",
+        "upstream_id": "claude-*"
+      }
+    ]
+  },
+  "openai-subscription": {
+    "wire": "openai_responses",
+    "transport": "http",
+    "base_url": "https://chatgpt.com/backend-api/codex",
+    "strip_path_prefix": "/v1",
+    "allow_client_credential": true,
+    "billing": "subscription",
+    "bare_namespace": ["gpt-5.2", "gpt-5.4", "gpt-*"],
+    "models": [
+      {
+        "id": "gpt-5.2",
+        "upstream_id": "gpt-5.2"
+      },
+      {
+        "id": "gpt-5.4",
+        "upstream_id": "gpt-5.4"
+      },
+      {
+        "id": "gpt-*",
+        "upstream_id": "gpt-*"
+      }
+    ]
+  },
+  "openai-platform": {
+    "wire": "openai_responses",
+    "transport": "http",
+    "base_url": "https://api.openai.com",
+    "billing": "metered",
+    "bare_namespace": ["gpt-5.2", "gpt-5.4", "gpt-*"],
+    "models": [
+      {
+        "id": "gpt-5.2",
+        "upstream_id": "gpt-5.2"
+      },
+      {
+        "id": "gpt-5.4",
+        "upstream_id": "gpt-5.4"
+      },
+      {
+        "id": "gpt-*",
+        "upstream_id": "gpt-*"
+      }
+    ]
+  },
+  "opencode-go": {
+    "wire": "anthropic_messages",
+    "transport": "http",
+    "base_url": "https://opencode.ai/zen/go",
+    "billing": "subscription",
+    "price_list": "opencode-go",
+    "optional": true,
+    "bare_namespace": [],
+    "models": [
+      {
+        "id": "deepseek-v4-pro",
+        "upstream_id": "deepseek-v4-pro"
+      },
+      {
+        "id": "glm-5.3",
+        "upstream_id": "glm-5.3"
+      },
+      {
+        "id": "*",
+        "upstream_id": "*"
+      }
+    ]
+  },
+  "bedrock": {
+    "wire": "anthropic_messages",
+    "transport": "bedrock",
+    "bare_namespace": [],
+    "models": [
+      {
+        "id": "bedrock-claude-opus-5",
+        "upstream_id": "us.anthropic.claude-opus-5",
+        "context_1m": true,
+        "price": {"list": "anthropic", "key": "claude-opus-5"}
+      },
+      {
+        "id": "bedrock-claude-sonnet-5",
+        "upstream_id": "us.anthropic.claude-sonnet-5",
+        "context_1m": true,
+        "price": {"list": "anthropic", "key": "claude-sonnet-5"}
+      },
+      {
+        "id": "bedrock-claude-haiku-4-5",
+        "upstream_id": "us.anthropic.claude-haiku-4-5",
+        "max_input_tokens": 200000,
+        "supports_adaptive_thinking": false,
+        "supports_effort": false,
+        "supports_mid_conversation_system": false,
+        "supports_native_structured_output": true,
+        "price": {"list": "anthropic", "key": "claude-haiku-4-5"}
+      }
+    ]
+  }
+}

@@ -229,6 +229,67 @@ pub enum ValidationError {
         reason: String,
         message: String,
     },
+
+    // --- catalog: docs/provider-types-and-catalog.md -----------------------
+    MissingWire {
+        provider: String,
+        message: String,
+    },
+    /// A catalog-typed provider's document also spelled out a field its type
+    /// fixes — `field` is one of `wire`/`transport`/`base_url`/`billing`/
+    /// `allow_client_credential`/`strip_path_prefix`.
+    CatalogOwnedField {
+        provider: String,
+        provider_type: String,
+        field: String,
+        message: String,
+    },
+    /// A catalog-typed provider's `models:` names an id its type's catalog does
+    /// not serve.
+    UnknownCatalogModel {
+        provider: String,
+        provider_type: String,
+        model: String,
+        message: String,
+    },
+    EmptyAlias {
+        id: String,
+        message: String,
+    },
+    AliasOptionIsGlob {
+        id: String,
+        model: String,
+        message: String,
+    },
+    AliasOptionNotNamespaced {
+        id: String,
+        model: String,
+        message: String,
+    },
+    /// An alias option names a namespaced id no provider actually serves.
+    AliasOptionUnresolvable {
+        id: String,
+        model: String,
+        message: String,
+    },
+    /// A bare id is reachable two ways — a top-level alias, and a provider that
+    /// also serves it directly — which is exactly the ambiguity `aliases:`
+    /// exists to remove.
+    AliasCollidesWithProviderModel {
+        id: String,
+        provider: String,
+        message: String,
+    },
+    /// A model resolves no price under `pricing::price_for` — a publish-time
+    /// refusal rather than a request that silently costs nothing. See
+    /// `Config::check_prices`.
+    UnpricedModel {
+        provider: String,
+        model: String,
+        list: String,
+        key: String,
+        message: String,
+    },
 }
 
 /// Check a candidate snapshot.
@@ -255,13 +316,18 @@ pub fn validate(document: serde_json::Value) -> ValidationReport {
     };
 
     let routing_model_id = config.routing.as_ref().map(|r| r.model_id.clone());
-    let providers = match config.clone().resolve(&config::structural_opener()) {
-        Ok(providers) => providers,
+    let (providers, aliases) = match config
+        .clone()
+        .resolve_with_aliases(&config::structural_opener())
+    {
+        Ok(result) => result,
         Err(err) => return ValidationReport::refused(from_config_error(err)),
     };
 
     let registry = match Registry::build(providers) {
-        Ok(registry) => registry.advertising(routing_model_id),
+        Ok(registry) => registry
+            .with_aliases(&aliases)
+            .advertising(routing_model_id),
         Err(err) => return ValidationReport::refused(from_resolve_error(err)),
     };
 
@@ -310,6 +376,56 @@ fn from_config_error(err: config::ConfigError) -> ValidationError {
             message,
         },
         E::Routing(source) => from_routing_error(*source),
+        E::MissingWire(provider) => ValidationError::MissingWire { provider, message },
+        E::CatalogOwnedField {
+            provider,
+            provider_type,
+            field,
+        } => ValidationError::CatalogOwnedField {
+            provider,
+            provider_type: provider_type.to_string(),
+            field: field.to_string(),
+            message,
+        },
+        E::UnknownCatalogModel {
+            provider,
+            provider_type,
+            model,
+        } => ValidationError::UnknownCatalogModel {
+            provider,
+            provider_type: provider_type.to_string(),
+            model,
+            message,
+        },
+        E::EmptyAlias { id } => ValidationError::EmptyAlias { id, message },
+        E::AliasOptionIsGlob { id, model } => {
+            ValidationError::AliasOptionIsGlob { id, model, message }
+        }
+        E::AliasOptionNotNamespaced { id, model } => {
+            ValidationError::AliasOptionNotNamespaced { id, model, message }
+        }
+        E::AliasOptionUnresolvable { id, model } => {
+            ValidationError::AliasOptionUnresolvable { id, model, message }
+        }
+        E::AliasCollidesWithProviderModel { id, provider } => {
+            ValidationError::AliasCollidesWithProviderModel {
+                id,
+                provider,
+                message,
+            }
+        }
+        E::UnpricedModel {
+            provider,
+            model,
+            list,
+            key,
+        } => ValidationError::UnpricedModel {
+            provider,
+            model,
+            list,
+            key,
+            message,
+        },
     }
 }
 
@@ -1452,5 +1568,179 @@ mod tests {
         assert_eq!(json["errors"][0]["kind"], json!("UnknownDefaultTier"));
         assert_eq!(json["errors"][0]["tier"], json!("t9"));
         assert!(json["errors"][0]["message"].is_string());
+    }
+
+    // ---- Provider types and the model catalog ---------------------------
+    //
+    // docs/provider-types-and-catalog.md. These build their own documents
+    // rather than perturbing `base()`, which is already a `type: custom`
+    // (implicit) provider with every field spelled out by hand.
+
+    fn typed(providers: Value) -> Value {
+        json!({ "providers": providers })
+    }
+
+    #[test]
+    fn a_typed_provider_that_restates_a_catalog_owned_field_is_refused() {
+        let document = typed(json!([{
+            "id": "anthropic",
+            "type": "anthropic-subscription",
+            "billing": "metered",
+        }]));
+        match refusal(document) {
+            ValidationError::CatalogOwnedField {
+                provider,
+                provider_type,
+                field,
+                ..
+            } => {
+                assert_eq!(provider, "anthropic");
+                assert_eq!(provider_type, "anthropic-subscription");
+                assert_eq!(field, "billing");
+            }
+            other => panic!("expected CatalogOwnedField, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_typed_provider_naming_a_model_its_type_does_not_serve_is_refused() {
+        let document = typed(json!([{
+            "id": "anthropic",
+            "type": "anthropic-subscription",
+            "models": ["gpt-5.2"],
+        }]));
+        match refusal(document) {
+            ValidationError::UnknownCatalogModel {
+                provider, model, ..
+            } => {
+                assert_eq!(provider, "anthropic");
+                assert_eq!(model, "gpt-5.2");
+            }
+            other => panic!("expected UnknownCatalogModel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_typed_provider_with_no_wire_and_no_type_is_refused_by_name() {
+        // Not a typed provider at all -- `type:` absent means `custom`, and a
+        // custom provider that also forgot `wire:` gets the same refusal it
+        // always did, now under its own name rather than a serde parse error.
+        let document = typed(json!([{
+            "id": "anthropic",
+            "base_url": "https://api.anthropic.com",
+            "models": ["claude-opus-5"],
+        }]));
+        match refusal(document) {
+            ValidationError::MissingWire { provider, .. } => assert_eq!(provider, "anthropic"),
+            other => panic!("expected MissingWire, got {other:?}"),
+        }
+    }
+
+    fn opus_subscription() -> Value {
+        json!({
+            "id": "anthropic",
+            "type": "anthropic-subscription",
+            "models": ["claude-opus-5"],
+        })
+    }
+
+    #[test]
+    fn an_alias_with_no_options_is_refused() {
+        let document = json!({
+            "providers": [opus_subscription()],
+            "aliases": [{ "id": "opus", "options": [] }],
+        });
+        match refusal(document) {
+            ValidationError::EmptyAlias { id, .. } => assert_eq!(id, "opus"),
+            other => panic!("expected EmptyAlias, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_alias_option_naming_a_glob_is_refused() {
+        let document = json!({
+            "providers": [opus_subscription()],
+            "aliases": [{
+                "id": "opus",
+                "options": [{ "model": "anthropic/claude-*" }],
+            }],
+        });
+        match refusal(document) {
+            ValidationError::AliasOptionIsGlob { id, model, .. } => {
+                assert_eq!(id, "opus");
+                assert_eq!(model, "anthropic/claude-*");
+            }
+            other => panic!("expected AliasOptionIsGlob, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_alias_option_that_is_not_namespaced_is_refused() {
+        let document = json!({
+            "providers": [opus_subscription()],
+            "aliases": [{
+                "id": "opus",
+                "options": [{ "model": "claude-opus-5" }],
+            }],
+        });
+        match refusal(document) {
+            ValidationError::AliasOptionNotNamespaced { id, model, .. } => {
+                assert_eq!(id, "opus");
+                assert_eq!(model, "claude-opus-5");
+            }
+            other => panic!("expected AliasOptionNotNamespaced, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_alias_option_naming_a_namespaced_id_nobody_serves_is_refused() {
+        let document = json!({
+            "providers": [opus_subscription()],
+            "aliases": [{
+                "id": "opus",
+                "options": [{ "model": "anthropic/claude-sonnet-5" }],
+            }],
+        });
+        match refusal(document) {
+            ValidationError::AliasOptionUnresolvable { id, model, .. } => {
+                assert_eq!(id, "opus");
+                assert_eq!(model, "anthropic/claude-sonnet-5");
+            }
+            other => panic!("expected AliasOptionUnresolvable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_alias_id_that_collides_with_a_custom_providers_own_model_is_refused() {
+        // `base()`'s provider is `type: custom` (implicit) and bare-serves
+        // `claude-opus-5` directly -- exactly the ambiguity `aliases:` exists to
+        // remove: which one answers when the two disagree?
+        let document = with(|d| {
+            d["aliases"] = json!([{
+                "id": "claude-opus-5",
+                "options": [{ "model": "anthropic/claude-haiku-4-5" }],
+            }]);
+        });
+        match refusal(document) {
+            ValidationError::AliasCollidesWithProviderModel { id, provider, .. } => {
+                assert_eq!(id, "claude-opus-5");
+                assert_eq!(provider, "anthropic");
+            }
+            other => panic!("expected AliasCollidesWithProviderModel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_custom_providers_model_is_never_price_checked() {
+        // `check_prices` only ever looks at catalog-typed providers —
+        // `Config::resolve`'s own doc says why — so a custom provider naming a
+        // model nobody has ever priced stays exactly as valid as it always was.
+        let document = with(|d| {
+            d["providers"][0]["models"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("a-model-nobody-priced"));
+        });
+        assert!(validate(document).ok);
     }
 }

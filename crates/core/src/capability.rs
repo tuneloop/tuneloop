@@ -350,6 +350,34 @@ impl Capabilities {
         *self == Capabilities::default()
     }
 
+    /// Layer a specific override on top of a catalog default, field by field.
+    ///
+    /// `self` wins wherever it states something; `base` fills whatever `self`
+    /// leaves absent. Used by `Config::expand_catalog` to let a catalog-typed
+    /// provider's `ModelSpec::Mapped` entry override *some* of a catalog
+    /// model's declared capabilities without having to restate the rest —
+    /// the same "absent is permissive, `Some` is a claim" polarity this module
+    /// has everywhere else, applied one more time to two sources instead of one.
+    pub fn overriding(&self, base: &Capabilities) -> Capabilities {
+        Capabilities {
+            supports_adaptive_thinking: self
+                .supports_adaptive_thinking
+                .or(base.supports_adaptive_thinking),
+            supports_effort: self.supports_effort.or(base.supports_effort),
+            supports_native_structured_output: self
+                .supports_native_structured_output
+                .or(base.supports_native_structured_output),
+            supports_mid_conversation_system: self
+                .supports_mid_conversation_system
+                .or(base.supports_mid_conversation_system),
+            reasoning_effort_levels: self
+                .reasoning_effort_levels
+                .clone()
+                .or_else(|| base.reasoning_effort_levels.clone()),
+            max_input_tokens: self.max_input_tokens.or(base.max_input_tokens),
+        }
+    }
+
     /// Whether [`LONG_CONTEXT_BETA`] must come off before this model sees it.
     ///
     /// Derived from `max_input_tokens` rather than stored beside it, for the

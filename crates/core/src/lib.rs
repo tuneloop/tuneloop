@@ -3,6 +3,7 @@ pub mod blob;
 pub mod cache;
 pub mod cache_redis;
 pub mod capability;
+pub mod catalog;
 pub mod classify;
 pub mod config;
 pub mod constants;

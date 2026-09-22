@@ -1340,8 +1340,13 @@ fn build_worker(
     // for another organization fails here too, and a snapshot naming an
     // environment variable is refused rather than handed this pod's own.
     let open: Opener<'_> = &config::snapshot_opener(config_key, &snapshot.org_id);
-    let providers = config.clone().resolve(open).map_err(|e| e.to_string())?;
-    let registry = Registry::build(providers).map_err(|e| e.to_string())?;
+    let (providers, aliases) = config
+        .clone()
+        .resolve_with_aliases(open)
+        .map_err(|e| e.to_string())?;
+    let registry = Registry::build(providers)
+        .map_err(|e| e.to_string())?
+        .with_aliases(&aliases);
 
     // Every model id the configuration names, checked in one place rather than
     // here alone — `routing:` included, which this binary never reads.

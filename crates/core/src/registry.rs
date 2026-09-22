@@ -9,12 +9,15 @@
 //! speaking client can be served by an `anthropic` upstream or a `bedrock` one,
 //! and the difference is the forwarder's problem, not the caller's.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use regex::Regex;
 
 use crate::capability::Capabilities;
-use crate::config::{Billing, Credential, ResolvedProvider, Transport, Wire};
+use crate::config::{
+    Alias, BareReachability, Billing, Credential, ResolvedProvider, Transport, Wire,
+};
 use crate::translate::{adapter_exists, Translation};
 
 #[derive(Debug, thiserror::Error)]
@@ -101,8 +104,15 @@ struct Pattern {
 pub struct Registry {
     providers: Vec<ResolvedProvider>,
     /// Exact model name -> (provider index, upstream template, advertise as `[1m]`).
+    ///
+    /// Holds two spellings of most entries: the bare pattern a provider wrote
+    /// (only when `ResolvedProvider::bare_reachable` allows it) and the
+    /// namespaced `<provider-id>/<pattern>` form, which every provider gets
+    /// unconditionally — see `Registry::build`'s doc and
+    /// `docs/provider-types-and-catalog.md` §2.
     exact: HashMap<String, (usize, Option<String>, bool)>,
-    /// What a model declines to serve, by exact id.
+    /// What a model declines to serve, by exact id (bare or namespaced,
+    /// whichever `exact` above holds it under).
     ///
     /// A separate map rather than a fourth slot on `exact` because only an
     /// exact entry can carry one: a glob is a `ModelSpec::Bare` and has nowhere
@@ -110,8 +120,13 @@ pub struct Registry {
     /// therefore permissive. See `crate::capability` for why absent is
     /// permissive rather than unknown-and-refused.
     capabilities: HashMap<String, Capabilities>,
-    /// Wildcard patterns, most specific first.
+    /// Wildcard patterns, most specific first. Same two-spelling rule as
+    /// `exact`: a bare glob only when the provider allows it, a namespaced one
+    /// always.
     patterns: Vec<Pattern>,
+    /// Bare id -> namespaced ids, in preference order. See
+    /// [`Registry::with_aliases`] and `Config::aliases`.
+    aliases: HashMap<String, Vec<String>>,
     /// The id that means "route this", when routing is configured.
     ///
     /// Held here only to be *advertised*: it is not a model, it resolves to
@@ -121,6 +136,22 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Index every provider's models, bare and namespaced.
+    ///
+    /// **Two entries per model, not one.** `<provider-id>/<pattern>` is
+    /// inserted unconditionally — this is what makes a namespaced id always
+    /// resolve, custom provider or catalog-typed, and is the mechanical core of
+    /// the doc's §2 "Resolution Order" step 1. The bare `pattern` on its own is
+    /// inserted only when `ResolvedProvider::bare_reachable` says this provider
+    /// may claim it directly: [`BareReachability::All`] for a
+    /// [`crate::catalog::ProviderType::Custom`] provider (every provider before
+    /// this feature existed, and every one that stays hand-written), or the
+    /// narrow [`BareReachability::Only`] list a catalog-typed provider's won
+    /// bare-namespace globs populate — see `Config::expand_catalog`. A catalog
+    /// type's *exact* bare names are deliberately never in that list; they are
+    /// reachable bare only through [`Registry::with_aliases`], never through
+    /// this direct path — see the doc's §3 and §4 for why an exact name and a
+    /// glob take different mechanisms to the same bare reachability.
     pub fn build(providers: Vec<ResolvedProvider>) -> Result<Self, ResolveError> {
         let mut exact = HashMap::new();
         let mut capabilities: HashMap<String, Capabilities> = HashMap::new();
@@ -129,7 +160,19 @@ impl Registry {
         for (index, provider) in providers.iter().enumerate() {
             for spec in &provider.models {
                 let pattern = spec.pattern();
-                let template = spec.upstream_template().map(str::to_string);
+                // Always the model's own pattern when nothing renames it —
+                // never "whatever string the caller looked this entry up by".
+                // The two coincide for a bare lookup, which is why this was
+                // invisible before every provider also got a namespaced entry:
+                // resolving `anthropic/claude-opus-5` through a `None` template
+                // must still send `claude-opus-5` upstream, not the id with the
+                // `anthropic/` prefix still on it.
+                let template = Some(spec.upstream_template().unwrap_or(pattern).to_string());
+                let namespaced = format!("{}/{pattern}", provider.id);
+                let bare_ok = match &provider.bare_reachable {
+                    BareReachability::All => true,
+                    BareReachability::Only(claimed) => claimed.iter().any(|c| c == pattern),
+                };
 
                 if pattern.contains('*') {
                     let regex =
@@ -138,27 +181,46 @@ impl Registry {
                             pattern: pattern.to_string(),
                             source,
                         })?;
+                    if bare_ok {
+                        patterns.push(Pattern {
+                            source: pattern.to_string(),
+                            regex: regex.clone(),
+                            provider: index,
+                            upstream_template: template.clone(),
+                            specificity: pattern.chars().filter(|c| *c != '*').count(),
+                        });
+                    }
+                    let namespaced_regex =
+                        compile_glob(&namespaced).map_err(|source| ResolveError::BadPattern {
+                            provider: provider.id.clone(),
+                            pattern: namespaced.clone(),
+                            source,
+                        })?;
                     patterns.push(Pattern {
-                        source: pattern.to_string(),
-                        regex,
+                        specificity: namespaced.chars().filter(|c| *c != '*').count(),
+                        source: namespaced,
+                        regex: namespaced_regex,
                         provider: index,
                         upstream_template: template,
-                        specificity: pattern.chars().filter(|c| *c != '*').count(),
                     });
                 } else {
                     // First writer wins, so an earlier provider in the file
                     // takes precedence for a name two providers both claim.
                     // First writer wins here too, so the capability entry and
                     // the resolution entry cannot disagree about which
-                    // provider's declaration applies.
-                    if !exact.contains_key(pattern) {
-                        capabilities.insert(pattern.to_string(), spec.capabilities());
+                    // provider's declaration applies. One vacant-entry check
+                    // per key, so the two maps can never disagree about
+                    // whether this was the first writer.
+                    if bare_ok {
+                        if let Entry::Vacant(slot) = exact.entry(pattern.to_string()) {
+                            capabilities.insert(pattern.to_string(), spec.capabilities());
+                            slot.insert((index, template.clone(), spec.context_1m()));
+                        }
                     }
-                    exact.entry(pattern.to_string()).or_insert((
-                        index,
-                        template,
-                        spec.context_1m(),
-                    ));
+                    if let Entry::Vacant(slot) = exact.entry(namespaced.clone()) {
+                        capabilities.insert(namespaced, spec.capabilities());
+                        slot.insert((index, template, spec.context_1m()));
+                    }
                 }
             }
         }
@@ -170,8 +232,31 @@ impl Registry {
             exact,
             capabilities,
             patterns,
+            aliases: HashMap::new(),
             routed: None,
         })
+    }
+
+    /// Populate the bare-alias table from `Config.aliases`.
+    ///
+    /// Infallible and non-validating on purpose, the same division of labor
+    /// [`Registry::build`] already has with tier options: whether an alias's
+    /// shape and targets are *sound* — at least one option, no glob, a
+    /// namespaced id, a real entry in this registry — is `Config::check_models`'s
+    /// question, checked once the registry exists to check it against. This
+    /// method only makes the table reachable at resolve time, chained after
+    /// `build` the same way [`Registry::advertising`] is.
+    pub fn with_aliases(mut self, aliases: &[Alias]) -> Self {
+        self.aliases = aliases
+            .iter()
+            .map(|alias| {
+                (
+                    alias.id.clone(),
+                    alias.options.iter().map(|o| o.model.clone()).collect(),
+                )
+            })
+            .collect();
+        self
     }
 
     /// Also advertise the routed id, for a gateway that has routing configured.
@@ -205,6 +290,15 @@ impl Registry {
     /// catch-all provider never sees the id.
     pub fn configures_model(&self, id: &str) -> bool {
         self.exact.contains_key(id)
+    }
+
+    /// Which provider serves this exact id directly, for an error message that
+    /// names it. `None` for anything not in `exact` — a glob, an alias, or
+    /// nothing configured at all.
+    pub fn provider_of(&self, id: &str) -> Option<&str> {
+        self.exact
+            .get(id)
+            .map(|(index, ..)| self.providers[*index].id.as_str())
     }
 
     /// Everything configured, patterns included. For diagnostics — the body of
@@ -294,7 +388,7 @@ impl Registry {
     /// config's.
     pub fn resolve(&self, model: &str, wire: Wire) -> Result<Resolved, ResolveError> {
         let model = strip_1m_suffix(model);
-        let Some((index, upstream_model)) = self.provider_for(model) else {
+        let Some((index, upstream_model, capability_key)) = self.provider_for(model) else {
             return Err(ResolveError::UnknownModel {
                 model: model.to_string(),
                 configured: self.model_names().join(", "),
@@ -315,16 +409,34 @@ impl Registry {
             });
         };
 
-        Ok(self.build_with(index, model, upstream_model, translate))
+        Ok(self.build_with(index, &capability_key, upstream_model, translate))
     }
 
-    /// Which provider serves this name, and under what name upstream.
-    fn provider_for(&self, model: &str) -> Option<(usize, String)> {
+    /// Which provider serves this name, under what name upstream, and under
+    /// what key its capabilities were recorded.
+    ///
+    /// The third piece is only ever different from `model` when resolution
+    /// passed through a bare alias: `claude-opus-5` (the alias id) and
+    /// `anthropic/claude-opus-5` (what the doc's §4 `aliases:` walked to) name
+    /// the same model, but capabilities were declared — and
+    /// [`Registry::capabilities`] stores them — under the namespaced id, never
+    /// under a catalog-typed provider's bare alias, which is never indexed
+    /// directly. Returning the resolved key is what keeps a haiku-shaped
+    /// restriction attached to a request that reached it by its alias.
+    fn provider_for(&self, model: &str) -> Option<(usize, String, String)> {
         if let Some((index, template, _)) = self.exact.get(model) {
             return Some((
                 *index,
                 template.clone().unwrap_or_else(|| model.to_string()),
+                model.to_string(),
             ));
+        }
+        if let Some(target) = self.aliases.get(model).and_then(|options| options.first()) {
+            // First option only — deterministic, no health-aware walk yet. The
+            // target is validated (`Config::check_models`) to be a real
+            // namespaced entry, so this recursion bottoms out on the `exact`
+            // branch above on its very next call; it does not loop.
+            return self.provider_for(target);
         }
         for pattern in &self.patterns {
             if let Some(captures) = pattern.regex.captures(model) {
@@ -332,7 +444,7 @@ impl Registry {
                     Some(template) => substitute(template, &captures),
                     None => model.to_string(),
                 };
-                return Some((pattern.provider, upstream));
+                return Some((pattern.provider, upstream, model.to_string()));
             }
         }
         None
@@ -437,6 +549,20 @@ mod tests {
             .resolve(&|_| Ok("test-credential".to_string()))
             .expect("resolves");
         Registry::build(providers).expect("builds")
+    }
+
+    /// Same as [`registry`], but also wires up `aliases:` (hand-written and
+    /// whatever `Config::expand_catalog` generated) — what every real caller
+    /// does and `registry` above does not, because most existing tests have no
+    /// alias to speak of.
+    fn registry_with_aliases(yaml: &str) -> Registry {
+        let (providers, aliases) = Config::from_yaml(yaml, "test")
+            .expect("parses")
+            .resolve_with_aliases(&|_| Ok("test-credential".to_string()))
+            .expect("resolves");
+        Registry::build(providers)
+            .expect("builds")
+            .with_aliases(&aliases)
     }
 
     const TWO_PROVIDERS: &str = r#"
@@ -1057,8 +1183,14 @@ providers:
         );
         assert_eq!(
             r.advertised_models(),
-            vec!["claude-haiku-4-5".to_string(), "claude-opus-5".to_string()],
-            "a client must never be offered a pattern it would send back verbatim"
+            vec![
+                "anthropic/claude-haiku-4-5".to_string(),
+                "anthropic/claude-opus-5".to_string(),
+                "claude-haiku-4-5".to_string(),
+                "claude-opus-5".to_string(),
+            ],
+            "a client must never be offered a pattern it would send back verbatim — but every \
+             concrete entry's namespaced spelling is a real, resolvable id and belongs here too"
         );
         assert!(
             r.model_names().contains(&"claude-*".to_string()),
@@ -1068,5 +1200,126 @@ providers:
         assert!(r
             .resolve("claude-sonnet-5", Wire::AnthropicMessages)
             .is_ok());
+    }
+
+    // ---- Namespacing and bare aliases: docs/provider-types-and-catalog.md --
+
+    /// Every provider's models are reachable `<provider-id>/<model>`, custom or
+    /// catalog-typed — the mechanical core of the doc's §2 resolution order.
+    #[test]
+    fn every_provider_is_reachable_namespaced() {
+        let r = registry(TWO_PROVIDERS);
+        let anthropic = r
+            .resolve("anthropic/claude-anything", Wire::AnthropicMessages)
+            .expect("the namespaced glob");
+        assert_eq!(anthropic.provider_id, "anthropic");
+        assert_eq!(anthropic.upstream_model, "claude-anything");
+
+        let zai = r
+            .resolve("zai/glm-5.2", Wire::AnthropicMessages)
+            .expect("the namespaced exact id");
+        assert_eq!(zai.provider_id, "zai");
+        assert_eq!(
+            zai.upstream_model, "glm-5.2-turbo",
+            "the rename still applies reached namespaced"
+        );
+    }
+
+    /// A catalog-typed provider's exact names are namespaced-only until an
+    /// alias says otherwise — no `aliases:` here, so the bare name 404s even
+    /// though the namespaced id resolves.
+    #[test]
+    fn a_catalog_providers_bare_name_404s_without_an_alias() {
+        let r = registry(
+            r#"
+providers:
+  - id: anthropic
+    type: anthropic-subscription
+    models: [claude-opus-5]
+"#,
+        );
+        assert!(r
+            .resolve("anthropic/claude-opus-5", Wire::AnthropicMessages)
+            .is_ok());
+        let err = r
+            .resolve("claude-opus-5", Wire::AnthropicMessages)
+            .expect_err("no alias names it, so it is not reachable bare");
+        assert!(matches!(err, ResolveError::UnknownModel { .. }), "{err:?}");
+    }
+
+    /// Resolution order: exact beats an alias of the same name, an alias beats
+    /// a glob. Three providers set this up so each step has something to skip
+    /// past: an exact bare entry that would collide with the alias id if
+    /// aliases were checked first, an alias pointing at a specific namespaced
+    /// id, and a glob that would otherwise catch the alias's own bare name.
+    #[test]
+    fn exact_beats_alias_beats_glob() {
+        let r = registry_with_aliases(
+            r#"
+providers:
+  - id: anthropic
+    type: anthropic-subscription
+    models: [claude-opus-5, claude-sonnet-5]
+  - id: fallback
+    wire: anthropic_messages
+    base_url: https://example.com
+    models: ["claude-*"]
+
+aliases:
+  - id: claude-sonnet-5
+    options: [{model: anthropic/claude-sonnet-5}]
+"#,
+        );
+        // The alias resolves to its option's provider, not the glob.
+        let via_alias = r
+            .resolve("claude-sonnet-5", Wire::AnthropicMessages)
+            .expect("the alias");
+        assert_eq!(via_alias.provider_id, "anthropic");
+
+        // A name with no alias and no direct bare entry still falls through to
+        // the glob.
+        let via_glob = r
+            .resolve("claude-something-else", Wire::AnthropicMessages)
+            .expect("the fallback glob");
+        assert_eq!(via_glob.provider_id, "fallback");
+
+        // The alias's target carries the real capabilities — resolving through
+        // the bare name must not silently read the permissive default a glob
+        // would.
+        assert_eq!(
+            r.capabilities("anthropic/claude-sonnet-5"),
+            r.capabilities("claude-sonnet-5"),
+            "an aliased resolution reads capabilities off the resolved key"
+        );
+    }
+
+    /// `aliases:` walks in file order and takes the first option — deterministic,
+    /// no health-aware fallback yet (a follow-up; see the module the compiler
+    /// side of this lives in).
+    #[test]
+    fn an_alias_resolves_to_its_first_option_deterministically() {
+        let r = registry_with_aliases(
+            r#"
+providers:
+  - id: opencode-go
+    type: opencode-go
+  - id: openrouter
+    wire: anthropic_messages
+    base_url: https://openrouter.ai/api
+    models:
+      - id: z-ai/glm-5.3
+        upstream_id: z-ai/glm-5.3
+
+aliases:
+  - id: glm-5.3
+    options:
+      - {model: opencode-go/glm-5.3}
+      - {model: openrouter/z-ai/glm-5.3}
+"#,
+        );
+        let resolved = r
+            .resolve("glm-5.3", Wire::AnthropicMessages)
+            .expect("the alias's first option");
+        assert_eq!(resolved.provider_id, "opencode-go");
     }
 }

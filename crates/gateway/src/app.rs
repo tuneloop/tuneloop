@@ -5139,7 +5139,9 @@ providers:
             !alpha.contains(&"glm-5.3".to_string()),
             "alpha must not be able to see, let alone reach, beta's models: {alpha:?}"
         );
-        assert_eq!(beta, vec!["glm-5.3".to_string()]);
+        // Both spellings: the bare name beta's fixture wrote and the
+        // namespaced one every provider gets for free.
+        assert_eq!(beta, vec!["glm-5.3".to_string(), "zai/glm-5.3".to_string()]);
     }
 
     #[tokio::test]

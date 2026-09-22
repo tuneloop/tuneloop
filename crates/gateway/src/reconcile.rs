@@ -303,11 +303,15 @@ fn build(
     let config = Config::from_json(snapshot.compiled.clone()).map_err(|e| e.to_string())?;
 
     let open: Opener<'_> = &config::snapshot_opener(config_key, org_id);
-    let providers = config.clone().resolve(open).map_err(|e| e.to_string())?;
+    let (providers, aliases) = config
+        .clone()
+        .resolve_with_aliases(open)
+        .map_err(|e| e.to_string())?;
 
     let routing = config.routing.clone();
     let registry = Registry::build(providers)
         .map_err(|e| e.to_string())?
+        .with_aliases(&aliases)
         .advertising(routing.as_ref().map(|r| r.model_id.clone()));
 
     // The same check the file path runs at boot, moved to where a multi-tenant
@@ -471,7 +475,12 @@ mod tests {
 
         let runtime = orgs.runtime(ORG).expect("serving");
         assert_eq!(runtime.version, Some(1));
-        assert_eq!(runtime.registry.advertised_models(), vec!["claude-opus-5"]);
+        // Both spellings are real, resolvable ids now — the bare one this
+        // snapshot wrote and the namespaced one every provider gets for free.
+        assert_eq!(
+            runtime.registry.advertised_models(),
+            vec!["anthropic/claude-opus-5", "claude-opus-5"]
+        );
     }
 
     #[tokio::test]

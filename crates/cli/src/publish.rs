@@ -215,14 +215,15 @@ fn validate(document: Value, org_id: &str, key: &ConfigKey) -> Result<()> {
     // later -- and refused by the same function, so the two cannot disagree
     // about what a published credential may be.
     let open: config::Opener<'_> = &config::snapshot_opener(key, org_id);
-    let providers = config
+    let (providers, aliases) = config
         .clone()
-        .resolve(open)
+        .resolve_with_aliases(open)
         .context("resolving the sealed credentials this snapshot carries")?;
 
     let routing = config.routing.clone();
     let registry = Registry::build(providers)
         .context("building the model registry")?
+        .with_aliases(&aliases)
         .advertising(routing.as_ref().map(|r| r.model_id.clone()));
     config
         .check_models(&registry)
