@@ -35,8 +35,10 @@
  * it through the gateway's compiler and checks the expanded snapshot, which is
  * what publishing stores.
  */
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { compile, type CompiledConfig } from './compile'
-import type { AliasRow, ConfigRows, ProviderRow, RoutingRow, RuleRow, TierRow } from './rows'
+import type { AliasRow, ConfigRows, ProviderRow, RoutingRow, RuleRow, SignalRow, TierRow } from './rows'
 
 const SEALED = { nonce: '101112131415161718191a1b', ciphertext: '00112233445566778899aabbccddeeff00112233', key_version: 1 }
 
@@ -75,20 +77,69 @@ function alias(aliasId: string, models: string[], position = 0): AliasRow {
   }
 }
 
-function rule(
-  tierId: string,
-  match: Partial<Pick<RuleRow, 'matchTaskType' | 'matchHarnessPrompt' | 'matchComplexity'>>,
-  position: number,
-): RuleRow {
+/** A rule: `harness_prompt` by its own key, anything else a signal. */
+function rule(tierId: string, match: Record<string, string[]>, position: number): RuleRow {
+  const { harness_prompt, ...signals } = match
   return {
     id: `rule_${position}`,
     tierId,
-    matchTaskType: match.matchTaskType ?? [],
-    matchHarnessPrompt: match.matchHarnessPrompt ?? [],
-    matchComplexity: match.matchComplexity ?? [],
+    matchHarnessPrompt: harness_prompt ?? [],
+    matches: Object.entries(signals).map(([signalName, patterns], i) => ({
+      signalName,
+      patterns,
+      position: i,
+    })),
     position,
   }
 }
+
+function signal(
+  name: string,
+  method: SignalRow['method'],
+  values: string[],
+  position: number,
+): SignalRow {
+  return {
+    id: `sig_${name}`,
+    name,
+    method,
+    description: '',
+    position,
+    values: values.map((value, i) => ({ value, description: '', position: i })),
+  }
+}
+
+/**
+ * The seed, as every organization that routes has it: read from the `$seed$`
+ * block of the control plane's migration 008, which a Rust test holds equal to
+ * `Signals::seed()`. Not a copy typed out here -- a fixture that disagreed with
+ * the seed would be modelling an organization that cannot exist, and one with
+ * no classifier and edited signals is refused (`docs/signals.md` §10).
+ */
+function seedSignals(): SignalRow[] {
+  const sql = readFileSync(
+    fileURLToPath(new URL('../../store/migrations/008_signals.sql', import.meta.url)),
+    'utf8',
+  )
+  const json = sql.split('$seed$')[1]
+  if (!json) throw new Error('migration 008 has no $seed$ block')
+  const seed = JSON.parse(json) as Array<{
+    name: string
+    method: SignalRow['method']
+    description: string
+    values: Array<{ name: string; description: string }>
+  }>
+  return seed.map((s, position) => ({
+    id: `sig_${s.name}`,
+    name: s.name,
+    method: s.method,
+    description: s.description,
+    position,
+    values: s.values.map((v, i) => ({ value: v.name, description: v.description, position: i })),
+  }))
+}
+
+const SIGNALS: SignalRow[] = seedSignals()
 
 const ROUTING: RoutingRow = {
   modelId: 'tuneloop-auto',
@@ -99,6 +150,8 @@ const ROUTING: RoutingRow = {
   healthCooldownMs: 60000,
   classifierModel: null,
   classifierTimeoutMs: 1200,
+  classifierSystemPrompt: null,
+  classifierUserTemplate: null,
 }
 
 /** A forwarded subscription serving the three models the ladder names. */
@@ -125,10 +178,10 @@ function ladder(): Pick<ConfigRows, 'routing' | 'tiers' | 'rules'> {
       tier('t3', ['anthropic/claude-opus-5', 'bedrock/claude-opus-5'], 2),
     ],
     rules: [
-      rule('t1', { matchHarnessPrompt: ['security_monitor', 'conversation_title'] }, 0),
-      rule('t1', { matchTaskType: ['coding:explore', 'writing:*'] }, 1),
-      rule('t2', { matchTaskType: ['coding:implement', 'coding:debug', 'coding:testing'] }, 2),
-      rule('t3', { matchTaskType: ['coding:plan', 'coding:review'] }, 3),
+      rule('t1', { harness_prompt: ['security_monitor', 'conversation_title'] }, 0),
+      rule('t1', { task_type: ['coding:explore', 'writing:*'] }, 1),
+      rule('t2', { task_type: ['coding:implement', 'coding:debug', 'coding:testing'] }, 2),
+      rule('t3', { task_type: ['coding:plan', 'coding:review'] }, 3),
     ],
   }
 }
@@ -197,6 +250,9 @@ function rows(overrides: Partial<ConfigRows>): ConfigRows {
     routing: null,
     tiers: [],
     rules: [],
+    // Every organization that routes has its signals seeded, so a fixture that
+    // routes has them too unless it says otherwise.
+    signals: overrides.routing || overrides.tiers ? SIGNALS : [],
     ...overrides,
   }
 }
@@ -383,13 +439,44 @@ export function snapshotCases(): SnapshotCase[] {
       'unknown_rule_tier',
       'UnknownRuleTier',
       'Guarded by a composite foreign key too; this reaches past it.',
-      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t9', { matchTaskType: ['coding:plan'] }, 0)] }),
+      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t9', { task_type: ['coding:plan'] }, 0)] }),
     ],
     [
       'unknown_signal_value',
       'UnknownSignalValue',
       'A label the classifier never emits routes nothing and looks configured -- on any signal.',
-      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', { matchTaskType: ['coding:refactor'] }, 0)] }),
+      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', { task_type: ['coding:refactor'] }, 0)] }),
+    ],
+    [
+      'unknown_signal',
+      'UnknownSignal',
+      'A rule on a dimension the organization never defined: nothing fills it, so nothing matches.',
+      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', { repo: ['acme/api'] }, 0)] }),
+    ],
+    [
+      'invalid_signal',
+      'InvalidSignal',
+      '`x-tuneloop-key` is the gateway credential; a signal reading it would put a secret on the row.',
+      rows({
+        providers: [anthropic()],
+        ...oneTier(),
+        signals: [...SIGNALS, signal('key', 'header', [], 2)],
+      }),
+    ],
+    [
+      'invalid_template',
+      'InvalidTemplate',
+      'A user template with no `{{conversation}}` asks the classifier about nothing.',
+      rows({
+        providers: [anthropic()],
+        ...oneTier(),
+        routing: {
+          ...ROUTING,
+          defaultTier: 't1',
+          classifierModel: 'anthropic/claude-haiku-4-5',
+          classifierUserTemplate: 'Classify it.',
+        },
+      }),
     ],
     [
       'unknown_harness_prompt',
@@ -398,7 +485,7 @@ export function snapshotCases(): SnapshotCase[] {
       rows({
         providers: [anthropic()],
         ...oneTier(),
-        rules: [rule('t1', { matchHarnessPrompt: ['security-monitor'] }, 0)],
+        rules: [rule('t1', { harness_prompt: ['security-monitor'] }, 0)],
       }),
     ],
     [
@@ -414,7 +501,7 @@ export function snapshotCases(): SnapshotCase[] {
       rows({
         providers: [anthropic()],
         ...oneTier(),
-        rules: [rule('t1', { matchTaskType: ['coding:plan'], matchHarnessPrompt: ['security_monitor'] }, 0)],
+        rules: [rule('t1', { task_type: ['coding:plan'], harness_prompt: ['security_monitor'] }, 0)],
       }),
     ],
     [
@@ -426,8 +513,8 @@ export function snapshotCases(): SnapshotCase[] {
         routing: { ...ROUTING, defaultTier: 't3' },
         tiers: [tier('t1', ['anthropic/claude-haiku-4-5'], 0), tier('t3', ['anthropic/claude-opus-5'], 1)],
         rules: [
-          rule('t1', { matchTaskType: ['coding:implement'] }, 0),
-          rule('t3', { matchComplexity: ['routine'] }, 1),
+          rule('t1', { task_type: ['coding:implement'] }, 0),
+          rule('t3', { complexity: ['routine'] }, 1),
         ],
       }),
     ],

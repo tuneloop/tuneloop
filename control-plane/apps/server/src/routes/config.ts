@@ -17,6 +17,13 @@
  * or publish one, with a 503 that names the reason. Falling back to a built-in
  * copy of the vocabulary would mean editing against a list that may no longer
  * match the validator's, which is the drift the endpoint exists to close.
+ *
+ * **The vocabulary covers closed platform sets, and signals are not one.** An
+ * organization's signals and their values are its own rows (`docs/signals.md`
+ * §11), so a rule's patterns are checked here for shape only, and the signal
+ * routes need no vocabulary at all. Whether a pattern covers a declared value
+ * is the validator's question at publish, asked against the document's own
+ * `signals:`.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import {
@@ -38,6 +45,8 @@ import {
   redactCompiled,
   routingSchema,
   ruleSchema,
+  signalSchema,
+  classifierPromptSchema,
   sealChecked,
   SealError,
   SourceParseError,
@@ -74,6 +83,11 @@ import {
   replaceRouting,
   rollbackTo,
   rulesNamingTier,
+  createSignal,
+  updateSignal,
+  deleteSignal,
+  updateClassifierPrompt,
+  SignalInUse,
   setBareAliasFallback,
   setCredential,
   updateProvider,
@@ -145,6 +159,12 @@ function constraintRefusal(error: unknown): string | null {
       return 'a tier in this document lists the same model twice.'
     case 'org_routing_rules_org_id_tier_id_fkey':
       return 'a rule names a tier this document does not define.'
+    case 'org_signals_org_id_name_key':
+      return 'two signals in this document share a `name`; each must be unique.'
+    case 'org_signal_values_signal_id_value_key':
+      return 'a signal in this document lists the same value twice.'
+    case 'org_rule_matches_org_id_signal_name_fkey':
+      return 'a rule matches on a signal this document does not define.'
     default:
       return pg.code === '23505'
         ? 'this document names the same thing twice.'
@@ -580,7 +600,8 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     const body = parseOr400(ruleSchema(vocab), request.body, reply)
     if (!body) return
     const viewer = viewerOf(request)
-    return reply.code(201).send({ id: await createRule(deps.db, viewer.orgId, body) })
+    const id = await signalWrite(reply, () => createRule(deps.db, viewer.orgId, body))
+    if (id !== undefined) return reply.code(201).send({ id })
   })
 
   app.post('/api/rules/:id', async (request, reply) => {
@@ -591,9 +612,9 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     if (!body) return
     const viewer = viewerOf(request)
     const { id } = request.params as { id: string }
-    if (!(await updateRule(deps.db, viewer.orgId, id, body))) {
-      return reply.code(404).send({ error: 'no such rule' })
-    }
+    const found = await signalWrite(reply, () => updateRule(deps.db, viewer.orgId, id, body))
+    if (found === undefined) return
+    if (!found) return reply.code(404).send({ error: 'no such rule' })
     return reply.send({ ok: true })
   })
 
@@ -603,6 +624,72 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     const { id } = request.params as { id: string }
     if (!(await deleteRule(deps.db, viewer.orgId, id))) {
       return reply.code(404).send({ error: 'no such rule' })
+    }
+    return reply.send({ ok: true })
+  })
+
+  // ---- signals ---------------------------------------------------------
+
+  /**
+   * An edit that would break a rule is refused with a sentence naming the
+   * rules, the way deleting a tier that rules route to is.
+   */
+  async function signalWrite(reply: FastifyReply, write: () => Promise<unknown>) {
+    try {
+      return await write()
+    } catch (error) {
+      if (error instanceof SignalInUse) {
+        reply.code(409).send({ error: error.message })
+        return undefined
+      }
+      const refusal = constraintRefusal(error)
+      if (refusal) {
+        reply.code(409).send({ error: refusal })
+        return undefined
+      }
+      throw error
+    }
+  }
+
+  app.post('/api/signals', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const body = parseOr400(signalSchema, request.body, reply)
+    if (!body) return
+    const viewer = viewerOf(request)
+    const id = await signalWrite(reply, () => createSignal(deps.db, viewer.orgId, body))
+    if (id !== undefined) return reply.code(201).send({ id })
+  })
+
+  app.post('/api/signals/:id', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const body = parseOr400(signalSchema, request.body, reply)
+    if (!body) return
+    const viewer = viewerOf(request)
+    const { id } = request.params as { id: string }
+    const found = await signalWrite(reply, () => updateSignal(deps.db, viewer.orgId, id, body))
+    if (found === undefined) return
+    if (!found) return reply.code(404).send({ error: 'no such signal' })
+    return reply.send({ ok: true })
+  })
+
+  app.post('/api/signals/:id/delete', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const viewer = viewerOf(request)
+    const { id } = request.params as { id: string }
+    const found = await signalWrite(reply, () => deleteSignal(deps.db, viewer.orgId, id))
+    if (found === undefined) return
+    if (!found) return reply.code(404).send({ error: 'no such signal' })
+    return reply.send({ ok: true })
+  })
+
+  /** The classifier's two templates. Null reverts one to the gateway default. */
+  app.post('/api/routing/classifier-prompt', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const body = parseOr400(classifierPromptSchema, request.body, reply)
+    if (!body) return
+    const viewer = viewerOf(request)
+    if (!(await updateClassifierPrompt(deps.db, viewer.orgId, body))) {
+      return reply.code(404).send({ error: 'routing is not enabled for this organization' })
     }
     return reply.send({ ok: true })
   })

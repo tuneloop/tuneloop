@@ -40,6 +40,7 @@ function rows(overrides: Partial<ConfigRows> = {}): ConfigRows {
     routing: null,
     tiers: [],
     rules: [],
+    signals: [],
     ...overrides,
   }
 }
@@ -148,6 +149,8 @@ describe('routing', () => {
     healthCooldownMs: 60000,
     classifierModel: null,
     classifierTimeoutMs: 1200,
+    classifierSystemPrompt: null,
+    classifierUserTemplate: null,
   }
 
   it('is absent when the organization has not enabled it', () => {
@@ -178,8 +181,14 @@ describe('routing', () => {
           { id: 'y', tierId: 't1', position: 0, options: [{ model: 'cheap', position: 0 }] },
         ],
         rules: [
-          { id: 'r2', tierId: 't3', matchTaskType: ['coding:plan'], matchHarnessPrompt: [], matchComplexity: [], position: 1 },
-          { id: 'r1', tierId: 't1', matchTaskType: [], matchHarnessPrompt: ['security_monitor'], matchComplexity: [], position: 0 },
+          {
+            id: 'r2',
+            tierId: 't3',
+            matchHarnessPrompt: [],
+            matches: [{ signalName: 'task_type', patterns: ['coding:plan'], position: 0 }],
+            position: 1,
+          },
+          { id: 'r1', tierId: 't1', matchHarnessPrompt: ['security_monitor'], matches: [], position: 0 },
         ],
       }),
     ) as any
@@ -197,15 +206,66 @@ describe('routing', () => {
           {
             id: 'r1',
             tierId: 't3',
-            matchTaskType: ['coding:plan'],
             matchHarnessPrompt: [],
-            matchComplexity: [],
+            matches: [
+              { signalName: 'repo', patterns: ['acme/*'], position: 1 },
+              { signalName: 'task_type', patterns: ['coding:plan'], position: 0 },
+              { signalName: 'complexity', patterns: [], position: 2 },
+            ],
             position: 0,
           },
         ],
       }),
     ) as any
-    expect(compiled.routing.rules[0].match).toEqual({ task_type: ['coding:plan'] })
+    expect(compiled.routing.rules[0].match).toEqual({ task_type: ['coding:plan'], repo: ['acme/*'] })
+  })
+
+  it('publishes every signal, values only where the method takes them', () => {
+    const compiled = compile(
+      rows({
+        routing,
+        signals: [
+          {
+            id: 's2',
+            name: 'repo',
+            method: 'header',
+            description: 'which repository',
+            position: 1,
+            values: [],
+          },
+          {
+            id: 's1',
+            name: 'domain',
+            method: 'llm',
+            description: 'product area',
+            position: 0,
+            values: [
+              { value: 'search', description: '', position: 1 },
+              { value: 'billing', description: 'money', position: 0 },
+            ],
+          },
+        ],
+      }),
+    ) as any
+    expect(compiled.signals).toEqual([
+      {
+        name: 'domain',
+        method: 'llm',
+        description: 'product area',
+        values: [
+          { name: 'billing', description: 'money' },
+          { name: 'search', description: '' },
+        ],
+      },
+      { name: 'repo', method: 'header', description: 'which repository' },
+    ])
+  })
+
+  /** An organization that deleted every signal must not get the seed back by
+   * the key going missing: absent means the seed to the gateway. */
+  it('publishes an empty signal list as empty, not absent', () => {
+    expect((compile(rows({ routing })) as any).signals).toEqual([])
+    expect(compile(rows())).not.toHaveProperty('signals')
   })
 
   it('publishes a classifier only when one is named', () => {
@@ -216,5 +276,19 @@ describe('routing', () => {
 
     const without = compile(rows({ routing })) as any
     expect(without).not.toHaveProperty('classifier')
+  })
+
+  it('writes a prompt template only where the organization changed it', () => {
+    const edited = compile(
+      rows({
+        routing: {
+          ...routing,
+          classifierModel: 'claude-haiku-4-5',
+          classifierUserTemplate: '{{conversation}}\n\nWhich one?',
+        },
+      }),
+    ) as any
+    expect(edited.classifier.user_template).toBe('{{conversation}}\n\nWhich one?')
+    expect(edited.classifier).not.toHaveProperty('system_prompt')
   })
 })

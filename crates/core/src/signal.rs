@@ -12,10 +12,10 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Where a signal's value comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Method {
     /// One field of the single classifier tool call. The declared value set
@@ -39,7 +39,7 @@ impl Method {
 }
 
 /// One value an `llm` signal may take.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignalValue {
     pub name: String,
@@ -49,7 +49,7 @@ pub struct SignalValue {
 }
 
 /// A named classification of a turn.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Signal {
     /// The key in `match:`, in the row's `signals` object and in a group-by.
@@ -77,7 +77,7 @@ impl Signal {
 }
 
 /// An organization's signals, in order.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Signals(pub Vec<Signal>);
 
@@ -433,6 +433,19 @@ mod tests {
             let read = read_headers(&signals, |_| Some(value));
             assert_eq!(read.contains_key("repo"), kept, "{value:?}");
         }
+    }
+
+    /// The control plane seeds every organization from a JSON copy of this
+    /// list in its migration. A byte of difference would put a `signals:`
+    /// block into every organization's next snapshot -- `compile` drops only a
+    /// block equal to the seed -- so the copy is held to the original here.
+    #[test]
+    fn the_control_plane_seeds_what_the_gateway_calls_the_seed() {
+        let sql = include_str!("../../../control-plane/packages/store/migrations/008_signals.sql");
+        let (_, rest) = sql.split_once("$seed$").expect("an opening marker");
+        let (json, _) = rest.split_once("$seed$").expect("a closing marker");
+        let copied: Signals = serde_json::from_str(json).expect("the seed block parses");
+        assert_eq!(copied, Signals::seed());
     }
 
     #[test]

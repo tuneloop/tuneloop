@@ -107,31 +107,57 @@ const tierEntry = z
   .strict()
 
 function ruleEntry(vocabulary: Vocabulary) {
-  const label = (names: string[]) => {
-    const known = new Set(names)
-    return z
-      .string()
-      .trim()
-      .min(1)
-      .refine((v) => v !== '*', 'a bare `*` matches everything; `default_tier` is where that belongs')
-      .refine(
-        (v) => (v.endsWith('*') ? names.some((n) => n.startsWith(v.slice(0, -1))) : known.has(v)),
-        'not a label this gateway knows',
-      )
-  }
+  const known = new Set(vocabulary.harness_prompt)
+  const harnessPrompt = z
+    .string()
+    .trim()
+    .min(1)
+    .refine((v) => v !== '*', 'a bare `*` matches everything; `default_tier` is where that belongs')
+    .refine(
+      (v) =>
+        v.endsWith('*')
+          ? vocabulary.harness_prompt.some((n) => n.startsWith(v.slice(0, -1)))
+          : known.has(v),
+      'not a harness prompt this gateway knows',
+    )
+  // Any other key is a signal name. Whether the document defines it, and
+  // whether each pattern covers a value it declares, is the validator's
+  // question at publish -- the organization owns its signals, so there is no
+  // list here to check against (`docs/signals.md` §11).
+  const signalPattern = z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .refine((v) => v !== '*', 'a bare `*` matches everything; `default_tier` is where that belongs')
   return z
     .object({
       match: z
-        .object({
-          task_type: z.array(label(vocabulary.task_type)).optional(),
-          harness_prompt: z.array(label(vocabulary.harness_prompt)).optional(),
-          complexity: z.array(label(vocabulary.complexity)).optional(),
-        })
-        .strict(),
+        .object({ harness_prompt: z.array(harnessPrompt).optional() })
+        .catchall(z.array(signalPattern)),
       tier: identifier,
     })
     .strict()
 }
+
+const signalEntry = z
+  .object({
+    name: z.string().trim().regex(/^[a-z][a-z0-9_]*$/).max(64),
+    method: z.enum(['llm', 'header']),
+    description: z.string().max(2_000).optional(),
+    values: z
+      .array(
+        z
+          .object({
+            name: z.string().trim().min(1).max(64),
+            description: z.string().max(500).optional(),
+          })
+          .strict(),
+      )
+      .max(32)
+      .optional(),
+  })
+  .strict()
 
 const fallbackEntry = z.enum(['none', 'same_billing', 'any'])
 
@@ -166,6 +192,8 @@ const classifierEntry = z
   .object({
     model: z.string().trim().min(1).max(200),
     timeout_ms: z.number().int().min(100).max(60_000).optional(),
+    system_prompt: z.string().max(50_000).optional(),
+    user_template: z.string().max(10_000).optional(),
   })
   .strict()
 
@@ -176,6 +204,7 @@ export function documentSchema(vocabulary: Vocabulary) {
       aliases: z.array(aliasEntry).optional(),
       routing: routingEntry(vocabulary).optional(),
       classifier: classifierEntry.optional(),
+      signals: z.array(signalEntry).optional(),
     })
     .strict()
 }
@@ -213,13 +242,27 @@ export interface ImportedRouting {
   healthCooldownMs: number
   classifierModel: string | null
   classifierTimeoutMs: number
+  classifierSystemPrompt: string | null
+  classifierUserTemplate: string | null
   tiers: Array<{ tierId: string; options: Array<{ model: string }> }>
   rules: Array<{
     tierId: string
-    matchTaskType: string[]
     matchHarnessPrompt: string[]
-    matchComplexity: string[]
+    matches: Array<{ signalName: string; patterns: string[] }>
   }>
+  /**
+   * The document's `signals:`, or null where it has none -- which means the
+   * seed, exactly as it does to the gateway. The store writes the template's
+   * signals for null, so this package never holds a copy of the seed.
+   */
+  signals: ImportedSignal[] | null
+}
+
+export interface ImportedSignal {
+  name: string
+  method: 'llm' | 'header'
+  description: string
+  values: Array<{ value: string; description: string }>
 }
 
 /**
@@ -391,6 +434,13 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
       'routing',
     )
   }
+  if (doc.signals && !statesLadder) {
+    throw new ImportRefused(
+      'a `signals:` block needs a routing ladder in the same document: signals are what rules ' +
+        'match on and what the classifier answers, and both live with routing.',
+      'signals',
+    )
+  }
   if (doc.classifier && !statesLadder) {
     throw new ImportRefused(
       'a `classifier:` block needs a routing ladder in the same document: the classifier is ' +
@@ -412,16 +462,32 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
         healthCooldownMs: ladder!.health_cooldown_ms ?? ROUTING_DEFAULTS.healthCooldownMs,
         classifierModel: doc.classifier?.model ?? null,
         classifierTimeoutMs: doc.classifier?.timeout_ms ?? ROUTING_DEFAULTS.classifierTimeoutMs,
+        classifierSystemPrompt: doc.classifier?.system_prompt ?? null,
+        classifierUserTemplate: doc.classifier?.user_template ?? null,
         tiers: ladder!.tiers.map((tier) => ({
           tierId: tier.id,
           options: tier.options.map((option) => ({ model: option.model })),
         })),
-        rules: ladder!.rules.map((rule) => ({
-          tierId: rule.tier,
-          matchTaskType: rule.match.task_type ?? [],
-          matchHarnessPrompt: rule.match.harness_prompt ?? [],
-          matchComplexity: rule.match.complexity ?? [],
-        })),
+        rules: ladder!.rules.map((rule) => {
+          const { harness_prompt, ...signals } = rule.match
+          return {
+            tierId: rule.tier,
+            matchHarnessPrompt: harness_prompt ?? [],
+            matches: Object.entries(signals)
+              .filter(([, patterns]) => patterns.length > 0)
+              .map(([signalName, patterns]) => ({ signalName, patterns })),
+          }
+        }),
+        signals:
+          doc.signals?.map((signal) => ({
+            name: signal.name,
+            method: signal.method,
+            description: signal.description ?? '',
+            values: (signal.values ?? []).map((value) => ({
+              value: value.name,
+              description: value.description ?? '',
+            })),
+          })) ?? null,
       }
     : null
 

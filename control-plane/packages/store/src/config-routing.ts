@@ -25,6 +25,7 @@
 import type { RoutingRow, RuleRow, TierRow } from '@tuneloop/cp-config'
 import type { DB, PgHandle } from './db'
 import { newConfigId } from './ids'
+import { replaceSignals, templateSignals, writeRuleMatches } from './config-signals'
 
 /** The platform's default ladder, as one JSONB document. */
 export interface RoutingTemplate {
@@ -38,6 +39,8 @@ export interface RoutingTemplate {
     health_cooldown_ms: number
     tiers: Array<{ id: string; options: Array<{ model: string }> }>
     rules: Array<{ match: Record<string, string[]>; tier: string }>
+    /** The seed, as `Signals::seed()` spells it. See migration 008. */
+    signals?: unknown
   }
 }
 
@@ -137,22 +140,22 @@ export async function enableRouting(db: PgHandle, orgId: string): Promise<boolea
         )
       }
     }
-    // Rules after tiers: the composite foreign key means a rule cannot name a
-    // tier that does not exist yet.
+    // Signals before rules, and rules after tiers: both are foreign keys, so a
+    // rule cannot name a tier or a signal that does not exist yet.
+    await replaceSignals(tx, orgId, templateSignals(d))
     for (const [index, rule] of d.rules.entries()) {
+      const { harness_prompt, ...signals } = rule.match
+      const ruleRowId = newConfigId('rule')
       await tx.run(
-        `INSERT INTO org_routing_rules
-           (id, org_id, tier_id, match_task_type, match_harness_prompt, match_complexity, position)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [
-          newConfigId('rule'),
-          orgId,
-          rule.tier,
-          rule.match.task_type ?? [],
-          rule.match.harness_prompt ?? [],
-          rule.match.complexity ?? [],
-          index,
-        ],
+        `INSERT INTO org_routing_rules (id, org_id, tier_id, match_harness_prompt, position)
+         VALUES ($1,$2,$3,$4,$5)`,
+        [ruleRowId, orgId, rule.tier, harness_prompt ?? [], index],
+      )
+      await writeRuleMatches(
+        tx,
+        orgId,
+        ruleRowId,
+        Object.entries(signals).map(([signalName, patterns]) => ({ signalName, patterns })),
       )
     }
     // Still tracking: nothing has been edited yet.
@@ -165,9 +168,12 @@ export async function enableRouting(db: PgHandle, orgId: string): Promise<boolea
  * served the model it names. */
 export async function disableRouting(db: PgHandle, orgId: string): Promise<boolean> {
   return db.tx(async (tx) => {
-    // Rules first: the composite key restricts deleting a tier they name.
+    // Rules first: the composite keys restrict deleting a tier or a signal
+    // they name. Signals go with the ladder -- they are what its rules and its
+    // classifier read -- and enabling again re-seeds them.
     await tx.run(`DELETE FROM org_routing_rules WHERE org_id = $1`, [orgId])
     await tx.run(`DELETE FROM org_tiers WHERE org_id = $1`, [orgId])
+    await tx.run(`DELETE FROM org_signals WHERE org_id = $1`, [orgId])
     const n = await tx.run(`DELETE FROM org_routing WHERE org_id = $1`, [orgId])
     await tx.run(`UPDATE organizations SET routing_source = 'template' WHERE id = $1`, [orgId])
     return n > 0
@@ -309,9 +315,8 @@ export async function deleteTier(db: PgHandle, orgId: string, tierRowId: string)
 
 export interface RuleInputRow {
   tierId: string
-  matchTaskType: string[]
   matchHarnessPrompt: string[]
-  matchComplexity: string[]
+  matches: Array<{ signalName: string; patterns: string[] }>
 }
 
 export async function createRule(db: PgHandle, orgId: string, input: RuleInputRow): Promise<string> {
@@ -322,38 +327,33 @@ export async function createRule(db: PgHandle, orgId: string, input: RuleInputRo
     )
     const id = newConfigId('rule')
     await tx.run(
-      `INSERT INTO org_routing_rules
-         (id, org_id, tier_id, match_task_type, match_harness_prompt, match_complexity, position)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [
-        id,
-        orgId,
-        input.tierId,
-        input.matchTaskType,
-        input.matchHarnessPrompt,
-        input.matchComplexity,
-        next?.next ?? 0,
-      ],
+      `INSERT INTO org_routing_rules (id, org_id, tier_id, match_harness_prompt, position)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [id, orgId, input.tierId, input.matchHarnessPrompt, next?.next ?? 0],
     )
+    await writeRuleMatches(tx, orgId, id, input.matches)
     await markForked(tx, orgId)
     return id
   })
 }
 
 export async function updateRule(
-  db: DB,
+  db: PgHandle,
   orgId: string,
   ruleId: string,
   input: RuleInputRow,
 ): Promise<boolean> {
-  const n = await db.run(
-    `UPDATE org_routing_rules
-        SET tier_id = $3, match_task_type = $4, match_harness_prompt = $5, match_complexity = $6
-      WHERE org_id = $1 AND id = $2`,
-    [orgId, ruleId, input.tierId, input.matchTaskType, input.matchHarnessPrompt, input.matchComplexity],
-  )
-  if (n > 0) await markForked(db, orgId)
-  return n > 0
+  return db.tx(async (tx) => {
+    const n = await tx.run(
+      `UPDATE org_routing_rules SET tier_id = $3, match_harness_prompt = $4
+        WHERE org_id = $1 AND id = $2`,
+      [orgId, ruleId, input.tierId, input.matchHarnessPrompt],
+    )
+    if (n === 0) return false
+    await writeRuleMatches(tx, orgId, ruleId, input.matches)
+    await markForked(tx, orgId)
+    return true
+  })
 }
 
 export async function deleteRule(db: DB, orgId: string, ruleId: string): Promise<boolean> {

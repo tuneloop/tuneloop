@@ -4967,9 +4967,14 @@ providers:
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["task_type"].as_array().expect("a list").len(), 10);
-        assert_eq!(body["complexity"].as_array().expect("a list").len(), 4);
         assert_eq!(body["harness_prompt"].as_array().expect("a list").len(), 7);
+        assert_eq!(body["method"], serde_json::json!(["llm", "header"]));
+        // An organization's signals are its own rows now, not a closed set
+        // this binary serves (signals.md §11).
+        assert!(body.get("task_type").is_none() && body.get("complexity").is_none());
+        assert!(body["classifier_defaults"]["system_prompt"]
+            .as_str()
+            .is_some_and(|p| p.contains("{{signals}}")));
         assert!(body["wire"]
             .as_array()
             .expect("a list")

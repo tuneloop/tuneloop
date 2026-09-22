@@ -166,9 +166,12 @@ export const account = {
 // ---- configuration -----------------------------------------------------
 
 export interface Vocabulary {
-  task_type: string[]
-  complexity: string[]
   harness_prompt: string[]
+  /** `llm` and `header`. An organization's signals themselves are its own
+   * rows -- the rules editor's chips come from the draft. */
+  method: string[]
+  /** What a blank classifier prompt means, to show and to revert to. */
+  classifier_defaults: { system_prompt: string; user_template: string }
   wire: string[]
   transport: string[]
   billing: string[]
@@ -255,13 +258,29 @@ export interface TierRow {
   options: Array<{ model: string; position: number }>
 }
 
+export interface RuleMatchRow {
+  signalName: string
+  patterns: string[]
+  position: number
+}
+
 export interface RuleRow {
   id: string
   tierId: string
-  matchTaskType: string[]
   matchHarnessPrompt: string[]
-  matchComplexity: string[]
+  matches: RuleMatchRow[]
   position: number
+}
+
+export type SignalMethod = 'llm' | 'header'
+
+export interface SignalRow {
+  id: string
+  name: string
+  method: SignalMethod
+  description: string
+  position: number
+  values: Array<{ value: string; description: string; position: number }>
 }
 
 export interface RoutingRow {
@@ -273,6 +292,9 @@ export interface RoutingRow {
   healthCooldownMs: number
   classifierModel: string | null
   classifierTimeoutMs: number
+  /** Null is the gateway's default template. */
+  classifierSystemPrompt: string | null
+  classifierUserTemplate: string | null
 }
 
 export interface VersionRow {
@@ -291,6 +313,7 @@ export interface Draft {
     routing: RoutingRow | null
     tiers: TierRow[]
     rules: RuleRow[]
+    signals: SignalRow[]
   }
   compiled: Record<string, unknown>
   routingSource: 'template' | 'forked'
@@ -379,6 +402,11 @@ export const config = {
   createRule: (body: unknown) => api.post<{ id: string }>('/api/rules', body),
   updateRule: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/rules/${id}`, body),
   deleteRule: (id: string) => api.post<{ ok: true }>(`/api/rules/${id}/delete`),
+  createSignal: (body: unknown) => api.post<{ id: string }>('/api/signals', body),
+  updateSignal: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/signals/${id}`, body),
+  deleteSignal: (id: string) => api.post<{ ok: true }>(`/api/signals/${id}/delete`),
+  updateClassifierPrompt: (body: { systemPrompt: string | null; userTemplate: string | null }) =>
+    api.post<{ ok: true }>('/api/routing/classifier-prompt', body),
 }
 
 // ---- usage --------------------------------------------------------------

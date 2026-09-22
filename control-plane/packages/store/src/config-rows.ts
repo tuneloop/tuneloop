@@ -14,6 +14,7 @@
  * and unsafe; it is the difference between a rule that holds by construction
  * and one that holds because every call site remembered.
  */
+import { readRuleMatches, readSignals } from './config-signals'
 import type {
   AliasRow,
   BareAliasFallback,
@@ -66,13 +67,13 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
 
   const routing = await readRouting(db, orgId)
   const tiers = await readTiers(db, orgId)
-  const rules = await db.all<RuleRow>(
-    `SELECT id, tier_id AS "tierId", match_task_type AS "matchTaskType",
-            match_harness_prompt AS "matchHarnessPrompt", match_complexity AS "matchComplexity",
-            position
+  const ruleRows = await db.all<Omit<RuleRow, 'matches'>>(
+    `SELECT id, tier_id AS "tierId", match_harness_prompt AS "matchHarnessPrompt", position
        FROM org_routing_rules WHERE org_id = $1 ORDER BY position, id`,
     [orgId],
   )
+  const matches = await readRuleMatches(db, orgId)
+  const rules: RuleRow[] = ruleRows.map((rule) => ({ ...rule, matches: matches.get(rule.id) ?? [] }))
 
   return {
     providers: providers.map((p) => ({
@@ -84,6 +85,7 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
     routing,
     tiers,
     rules,
+    signals: await readSignals(db, orgId),
   }
 }
 
@@ -92,7 +94,9 @@ export async function readRouting(db: DB, orgId: string): Promise<RoutingRow | n
     `SELECT model_id AS "modelId", default_tier AS "defaultTier",
             horizon_calls AS "horizonCalls", output_tokens_per_call AS "outputTokensPerCall",
             switch_threshold_usd AS "switchThresholdUsd", health_cooldown_ms AS "healthCooldownMs",
-            classifier_model AS "classifierModel", classifier_timeout_ms AS "classifierTimeoutMs"
+            classifier_model AS "classifierModel", classifier_timeout_ms AS "classifierTimeoutMs",
+            classifier_system_prompt AS "classifierSystemPrompt",
+            classifier_user_template AS "classifierUserTemplate"
        FROM org_routing WHERE org_id = $1`,
     [orgId],
   )
