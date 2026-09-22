@@ -1,9 +1,9 @@
 # Provider Types and Model Catalog
 
 **Status**: Proposed  
-**Date**: 2026-09-21
+**Date**: 2026-09-22 (revised after review on PR #34)
 
-Simplify how providers and models are configured in the gateway by introducing a curated catalog of provider types and their models. A user selecting a provider type gets a pre-configured set of wire, transport, billing, price list, and other vendor-specific settings, plus a curated list of models with correct capabilities and upstream ids. Only the credential and (for Bedrock) region remain user-configured.
+Simplify how providers and models are configured in the gateway by introducing a curated catalog of provider types and their models. A user selecting a provider type gets a pre-configured set of transport, billing, price list, and other vendor-specific settings, plus a curated list of models with correct wires, capabilities and upstream ids. Only the credential and (for Bedrock) region remain user-configured.
 
 ## Problem
 
@@ -22,11 +22,13 @@ providers:
     # ... and capability flags on each model
 ```
 
-Adding a second host for the same model (e.g., GLM-5.3 from OpenCode Go and OpenRouter) creates a model-id namespace collision—only one provider can claim the bare name. Capability flags can silently drift between the two entries, producing the failure mode documented in `config.rs`: *"an omitted capability attracts traffic the model cannot serve."*
+Adding a second host for the same model (e.g., Claude Opus 5 from an Anthropic subscription and from Bedrock) creates a model-id namespace collision—only one provider can claim the bare name, so the other is renamed by hand (`bedrock-claude-opus-5`, `openai-platform-gpt-5.5`). Capability flags can silently drift between the two entries, producing the failure mode documented in `config.rs`: *"an omitted capability attracts traffic the model cannot serve."*
+
+Wire is set per provider, but some hosts serve different models over different wires. OpenCode Go serves each model over exactly one API shape and 500s on the others (`docs/opencode-go-provider.md`, "One model, one format"), so today one subscription is configured as three providers, one per wire.
 
 Model pricing is today a separate `models.json` file keyed on `(price_list, upstream_id)`, with no enforcement that a catalog entry points to an actual price.
 
-Bare model aliases (users typing `claude --model=glm-5.3`) have no way to fall back if the owner provider is down, despite the tier machinery supporting it cleanly.
+Bare model names (users typing `claude --model=claude-opus-5`, or Claude Code subagents naming `claude-opus-5` on their own) have no way to fall back if the provider serving them is down, despite the tier machinery supporting it cleanly.
 
 ## Solution
 
@@ -45,92 +47,65 @@ pub enum ProviderType {
 }
 ```
 
+Every provider in authored config must name one of these types. There is no `custom` escape hatch (see [Migration Path](#migration-path)).
+
 Each type expands to a pre-configured `Provider` with:
-- **Fixed**: `wire`, `transport`, `base_url` (or region for Bedrock), `strip_path_prefix`, `allow_client_credential`, `billing`, `price_list`
-- **User-provided**: credential (API key / bearer token / AWS triple), optional Bedrock region override, instance name
-- **Catalog-driven**: model list with `upstream_id`, `context_1m`, capability flags
+- **Fixed**: `transport`, `base_url` (or region for Bedrock), `strip_path_prefix`, `allow_client_credential`, `billing`, `price_list`, and a default `wire`
+- **User-provided**: credential (API key / bearer token / AWS triple), optional Bedrock region override, instance name, which catalog models to enable
+- **Catalog-driven**: per model, `upstream_id`, `wire` (when it differs from the type's default), `context_1m`, capability flags, price key
 
 The control-plane form becomes: pick a type → name the credential → pick which models to enable → done.
 
-### 2. Model Namespacing: `provider/model`
+### 2. Wire Is a Property of the Model
 
-A gateway model id is now `<provider-key>/<model-name>`:
+`wire` moves onto `ModelSpec`. The provider's `wire` survives as the default for models that don't name one, so every snapshot written before this change still parses and means the same thing.
+
+The user never picks a wire. On hosts like OpenCode Go the model decides it, and the only choice left to a user is the wrong one:
+
+| Type | Default wire | Per-model exceptions |
+|---|---|---|
+| `anthropic-subscription`, `anthropic-platform` | `anthropic_messages` | — |
+| `openai-subscription`, `openai-platform` | `openai_responses` | — |
+| `bedrock` | `anthropic_messages` | — (see below) |
+| `opencode-go` | `anthropic_messages` | GLM, Kimi K2.x, MiMo, … on `openai_chat_completions`; `gpt-5.6-luna`, `grok-4.6`, Muse Spark on `openai_responses` |
+
+**Bedrock**: wire and transport are orthogonal. `transport: bedrock` is an envelope (signing, region endpoint, path rewrite) around a body that is otherwise ordinary Anthropic Messages, so Bedrock's wire is `anthropic_messages`. A non-Claude Bedrock model on a different body format would be a catalog entry naming its own wire, exactly like OpenCode's exceptions.
+
+At runtime, `Registry::resolve` reads the wire from the resolved model instead of `providers[index].wire`; the relay / translate / refuse decision is otherwise unchanged. `apply_credential` already keys on wire, so a chat-completions model on OpenCode Go gets a bearer token while its Messages siblings get `x-api-key`, from the same credential.
+
+### 3. Model Namespacing: `provider/model`
+
+A gateway model id is now `<provider-key>/<model-id>`, where `<provider-key>` is the instance name and `<model-id>` is the catalog id:
 
 ```
 anthropic/claude-opus-5
 bedrock/claude-opus-5
-openrouter/z-ai/glm-5.3
 opencode-go/glm-5.3
+openai-platform/gpt-5.5
 ```
 
-This resolves the namespace collision: the same physical model (GLM-5.3) can be served from multiple hosts without a conflict.
+This resolves the namespace collision: the same model can be served from multiple hosts without renaming either.
+
+**Catalog ids are canonical model names**, shared across types. Bedrock's Opus entry is `claude-opus-5` with `upstream_id: us.anthropic.claude-opus-5`, not `bedrock-claude-opus-5`. This is what lets the compiler see that two providers serve the same model (§4); the host-specific name lives in `upstream_id`.
 
 #### Resolution Order
 
 The registry resolves a requested model id in this order:
 
 1. **Exact match on namespaced id** — `anthropic/claude-opus-5`
-2. **Bare alias** — `claude-opus-5` (compiler-assigned owner, with optional fallback chain)
-3. **Glob** — `claude-*` (single owner, no fallback)
-4. **Error** — model not found
+2. **Bare alias** — `claude-opus-5`, via the `aliases:` table
+3. **Error** — `UnknownModel`
 
-#### Model ID Composition
+There are no globs, neither `claude-*` nor `<provider-key>/*`. Every routable name is enumerated, which is also what makes every routable name priceable (§6).
 
-- **Stable id** (what tiers reference): `<provider-key>/<model-name>` — always present on every provider that serves the model
-- **Bare alias** (optional compatibility): `<model-name>` — awarded to one provider per bare namespace, with compiler-assigned fallback options
-- **Globs** (routing fallback): `<provider-key>/*` — one per provider, no cross-provider fallback
+The cost: a model id not in the catalog fails with `UnknownModel` rather than riding a catch-all. Today `gpt-*`, `o*` and `codex-*` are what make legacy ids like `codex -m gpt-5.3-codex` route, so the catalog must list the legacy models it intends to keep serving, and a newly shipped model is reachable the day the catalog lists it. The `[1m]` suffix is still stripped before resolution, so it needs no catalog entry.
 
-Example: An org with anthropic-subscription and anthropic-platform both serving Claude models:
+### 4. Bare Aliases
 
-```yaml
-providers:
-  - id: anthropic
-    type: anthropic-subscription
-    models: [claude-opus-5, claude-sonnet-5, ...]
-  - id: anthropic-platform
-    type: anthropic-platform
-    models: [claude-opus-5, claude-sonnet-5, ...]
-
-aliases:
-  - id: claude-opus-5
-    context_1m: true
-    options:
-      - model: anthropic/claude-opus-5          # owner, by position order
-      - model: anthropic-platform/claude-opus-5 # fallback option
-  - id: gpt-5.2
-    options:
-      - model: openai-subscription/gpt-5.2
-```
-
-### 3. Bare Namespace Assignment
-
-Each provider type declares a **bare-namespace claim** — the set of bare model names it would own if it wins:
-
-| Type | Bare claim |
-|---|---|
-| `anthropic-subscription` | `claude-*`, `claude-opus-5`, `claude-sonnet-5`, … |
-| `anthropic-platform` | same set |
-| `openai-subscription` | `gpt-*`, `gpt-4o`, `o3`, `codex-*`, … |
-| `openai-platform` | same set |
-| `bedrock` | *(none — namespace-only)* |
-| `opencode-go` | *(none — namespace-only)* |
-
-The **first provider by position** that claims a namespace owns it wholesale—enumerated names *and* globs together. Other providers with the same type are reachable only via namespaced ids.
-
-This prevents silent billing surprises: if `glm-5.3` is enumerated on opencode-go (flat subscription) but not on openrouter, it won't fall through to openrouter's metered pricing just because someone didn't add it to the list.
-
-**At publish:** the compiler reports the bare-namespace assignment. If multiple providers claim the same bare namespace, report the winner and warn about any collisions. If a provider holds the namespace but has no credential, warn that bare names 403 while namespaced ids silently unavailable.
-
-### 4. Bare Alias Fallback
-
-An `aliases:` section at the top level of the config lists bare model names with optional fallback chains:
+Bare names stay supported. A top-level `aliases:` section maps a bare name to an ordered list of namespaced ids:
 
 ```yaml
 aliases:
-  - id: glm-5.3
-    options:
-      - model: opencode-go/glm-5.3  # owner
-      - model: openrouter/z-ai/glm-5.3
   - id: claude-opus-5
     context_1m: true
     options:
@@ -142,47 +117,47 @@ Shape is identical to `tiers[].options[]`: walk the list, apply capability filte
 
 Fallback predicate: **429, 529, 503, unreachable only**. Not 400, not 401 — those fail the same way on the sibling and fallback would hide a real misconfiguration.
 
-For hand-written YAML and compiler output: each `options` entry names a **namespaced id**. Globs are forbidden here.
+#### Compiler-generated aliases
 
-**No implicit fallback from the compiler.** A bare alias with one option is how the compiler emits every bare name by default. Hand-written aliases can add options explicitly, or an org can opt into compiler-assisted fallback at publish time via:
+The compiler derives the alias table from the enabled model lists alone—no per-type namespace claims. For every catalog id enabled on at least one provider it emits one alias with that id:
+
+- **Owner**: the first provider, by position in `providers:`, with that model enabled. It is always `options[0]`.
+- **Further options**: decided by `routing.bare_alias_fallback`:
 
 ```yaml
 routing:
   bare_alias_fallback: none | same_billing | any  # default: none
 ```
 
-- **`none`**: each bare alias has exactly its owner. No fallback.
-- **`same_billing`**: compiler adds options from other providers serving the model with the same `billing` mode (e.g., don't fall from subscription to metered).
-- **`any`**: compiler adds all other providers, sorted by position.
+- **`none`**: the alias has exactly its owner. No fallback.
+- **`same_billing`**: add the other providers with the model enabled whose `billing` matches the owner's (don't fall from subscription to metered), in position order.
+- **`any`**: add all other providers with the model enabled, in position order.
 
-Hand-written `aliases:` sections are unaffected by this flag; they declare the chain explicitly.
+Only enabled models count. A model the catalog offers but the user didn't tick never becomes an option, so the enabled list—not the catalog—decides which account can be billed for a bare name.
 
-**Wire preference**: if a model is served over different wires, the compiler orders same-wire options first (a preference, not a filter—the tier machinery handles translation).
+Options are tried in the order written. The caller's wire plays no part in ordering: each hop relays, translates, or refuses on its own, as `resolve()` does today.
 
-### 5. Pricing Integration
+#### Hand-written aliases
 
-The price table (`crates/core/data/models.json`) is unchanged: `{price_list → upstream_id → rates}`.
+A hand-written entry in `aliases:` replaces the compiler's entry for that id wholesale—the chain is taken as written and `bare_alias_fallback` does not touch it. A hand-written alias may also introduce a bare name no catalog uses (e.g., `glm` → `opencode-go/glm-5.3`).
 
-Each catalog model entry declares its price key explicitly:
+Validation:
 
-```json
-{
-  "id": "claude-opus-5",
-  "upstream_id": "claude-opus-5",
-  "price": {
-    "list": "anthropic",
-    "key": "claude-opus-5"
-  }
-}
+- Every alias has at least one option.
+- Every option names a namespaced id that resolves exactly.
+- An alias id contains no `/`, so it can never shadow a namespaced id.
+- `tiers[].options[]` name namespaced ids, not aliases: a tier's chain is already a fallback chain and should not nest another.
+
+**At publish**, the compiler reports the generated table, e.g.:
+
+```
+claude-opus-5 → anthropic/claude-opus-5 (owner, position 0), bedrock/claude-opus-5 (fallback: any)
+claude-haiku-4-5 → anthropic/claude-haiku-4-5 (owner, only provider)
 ```
 
-Defaults to `{list: <type's price list>, key: <upstream_id>}` (most entries omit it and use the default).
+and warns when an alias's owner has no credential, since that bare name would fail while its namespaced siblings keep working.
 
-**Validation**: at compile time, every catalog entry resolves to a price. Missing prices are a build error, not a silent zero.
-
-The `Provider.price_list` field is removed (it becomes per-model); the field was a workaround for the join being implicit.
-
-### 6. Model Capabilities: Declared Once Per Catalog Entry
+### 5. Model Capabilities: Declared Once Per Catalog Entry
 
 Capabilities live on the catalog model, not redundantly on each provider's ModelSpec. The compiler expands them to every provider's compiled model list.
 
@@ -201,7 +176,30 @@ Example catalog entry:
 
 Two providers serving Haiku both get the same capability flags—no divergence, no risk of one entry silently omitting a restriction.
 
-Per-provider capability overrides (rare, e.g., Bedrock's structural restriction on structured output) are declared on the provider's ModelSpec as today, and override the catalog entry.
+Per-type capability differences (rare, e.g., Bedrock's structural restriction on structured output) are declared on that type's catalog entry for the model, and override the shared declaration.
+
+### 6. Pricing Integration
+
+The price table (`crates/core/data/models.json`) is unchanged: `{price_list → upstream_id → rates}`.
+
+Each catalog model entry may declare its price key explicitly:
+
+```json
+{
+  "id": "claude-opus-5",
+  "upstream_id": "us.anthropic.claude-opus-5",
+  "price": {
+    "list": "anthropic",
+    "key": "claude-opus-5"
+  }
+}
+```
+
+Defaults to `{list: <type's price list>, key: <upstream_id>}` (most entries omit it and use the default).
+
+**Validation**: at compile time, every catalog entry resolves to a price. Missing prices are a build error, not a silent zero. With globs gone there is no unpriced routable name left.
+
+The `Provider.price_list` field is removed from authored config (it becomes per-model); the field was a workaround for the join being implicit.
 
 ## Data Structures
 
@@ -217,13 +215,12 @@ Per-provider capability overrides (rare, e.g., Bedrock's structural restriction 
     "base_url": "https://api.anthropic.com",
     "allow_client_credential": true,
     "billing": "subscription",
-    "bare_namespace": ["claude-opus-5", "claude-sonnet-5", "claude-*"],
+    "price_list": "anthropic",
     "models": [
       {
         "id": "claude-opus-5",
         "upstream_id": "claude-opus-5",
-        "context_1m": true,
-        "price": {"key": "claude-opus-5"}
+        "context_1m": true
       },
       {
         "id": "claude-sonnet-5",
@@ -238,10 +235,6 @@ Per-provider capability overrides (rare, e.g., Bedrock's structural restriction 
         "supports_effort": false,
         "supports_mid_conversation_system": false,
         "supports_native_structured_output": true
-      },
-      {
-        "id": "claude-*",
-        "upstream_id": "claude-*"
       }
     ]
   },
@@ -252,34 +245,34 @@ Per-provider capability overrides (rare, e.g., Bedrock's structural restriction 
     "billing": "subscription",
     "price_list": "opencode-go",
     "optional": true,
-    "bare_namespace": [],
     "models": [
       {
         "id": "deepseek-v4-pro",
-        "upstream_id": "deepseek-v4-pro",
-        "price": {"list": "opencode-go", "key": "deepseek-v4-pro"}
+        "upstream_id": "deepseek-v4-pro"
       },
       {
         "id": "glm-5.3",
         "upstream_id": "glm-5.3",
-        "price": {"list": "opencode-go", "key": "glm-5.3"}
+        "wire": "openai_chat_completions"
       },
       {
-        "id": "*",
-        "upstream_id": "*"
+        "id": "gpt-5.6-luna",
+        "upstream_id": "gpt-5.6-luna",
+        "wire": "openai_responses"
       }
     ]
   },
   "bedrock": {
     "wire": "anthropic_messages",
     "transport": "bedrock",
-    "bare_namespace": [],
+    "billing": "metered",
+    "price_list": "anthropic",
     "models": [
       {
-        "id": "bedrock-claude-opus-5",
+        "id": "claude-opus-5",
         "upstream_id": "us.anthropic.claude-opus-5",
         "context_1m": true,
-        "price": {"list": "anthropic", "key": "claude-opus-5"}
+        "price": {"key": "claude-opus-5"}
       }
     ]
   }
@@ -294,25 +287,28 @@ When a user selects a type and provides a credential, the compiler expands to a 
 
 ```rust
 Provider {
-    id: "anthropic",  // instance name, user-provided
-    wire: Wire::AnthropicMessages,
+    id: "opencode-go",  // instance name, user-provided
+    wire: Wire::AnthropicMessages,  // default for models that name none
     transport: Transport::Http,
-    base_url: Some("https://api.anthropic.com"),
+    base_url: Some("https://opencode.ai/zen/go"),
     credential: Some(sealed),
-    allow_client_credential: true,
+    allow_client_credential: false,
     billing: Billing::Subscription,
     // optional: derived from credential absence + wants_credential()
     models: vec![
         ModelSpec::Mapped {
-            id: "claude-opus-5",
-            upstream_id: Some("claude-opus-5"),
-            context_1m: true,
+            id: "glm-5.3",
+            upstream_id: Some("glm-5.3"),
+            wire: Some(Wire::OpenaiChatCompletions),
+            context_1m: false,
             capabilities: Capabilities::default(),
         },
-        // ... etc for all catalog models
+        // ... one per enabled catalog model
     ],
 }
 ```
+
+The registry exposes each as `<provider id>/<model id>`.
 
 ### Aliases Section
 
@@ -321,7 +317,7 @@ Top-level config section, peer to `providers:` and `routing:`:
 ```rust
 #[derive(Debug, Clone, Deserialize)]
 pub struct Alias {
-    pub id: String,  // bare model name
+    pub id: String,  // bare model name, no '/'
     #[serde(default)]
     pub context_1m: bool,
     pub options: Vec<AliasOption>,
@@ -329,21 +325,15 @@ pub struct Alias {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AliasOption {
-    pub model: String,  // namespaced id: provider-key/model-name
+    pub model: String,  // namespaced id: provider-key/model-id
 }
 ```
 
-Validation:
-
-- Every bare alias must have at least one option.
-- Every option's model id must resolve to an exact entry (no globs).
-- No bare id may appear both in `aliases:` and in a provider's model list.
-
 ## Resolution Examples
 
-### Example 1: Single Anthropic subscription, bare and namespaced
+### Example 1: Single Anthropic subscription
 
-User creates anthropic-subscription provider.
+User creates an anthropic-subscription provider and enables Opus, Sonnet and Haiku.
 
 Compiler generates:
 
@@ -352,14 +342,9 @@ providers:
   - id: anthropic
     # ... expanded fields
     models:
-      - id: claude-opus-5
-        upstream_id: claude-opus-5
-      - id: claude-sonnet-5
-        upstream_id: claude-sonnet-5
-      - id: claude-haiku-4-5
-        upstream_id: claude-haiku-4-5
-      - id: claude-*
-        upstream_id: claude-*
+      - {id: claude-opus-5, upstream_id: claude-opus-5}
+      - {id: claude-sonnet-5, upstream_id: claude-sonnet-5}
+      - {id: claude-haiku-4-5, upstream_id: claude-haiku-4-5}
 
 aliases:
   - id: claude-opus-5
@@ -368,25 +353,27 @@ aliases:
     options: [{model: anthropic/claude-sonnet-5}]
   - id: claude-haiku-4-5
     options: [{model: anthropic/claude-haiku-4-5}]
-  - id: claude-*
-    options: [{model: anthropic/claude-*}]
 ```
 
 Resolution:
-- `claude --model=claude-opus-5` → alias table → `anthropic/claude-opus-5`
+- `claude --model=claude-opus-5` → alias → `anthropic/claude-opus-5`
 - `claude --model=anthropic/claude-sonnet-5` → exact match → `anthropic/claude-sonnet-5`
-- `claude --model=claude-unknown` → alias table (miss) → globs → no match → error
+- `claude --model=claude-unknown` → no namespaced match, no alias → `UnknownModel`
 
-### Example 2: Two anthropic providers (subscription + platform), bare namespace by position
+### Example 2: Claude from a subscription and Bedrock
 
 ```yaml
+routing:
+  bare_alias_fallback: same_billing
+
 providers:
-  - id: anthropic
+  - id: anthropic      # position 0, billing: subscription
     type: anthropic-subscription
-    # position: 0 (implicit)
-  - id: anthropic-platform
-    type: anthropic-platform
-    # position: 1 (implicit)
+    models: [claude-opus-5, claude-sonnet-5]
+  - id: bedrock        # position 1, billing: metered
+    type: bedrock
+    region: us-east-1
+    models: [claude-opus-5]
 ```
 
 Compiler generates:
@@ -395,44 +382,33 @@ Compiler generates:
 aliases:
   - id: claude-opus-5
     options:
-      - {model: anthropic/claude-opus-5}           # position 0 wins
-      - {model: anthropic-platform/claude-opus-5}  # fallback if bare_alias_fallback != none
-  - id: claude-*
+      - {model: anthropic/claude-opus-5}  # owner: first by position
+      # bedrock/claude-opus-5 not added: metered ≠ subscription
+  - id: claude-sonnet-5
     options:
-      - {model: anthropic/claude-*}                # position 0 owns the glob
+      - {model: anthropic/claude-sonnet-5}
 ```
 
-If user sends `claude --model=claude-opus-5` and anthropic (position 0) returns 429, the fallback chain applies and anthropic-platform is tried next (if `bare_alias_fallback: any` or `same_billing`).
+With `bare_alias_fallback: any`, `claude-opus-5` gains `bedrock/claude-opus-5` as a second option, and a 429 from the subscription falls through to Bedrock. `claude-sonnet-5` is unchanged either way: only one provider has it enabled.
 
-### Example 3: GLM from multiple hosts
+Either way, `bedrock/claude-opus-5` is reachable by name.
 
-```yaml
-providers:
-  - id: opencode-go
-    type: opencode-go
-  - id: openrouter
-    type: custom  # not in the enum, hand-configured
-    # ... models include openrouter/z-ai/glm-5.3, openrouter/glm-5.3, etc.
-```
-
-The user chooses which host to route to by naming it:
-
-- `codex -m opencode-go/glm-5.3` → exact match → opencode-go
-- `codex -m openrouter/z-ai/glm-5.3` → exact match → openrouter
-- `codex -m glm-5.3` → bare alias (if present; default none)
-
-To enable fallback:
+### Example 3: Two instances of one type
 
 ```yaml
 routing:
-  bare_alias_fallback: same_billing  # default: none
+  bare_alias_fallback: same_billing
 
-aliases:
-  - id: glm-5.3
-    options:
-      - {model: opencode-go/glm-5.3}     # compiler assigns owner by position
-      - {model: openrouter/z-ai/glm-5.3} # added by compiler if bare_alias_fallback != none and same billing
+providers:
+  - id: anthropic
+    type: anthropic-subscription
+    models: [claude-opus-5]
+  - id: anthropic-team
+    type: anthropic-subscription
+    models: [claude-opus-5]
 ```
+
+Both bill as subscriptions, so `claude-opus-5` → `[anthropic/claude-opus-5, anthropic-team/claude-opus-5]`. Swapping the two providers' positions swaps the owner; the publish report shows which one won.
 
 ## Control Plane UI Changes
 
@@ -445,56 +421,45 @@ The provider creation form becomes:
 5. **Model picker** — checkboxes of all models in the type's catalog; user enables which ones they have access to
 6. **Add** → creates provider, emit compiled config
 
-The model editing form is gone (models are catalog-defined, not user-edited per-model).
+There is no wire field and no per-model editing form: both are catalog-defined.
 
-The `aliases:` form (if the user is authoring YAML directly) is a new section at config level, same shape as `tiers:`.
+The publish view shows the generated alias table (§4) alongside the validation report. Hand-written `aliases:` entries are authored in YAML, same shape as `tiers:`.
 
 ## Migration Path
 
-### Hand-Written YAML
+### Authored Config
 
-Existing YAML falls back to `type: custom` (a new type that has no catalog and requires all fields to be spelled out as today).
+Every provider must name a `type:` from the enum; a provider without one, or with an unknown one, is refused at publish. There is no `custom` type. Every provider we run today (`crates/core/data/example-config.yaml`: anthropic, bedrock, openai, openai-platform, and the three OpenCode Go wire splits) maps onto a type, and the three OpenCode providers collapse into one.
 
-```yaml
-providers:
-  - id: z-ai
-    type: custom
-    wire: anthropic_messages
-    base_url: https://z.ai/...
-    models:
-      - glm-5.3
-```
+`example-config.yaml` and the gateway ConfigMap are rewritten in the typed form as part of this change.
 
-Parsing the `type:` field with an enum that includes `custom` automatically gates the new machinery.
+A host we don't support is a new enum variant and catalog entry, not a hand-configured provider.
 
 ### Pasted YAML Without Types
 
-The import tool detects (e.g., presence of `wire:` and `base_url:`) which built-in type matches and offers adoption:
-
-> "This looks like `anthropic-subscription` — convert and simplify? (You can keep it custom if you prefer.)"
-
-Default: keep as custom, don't auto-convert. The user can opt in, which rewrites the provider to use the type and removes now-redundant fields.
+The import tool detects (e.g., `transport`, `base_url`, `billing`) which built-in type matches and converts it, removing now-redundant fields and mapping model ids onto catalog ids (`bedrock-claude-opus-5` → `claude-opus-5`). YAML that matches no type is rejected with the closest candidates named, not imported as-is.
 
 ### Config Versions
 
-After this change, `org_config_versions` gains a new row when published. Old snapshots carry explicit `providers` with all fields; new ones carry `provider_type` + instance name. The gateway continues to read the snapshot (not the type), so there's no runtime version skew — the type is a control-plane input, not a runtime decision.
+After this change, `org_config_versions` gains a new row when published. Old snapshots carry explicit `providers` with all fields; new ones carry `provider_type` + instance name. The gateway continues to read the compiled snapshot (not the type), so there's no runtime version skew — the type is a control-plane input, not a runtime decision. The one runtime schema change is the optional `wire` on `ModelSpec`, which defaults to the provider's and so leaves old snapshots meaning what they did.
 
 ### Test Coverage
 
-- Registry resolution: exact vs. bare alias vs. glob, with and without fallback
-- Capability merging: catalog + per-provider override
+- Registry resolution: namespaced vs. bare alias vs. unknown, with and without fallback
+- Per-model wire: relay / translate / refuse keys on the model's wire; credential shape follows it
+- Capability merging: shared catalog entry + per-type override
 - Price resolution: catalog entry → price key → lookup
-- Bare-namespace assignment: multiple providers claiming the same namespace, position order, warning report
-- Validation: missing prices, non-existent model ids in aliases, bare id appearing in both aliases and providers
+- Alias generation: owner by position, `none` / `same_billing` / `any`, disabled models excluded, hand-written alias replaces the generated one
+- Validation: missing prices, alias options naming non-existent ids, alias ids containing `/`, tiers naming aliases, providers without a type
 
 ## Open Questions / Later Phases
 
-1. **Per-model provider override**: An org might want one model to fall back in a different order, or not fall back at all. This is declarable in hand-written YAML (just omit the fallback from that alias), but the compiler UI doesn't yet support it.
+1. **Per-model provider override**: An org might want one model to fall back in a different order, or not fall back at all. This is declarable in hand-written YAML (write that alias out), but the compiler UI doesn't yet support it.
 2. **Per-org rate overrides**: Enterprise organizations with negotiated pricing. The data model supports it (pricing is per-model, not per-provider), but no UI or auth model yet.
 3. **Long-context pricing tier**: The comment in `pricing.rs` flags the missing dimension (OpenAI 2x input/1.5x output for >context_1m). This is a separate change that should happen around the same time, since we're restructuring pricing anyway.
 
 ## Deployment Notes
 
 - **Cache invalidation**: Renaming a provider key (which is part of `CacheScope`) rebuilds prefix caches on first request. Renaming a model id or adding fallback options does not. Document this in the migration guide.
-- **Validation at publish**: Every detail — missing prices, non-existent models in globs, bare-namespace collisions, tiers naming non-existent models — must be caught and reported at publish time, before the compiled config reaches the gateway. This is what the existing validator endpoint does; the schema for the report grows new fields.
-
+- **Client-sent ids change**: anyone who configured a client with today's renamed ids (`bedrock-claude-opus-5`, `openai-platform-gpt-5.5`, `opencode-go-glm-5.3`) moves to the namespaced form (`bedrock/claude-opus-5`, …). Claude Code's `/model` picker keeps discovered ids containing `claude` or `anthropic` (≥ 2.1.223), so the namespaced Claude ids still show there.
+- **Validation at publish**: Every detail — missing prices, alias options naming non-existent models, tiers naming aliases, untyped providers — must be caught and reported at publish time, before the compiled config reaches the gateway. This is what the existing validator endpoint does; the schema for the report grows new fields, including the generated alias table.
