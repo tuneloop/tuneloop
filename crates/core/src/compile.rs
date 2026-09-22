@@ -276,10 +276,6 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
     })
 }
 
-/// `routing.bare_alias_fallback`, removed from the document: it is an input to
-/// alias generation and `Routing` has no such field. A `routing:` section
-/// holding nothing else goes with it -- the key exists to configure aliases,
-/// and leaving an empty `routing:` would read as auto-routing half set up.
 /// Remove what says only "the default": a `signals:` block equal to the seed,
 /// and a classifier template equal to the one this gateway ships.
 ///
@@ -311,6 +307,10 @@ fn drop_defaults(root: &mut Map<String, Value>) {
     }
 }
 
+/// `routing.bare_alias_fallback`, removed from the document: it is an input to
+/// alias generation and `Routing` has no such field. A `routing:` section
+/// holding nothing else goes with it -- the key exists to configure aliases,
+/// and leaving an empty `routing:` would read as auto-routing half set up.
 fn take_fallback(root: &mut Map<String, Value>) -> Result<Option<BareAliasFallback>, CompileError> {
     let Some(Value::Object(routing)) = root.get_mut("routing") else {
         return Ok(None);

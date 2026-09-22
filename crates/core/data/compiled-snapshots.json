@@ -408,6 +408,174 @@
       }
     },
     {
+      "name": "edited_signal_values",
+      "expect": "ok",
+      "note": "Values an organization added to `task_type`, and rules on them: checked against its own list, not the seed.",
+      "compiled": {
+        "providers": [
+          {
+            "id": "anthropic",
+            "type": "anthropic-subscription",
+            "credential": {
+              "kind": "api_key",
+              "key": {
+                "nonce": "101112131415161718191a1b",
+                "ciphertext": "00112233445566778899aabbccddeeff00112233",
+                "key_version": 1
+              }
+            },
+            "models": [
+              "claude-opus-5",
+              "claude-sonnet-5",
+              "claude-haiku-4-5"
+            ]
+          }
+        ],
+        "routing": {
+          "model_id": "tuneloop-auto",
+          "default_tier": "t3",
+          "horizon_calls": 3,
+          "output_tokens_per_call": 350,
+          "switch_threshold_usd": 0,
+          "health_cooldown_ms": 60000,
+          "tiers": [
+            {
+              "id": "t1",
+              "options": [
+                {
+                  "model": "anthropic/claude-haiku-4-5"
+                }
+              ]
+            },
+            {
+              "id": "t3",
+              "options": [
+                {
+                  "model": "anthropic/claude-opus-5"
+                }
+              ]
+            }
+          ],
+          "rules": [
+            {
+              "match": {
+                "task_type": [
+                  "strategy"
+                ]
+              },
+              "tier": "t3"
+            },
+            {
+              "match": {
+                "task_type": [
+                  "model_training"
+                ]
+              },
+              "tier": "t1"
+            }
+          ]
+        },
+        "classifier": {
+          "model": "anthropic/claude-haiku-4-5",
+          "timeout_ms": 1200
+        },
+        "signals": [
+          {
+            "name": "task_type",
+            "method": "llm",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "values": [
+              {
+                "name": "coding:plan",
+                "description": ""
+              },
+              {
+                "name": "coding:implement",
+                "description": ""
+              },
+              {
+                "name": "coding:debug",
+                "description": ""
+              },
+              {
+                "name": "coding:review",
+                "description": ""
+              },
+              {
+                "name": "coding:explore",
+                "description": ""
+              },
+              {
+                "name": "coding:testing",
+                "description": ""
+              },
+              {
+                "name": "writing:doc",
+                "description": ""
+              },
+              {
+                "name": "writing:email",
+                "description": ""
+              },
+              {
+                "name": "writing:summary",
+                "description": ""
+              },
+              {
+                "name": "other",
+                "description": ""
+              },
+              {
+                "name": "strategy",
+                "description": ""
+              },
+              {
+                "name": "model_training",
+                "description": ""
+              }
+            ]
+          },
+          {
+            "name": "complexity",
+            "method": "llm",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "values": [
+              {
+                "name": "trivial",
+                "description": "one-liner; no thought required (typo, rename, bump a constant)"
+              },
+              {
+                "name": "routine",
+                "description": "clear scope, known shape, one or two files"
+              },
+              {
+                "name": "substantial",
+                "description": "multi-file, design decisions needed, but bounded"
+              },
+              {
+                "name": "open-ended",
+                "description": "ambiguous scope, exploratory, will iterate"
+              }
+            ]
+          }
+        ]
+      },
+      "facts": {
+        "providers": [
+          {
+            "id": "anthropic",
+            "type": "anthropic-subscription",
+            "models": [
+              "claude-opus-5",
+              "claude-sonnet-5",
+              "claude-haiku-4-5"
+            ]
+          }
+        ],
+        "aliases": []
+      }
+    },
+    {
       "name": "account_without_credential",
       "expect": "ok",
       "note": "A metered account with no credential yet: published switched off, its models answering 403 rather than going upstream unauthenticated.",

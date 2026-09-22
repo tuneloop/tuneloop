@@ -1822,6 +1822,41 @@ mod tests {
         })
     }
 
+    /// An organization that adds values to `task_type` and routes on them
+    /// publishes. It did not: the validator deserialized the document itself
+    /// and never handed `signals:` to `routing:`, so every rule was checked
+    /// against the seed and `strategy` was refused as a label the classifier
+    /// never emits -- on the one path a person's edits have to pass.
+    #[test]
+    fn a_rule_on_a_value_the_organization_added_publishes() {
+        let mut doc = typed();
+        let mut seed = serde_json::to_value(crate::signal::Signals::seed()).unwrap();
+        for v in ["strategy", "model_training"] {
+            seed[0]["values"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": v, "description": ""}));
+        }
+        doc["signals"] = seed;
+        doc["classifier"] = json!({ "model": "anthropic/claude-haiku-4-5" });
+        doc["routing"]["rules"] = json!([
+            { "match": { "task_type": ["strategy"] }, "tier": "t3" },
+            { "match": { "task_type": ["model_training"] }, "tier": "t1" },
+        ]);
+        let report = validate(doc.clone());
+        assert!(report.ok, "{report:?}");
+
+        // ...and the edited list is what is checked, not merely accepted: a
+        // value neither list has is still refused, naming the edited values.
+        doc["routing"]["rules"] = json!([{ "match": { "task_type": ["knitting"] }, "tier": "t3" }]);
+        match refusal(doc) {
+            ValidationError::UnknownSignalValue { message, .. } => {
+                assert!(message.contains("strategy"), "{message}")
+            }
+            other => panic!("expected UnknownSignalValue, got {other:?}"),
+        }
+    }
+
     fn sealed_bearer() -> Value {
         json!({ "kind": "bedrock_bearer", "token": { "nonce": "00", "ciphertext": "00" } })
     }
