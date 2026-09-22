@@ -15,21 +15,21 @@
  * before committing. What this file decides is narrower and is a property of
  * *this database*: whether each field in the document has somewhere to go.
  *
+ * ## Typed, after the gateway has converted it
+ *
+ * What arrives here has already been through the gateway's converter
+ * (`crates/core/src/convert.rs`): a provider written before types existed has
+ * been recognised as its type, its hand-renamed model ids mapped onto catalog
+ * ids, and the routing section renamed to the namespaced ids those used to
+ * reach. So every provider here names a `type:`, and the catalog -- not the
+ * document -- says what each of its models is.
+ *
  * ## Strict, and that is the whole point
  *
- * `ModelSpec` is `#[serde(untagged)]` with `#[serde(flatten)] capabilities`,
- * so serde **absorbs** a misspelled capability rather than refusing it, and
- * `docs/control-plane.md` chose typed nullable columns specifically to kill
- * that: *"a typo'd capability field silently degrades the whole entry to a bare
- * model name"*. A paste path that shrugged at unknown keys would hand that
- * hazard straight back, and the gateway's validator cannot catch it -- the
- * document is still valid, the model has simply stopped saying what its author
- * wrote.
- *
- * So every object here is `.strict()`. A key with no column is refused, by
- * name, with the path to it. That is not a validation rule wearing a disguise:
- * it is the difference between a field that will be stored and one that will
- * be silently discarded, which is a question only this side can answer.
+ * Every object here is `.strict()`. A key with no column is refused, by name,
+ * with the path to it. That is not a validation rule wearing a disguise: it is
+ * the difference between a field that will be stored and one that will be
+ * silently discarded, which is a question only this side can answer.
  *
  * ## Credentials are not in a pasted document
  *
@@ -47,6 +47,7 @@
  * organization has already set, and never has to mention one.
  */
 import { z } from 'zod'
+import type { BareAliasFallback } from './rows'
 import type { Vocabulary } from './validator'
 
 /**
@@ -63,13 +64,7 @@ export const CREDENTIAL_ENV_FIELDS = [
   'bearer_token_env',
 ] as const
 
-/** A model id or a trailing-`*` glob, matching `schema.ts`'s `modelPattern`. */
-const modelPattern = z
-  .string()
-  .trim()
-  .min(1, 'a model id is required')
-  .max(200)
-  .refine((v) => v !== '*', 'a bare `*` matches everything; name the models instead')
+const modelName = z.string().trim().min(1, 'a model id is required').max(200)
 
 const identifier = z
   .string()
@@ -78,49 +73,35 @@ const identifier = z
   .max(64)
   .regex(/^[a-z0-9][a-z0-9._-]*$/i, 'use letters, digits, dots, dashes or underscores')
 
-/** Absent is "no known restriction" and stays absent. Only `true` / `false`. */
-const capability = z.boolean().optional()
-
-const mappedModel = z
-  .object({
-    id: modelPattern,
-    upstream_id: z.string().trim().max(400).optional(),
-    context_1m: z.boolean().optional(),
-    supports_effort: capability,
-    supports_adaptive_thinking: capability,
-    supports_native_structured_output: capability,
-    supports_mid_conversation_system: capability,
-    reasoning_effort_levels: z.array(z.string().trim().min(1)).optional(),
-    max_input_tokens: z.number().int().positive().optional(),
-  })
-  .strict()
-
-/** A bare name or glob, or a mapping. The untagged `ModelSpec`, as zod. */
-const modelEntry = z.union([modelPattern, mappedModel])
-
+/**
+ * A typed provider, as `compile.rs` takes one. Whether its type serves each
+ * model is the validator's to say, and the import reports it rather than
+ * refusing: a draft may be invalid.
+ */
 function providerEntry(vocabulary: Vocabulary) {
   return z
     .object({
-      id: identifier,
-      wire: z.enum(vocabulary.wire as [string, ...string[]]),
-      transport: z.enum(vocabulary.transport as [string, ...string[]]).optional(),
-      base_url: z.string().trim().url('a base URL must be a URL').optional(),
+      id: identifier.optional(),
+      type: z.enum(vocabulary.provider_type.map((t) => t.id) as [string, ...string[]]),
       region: z.string().trim().max(64).optional(),
-      allow_client_credential: z.boolean().optional(),
-      strip_path_prefix: z.string().trim().max(200).optional(),
-      optional: z.boolean().optional(),
-      billing: z.enum(vocabulary.billing as [string, ...string[]]).optional(),
-      price_list: z.string().trim().max(64).optional(),
-      models: z.array(modelEntry).optional(),
+      models: z.array(modelName).optional(),
     })
     .strict()
 }
+
+const aliasEntry = z
+  .object({
+    id: modelName,
+    context_1m: z.boolean().optional(),
+    options: z.array(z.object({ model: modelName }).strict()),
+  })
+  .strict()
 
 const tierEntry = z
   .object({
     id: identifier,
     options: z
-      .array(z.object({ model: modelPattern }).strict())
+      .array(z.object({ model: modelName }).strict())
       .min(1, 'a tier with no model cannot serve anything'),
   })
   .strict()
@@ -152,11 +133,20 @@ function ruleEntry(vocabulary: Vocabulary) {
     .strict()
 }
 
+const fallbackEntry = z.enum(['none', 'same_billing', 'any'])
+
+/**
+ * `routing:`, which carries two things stored apart: the ladder, and the
+ * bare-alias fallback policy. A block holding only the policy leaves the ladder
+ * alone -- that is how a typed document that does not route says it -- so
+ * `model_id` and `default_tier` are optional here and required together below.
+ */
 function routingEntry(vocabulary: Vocabulary) {
   return z
     .object({
-      model_id: identifier,
-      default_tier: identifier,
+      model_id: identifier.optional(),
+      default_tier: identifier.optional(),
+      bare_alias_fallback: fallbackEntry.optional(),
       horizon_calls: z.number().int().positive().max(1_000).optional(),
       output_tokens_per_call: z.number().int().positive().max(1_000_000).optional(),
       switch_threshold_usd: z.number().min(0).optional(),
@@ -183,6 +173,7 @@ export function documentSchema(vocabulary: Vocabulary) {
   return z
     .object({
       providers: z.array(providerEntry(vocabulary)).optional(),
+      aliases: z.array(aliasEntry).optional(),
       routing: routingEntry(vocabulary).optional(),
       classifier: classifierEntry.optional(),
     })
@@ -191,30 +182,26 @@ export function documentSchema(vocabulary: Vocabulary) {
 
 // ---- the rows a document becomes ----------------------------------------
 
-export interface ImportedModel {
-  modelId: string
-  upstreamId: string | null
-  context1m: boolean
-  supportsEffort: boolean | null
-  supportsAdaptiveThinking: boolean | null
-  supportsNativeStructuredOutput: boolean | null
-  supportsMidConversationSystem: boolean | null
-  reasoningEffortLevels: string[] | null
-  maxInputTokens: number | null
-}
-
 export interface ImportedProvider {
   providerKey: string
-  wire: string
+  providerType: string
+  /**
+   * The type's transport, from the vocabulary. Not stored -- the type fixes it
+   * -- but the store needs it to refuse a re-import that would leave a held
+   * credential of the wrong kind on a provider.
+   */
   transport: string
-  baseUrl: string | null
+  /** Whether the type forwards the caller's credential, so having none of its
+   * own is not something to warn about. */
+  forwardsClientCredential: boolean
   region: string | null
-  allowClientCredential: boolean
-  stripPathPrefix: string | null
-  optional: boolean
-  billing: string
-  priceList: string | null
-  models: ImportedModel[]
+  models: string[]
+}
+
+export interface ImportedAlias {
+  aliasId: string
+  context1m: boolean
+  options: Array<{ model: string }>
 }
 
 export interface ImportedRouting {
@@ -246,6 +233,10 @@ export interface ImportedRouting {
  */
 export interface ImportPlan {
   providers: ImportedProvider[] | null
+  aliases: ImportedAlias[] | null
+  /** Set whenever the document has a `routing:` block: the block arrives
+   * whole, so one that does not name a policy is saying `none`. */
+  bareAliasFallback: BareAliasFallback | null
   routing: ImportedRouting | null
   /** Things done silently that the person has to know about. */
   warnings: string[]
@@ -328,35 +319,6 @@ function refuseCredentialBlocks(document: unknown): void {
   })
 }
 
-function toModel(entry: z.infer<typeof modelEntry>): ImportedModel {
-  if (typeof entry === 'string') {
-    return {
-      modelId: entry,
-      upstreamId: null,
-      context1m: false,
-      supportsEffort: null,
-      supportsAdaptiveThinking: null,
-      supportsNativeStructuredOutput: null,
-      supportsMidConversationSystem: null,
-      reasoningEffortLevels: null,
-      maxInputTokens: null,
-    }
-  }
-  // `?? null` rather than `?? false` for the four capabilities: absent is "no
-  // known restriction", which is a third state and not a `false` claim.
-  return {
-    modelId: entry.id,
-    upstreamId: entry.upstream_id ?? null,
-    context1m: entry.context_1m ?? false,
-    supportsEffort: entry.supports_effort ?? null,
-    supportsAdaptiveThinking: entry.supports_adaptive_thinking ?? null,
-    supportsNativeStructuredOutput: entry.supports_native_structured_output ?? null,
-    supportsMidConversationSystem: entry.supports_mid_conversation_system ?? null,
-    reasoningEffortLevels: entry.reasoning_effort_levels ?? null,
-    maxInputTokens: entry.max_input_tokens ?? null,
-  }
-}
-
 /**
  * A parsed document to the rows it asks for, or a refusal naming the field.
  *
@@ -383,15 +345,6 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
   }
   const doc = parsed.data
 
-  if (doc.classifier && !doc.routing) {
-    throw new ImportRefused(
-      'a `classifier:` block needs a `routing:` block in the same document: the classifier is ' +
-        'stored on the routing row, because an organization has at most one and it is what routing ' +
-        'calls to decide a tier.',
-      'classifier',
-    )
-  }
-
   const warnings: string[] = []
   if (named.length > 0) {
     const one = named.length === 1
@@ -402,37 +355,68 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
     )
   }
 
-  const providers = doc.providers?.map((p): ImportedProvider => ({
-    providerKey: p.id,
-    wire: p.wire,
-    transport: p.transport ?? 'http',
-    baseUrl: p.base_url ?? null,
-    region: p.region ?? null,
-    allowClientCredential: p.allow_client_credential ?? false,
-    stripPathPrefix: p.strip_path_prefix ?? null,
-    optional: p.optional ?? false,
-    billing: p.billing ?? 'metered',
-    priceList: p.price_list ?? null,
-    models: (p.models ?? []).map(toModel),
+  const providers = doc.providers?.map((p): ImportedProvider => {
+    const type = vocabulary.provider_type.find((t) => t.id === p.type)!
+    return {
+      providerKey: p.id ?? p.type,
+      providerType: p.type,
+      transport: type.transport,
+      forwardsClientCredential: type.allow_client_credential,
+      region: p.region ?? null,
+      models: p.models ?? [],
+    }
+  })
+
+  const aliases = doc.aliases?.map((a): ImportedAlias => ({
+    aliasId: a.id,
+    context1m: a.context_1m ?? false,
+    options: a.options.map((o) => ({ model: o.model })),
   }))
 
-  const routing: ImportedRouting | null = doc.routing
+  const ladder = doc.routing
+  const statesLadder =
+    ladder !== undefined &&
+    (ladder.model_id !== undefined ||
+      ladder.default_tier !== undefined ||
+      ladder.tiers.length > 0 ||
+      ladder.rules.length > 0 ||
+      ladder.horizon_calls !== undefined ||
+      ladder.output_tokens_per_call !== undefined ||
+      ladder.switch_threshold_usd !== undefined ||
+      ladder.health_cooldown_ms !== undefined)
+  if (statesLadder && (ladder!.model_id === undefined || ladder!.default_tier === undefined)) {
+    throw new ImportRefused(
+      'routing: a ladder needs both `model_id` and `default_tier`. A `routing:` block holding only ' +
+        '`bare_alias_fallback` sets that and leaves the ladder alone.',
+      'routing',
+    )
+  }
+  if (doc.classifier && !statesLadder) {
+    throw new ImportRefused(
+      'a `classifier:` block needs a routing ladder in the same document: the classifier is ' +
+        'stored on the routing row, because an organization has at most one and it is what routing ' +
+        'calls to decide a tier.',
+      'classifier',
+    )
+  }
+
+  const routing: ImportedRouting | null = statesLadder
     ? {
-        modelId: doc.routing.model_id,
-        defaultTier: doc.routing.default_tier,
-        horizonCalls: doc.routing.horizon_calls ?? ROUTING_DEFAULTS.horizonCalls,
+        modelId: ladder!.model_id!,
+        defaultTier: ladder!.default_tier!,
+        horizonCalls: ladder!.horizon_calls ?? ROUTING_DEFAULTS.horizonCalls,
         outputTokensPerCall:
-          doc.routing.output_tokens_per_call ?? ROUTING_DEFAULTS.outputTokensPerCall,
+          ladder!.output_tokens_per_call ?? ROUTING_DEFAULTS.outputTokensPerCall,
         switchThresholdUsd:
-          doc.routing.switch_threshold_usd ?? ROUTING_DEFAULTS.switchThresholdUsd,
-        healthCooldownMs: doc.routing.health_cooldown_ms ?? ROUTING_DEFAULTS.healthCooldownMs,
+          ladder!.switch_threshold_usd ?? ROUTING_DEFAULTS.switchThresholdUsd,
+        healthCooldownMs: ladder!.health_cooldown_ms ?? ROUTING_DEFAULTS.healthCooldownMs,
         classifierModel: doc.classifier?.model ?? null,
         classifierTimeoutMs: doc.classifier?.timeout_ms ?? ROUTING_DEFAULTS.classifierTimeoutMs,
-        tiers: doc.routing.tiers.map((tier) => ({
+        tiers: ladder!.tiers.map((tier) => ({
           tierId: tier.id,
           options: tier.options.map((option) => ({ model: option.model })),
         })),
-        rules: doc.routing.rules.map((rule) => ({
+        rules: ladder!.rules.map((rule) => ({
           tierId: rule.tier,
           matchTaskType: rule.match.task_type ?? [],
           matchHarnessPrompt: rule.match.harness_prompt ?? [],
@@ -441,5 +425,11 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
       }
     : null
 
-  return { providers: providers ?? null, routing, warnings }
+  return {
+    providers: providers ?? null,
+    aliases: aliases ?? null,
+    bareAliasFallback: doc.routing ? (doc.routing.bare_alias_fallback ?? 'none') : null,
+    routing,
+    warnings,
+  }
 }

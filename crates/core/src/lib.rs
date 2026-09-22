@@ -8,6 +8,7 @@ pub mod classify;
 pub mod compile;
 pub mod config;
 pub mod constants;
+pub mod convert;
 pub mod eventstream;
 pub mod health;
 pub mod keys;

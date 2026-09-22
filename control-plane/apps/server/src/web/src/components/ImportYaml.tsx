@@ -77,6 +77,9 @@ function Applied({ result }: { result: ImportResult }) {
         {providers && providers.credentialsKept.length > 0 && (
           <Badge>{providers.credentialsKept.length} credential(s) kept</Badge>
         )}
+        {result.applied?.aliases != null && (
+          <Badge>{result.applied.aliases} hand-written alias(es)</Badge>
+        )}
         {routing && (
           <Badge tone="primary">
             {routing.tiers} tier(s), {routing.rules} rule(s)
@@ -161,7 +164,7 @@ export function ImportYaml() {
       <CardHeader>
         <CardTitle>Paste a configuration</CardTitle>
         <CardDescription>
-          A <code className="font-mono">providers:</code> or{' '}
+          A <code className="font-mono">providers:</code>, <code className="font-mono">aliases:</code> or{' '}
           <code className="font-mono">routing:</code> block replaces that section entirely — anything
           missing from it is removed. A section the document does not mention is left alone.
           Credentials are never in a document and are never lost by one: they stay on the provider,
@@ -174,12 +177,13 @@ export function ImportYaml() {
           onChange={(event) => setSource(event.target.value)}
           spellCheck={false}
           rows={16}
-          placeholder={'providers:\n  - id: anthropic\n    wire: anthropic_messages\n    base_url: https://api.anthropic.com\n    models:\n      - claude-opus-5\n'}
+          placeholder={'providers:\n  - id: anthropic\n    type: anthropic-subscription\n    models: [claude-opus-5, claude-sonnet-5]\n'}
         />
         <div className="mt-1 text-xs text-muted-fg">
-          An <code className="font-mono">api_key_env:</code> line from an older file is removed and
-          reported — a published configuration cannot name an environment variable. Set the
-          credential on the provider afterwards.
+          A file written before provider types is converted: each provider is recognised as its
+          type, its models mapped onto the catalog's, and the routing section renamed to match — the
+          preview says what changed. An <code className="font-mono">api_key_env:</code> line is
+          removed and reported; set the credential on the provider afterwards.
         </div>
 
         <div className="mt-4 flex flex-wrap gap-2">

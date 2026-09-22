@@ -25,16 +25,15 @@ describe('the compiled-snapshot fixture', () => {
   })
 
   it('carries the facts the Rust side checks, not only a verdict', () => {
-    // A verdict-only fixture cannot see a compiler that renames a field:
-    // `ModelSpec`'s mapped arm flattens an open capability map, so an
-    // unrecognised key is absorbed rather than refused and the entry stays
-    // valid while meaning something else.
+    // A verdict-only fixture cannot see a compiler that writes providers in
+    // the wrong order or an alias's options reversed: both are still valid,
+    // and both change which account a bare name bills.
     for (const snapshot of snapshotCases()) {
       expect(snapshot.facts, snapshot.name).toBeDefined()
     }
-    const ladder = snapshotCases().find((c) => c.name === 'full_ladder')!
-    const bedrock = ladder.facts.find((p) => p.id === 'bedrock')!
-    expect(bedrock.models[0]!.upstream).toBe('us.anthropic.claude-opus-5')
+    const both = snapshotCases().find((c) => c.name === 'hand_written_alias')!
+    expect(both.facts.providers.map((p) => p.id)).toEqual(['anthropic', 'bedrock'])
+    expect(both.facts.aliases[0]!.options).toEqual(['bedrock/claude-opus-5', 'anthropic/claude-opus-5'])
   })
 
   it('covers at least fifteen distinct refusals', () => {

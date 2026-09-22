@@ -276,7 +276,7 @@ function TierEditor({
         </Field>
       </div>
       <div className="min-w-48 flex-1">
-        <Field label="Models" hint="In fallback order, comma separated.">
+        <Field label="Models" hint="provider/model ids, in fallback order, comma separated.">
           <Input value={models} onChange={(e) => setModels(e.target.value)} disabled={!canEdit} />
         </Field>
       </div>
@@ -319,7 +319,7 @@ function NewTier({ busy, onCreate }: { busy: boolean; onCreate: (body: unknown) 
       </div>
       <div className="min-w-48 flex-1">
         <Field label="Models">
-          <Input value={models} onChange={(e) => setModels(e.target.value)} placeholder="claude-opus-5" />
+          <Input value={models} onChange={(e) => setModels(e.target.value)} placeholder="anthropic/claude-opus-5" />
         </Field>
       </div>
       <Button

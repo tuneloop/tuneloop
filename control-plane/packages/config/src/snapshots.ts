@@ -29,48 +29,29 @@
  * structurally cannot publish that field. It is covered by the validator's own
  * tests against a hand-written document, which is the honest place for a case
  * this compiler cannot produce.
+ *
+ * **Every provider here is typed**, because the rows cannot hold any other
+ * kind. The document this compiles is the *authored* one; the Rust side runs
+ * it through the gateway's compiler and checks the expanded snapshot, which is
+ * what publishing stores.
  */
 import { compile, type CompiledConfig } from './compile'
-import type { ConfigRows, ModelRow, ProviderRow, RoutingRow, RuleRow, TierRow } from './rows'
+import type { AliasRow, ConfigRows, ProviderRow, RoutingRow, RuleRow, TierRow } from './rows'
 
 const SEALED = { nonce: '101112131415161718191a1b', ciphertext: '00112233445566778899aabbccddeeff00112233', key_version: 1 }
 
-function model(modelId: string, overrides: Partial<ModelRow> = {}): ModelRow {
-  return {
-    id: `mdl_${modelId}`,
-    modelId,
-    upstreamId: null,
-    context1m: false,
-    supportsEffort: null,
-    supportsAdaptiveThinking: null,
-    supportsNativeStructuredOutput: null,
-    supportsMidConversationSystem: null,
-    reasoningEffortLevels: null,
-    maxInputTokens: null,
-    position: 0,
-    ...overrides,
-  }
-}
-
-function provider(providerKey: string, overrides: Partial<ProviderRow> = {}): ProviderRow {
+function provider(providerKey: string, providerType: string, models: string[], overrides: Partial<ProviderRow> = {}): ProviderRow {
   return {
     id: `prv_${providerKey}`,
     providerKey,
-    wire: 'anthropic_messages',
-    transport: 'http',
-    baseUrl: 'https://api.anthropic.com',
+    providerType,
     region: null,
     credential: null,
     credentialKeyVersion: null,
     credentialSetAt: null,
     credentialSetBy: null,
-    allowClientCredential: false,
-    stripPathPrefix: null,
-    optional: false,
-    billing: 'metered',
-    priceList: null,
     position: 0,
-    models: [],
+    models: models.map((modelId, position) => ({ id: `mdl_${providerKey}_${modelId}`, modelId, position })),
     ...overrides,
   }
 }
@@ -81,6 +62,16 @@ function tier(tierId: string, models: string[], position: number): TierRow {
     tierId,
     position,
     options: models.map((m, i) => ({ model: m, position: i })),
+  }
+}
+
+function alias(aliasId: string, models: string[], position = 0): AliasRow {
+  return {
+    id: `als_${aliasId}`,
+    aliasId,
+    context1m: false,
+    position,
+    options: models.map((model, i) => ({ model, position: i })),
   }
 }
 
@@ -110,41 +101,18 @@ const ROUTING: RoutingRow = {
   classifierTimeoutMs: 1200,
 }
 
-/** One provider serving the three models the ladder names. */
+/** A forwarded subscription serving the three models the ladder names. */
 function anthropic(): ProviderRow {
-  return provider('anthropic', {
-    allowClientCredential: true,
+  return provider('anthropic', 'anthropic-subscription', ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'], {
     credential: { kind: 'api_key', key: SEALED },
-    models: [
-      model('claude-opus-5', { position: 0 }),
-      model('claude-sonnet-5', { position: 1 }),
-      model('claude-haiku-4-5', {
-        position: 2,
-        supportsEffort: false,
-        supportsAdaptiveThinking: false,
-        supportsMidConversationSystem: false,
-        supportsNativeStructuredOutput: true,
-        maxInputTokens: 200000,
-      }),
-      model('claude-*', { position: 3 }),
-    ],
   })
 }
 
 function bedrock(): ProviderRow {
-  return provider('bedrock', {
-    transport: 'bedrock',
-    baseUrl: null,
+  return provider('bedrock', 'bedrock', ['claude-opus-5', 'claude-haiku-4-5'], {
     region: 'us-east-1',
     credential: { kind: 'bedrock_bearer', token: SEALED },
     position: 1,
-    models: [
-      model('bedrock-claude-opus-5', {
-        position: 0,
-        upstreamId: 'us.anthropic.claude-opus-5',
-        context1m: true,
-      }),
-    ],
   })
 }
 
@@ -152,9 +120,9 @@ function ladder(): Pick<ConfigRows, 'routing' | 'tiers' | 'rules'> {
   return {
     routing: ROUTING,
     tiers: [
-      tier('t1', ['claude-haiku-4-5'], 0),
-      tier('t2', ['claude-sonnet-5'], 1),
-      tier('t3', ['claude-opus-5'], 2),
+      tier('t1', ['anthropic/claude-haiku-4-5', 'bedrock/claude-haiku-4-5'], 0),
+      tier('t2', ['anthropic/claude-sonnet-5'], 1),
+      tier('t3', ['anthropic/claude-opus-5', 'bedrock/claude-opus-5'], 2),
     ],
     rules: [
       rule('t1', { matchHarnessPrompt: ['security_monitor', 'conversation_title'] }, 0),
@@ -165,37 +133,33 @@ function ladder(): Pick<ConfigRows, 'routing' | 'tiers' | 'rules'> {
   }
 }
 
-/**
- * What each model entry must still mean once Rust has parsed the document.
- *
- * Derived from the **rows**, not from the compiled output, which is the entire
- * point: if the compiler renames a field, the compiled document still parses --
- * `ModelSpec`'s mapped arm flattens an open-ended capability map, so an
- * unrecognised key is absorbed in silence rather than refused -- and the model
- * quietly loses whatever that field said. A verdict-only fixture cannot see
- * that, because the document is *valid*; it is just no longer the one that was
- * meant.
- *
- * This was not hypothetical. Renaming `upstream_id` to `upstreamId` in the
- * compiler left every case still passing its verdict, with every Bedrock model
- * silently losing its inference-profile id -- which upstream answers with a
- * 404 on the first request.
- */
-export interface ModelFacts {
-  id: string
-  upstream: string | null
-  context1m: boolean
-  supportsEffort: boolean | null
-  supportsAdaptiveThinking: boolean | null
-  supportsNativeStructuredOutput: boolean | null
-  supportsMidConversationSystem: boolean | null
-  reasoningEffortLevels: string[] | null
-  maxInputTokens: number | null
+/** A one-tier ladder for the cases about routing, so each breaks one thing. */
+function oneTier(models: string[] = ['anthropic/claude-opus-5']): Pick<ConfigRows, 'routing' | 'tiers' | 'rules'> {
+  return { routing: { ...ROUTING, defaultTier: 't1' }, tiers: [tier('t1', models, 0)], rules: [] }
 }
 
+/**
+ * What the expanded snapshot must still say, beyond being acceptable.
+ *
+ * Derived from the **rows**, not from the compiled output: if this compiler
+ * renamed a field, the document could still be accepted and mean something
+ * else. The typed provider refuses unknown fields, which closes most of that --
+ * a misspelled `models` is a refusal now, not an absorbed key -- but an alias
+ * option or a provider's order can still come out wrong and valid, and the
+ * provider order is what decides every bare name's owner.
+ *
+ * The Rust side also checks each expanded model against the catalog, which is
+ * the half of the facts this side cannot know.
+ */
 export interface ProviderFacts {
   id: string
-  models: ModelFacts[]
+  type: string
+  models: string[]
+}
+
+export interface AliasFacts {
+  id: string
+  options: string[]
 }
 
 export interface SnapshotCase {
@@ -205,67 +169,74 @@ export interface SnapshotCase {
   /** Why this case exists, carried into the fixture so the Rust side reads. */
   note: string
   compiled: CompiledConfig
-  /** What the parsed document must still say. See `ModelFacts`. */
-  facts: ProviderFacts[]
+  /** What the expanded snapshot must still say. See `ProviderFacts`. */
+  facts: { providers: ProviderFacts[]; aliases: AliasFacts[] }
 }
 
-function factsOf(input: ConfigRows): ProviderFacts[] {
-  return [...input.providers]
-    .sort((a, b) => a.position - b.position)
-    .map((provider) => ({
-      id: provider.providerKey,
-      models: [...provider.models]
-        .sort((a, b) => a.position - b.position)
-        .map((m) => ({
-          id: m.modelId,
-          upstream: m.upstreamId,
-          context1m: m.context1m,
-          supportsEffort: m.supportsEffort,
-          supportsAdaptiveThinking: m.supportsAdaptiveThinking,
-          supportsNativeStructuredOutput: m.supportsNativeStructuredOutput,
-          supportsMidConversationSystem: m.supportsMidConversationSystem,
-          reasoningEffortLevels: m.reasoningEffortLevels,
-          maxInputTokens: m.maxInputTokens,
-        })),
-    }))
+function factsOf(input: ConfigRows): SnapshotCase['facts'] {
+  const byPosition = <T extends { position: number }>(items: T[]) =>
+    [...items].sort((a, b) => a.position - b.position)
+  return {
+    providers: byPosition(input.providers).map((p) => ({
+      id: p.providerKey,
+      type: p.providerType,
+      models: byPosition(p.models).map((m) => m.modelId),
+    })),
+    aliases: byPosition(input.aliases).map((a) => ({
+      id: a.aliasId,
+      options: byPosition(a.options).map((o) => o.model),
+    })),
+  }
 }
 
 function rows(overrides: Partial<ConfigRows>): ConfigRows {
-  return { providers: [], routing: null, tiers: [], rules: [], ...overrides }
+  return {
+    providers: [],
+    aliases: [],
+    bareAliasFallback: 'none',
+    routing: null,
+    tiers: [],
+    rules: [],
+    ...overrides,
+  }
 }
 
 export function snapshotCases(): SnapshotCase[] {
   const cases: Array<[string, string, string, ConfigRows]> = [
     [
-      'local_model_server',
+      'subscription_and_bedrock',
       'ok',
-      'An HTTP provider with no credential is a local model server needing none, not an omission.',
-      rows({ providers: [provider('local', { baseUrl: 'http://127.0.0.1:8000', models: [model('qwen3')] })] }),
-    ],
-    [
-      'full_ladder',
-      'ok',
-      'Two providers, both transports, a glob, a mapped id, capability flags, a 1M entry, three tiers and four rules.',
-      rows({ providers: [anthropic(), bedrock()], ...ladder() }),
+      'Both transports, one model on two hosts, falling over between them, three tiers and four rules.',
+      rows({ providers: [anthropic(), bedrock()], bareAliasFallback: 'any', ...ladder() }),
     ],
     [
       'classifier_named',
       'ok',
-      'A classifier resolving through the same registry the request path uses.',
+      'A classifier naming a namespaced id, resolved through the registry the request path uses.',
       rows({
         providers: [anthropic()],
         ...ladder(),
-        routing: { ...ROUTING, classifierModel: 'claude-haiku-4-5', classifierTimeoutMs: 900 },
+        tiers: [
+          tier('t1', ['anthropic/claude-haiku-4-5'], 0),
+          tier('t2', ['anthropic/claude-sonnet-5'], 1),
+          tier('t3', ['anthropic/claude-opus-5'], 2),
+        ],
+        routing: { ...ROUTING, classifierModel: 'anthropic/claude-haiku-4-5', classifierTimeoutMs: 900 },
       }),
     ],
     [
-      'optional_provider_without_credential',
+      'account_without_credential',
       'ok',
-      'Marked optional and carrying nothing: an account switched off, whose models go unavailable rather than being called unauthenticated.',
+      'A metered account with no credential yet: published switched off, its models answering 403 rather than going upstream unauthenticated.',
+      rows({ providers: [provider('anthropic', 'anthropic-platform', ['claude-opus-5'])] }),
+    ],
+    [
+      'hand_written_alias',
+      'ok',
+      'A bare name written by hand, preferring the metered host over the owner the compiler would pick.',
       rows({
-        providers: [
-          provider('zai', { optional: true, baseUrl: 'https://api.z.ai', models: [model('glm-5.3')] }),
-        ],
+        providers: [anthropic(), bedrock()],
+        aliases: [alias('claude-opus-5', ['bedrock/claude-opus-5', 'anthropic/claude-opus-5'])],
       }),
     ],
     [
@@ -281,26 +252,36 @@ export function snapshotCases(): SnapshotCase[] {
       rows({ providers: [anthropic(), { ...anthropic(), id: 'prv_twin', position: 1 }] }),
     ],
     [
-      'http_without_base_url',
-      'MissingBaseUrl',
-      'An HTTP provider has nowhere to send a request.',
-      rows({ providers: [provider('anthropic', { baseUrl: null, models: [model('claude-opus-5')] })] }),
+      'unknown_type',
+      'UnknownType',
+      'The column holds any string; the catalog is the gateway binary\'s.',
+      rows({ providers: [provider('vertex', 'vertex', ['claude-opus-5'])] }),
     ],
     [
       'bedrock_without_region',
       'MissingRegion',
-      'Bedrock derives its URL from the region, so one of the two must be present.',
+      'Bedrock derives its URL from the region.',
       rows({
-        providers: [
-          provider('bedrock', {
-            transport: 'bedrock',
-            baseUrl: null,
-            region: null,
-            credential: { kind: 'bedrock_bearer', token: SEALED },
-            models: [model('bedrock-claude-opus-5')],
-          }),
-        ],
+        providers: [provider('bedrock', 'bedrock', ['claude-opus-5'], { credential: { kind: 'bedrock_bearer', token: SEALED } })],
       }),
+    ],
+    [
+      'region_on_http',
+      'RegionNotApplicable',
+      'A region on a type that has a fixed base URL would be stored and mean nothing.',
+      rows({ providers: [provider('anthropic', 'anthropic-platform', ['claude-opus-5'], { region: 'us-east-1' })] }),
+    ],
+    [
+      'model_the_type_does_not_serve',
+      'UnknownCatalogModel',
+      'The form offers only the catalog, but a row written by an older control plane need not.',
+      rows({ providers: [provider('bedrock', 'bedrock', ['claude-sonnet-4-5'], { region: 'us-east-1' })] }),
+    ],
+    [
+      'model_enabled_twice',
+      'DuplicateModel',
+      'Guarded by a unique index too; this reaches past it.',
+      rows({ providers: [provider('anthropic', 'anthropic-platform', ['claude-opus-5', 'claude-opus-5'])] }),
     ],
     [
       'api_key_on_bedrock',
@@ -308,37 +289,52 @@ export function snapshotCases(): SnapshotCase[] {
       'The guard reads the credential variant, not its material, which is why a stateless validator can check it.',
       rows({
         providers: [
-          provider('bedrock', {
-            transport: 'bedrock',
-            baseUrl: null,
+          provider('bedrock', 'bedrock', ['claude-opus-5'], {
             region: 'us-east-1',
             credential: { kind: 'api_key', key: SEALED },
-            models: [model('bedrock-claude-opus-5')],
           }),
         ],
       }),
+    ],
+    [
+      'tier_names_an_alias',
+      'TierNamesAlias',
+      'A tier is already a fallback chain; a bare name would nest another. What a ladder kept from before types says.',
+      rows({ providers: [anthropic()], ...oneTier(['claude-opus-5']) }),
+    ],
+    [
+      'namespaced_alias',
+      'NamespacedAlias',
+      'An alias id with a `/` would shadow a namespaced id.',
+      rows({ providers: [anthropic()], aliases: [alias('anthropic/opus', ['anthropic/claude-opus-5'])] }),
+    ],
+    [
+      'alias_option_names_nothing',
+      'UnknownAliasOption',
+      'Every option must resolve exactly.',
+      rows({ providers: [anthropic()], aliases: [alias('opus', ['bedrock/claude-opus-5'])] }),
+    ],
+    [
+      'empty_alias',
+      'EmptyAlias',
+      'An alias with no option cannot serve its name.',
+      rows({ providers: [anthropic()], aliases: [alias('opus', [])] }),
     ],
     [
       'classifier_nobody_serves',
       'ClassifierUnresolvable',
       'Checked at publish rather than discovered by the first classification call.',
       rows({
-        providers: [provider('local', { baseUrl: 'http://127.0.0.1:8000', models: [model('qwen3')] })],
-        routing: { ...ROUTING, defaultTier: 't1', classifierModel: 'gpt-nothing' },
-        tiers: [tier('t1', ['qwen3'], 0)],
-        rules: [],
+        providers: [anthropic()],
+        ...oneTier(),
+        routing: { ...ROUTING, defaultTier: 't1', classifierModel: 'anthropic/gpt-nothing' },
       }),
     ],
     [
       'empty_tier',
       'EmptyTier',
       'A tier with no model cannot serve anything.',
-      rows({
-        providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', [], 0)],
-        rules: [],
-      }),
+      rows({ providers: [anthropic()], ...oneTier([]) }),
     ],
     [
       'duplicate_tier',
@@ -347,7 +343,10 @@ export function snapshotCases(): SnapshotCase[] {
       rows({
         providers: [anthropic()],
         routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['claude-opus-5'], 0), { ...tier('t1', ['claude-sonnet-5'], 1), id: 'tier_dup' }],
+        tiers: [
+          tier('t1', ['anthropic/claude-opus-5'], 0),
+          { ...tier('t1', ['anthropic/claude-sonnet-5'], 1), id: 'tier_dup' },
+        ],
         rules: [],
       }),
     ],
@@ -355,12 +354,7 @@ export function snapshotCases(): SnapshotCase[] {
       'unknown_default_tier',
       'UnknownDefaultTier',
       'The tier every undecidable request lands on has to exist.',
-      rows({
-        providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 'nowhere' },
-        tiers: [tier('t1', ['claude-opus-5'], 0)],
-        rules: [],
-      }),
+      rows({ providers: [anthropic()], ...oneTier(), routing: { ...ROUTING, defaultTier: 'nowhere' } }),
     ],
     [
       'model_in_two_tiers',
@@ -369,7 +363,7 @@ export function snapshotCases(): SnapshotCase[] {
       rows({
         providers: [anthropic()],
         routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['claude-opus-5'], 0), tier('t3', ['claude-opus-5'], 1)],
+        tiers: [tier('t1', ['anthropic/claude-opus-5'], 0), tier('t3', ['anthropic/claude-opus-5'], 1)],
         rules: [],
       }),
     ],
@@ -377,72 +371,31 @@ export function snapshotCases(): SnapshotCase[] {
       'duplicate_tier_option',
       'DuplicateTierOption',
       'The second entry can never be reached, so a typo silently shortens the fallback list to one.',
-      rows({
-        providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['claude-opus-5', 'claude-opus-5'], 0)],
-        rules: [],
-      }),
+      rows({ providers: [anthropic()], ...oneTier(['anthropic/claude-opus-5', 'anthropic/claude-opus-5']) }),
     ],
     [
       'unservable_tier_model',
       'UnservableTierModel',
-      'A tier naming a model no provider serves.',
-      rows({
-        providers: [provider('local', { baseUrl: 'http://127.0.0.1:8000', models: [model('qwen3')] })],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['glm-5.3'], 0)],
-        rules: [],
-      }),
-    ],
-    [
-      'routed_id_is_a_provider_model',
-      'ModelIdIsAProviderModel',
-      'A provider claiming the routed name would serve it instead of routing it.',
-      rows({
-        providers: [
-          provider('local', {
-            baseUrl: 'http://127.0.0.1:8000',
-            models: [model('qwen3'), model('tuneloop-auto', { position: 1 })],
-          }),
-        ],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['qwen3'], 0)],
-        rules: [],
-      }),
+      'A tier naming a namespaced id no provider serves.',
+      rows({ providers: [anthropic()], ...oneTier(['bedrock/claude-opus-5']) }),
     ],
     [
       'unknown_rule_tier',
       'UnknownRuleTier',
       'Guarded by a composite foreign key too; this reaches past it.',
-      rows({
-        providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['claude-opus-5'], 0)],
-        rules: [rule('t9', { matchTaskType: ['coding:plan'] }, 0)],
-      }),
+      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t9', { matchTaskType: ['coding:plan'] }, 0)] }),
     ],
     [
       'unknown_task_type',
       'UnknownTaskType',
       'A label the classifier never emits routes nothing and looks configured.',
-      rows({
-        providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['claude-opus-5'], 0)],
-        rules: [rule('t1', { matchTaskType: ['coding:refactor'] }, 0)],
-      }),
+      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', { matchTaskType: ['coding:refactor'] }, 0)] }),
     ],
     [
       'unknown_complexity',
       'UnknownComplexity',
       'Same, on the dimension R6 added.',
-      rows({
-        providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['claude-opus-5'], 0)],
-        rules: [rule('t1', { matchComplexity: ['gnarly'] }, 0)],
-      }),
+      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', { matchComplexity: ['gnarly'] }, 0)] }),
     ],
     [
       'unknown_harness_prompt',
@@ -450,8 +403,7 @@ export function snapshotCases(): SnapshotCase[] {
       'Harness prompts use underscores where task types use colons; a form that guesses gets this.',
       rows({
         providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['claude-opus-5'], 0)],
+        ...oneTier(),
         rules: [rule('t1', { matchHarnessPrompt: ['security-monitor'] }, 0)],
       }),
     ],
@@ -459,12 +411,7 @@ export function snapshotCases(): SnapshotCase[] {
       'empty_match',
       'EmptyMatch',
       'A second catch-all is a second place to look; default_tier is where that belongs.',
-      rows({
-        providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['claude-opus-5'], 0)],
-        rules: [rule('t1', {}, 0)],
-      }),
+      rows({ providers: [anthropic()], ...oneTier(), rules: [rule('t1', {}, 0)] }),
     ],
     [
       'unmatchable_match',
@@ -472,11 +419,8 @@ export function snapshotCases(): SnapshotCase[] {
       'A harness turn is never classified, so a rule naming both describes a turn that does not exist.',
       rows({
         providers: [anthropic()],
-        routing: { ...ROUTING, defaultTier: 't1' },
-        tiers: [tier('t1', ['claude-opus-5'], 0)],
-        rules: [
-          rule('t1', { matchTaskType: ['coding:plan'], matchHarnessPrompt: ['security_monitor'] }, 0),
-        ],
+        ...oneTier(),
+        rules: [rule('t1', { matchTaskType: ['coding:plan'], matchHarnessPrompt: ['security_monitor'] }, 0)],
       }),
     ],
     [
@@ -486,7 +430,7 @@ export function snapshotCases(): SnapshotCase[] {
       rows({
         providers: [anthropic()],
         routing: { ...ROUTING, defaultTier: 't3' },
-        tiers: [tier('t1', ['claude-haiku-4-5'], 0), tier('t3', ['claude-opus-5'], 1)],
+        tiers: [tier('t1', ['anthropic/claude-haiku-4-5'], 0), tier('t3', ['anthropic/claude-opus-5'], 1)],
         rules: [
           rule('t1', { matchTaskType: ['coding:implement'] }, 0),
           rule('t3', { matchComplexity: ['routine'] }, 1),

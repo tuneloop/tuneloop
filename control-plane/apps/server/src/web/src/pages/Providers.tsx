@@ -1,40 +1,41 @@
 /**
- * Providers and the models they serve.
+ * Providers, by type.
  *
- * The model form is the reason this screen exists in the shape it does: every
- * capability is a three-way choice with "Not stated" as a labelled option, and
- * the help beside each says what absence means. See `capability.tsx`.
+ * `docs/provider-types-and-catalog.md`: a provider is a type from the gateway's
+ * catalog, an account (its name and credential), a region for Bedrock, and
+ * which of the type's models that account has. There is no wire, base URL,
+ * billing or capability field here to get wrong, because the type fixes all of
+ * them and the gateway's compiler writes them in at publish. The checkboxes are
+ * the catalog as the gateway serves it, so a model this form offers is one the
+ * gateway knows how to call and price.
  */
 import { useState, type FormEvent } from 'react'
-import { config, type CredentialBody, type CredentialKind, type ModelRow, type ProviderRow } from '@/lib/api'
+import {
+  config,
+  type BareAliasFallback,
+  type CredentialBody,
+  type CredentialKind,
+  type Draft,
+  type ProviderRow,
+  type ProviderType,
+  type Vocabulary,
+} from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Chip } from '@/components/ui/chip'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
-import { CapabilityField } from '@/components/ui/capability'
+import { Seg } from '@/components/ui/seg'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
 import { ImportYaml } from '@/components/ImportYaml'
-
-const EMPTY_MODEL = {
-  modelId: '',
-  upstreamId: null as string | null,
-  context1m: false,
-  supportsEffort: null as boolean | null,
-  supportsAdaptiveThinking: null as boolean | null,
-  supportsNativeStructuredOutput: null as boolean | null,
-  supportsMidConversationSystem: null as boolean | null,
-  reasoningEffortLevels: null as string[] | null,
-  maxInputTokens: null as number | null,
-}
 
 export function Providers() {
   const { me } = useSession()
   const { draft, vocabulary, gatewayError } = useConfig()
   const { run, busy, error } = useMutate()
   const [adding, setAdding] = useState(false)
-  const [editingModel, setEditingModel] = useState<{ providerId: string; model: typeof EMPTY_MODEL & { id?: string } } | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
 
   const canEdit = me?.user.role === 'owner' || me?.user.role === 'admin'
   if (!draft) return <div className="text-sm text-muted-fg">Loading…</div>
@@ -47,6 +48,7 @@ export function Providers() {
         </Alert>
       )}
       {error && <Alert>{error.message}</Alert>}
+      {notice && <Alert>{notice}</Alert>}
 
       {canEdit && vocabulary && <ImportYaml />}
 
@@ -59,11 +61,12 @@ export function Providers() {
       )}
 
       {adding && vocabulary && (
-        <ProviderForm
+        <NewProvider
           vocabulary={vocabulary}
-          busy={busy}
-          onSubmit={async (body) => {
-            if (await run(() => config.createProvider(body))) setAdding(false)
+          existing={draft.rows.providers}
+          onDone={(problem) => {
+            setAdding(false)
+            setNotice(problem)
           }}
         />
       )}
@@ -78,84 +81,398 @@ export function Providers() {
       )}
 
       {draft.rows.providers.map((provider) => (
-        <Card key={provider.id}>
-          <CardHeader>
-            <div className="flex flex-wrap items-center gap-2">
-              <CardTitle>{provider.providerKey}</CardTitle>
-              <Badge>{provider.wire}</Badge>
-              <Badge>{provider.transport}</Badge>
-              {provider.optional && <Badge tone="warn">optional</Badge>}
-              {provider.allowClientCredential && <Badge tone="primary">forwards client credential</Badge>}
-              <Badge tone={provider.credentialSet ? 'primary' : 'warn'}>
-                {provider.credentialSet ? `credential set · ${provider.credentialKind}` : 'no credential'}
-              </Badge>
-              {canEdit && (
-                <Button
-                  className="ml-auto"
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void run(() => config.deleteProvider(provider.id))}
-                >
-                  Remove
-                </Button>
-              )}
-            </div>
-            <CardDescription>
-              {provider.baseUrl ?? `bedrock · ${provider.region ?? 'no region'}`}
-            </CardDescription>
-          </CardHeader>
-          <CardBody className="flex flex-col gap-3">
-            <CredentialPanel provider={provider} canEdit={canEdit} />
-            {provider.models.length === 0 && (
-              <p className="text-sm text-muted-fg">
-                No models. A provider that serves none is never chosen for anything.
-              </p>
-            )}
-            {provider.models.map((model) => (
-              <ModelSummary
-                key={model.id}
-                model={model}
-                canEdit={canEdit}
-                busy={busy}
-                onEdit={() =>
-                  setEditingModel({ providerId: provider.id, model: { ...EMPTY_MODEL, ...model } })
-                }
-                onDelete={() => void run(() => config.deleteModel(model.id))}
-              />
-            ))}
-            {canEdit && vocabulary && (
-              <div>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() =>
-                    setEditingModel({ providerId: provider.id, model: { ...EMPTY_MODEL } })
-                  }
-                >
-                  Add a model
-                </Button>
-              </div>
-            )}
-          </CardBody>
-        </Card>
+        <ProviderCard
+          key={provider.id}
+          provider={provider}
+          type={vocabulary ? typeOf(vocabulary, provider.providerType) : undefined}
+          canEdit={canEdit && !!vocabulary}
+          busy={busy}
+          onDelete={() => void run(() => config.deleteProvider(provider.id))}
+        />
       ))}
 
-      {editingModel && vocabulary && (
-        <ModelForm
-          vocabulary={vocabulary}
-          busy={busy}
-          initial={editingModel.model}
-          onCancel={() => setEditingModel(null)}
-          onSubmit={async (body) => {
-            const ok = editingModel.model.id
-              ? await run(() => config.updateModel(editingModel.model.id!, body))
-              : await run(() => config.createModel(editingModel.providerId, body))
-            if (ok) setEditingModel(null)
-          }}
-        />
-      )}
+      {draft.rows.providers.length > 0 && <BareNames draft={draft} canEdit={canEdit && !!vocabulary} />}
     </div>
+  )
+}
+
+function typeOf(vocabulary: Vocabulary, id: string): ProviderType | undefined {
+  return vocabulary.provider_type.find((t) => t.id === id)
+}
+
+/** The credential kinds a transport takes. The server refuses the rest. */
+function kindsFor(transport: string): CredentialKind[] {
+  return transport === 'bedrock' ? ['bedrock_bearer', 'aws'] : ['api_key']
+}
+
+/** What a provider with no credential does, in the words a person needs. */
+function withoutCredential(type: ProviderType | undefined): string {
+  if (type?.allow_client_credential) {
+    return "none — callers' own subscription credentials are forwarded, which is the usual setup"
+  }
+  return 'none — published switched off: its models answer 403 until one is set'
+}
+
+/**
+ * The catalog's models as toggles, in catalog order. The order they are
+ * *enabled* in is kept, because the first provider enabling a model owns its
+ * bare name and a person reading the list should see what they chose.
+ */
+function ModelPicker({
+  type,
+  selected,
+  onChange,
+  disabled,
+}: {
+  type: ProviderType
+  selected: string[]
+  onChange: (models: string[]) => void
+  disabled?: boolean
+}) {
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap gap-2">
+        {type.models.map((model) => {
+          const on = selected.includes(model)
+          return (
+            <Chip
+              key={model}
+              selected={on}
+              disabled={disabled}
+              onClick={() => onChange(on ? selected.filter((m) => m !== model) : [...selected, model])}
+            >
+              <span className="font-mono">{model}</span>
+            </Chip>
+          )
+        })}
+      </div>
+      <div className="flex gap-2 text-xs">
+        <button type="button" className="text-muted-fg hover:text-primary" disabled={disabled} onClick={() => onChange([...type.models])}>
+          All
+        </button>
+        <button type="button" className="text-muted-fg hover:text-primary" disabled={disabled} onClick={() => onChange([])}>
+          None
+        </button>
+      </div>
+    </div>
+  )
+}
+
+/** The inputs for one credential kind. Read back with `credentialFrom`. */
+function CredentialInputs({ kind, required }: { kind: CredentialKind; required: boolean }) {
+  if (kind === 'api_key') {
+    return (
+      <Field label="API key" hint="Sealed on save. It cannot be read back.">
+        <Input name="key" type="password" autoComplete="off" required={required} />
+      </Field>
+    )
+  }
+  if (kind === 'bedrock_bearer') {
+    return (
+      <Field label="Bearer token" hint="Sealed on save. It cannot be read back.">
+        <Input name="token" type="password" autoComplete="off" required={required} />
+      </Field>
+    )
+  }
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      <Field label="Access key id">
+        <Input name="accessKey" autoComplete="off" required={required} />
+      </Field>
+      <Field label="Secret access key">
+        <Input name="secretKey" type="password" autoComplete="off" required={required} />
+      </Field>
+      <Field label="Session token (optional)" hint="Only for a temporary credential. Blank signs without one.">
+        <Input name="sessionToken" type="password" autoComplete="off" />
+      </Field>
+    </div>
+  )
+}
+
+/** The credential a form holds, or null when its inputs were left blank. */
+function credentialFrom(kind: CredentialKind, form: FormData): CredentialBody | null {
+  const str = (k: string) => String(form.get(k) ?? '').trim()
+  if (kind === 'api_key') return str('key') ? { kind, key: str('key') } : null
+  if (kind === 'bedrock_bearer') return str('token') ? { kind, token: str('token') } : null
+  if (!str('accessKey') && !str('secretKey')) return null
+  return {
+    kind,
+    accessKey: str('accessKey'),
+    secretKey: str('secretKey'),
+    sessionToken: str('sessionToken') || null,
+  }
+}
+
+function KindPicker({
+  kinds,
+  kind,
+  onChange,
+}: {
+  kinds: CredentialKind[]
+  kind: CredentialKind
+  onChange: (kind: CredentialKind) => void
+}) {
+  if (kinds.length < 2) return null
+  return (
+    <Field label="Kind">
+      <Select value={kind} onChange={(e) => onChange(e.target.value as CredentialKind)}>
+        {kinds.map((k) => (
+          <option key={k} value={k}>
+            {k === 'aws' ? 'AWS access key' : 'Bedrock bearer token'}
+          </option>
+        ))}
+      </Select>
+    </Field>
+  )
+}
+
+/**
+ * Pick a type, name the account, give it a credential, tick its models.
+ *
+ * Two requests rather than one: the provider is created, then its credential
+ * is sealed onto it, through the same route the card uses to replace one. A
+ * credential that fails to seal leaves the provider in place with none, which
+ * the card then says -- rather than a form that swallows the whole attempt.
+ */
+function NewProvider({
+  vocabulary,
+  existing,
+  onDone,
+}: {
+  vocabulary: Vocabulary
+  existing: ProviderRow[]
+  /** Called once the provider exists, with a sentence if its credential did not seal. */
+  onDone: (problem: string | null) => void
+}) {
+  const { run, busy, error } = useMutate()
+  const [typeId, setTypeId] = useState(vocabulary.provider_type[0]?.id ?? '')
+  const type = typeOf(vocabulary, typeId)
+  const [models, setModels] = useState<string[]>(type?.models ?? [])
+  const kinds = kindsFor(type?.transport ?? 'http')
+  const [kind, setKind] = useState<CredentialKind>(kinds[0]!)
+  // The instance name defaults to the type's, which a second account of the
+  // same type cannot take.
+  const taken = existing.some((p) => p.providerKey === typeId)
+
+  function pickType(id: string) {
+    const next = typeOf(vocabulary, id)
+    setTypeId(id)
+    setModels(next?.models ?? [])
+    setKind(kindsFor(next?.transport ?? 'http')[0]!)
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const str = (k: string) => String(form.get(k) ?? '').trim() || null
+    const credential = credentialFrom(kind, form)
+    let problem: string | null = null
+    const ok = await run(async () => {
+      const { id } = await config.createProvider({
+        providerType: typeId,
+        providerKey: str('providerKey'),
+        region: str('region'),
+        models,
+      })
+      if (credential) {
+        try {
+          await config.setCredential(id, credential)
+        } catch (err) {
+          // The provider exists either way, so the form closes -- submitting it
+          // again would try to create it twice.
+          problem =
+            `The provider was added, but its credential was not: ${(err as Error).message}. ` +
+            'Set it on the provider card.'
+        }
+      }
+    })
+    if (ok) onDone(problem)
+  }
+
+  if (!type) return null
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>New provider</CardTitle>
+        <CardDescription>
+          The type fixes the endpoint, wire, billing and prices, and what each model can do. Its
+          models are served as <span className="font-mono">name/model</span>, and a bare model name
+          reaches the first provider, top to bottom, that enables it.
+        </CardDescription>
+      </CardHeader>
+      <CardBody>
+        <form className="flex flex-col gap-5" onSubmit={submit}>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Type">
+              <Select value={typeId} onChange={(e) => pickType(e.target.value)}>
+                {vocabulary.provider_type.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.id} · {t.billing}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field
+              label={taken ? 'Name' : 'Name (optional)'}
+              hint={
+                taken
+                  ? `\`${typeId}\` is taken; a second account of this type needs its own name.`
+                  : `Defaults to ${typeId}. The prefix of every model id it serves.`
+              }
+            >
+              <Input name="providerKey" placeholder={typeId} required={taken} />
+            </Field>
+            {type.transport === 'bedrock' && (
+              <Field label="Region">
+                <Input name="region" placeholder="us-east-1" required />
+              </Field>
+            )}
+          </div>
+
+          <Field label="Models" hint="The ones this account has access to.">
+            <ModelPicker type={type} selected={models} onChange={setModels} />
+          </Field>
+
+          <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
+            <div className="text-sm font-medium">
+              Credential{' '}
+              <span className="font-normal text-muted-fg">
+                {type.allow_client_credential
+                  ? "— optional: without one, callers' own subscription credentials are forwarded"
+                  : '— can be set later; until then its models answer 403'}
+              </span>
+            </div>
+            <KindPicker kinds={kinds} kind={kind} onChange={setKind} />
+            <CredentialInputs kind={kind} required={false} />
+          </div>
+
+          {error && <Alert>{error.message}</Alert>}
+          <div>
+            <Button type="submit" disabled={busy}>
+              Add provider
+            </Button>
+          </div>
+        </form>
+      </CardBody>
+    </Card>
+  )
+}
+
+function ProviderCard({
+  provider,
+  type,
+  canEdit,
+  busy,
+  onDelete,
+}: {
+  provider: ProviderRow
+  type: ProviderType | undefined
+  canEdit: boolean
+  busy: boolean
+  onDelete: () => void
+}) {
+  const [editing, setEditing] = useState(false)
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-center gap-2">
+          <CardTitle>{provider.providerKey}</CardTitle>
+          <Badge>{provider.providerType}</Badge>
+          {type && <Badge tone={type.billing === 'subscription' ? 'primary' : undefined}>{type.billing}</Badge>}
+          {provider.region && <Badge>{provider.region}</Badge>}
+          <Badge tone={provider.credentialSet || type?.allow_client_credential ? 'primary' : 'warn'}>
+            {provider.credentialSet
+              ? `credential set · ${provider.credentialKind}`
+              : type?.allow_client_credential
+                ? 'forwards client credential'
+                : 'no credential'}
+          </Badge>
+          {canEdit && (
+            <div className="ml-auto flex gap-1">
+              <Button variant="ghost" size="sm" disabled={busy || !type} onClick={() => setEditing((v) => !v)}>
+                {editing ? 'Cancel' : 'Edit'}
+              </Button>
+              <Button variant="ghost" size="sm" disabled={busy} onClick={onDelete}>
+                Remove
+              </Button>
+            </div>
+          )}
+        </div>
+        {!type && (
+          <CardDescription>
+            The gateway does not know the type <span className="font-mono">{provider.providerType}</span>, so
+            this provider cannot be edited here or published until it is removed.
+          </CardDescription>
+        )}
+      </CardHeader>
+      <CardBody className="flex flex-col gap-3">
+        <CredentialPanel provider={provider} type={type} canEdit={canEdit} />
+        {editing && type ? (
+          <EditProvider provider={provider} type={type} onDone={() => setEditing(false)} />
+        ) : provider.models.length === 0 ? (
+          <p className="text-sm text-muted-fg">No models enabled. A provider serving none is never chosen.</p>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {provider.models.map((model) => (
+              <span
+                key={model.id}
+                className="rounded-full border border-border bg-muted px-2.5 py-0.5 font-mono text-[12px]"
+              >
+                {provider.providerKey}/{model.modelId}
+              </span>
+            ))}
+          </div>
+        )}
+      </CardBody>
+    </Card>
+  )
+}
+
+/**
+ * Rename, re-region, re-pick models. Not the type: the models, the credential
+ * kind and the region all depend on it, so a different type is a different
+ * provider -- remove this one and add that.
+ */
+function EditProvider({ provider, type, onDone }: { provider: ProviderRow; type: ProviderType; onDone: () => void }) {
+  const { run, busy, error } = useMutate()
+  const [models, setModels] = useState(provider.models.map((m) => m.modelId))
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const ok = await run(() =>
+      config.updateProvider(provider.id, {
+        providerType: provider.providerType,
+        providerKey: String(form.get('providerKey') ?? '').trim() || null,
+        region: String(form.get('region') ?? '').trim() || null,
+        models,
+      }),
+    )
+    if (ok) onDone()
+  }
+
+  return (
+    <form className="flex flex-col gap-4 rounded-control border border-border px-3 py-3" onSubmit={submit}>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field label="Name" hint="Renaming changes every model id it serves, and tiers naming them.">
+          <Input name="providerKey" defaultValue={provider.providerKey} required />
+        </Field>
+        {type.transport === 'bedrock' && (
+          <Field label="Region">
+            <Input name="region" defaultValue={provider.region ?? ''} required />
+          </Field>
+        )}
+      </div>
+      <Field label="Models">
+        <ModelPicker type={type} selected={models} onChange={setModels} disabled={busy} />
+      </Field>
+      {error && <Alert>{error.message}</Alert>}
+      <div>
+        <Button type="submit" size="sm" disabled={busy}>
+          Save
+        </Button>
+      </div>
+    </form>
   )
 }
 
@@ -168,38 +485,30 @@ export function Providers() {
  * returns it. What it can show is that something is set, what kind, and when —
  * so "replace it" is always the answer and "check what it is" never is.
  *
- * Which inputs appear follows the provider's transport rather than a choice,
- * because the two are not independent: an HTTP provider takes an API key and a
- * Bedrock one takes a bearer token or an AWS triple. Offering all three and
- * refusing two of them would be a form that teaches nothing.
+ * Which inputs appear follows the type's transport rather than a choice: an
+ * HTTP provider takes an API key and a Bedrock one takes a bearer token or an
+ * AWS triple.
  */
-function CredentialPanel({ provider, canEdit }: { provider: ProviderRow; canEdit: boolean }) {
+function CredentialPanel({
+  provider,
+  type,
+  canEdit,
+}: {
+  provider: ProviderRow
+  type: ProviderType | undefined
+  canEdit: boolean
+}) {
   const { run, busy } = useMutate()
   const [editing, setEditing] = useState(false)
   const [problem, setProblem] = useState<string | null>(null)
-  const [warning, setWarning] = useState<string | null>(null)
-
-  const kinds: CredentialKind[] =
-    provider.transport === 'bedrock' ? ['bedrock_bearer', 'aws'] : ['api_key']
+  const kinds = kindsFor(type?.transport ?? 'http')
   const [kind, setKind] = useState<CredentialKind>(kinds[0]!)
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const f = new FormData(event.currentTarget)
-    const str = (k: string) => String(f.get(k) ?? '')
-    const body: CredentialBody =
-      kind === 'api_key'
-        ? { kind, key: str('key') }
-        : kind === 'bedrock_bearer'
-          ? { kind, token: str('token') }
-          : {
-              kind,
-              accessKey: str('accessKey'),
-              secretKey: str('secretKey'),
-              sessionToken: str('sessionToken') || null,
-            }
+    const body = credentialFrom(kind, new FormData(event.currentTarget))
+    if (!body) return
     setProblem(null)
-    setWarning(null)
     const ok = await run(async () => {
       try {
         return await config.setCredential(provider.id, body)
@@ -215,23 +524,13 @@ function CredentialPanel({ provider, canEdit }: { provider: ProviderRow; canEdit
     <div className="rounded-control border border-border px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium">Credential</span>
-        {provider.credentialSet ? (
-          <span className="text-xs text-muted-fg">
-            {provider.credentialKind} · sealed under key v{provider.credentialKeyVersion}
-            {provider.credentialSetAt
-              ? ` · set ${new Date(provider.credentialSetAt).toLocaleDateString()}`
-              : ''}
-          </span>
-        ) : (
-          <span className="text-xs text-muted-fg">
-            {provider.optional
-              ? 'none — this account reads as switched off, and its models are unavailable'
-              : provider.transport === 'bedrock'
-                ? 'none — Bedrock cannot be called unauthenticated, so this provider is unavailable'
-                : 'none — this upstream will be called without authentication'}
-          </span>
-        )}
-        {canEdit && (
+        <span className="text-xs text-muted-fg">
+          {provider.credentialSet
+            ? `${provider.credentialKind} · sealed under key v${provider.credentialKeyVersion}` +
+              (provider.credentialSetAt ? ` · set ${new Date(provider.credentialSetAt).toLocaleDateString()}` : '')
+            : withoutCredential(type)}
+        </span>
+        {canEdit && type && (
           <div className="ml-auto flex gap-1">
             <Button
               variant="ghost"
@@ -240,7 +539,6 @@ function CredentialPanel({ provider, canEdit }: { provider: ProviderRow; canEdit
               onClick={() => {
                 setEditing((v) => !v)
                 setProblem(null)
-                setWarning(null)
               }}
             >
               {editing ? 'Cancel' : provider.credentialSet ? 'Replace' : 'Set'}
@@ -250,13 +548,7 @@ function CredentialPanel({ provider, canEdit }: { provider: ProviderRow; canEdit
                 variant="ghost"
                 size="sm"
                 disabled={busy}
-                onClick={() =>
-                  void run(async () => {
-                    const res = await config.clearCredential(provider.id)
-                    setWarning(res.warning)
-                    return res
-                  })
-                }
+                onClick={() => void run(() => config.clearCredential(provider.id))}
               >
                 Clear
               </Button>
@@ -265,49 +557,10 @@ function CredentialPanel({ provider, canEdit }: { provider: ProviderRow; canEdit
         )}
       </div>
 
-      {warning && (
-        <p className="mt-2 text-xs text-danger">{warning}</p>
-      )}
-
       {editing && (
         <form className="mt-3 flex flex-col gap-3" onSubmit={submit}>
-          {kinds.length > 1 && (
-            <Field label="Kind">
-              <Select value={kind} onChange={(e) => setKind(e.target.value as CredentialKind)}>
-                {kinds.map((k) => (
-                  <option key={k} value={k}>
-                    {k === 'aws' ? 'AWS access key' : 'Bedrock bearer token'}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-          )}
-          {kind === 'api_key' && (
-            <Field label="API key" hint="Sealed on save. It cannot be read back.">
-              <Input name="key" type="password" autoComplete="off" required />
-            </Field>
-          )}
-          {kind === 'bedrock_bearer' && (
-            <Field label="Bearer token" hint="Sealed on save. It cannot be read back.">
-              <Input name="token" type="password" autoComplete="off" required />
-            </Field>
-          )}
-          {kind === 'aws' && (
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Access key id">
-                <Input name="accessKey" autoComplete="off" required />
-              </Field>
-              <Field label="Secret access key">
-                <Input name="secretKey" type="password" autoComplete="off" required />
-              </Field>
-              <Field
-                label="Session token (optional)"
-                hint="Only for a temporary credential. Blank signs without one."
-              >
-                <Input name="sessionToken" type="password" autoComplete="off" />
-              </Field>
-            </div>
-          )}
+          <KindPicker kinds={kinds} kind={kind} onChange={setKind} />
+          <CredentialInputs kind={kind} required />
           {problem && <p className="text-xs text-danger">{problem}</p>}
           <div>
             <Button type="submit" size="sm" disabled={busy}>
@@ -320,273 +573,58 @@ function CredentialPanel({ provider, canEdit }: { provider: ProviderRow; canEdit
   )
 }
 
-function ModelSummary({
-  model,
-  canEdit,
-  busy,
-  onEdit,
-  onDelete,
-}: {
-  model: ModelRow
-  canEdit: boolean
-  busy: boolean
-  onEdit: () => void
-  onDelete: () => void
-}) {
-  const stated = [
-    model.supportsEffort !== null && `effort ${model.supportsEffort ? 'yes' : 'no'}`,
-    model.supportsAdaptiveThinking !== null && `adaptive ${model.supportsAdaptiveThinking ? 'yes' : 'no'}`,
-    model.supportsNativeStructuredOutput !== null &&
-      `structured ${model.supportsNativeStructuredOutput ? 'yes' : 'no'}`,
-    model.supportsMidConversationSystem !== null &&
-      `mid-system ${model.supportsMidConversationSystem ? 'yes' : 'no'}`,
-    model.maxInputTokens !== null && `${(model.maxInputTokens / 1000).toFixed(0)}K window`,
-  ].filter(Boolean) as string[]
+const FALLBACKS: ReadonlyArray<{ value: BareAliasFallback; label: string }> = [
+  { value: 'none', label: 'Never' },
+  { value: 'same_billing', label: 'Same billing' },
+  { value: 'any', label: 'Any provider' },
+]
 
-  return (
-    <div className="flex flex-wrap items-center gap-2 rounded-control border border-border px-3 py-2">
-      <span className="font-mono text-sm">{model.modelId}</span>
-      {model.upstreamId && (
-        <span className="truncate font-mono text-xs text-muted-fg">→ {model.upstreamId}</span>
-      )}
-      {model.context1m && <Badge tone="primary">1M</Badge>}
-      {stated.length === 0 ? (
-        <Badge>no restrictions stated</Badge>
-      ) : (
-        stated.map((s) => <Badge key={s}>{s}</Badge>)
-      )}
-      {canEdit && (
-        <div className="ml-auto flex gap-1">
-          <Button variant="ghost" size="sm" onClick={onEdit} disabled={busy}>
-            Edit
-          </Button>
-          <Button variant="ghost" size="sm" onClick={onDelete} disabled={busy}>
-            Remove
-          </Button>
-        </div>
-      )}
-    </div>
-  )
-}
-
-function ProviderForm({
-  vocabulary,
-  busy,
-  onSubmit,
-}: {
-  vocabulary: { wire: string[]; transport: string[]; billing: string[] }
-  busy: boolean
-  onSubmit: (body: Record<string, unknown>) => void
-}) {
-  const [transport, setTransport] = useState('http')
+/**
+ * Bare model names, and whether one may fall over to a second provider.
+ *
+ * A client asking for `claude-opus-5` rather than `anthropic/claude-opus-5`
+ * reaches the first provider, top to bottom, with it enabled. The policy says
+ * what happens when that one answers 429, 529 or 503, or cannot be reached. The
+ * resulting table is on the Publish screen, computed by the gateway.
+ */
+function BareNames({ draft, canEdit }: { draft: Draft; canEdit: boolean }) {
+  const { run, busy } = useMutate()
+  const aliases = draft.rows.aliases
   return (
     <Card>
       <CardHeader>
-        <CardTitle>New provider</CardTitle>
+        <CardTitle>Bare model names</CardTitle>
         <CardDescription>
-          The credential is set after the provider exists, on its own card. A provider with none is
-          reached <span className="font-medium">unauthenticated</span>, which is correct for a local
-          model server and wrong for anything else — mark it{' '}
-          <span className="font-medium">optional</span> to say the account is switched off instead.
+          A bare name such as <span className="font-mono">claude-opus-5</span> reaches the first provider
+          above that enables it. When that one is rate limited, overloaded or unreachable, it may fall
+          over to another that enables the same model. Same billing never moves a subscription's
+          traffic onto metered credit.
         </CardDescription>
       </CardHeader>
-      <CardBody>
-        <form
-          className="grid gap-4 sm:grid-cols-2"
-          onSubmit={(event: FormEvent<HTMLFormElement>) => {
-            event.preventDefault()
-            const f = new FormData(event.currentTarget)
-            const str = (k: string) => (String(f.get(k) ?? '').trim() || null)
-            onSubmit({
-              providerKey: str('providerKey'),
-              wire: str('wire'),
-              transport: str('transport'),
-              baseUrl: str('baseUrl'),
-              region: str('region'),
-              allowClientCredential: f.get('allowClientCredential') === 'on',
-              optional: f.get('optional') === 'on',
-              stripPathPrefix: str('stripPathPrefix'),
-              billing: str('billing'),
-              priceList: str('priceList'),
-            })
+      <CardBody className="flex flex-col gap-4">
+        <Seg
+          tone="primary"
+          options={FALLBACKS}
+          value={draft.rows.bareAliasFallback}
+          onChange={(value) => {
+            if (canEdit && !busy) void run(() => config.setBareAliasFallback(value))
           }}
-        >
-          <Field label="Id" hint="How tiers and errors name this provider.">
-            <Input name="providerKey" required placeholder="anthropic" />
-          </Field>
-          <Field label="Wire" hint="The message format its endpoint speaks.">
-            <Select name="wire" defaultValue={vocabulary.wire[0]}>
-              {vocabulary.wire.map((w) => (
-                <option key={w}>{w}</option>
-              ))}
-            </Select>
-          </Field>
-          <Field label="Transport">
-            <Select name="transport" value={transport} onChange={(e) => setTransport(e.target.value)}>
-              {vocabulary.transport.map((t) => (
-                <option key={t}>{t}</option>
-              ))}
-            </Select>
-          </Field>
-          <Field
-            label={transport === 'bedrock' ? 'Base URL (optional)' : 'Base URL'}
-            hint={transport === 'bedrock' ? 'Derived from the region when blank.' : undefined}
-          >
-            <Input name="baseUrl" placeholder="https://api.anthropic.com" />
-          </Field>
-          {transport === 'bedrock' && (
-            <Field label="Region">
-              <Input name="region" placeholder="us-east-1" />
-            </Field>
-          )}
-          <Field label="Billing">
-            <Select name="billing" defaultValue="metered">
-              {vocabulary.billing.map((b) => (
-                <option key={b}>{b}</option>
-              ))}
-            </Select>
-          </Field>
-          <Field label="Strip path prefix" hint="For an upstream that does not use /v1.">
-            <Input name="stripPathPrefix" placeholder="/v1" />
-          </Field>
-          <Field label="Price list" hint="Overrides the wire's default.">
-            <Input name="priceList" placeholder="anthropic" />
-          </Field>
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" name="allowClientCredential" />
-            Forward the caller's own credential when they send one
-          </label>
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" name="optional" />
-            Optional — serve the rest of the config without this one's credential
-          </label>
-          <div className="sm:col-span-2">
-            <Button type="submit" disabled={busy}>
-              Add provider
-            </Button>
+        />
+        {aliases.length > 0 && (
+          <div className="flex flex-col gap-2">
+            <div className="text-xs text-muted-fg">
+              Written by hand, and taken as written. Change them by pasting an{' '}
+              <code className="font-mono">aliases:</code> section.
+            </div>
+            {aliases.map((alias) => (
+              <div key={alias.id} className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="font-mono">{alias.aliasId}</span>
+                <span className="text-muted-fg">→</span>
+                <span className="font-mono text-xs">{alias.options.map((o) => o.model).join(', ')}</span>
+              </div>
+            ))}
           </div>
-        </form>
-      </CardBody>
-    </Card>
-  )
-}
-
-function ModelForm({
-  vocabulary,
-  busy,
-  initial,
-  onCancel,
-  onSubmit,
-}: {
-  vocabulary: { reasoning_effort: string[] }
-  busy: boolean
-  initial: typeof EMPTY_MODEL & { id?: string }
-  onCancel: () => void
-  onSubmit: (body: Record<string, unknown>) => void
-}) {
-  const [model, setModel] = useState(initial)
-  const set = <K extends keyof typeof model>(key: K, value: (typeof model)[K]) =>
-    setModel((m) => ({ ...m, [key]: value }))
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>{initial.id ? `Edit ${initial.modelId}` : 'New model'}</CardTitle>
-        <CardDescription>
-          A capability left as <span className="font-medium">Not stated</span> means no known
-          restriction — the model is offered every request. That is the default and it is the right
-          answer when you do not know; it is the wrong answer when you do.
-        </CardDescription>
-      </CardHeader>
-      <CardBody className="flex flex-col gap-5">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Model id" hint="A name, or a trailing-* glob such as claude-*.">
-            <Input value={model.modelId} onChange={(e) => set('modelId', e.target.value)} required />
-          </Field>
-          <Field label="Upstream id" hint="Sent instead, for a Bedrock inference profile.">
-            <Input
-              value={model.upstreamId ?? ''}
-              onChange={(e) => set('upstreamId', e.target.value || null)}
-            />
-          </Field>
-          <Field label="Max input tokens" hint="Blank is unbounded.">
-            <Input
-              type="number"
-              value={model.maxInputTokens ?? ''}
-              onChange={(e) => set('maxInputTokens', e.target.value ? Number(e.target.value) : null)}
-            />
-          </Field>
-          <label className="flex items-end gap-2 pb-2 text-sm">
-            <input
-              type="checkbox"
-              checked={model.context1m}
-              onChange={(e) => set('context1m', e.target.checked)}
-            />
-            Native 1M context window
-          </label>
-        </div>
-
-        <div className="grid gap-4 sm:grid-cols-2">
-          <CapabilityField
-            label="Effort (output_config.effort)"
-            value={model.supportsEffort}
-            onChange={(v) => set('supportsEffort', v)}
-          />
-          <CapabilityField
-            label="Adaptive thinking"
-            value={model.supportsAdaptiveThinking}
-            onChange={(v) => set('supportsAdaptiveThinking', v)}
-          />
-          <CapabilityField
-            label="Native structured output"
-            value={model.supportsNativeStructuredOutput}
-            onChange={(v) => set('supportsNativeStructuredOutput', v)}
-          />
-          <CapabilityField
-            label="Mid-conversation system message"
-            value={model.supportsMidConversationSystem}
-            onChange={(v) => set('supportsMidConversationSystem', v)}
-          />
-        </div>
-
-        <Field
-          label="Reasoning effort levels"
-          hint="Leave all clear for no known restriction. Selecting some says the rest are refused."
-        >
-          <div className="flex flex-wrap gap-2">
-            {vocabulary.reasoning_effort.map((rung) => {
-              const selected = model.reasoningEffortLevels?.includes(rung) ?? false
-              return (
-                <Chip
-                  key={rung}
-                  selected={selected}
-                  onClick={() => {
-                    const current = model.reasoningEffortLevels ?? []
-                    const next = selected ? current.filter((r) => r !== rung) : [...current, rung]
-                    set('reasoningEffortLevels', next.length > 0 ? next : null)
-                  }}
-                >
-                  {rung}
-                </Chip>
-              )
-            })}
-          </div>
-        </Field>
-
-        <div className="flex gap-2">
-          <Button
-            disabled={busy || !model.modelId}
-            onClick={() => {
-              const { id, ...body } = model
-              onSubmit(body)
-            }}
-          >
-            {initial.id ? 'Save' : 'Add model'}
-          </Button>
-          <Button variant="outline" onClick={onCancel}>
-            Cancel
-          </Button>
-        </div>
+        )}
       </CardBody>
     </Card>
   )

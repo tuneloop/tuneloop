@@ -52,9 +52,33 @@ export interface ValidationError {
   [field: string]: unknown
 }
 
+/** One row of the alias table a publish reports: `crate::compile::AliasReport`. */
+export interface AliasReport {
+  /** The bare name. */
+  id: string
+  source: 'generated' | 'hand_written'
+  /** Namespaced ids, in the order they are tried. */
+  options: string[]
+  /** For a generated alias: its owner's position in `providers:`. */
+  owner_position?: number
+  /** For a generated alias: the policy that chose the options after the owner. */
+  fallback?: 'none' | 'same_billing' | 'any'
+}
+
 export interface ValidationReport {
   ok: boolean
   errors: ValidationError[]
+  /**
+   * The snapshot to store, present when `ok`: every typed provider expanded
+   * and the alias table derived. **This, not what was sent, is what
+   * publishing writes** -- the gateway never reads the catalog, so a snapshot
+   * must already say everything the type fixed.
+   */
+  compiled?: Record<string, unknown>
+  /** The bare-name table compiling produced. */
+  aliases?: AliasReport[]
+  /** Accepted, and probably not what was meant. */
+  warnings?: string[]
 }
 
 /** The closed sets the editing UI may offer, served by the validator itself. */
@@ -67,6 +91,20 @@ export interface Vocabulary {
   billing: string[]
   credential_kind: string[]
   reasoning_effort: string[]
+  /** Every provider type, for the provider form's picker and checkboxes. */
+  provider_type: ProviderTypeEntry[]
+}
+
+/** One provider type as the gateway's catalog describes it. */
+export interface ProviderTypeEntry {
+  id: string
+  transport: string
+  billing: string
+  /** Whether it forwards the caller's own credential, so an instance with no
+   * credential of its own is the ordinary setup. */
+  allow_client_credential: boolean
+  /** Catalog model ids, in catalog order. */
+  models: string[]
 }
 
 /** Where a source document stopped making sense. 1-based, like every editor. */
@@ -105,6 +143,21 @@ export interface Validator {
    * gateway up -- which editing already did.
    */
   parseSource(source: string): Promise<unknown>
+  /**
+   * A parsed document with its untyped providers recognised as types, their
+   * model ids mapped onto the catalog's and the routing section renamed to
+   * match. The catalog is the gateway's, so this is a round trip too. A
+   * provider no type matches throws `ConversionRefused`.
+   */
+  convert(document: unknown): Promise<{ document: unknown; notes: string[] }>
+}
+
+/** A provider in a pasted document that no provider type matches. */
+export class ConversionRefused extends Error {
+  constructor(message: string, readonly path: string) {
+    super(message)
+    this.name = 'ConversionRefused'
+  }
 }
 
 /**
@@ -165,6 +218,11 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
       clearTimeout(timer)
     }
 
+    if (response.status === 422 && surfaceBadRequest) {
+      const refusal = (await response.json().catch(() => ({}))) as { error?: string; path?: string }
+      throw new ConversionRefused(refusal.error ?? 'the document could not be converted', refusal.path ?? '')
+    }
+
     if (response.status === 400 && surfaceBadRequest) {
       const refusal = (await response.json().catch(() => ({}))) as {
         error?: string
@@ -201,6 +259,14 @@ export function httpValidator(options: HttpValidatorOptions): Validator {
     async parseSource(source) {
       const answer = await call<{ document: unknown }>('/internal/config/parse', { source }, true)
       return answer.document
+    },
+    async convert(document) {
+      const answer = await call<{ document: unknown; notes?: string[] }>(
+        '/internal/config/convert',
+        { document },
+        true,
+      )
+      return { document: answer.document, notes: answer.notes ?? [] }
     },
   }
 }

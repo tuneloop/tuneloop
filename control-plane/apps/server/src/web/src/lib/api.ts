@@ -174,15 +174,22 @@ export interface Vocabulary {
   billing: string[]
   credential_kind: string[]
   reasoning_effort: string[]
+  /** Every provider type the gateway's catalog knows, for the provider form. */
+  provider_type: ProviderType[]
 }
 
-/**
- * A capability, as three states. `null` is "no known restriction" and is the
- * default; the UI must render it as its own choice rather than as an unchecked
- * box, because the recorded failure mode is an *omitted* capability attracting
- * traffic the model cannot serve.
- */
-export type Capability = boolean | null
+/** One provider type: what the type fixes, as far as the form needs to know. */
+export interface ProviderType {
+  id: string
+  transport: string
+  billing: string
+  /** Forwards the caller's own credential, so one of its own is optional. */
+  allow_client_credential: boolean
+  /** Catalog model ids, in catalog order: the form's checkboxes. */
+  models: string[]
+}
+
+export type BareAliasFallback = 'none' | 'same_billing' | 'any'
 
 /** The `kind` tag on a sealed credential, as the gateway's vocabulary serves it. */
 export type CredentialKind = 'api_key' | 'bedrock_bearer' | 'aws'
@@ -196,26 +203,18 @@ export type CredentialBody =
   | { kind: 'bedrock_bearer'; token: string }
   | { kind: 'aws'; accessKey: string; secretKey: string; sessionToken: string | null }
 
+/** A catalog model enabled on a provider. What it is -- upstream id, wire,
+ * capabilities -- is the catalog's, not the row's. */
 export interface ModelRow {
   id: string
   modelId: string
-  upstreamId: string | null
-  context1m: boolean
-  supportsEffort: Capability
-  supportsAdaptiveThinking: Capability
-  supportsNativeStructuredOutput: Capability
-  supportsMidConversationSystem: Capability
-  reasoningEffortLevels: string[] | null
-  maxInputTokens: number | null
   position: number
 }
 
 export interface ProviderRow {
   id: string
   providerKey: string
-  wire: string
-  transport: string
-  baseUrl: string | null
+  providerType: string
   region: string | null
   /**
    * **There is no `credential` field, and that is the contract.** No API path
@@ -228,13 +227,25 @@ export interface ProviderRow {
   credentialKeyVersion: number | null
   credentialSetAt: string | null
   credentialSetBy: string | null
-  allowClientCredential: boolean
-  stripPathPrefix: string | null
-  optional: boolean
-  billing: string
-  priceList: string | null
   position: number
   models: ModelRow[]
+}
+
+export interface AliasRow {
+  id: string
+  aliasId: string
+  context1m: boolean
+  position: number
+  options: Array<{ model: string; position: number }>
+}
+
+/** One row of the bare-name table the gateway's compiler produced. */
+export interface AliasReport {
+  id: string
+  source: 'generated' | 'hand_written'
+  options: string[]
+  owner_position?: number
+  fallback?: BareAliasFallback
 }
 
 export interface TierRow {
@@ -275,6 +286,8 @@ export interface VersionRow {
 export interface Draft {
   rows: {
     providers: ProviderRow[]
+    aliases: AliasRow[]
+    bareAliasFallback: BareAliasFallback
     routing: RoutingRow | null
     tiers: TierRow[]
     rules: RuleRow[]
@@ -304,6 +317,7 @@ export interface ImportResult {
       credentialsKept: string[]
       credentialsMissing: string[]
     } | null
+    aliases: number | null
     routing: { tiers: number; rules: number } | null
   } | null
   warnings?: string[]
@@ -316,6 +330,16 @@ export interface ImportResult {
   compiled?: Record<string, unknown>
 }
 
+/** A dry run of publishing: the verdict, and what publishing would store. */
+export interface ValidateResult {
+  ok: boolean
+  errors: ValidationError[]
+  /** The expanded snapshot when accepted; the authored document otherwise. */
+  compiled: Record<string, unknown>
+  aliases: AliasReport[]
+  warnings: string[]
+}
+
 export const config = {
   vocabulary: () => api.get<Vocabulary>('/api/config/vocabulary'),
   /** `dryRun` writes, validates and rolls back, so the preview is produced by
@@ -323,9 +347,13 @@ export const config = {
   import: (source: string, dryRun: boolean) =>
     api.post<ImportResult>('/api/config/import', { source, dryRun }),
   draft: () => api.get<Draft>('/api/config/draft'),
-  validate: () =>
-    api.post<{ ok: boolean; errors: ValidationError[]; compiled: unknown }>('/api/config/validate'),
-  publish: (label: string | null) => api.post<{ version: number }>('/api/config/publish', { label }),
+  validate: () => api.post<ValidateResult>('/api/config/validate'),
+  publish: (label: string | null) =>
+    api.post<{ version: number; aliases: AliasReport[]; warnings: string[] }>('/api/config/publish', {
+      label,
+    }),
+  setBareAliasFallback: (bareAliasFallback: BareAliasFallback) =>
+    api.post<{ ok: true }>('/api/config/aliasing', { bareAliasFallback }),
   rollback: (version: number) => api.post<{ ok: true }>('/api/config/rollback', { version }),
 
   createProvider: (body: unknown) => api.post<{ id: string }>('/api/providers', body),
@@ -338,14 +366,7 @@ export const config = {
       body,
     ),
   clearCredential: (id: string) =>
-    api.post<{ credentialSet: false; warning: string | null }>(
-      `/api/providers/${id}/credential/delete`,
-    ),
-
-  createModel: (providerId: string, body: unknown) =>
-    api.post<{ id: string }>(`/api/providers/${providerId}/models`, body),
-  updateModel: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/models/${id}`, body),
-  deleteModel: (id: string) => api.post<{ ok: true }>(`/api/models/${id}/delete`),
+    api.post<{ credentialSet: false }>(`/api/providers/${id}/credential/delete`),
 
   enableRouting: () => api.post<{ created: boolean }>('/api/routing/enable'),
   disableRouting: () => api.post<{ ok: true }>('/api/routing/disable'),

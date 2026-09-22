@@ -674,6 +674,10 @@ pub struct ProviderTypeEntry {
     pub id: &'static str,
     pub transport: &'static str,
     pub billing: &'static str,
+    /// Whether the type forwards the caller's own credential, so an instance
+    /// with no credential of its own is the ordinary setup rather than an
+    /// account switched off. The form says which, beside the credential.
+    pub allow_client_credential: bool,
     /// Catalog model ids, in catalog order.
     pub models: Vec<&'static str>,
 }
@@ -713,6 +717,7 @@ pub fn vocabulary() -> Vocabulary {
                     id: ty.as_str(),
                     transport: spec.transport.as_str(),
                     billing: spec.billing.as_str(),
+                    allow_client_credential: spec.allow_client_credential,
                     models: spec.model_ids().collect(),
                 }
             })
@@ -1521,7 +1526,7 @@ mod tests {
                     "case `{name}` should be accepted ({note}), got {:?}",
                     report.errors
                 );
-                check_facts(name, note, case);
+                check_facts(name, note, case, &report);
                 continue;
             }
 
@@ -1535,105 +1540,90 @@ mod tests {
         }
     }
 
-    /// What the parsed document must still *say*, beyond being acceptable.
+    /// What the expanded snapshot must still *say*, beyond being acceptable.
     ///
     /// The verdict alone is not enough, and that was established by breaking
-    /// it: renaming `upstream_id` to `upstreamId` in the TypeScript compiler
-    /// left all 24 cases passing, with every Bedrock model silently losing its
-    /// inference-profile id. `ModelSpec`'s mapped arm carries a
-    /// `#[serde(flatten)]` capability map, and serde cannot combine `flatten`
-    /// with `deny_unknown_fields` -- so an unrecognised key is absorbed rather
-    /// than refused, and the entry stays valid while meaning something else.
+    /// it: renaming `upstream_id` to `upstreamId` in the TypeScript compiler,
+    /// back when it wrote model entries itself, left every case passing with
+    /// every Bedrock model silently losing its inference-profile id.
     ///
-    /// The `facts` in the fixture are derived by the TypeScript side from the
-    /// **rows**, not from the document it compiled. So they agree only if the
-    /// compiler wrote the names this parser reads.
-    fn check_facts(name: &str, note: &str, case: &serde_json::Value) {
-        let Some(facts) = case["facts"].as_array() else {
+    /// The control plane now writes typed providers, which refuse unknown
+    /// fields, so the checks here are what can still come out valid and wrong:
+    /// provider order (which decides every bare name's owner), which models are
+    /// enabled, a hand-written alias's options -- all derived by the TypeScript
+    /// side from its **rows** -- and that each expanded model says what the
+    /// catalog says, which only this side can know.
+    fn check_facts(name: &str, note: &str, case: &serde_json::Value, report: &ValidationReport) {
+        let facts = &case["facts"];
+        let Some(provider_facts) = facts["providers"].as_array() else {
             panic!("case `{name}` carries no facts to check");
         };
-        let config = Config::from_json(case["compiled"].clone())
-            .unwrap_or_else(|e| panic!("case `{name}` does not parse: {e}"));
+        let snapshot = report
+            .compiled
+            .clone()
+            .unwrap_or_else(|| panic!("case `{name}` was accepted with no snapshot"));
+        let config = Config::from_json(snapshot)
+            .unwrap_or_else(|e| panic!("case `{name}`'s snapshot does not parse: {e}"));
         assert_eq!(
             config.providers.len(),
-            facts.len(),
+            provider_facts.len(),
             "case `{name}`: provider count ({note})"
         );
 
-        for (provider, expected) in config.providers.iter().zip(facts) {
-            assert_eq!(
-                provider.id,
-                expected["id"].as_str().unwrap(),
-                "case `{name}`"
-            );
-            let models = expected["models"].as_array().expect("a model list");
-            assert_eq!(
-                provider.models.len(),
-                models.len(),
-                "case `{name}`, provider `{}`: model count",
-                provider.id
-            );
+        for (provider, expected) in config.providers.iter().zip(provider_facts) {
+            let where_ = format!("case `{name}`, provider `{}`", provider.id);
+            assert_eq!(provider.id, expected["id"].as_str().unwrap(), "{where_}");
+            let spec = crate::catalog::ProviderType::parse(expected["type"].as_str().unwrap())
+                .unwrap_or_else(|| panic!("{where_}: an accepted case names an unknown type"))
+                .spec();
+            let models: Vec<&str> = expected["models"]
+                .as_array()
+                .expect("a model list")
+                .iter()
+                .map(|m| m.as_str().unwrap())
+                .collect();
+            let enabled: Vec<&str> = provider.models.iter().map(|m| m.pattern()).collect();
+            assert_eq!(enabled, models, "{where_}: enabled models");
 
-            for (spec, want) in provider.models.iter().zip(models) {
-                let where_ = format!("case `{name}`, provider `{}`", provider.id);
-                assert_eq!(spec.pattern(), want["id"].as_str().unwrap(), "{where_}: id");
+            for model in &provider.models {
+                let catalog = spec.model(model.pattern()).expect("checked above");
                 assert_eq!(
-                    spec.upstream_template(),
-                    want["upstream"].as_str(),
+                    model.upstream_template(),
+                    Some(catalog.upstream_id.as_str()),
                     "{where_}, model `{}`: upstream id",
-                    spec.pattern()
+                    model.pattern()
                 );
                 assert_eq!(
-                    spec.context_1m(),
-                    want["context1m"].as_bool().unwrap(),
+                    model.context_1m(),
+                    catalog.context_1m,
                     "{where_}, model `{}`: 1M window",
-                    spec.pattern()
+                    model.pattern()
                 );
-
-                let caps = spec.capabilities();
-                let flags: [(&str, Option<bool>); 4] = [
-                    ("supportsEffort", caps.supports_effort),
-                    ("supportsAdaptiveThinking", caps.supports_adaptive_thinking),
-                    (
-                        "supportsNativeStructuredOutput",
-                        caps.supports_native_structured_output,
-                    ),
-                    (
-                        "supportsMidConversationSystem",
-                        caps.supports_mid_conversation_system,
-                    ),
-                ];
-                for (field, got) in flags {
-                    assert_eq!(
-                        got,
-                        want[field].as_bool(),
-                        "{where_}, model `{}`: {field}",
-                        spec.pattern()
-                    );
-                }
                 assert_eq!(
-                    caps.max_input_tokens,
-                    want["maxInputTokens"].as_u64(),
-                    "{where_}, model `{}`: max_input_tokens",
-                    spec.pattern()
-                );
-                let efforts: Option<Vec<String>> = caps
-                    .reasoning_effort_levels
-                    .as_ref()
-                    .map(|levels| levels.iter().map(|e| e.as_str().to_string()).collect());
-                let wanted: Option<Vec<String>> =
-                    want["reasoningEffortLevels"].as_array().map(|a| {
-                        a.iter()
-                            .map(|v| v.as_str().expect("a rung").to_string())
-                            .collect()
-                    });
-                assert_eq!(
-                    efforts,
-                    wanted,
-                    "{where_}, model `{}`: reasoning_effort_levels",
-                    spec.pattern()
+                    model.capabilities(),
+                    catalog.capabilities,
+                    "{where_}, model `{}`: capabilities",
+                    model.pattern()
                 );
             }
+        }
+
+        for expected in facts["aliases"].as_array().expect("an alias list") {
+            let id = expected["id"].as_str().unwrap();
+            let alias = config
+                .aliases
+                .iter()
+                .flatten()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("case `{name}`: alias `{id}` is missing"));
+            let options: Vec<&str> = alias.options.iter().map(|o| o.model.as_str()).collect();
+            let wanted: Vec<&str> = expected["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o.as_str().unwrap())
+                .collect();
+            assert_eq!(options, wanted, "case `{name}`: alias `{id}`'s options");
         }
     }
 

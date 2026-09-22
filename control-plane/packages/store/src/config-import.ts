@@ -33,30 +33,22 @@
 import type { DB } from './db'
 import { newConfigId } from './ids'
 
-export interface ImportedModelRow {
-  modelId: string
-  upstreamId: string | null
-  context1m: boolean
-  supportsEffort: boolean | null
-  supportsAdaptiveThinking: boolean | null
-  supportsNativeStructuredOutput: boolean | null
-  supportsMidConversationSystem: boolean | null
-  reasoningEffortLevels: string[] | null
-  maxInputTokens: number | null
-}
-
 export interface ImportedProviderRow {
   providerKey: string
-  wire: string
+  providerType: string
+  /** The type's transport. Not stored; decides which credential kinds fit. */
   transport: string
-  baseUrl: string | null
+  /** The type forwards the caller's credential, so holding none is ordinary. */
+  forwardsClientCredential: boolean
   region: string | null
-  allowClientCredential: boolean
-  stripPathPrefix: string | null
-  optional: boolean
-  billing: string
-  priceList: string | null
-  models: ImportedModelRow[]
+  /** Catalog ids, in the order enabled. */
+  models: string[]
+}
+
+export interface ImportedAliasRows {
+  aliasId: string
+  context1m: boolean
+  options: Array<{ model: string }>
 }
 
 export interface ImportedRoutingRows {
@@ -84,14 +76,14 @@ export interface ProviderImportOutcome {
   removed: string[]
   /** Providers whose existing credential was carried across untouched. */
   credentialsKept: string[]
-  /** Providers that now hold no credential and are marked `optional`, or whose
-   * transport wants one. The route turns these into a warning. */
+  /** Providers that hold no credential and whose type does not forward the
+   * caller's own. The route turns these into a warning. */
   credentialsMissing: string[]
 }
 
 /**
- * A provider whose held credential does not fit the transport the document
- * gives it.
+ * A provider whose held credential does not fit the type the document gives
+ * it.
  *
  * Refused rather than repaired, matching `POST /api/providers/:id`: clearing
  * material somebody pasted is not a fix, and an import that silently discarded
@@ -101,8 +93,8 @@ export interface ProviderImportOutcome {
 export class CredentialKindConflict extends Error {
   constructor(readonly providerKey: string, readonly kind: string, readonly transport: string) {
     super(
-      `\`${providerKey}\` holds a ${kind} credential and this document gives it the ${transport} ` +
-        'transport. Clear the credential first, or leave the transport as it was.',
+      `\`${providerKey}\` holds a ${kind} credential and this document gives it a type on the ` +
+        `${transport} transport. Clear the credential first, or leave the type as it was.`,
     )
     this.name = 'CredentialKindConflict'
   }
@@ -134,32 +126,11 @@ function kindFits(kind: string, transport: string): boolean {
     : kind === 'api_key'
 }
 
-async function insertModels(
-  db: DB,
-  providerId: string,
-  models: ImportedModelRow[],
-): Promise<void> {
-  for (const [position, model] of models.entries()) {
+async function insertModels(db: DB, providerId: string, models: string[]): Promise<void> {
+  for (const [position, modelId] of models.entries()) {
     await db.run(
-      `INSERT INTO org_provider_models
-         (id, provider_id, model_id, upstream_id, context_1m, supports_effort,
-          supports_adaptive_thinking, supports_native_structured_output,
-          supports_mid_conversation_system, reasoning_effort_levels, max_input_tokens, position)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-      [
-        newConfigId('mdl'),
-        providerId,
-        model.modelId,
-        model.upstreamId,
-        model.context1m,
-        model.supportsEffort,
-        model.supportsAdaptiveThinking,
-        model.supportsNativeStructuredOutput,
-        model.supportsMidConversationSystem,
-        model.reasoningEffortLevels,
-        model.maxInputTokens,
-        position,
-      ],
+      `INSERT INTO org_provider_models (id, provider_id, model_id, position) VALUES ($1,$2,$3,$4)`,
+      [newConfigId('mdl'), providerId, modelId, position],
     )
   }
 }
@@ -168,9 +139,8 @@ async function insertModels(
  * Make the organization's providers be exactly these, in this order.
  *
  * Models are replaced wholesale per provider rather than matched up: a model
- * row carries nothing that cannot be re-derived from the document -- no
- * credential, no history, nothing another table points at -- so matching them
- * would be work in service of preserving nothing.
+ * row is a catalog id and a position, and nothing another table points at, so
+ * matching them would be work in service of preserving nothing.
  */
 export async function replaceProviders(
   db: DB,
@@ -211,18 +181,7 @@ export async function replaceProviders(
 
   for (const [position, provider] of providers.entries()) {
     const held = byKey.get(provider.providerKey)
-    const columns = [
-      provider.wire,
-      provider.transport,
-      provider.baseUrl,
-      provider.region,
-      provider.allowClientCredential,
-      provider.stripPathPrefix,
-      provider.optional,
-      provider.billing,
-      provider.priceList,
-      position,
-    ]
+    const columns = [provider.providerType, provider.region, position]
 
     let providerId: string
     if (held) {
@@ -231,9 +190,7 @@ export async function replaceProviders(
       // whole of "a re-import keeps your credentials".
       await db.run(
         `UPDATE org_providers
-            SET wire = $3, transport = $4, base_url = $5, region = $6,
-                allow_client_credential = $7, strip_path_prefix = $8, optional = $9,
-                billing = $10, price_list = $11, position = $12
+            SET provider_type = $3, region = $4, position = $5
           WHERE org_id = $1 AND id = $2`,
         [orgId, providerId, ...columns],
       )
@@ -243,20 +200,48 @@ export async function replaceProviders(
     } else {
       providerId = newConfigId('prv')
       await db.run(
-        `INSERT INTO org_providers
-           (id, org_id, provider_key, wire, transport, base_url, region,
-            allow_client_credential, strip_path_prefix, optional, billing, price_list, position)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+        `INSERT INTO org_providers (id, org_id, provider_key, provider_type, region, position)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
         [providerId, orgId, provider.providerKey, ...columns],
       )
       outcome.created.push(provider.providerKey)
     }
 
-    if (!held?.credentialSet) outcome.credentialsMissing.push(provider.providerKey)
+    if (!held?.credentialSet && !provider.forwardsClientCredential) {
+      outcome.credentialsMissing.push(provider.providerKey)
+    }
     await insertModels(db, providerId, provider.models)
   }
 
   return outcome
+}
+
+/**
+ * Make the organization's hand-written aliases be exactly these, in this order.
+ *
+ * Deleted and rewritten: nothing points at an alias row, and a document's
+ * `aliases:` section is the whole of what a person wrote.
+ */
+export async function replaceAliases(
+  db: DB,
+  orgId: string,
+  aliases: ImportedAliasRows[],
+): Promise<number> {
+  await db.run(`DELETE FROM org_aliases WHERE org_id = $1`, [orgId])
+  for (const [position, alias] of aliases.entries()) {
+    const rowId = newConfigId('als')
+    await db.run(
+      `INSERT INTO org_aliases (id, org_id, alias_id, context_1m, position) VALUES ($1,$2,$3,$4,$5)`,
+      [rowId, orgId, alias.aliasId, alias.context1m, position],
+    )
+    for (const [optionPosition, option] of alias.options.entries()) {
+      await db.run(
+        `INSERT INTO org_alias_options (id, alias_id, model, position) VALUES ($1,$2,$3,$4)`,
+        [newConfigId('alo'), rowId, option.model, optionPosition],
+      )
+    }
+  }
+  return aliases.length
 }
 
 /**

@@ -265,12 +265,7 @@ describe('a pasted document replaces one organization and reaches no other', () 
    * is no `orgId` parameter, and this is what says the session's is used.
    */
   it('importing in beta leaves alpha configured as it was', async () => {
-    const provider = (id: string) => ({
-      id,
-      wire: 'anthropic_messages',
-      base_url: `https://${id}.test`,
-      models: ['claude-opus-5'],
-    })
+    const provider = (id: string) => ({ id, type: 'anthropic-platform', models: ['claude-opus-5'] })
 
     const seed = async (viewer: Session, id: string) => {
       const res = await as(h.app, viewer, {

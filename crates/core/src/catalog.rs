@@ -172,6 +172,16 @@ impl TypeSpec {
         self.models.iter().map(|m| m.id.as_str())
     }
 
+    /// The catalog id this type sends upstream as `upstream_id`, if any: how an
+    /// untyped provider's hand-renamed entry (`bedrock-claude-opus-5` with
+    /// `upstream_id: us.anthropic.claude-opus-5`) is recognised.
+    pub fn model_by_upstream(&self, upstream_id: &str) -> Option<&str> {
+        self.models
+            .iter()
+            .find(|m| m.upstream_id.as_deref().unwrap_or(&m.id) == upstream_id)
+            .map(|m| m.id.as_str())
+    }
+
     /// One of this type's models, merged, or `None` if it serves no such id.
     pub fn model(&self, id: &str) -> Option<CatalogModel> {
         let own = self.models.iter().find(|m| m.id == id)?;

@@ -56,9 +56,7 @@ async function addProvider(
     url: '/api/providers',
     payload: {
       providerKey: `p${Math.random().toString(36).slice(2, 8)}`,
-      wire: 'anthropic_messages',
-      transport: 'http',
-      baseUrl: 'https://api.anthropic.com',
+      providerType: 'anthropic-platform',
       ...overrides,
     },
   })
@@ -136,7 +134,7 @@ describe('a credential never comes back', () => {
   it('previews the compiled document with the shape kept and the material gone', async () => {
     // A preview that dropped the whole `credential` key would quietly disagree
     // with the snapshot about how many legs a provider has.
-    const providerId = await addProvider(owner, { transport: 'bedrock', region: 'us-east-1', baseUrl: null })
+    const providerId = await addProvider(owner, { providerType: 'bedrock', region: 'us-east-1' })
     await setCredential(owner, providerId, {
       kind: 'aws',
       accessKey: 'AKIA-preview',
@@ -206,9 +204,8 @@ describe('the kind has to fit the transport', () => {
     // the real Rust one by the compiled-snapshot fixture. This is the same
     // rule, said earlier, so the message lands on the field.
     const providerId = await addProvider(owner, {
-      transport: 'bedrock',
+      providerType: 'bedrock',
       region: 'us-east-1',
-      baseUrl: null,
     })
     const res = await setCredential(owner, providerId, { kind: 'api_key', key: 'sk-wrong-kind' })
     expect(res.statusCode).toBe(400)
@@ -225,9 +222,8 @@ describe('the kind has to fit the transport', () => {
 
   it('carries the kind into the document the validator judges', async () => {
     const providerId = await addProvider(owner, {
-      transport: 'bedrock',
+      providerType: 'bedrock',
       region: 'us-east-1',
-      baseUrl: null,
     })
     await setCredential(owner, providerId, { kind: 'bedrock_bearer', token: 'bedrock-tok' })
 
@@ -240,7 +236,7 @@ describe('the kind has to fit the transport', () => {
     expect(compiled.credential.token.ciphertext).not.toBe('<sealed>')
   })
 
-  it('refuses a transport change while the wrong kind is held, and keeps the material', async () => {
+  it('refuses a type change onto another transport while the wrong kind is held, and keeps the material', async () => {
     const providerId = await addProvider(owner, { providerKey: 'switcher' })
     await setCredential(owner, providerId, { kind: 'api_key', key: 'sk-keep-me' })
 
@@ -249,10 +245,8 @@ describe('the kind has to fit the transport', () => {
       url: `/api/providers/${providerId}`,
       payload: {
         providerKey: 'switcher',
-        wire: 'anthropic_messages',
-        transport: 'bedrock',
+        providerType: 'bedrock',
         region: 'us-east-1',
-        baseUrl: null,
       },
     })
     expect(res.statusCode).toBe(409)
@@ -318,9 +312,8 @@ describe('publishing checks that the material opens', () => {
   it('reports one refusal per provider, not one per leg', async () => {
     const providerId = await addProvider(owner, {
       providerKey: 'stale-triple',
-      transport: 'bedrock',
+      providerType: 'bedrock',
       region: 'us-east-1',
-      baseUrl: null,
     })
     const foreign = sealCredential(MasterKey.fromHex('ef'.repeat(32)), owner.orgId, {
       kind: 'aws',
@@ -353,7 +346,7 @@ describe('publishing checks that the material opens', () => {
 
 describe('clearing', () => {
   it('removes the material and the version together', async () => {
-    const providerId = await addProvider(owner, { optional: true })
+    const providerId = await addProvider(owner)
     await setCredential(owner, providerId, { kind: 'api_key', key: 'sk-temporary' })
 
     const res = await as(h.app, owner, {
@@ -362,7 +355,7 @@ describe('clearing', () => {
       payload: {},
     })
     expect(res.statusCode).toBe(200)
-    expect(res.json()).toEqual({ credentialSet: false, warning: null })
+    expect(res.json()).toEqual({ credentialSet: false })
 
     const row = await h.db.get<{ credential: unknown; credentialKeyVersion: number | null }>(
       `SELECT credential, credential_key_version AS "credentialKeyVersion"
@@ -375,19 +368,6 @@ describe('clearing', () => {
     expect(row!.credentialKeyVersion).toBeNull()
   })
 
-  it('warns when the provider is not marked optional', async () => {
-    // Since R5, `optional:` is the only thing distinguishing "this upstream
-    // needs no authentication" from "this account is switched off". Clearing a
-    // credential on an unmarked provider produces the first, silently.
-    const providerId = await addProvider(owner, { optional: false })
-    await setCredential(owner, providerId, { kind: 'api_key', key: 'sk-about-to-go' })
-    const res = await as(h.app, owner, {
-      method: 'POST',
-      url: `/api/providers/${providerId}/credential/delete`,
-      payload: {},
-    })
-    expect(res.json().warning).toMatch(/without authentication/)
-  })
 })
 
 describe('a deployment with no master key', () => {
@@ -400,9 +380,7 @@ describe('a deployment with no master key', () => {
         url: '/api/providers',
         payload: {
           providerKey: 'anthropic',
-          wire: 'anthropic_messages',
-          transport: 'http',
-          baseUrl: 'https://api.anthropic.com',
+          providerType: 'anthropic-platform',
         },
       })
       expect(created.statusCode, 'everything else still works').toBe(201)
@@ -455,9 +433,8 @@ describe('what the form accepts', () => {
     const key = MasterKey.fromHex(TEST_CONFIG_KEY)
     for (const sessionToken of ['sess-1', null]) {
       const providerId = await addProvider(owner, {
-        transport: 'bedrock',
+        providerType: 'bedrock',
         region: 'us-east-1',
-        baseUrl: null,
       })
       const res = await setCredential(owner, providerId, {
         kind: 'aws',
