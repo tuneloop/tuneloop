@@ -112,12 +112,13 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         .route("/v1/route", get(route))
-        // The control plane's three calls. Not part of the data plane: they
+        // The control plane's calls. Not part of the data plane: they
         // carry no organization, touch no store, and answer from the document
         // in front of them.
         .route("/internal/config/validate", post(validate_config))
         .route("/internal/config/vocabulary", get(config_vocabulary))
         .route("/internal/config/parse", post(parse_config_source))
+        .route("/internal/config/convert", post(convert_config))
         .fallback(catch_all)
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
         // that routinely, so this would fail on roughly request one.
@@ -214,6 +215,42 @@ async fn parse_config_source(
         Err(error) => (
             http::StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({ "error": error.message, "location": error.location })),
+        )
+            .into_response(),
+    }
+}
+
+/// A parsed document with its untyped providers converted to types.
+///
+/// The import tool's second step, after `parse`: a file written before
+/// provider types existed spells every provider out by hand, and recognising
+/// which type each one is needs the catalog, which only this binary has. See
+/// `tuneloop_core::convert`. A provider no type matches is a 422 naming the
+/// nearest types, and a document with nothing untyped comes back unchanged.
+async fn convert_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let request: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return bad_request(&format!("the request body is not JSON: {error}")),
+    };
+    let Some(document) = request.get("document") else {
+        return bad_request("the request body needs a `document` field");
+    };
+    match tuneloop_core::convert::convert(document.clone()) {
+        Ok(converted) => axum::Json(serde_json::json!({
+            "document": converted.document,
+            "notes": converted.notes,
+        }))
+        .into_response(),
+        Err(error) => (
+            http::StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(serde_json::json!({ "error": error.to_string(), "path": error.path() })),
         )
             .into_response(),
     }
@@ -4722,6 +4759,47 @@ providers:
             provider["models"][1]["supports_efort"],
             serde_json::json!(false)
         );
+    }
+
+    #[tokio::test]
+    async fn the_converter_types_an_untyped_document_and_refuses_an_unknown_host() {
+        let (status, _) = call_internal(
+            "/internal/config/convert",
+            None,
+            Some(serde_json::json!({ "document": { "providers": [] } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let untyped = serde_json::json!({ "providers": [{
+            "id": "bedrock", "wire": "anthropic_messages", "transport": "bedrock",
+            "region": "us-east-1",
+            "models": [{ "id": "bedrock-claude-opus-5", "upstream_id": "us.anthropic.claude-opus-5" }],
+        }]});
+        let (status, body) = call_internal(
+            "/internal/config/convert",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "document": untyped })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["document"]["providers"][0],
+            serde_json::json!({
+                "id": "bedrock", "type": "bedrock", "region": "us-east-1",
+                "models": ["claude-opus-5"],
+            })
+        );
+        assert!(body["notes"][0].is_string(), "{body}");
+
+        let (status, body) = call_internal(
+            "/internal/config/convert",
+            Some(TEST_VALIDATOR_TOKEN),
+            Some(serde_json::json!({ "document": candidate() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["path"], serde_json::json!("providers.0"));
     }
 
     #[tokio::test]

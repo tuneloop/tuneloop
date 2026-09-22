@@ -42,7 +42,7 @@ export function newInviteId(): string {
  * the whole reason these are strings: a `prv_` in a log line or an error is
  * self-describing where a bare uuid is a lookup.
  */
-export function newConfigId(prefix: 'prv' | 'mdl' | 'tier' | 'opt' | 'rule'): string {
+export function newConfigId(prefix: 'prv' | 'mdl' | 'tier' | 'opt' | 'rule' | 'als' | 'alo'): string {
   return `${prefix}_${token32(16)}`
 }
 

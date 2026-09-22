@@ -88,6 +88,12 @@ org_routing_rules(id, org_id, tier_id, match_task_type[], match_harness_prompt[]
 system_routing_template(...)   -- same shape as org_routing/tiers/rules, one platform-managed copy
 ```
 
+> **Superseded for providers** by `docs/provider-types-and-catalog.md`. Migration
+> `007_typed_providers.sql` replaced the provider columns with `provider_type` and `region`, reduced
+> `org_provider_models` to a catalog id and a position (capabilities are the catalog's, declared
+> once per model), and added `org_aliases`, `org_alias_options` and `org_alias_settings`. The two
+> choices below still describe why the original columns were typed.
+
 Two deliberate choices:
 
 - **Capability columns are nullable booleans, not a JSONB blob.** This kills a real hazard:

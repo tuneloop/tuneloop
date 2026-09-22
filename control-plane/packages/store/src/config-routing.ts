@@ -60,6 +60,38 @@ export interface RoutingInputRow {
 }
 
 /**
+ * What each bare model the template names reaches in this organization: the
+ * namespaced id of the first provider, by position, with it enabled.
+ *
+ * The template cannot name a provider -- it is the platform's, and every
+ * organization calls its accounts something different -- but a tier must name
+ * one, because a tier's options are already a fallback chain and may not nest
+ * an alias's. So the names are resolved here, once, when the ladder is copied
+ * into the organization's rows. The rule is the compiler's owner rule for a
+ * generated alias (`docs/provider-types-and-catalog.md` §4), so a tier lands
+ * on the provider the bare name would have reached.
+ *
+ * A model no provider enables stays bare, and the validator refuses it at
+ * publish naming the tier -- which is the sentence that tells a person to add
+ * the provider or edit the ladder, rather than a silent substitution.
+ */
+async function templateModelOwners(db: DB, orgId: string): Promise<Map<string, string>> {
+  const rows = await db.all<{ providerKey: string; modelId: string }>(
+    `SELECT p.provider_key AS "providerKey", m.model_id AS "modelId"
+       FROM org_provider_models m
+       JOIN org_providers p ON p.id = m.provider_id
+      WHERE p.org_id = $1
+      ORDER BY p.position, p.provider_key, m.position`,
+    [orgId],
+  )
+  const owners = new Map<string, string>()
+  for (const { providerKey, modelId } of rows) {
+    if (!owners.has(modelId)) owners.set(modelId, `${providerKey}/${modelId}`)
+  }
+  return owners
+}
+
+/**
  * Turn routing on for an organization, seeded from the platform template.
  *
  * Idempotent on the `org_routing` row -- calling it twice does not duplicate a
@@ -72,6 +104,7 @@ export async function enableRouting(db: PgHandle, orgId: string): Promise<boolea
   return db.tx(async (tx) => {
     const existing = await tx.get(`SELECT 1 FROM org_routing WHERE org_id = $1`, [orgId])
     if (existing) return false
+    const owners = await templateModelOwners(tx, orgId)
 
     const d = template.document
     await tx.run(
@@ -100,7 +133,7 @@ export async function enableRouting(db: PgHandle, orgId: string): Promise<boolea
       for (const [optionIndex, option] of tier.options.entries()) {
         await tx.run(
           `INSERT INTO org_tier_options (id, tier_id, model, position) VALUES ($1,$2,$3,$4)`,
-          [newConfigId('opt'), tierRowId, option.model, optionIndex],
+          [newConfigId('opt'), tierRowId, owners.get(option.model) ?? option.model, optionIndex],
         )
       }
     }

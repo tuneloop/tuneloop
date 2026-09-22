@@ -19,8 +19,9 @@ import type { DB } from './db'
 export interface ProviderIdentity {
   id: string
   providerKey: string
-  transport: string
-  optional: boolean
+  /** Its type, which fixes the transport and so which kinds it can hold. The
+   * route reads the transport off the vocabulary. */
+  providerType: string
   /**
    * The `kind` tag, read out of the blob without opening it.
    *
@@ -36,8 +37,8 @@ export interface ProviderIdentity {
  *
  * Read before sealing rather than after, for two reasons: a 404 for another
  * organization's provider id must come before anything is encrypted, and the
- * transport decides which kinds are acceptable -- an HTTP provider takes an API
- * key and a Bedrock one does not.
+ * type's transport decides which kinds are acceptable -- an HTTP provider takes
+ * an API key and a Bedrock one does not.
  */
 export async function findProvider(
   db: DB,
@@ -45,7 +46,7 @@ export async function findProvider(
   providerId: string,
 ): Promise<ProviderIdentity | null> {
   const row = await db.get<ProviderIdentity>(
-    `SELECT id, provider_key AS "providerKey", transport, optional,
+    `SELECT id, provider_key AS "providerKey", provider_type AS "providerType",
             credential->>'kind' AS "credentialKind"
        FROM org_providers WHERE org_id = $1 AND id = $2`,
     [orgId, providerId],
@@ -79,12 +80,11 @@ export async function setCredential(
 /**
  * Clear it.
  *
- * **Not the same as deleting the provider**, and the difference is load-bearing
- * since R5. An unmarked provider with no credential is a local model server
- * that needs none; one marked `optional` with no credential is an account that
- * has been switched off, and its models go unavailable rather than being called
- * unauthenticated. Clearing is how the second is done, which is why the route
- * above this warns when the provider is not marked.
+ * **Not the same as deleting the provider.** A typed provider published with
+ * no credential is an account switched off: the compiler marks it `optional`
+ * and its models answer 403 naming the fix, rather than going upstream
+ * unauthenticated. A type that forwards the caller's own credential is the
+ * exception, where having none is the ordinary subscription setup.
  */
 export async function clearCredential(db: DB, orgId: string, providerId: string): Promise<boolean> {
   const n = await db.run(

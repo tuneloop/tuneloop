@@ -1,6 +1,6 @@
 # Provider Types and Model Catalog
 
-**Status**: Implemented in the Rust core and gateway; control plane pending (see [Implementation notes](#implementation-notes))  
+**Status**: Implemented (see [Implementation notes](#implementation-notes))  
 **Date**: 2026-09-22 (revised after review on PR #34)
 
 Simplify how providers and models are configured in the gateway by introducing a curated catalog of provider types and their models. A user selecting a provider type gets a pre-configured set of transport, billing, price list, and other vendor-specific settings, plus a curated list of models with correct wires, capabilities and upstream ids. Only the credential and (for Bedrock) region remain user-configured.
@@ -468,11 +468,19 @@ After this change, `org_config_versions` gains a new row when published. Old sna
 
 What was built, and where it departs from or adds to the sections above.
 
-**Scope.** This change covers the Rust core (`catalog.rs`, `compile.rs`, `registry.rs`, `config.rs`, `validate.rs`), the gateway (the alias walk, per-model wire and price keys) and `router publish`. The control plane (store migration, `compile.ts`, the type-picker form, the publish view's alias table, the import tool's type detection) is a follow-up.
+**Scope.** Two changes. The first (PR #35) covers the Rust core (`catalog.rs`, `compile.rs`, `registry.rs`, `config.rs`, `validate.rs`), the gateway (the alias walk, per-model wire and price keys) and `router publish`. The second covers the control plane: the store migration, `compile.ts`, the type-picker form, the publish view's alias table, and the import tool's type detection (`convert.rs`).
 
 **Expansion happens at publish.** `compile::compile` expands typed providers and derives `aliases:`. The validator runs it first and returns the compiled document in its report (`compiled`, `aliases`, `warnings`); that document is what is stored and what the gateway loads. The gateway never reads the catalog, so a catalog edit reaches an organization only when it republishes.
 
-**Transition: untyped documents still pass.** A document in which no provider names a `type:` compiles to itself, unchanged. That is what keeps today's control plane (which can only write untyped providers) publishing, and it makes compiling idempotent. A document that *mixes* typed and untyped providers is refused. The "untyped is refused at publish" rule switches on with the control-plane follow-up.
+**Untyped is refused at publish by construction, not by the validator.** A document in which no provider names a `type:` still compiles to itself, unchanged, which keeps compiling idempotent and keeps `router publish` taking an untyped file (the check scripts publish those, because a typed provider's `base_url` cannot point at a mock). The control plane cannot produce one: `org_providers.provider_type` is `not null`, and migration 007 deleted the untyped rows it had (development organizations only; routing rows, keys, captures and published versions were kept). A document that *mixes* typed and untyped providers is refused.
+
+**The control plane stores what the validator returns.** `compile.ts` writes the authored document; the report's `compiled` is the expanded snapshot, and that is the version row. A validator that accepts without returning one is a 503, not a document to store.
+
+**Import converts, on the gateway.** `/internal/config/convert` (`convert.rs`) recognises an untyped provider's type by the host, billing and credential forwarding it states (billing only when written: pre-type files left a forwarded subscription at the metered default), maps its model ids onto catalog ids through their upstream ids, expands globs over the catalog, merges same-type providers naming the same credential, and renames tier options and the classifier to the namespaced id each legacy name reached. A model the catalog does not list is dropped and reported; a provider no type matches is refused naming the nearest. `legacy-config.yaml` converts and validates.
+
+**The routing template resolves at enable.** Its tiers name bare ids, which a tier may not. Enabling routing rewrites each to `<first provider with it enabled>/<model>`, the owner rule of §4; one nobody serves stays bare, for the validator to name.
+
+**Hand-written aliases and the fallback policy** are stored in `org_aliases` / `org_alias_options` and `org_alias_settings`. Aliases are authored by pasting an `aliases:` section; the policy has a control on the Providers screen.
 
 **A snapshot's `aliases:` key selects its semantics.** A snapshot with `aliases:` (even `[]`) loads namespaced: `provider/model` ids, bare names only through aliases, no globs. One without it is a legacy snapshot and keeps its old meaning (bare ids, first writer wins, globs), so no live organization's routing changes before it republishes.
 
@@ -486,6 +494,6 @@ What was built, and where it departs from or adds to the sections above.
 
 **Pricing.** `Resolved::price_key()` is the one rule. An explicit `price` wins, and its missing `list` defaults to the provider's list, not `bedrock`, because an explicit key is a vendor name. Without one, Bedrock prices under `bedrock` (unwrapping the inference-profile id) and everything else under its provider's list. Publish checks every model of a namespaced snapshot against that same lookup. The request path, the classifier and the capture row all price through it, so there is no second derivation to drift.
 
-**Vocabulary.** `GET /internal/config/vocabulary` now serves `provider_type`: each type with its transport, billing and catalog model ids, for the form's type picker and model checkboxes.
+**Vocabulary.** `GET /internal/config/vocabulary` now serves `provider_type`: each type with its transport, billing, whether it forwards the caller's credential, and catalog model ids, for the form's type picker, credential hint and model checkboxes.
 
 **Not covered end to end.** A typed provider's `base_url` is fixed by its type, so `scripts/*-check.py` cannot point one at a mock upstream. The alias walk is covered in-process against a stub upstream (`app.rs`, `a_bare_alias_falls_over_…`), using the compiled form.

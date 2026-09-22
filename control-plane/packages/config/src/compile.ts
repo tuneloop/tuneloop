@@ -1,110 +1,65 @@
 /**
- * Normalized rows -> the `Config` document, as JSON.
+ * Normalized rows -> the authored `Config` document, as JSON.
  *
- * **The output is the existing Rust `Config` struct**, field for field: the
- * same `providers` / `classifier` / `routing` keys, the same `Provider`,
- * `ModelSpec`, `Routing` and `Classifier` shapes that `Config::from_yaml`
- * parses, with a sealed credential where the file used to name an environment
- * variable. That is the load-bearing property of the whole design -- it is why
- * the gateway reads a snapshot instead of these rows, and why `resolve`,
- * `Registry::build`, `check_models` and `Routing::check` are reused rather than
- * reimplemented here.
+ * **The output is what `docs/provider-types-and-catalog.md` calls authored
+ * config**: each provider as its type, instance name, credential, region and
+ * enabled catalog models, plus any hand-written `aliases:` and the
+ * `routing.bare_alias_fallback` policy. It is *not* the snapshot. The gateway's
+ * validator expands it -- every type into the full `Provider` it fixes, every
+ * catalog model into its upstream id, wire and capabilities, and the generated
+ * alias table -- and hands the expanded document back. That document, and not
+ * this one, is what publishing stores; see the publish route.
  *
  * So this file has exactly one job and must not grow a second: **translate
  * names, and decide nothing.** Every invariant -- a model in at most one tier,
- * comparable rules, a servable tier model -- is the Rust validator's, called at
- * publish. A check implemented here as well would be the second implementation
- * this design exists to avoid.
+ * a type serving the models enabled on it, every model priced -- is the Rust
+ * compiler's and validator's, called at publish. A check implemented here as
+ * well would be the second implementation this design exists to avoid, and the
+ * catalog it would need lives in the gateway binary anyway.
  *
  * Pure, and takes no database handle. The store reads the rows; this turns them
  * into a document.
  */
-import type { ConfigRows, ModelRow, ProviderRow, SealedCredential } from './rows'
+import type { AliasRow, ConfigRows, ProviderRow, SealedCredential } from './rows'
 
 /** The compiled document. Deliberately `unknown`-ish: its shape is Rust's. */
 export type CompiledConfig = Record<string, unknown>
 
-/**
- * Whether a model entry says anything beyond its own name.
- *
- * `ModelSpec` is an untagged enum whose first arm is a bare string, so an entry
- * with nothing to declare is emitted as one. Not cosmetic: the mapped arm
- * carries a `#[serde(flatten)]` capability map, and a mapped entry is the shape
- * where a stray key gets absorbed in silence. Emitting the narrow form where it
- * fits keeps the surface for that smaller.
- */
-function isBare(model: ModelRow): boolean {
-  return (
-    model.upstreamId === null &&
-    !model.context1m &&
-    model.supportsEffort === null &&
-    model.supportsAdaptiveThinking === null &&
-    model.supportsNativeStructuredOutput === null &&
-    model.supportsMidConversationSystem === null &&
-    model.reasoningEffortLevels === null &&
-    model.maxInputTokens === null
-  )
-}
+const byPosition = <T extends { position: number }>(items: T[]): T[] =>
+  [...items].sort((a, b) => a.position - b.position)
 
-function compileModel(model: ModelRow): unknown {
-  if (isBare(model)) return model.modelId
-
-  const entry: Record<string, unknown> = { id: model.modelId }
-  if (model.upstreamId !== null) entry.upstream_id = model.upstreamId
-  if (model.context1m) entry.context_1m = true
-
-  // **Null is omitted, never emitted as `false`.** The polarity is the whole
-  // point: absent means "no known restriction" and `false` means "this model
-  // refuses it". Writing `false` for a column nobody filled in would invent a
-  // restriction, and writing `true` for one would invent a permission --
-  // `Capabilities` already treats absence as permissive, so omission is the
-  // faithful translation of a null column.
-  const flags: Array<[string, boolean | null]> = [
-    ['supports_effort', model.supportsEffort],
-    ['supports_adaptive_thinking', model.supportsAdaptiveThinking],
-    ['supports_native_structured_output', model.supportsNativeStructuredOutput],
-    ['supports_mid_conversation_system', model.supportsMidConversationSystem],
-  ]
-  for (const [name, value] of flags) {
-    if (value !== null) entry[name] = value
+function compileProvider(provider: ProviderRow): Record<string, unknown> {
+  // `id` is always written, even where it equals the type's name and the
+  // compiler would default it: the rows name every provider, and a document
+  // that relied on the default would change meaning if the type were renamed.
+  const entry: Record<string, unknown> = {
+    id: provider.providerKey,
+    type: provider.providerType,
   }
-  if (model.reasoningEffortLevels !== null) {
-    entry.reasoning_effort_levels = model.reasoningEffortLevels
-  }
-  if (model.maxInputTokens !== null) entry.max_input_tokens = model.maxInputTokens
+  // Omitted rather than emitted as null. A typed provider refuses any field it
+  // does not take, and a document that says only what is true is one a person
+  // can read in a diff.
+  if (provider.region) entry.region = provider.region
+  if (provider.credential) entry.credential = provider.credential as SealedCredential
+  entry.models = byPosition(provider.models).map((model) => model.modelId)
   return entry
 }
 
-function compileProvider(provider: ProviderRow): Record<string, unknown> {
-  const entry: Record<string, unknown> = {
-    id: provider.providerKey,
-    wire: provider.wire,
-    transport: provider.transport,
-  }
-  // Omitted rather than emitted as null. `Provider` denies unknown fields but
-  // accepts a missing optional, and a document that says only what is true is
-  // one a person can read in a diff.
-  if (provider.baseUrl) entry.base_url = provider.baseUrl
-  if (provider.region) entry.region = provider.region
-  if (provider.credential) entry.credential = provider.credential as SealedCredential
-  if (provider.allowClientCredential) entry.allow_client_credential = true
-  if (provider.stripPathPrefix) entry.strip_path_prefix = provider.stripPathPrefix
-  if (provider.optional) entry.optional = true
-  if (provider.billing !== 'metered') entry.billing = provider.billing
-  if (provider.priceList) entry.price_list = provider.priceList
-
-  entry.models = [...provider.models]
-    .sort((a, b) => a.position - b.position)
-    .map(compileModel)
+function compileAlias(alias: AliasRow): Record<string, unknown> {
+  const entry: Record<string, unknown> = { id: alias.aliasId }
+  if (alias.context1m) entry.context_1m = true
+  entry.options = byPosition(alias.options).map((option) => ({ model: option.model }))
   return entry
 }
 
 export function compile(rows: ConfigRows): CompiledConfig {
   const compiled: CompiledConfig = {
-    providers: [...rows.providers]
-      .sort((a, b) => a.position - b.position)
-      .map(compileProvider),
+    providers: byPosition(rows.providers).map(compileProvider),
   }
+  // Only when there are any. The expanded snapshot always carries `aliases:`
+  // -- it is what marks a snapshot namespaced -- but that key is the
+  // compiler's to write; here it holds only what a person wrote.
+  if (rows.aliases.length > 0) compiled.aliases = byPosition(rows.aliases).map(compileAlias)
 
   const routing = rows.routing
   if (routing) {
@@ -143,6 +98,18 @@ export function compile(rows: ConfigRows): CompiledConfig {
         model: routing.classifierModel,
         timeout_ms: routing.classifierTimeoutMs,
       }
+    }
+  }
+
+  // An input to alias generation, which the compiler consumes and removes --
+  // with the whole `routing:` section when it held nothing else. Written only
+  // when it is not the default, and only beside a provider: the compiler
+  // refuses the key in a document with no typed provider to apply it to, and
+  // an organization with none should hear `NoProviders`, not that.
+  if (rows.bareAliasFallback !== 'none' && rows.providers.length > 0) {
+    compiled.routing = {
+      ...((compiled.routing as Record<string, unknown> | undefined) ?? {}),
+      bare_alias_fallback: rows.bareAliasFallback,
     }
   }
 

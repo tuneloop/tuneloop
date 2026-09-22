@@ -9,6 +9,7 @@
  */
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import {
+  ConversionRefused,
   MasterKey,
   SourceParseError,
   ValidatorUnavailable,
@@ -39,6 +40,8 @@ export interface FakeValidator extends Validator {
   seen: unknown[]
   /** Every source it was asked to parse, newest last. */
   parsed: string[]
+  /** Notes the next `convert` reports. */
+  conversionNotes: string[]
 }
 
 const VOCABULARY: Vocabulary = {
@@ -69,7 +72,34 @@ const VOCABULARY: Vocabulary = {
   billing: ['metered', 'subscription'],
   credential_kind: ['api_key', 'bedrock_bearer', 'aws'],
   reasoning_effort: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+  provider_type: [
+    {
+      id: 'anthropic-subscription',
+      transport: 'http',
+      billing: 'subscription',
+      allow_client_credential: true,
+      models: ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'],
+    },
+    {
+      id: 'anthropic-platform',
+      transport: 'http',
+      billing: 'metered',
+      allow_client_credential: false,
+      models: ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'],
+    },
+    {
+      id: 'bedrock',
+      transport: 'bedrock',
+      billing: 'metered',
+      allow_client_credential: false,
+      models: ['claude-opus-5', 'claude-haiku-4-5'],
+    },
+  ],
 }
+
+/** What the fake's expanded snapshot carries beyond the document it was sent,
+ * so a test can tell which of the two was stored. */
+export const EXPANDED_MARKER = '_expanded_by_fake_validator'
 
 export function fakeValidator(): FakeValidator {
   const fake: FakeValidator = {
@@ -77,10 +107,21 @@ export function fakeValidator(): FakeValidator {
     unavailable: false,
     seen: [],
     parsed: [],
+    conversionNotes: [],
+    /**
+     * An accepting verdict hands back a snapshot, as the real one does: the
+     * document it was sent, marked. The real one expands typed providers; this
+     * one only has to be distinguishable from what was sent, so a test can
+     * tell that publishing stored the validator's document and not its own.
+     */
     async validate(compiled) {
       if (fake.unavailable) throw new ValidatorUnavailable('the fake validator is down')
       fake.seen.push(compiled)
-      return fake.verdict
+      if (!fake.verdict.ok || fake.verdict.compiled) return fake.verdict
+      return {
+        ...fake.verdict,
+        compiled: { ...(compiled as Record<string, unknown>), [EXPANDED_MARKER]: true },
+      }
     },
     async vocabulary() {
       if (fake.unavailable) throw new ValidatorUnavailable('the fake validator is down')
@@ -111,6 +152,21 @@ export function fakeValidator(): FakeValidator {
           column: 1,
         })
       }
+    },
+    /**
+     * Typed documents pass through, as they do in the real converter. It
+     * cannot recognise an untyped provider -- that needs the catalog, and is
+     * pinned by `crates/core/src/convert.rs` -- so it refuses one, which is
+     * the real converter's answer for a host no type matches.
+     */
+    async convert(document) {
+      if (fake.unavailable) throw new ValidatorUnavailable('the fake validator is down')
+      const providers = (document as { providers?: unknown[] } | null)?.providers ?? []
+      const untyped = providers.findIndex((p) => !(p as { type?: unknown })?.type)
+      if (untyped >= 0) {
+        throw new ConversionRefused('the fake converter recognises no untyped provider', `providers.${untyped}`)
+      }
+      return { document, notes: fake.conversionNotes }
     },
   }
   return fake

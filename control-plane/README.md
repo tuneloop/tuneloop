@@ -58,12 +58,32 @@ dev:web` runs Vite with hot reload, proxying `/api` to the API.
 
 ## The gateway decides what is valid
 
-Configuration is edited here as normalized rows, compiled into the `Config` document the gateway
-parses, and then **sent to the gateway to be judged** before anything is written:
+Configuration is edited here as normalized rows, compiled into the *authored* document, and then
+**sent to the gateway to be judged** before anything is written:
 
 ```
 zod (shape, per field)  ->  compile(rows)  ->  POST /internal/config/validate  ->  org_config_versions
+                                                 (expands, validates, and       (stores what the
+                                                  returns the snapshot)          gateway returned)
 ```
+
+A provider is authored by **type** (`docs/provider-types-and-catalog.md`): a type from the gateway's
+catalog, an instance name, a credential, a region for Bedrock and the catalog models to enable. The
+rows hold nothing the type fixes — no wire, base URL, billing, upstream id or capability flag — so
+`compile.ts` writes `{id, type, region?, credential?, models: [ids]}` plus any hand-written
+`aliases:` and `routing.bare_alias_fallback`. The gateway's compiler expands that into the full
+snapshot and hands it back in the report's `compiled`, and **that** is what publishing stores:
+the gateway loads snapshots without reading the catalog. The report's `aliases` is the bare-name
+table the Publish screen shows. A provider can only be stored typed (`provider_type` is `not
+null`), so "untyped is refused at publish" holds by construction here; `router publish` still
+takes an untyped file, which is what the check scripts publish.
+
+Migration `007_typed_providers.sql` **deleted every untyped provider row** when it added the type
+column: every organization holding them was a development one. Routing rows, keys, captured
+requests and published versions were kept, and an organization keeps serving its last published
+snapshot until it republishes. A tier option kept from before still names a bare id, which the
+validator refuses (`TierNamesAlias`) until it names `provider/model`. Enabling routing resolves the
+platform template's bare names to the first provider serving each, by the compiler's owner rule.
 
 Nothing in this app decides whether a configuration is acceptable. The ~15 invariants — a model in
 at most one tier, comparable rules, a servable tier model — live in `crates/core/src/validate.rs`
@@ -111,30 +131,38 @@ pin three field names and would not notice `access_key` becoming `accessKey`.
 ### The compiled-snapshot fixture
 
 `crates/core/data/compiled-snapshots.json` holds documents **this** compiler produced, with the
-verdict the Rust validator must return and the facts the parsed document must still say. Regenerate
-it after changing the compiler:
+verdict the Rust validator must return and the facts the expanded snapshot must still say.
+Regenerate it after changing the compiler:
 
 ```sh
 pnpm emit-snapshots    # then commit the result
 ```
 
 A test on each side fails if the checked-in copy has drifted, so neither language can move alone.
-The facts matter as much as the verdicts: a compiler that renames a field still produces a *valid*
-document — `ModelSpec` flattens an open capability map and serde cannot combine `flatten` with
-`deny_unknown_fields`, so a stray key is absorbed rather than refused — and the model quietly loses
-whatever that field said.
+The facts matter as much as the verdicts. A typed provider refuses unknown fields, but a document
+can still be valid and wrong: providers in the wrong order hand every bare name to a different
+account, and an alias's options reversed bill a different one first. The facts are derived from the
+rows, and the Rust side also checks each expanded model against the catalog.
 
 ## A configuration can be pasted
 
 The Providers and Routing screens both carry a paste box that takes the same YAML the gateway reads
-and `router publish --config` accepts — `providers:`, `routing:`, `classifier:`, or any subset.
-`crates/core/data/legacy-config.yaml` is a complete one to copy, and is the configuration this
-repository shipped until R5 deleted it. It is untyped; the typed form (`example-config.yaml`,
-`docs/provider-types-and-catalog.md`) is not yet something the import understands.
+and `router publish --config` accepts — `providers:`, `aliases:`, `routing:`, `classifier:`, or any
+subset. `crates/core/data/example-config.yaml` is a complete typed one to copy.
 
 ```
-paste -> gateway parses -> strict schema -> rows -> compile -> validator
+paste -> gateway parses -> gateway converts -> strict schema -> rows -> compile -> validator
 ```
+
+**A file written before provider types is converted, by the gateway** (`/internal/config/convert`,
+`crates/core/src/convert.rs`), because recognising a type needs the catalog. Each untyped provider
+is matched to the type whose host, billing and credential forwarding it states; its model ids are
+mapped onto catalog ids through their upstream ids (`bedrock-claude-opus-5` → `claude-opus-5`); a
+glob enables the catalog models it covers; providers of one type naming the same credential merge
+(OpenCode Go's three wire splits become one); and tier options and the classifier are renamed to
+the `provider/model` id each legacy name reached. Everything it did is reported. A provider no type
+matches is a 422 naming the nearest types. `crates/core/data/legacy-config.yaml`, the file this
+repository shipped until R5, is its fixture.
 
 **The YAML parser is the gateway's**, reached at `/internal/config/parse`. There is deliberately no
 YAML in this package: the same file has to mean the same thing whether it goes through
@@ -142,17 +170,15 @@ YAML in this package: the same file has to mean the same thing whether it goes t
 scalars are booleans is a property to test rather than assume. The cost is that pasting needs the
 gateway up, which editing already did.
 
-**The schema is strict, and that is the point.** `ModelSpec` is `#[serde(untagged)]` with a
-flattened capability map, so serde *absorbs* a misspelled capability rather than refusing it — a
-model that silently stops declaring anything then claims it can serve every request, which is the
-failure the typed columns were chosen to kill. Every object in `import.ts` is `.strict()`, so a key
-with no column is refused by name. The validator cannot catch this one: the document is still valid.
+**The schema is strict, and that is the point.** Every object in `import.ts` is `.strict()`, so a key
+with no column — `wire:` on a typed provider, say — is refused by name rather than stored nowhere.
 
 Three rules a person has to know, and the screen says all three:
 
 - **A section arrives whole.** A `providers:` block *is* the provider list, so anything missing from
   it is removed. A section the document does not mention is left alone, so `routing:` alone replaces
-  the ladder and keeps the providers.
+  the ladder and keeps the providers. A `routing:` block holding only `bare_alias_fallback` sets
+  that and leaves the ladder alone; one with a ladder and no policy resets the policy to `none`.
 - **Credentials are never in a document and are never lost by one.** They live on the provider row,
   matched by `id`, and a re-import updates that row in place — same row, same sealed material. The
   five `*_env` fields an old file still carries are stripped and reported as "set a credential on
