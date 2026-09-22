@@ -1163,7 +1163,11 @@ impl Routing {
                     continue;
                 }
                 let (a, b) = (&shapes[first], &shapes[second]);
-                if a.is_disjoint(b) || a.is_subset(b) || b.is_subset(a) {
+                // *Strict* subset. Equal coverage passes both subset tests, and
+                // then the breadths tie and `by_rules` falls back to file order
+                // -- two spellings of one rule sent to two tiers, which is
+                // exactly the ambiguity this check exists to refuse.
+                if a.is_disjoint(b) || (a != b && (a.is_subset(b) || b.is_subset(a))) {
                     continue;
                 }
                 let overlap = a.intersection(b).count();
@@ -3072,6 +3076,40 @@ rules:
         );
     }
 
+    /// Two spellings of one coverage, sent to two tiers. Each is a subset of the
+    /// other, so a subset test alone accepts the pair -- and then the breadths
+    /// tie and file order decides, which is the one thing it must never do.
+    #[test]
+    fn two_rules_of_equal_coverage_naming_different_tiers_are_a_config_error() {
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: cheap}]
+  - id: t2
+    options: [{model: dear}]
+rules:
+  - match: {task_type: ["writing:*"]}
+    tier: t1
+  - match: {task_type: [writing:doc, writing:email, writing:summary]}
+    tier: t2
+"#,
+        );
+        assert!(
+            matches!(
+                error,
+                RoutingError::AmbiguousRules {
+                    first: 0,
+                    second: 1,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
     /// ...and the same pair is fine when both send the turn to the same place.
     /// The ambiguity is only a problem where it has a consequence.
     #[test]
@@ -3501,11 +3539,14 @@ rules:
         assert_eq!(monitor.tier, "t1");
     }
 
-    /// "Most specific match wins" is first match in file order, and this is the
-    /// one behaviour that definition has.
+    /// R5 defined "most specific match wins" as first match in file order, and
+    /// this test used to pin that: one rule written twice, to two tiers, and
+    /// the first won. Narrowest-wins replaced the definition and this is what
+    /// it says about the same file -- neither rule is narrower, so there is no
+    /// answer, and the config is refused rather than decided by typing order.
     #[test]
-    fn the_first_matching_rule_in_file_order_wins() {
-        let routing = routing(
+    fn the_same_rule_written_twice_to_two_tiers_is_a_config_error() {
+        let error = check_error(
             r#"
 model_id: tuneloop-auto
 default_tier: t3
@@ -3521,12 +3562,17 @@ rules:
     tier: t3
 "#,
         );
-        let route = routing.resolve(
-            asked(TaskType::CodingPlan, Incumbent::None),
-            &unpriced,
-            &nothing(),
+        assert!(
+            matches!(
+                error,
+                RoutingError::AmbiguousRules {
+                    first: 0,
+                    second: 1,
+                    ..
+                }
+            ),
+            "{error:?}"
         );
-        assert_eq!(route.tier, "t1", "the second rule won");
     }
 
     // --- escalate, hold, and the arithmetic --------------------------------
