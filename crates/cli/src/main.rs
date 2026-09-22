@@ -1347,6 +1347,17 @@ fn build_worker(
     // here alone — `routing:` included, which this binary never reads.
     config.check_models(&registry).map_err(|e| e.to_string())?;
 
+    let question = config
+        .question()
+        .map_err(|e| e.to_string())?
+        .expect("a classifier section asks a question");
+    // Every signal this organization defines is a header: there is nothing
+    // for a model to answer, so there is no worker, the same as having no
+    // `classifier:` at all.
+    if !question.asks_anything() {
+        return Ok(None);
+    }
+
     let resolved = registry
         .resolve(&classifier.model, Wire::AnthropicMessages)
         .map_err(|e| format!("resolving the classifier model `{}`: {e}", classifier.model))?;
@@ -1358,6 +1369,7 @@ fn build_worker(
         client.clone(),
         resolved,
         classifier.model,
+        question,
     )
     .map(Some)
     .map_err(|e| e.to_string())

@@ -485,8 +485,13 @@ async fn route(
 
     axum::Json(serde_json::json!({
         "model": pin.model,
-        "task_type": pin.task_type,
-        "predicted_complexity": pin.complexity,
+        // Top-level aliases, kept although the columns they were named for are
+        // gone: the statusline scripts read these names, and those scripts
+        // live on developer machines outside the deploy cycle (signals.md §9).
+        // `signals` below is the whole answer.
+        "task_type": pin.label("task_type"),
+        "predicted_complexity": pin.label("complexity"),
+        "signals": pin.signals,
         // `null` rather than absent: a model in no tier is the honest answer
         // (`tier_of` says so), and the renderer must show a line with no tier
         // rather than invent a rank for it.
@@ -503,6 +508,7 @@ fn route_state(state: &str) -> Response {
         "model": serde_json::Value::Null,
         "task_type": serde_json::Value::Null,
         "predicted_complexity": serde_json::Value::Null,
+        "signals": serde_json::Value::Null,
         "tier": serde_json::Value::Null,
         "state": state,
     }))
@@ -1154,6 +1160,7 @@ async fn proxy(
                     ..routing.resolve(
                         Basis::Decides {
                             classification: Classification::NotAttempted,
+                            headers: Default::default(),
                             incumbent: Incumbent::None,
                         },
                         &models,
@@ -1635,8 +1642,17 @@ async fn route_auto(
     // the turns §3's `{model, task_type}` has somewhere to put a label.
     let lineage = in_flight.lineage.clone();
     let now_ms = in_flight.received_at_ms;
+    // Header signals are known now, before any classifier is asked -- which is
+    // what makes §8's skip possible: when no rule reads an `llm` signal, the
+    // blocking call has nothing to contribute to this decision and is not
+    // made. The label is not lost; the row is left for the queue worker, which
+    // labels it off the path.
+    let headers = tuneloop_core::signal::read_headers(&routing.signals, header);
+    in_flight.header_labels = headers.clone();
+    let skipped = org.classifier.is_some() && !routing.reads_llm_signal();
+    let classifier = org.classifier.as_ref().filter(|_| !skipped);
     let (classified, standing) = tokio::join!(
-        classify_turn(org.classifier.as_ref(), wire, header, parsed.as_ref()),
+        classify_turn(classifier, wire, header, parsed.as_ref()),
         incumbent_of(
             pins,
             prefixes,
@@ -1688,11 +1704,10 @@ async fn route_auto(
             // the deadline, which is the number that says whether the deadline
             // is anywhere near right.
             timings.classified(outcome.took);
-            // Both fields or neither: `labels_of` reads one tool call and
-            // refuses a half-answer, so `zip` is matching the shape the
-            // classifier already guarantees rather than tolerating a new case.
-            let classification = match outcome.task_type.zip(outcome.complexity) {
-                Some((task, complexity)) => Classification::Labelled { task, complexity },
+            // Every field or none: `labels_of` reads one tool call and refuses
+            // a partial answer.
+            let classification = match outcome.labels.clone() {
+                Some(labels) => Classification::Labelled(labels),
                 None => {
                     tracing::warn!(
                         status = outcome.status,
@@ -1710,12 +1725,14 @@ async fn route_auto(
             in_flight.classified = Some(outcome);
             classification
         }
+        None if skipped => Classification::Skipped,
         None => Classification::NotAttempted,
     };
 
     let route = routing.resolve(
         Basis::Decides {
             classification,
+            headers,
             incumbent,
         },
         &models,
@@ -3040,8 +3057,7 @@ impl ServedBy {
             task_type: in_flight
                 .classified
                 .as_ref()
-                .and_then(|outcome| outcome.task_type)
-                .map(|task_type| task_type.as_str().to_string()),
+                .and_then(|outcome| outcome.labels.as_ref()?.get("task_type").cloned()),
         }
     }
 
@@ -3529,6 +3545,7 @@ mod tests {
             // only thing they can catch is a request allowed to decide that
             // should have inherited, or the reverse.
             rules: Vec::new(),
+            signals: Default::default(),
         }
     }
 
@@ -3744,8 +3761,7 @@ providers:
             &PinKey::new(TENANT, &flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-haiku-4-5".to_string(),
-                task_type: None,
-                complexity: None,
+                signals: Default::default(),
                 context_tokens,
             },
             5 * 60 * 1000,
@@ -3770,9 +3786,33 @@ providers:
         body: &str,
         headers: &HeaderMap,
     ) -> (Route, Option<PinLookup>, InFlight) {
+        // A classifier is only asked when a rule reads what it answers
+        // (signals.md §8), so a test that brings one brings a rule too. It
+        // names the default tier, so where it matches changes the reason and
+        // nothing else.
+        let mut tiers = branch_tiers();
+        if classifier.is_some() {
+            tiers.rules.push(tuneloop_core::routing::Rule {
+                matches: tuneloop_core::routing::Match {
+                    signals: [("task_type".to_string(), vec!["writing:email".to_string()])].into(),
+                    ..Default::default()
+                },
+                tier: "t3".to_string(),
+            });
+        }
+        routed_on(classifier, tiers, body, headers).await
+    }
+
+    /// [`routed_with`], on a ladder of the test's choosing.
+    async fn routed_on(
+        classifier: Option<crate::classifier::Classifier>,
+        tiers: Routing,
+        body: &str,
+        headers: &HeaderMap,
+    ) -> (Route, Option<PinLookup>, InFlight) {
         let org = OrgRuntime {
             classifier,
-            ..org_runtime(branch_registry(), Some(branch_tiers()))
+            ..org_runtime(branch_registry(), Some(tiers))
         };
         let routing = org.routing.as_ref().expect("a ladder");
         let (pins, _) = held_on_haiku().await;
@@ -4205,6 +4245,7 @@ providers:
             "bedrock-claude-haiku-4-5",
             &resolved,
             deadline,
+            tuneloop_core::classify::Question::seed(),
         )
         .expect("a bedrock provider with a bearer token")
     }
@@ -4369,10 +4410,66 @@ providers:
 
         let outcome = flight.classified.expect("a classification was attempted");
         assert_eq!(outcome.status, "timeout");
-        assert_eq!(outcome.task_type, None);
+        assert_eq!(outcome.labels, None);
         assert!(
             outcome.cost_usd.is_none(),
             "nothing was billed for an answer that never came"
+        );
+    }
+
+    /// signals.md §8: with no rule reading an `llm` signal the classifier has
+    /// nothing to contribute, so it is not asked -- here a silent one, which
+    /// would otherwise cost its whole deadline. The row is left unlabelled for
+    /// the worker, and the reason says why nothing matched.
+    #[tokio::test]
+    async fn a_turn_no_rule_needs_classified_does_not_wait_for_the_classifier() {
+        let classifier = silent_classifier(Duration::from_secs(30)).await;
+        let started = std::time::Instant::now();
+        let (route, _, flight) = routed_on(
+            Some(classifier),
+            branch_tiers(),
+            &ask("add a retry"),
+            &HeaderMap::new(),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(5), "it waited");
+        assert_eq!(route.reason, RouteReason::ClassifierSkipped);
+        assert!(
+            flight.classified.is_none(),
+            "a skipped turn leaves classifier_status null, which is what schedules the worker"
+        );
+    }
+
+    /// A header signal reaches the rules, the row and the pin -- and the
+    /// classifier is not asked, because the only rule reads a header.
+    #[tokio::test]
+    async fn a_header_signal_routes_and_is_recorded() {
+        let mut tiers = branch_tiers();
+        tiers.signals.0.push(tuneloop_core::signal::Signal {
+            name: "repo".into(),
+            method: tuneloop_core::signal::Method::Header,
+            description: String::new(),
+            values: Vec::new(),
+        });
+        tiers.rules.push(tuneloop_core::routing::Rule {
+            matches: tuneloop_core::routing::Match {
+                signals: [("repo".to_string(), vec!["acme/docs-*".to_string()])].into(),
+                ..Default::default()
+            },
+            tier: "t1".to_string(),
+        });
+        tiers.check().expect("valid");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tuneloop-repo", "acme/docs-site".parse().unwrap());
+        let classifier = silent_classifier(Duration::from_secs(30)).await;
+        let (route, _, flight) =
+            routed_on(Some(classifier), tiers, &ask("fix the typo"), &headers).await;
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+        assert_eq!(
+            flight.labels(),
+            Some([("repo".to_string(), "acme/docs-site".to_string())].into()),
+            "the claim is on the row, where it can be audited"
         );
     }
 
@@ -4870,9 +4967,14 @@ providers:
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["task_type"].as_array().expect("a list").len(), 10);
-        assert_eq!(body["complexity"].as_array().expect("a list").len(), 4);
         assert_eq!(body["harness_prompt"].as_array().expect("a list").len(), 7);
+        assert_eq!(body["method"], serde_json::json!(["llm", "header"]));
+        // An organization's signals are its own rows now, not a closed set
+        // this binary serves (signals.md §11).
+        assert!(body.get("task_type").is_none() && body.get("complexity").is_none());
+        assert!(body["classifier_defaults"]["system_prompt"]
+            .as_str()
+            .is_some_and(|p| p.contains("{{signals}}")));
         assert!(body["wire"]
             .as_array()
             .expect("a list")
@@ -5040,8 +5142,9 @@ providers:
             &PinKey::new(TENANT, &main_flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-opus-5".to_string(),
-                task_type: Some("coding:plan".to_string()),
-                complexity: Some("substantial".to_string()),
+                signals: [("task_type", "coding:plan"), ("complexity", "substantial")]
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .into(),
                 context_tokens: None,
             },
             5 * 60 * 1000,
@@ -5060,8 +5163,9 @@ providers:
             &PinKey::new(TENANT, &sub_flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-haiku-4-5".to_string(),
-                task_type: Some("coding:explore".to_string()),
-                complexity: Some("trivial".to_string()),
+                signals: [("task_type", "coding:explore"), ("complexity", "trivial")]
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .into(),
                 context_tokens: None,
             },
             5 * 60 * 1000,
@@ -5121,8 +5225,9 @@ providers:
             &PinKey::new(TENANT, &flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-opus-5".to_string(),
-                task_type: Some("coding:plan".to_string()),
-                complexity: Some("substantial".to_string()),
+                signals: [("task_type", "coding:plan"), ("complexity", "substantial")]
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .into(),
                 context_tokens: Some(41_928),
             },
             5 * 60 * 1000,
@@ -5210,8 +5315,9 @@ providers:
                 &PinKey::new(TENANT, &flight.lineage),
                 &tuneloop_core::pin::Pin {
                     model: "gpt-6-astra".to_string(),
-                    task_type: Some("coding:implement".to_string()),
-                    complexity: Some("routine".to_string()),
+                    signals: [("task_type", "coding:implement"), ("complexity", "routine")]
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .into(),
                     context_tokens: None,
                 },
                 5 * 60 * 1000,
@@ -5607,8 +5713,7 @@ providers:
             &PinKey::new(org_id, &flight.lineage),
             &tuneloop_core::pin::Pin {
                 model: "claude-haiku-4-5".to_string(),
-                task_type: None,
-                complexity: None,
+                signals: Default::default(),
                 context_tokens: None,
             },
             5 * 60 * 1000,

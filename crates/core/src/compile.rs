@@ -206,6 +206,7 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
 
     let typed = providers.iter().filter(|p| p.get("type").is_some()).count();
     let fallback = take_fallback(&mut root)?;
+    drop_defaults(&mut root);
     if typed == 0 {
         if fallback.is_some() {
             return Err(CompileError::BadFallback {
@@ -279,6 +280,37 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
 /// alias generation and `Routing` has no such field. A `routing:` section
 /// holding nothing else goes with it -- the key exists to configure aliases,
 /// and leaving an empty `routing:` would read as auto-routing half set up.
+/// Remove what says only "the default": a `signals:` block equal to the seed,
+/// and a classifier template equal to the one this gateway ships.
+///
+/// The control plane writes every organization's signals as rows and compiles
+/// them all, because the rows are what a person edits. But a document that
+/// spells out the seed means exactly what one that omits it means, and a
+/// snapshot that grew a `signals:` block on every organization's next publish
+/// would be a diff nobody made (signals.md §11: a configuration published
+/// before and after the migration compiles to the same document). So the seed
+/// is recognised here, where it is defined, rather than copied into
+/// TypeScript to be compared against there.
+fn drop_defaults(root: &mut Map<String, Value>) {
+    let is_seed = root
+        .get("signals")
+        .and_then(|v| serde_json::from_value::<crate::signal::Signals>(v.clone()).ok())
+        .is_some_and(|signals| signals == crate::signal::Signals::seed());
+    if is_seed {
+        root.remove("signals");
+    }
+    if let Some(Value::Object(classifier)) = root.get_mut("classifier") {
+        for (field, default) in [
+            ("system_prompt", crate::classify::DEFAULT_SYSTEM_TEMPLATE),
+            ("user_template", crate::classify::DEFAULT_USER_TEMPLATE),
+        ] {
+            if classifier.get(field).and_then(Value::as_str) == Some(default) {
+                classifier.remove(field);
+            }
+        }
+    }
+}
+
 fn take_fallback(root: &mut Map<String, Value>) -> Result<Option<BareAliasFallback>, CompileError> {
     let Some(Value::Object(routing)) = root.get_mut("routing") else {
         return Ok(None);
@@ -634,6 +666,44 @@ mod tests {
     const BEARER: &str = "{kind: bedrock_bearer, token: {nonce: '00', ciphertext: '00'}}";
 
     /// Example 1: one subscription, three models.
+    /// A document spelling out the seed and the default prompts means what
+    /// one omitting them means, and compiles to the same snapshot -- which is
+    /// what keeps every organization's next publish after the signals
+    /// migration from being a diff nobody made.
+    #[test]
+    fn the_seed_and_the_default_prompts_compile_away() {
+        let seed = serde_json::to_value(crate::signal::Signals::seed()).unwrap();
+        let spelled = compile(json!({
+            "providers": [],
+            "signals": seed,
+            "classifier": {
+                "model": "m",
+                "system_prompt": crate::classify::DEFAULT_SYSTEM_TEMPLATE,
+                "user_template": crate::classify::DEFAULT_USER_TEMPLATE,
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            spelled.document,
+            json!({ "providers": [], "classifier": { "model": "m" } })
+        );
+
+        // An edit survives, however small.
+        let mut edited = crate::signal::Signals::seed();
+        edited.0[0].values.pop();
+        let kept = compile(json!({
+            "providers": [],
+            "signals": edited,
+            "classifier": { "model": "m", "user_template": "{{conversation}}" },
+        }))
+        .unwrap();
+        assert!(kept.document.get("signals").is_some());
+        assert_eq!(
+            kept.document["classifier"]["user_template"],
+            "{{conversation}}"
+        );
+    }
+
     #[test]
     fn a_type_expands_to_the_provider_it_fixes() {
         let out = compiled(&format!(

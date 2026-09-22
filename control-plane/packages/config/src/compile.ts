@@ -20,7 +20,7 @@
  * Pure, and takes no database handle. The store reads the rows; this turns them
  * into a document.
  */
-import type { AliasRow, ConfigRows, ProviderRow, SealedCredential } from './rows'
+import type { AliasRow, ConfigRows, ProviderRow, RuleMatchRow, SealedCredential, SignalRow } from './rows'
 
 /** The compiled document. Deliberately `unknown`-ish: its shape is Rust's. */
 export type CompiledConfig = Record<string, unknown>
@@ -94,11 +94,28 @@ export function compile(rows: ConfigRows): CompiledConfig {
     // document. It lives on the same row because an organization has at most
     // one and it is edited on the same screen.
     if (routing.classifierModel) {
-      compiled.classifier = {
+      const classifier: Record<string, unknown> = {
         model: routing.classifierModel,
         timeout_ms: routing.classifierTimeoutMs,
       }
+      // Omitted when null, which is the gateway's own default -- and the
+      // gateway drops one equal to the default too, so "modified from
+      // default" is a null test on the row and nothing else.
+      if (routing.classifierSystemPrompt !== null) {
+        classifier.system_prompt = routing.classifierSystemPrompt
+      }
+      if (routing.classifierUserTemplate !== null) {
+        classifier.user_template = routing.classifierUserTemplate
+      }
+      compiled.classifier = classifier
     }
+
+    // Every signal the organization has, always -- including none at all,
+    // which is an organization that deleted the seed and must not silently
+    // get it back. A list equal to the seed is dropped by the gateway's own
+    // compiler, which is the one place that knows what the seed is; copying
+    // it here to compare against would be a second definition.
+    compiled.signals = byPosition(rows.signals).map(compileSignal)
   }
 
   // An input to alias generation, which the compiler consumes and removes --
@@ -126,13 +143,32 @@ export function compile(rows: ConfigRows): CompiledConfig {
  * like it stated three dimensions.
  */
 function compileMatch(rule: {
-  matchTaskType: string[]
   matchHarnessPrompt: string[]
-  matchComplexity: string[]
+  matches: RuleMatchRow[]
 }): Record<string, string[]> {
   const match: Record<string, string[]> = {}
-  if (rule.matchTaskType.length > 0) match.task_type = rule.matchTaskType
+  for (const row of byPosition(rule.matches)) {
+    if (row.patterns.length > 0) match[row.signalName] = row.patterns
+  }
   if (rule.matchHarnessPrompt.length > 0) match.harness_prompt = rule.matchHarnessPrompt
-  if (rule.matchComplexity.length > 0) match.complexity = rule.matchComplexity
   return match
+}
+
+/**
+ * A signal as the document spells it: `values` only for `llm`, where the
+ * gateway requires them, and never for `header`, where it refuses them.
+ */
+function compileSignal(signal: SignalRow): Record<string, unknown> {
+  const entry: Record<string, unknown> = {
+    name: signal.name,
+    method: signal.method,
+    description: signal.description,
+  }
+  if (signal.method === 'llm') {
+    entry.values = byPosition(signal.values).map((value) => ({
+      name: value.value,
+      description: value.description,
+    }))
+  }
+  return entry
 }

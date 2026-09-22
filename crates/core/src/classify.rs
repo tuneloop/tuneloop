@@ -30,106 +30,8 @@ use serde_json::{json, Value};
 
 use crate::config::{Credential, Transport, Wire};
 use crate::registry::Resolved;
+use crate::signal::{Labels, Signal, Signals};
 use crate::turn::{is_synthetic, strip_reminders};
-
-/// The enum from `classify-turns.ts`, in its order. Ported exactly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskType {
-    CodingPlan,
-    CodingImplement,
-    CodingDebug,
-    CodingReview,
-    CodingExplore,
-    CodingTesting,
-    WritingDoc,
-    WritingEmail,
-    WritingSummary,
-    Other,
-}
-
-impl TaskType {
-    pub const ALL: [TaskType; 10] = [
-        TaskType::CodingPlan,
-        TaskType::CodingImplement,
-        TaskType::CodingDebug,
-        TaskType::CodingReview,
-        TaskType::CodingExplore,
-        TaskType::CodingTesting,
-        TaskType::WritingDoc,
-        TaskType::WritingEmail,
-        TaskType::WritingSummary,
-        TaskType::Other,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            TaskType::CodingPlan => "coding:plan",
-            TaskType::CodingImplement => "coding:implement",
-            TaskType::CodingDebug => "coding:debug",
-            TaskType::CodingReview => "coding:review",
-            TaskType::CodingExplore => "coding:explore",
-            TaskType::CodingTesting => "coding:testing",
-            TaskType::WritingDoc => "writing:doc",
-            TaskType::WritingEmail => "writing:email",
-            TaskType::WritingSummary => "writing:summary",
-            TaskType::Other => "other",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<TaskType> {
-        TaskType::ALL.into_iter().find(|t| t.as_str() == text)
-    }
-}
-
-/// `COMPLEXITIES` from `classify-turns.ts`, in its order. Ported exactly.
-///
-/// How big the task a turn advances looked *when it was asked*, with no
-/// hindsight — which is what makes it a routing input at all. A field that could
-/// only be filled in once the work was done would be a fact about history, the
-/// same objection [`crate::classify`]'s module doc raises against classifying
-/// after the response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Complexity {
-    Trivial,
-    Routine,
-    Substantial,
-    OpenEnded,
-}
-
-impl Complexity {
-    pub const ALL: [Complexity; 4] = [
-        Complexity::Trivial,
-        Complexity::Routine,
-        Complexity::Substantial,
-        Complexity::OpenEnded,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Complexity::Trivial => "trivial",
-            Complexity::Routine => "routine",
-            Complexity::Substantial => "substantial",
-            Complexity::OpenEnded => "open-ended",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Complexity> {
-        Complexity::ALL.into_iter().find(|c| c.as_str() == text)
-    }
-}
-
-/// What one call answers: both fields, or neither.
-///
-/// Read together rather than by two extractors, so a response cannot be half
-/// read. The two fields come from one tool call and describe one turn; a
-/// `task_type` recorded beside a `predicted_complexity` that failed to parse
-/// would be a row whose two halves came from different readings of the same
-/// answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Labels {
-    pub task_type: TaskType,
-    pub complexity: Complexity,
-}
 
 /// One turn: what was asked, and what the agent did about it.
 ///
@@ -650,9 +552,9 @@ fn truncate(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// The system prompt, ported from `classify-turns.ts::buildSystem` at processor
-/// version 11, with the three fields we do not ask for removed and nothing else
-/// reworded.
+/// The system prompt's default: `classify-turns.ts::buildSystem` at processor
+/// version 11, with the fields we do not ask for removed and the signal block
+/// replaced by `{{signals}}`.
 ///
 /// Version 8 was a field list. Version 11 is a policy — a core rule, an ordered
 /// decision procedure, and task boundaries — and the change is not cosmetic. It
@@ -671,27 +573,20 @@ fn truncate(text: &str, max: usize) -> String {
 ///
 /// What is left out, and only what is not asked for: the `steering` and
 /// `confidence` bullets, and the processor's rule 2, which is about steering
-/// alone. R6 restored the `predicted_complexity` bullet and the clause in step 1
-/// carrying complexity forward with type, so the two removals above are now the
-/// only difference in the policy itself.
+/// alone.
 ///
 /// Rule 3 keeps our wording rather than the processor's — "classify based on the
 /// task it was given" describes the prompt a subagent actually receives here,
 /// since subagents share the main turn shape rather than getting
 /// `buildSubagentPrompt`.
-pub fn system_prompt() -> String {
-    let values = TaskType::ALL
-        .iter()
-        .map(|t| t.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let complexities = Complexity::ALL
-        .iter()
-        .map(|c| c.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        r#"You classify user turns in coding agent sessions.
+///
+/// **One deliberate difference from the pre-signals prompt:** the complexity
+/// bullet reads `- complexity:` where it read `- predicted_complexity:`,
+/// because the bullet is rendered from the signal's name and signals.md §14
+/// names the signal `complexity` everywhere, schema property included.
+/// Everything else renders byte-for-byte; `tests::the_default_prompt_is_the_one_it_replaced`
+/// holds that to the frozen original.
+pub const DEFAULT_SYSTEM_TEMPLATE: &str = r#"You classify user turns in coding agent sessions.
 
 THE CORE RULE — classify the TASK, not the message. A task is one thing the
 user is trying to get done, often spanning many turns. Classify each turn by
@@ -740,50 +635,390 @@ Task boundaries:
 - Harness machinery with NO work in flight is 'other'. The
   same content while a task is in flight belongs to that task (step 1).
 
-- task_type: the USER'S GOAL, not the agent's activity (an implement task
-  where the agent reads code all turn is still coding:implement).
-  Values: {values}
-
-- predicted_complexity: how big the TASK this turn advances looked WHEN IT
-  WAS ASKED — no hindsight. Complexity belongs to the task, so every turn
-  inside it inherits it: "do phase 5 now" inside a multi-phase build is
-  substantial, because the task is the build, not the phase.
-  Values: {complexities}
-  - trivial: one-liner; no thought required (typo, rename, bump a constant)
-  - routine: clear scope, known shape, one or two files
-  - substantial: multi-file, design decisions needed, but bounded
-  - open-ended: ambiguous scope, exploratory, will iterate
+{{signals}}
   Unsure between two levels? Pick the LOWER one.
 
 Rules:
 1. "yes", "ok", "continue", "looks good" are continuations, not new work: classify them as the work they continue.
-2. For a subagent entry, classify based on the task it was given."#
-    )
+2. For a subagent entry, classify based on the task it was given."#;
+
+/// The user message's default: the conversation, then the instruction.
+///
+/// The instruction sits after the conversation so nothing is ever appended
+/// after the chunks — `buildTurnChunks`'s contract, and the reason the chunks
+/// stay a valid cache prefix.
+pub const DEFAULT_USER_TEMPLATE: &str = "{{conversation}}\n\nClassify the LAST turn only.";
+
+const SIGNALS: &str = "{{signals}}";
+const CONVERSATION: &str = "{{conversation}}";
+
+/// A classifier prompt template that would produce a call that is not the one
+/// meant. Every one is refused at load rather than accepted and ignored.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TemplateError {
+    #[error(
+        "classifier.user_template has {0} `{{{{conversation}}}}` placeholders; it needs exactly \
+         one. Zero is a classifier that sees no conversation; two sends it twice and gives the \
+         cache breakpoint two candidates"
+    )]
+    Conversation(usize),
+    #[error(
+        "classifier.system_prompt has no `{{{{signals}}}}` placeholder, so the classifier would \
+         be asked for {0} without being told what they mean"
+    )]
+    NoSignals(String),
+    #[error(
+        "classifier.{template} contains `{placeholder}`, which is not a placeholder there. It \
+         would reach the model as written -- known: {known}"
+    )]
+    UnknownPlaceholder {
+        template: &'static str,
+        placeholder: String,
+        known: &'static str,
+    },
 }
 
-/// The user message, following `buildTurnPrompt`'s layout exactly.
-///
-/// Each turn contributes what the developer asked; each turn *after the first*
-/// is preceded by what the agent did about the previous one — the tools it
-/// reached for and what it said back — and carries a running count of tools
-/// used so far. That trailing context is what makes rule 2 work at all: "yes,
-/// do that" is unclassifiable on its own, and the thing it continues is the
-/// assistant's proposal, not the developer's previous sentence.
-///
-/// The last turn's own assistant text is never emitted, because it belongs to
-/// the answer being classified rather than to its context. The causal rule is
-/// therefore structural here rather than something the model is trusted to
-/// honour.
-pub fn user_prompt(context: &TurnContext) -> String {
-    let mut prompt = turn_chunks(context).concat();
-    prompt.push_str(CLASSIFY_SUFFIX);
-    prompt
+impl TemplateError {
+    /// The config field the error is about.
+    pub fn field(&self) -> &'static str {
+        match self {
+            TemplateError::Conversation(_) => "classifier.user_template",
+            TemplateError::NoSignals(_) => "classifier.system_prompt",
+            TemplateError::UnknownPlaceholder { template, .. } => match *template {
+                "user_template" => "classifier.user_template",
+                _ => "classifier.system_prompt",
+            },
+        }
+    }
 }
 
-/// The instruction, kept out of the chunks so nothing is ever appended after
-/// them. `buildTurnChunks`'s contract, and the reason the chunks stay a valid
-/// cache prefix.
-const CLASSIFY_SUFFIX: &str = "\n\nClassify the LAST turn only.";
+/// Every `{{...}}` in `text`, as written.
+fn placeholders(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let Some(len) = rest[start..].find("}}") else {
+            break;
+        };
+        found.push(&rest[start..start + len + 2]);
+        rest = &rest[start + len + 2..];
+    }
+    found
+}
+
+/// What the classifier is asked, for one organization: its `llm` signals and
+/// its two prompt templates, checked and rendered once.
+///
+/// **The tool schema is generated, the prompt is authored** (signals.md §3).
+/// The schema comes from the signal rows -- one property per signal, its
+/// values as the `enum` -- because a value list written in prose beside a
+/// schema built from definitions drifts, silently. The prompt is prose, so it
+/// is a template, and `{{signals}}` renders each signal's own description and
+/// values into it, so adding a signal tells the model about it as an
+/// invariant rather than as something the operator remembered to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    signals: Vec<Signal>,
+    system: String,
+    /// The user template either side of `{{conversation}}`.
+    before: String,
+    after: String,
+    fingerprint: String,
+}
+
+impl Question {
+    /// Check the templates against the signals and render the system prompt.
+    ///
+    /// `None` for either template is the default. Only `llm` signals are read;
+    /// a header signal never reaches the prompt (signals.md §5).
+    pub fn new(
+        signals: &Signals,
+        system_template: Option<&str>,
+        user_template: Option<&str>,
+    ) -> Result<Self, TemplateError> {
+        let system_template = system_template.unwrap_or(DEFAULT_SYSTEM_TEMPLATE);
+        let user_template = user_template.unwrap_or(DEFAULT_USER_TEMPLATE);
+        let llm: Vec<Signal> = signals.llm().cloned().collect();
+
+        for placeholder in placeholders(system_template) {
+            if placeholder != SIGNALS {
+                return Err(TemplateError::UnknownPlaceholder {
+                    template: "system_prompt",
+                    placeholder: placeholder.to_string(),
+                    known: SIGNALS,
+                });
+            }
+        }
+        for placeholder in placeholders(user_template) {
+            if placeholder != CONVERSATION {
+                return Err(TemplateError::UnknownPlaceholder {
+                    template: "user_template",
+                    placeholder: placeholder.to_string(),
+                    known: CONVERSATION,
+                });
+            }
+        }
+        if !llm.is_empty() && !system_template.contains(SIGNALS) {
+            return Err(TemplateError::NoSignals(
+                llm.iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+        }
+        let (before, after) = match user_template.matches(CONVERSATION).count() {
+            1 => user_template.split_once(CONVERSATION).expect("counted one"),
+            n => return Err(TemplateError::Conversation(n)),
+        };
+
+        let system = system_template.replace(SIGNALS, &render_signals(&llm));
+        let mut question = Question {
+            signals: llm,
+            system,
+            before: before.to_string(),
+            after: after.to_string(),
+            fingerprint: String::new(),
+        };
+        question.fingerprint = question.fingerprint_of(user_template);
+        Ok(question)
+    }
+
+    /// The seed signals and the default templates: what a gateway with a
+    /// `classifier:` and nothing else asks.
+    pub fn seed() -> Self {
+        Question::new(&Signals::seed(), None, None).expect("the defaults check out")
+    }
+
+    /// Which question a label answers: the rendered system prompt, the user
+    /// template and the generated schema, hashed.
+    ///
+    /// Written on every row that carries a label (signals.md §4). The worker
+    /// never revisits a labelled row, so labels produced by different
+    /// questions sit in one column forever, and a `group by task_type` across
+    /// an edited prompt silently mixes them. This is what tells them apart.
+    fn fingerprint_of(&self, user_template: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let canonical = json!({
+            "system": self.system,
+            "user": user_template,
+            "schema": self.input_schema(),
+        });
+        let digest = Sha256::digest(canonical.to_string().as_bytes());
+        hex::encode(&digest[..8])
+    }
+
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub fn system_prompt(&self) -> &str {
+        &self.system
+    }
+
+    /// The names of the signals this question asks for, in order.
+    pub fn signal_names(&self) -> impl Iterator<Item = &str> {
+        self.signals.iter().map(|s| s.name.as_str())
+    }
+
+    /// Whether there is anything to ask at all. An organization whose signals
+    /// are all headers has nothing for a classifier to answer.
+    pub fn asks_anything(&self) -> bool {
+        !self.signals.is_empty()
+    }
+
+    /// The user message, following `buildTurnPrompt`'s layout exactly.
+    ///
+    /// Each turn contributes what the developer asked; each turn *after the
+    /// first* is preceded by what the agent did about the previous one — the
+    /// tools it reached for and what it said back — and carries a running count
+    /// of tools used so far. That trailing context is what makes rule 2 work at
+    /// all: "yes, do that" is unclassifiable on its own, and the thing it
+    /// continues is the assistant's proposal, not the developer's previous
+    /// sentence.
+    ///
+    /// The last turn's own assistant text is never emitted, because it belongs
+    /// to the answer being classified rather than to its context. The causal
+    /// rule is therefore structural here rather than something the model is
+    /// trusted to honour.
+    pub fn user_prompt(&self, context: &TurnContext) -> String {
+        format!(
+            "{}{}{}",
+            self.before,
+            turn_chunks(context).concat(),
+            self.after
+        )
+    }
+
+    /// Enough for one forced tool call and nothing else, derived from the
+    /// schema rather than fixed.
+    ///
+    /// It was a constant 128, which two fields fit in and eight do not — and
+    /// the symptom of not fitting is a truncated tool call, which arrives as a
+    /// `parse` failure and falls through to the incumbent, silently and only
+    /// under load. So: a fixed allowance for the call's framing, plus per
+    /// field room for its name and its longest value at a generous two
+    /// characters a token. Never below the 128 it replaces.
+    pub fn max_tokens(&self) -> u64 {
+        let fields: u64 = self
+            .signals
+            .iter()
+            .map(|s| {
+                let longest = s.value_names().map(str::len).max().unwrap_or(0);
+                16 + (s.name.len() + longest).div_ceil(2) as u64
+            })
+            .sum();
+        (64 + fields).max(128)
+    }
+
+    fn input_schema(&self) -> Value {
+        let properties: serde_json::Map<String, Value> = self
+            .signals
+            .iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    json!({ "type": "string", "enum": s.value_names().collect::<Vec<_>>() }),
+                )
+            })
+            .collect();
+        json!({
+            "type": "object",
+            "properties": properties,
+            // Every field required. An optional one would make "the model
+            // declined to say" and "we forgot to ask" the same state, and the
+            // whole reason this is read as one set of labels is that a
+            // half-answered call is not a thing the row should be able to
+            // represent.
+            "required": self.signal_names().collect::<Vec<_>>(),
+            // Without this the enum above is advice. The processor added it
+            // after seeing models return `writing:review` and `coding:edit` in
+            // production. We refuse an off-enum label rather than coercing it
+            // (see `ClassifyError::OffEnum`), so this turns a recorded failure
+            // into one that never happens.
+            "additionalProperties": false,
+        })
+    }
+
+    /// The body for a Bedrock `InvokeModel` call.
+    ///
+    /// `model` and `stream` are absent because Bedrock takes both from the URL,
+    /// and `anthropic_version` is required — the same three rules the request
+    /// path's transform follows.
+    ///
+    /// `tool_choice` forces the tool, which is what makes the answer
+    /// structured: the enum is enforced by the provider rather than validated
+    /// afterwards, so an off-enum label is not a state this has to represent.
+    pub fn invoke_body(&self, context: &TurnContext) -> Value {
+        let mut content: Vec<Value> = Vec::new();
+        // Before the conversation, so it is part of every call's prefix.
+        if !self.before.is_empty() {
+            content.push(json!({ "type": "text", "text": self.before }));
+        }
+        // One block per turn, so a cached prefix always ends on a block
+        // boundary. Sent as one block instead, the previous call's breakpoint
+        // would fall in the middle of this call's first block and there would
+        // be nothing to match against.
+        content.extend(
+            turn_chunks(context)
+                .into_iter()
+                .map(|chunk| json!({ "type": "text", "text": chunk })),
+        );
+        // The breakpoint goes on the last *turn* chunk rather than on the
+        // instruction after it: the instruction is constant, and a prefix
+        // ending after it would include this turn's own ask, which the next
+        // call does not repeat in that position. **Not the template's to
+        // move**: text before `{{conversation}}` is cached as a consequence and
+        // text after it is not, so a hand-written template cannot destroy the
+        // prefix reuse that makes a per-turn classification cheap.
+        if let Some(last) = content.last_mut() {
+            last["cache_control"] = json!({ "type": "ephemeral" });
+        }
+        if !self.after.is_empty() {
+            content.push(json!({ "type": "text", "text": self.after }));
+        }
+
+        json!({
+            "anthropic_version": crate::bedrock::ANTHROPIC_VERSION,
+            "max_tokens": self.max_tokens(),
+            "system": self.system,
+            "messages": [{ "role": "user", "content": content }],
+            "tools": [{
+                "name": TOOL_NAME,
+                "description": "Record the classification of the last turn.",
+                "input_schema": self.input_schema(),
+            }],
+            "tool_choice": { "type": "tool", "name": TOOL_NAME },
+        })
+    }
+
+    /// Read every label out of an Anthropic Messages response.
+    ///
+    /// All or nothing, deliberately. A response missing any field is
+    /// [`ClassifyError::NoToolCall`] rather than a partial answer, which is the
+    /// same treatment a response missing the whole block gets — in both cases
+    /// the forced tool call did not produce what it was forced to produce. A
+    /// turn labelled on half the answer would route on a combination the model
+    /// never gave.
+    pub fn labels_of(&self, response: &Value) -> Result<Labels, ClassifyError> {
+        let block = response
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|b| {
+                b.get("type").and_then(Value::as_str) == Some("tool_use")
+                    && b.get("name").and_then(Value::as_str) == Some(TOOL_NAME)
+            })
+            .ok_or(ClassifyError::NoToolCall)?;
+        let input = block.get("input").ok_or(ClassifyError::NoToolCall)?;
+
+        let mut labels = Labels::new();
+        for signal in &self.signals {
+            let value = input
+                .get(&signal.name)
+                .and_then(Value::as_str)
+                .ok_or(ClassifyError::NoToolCall)?;
+            if !signal.value_names().any(|v| v == value) {
+                return Err(ClassifyError::OffEnum {
+                    signal: signal.name.clone(),
+                    value: value.to_string(),
+                });
+            }
+            labels.insert(signal.name.clone(), value.to_string());
+        }
+        Ok(labels)
+    }
+}
+
+/// `{{signals}}`: one block per `llm` signal, from its own description and its
+/// values' descriptions.
+///
+/// ```text
+/// - <name>: <description, continuation lines indented two>
+///   Values: <v1>, <v2>, ...
+///   - <value>: <value description>      (for each value that has one)
+/// ```
+///
+/// Blocks are separated by a blank line. The shape is the one the prompt had
+/// before it was a template, which is what lets the seed render byte-for-byte.
+fn render_signals(signals: &[Signal]) -> String {
+    signals
+        .iter()
+        .map(|signal| {
+            let mut block = format!(
+                "- {}: {}\n  Values: {}",
+                signal.name,
+                signal.description.replace('\n', "\n  "),
+                signal.value_names().collect::<Vec<_>>().join(", ")
+            );
+            for value in signal.values.iter().filter(|v| !v.description.is_empty()) {
+                block.push_str(&format!("\n  - {}: {}", value.name, value.description));
+            }
+            block
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 
 /// One chunk per turn, following `buildTurnChunks`.
 ///
@@ -865,78 +1100,6 @@ pub fn turn_chunks(context: &TurnContext) -> Vec<String> {
 
 const TOOL_NAME: &str = "classify_turn";
 
-/// Enough for one forced tool call and nothing else. Two enum values rather
-/// than one since R6, and doubled rather than nudged: the cost of being wrong
-/// is a truncated tool call, which reads as [`ClassifyError::NoToolCall`] and
-/// holds the lineage, and 64 output tokens is not a number worth economising.
-const MAX_TOKENS: u64 = 128;
-
-/// The body for a Bedrock `InvokeModel` call.
-///
-/// `model` and `stream` are absent because Bedrock takes both from the URL, and
-/// `anthropic_version` is required — the same three rules the request path's
-/// transform follows.
-///
-/// `tool_choice` forces the tool, which is what makes the answer structured:
-/// the enum is enforced by the provider rather than validated afterwards, so an
-/// off-enum label is not a state this has to represent.
-pub fn invoke_body(context: &TurnContext) -> Value {
-    // One block per turn, so a cached prefix always ends on a block boundary.
-    // Sent as one block instead, the previous call's breakpoint would fall in
-    // the middle of this call's first block and there would be nothing to match
-    // against.
-    let mut content: Vec<Value> = turn_chunks(context)
-        .into_iter()
-        .map(|chunk| json!({ "type": "text", "text": chunk }))
-        .collect();
-
-    // The breakpoint goes on the last *turn* chunk rather than on the
-    // instruction after it: the instruction is constant, and a prefix ending
-    // after it would include this turn's own ask, which the next call does not
-    // repeat in that position.
-    if let Some(last) = content.last_mut() {
-        last["cache_control"] = json!({ "type": "ephemeral" });
-    }
-    content.push(json!({ "type": "text", "text": CLASSIFY_SUFFIX }));
-
-    json!({
-        "anthropic_version": crate::bedrock::ANTHROPIC_VERSION,
-        "max_tokens": MAX_TOKENS,
-        "system": system_prompt(),
-        "messages": [{ "role": "user", "content": content }],
-        "tools": [{
-            "name": TOOL_NAME,
-            "description": "Record the classification of the last turn.",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "task_type": {
-                        "type": "string",
-                        "enum": TaskType::ALL.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
-                    },
-                    "predicted_complexity": {
-                        "type": "string",
-                        "enum": Complexity::ALL.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-                    },
-                },
-                // Both required. An optional second field would make "the model
-                // declined to say" and "we forgot to ask" the same state, and
-                // the whole reason this is read as one [`Labels`] is that a
-                // half-answered call is not a thing the row should be able to
-                // represent.
-                "required": ["task_type", "predicted_complexity"],
-                // Without this the enum above is advice. The processor added it
-                // after seeing models return `writing:review` and `coding:edit`
-                // in production. We refuse an off-enum label rather than
-                // coercing it (see `ClassifyError::OffEnum`), so this turns a
-                // recorded failure into one that never happens.
-                "additionalProperties": false,
-            },
-        }],
-        "tool_choice": { "type": "tool", "name": TOOL_NAME },
-    })
-}
-
 /// Where a classification call goes, and what authenticates it.
 ///
 /// One place knows that this is Bedrock-only, and the reason it is one place is
@@ -1002,28 +1165,23 @@ impl Endpoint {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClassifyError {
-    /// The response carried no `tool_use` block for our tool.
+    /// The response carried no `tool_use` block for our tool, or the block
+    /// was missing a field the schema requires.
     NoToolCall,
-    /// The tool call carried a `task_type` outside the enum. Structured output
-    /// should make this unreachable; it is an error rather than a coercion to
-    /// `other` so that if it ever happens it is visible instead of blended into
-    /// a legitimate answer.
-    OffEnum(String),
-    /// The same, for `predicted_complexity`. A separate variant rather than a
-    /// field on [`ClassifyError::OffEnum`] because the message is the whole
-    /// diagnostic and "which field" is the first thing to know.
-    OffEnumComplexity(String),
+    /// The tool call carried a value outside a signal's enum. Structured
+    /// output should make this unreachable; it is an error rather than a
+    /// coercion to `other` so that if it ever happens it is visible instead of
+    /// blended into a legitimate answer. Names the signal, because "which
+    /// field" is the first thing to know.
+    OffEnum { signal: String, value: String },
 }
 
 impl std::fmt::Display for ClassifyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ClassifyError::NoToolCall => f.write_str("no tool_use block in the response"),
-            ClassifyError::OffEnum(value) => {
-                write!(f, "task_type `{value}` is not in the enum")
-            }
-            ClassifyError::OffEnumComplexity(value) => {
-                write!(f, "predicted_complexity `{value}` is not in the enum")
+            ClassifyError::OffEnum { signal, value } => {
+                write!(f, "{signal} `{value}` is not in the enum")
             }
         }
     }
@@ -1034,46 +1192,6 @@ impl std::fmt::Display for ClassifyError {
 pub struct ClassifierUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
-}
-
-/// Read both labels out of an Anthropic Messages response.
-///
-/// All or nothing, deliberately: see [`Labels`]. A response missing either field
-/// is [`ClassifyError::NoToolCall`] rather than a partial answer, which is the
-/// same treatment a response missing the whole block gets — in both cases the
-/// forced tool call did not produce what it was forced to produce.
-pub fn labels_of(response: &Value) -> Result<Labels, ClassifyError> {
-    let block = response
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|b| {
-            b.get("type").and_then(Value::as_str) == Some("tool_use")
-                && b.get("name").and_then(Value::as_str) == Some(TOOL_NAME)
-        })
-        .ok_or(ClassifyError::NoToolCall)?;
-
-    let input = block.get("input").ok_or(ClassifyError::NoToolCall)?;
-    let field = |name: &str| {
-        input
-            .get(name)
-            .and_then(Value::as_str)
-            .ok_or(ClassifyError::NoToolCall)
-    };
-
-    let task_type = field("task_type")?;
-    let task_type =
-        TaskType::parse(task_type).ok_or_else(|| ClassifyError::OffEnum(task_type.to_string()))?;
-
-    let complexity = field("predicted_complexity")?;
-    let complexity = Complexity::parse(complexity)
-        .ok_or_else(|| ClassifyError::OffEnumComplexity(complexity.to_string()))?;
-
-    Ok(Labels {
-        task_type,
-        complexity,
-    })
 }
 
 pub fn usage_of(response: &Value) -> ClassifierUsage {
@@ -1093,6 +1211,26 @@ pub fn usage_of(response: &Value) -> ClassifierUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The seed question's halves, under the names the tests used before the
+    // prompt was data.
+    fn user_prompt(context: &TurnContext) -> String {
+        Question::seed().user_prompt(context)
+    }
+
+    fn invoke_body(context: &TurnContext) -> Value {
+        Question::seed().invoke_body(context)
+    }
+
+    fn system_prompt() -> String {
+        Question::seed().system_prompt().to_string()
+    }
+
+    fn labels_of(response: &Value) -> Result<Labels, ClassifyError> {
+        Question::seed().labels_of(response)
+    }
+
+    const CLASSIFY_SUFFIX: &str = "\n\nClassify the LAST turn only.";
 
     fn user(text: &str) -> Value {
         json!({ "role": "user", "content": [{ "type": "text", "text": text }] })
@@ -1653,8 +1791,8 @@ mod tests {
     #[test]
     fn the_prompt_names_every_enum_value() {
         let system = system_prompt();
-        for task in TaskType::ALL {
-            assert!(system.contains(task.as_str()), "missing {}", task.as_str());
+        for task in crate::signal::SEED_TASK_TYPES {
+            assert!(system.contains(task), "missing {task}");
         }
     }
 
@@ -1779,12 +1917,11 @@ mod tests {
     #[test]
     fn the_prompt_asks_for_complexity_in_the_processors_own_terms() {
         let system = system_prompt();
-        assert!(system.contains("predicted_complexity"));
-        for complexity in Complexity::ALL {
+        assert!(system.contains("- complexity:"));
+        for (complexity, description) in crate::signal::SEED_COMPLEXITIES {
             assert!(
-                system.contains(complexity.as_str()),
-                "{} is offered by the schema and undescribed in the prompt",
-                complexity.as_str()
+                system.contains(&format!("  - {complexity}: {description}")),
+                "{complexity} is offered by the schema and undescribed in the prompt"
             );
         }
         // The tiebreak. Without it the middle two absorb the ends, and a
@@ -1813,21 +1950,18 @@ mod tests {
         assert_eq!(body["tool_choice"]["name"], TOOL_NAME);
         let properties = &body["tools"][0]["input_schema"]["properties"];
         assert_eq!(
-            properties["task_type"]["enum"].as_array().unwrap().len(),
-            TaskType::ALL.len()
+            properties["task_type"]["enum"],
+            json!(crate::signal::SEED_TASK_TYPES)
         );
         assert_eq!(
-            properties["predicted_complexity"]["enum"]
-                .as_array()
-                .unwrap()
-                .len(),
-            Complexity::ALL.len()
+            properties["complexity"]["enum"],
+            json!(crate::signal::SEED_COMPLEXITIES.map(|(c, _)| c))
         );
-        // Both required, so a half-answer is a parse failure rather than a
-        // label routed on a pair the model never gave.
+        // Every field required, so a half-answer is a parse failure rather
+        // than a label routed on a combination the model never gave.
         assert_eq!(
             body["tools"][0]["input_schema"]["required"],
-            json!(["task_type", "predicted_complexity"])
+            json!(["task_type", "complexity"])
         );
     }
 
@@ -1842,7 +1976,7 @@ mod tests {
                 {
                     "type": "tool_use",
                     "name": TOOL_NAME,
-                    "input": { "task_type": task_type, "predicted_complexity": complexity },
+                    "input": { "task_type": task_type, "complexity": complexity },
                 },
             ],
             "usage": { "input_tokens": 1200, "output_tokens": 9 },
@@ -1853,10 +1987,10 @@ mod tests {
     fn both_labels_are_read_out_of_the_tool_call() {
         assert_eq!(
             labels_of(&labelled("coding:debug", "substantial")),
-            Ok(Labels {
-                task_type: TaskType::CodingDebug,
-                complexity: Complexity::Substantial,
-            })
+            Ok(Labels::from([
+                ("task_type".to_string(), "coding:debug".to_string()),
+                ("complexity".to_string(), "substantial".to_string()),
+            ]))
         );
     }
 
@@ -1869,11 +2003,17 @@ mod tests {
         // one a rule is most likely to read.
         assert_eq!(
             labels_of(&labelled("coding:refactor", "routine")),
-            Err(ClassifyError::OffEnum("coding:refactor".into()))
+            Err(ClassifyError::OffEnum {
+                signal: "task_type".into(),
+                value: "coding:refactor".into()
+            })
         );
         assert_eq!(
             labels_of(&labelled("coding:debug", "moderate")),
-            Err(ClassifyError::OffEnumComplexity("moderate".into()))
+            Err(ClassifyError::OffEnum {
+                signal: "complexity".into(),
+                value: "moderate".into()
+            })
         );
     }
 
@@ -1925,11 +2065,191 @@ mod tests {
         );
     }
 
+    // --- the prompt as data (signals.md §3, §4) ----------------------------
+
+    /// §4's first safeguard, as an assertion rather than an intention: the
+    /// shipped default renders the prompt it replaced, frozen in
+    /// `data/classifier-system-prompt.txt` from the last build that wrote it by
+    /// hand.
+    ///
+    /// **One difference, and it is §14's decision rather than drift:** the
+    /// complexity bullet is rendered from the signal's name, and the signal is
+    /// named `complexity` everywhere now -- schema property included -- so the
+    /// bullet reads `- complexity:` where it read `- predicted_complexity:`.
     #[test]
-    fn every_enum_value_round_trips() {
-        for task in TaskType::ALL {
-            assert_eq!(TaskType::parse(task.as_str()), Some(task));
-        }
-        assert_eq!(TaskType::parse("coding:refactor"), None);
+    fn the_default_prompt_is_the_one_it_replaced() {
+        let frozen = include_str!("../data/classifier-system-prompt.txt");
+        let expected = frozen.replacen("\n- predicted_complexity: ", "\n- complexity: ", 1);
+        assert_ne!(frozen, expected, "the one rename should have applied");
+        assert_eq!(system_prompt(), expected);
+    }
+
+    /// The user half keeps its layout too, including where the instruction
+    /// sits relative to the cache breakpoint.
+    #[test]
+    fn the_default_user_template_is_the_layout_it_replaced() {
+        let context = asked(Some("acme/api"), &["plan it", "now implement"]);
+        assert_eq!(
+            user_prompt(&context),
+            format!("{}{CLASSIFY_SUFFIX}", turn_chunks(&context).concat())
+        );
+    }
+
+    /// A signal an organization adds reaches the model in both halves: the
+    /// schema's enum, and the prompt's description of it. Adding one in the UI
+    /// cannot leave the prompt stale.
+    #[test]
+    fn an_added_signal_is_in_the_schema_and_the_prompt() {
+        let mut signals = Signals::seed();
+        signals.0.push(Signal {
+            name: "domain".into(),
+            method: crate::signal::Method::Llm,
+            description: "which product area".into(),
+            values: ["billing", "search"]
+                .map(|v| crate::signal::SignalValue {
+                    name: v.into(),
+                    description: String::new(),
+                })
+                .to_vec(),
+        });
+        signals.0.push(Signal {
+            name: "repo".into(),
+            method: crate::signal::Method::Header,
+            description: "never in the prompt".into(),
+            values: Vec::new(),
+        });
+        let question = Question::new(&signals, None, None).unwrap();
+        let body = question.invoke_body(&asked(None, &["x"]));
+        let schema = &body["tools"][0]["input_schema"];
+        assert_eq!(
+            schema["properties"]["domain"]["enum"],
+            json!(["billing", "search"])
+        );
+        assert_eq!(
+            schema["required"],
+            json!(["task_type", "complexity", "domain"])
+        );
+        assert!(
+            schema["properties"].get("repo").is_none(),
+            "a header signal is read, never asked"
+        );
+        assert!(question
+            .system_prompt()
+            .contains("- domain: which product area\n  Values: billing, search"));
+        assert!(!question.system_prompt().contains("never in the prompt"));
+    }
+
+    /// The check that the enums are really gone rather than merely unused: an
+    /// organization that deletes a seed value is asked, and read back, on the
+    /// remainder -- and a value it defined is not an off-enum `parse` failure.
+    #[test]
+    fn an_edited_value_set_is_the_whole_authority() {
+        let mut signals = Signals::seed();
+        let task_type = &mut signals.0[0];
+        task_type.values.retain(|v| v.name != "other");
+        task_type.values.push(crate::signal::SignalValue {
+            name: "coding:migration".into(),
+            description: String::new(),
+        });
+        let question = Question::new(&signals, None, None).unwrap();
+        assert_eq!(
+            question.labels_of(&labelled("coding:migration", "routine")),
+            Ok(Labels::from([
+                ("task_type".to_string(), "coding:migration".to_string()),
+                ("complexity".to_string(), "routine".to_string()),
+            ]))
+        );
+        assert!(matches!(
+            question.labels_of(&labelled("other", "routine")),
+            Err(ClassifyError::OffEnum { .. })
+        ));
+        assert_ne!(
+            question.fingerprint(),
+            Question::seed().fingerprint(),
+            "a different question must be told apart on the row"
+        );
+    }
+
+    #[test]
+    fn a_template_the_gateway_would_misuse_is_refused() {
+        let seed = Signals::seed();
+        let refuse = |system: Option<&str>, user: Option<&str>| {
+            Question::new(&seed, system, user).expect_err("refused")
+        };
+        assert_eq!(
+            refuse(None, Some("Classify it.")),
+            TemplateError::Conversation(0)
+        );
+        assert_eq!(
+            refuse(None, Some("{{conversation}} {{conversation}}")),
+            TemplateError::Conversation(2)
+        );
+        assert!(matches!(
+            refuse(Some("You classify turns."), None),
+            TemplateError::NoSignals(ref names) if names == "task_type, complexity"
+        ));
+        assert!(matches!(
+            refuse(Some("{{signals}} {{signal}}"), None),
+            TemplateError::UnknownPlaceholder { ref placeholder, .. } if placeholder == "{{signal}}"
+        ));
+        assert!(matches!(
+            refuse(None, Some("{{conversation}} for {{repo}}")),
+            TemplateError::UnknownPlaceholder {
+                template: "user_template",
+                ..
+            }
+        ));
+        // A placeholder in the wrong template is unknown there.
+        assert!(matches!(
+            refuse(Some("{{signals}} {{conversation}}"), None),
+            TemplateError::UnknownPlaceholder {
+                template: "system_prompt",
+                ..
+            }
+        ));
+        // With no llm signal there is nothing for `{{signals}}` to say.
+        Question::new(&Signals(Vec::new()), Some("Say nothing."), None).expect("allowed");
+    }
+
+    /// Text around `{{conversation}}` lands either side of the turn chunks, and
+    /// the cache breakpoint stays on the last turn -- the template cannot move
+    /// it.
+    #[test]
+    fn a_hand_written_template_cannot_move_the_cache_breakpoint() {
+        let question = Question::new(
+            &Signals::seed(),
+            None,
+            Some("Conversation follows.\n{{conversation}}\nAnswer for the last one."),
+        )
+        .unwrap();
+        let body = question.invoke_body(&asked(None, &["a", "b"]));
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 4);
+        assert_eq!(content[0]["text"], "Conversation follows.\n");
+        assert!(content[0].get("cache_control").is_none());
+        assert_eq!(content[2]["cache_control"], json!({ "type": "ephemeral" }));
+        assert_eq!(content[3]["text"], "\nAnswer for the last one.");
+    }
+
+    /// Two fields fit in 128 and eight do not; the budget grows with the
+    /// schema and never drops below what two fields always had.
+    #[test]
+    fn max_tokens_is_derived_from_the_schema() {
+        assert_eq!(Question::seed().max_tokens(), 128);
+        let eight = Signals(
+            (0..8)
+                .map(|i| Signal {
+                    name: format!("signal_number_{i}"),
+                    method: crate::signal::Method::Llm,
+                    description: String::new(),
+                    values: vec![crate::signal::SignalValue {
+                        name: "a-fairly-long-value-name-for-a-signal".into(),
+                        description: String::new(),
+                    }],
+                })
+                .collect(),
+        );
+        let question = Question::new(&eight, None, None).unwrap();
+        assert!(question.max_tokens() > 300, "{}", question.max_tokens());
     }
 }

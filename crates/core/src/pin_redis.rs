@@ -146,8 +146,9 @@ mod redis_backed {
     fn pin(model: &str) -> Pin {
         Pin {
             model: model.to_string(),
-            task_type: Some("coding:plan".to_string()),
-            complexity: Some("routine".to_string()),
+            signals: [("task_type", "coding:plan"), ("complexity", "routine")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
             context_tokens: Some(184_320),
         }
     }

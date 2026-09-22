@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! key    pin:{tenant}:{len‖session_id}:{len‖agent_id}
-//! value  {expires_at_ms}:{model}:{complexity}:{context_tokens}:{task_type}
+//! value  v4:{expires_at_ms}:{model}:{context_tokens}:{signals}
 //! TTL    the cache TTL this request's prefix was written with
 //! ```
 //!
@@ -69,28 +69,26 @@
 
 use crate::cache::{Anchors, TableError};
 use crate::lineage::Lineage;
+use crate::signal::Labels;
 
 /// The decision this lineage is running on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pin {
     /// The gateway model id — see the module doc on why not the upstream pair.
     pub model: String,
-    /// What the classifier called the ask that produced this decision.
+    /// What the ask that produced this decision was labelled: a value per
+    /// signal, keyed by the signal's name.
     ///
-    /// `None` until the classifier runs on the request path (R4). Recorded from
-    /// the start because it is what a later decision compares against to tell a
-    /// `plan → implement` transition from a continuation of the same work, and
-    /// a label we did not store is not recoverable from the turn afterwards.
-    pub task_type: Option<String>,
-    /// What the classifier called the *size* of that ask, from the same call.
+    /// Empty until something labels a turn. Recorded because it is what a
+    /// later decision compares against to tell a `plan → implement` transition
+    /// from a continuation of the same work, and a label we did not store is
+    /// not recoverable from the turn afterwards. It is also what `/v1/route`
+    /// and `x-tuneloop-task-type` serve.
     ///
-    /// `Some` and `None` together with `task_type`, for the same reason and to
-    /// serve the same comparison: a `plan → implement` transition is a change of
-    /// type, and the identical type at a larger complexity is the other shape
-    /// the same question has. Stored as a `String` rather than a `Complexity`
-    /// for the same reason `task_type` is — this module encodes what it is
-    /// given and does not own the enum.
-    pub complexity: Option<String>,
+    /// A map rather than a field per label since signals.md: the moment an
+    /// operator can write a third `llm` signal into YAML, a pin with two named
+    /// slots cannot carry the answer.
+    pub signals: Labels,
     /// How large this conversation was when the provider last answered it, in
     /// tokens — input, cache reads and cache writes together.
     ///
@@ -113,6 +111,13 @@ pub struct Pin {
     /// summarised away. The one-way part of the ratchet is [`Pin::model`] —
     /// the size is free to fall.
     pub context_tokens: Option<u64>,
+}
+
+impl Pin {
+    /// One signal's value, if the deciding turn carried it.
+    pub fn label(&self, signal: &str) -> Option<&str> {
+        self.signals.get(signal).map(String::as_str)
+    }
 }
 
 /// Where one lineage's decision is stored.
@@ -191,61 +196,60 @@ pub fn pin_ttl_ms(anchors: &Anchors) -> u64 {
 /// shortest a pin can sensibly hold.
 const MIN_PIN_TTL_MS: u64 = 5 * 60 * 1000;
 
-/// `v3:{expires_at_ms}:{model_len}:{model}:{cx_len}:{cx}:{size}:{task_type}`.
+/// `v4:{expires_at_ms}:{model_len}:{model}:{size}:{n}:{k_len}:{k}:{v_len}:{v}...`
 ///
-/// Every variable-length field but the last is length-prefixed, the same
-/// discipline [`crate::cache::CacheScope`] and [`Lineage::key_part`] use, and
-/// here it is not a precaution — **`task_type` contains a colon**. The
-/// classifier's enum is `coding:plan`, `writing:doc` and so on, so an encoding
-/// that split on the last colon read `bedrock-claude-opus-5:coding` as the model
-/// and `plan` as the task type. That is a pin naming a model nobody serves,
-/// which resolves to nothing and silently becomes a miss on every continuation
-/// of the turn. With the length in front, no field constrains another and a
-/// future gateway model id or complexity spelling containing a colon costs
-/// nothing.
+/// Every variable-length field is length-prefixed, the same discipline
+/// [`crate::cache::CacheScope`] and [`Lineage::key_part`] use, and here it is not
+/// a precaution — **`task_type` contains a colon**. The seed values are
+/// `coding:plan`, `writing:doc` and so on, and an encoding that split on the
+/// last colon once read `bedrock-claude-opus-5:coding` as the model and `plan`
+/// as the task type: a pin naming a model nobody serves, which silently became
+/// a miss on every continuation of the turn. With the length in front, no field
+/// constrains another.
 ///
-/// `{size}` is the exception, and `{expires_at_ms}` is the precedent for it: a
-/// decimal number cannot contain the separator, so a length in front of it
-/// would guard against nothing. Empty means absent, which is why it is not
-/// simply written as `0` — see [`Pin::context_tokens`].
+/// `{size}` and `{n}` are the exception, and `{expires_at_ms}` is the precedent
+/// for it: a decimal number cannot contain the separator, so a length in front
+/// of it would guard against nothing. An empty size means absent, which is why
+/// it is not simply written as `0` — see [`Pin::context_tokens`]. `{n}` is how
+/// many signal pairs follow, in key order.
 ///
 /// # Why the version tag
 ///
-/// `task_type` is the greedy tail: [`decode`] takes everything after the
-/// complexity's separator without validating it. So a build that predates a new
-/// field does not fail to read a value containing one — it reads the new field
-/// *as part of the task type*, and `184320:coding:implement` is then served on
-/// `/v1/route` and in `x-tuneloop-task-type` for the life of the pin. Adding the
-/// field silently would have made a rolling deploy serve wrong labels for at
-/// least one `MIN_PIN_TTL_MS`.
+/// v3 ended in a greedy tail — `task_type`, taken whole with no validation — so
+/// a build that predates a field does not fail to read a value containing one:
+/// it reads the new field *as part of the task type*, and serves it on
+/// `/v1/route` and in `x-tuneloop-task-type` for the life of the pin. v4 has no
+/// greedy tail at all and consumes the value exactly; anything left over is
+/// unreadable.
 ///
-/// `v3:` is what makes the promise above true instead of aspirational. The v2
-/// build requires its own tag and does not find it; the v1 build before it
-/// splits on the first colon, tries `"v3".parse::<u64>()` for the expiry, and
+/// The tag is what makes an older build miss on a v4 value instead of
+/// misreading it. v3 and v2 require their own tags and do not find them; v1
+/// splits on the first colon, tries `"v4".parse::<u64>()` for the expiry, and
 /// fails. A new build requires the current tag, so an older value misses here.
 /// Both directions land on `PinMissed` and re-decide, which is exactly what this
 /// module says an unreadable value must do. Any future field takes a new tag for
 /// the same reason.
 pub(crate) fn encode(pin: &Pin, expires_at_ms: u64) -> String {
-    let complexity = pin.complexity.as_deref().unwrap_or("");
     let size = pin
         .context_tokens
         .map(|n| n.to_string())
         .unwrap_or_default();
-    format!(
-        "{VERSION}:{expires_at_ms}:{}:{}:{}:{}:{size}:{}",
+    let mut value = format!(
+        "{VERSION}:{expires_at_ms}:{}:{}:{size}:{}",
         pin.model.len(),
         pin.model,
-        complexity.len(),
-        complexity,
-        pin.task_type.as_deref().unwrap_or("")
-    )
+        pin.signals.len()
+    );
+    for (name, label) in &pin.signals {
+        value.push_str(&format!(":{}:{name}:{}:{label}", name.len(), label.len()));
+    }
+    value
 }
 
 /// The encoding's version tag. Deliberately not parseable as a `u64`, so that a
 /// build reading this value with the v1 decoder gets a miss rather than a
 /// misreading — see [`encode`].
-const VERSION: &str = "v3";
+const VERSION: &str = "v4";
 
 /// The inverse, returning `None` for anything this cannot read.
 ///
@@ -261,17 +265,27 @@ pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
         return None;
     }
 
-    // A length-prefixed field: `{len}:{field}`, returning it and what is left.
-    // The length disagreeing with the contents makes the value unreadable
-    // rather than nearly right, which is the whole point of writing it down.
+    // A length-prefixed field: `{len}:{field}`, returning it and what is left
+    // (which starts at the next separator, or is empty at the end). The length
+    // disagreeing with the contents makes the value unreadable rather than
+    // nearly right, which is the whole point of writing it down.
     fn take(rest: &str) -> Option<(&str, &str)> {
         let (len, rest) = rest.split_once(':')?;
         let len: usize = len.parse().ok()?;
         if !rest.is_char_boundary(len) {
             return None;
         }
-        let (field, rest) = rest.split_at(len);
-        Some((field, rest.strip_prefix(':')?))
+        Some(rest.split_at(len))
+    }
+    fn sep(rest: &str) -> Option<&str> {
+        rest.strip_prefix(':')
+    }
+    // A decimal field ending at the next separator or at the end.
+    fn number(rest: &str) -> (&str, &str) {
+        match rest.split_once(':') {
+            Some((digits, rest)) => (digits, rest),
+            None => (rest, ""),
+        }
     }
 
     let (model, rest) = take(rest)?;
@@ -280,23 +294,47 @@ pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
     if model.is_empty() {
         return None;
     }
-    // Complexity may legitimately be absent -- a pin written before the
-    // classifier answered, or by a turn it declined to label.
-    let (complexity, rest) = take(rest)?;
-    // The size, likewise absent until an answer has come back. A number we
-    // cannot read is the whole value unreadable rather than an absent size:
-    // keeping the model and dropping the size would route a continuation on a
-    // window check it silently skipped.
-    let (size, task_type) = rest.split_once(':')?;
+    // The size, absent until an answer has come back. A number we cannot read
+    // is the whole value unreadable rather than an absent size: keeping the
+    // model and dropping the size would route a continuation on a window check
+    // it silently skipped.
+    let (size, rest) = number(sep(rest)?);
     let context_tokens = match size {
         "" => None,
         digits => Some(digits.parse::<u64>().ok()?),
     };
+    let (count, mut rest) = number(rest);
+    let count: usize = count.parse().ok()?;
+    // The pairs follow the count's separator; with none, nothing may.
+    if count == 0 && value.ends_with(':') {
+        return None;
+    }
+    let mut signals = Labels::new();
+    for index in 0..count {
+        if index > 0 {
+            rest = sep(rest)?;
+        }
+        let (name, after) = take(rest)?;
+        let (label, after) = take(sep(after)?)?;
+        if name.is_empty()
+            || signals
+                .insert(name.to_string(), label.to_string())
+                .is_some()
+        {
+            return None;
+        }
+        rest = after;
+    }
+    // Consumed exactly. A leftover tail is a value this build does not
+    // understand, and v3's greedy tail is the history of what reading one
+    // anyway costs.
+    if !rest.is_empty() {
+        return None;
+    }
 
     Some(Pin {
         model: model.to_string(),
-        task_type: (!task_type.is_empty()).then(|| task_type.to_string()),
-        complexity: (!complexity.is_empty()).then(|| complexity.to_string()),
+        signals,
         context_tokens,
     })
 }
@@ -416,9 +454,18 @@ mod tests {
     fn pin(model: &str) -> Pin {
         Pin {
             model: model.to_string(),
-            task_type: None,
-            complexity: None,
-            context_tokens: None,
+            ..Default::default()
+        }
+    }
+
+    fn labelled(model: &str, pairs: &[(&str, &str)], size: Option<u64>) -> Pin {
+        Pin {
+            model: model.to_string(),
+            signals: pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            context_tokens: size,
         }
     }
 
@@ -525,15 +572,19 @@ mod tests {
     // --- the value ---------------------------------------------------------
 
     #[test]
-    fn a_value_round_trips_including_both_labels() {
-        let pin = Pin {
-            model: "bedrock-claude-opus-5".to_string(),
-            task_type: Some("coding:plan".to_string()),
-            complexity: Some("substantial".to_string()),
-            context_tokens: Some(184_320),
-        };
+    fn a_value_round_trips_including_every_label() {
+        let pin = labelled(
+            "bedrock-claude-opus-5",
+            &[
+                ("task_type", "coding:plan"),
+                ("complexity", "substantial"),
+                ("repo", "acme/api"),
+            ],
+            Some(184_320),
+        );
         let encoded = encode(&pin, 1_757_000_300_000);
-        assert_eq!(decode(&encoded, 1_757_000_000_000), Some(pin));
+        assert_eq!(decode(&encoded, 1_757_000_000_000), Some(pin.clone()));
+        assert_eq!(pin.label("task_type"), Some("coding:plan"));
     }
 
     #[test]
@@ -542,53 +593,48 @@ mod tests {
         assert_eq!(
             decode(&encoded, 0),
             Some(pin("bedrock-claude-opus-5")),
-            "empty means None, not a label spelled \"\""
+            "no signals means an empty map, not a label spelled \"\""
         );
     }
 
-    /// One field present and the other not. The classifier answers both or
-    /// neither, so this should not arise -- but the encoding must not decide
-    /// that for itself, because a value it mangles is a wrong decision rather
-    /// than a miss.
+    /// Any subset of signals round-trips. The classifier answers all of its
+    /// signals or none, but header signals are per request, and the encoding
+    /// must not decide what is plausible -- a value it mangles is a wrong
+    /// decision rather than a miss.
     #[test]
-    fn one_label_without_the_other_still_round_trips() {
-        for pin in [
-            Pin {
-                model: "m".to_string(),
-                task_type: Some("coding:plan".to_string()),
-                complexity: None,
-                context_tokens: None,
-            },
-            Pin {
-                model: "m".to_string(),
-                task_type: None,
-                complexity: Some("trivial".to_string()),
-                context_tokens: None,
-            },
+    fn any_subset_of_labels_round_trips() {
+        for pairs in [
+            &[("task_type", "coding:plan")][..],
+            &[("complexity", "trivial")][..],
+            &[("repo", "")][..],
+            &[("a", "x:y:z"), ("b", "1"), ("c", "é")][..],
         ] {
+            let pin = labelled("m", pairs, None);
             assert_eq!(decode(&encode(&pin, 100), 0), Some(pin.clone()), "{pin:?}");
         }
     }
 
     /// **The rolling-deploy property**, and the reason the value carries a
-    /// version tag at all.
+    /// version tag at all (signals.md §9's S2 exit criterion).
     ///
-    /// `task_type` is the greedy tail, taken whole with no validation, so a
-    /// build that predates a field does not *fail* to read a value containing
-    /// one -- the v1 decoder reads `"11:substantial:coding:plan"` as the task
-    /// type, and the v2 decoder reads `"184320:coding:plan"`, and either is
-    /// served on `/v1/route` and in `x-tuneloop-task-type` for the life of the
-    /// pin. The version tag is what turns that into a miss: v1 splits on the
-    /// first colon and tries `"v3".parse::<u64>()` for the expiry, and v2
-    /// requires its own tag and does not find it.
+    /// v3 ended in a greedy tail taken whole with no validation, so a build
+    /// that predates a field does not *fail* to read a value containing one --
+    /// it reads it as the task type, and serves that on `/v1/route` and in
+    /// `x-tuneloop-task-type` for the life of the pin. The version tag turns
+    /// that into a miss: v1 splits on the first colon and tries
+    /// `"v4".parse::<u64>()` for the expiry, and v2 and v3 require their own
+    /// tags and do not find them.
     ///
-    /// Both previous decoders are reproduced here rather than referenced,
+    /// The previous decoders are reproduced here rather than referenced,
     /// because the thing under test is a build that no longer exists in this
-    /// tree. v1 is kept alongside v2: a cluster two deploys behind is unlikely
-    /// but the property is the same one, and it costs a function to say so.
+    /// tree. v3 is the one a rolling deploy actually meets; the older two cost
+    /// a function each and are the same property.
     #[test]
     fn an_older_decoder_reads_a_miss_rather_than_a_mangled_field() {
-        fn decode_v1(value: &str, now_ms: u64) -> Option<Pin> {
+        /// `(model, task_type)`, which is all these decoders surfaced.
+        type Read = Option<(String, Option<String>)>;
+
+        fn decode_v1(value: &str, now_ms: u64) -> Read {
             let (expires, rest) = value.split_once(':')?;
             if now_ms >= expires.parse::<u64>().ok()? {
                 return None;
@@ -600,25 +646,23 @@ mod tests {
             }
             let (model, rest) = rest.split_at(len);
             let task_type = rest.strip_prefix(':')?;
-            Some(Pin {
-                model: model.to_string(),
-                task_type: (!task_type.is_empty()).then(|| task_type.to_string()),
-                complexity: None,
-                context_tokens: None,
-            })
+            Some((
+                model.to_string(),
+                (!task_type.is_empty()).then(|| task_type.to_string()),
+            ))
         }
 
-        fn decode_v2(value: &str, now_ms: u64) -> Option<Pin> {
-            fn take(rest: &str) -> Option<(&str, &str)> {
-                let (len, rest) = rest.split_once(':')?;
-                let len: usize = len.parse().ok()?;
-                if !rest.is_char_boundary(len) {
-                    return None;
-                }
-                let (field, rest) = rest.split_at(len);
-                Some((field, rest.strip_prefix(':')?))
+        fn take(rest: &str) -> Option<(&str, &str)> {
+            let (len, rest) = rest.split_once(':')?;
+            let len: usize = len.parse().ok()?;
+            if !rest.is_char_boundary(len) {
+                return None;
             }
+            let (field, rest) = rest.split_at(len);
+            Some((field, rest.strip_prefix(':')?))
+        }
 
+        fn decode_v2(value: &str, now_ms: u64) -> Read {
             let rest = value.strip_prefix("v2")?.strip_prefix(':')?;
             let (expires, rest) = rest.split_once(':')?;
             if now_ms >= expires.parse::<u64>().ok()? {
@@ -628,32 +672,51 @@ mod tests {
             if model.is_empty() {
                 return None;
             }
-            let (complexity, task_type) = take(rest)?;
-            Some(Pin {
-                model: model.to_string(),
-                task_type: (!task_type.is_empty()).then(|| task_type.to_string()),
-                complexity: (!complexity.is_empty()).then(|| complexity.to_string()),
-                context_tokens: None,
-            })
+            let (_complexity, task_type) = take(rest)?;
+            Some((
+                model.to_string(),
+                (!task_type.is_empty()).then(|| task_type.to_string()),
+            ))
         }
 
-        let pin = Pin {
-            model: "bedrock-claude-opus-5".to_string(),
-            task_type: Some("coding:plan".to_string()),
-            complexity: Some("substantial".to_string()),
-            context_tokens: Some(184_320),
-        };
+        fn decode_v3(value: &str, now_ms: u64) -> Read {
+            let rest = value.strip_prefix("v3")?.strip_prefix(':')?;
+            let (expires, rest) = rest.split_once(':')?;
+            if now_ms >= expires.parse::<u64>().ok()? {
+                return None;
+            }
+            let (model, rest) = take(rest)?;
+            if model.is_empty() {
+                return None;
+            }
+            let (_complexity, rest) = take(rest)?;
+            let (size, task_type) = rest.split_once(':')?;
+            if !size.is_empty() {
+                size.parse::<u64>().ok()?;
+            }
+            Some((
+                model.to_string(),
+                (!task_type.is_empty()).then(|| task_type.to_string()),
+            ))
+        }
+
+        let pin = labelled(
+            "bedrock-claude-opus-5",
+            &[("task_type", "coding:plan"), ("complexity", "substantial")],
+            Some(184_320),
+        );
         let encoded = encode(&pin, 100);
         assert_eq!(
-            decode_v2(&encoded, 0),
+            decode_v3(&encoded, 0),
             None,
-            "a pod on the previous build must miss, not read the size as a task type"
+            "a pod on the previous build must miss, not read the pairs as a task type"
         );
-        assert_eq!(decode_v1(&encoded, 0), None, "and one two deploys behind");
+        assert_eq!(decode_v2(&encoded, 0), None, "and one two deploys behind");
+        assert_eq!(decode_v1(&encoded, 0), None, "and one three behind");
     }
 
     /// And the other direction of the same deploy: this build must not read a
-    /// value an earlier one wrote, where the tail means something else.
+    /// value an earlier one wrote, where the fields mean something else.
     #[test]
     fn a_value_from_an_earlier_build_is_a_miss_on_this_one() {
         for earlier in [
@@ -661,6 +724,8 @@ mod tests {
             "100:20:bedrock-claude-opus-5:coding:plan",
             // v2: tagged, and the size is simply not there.
             "v2:100:20:bedrock-claude-opus-5:11:substantial:coding:plan",
+            // v3: two named labels and a greedy tail.
+            "v3:100:20:bedrock-claude-opus-5:11:substantial:184320:coding:plan",
         ] {
             assert_eq!(
                 decode(earlier, 0),
@@ -678,10 +743,7 @@ mod tests {
     #[test]
     fn a_recorded_size_round_trips() {
         for tokens in [0, 1, 184_320, u64::MAX] {
-            let pin = Pin {
-                context_tokens: Some(tokens),
-                ..pin("bedrock-claude-opus-5")
-            };
+            let pin = labelled("bedrock-claude-opus-5", &[("t", "x")], Some(tokens));
             assert_eq!(decode(&encode(&pin, 100), 0), Some(pin.clone()), "{tokens}");
         }
     }
@@ -696,36 +758,18 @@ mod tests {
         assert_eq!(decode(&encoded, 0).and_then(|p| p.context_tokens), None);
     }
 
-    /// The size sits between the complexity and the greedy tail, so a colon in
-    /// the task type must not be read as the end of a number.
-    #[test]
-    fn a_colon_in_the_task_type_does_not_eat_the_size() {
-        let pin = Pin {
-            model: "bedrock-claude-opus-5".to_string(),
-            task_type: Some("coding:plan".to_string()),
-            complexity: Some("substantial".to_string()),
-            context_tokens: Some(184_320),
-        };
-        let decoded = decode(&encode(&pin, 100), 0).expect("a readable pin");
-        assert_eq!(decoded.context_tokens, Some(184_320));
-        assert_eq!(decoded.task_type.as_deref(), Some("coding:plan"));
-    }
-
     /// A size we cannot read is the whole value unreadable, for the reason
     /// every other field is: a pin that kept the model and dropped the size
     /// would route a continuation on a window check it silently skipped.
     #[test]
     fn a_size_we_cannot_read_makes_the_whole_value_a_miss() {
         for junk in [
-            "v3:100:5:model:0:notanumber:other",
-            "v3:100:5:model:0:-1:other",
-            "v3:100:5:model:0:1e5:other",
-            "v3:100:5:model:0: 100:other",
+            "v4:100:5:model:notanumber:0",
+            "v4:100:5:model:-1:0",
+            "v4:100:5:model:1e5:0",
+            "v4:100:5:model: 100:0",
             // Larger than a u64, which is not a number this can hold.
-            "v3:100:5:model:0:18446744073709551616:other",
-            // The size field missing entirely: without it the tail is one
-            // field short and the task type would absorb nothing at all.
-            "v3:100:5:model:0:other",
+            "v4:100:5:model:18446744073709551616:0",
         ] {
             assert_eq!(decode(junk, 0), None, "{junk:?} became a routing decision");
         }
@@ -740,26 +784,33 @@ mod tests {
             "",
             "abc",
             "100",
-            "100:",
-            "v3",
-            "v3:",
-            "v3:abc",
-            "v3:100",
-            "v3:100:",
-            "v3:100:0::",
-            "v3:100::model:",
-            "v3:notanumber:5:model:",
+            "v4",
+            "v4:",
+            "v4:abc",
+            "v4:100",
+            "v4:100:",
+            "v4:100:0:::0",
+            "v4:notanumber:5:model::0",
+            // The count missing entirely.
+            "v4:100:5:model:",
+            "v4:100:5:model:1",
             // A length that disagrees with the contents: nearly right is still
             // unreadable, or the model silently becomes a prefix of itself.
-            "v3:100:99:model:0::other",
-            "v3:100:2:model:0::other",
-            // The complexity length is the same discipline, and the same
-            // failure if it is not checked.
-            "v3:100:5:model:99:routine:0:other",
-            "v3:100:5:model:2:routine:0:other",
-            // A value with the complexity field missing entirely: the tail
-            // would otherwise be read as the task type and the pin served.
-            "v3:100:5:model:other",
+            "v4:100:99:model::0",
+            "v4:100:2:model::0",
+            // Fewer pairs than the count claims, and more.
+            "v4:100:5:model::2:1:a:1:x",
+            "v4:100:5:model::1:1:a:1:x:1:b:1:y",
+            "v4:100:5:model::0:1:a:1:x",
+            // A trailing separator is a field this build does not know.
+            "v4:100:5:model::0:",
+            "v4:100:5:model::1:1:a:1:x:",
+            // The pair lengths are the same discipline.
+            "v4:100:5:model::1:9:a:1:x",
+            "v4:100:5:model::1:1:a:9:x",
+            // A signal named twice, or not named at all.
+            "v4:100:5:model::2:1:a:1:x:1:a:1:y",
+            "v4:100:5:model::1:0::1:x",
         ] {
             assert_eq!(decode(junk, 0), None, "{junk:?} became a routing decision");
         }
@@ -770,39 +821,34 @@ mod tests {
     /// `bedrock-claude-opus-5:coding` — a model nobody serves, and so a silent
     /// miss on every continuation of the turn.
     #[test]
-    fn a_colon_in_the_task_type_does_not_eat_the_model() {
-        let pin = Pin {
-            model: "bedrock-claude-opus-5".to_string(),
-            task_type: Some("coding:plan".to_string()),
-            complexity: Some("open-ended".to_string()),
-            context_tokens: None,
-        };
+    fn a_colon_in_a_label_does_not_eat_the_model_or_the_size() {
+        let pin = labelled(
+            "bedrock-claude-opus-5",
+            &[("task_type", "coding:plan"), ("complexity", "open-ended")],
+            Some(184_320),
+        );
         let decoded = decode(&encode(&pin, 100), 0).expect("a readable pin");
         assert_eq!(decoded.model, "bedrock-claude-opus-5");
-        assert_eq!(decoded.complexity.as_deref(), Some("open-ended"));
-        assert_eq!(decoded.task_type.as_deref(), Some("coding:plan"));
+        assert_eq!(decoded.context_tokens, Some(184_320));
+        assert_eq!(decoded.label("task_type"), Some("coding:plan"));
     }
 
     /// And the symmetric case, so the prefix is not just papering over one of
-    /// the two fields.
+    /// the fields.
     #[test]
     fn a_model_id_containing_a_colon_survives() {
-        let pin = Pin {
-            model: "vendor:model-5".to_string(),
-            task_type: Some("other".to_string()),
-            complexity: Some("a:b".to_string()),
-            context_tokens: Some(1),
-        };
+        let pin = labelled("vendor:model-5", &[("t", "other"), ("c", "a:b")], Some(1));
         assert_eq!(decode(&encode(&pin, 100), 0), Some(pin));
     }
 
-    /// A multi-byte model id must not be split mid-character. `split_at` on a
+    /// A multi-byte field must not be split mid-character. `split_at` on a
     /// non-boundary panics, and a routing table must not be crashable by a
     /// value in it.
     #[test]
     fn a_length_landing_mid_character_is_unreadable_rather_than_a_panic() {
-        assert_eq!(decode("v3:100:1:é:0::other", 0), None);
-        assert_eq!(decode("v3:100:2:xy:1:é:0:other", 0), None);
+        assert_eq!(decode("v4:100:1:é::0", 0), None);
+        assert_eq!(decode("v4:100:2:xy::1:1:é:1:x", 0), None);
+        assert_eq!(decode("v4:100:2:xy::1:1:a:1:é", 0), None);
     }
 
     // --- the derived TTL ---------------------------------------------------

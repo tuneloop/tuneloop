@@ -83,9 +83,12 @@ export interface ValidationReport {
 
 /** The closed sets the editing UI may offer, served by the validator itself. */
 export interface Vocabulary {
-  task_type: string[]
-  complexity: string[]
   harness_prompt: string[]
+  /** Where a signal's value comes from. An organization's signals themselves
+   * are its own rows, not a set the gateway serves -- `docs/signals.md` §11. */
+  method: string[]
+  /** What a blank classifier prompt field means, for display and revert. */
+  classifier_defaults: { system_prompt: string; user_template: string }
   wire: string[]
   transport: string[]
   billing: string[]

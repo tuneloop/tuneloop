@@ -85,12 +85,46 @@ export interface TierRow {
   options: TierOptionRow[]
 }
 
+/** `llm`: one field of the classifier's tool call. `header`: read from
+ * `x-tuneloop-<name>` on the request. `docs/signals.md` §2. */
+export type SignalMethod = 'llm' | 'header'
+
+export interface SignalValueRow {
+  value: string
+  description: string
+  position: number
+}
+
+/**
+ * A dimension rules match on, as this organization defines it.
+ *
+ * `task_type` and `complexity` are seeded into every organization that routes,
+ * and are ordinary rows from then on: an organization may edit their values,
+ * rename them, or delete them.
+ */
+export interface SignalRow {
+  id: string
+  name: string
+  method: SignalMethod
+  description: string
+  position: number
+  /** The closed set an `llm` signal's value comes from. Empty for `header`. */
+  values: SignalValueRow[]
+}
+
+/** What one rule states about one signal. */
+export interface RuleMatchRow {
+  signalName: string
+  patterns: string[]
+  position: number
+}
+
 export interface RuleRow {
   id: string
   tierId: string
-  matchTaskType: string[]
+  /** Still its own field: derived by the gateway, not defined by anyone. */
   matchHarnessPrompt: string[]
-  matchComplexity: string[]
+  matches: RuleMatchRow[]
   position: number
 }
 
@@ -103,6 +137,9 @@ export interface RoutingRow {
   healthCooldownMs: number
   classifierModel: string | null
   classifierTimeoutMs: number
+  /** Null is the gateway's default template. See migration 008. */
+  classifierSystemPrompt: string | null
+  classifierUserTemplate: string | null
 }
 
 /** Everything one organization's snapshot is compiled from. */
@@ -114,4 +151,6 @@ export interface ConfigRows {
   routing: RoutingRow | null
   tiers: TierRow[]
   rules: RuleRow[]
+  /** Empty when this organization has not enabled routing. */
+  signals: SignalRow[]
 }

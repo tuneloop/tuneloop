@@ -22,6 +22,7 @@ pub mod record;
 pub mod registry;
 pub mod routing;
 pub mod sealed;
+pub mod signal;
 pub mod sigv4;
 pub mod spool;
 pub mod store;

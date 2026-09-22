@@ -30,6 +30,8 @@
  * inside the same transaction and rolls back on a refusal, so a document the
  * validator rejects leaves no trace at all.
  */
+import { replaceSignals, templateSignals, writeRuleMatches, type SignalInputRow } from './config-signals'
+import { readTemplate } from './config-routing'
 import type { DB } from './db'
 import { newConfigId } from './ids'
 
@@ -60,13 +62,16 @@ export interface ImportedRoutingRows {
   healthCooldownMs: number
   classifierModel: string | null
   classifierTimeoutMs: number
+  classifierSystemPrompt: string | null
+  classifierUserTemplate: string | null
   tiers: Array<{ tierId: string; options: Array<{ model: string }> }>
   rules: Array<{
     tierId: string
-    matchTaskType: string[]
     matchHarnessPrompt: string[]
-    matchComplexity: string[]
+    matches: Array<{ signalName: string; patterns: string[] }>
   }>
+  /** Null is the seed, which this writes from the platform template. */
+  signals: SignalInputRow[] | null
 }
 
 /** What an import did, for the sentence the screen shows afterwards. */
@@ -264,8 +269,9 @@ export async function replaceRouting(
   await db.run(
     `INSERT INTO org_routing
        (org_id, model_id, default_tier, horizon_calls, output_tokens_per_call,
-        switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms,
+        classifier_system_prompt, classifier_user_template)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
      ON CONFLICT (org_id) DO UPDATE SET
        model_id = EXCLUDED.model_id,
        default_tier = EXCLUDED.default_tier,
@@ -274,7 +280,9 @@ export async function replaceRouting(
        switch_threshold_usd = EXCLUDED.switch_threshold_usd,
        health_cooldown_ms = EXCLUDED.health_cooldown_ms,
        classifier_model = EXCLUDED.classifier_model,
-       classifier_timeout_ms = EXCLUDED.classifier_timeout_ms`,
+       classifier_timeout_ms = EXCLUDED.classifier_timeout_ms,
+       classifier_system_prompt = EXCLUDED.classifier_system_prompt,
+       classifier_user_template = EXCLUDED.classifier_user_template`,
     [
       orgId,
       routing.modelId,
@@ -285,6 +293,8 @@ export async function replaceRouting(
       routing.healthCooldownMs,
       routing.classifierModel,
       routing.classifierTimeoutMs,
+      routing.classifierSystemPrompt,
+      routing.classifierUserTemplate,
     ],
   )
 
@@ -293,6 +303,12 @@ export async function replaceRouting(
   // Options need no delete of their own -- they cascade from their tier.
   await db.run(`DELETE FROM org_routing_rules WHERE org_id = $1`, [orgId])
   await db.run(`DELETE FROM org_tiers WHERE org_id = $1`, [orgId])
+  // Signals after the rules that read them (`on delete restrict`), and before
+  // the rules that will. A document with no `signals:` means the seed, which
+  // the template carries -- so an import never leaves an organization with a
+  // stale list from before.
+  const template = await readTemplate(db)
+  await replaceSignals(db, orgId, routing.signals ?? templateSignals(template?.document ?? {}))
 
   for (const [position, tier] of routing.tiers.entries()) {
     const tierRowId = newConfigId('tier')
@@ -309,20 +325,13 @@ export async function replaceRouting(
   }
 
   for (const [position, rule] of routing.rules.entries()) {
+    const ruleRowId = newConfigId('rule')
     await db.run(
-      `INSERT INTO org_routing_rules
-         (id, org_id, tier_id, match_task_type, match_harness_prompt, match_complexity, position)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [
-        newConfigId('rule'),
-        orgId,
-        rule.tierId,
-        rule.matchTaskType,
-        rule.matchHarnessPrompt,
-        rule.matchComplexity,
-        position,
-      ],
+      `INSERT INTO org_routing_rules (id, org_id, tier_id, match_harness_prompt, position)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [ruleRowId, orgId, rule.tierId, rule.matchHarnessPrompt, position],
     )
+    await writeRuleMatches(db, orgId, ruleRowId, rule.matches)
   }
 
   return { tiers: routing.tiers.length, rules: routing.rules.length }

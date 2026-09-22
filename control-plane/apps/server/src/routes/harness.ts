@@ -45,19 +45,11 @@ export interface FakeValidator extends Validator {
 }
 
 const VOCABULARY: Vocabulary = {
-  task_type: [
-    'coding:plan',
-    'coding:implement',
-    'coding:debug',
-    'coding:review',
-    'coding:explore',
-    'coding:testing',
-    'writing:doc',
-    'writing:email',
-    'writing:summary',
-    'other',
-  ],
-  complexity: ['trivial', 'routine', 'substantial', 'open-ended'],
+  method: ['llm', 'header'],
+  classifier_defaults: {
+    system_prompt: 'You classify user turns.\n\n{{signals}}',
+    user_template: '{{conversation}}\n\nClassify the LAST turn only.',
+  },
   harness_prompt: [
     'security_monitor',
     'next_prompt_suggestion',

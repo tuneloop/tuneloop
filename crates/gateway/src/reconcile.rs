@@ -321,11 +321,16 @@ fn build(
                     format!("resolving the classifier model `{}`: {e}", configured.model)
                 })?;
             let deadline = std::time::Duration::from_millis(configured.timeout_ms);
+            let question = config
+                .question()
+                .map_err(|e| e.to_string())?
+                .expect("a classifier section asks a question");
             let classifier = crate::classifier::Classifier::new(
                 client.clone(),
                 &configured.model,
                 &resolved,
                 deadline,
+                question,
             )
             .map_err(|e| format!("building the classifier: {e}"))?;
             // Resolved here rather than on the first request that needs a

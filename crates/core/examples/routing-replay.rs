@@ -221,8 +221,7 @@ fn main() {
                     // Named traffic: what actually served is the ground truth
                     // this whole exercise is scored against.
                     model: row.upstream_model.clone(),
-                    task_type: None,
-                    complexity: None,
+                    signals: Default::default(),
                     // Left unrecorded rather than approximated. A row carries
                     // `cache_read` and `cache_creation` but not `input_tokens`,
                     // so the sum the gateway writes cannot be reconstructed

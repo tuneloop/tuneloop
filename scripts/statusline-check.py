@@ -113,7 +113,7 @@ class MockBedrockClassifier(BaseHTTPRequestHandler):
                  # `task_type` alone is a `parse` failure and every routed
                  # assertion below falls through to the default tier.
                  "input": {"task_type": label,
-                           "predicted_complexity": COMPLEXITY}},
+                           "complexity": COMPLEXITY}},
             ],
             "usage": {"input_tokens": 1200, "output_tokens": 9},
         }).encode()

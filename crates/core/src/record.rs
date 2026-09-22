@@ -794,27 +794,35 @@ pub struct CaptureRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_prefix_tokens: Option<u64>,
 
-    /// What the classifier called this turn, when the **request path** ran one.
+    /// What this turn was labelled, when the **request path** labelled it: a
+    /// value per signal, keyed by the name the organization gave it.
     ///
     /// Shares its column with the offline worker's answer, which is deliberate:
     /// the distribution is one query over both producers, and `classifier_model`
     /// beside it says which one wrote the row. What must not be shared is the
     /// *work* — see [`CaptureRecord::classifier_status`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_type: Option<String>,
-    /// How big the classifier judged this turn to be, from the same call.
     ///
-    /// Named for the offline processor's own field rather than shortened to
-    /// `complexity`, so that a label written here and one written by
-    /// `classify-turns` are comparable without a mapping. Note it has nothing to
-    /// do with `predicted_model` above, which is a routing term; the collision
-    /// is the price of that fidelity.
-    ///
-    /// Null for every row written before this shipped, and there is no backfill:
-    /// the queue claims on `classifier_status is null`, so a turn already
-    /// labelled is never revisited.
+    /// One map rather than a column per label (signals.md §9): an index cannot
+    /// be created for a key whose name is not known at migration time, so a
+    /// typed column for the seeded pair would be a permanent asymmetry between
+    /// the platform's own guesses and every signal an organization defines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub predicted_complexity: Option<String>,
+    pub signals: Option<crate::signal::Labels>,
+    /// Which question produced `signals` — see
+    /// [`crate::classify::Question::fingerprint`]. Without it a later
+    /// `group by` silently mixes labels produced by different prompts, and
+    /// since the worker never revisits a labelled row, the mixing is
+    /// permanent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_fingerprint: Option<String>,
+    /// Read from a frame spooled by a build before signals, never written.
+    /// [`CaptureRecord::labels`] folds it into `signals`, so a spool drained
+    /// across the upgrade keeps the labels its frames carry.
+    #[serde(default, skip_serializing, rename = "task_type")]
+    pub legacy_task_type: Option<String>,
+    /// The same, for the field that became the `complexity` signal.
+    #[serde(default, skip_serializing, rename = "predicted_complexity")]
+    pub legacy_predicted_complexity: Option<String>,
     /// How the classification went, and **the reason the queue worker does not
     /// redo it.**
     ///
@@ -847,6 +855,26 @@ pub struct CaptureRecord {
     /// to be netted off any savings figure before that figure is quoted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_cost_usd: Option<f64>,
+}
+
+impl CaptureRecord {
+    /// The labels to store: `signals`, or — on a frame spooled before signals
+    /// existed — the two fields it carried then, under their signal names.
+    /// `predicted_complexity` becomes `complexity` here for the reason it does
+    /// in the migration's backfill.
+    pub fn labels(&self) -> Option<crate::signal::Labels> {
+        if let Some(signals) = &self.signals {
+            return Some(signals.clone());
+        }
+        let legacy: crate::signal::Labels = [
+            ("task_type", &self.legacy_task_type),
+            ("complexity", &self.legacy_predicted_complexity),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_string(), value.clone()?)))
+        .collect();
+        (!legacy.is_empty()).then_some(legacy)
+    }
 }
 
 fn default_credential_mode() -> String {

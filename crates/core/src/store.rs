@@ -103,7 +103,35 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "022_requests_org_usage",
         include_str!("../../../migrations/022_requests_org_usage.sql"),
     ),
+    (
+        "023_signals",
+        include_str!("../../../migrations/023_signals.sql"),
+    ),
 ];
+
+/// The queue worker's write-back of one classification, conditional on the
+/// row still being its claim.
+///
+/// `$1` id, `$2` signals (jsonb, null on a failure), `$3` fingerprint, `$4`
+/// status, `$5` error, `$6` model, `$7`/`$8` tokens, `$9` cost, `$10` ms.
+///
+/// **`signals` is merged, not replaced.** A turn the request path skipped
+/// (signals.md §8) already carries its header signals, and they are the one
+/// part of the row the worker cannot reproduce -- it reads the body from the
+/// blob store, not the request's headers. Here rather than beside the worker
+/// so the merge is tested against a real Postgres.
+pub const RECORD_CLASSIFICATION: &str = "update requests set
+     signals = case when $2::jsonb is null then signals
+                    else coalesce(signals, '{}'::jsonb) || $2::jsonb end,
+     classifier_fingerprint = $3,
+     classifier_status = $4,
+     classifier_error = $5,
+     classifier_model = $6,
+     classifier_input_tokens = $7,
+     classifier_output_tokens = $8,
+     classifier_cost_usd = $9,
+     classifier_ms = $10
+ where id = $1 and classifier_status = 'running'";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -334,6 +362,10 @@ impl Store {
             &response_blob,
         ];
 
+        // jsonb, like `record`. Folded through `labels` so a frame spooled
+        // before signals existed still lands its two labels.
+        let signals = record.labels().map(|labels| serde_json::json!(labels));
+
         let mut all: Vec<&(dyn ToSql + Sync)> = params.to_vec();
         all.push(&document);
         all.push(&record.cost.usd);
@@ -357,8 +389,8 @@ impl Store {
         all.push(&record.route_reason);
         all.push(&record.predicted_model);
         all.push(&target_prefix_tokens);
-        all.push(&record.task_type);
-        all.push(&record.predicted_complexity);
+        all.push(&signals);
+        all.push(&record.classifier_fingerprint);
         all.push(&record.classifier_status);
         all.push(&record.classifier_error);
         all.push(&record.classifier_model);
@@ -771,7 +803,7 @@ insert into requests (
     -- worker: its claim predicate is `classifier_status is null`. The worker
     -- then fills these same columns by `update`, so one row is never written
     -- twice and one query covers both producers.
-    task_type, predicted_complexity, classifier_status, classifier_error, classifier_model,
+    signals, classifier_fingerprint, classifier_status, classifier_error, classifier_model,
     classifier_input_tokens, classifier_output_tokens, classifier_cost_usd,
     failover_ms, failover_status,
     -- Appended, not placed beside `key_prefix` where it belongs logically.
@@ -1452,6 +1484,172 @@ mod postgres_backed {
             Some("running"),
             "beta's worker is mid-flight on this row; sweeping it would pay for a \
              second classification of it"
+        );
+    }
+
+    /// The distribution the typed columns answered, and the one `signals`
+    /// answers, as comparable rows.
+    async fn distribution(store: &Store, over: &str) -> Vec<(Option<String>, Option<String>, i64)> {
+        let sql = match over {
+            "columns" => {
+                "select task_type, predicted_complexity, count(*) from requests
+                 group by 1, 2 order by 1, 2"
+            }
+            _ => {
+                "select signals->>'task_type', signals->>'complexity', count(*) from requests
+                 group by 1, 2 order by 1, 2"
+            }
+        };
+        store
+            .client
+            .query(sql, &[])
+            .await
+            .expect("the distribution")
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect()
+    }
+
+    /// signals.md §12's S2 criterion, and the only thing that makes 024's drop
+    /// safe to take: the distribution over the backfilled `signals` reads the
+    /// same counts as the distribution over the columns, row for row.
+    ///
+    /// Rows are written the way the previous build wrote them -- typed columns
+    /// set, `signals` absent -- and 023 is run again over them, which is also
+    /// the proof that it is safe to re-run.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_backfill_reads_the_same_distribution_as_the_columns() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        let rows: [(&str, Option<&str>, Option<&str>); 6] = [
+            ("r1", Some("coding:plan"), Some("substantial")),
+            ("r2", Some("coding:plan"), Some("substantial")),
+            ("r3", Some("coding:debug"), Some("trivial")),
+            // A row labelled before R6, which had no complexity.
+            ("r4", Some("other"), None),
+            // Never labelled: must stay null rather than become `{}`.
+            ("r5", None, None),
+            ("r6", Some("writing:doc"), Some("open-ended")),
+        ];
+        for (id, task_type, complexity) in rows {
+            queued(&store, id, "org_alpha", 60).await;
+            store
+                .client
+                .execute(
+                    "update requests set task_type = $2, predicted_complexity = $3,
+                         signals = null where id = $1",
+                    &[&id, &task_type, &complexity],
+                )
+                .await
+                .expect("labelling the old way");
+        }
+        let before = distribution(&store, "columns").await;
+
+        let (_, backfill) = MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == "023_signals")
+            .expect("registered");
+        store
+            .client
+            .batch_execute(backfill)
+            .await
+            .expect("re-running 023");
+
+        assert_eq!(distribution(&store, "signals").await, before);
+        let unlabelled: Option<serde_json::Value> = store
+            .client
+            .query_one("select signals from requests where id = 'r5'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            unlabelled, None,
+            "an unlabelled row is null, not an empty object"
+        );
+        let partial: serde_json::Value = store
+            .client
+            .query_one("select signals from requests where id = 'r4'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(partial, serde_json::json!({ "task_type": "other" }));
+    }
+
+    /// signals.md §12's S4 exit, on the database side: a turn the request path
+    /// skipped carries its header labels and a null status, and the worker's
+    /// later answer lands *beside* them rather than over them. A failure
+    /// leaves them alone too.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_workers_labels_join_a_skipped_turns_header_labels() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        for id in ["skipped", "failed"] {
+            queued(&store, id, "org_alpha", 60).await;
+            store
+                .client
+                .execute(
+                    "update requests set signals = '{\"repo\": \"acme/api\"}'::jsonb,
+                         classifier_status = 'running' where id = $1",
+                    &[&id],
+                )
+                .await
+                .unwrap();
+        }
+        let record =
+            |id: &'static str, signals: Option<serde_json::Value>, status: &'static str| {
+                let store = &store;
+                async move {
+                    store
+                        .client
+                        .execute(
+                            RECORD_CLASSIFICATION,
+                            &[
+                                &id,
+                                &signals,
+                                &"f00d",
+                                &status,
+                                &None::<String>,
+                                &"m",
+                                &Some(1_i64),
+                                &Some(1_i64),
+                                &Some(0.0_f64),
+                                &Some(1_i64),
+                            ],
+                        )
+                        .await
+                        .unwrap()
+                }
+            };
+        record(
+            "skipped",
+            Some(serde_json::json!({ "task_type": "coding:plan", "complexity": "routine" })),
+            "ok",
+        )
+        .await;
+        record("failed", None, "parse").await;
+
+        let signals = |id: &'static str| {
+            let store = &store;
+            async move {
+                store
+                    .client
+                    .query_one("select signals from requests where id = $1", &[&id])
+                    .await
+                    .unwrap()
+                    .get::<_, serde_json::Value>(0)
+            }
+        };
+        assert_eq!(
+            signals("skipped").await,
+            serde_json::json!({
+                "repo": "acme/api", "task_type": "coding:plan", "complexity": "routine"
+            })
+        );
+        assert_eq!(
+            signals("failed").await,
+            serde_json::json!({ "repo": "acme/api" })
         );
     }
 }

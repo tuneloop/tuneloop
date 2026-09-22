@@ -91,13 +91,9 @@ export const aliasingSchema = z.object({
 })
 
 /**
- * A label a rule matches on: an exact name from the vocabulary, or a
- * trailing-`*` prefix of one.
- *
- * The glob is checked for *shape* only -- that it is not a bare `*`, which
- * would make the rule a second catch-all. Whether `writing:*` covers anything
- * the classifier emits is the validator's question, and it answers it with
- * `UnknownTaskType` naming the rule index.
+ * A harness prompt a rule matches on: an exact name from the vocabulary, or a
+ * trailing-`*` prefix of one. The one dimension the gateway still owns the
+ * names of, because turn detection derives it from the request's shape.
  */
 function label(names: string[]) {
   const known = new Set(names)
@@ -112,20 +108,94 @@ function label(names: string[]) {
     )
 }
 
+/**
+ * A signal's name: the key in `match:`, on the row, and -- `_` as `-` -- in
+ * the `x-tuneloop-<name>` header a header signal reads. The gateway checks the
+ * same shape and the reserved names at publish; this attaches the message to
+ * the field.
+ */
+const signalName = z
+  .string()
+  .trim()
+  .regex(/^[a-z][a-z0-9_]*$/, 'lowercase letters, digits and `_`, starting with a letter')
+  .max(64)
+
+/**
+ * A pattern on a signal: an exact value or a trailing-`*` prefix.
+ *
+ * Shape only. Whether it covers a value the signal declares is the validator's
+ * question, answered at publish against the document's own `signals:` -- the
+ * organization, not the gateway, is the authority on what a signal's values
+ * are (`docs/signals.md` §11).
+ */
+const pattern = z
+  .string()
+  .trim()
+  .min(1)
+  .max(200)
+  .refine((v) => v !== '*', 'a bare `*` matches everything; `default_tier` is where that belongs')
+
 export function ruleSchema(vocabulary: Vocabulary) {
   return z
     .object({
       tierId: identifier,
-      matchTaskType: z.array(label(vocabulary.task_type)).default([]),
       matchHarnessPrompt: z.array(label(vocabulary.harness_prompt)).default([]),
-      matchComplexity: z.array(label(vocabulary.complexity)).default([]),
+      matches: z
+        .array(z.object({ signalName, patterns: z.array(pattern).min(1) }))
+        .default([]),
     })
-    .refine(
-      (r) =>
-        r.matchTaskType.length + r.matchHarnessPrompt.length + r.matchComplexity.length > 0,
-      { message: 'a rule that matches on nothing would shadow every rule after it', path: ['matchTaskType'] },
-    )
+    .refine((r) => r.matchHarnessPrompt.length + r.matches.length > 0, {
+      message: 'a rule that matches on nothing would shadow every rule after it',
+      path: ['matches'],
+    })
+    .refine((r) => new Set(r.matches.map((m) => m.signalName)).size === r.matches.length, {
+      message: 'a rule states each signal once',
+      path: ['matches'],
+    })
 }
+
+export const signalSchema = z
+  .object({
+    name: signalName,
+    method: z.enum(['llm', 'header']),
+    description: z.string().max(2_000).default(''),
+    values: z
+      .array(
+        z.object({
+          value: z
+            .string()
+            .trim()
+            .min(1)
+            .max(64)
+            .refine((v) => !v.includes('*'), '`*` is the glob character in a rule'),
+          description: z.string().max(500).default(''),
+        }),
+      )
+      .max(32)
+      .default([]),
+  })
+  .refine((s) => s.method !== 'llm' || s.values.length > 0, {
+    message: 'an llm signal needs its values: they are the classifier schema\'s enum',
+    path: ['values'],
+  })
+  .refine((s) => s.method !== 'header' || s.values.length === 0, {
+    message: "a header signal's values are whatever the client sends; it declares none",
+    path: ['values'],
+  })
+  .refine((s) => new Set(s.values.map((v) => v.value)).size === s.values.length, {
+    message: 'a value is listed twice',
+    path: ['values'],
+  })
+
+/**
+ * The classifier's two prompt templates. Null is the gateway's default; the
+ * placeholder rules (`{{signals}}`, exactly one `{{conversation}}`) are the
+ * validator's, refused at publish with the field named.
+ */
+export const classifierPromptSchema = z.object({
+  systemPrompt: z.string().max(50_000).nullable(),
+  userTemplate: z.string().max(10_000).nullable(),
+})
 
 export const tierSchema = z.object({
   tierId: identifier,
@@ -167,6 +237,8 @@ export const publishSchema = z.object({
 
 export type ProviderInput = z.infer<ReturnType<typeof providerSchema>>
 export type RuleInput = z.infer<ReturnType<typeof ruleSchema>>
+export type SignalInput = z.infer<typeof signalSchema>
+export type ClassifierPromptInput = z.infer<typeof classifierPromptSchema>
 export type TierInput = z.infer<typeof tierSchema>
 export type RoutingInput = z.infer<typeof routingSchema>
 

@@ -257,6 +257,21 @@ pub enum ValidationError {
         message: String,
     },
 
+    /// Something about the `signals:` list itself -- a name, a value, a bound,
+    /// or an `llm` signal with no classifier to answer it. `signal` is the one
+    /// it is about, or null for a bound on the list as a whole.
+    InvalidSignal {
+        signal: Option<String>,
+        message: String,
+    },
+    /// A classifier prompt template with a placeholder missing, doubled or
+    /// unknown. `field` is `classifier.system_prompt` or
+    /// `classifier.user_template`.
+    InvalidTemplate {
+        field: String,
+        message: String,
+    },
+
     NoTiers {
         message: String,
     },
@@ -282,17 +297,18 @@ pub enum ValidationError {
         tier: String,
         message: String,
     },
-    UnknownTaskType {
+    UnknownSignal {
         rule: usize,
+        name: String,
+        message: String,
+    },
+    UnknownSignalValue {
+        rule: usize,
+        signal: String,
         name: String,
         message: String,
     },
     UnknownHarnessPrompt {
-        rule: usize,
-        name: String,
-        message: String,
-    },
-    UnknownComplexity {
         rule: usize,
         name: String,
         message: String,
@@ -308,7 +324,7 @@ pub enum ValidationError {
     AmbiguousRules {
         first: usize,
         second: usize,
-        overlap: usize,
+        overlap: String,
         message: String,
     },
     ModelIdIsAProviderModel {
@@ -485,6 +501,14 @@ fn from_config_error(err: config::ConfigError) -> ValidationError {
             message,
         },
         E::Routing(source) => from_routing_error(*source),
+        E::Template(source) => ValidationError::InvalidTemplate {
+            field: source.field().to_string(),
+            message,
+        },
+        E::Signal(source) => ValidationError::InvalidSignal {
+            signal: source.signal().map(str::to_string),
+            message,
+        },
         E::MissingPrice {
             provider,
             model,
@@ -568,17 +592,23 @@ fn from_routing_error(err: RoutingError) -> ValidationError {
             tier,
             message,
         },
-        E::UnknownTaskType { index, name, .. } => ValidationError::UnknownTaskType {
+        E::UnknownSignal { index, name, .. } => ValidationError::UnknownSignal {
             rule: index,
+            name,
+            message,
+        },
+        E::UnknownSignalValue {
+            index,
+            signal,
+            name,
+            ..
+        } => ValidationError::UnknownSignalValue {
+            rule: index,
+            signal,
             name,
             message,
         },
         E::UnknownHarnessPrompt { index, name, .. } => ValidationError::UnknownHarnessPrompt {
-            rule: index,
-            name,
-            message,
-        },
-        E::UnknownComplexity { index, name, .. } => ValidationError::UnknownComplexity {
             rule: index,
             name,
             message,
@@ -641,20 +671,30 @@ fn from_routing_error(err: RoutingError) -> ValidationError {
 
 /// Every closed set the editing UI has to offer exactly.
 ///
-/// `TaskType`, `Complexity` and `HarnessPrompt` are Rust enums that rule
-/// validation is written against, so a form offering a name this binary does
-/// not know produces a configuration that looks configured and routes nothing —
-/// which is precisely what `UnknownTaskType` exists to refuse. Serving them from
-/// here means the form can only offer what the validator accepts.
+/// **The gateway is the authority on closed *platform* sets, and only those.**
+/// `harness_prompt` is one: turn detection derives it from the request's shape
+/// and a rule naming a kind this binary never reports routes nothing. So is
+/// every provider-shaped set, and `method`. Serving them from here means the
+/// form can only offer what the validator accepts, and a `wire` dropdown built
+/// from a hardcoded list in TypeScript cannot silently miss the next format
+/// this gateway learns to speak.
 ///
-/// The provider-shaped sets are here for the same reason and are cheaper: a
-/// `wire` dropdown built from a hardcoded list in TypeScript is a list that
-/// silently misses the next format this gateway learns to speak.
+/// **The organization is the authority on its own signals** (signals.md §11).
+/// `task_type` and `complexity` used to be served here because they were Rust
+/// enums; they are now rows an organization edits, so the rules editor's chips
+/// come from the draft, and the validator checks a rule against the document's
+/// own `signals:` at publish. Serving the seed here as though it were the
+/// vocabulary would be a closed set that is not closed.
+///
+/// `classifier_defaults` is not a vocabulary in that sense but belongs with it:
+/// it is what a blank prompt field means, shown so a person can see what they
+/// are editing away from and revert to it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Vocabulary {
-    pub task_type: Vec<&'static str>,
-    pub complexity: Vec<&'static str>,
     pub harness_prompt: Vec<&'static str>,
+    /// Where a signal's value comes from: `llm` or `header`.
+    pub method: Vec<&'static str>,
+    pub classifier_defaults: ClassifierDefaults,
     pub wire: Vec<&'static str>,
     pub transport: Vec<&'static str>,
     pub billing: Vec<&'static str>,
@@ -666,6 +706,13 @@ pub struct Vocabulary {
     /// Every provider type, with the models each serves -- the type picker
     /// and its model checkboxes. See `crate::catalog`.
     pub provider_type: Vec<ProviderTypeEntry>,
+}
+
+/// The templates a blank `classifier.system_prompt` / `user_template` mean.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClassifierDefaults {
+    pub system_prompt: &'static str,
+    pub user_template: &'static str,
 }
 
 /// One provider type as the provider form offers it.
@@ -684,14 +731,14 @@ pub struct ProviderTypeEntry {
 
 pub fn vocabulary() -> Vocabulary {
     Vocabulary {
-        task_type: crate::classify::TaskType::ALL
+        method: crate::signal::Method::ALL
             .iter()
-            .map(|t| t.as_str())
+            .map(|m| m.as_str())
             .collect(),
-        complexity: crate::classify::Complexity::ALL
-            .iter()
-            .map(|c| c.as_str())
-            .collect(),
+        classifier_defaults: ClassifierDefaults {
+            system_prompt: crate::classify::DEFAULT_SYSTEM_TEMPLATE,
+            user_template: crate::classify::DEFAULT_USER_TEMPLATE,
+        },
         harness_prompt: crate::turn::HarnessPrompt::ALL
             .iter()
             .map(|p| p.as_str())
@@ -1393,11 +1440,13 @@ mod tests {
         type Extract = fn(&ValidationError) -> Option<(usize, String)>;
         let cases: [(&str, &str, Extract); 3] = [
             ("task_type", "coding:refactor", |e| match e {
-                ValidationError::UnknownTaskType { rule, name, .. } => Some((*rule, name.clone())),
+                ValidationError::UnknownSignalValue { rule, name, .. } => {
+                    Some((*rule, name.clone()))
+                }
                 _ => None,
             }),
             ("complexity", "gnarly", |e| match e {
-                ValidationError::UnknownComplexity { rule, name, .. } => {
+                ValidationError::UnknownSignalValue { rule, name, .. } => {
                     Some((*rule, name.clone()))
                 }
                 _ => None,
@@ -1471,7 +1520,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!((first, second), (0, 1));
-                assert!(overlap > 0);
+                assert_eq!(overlap, "task_type, complexity");
             }
             other => panic!("expected AmbiguousRules, got {other:?}"),
         }
@@ -1661,9 +1710,21 @@ mod tests {
     #[test]
     fn the_vocabulary_offers_exactly_what_the_validator_accepts() {
         let vocabulary = vocabulary();
-        assert_eq!(vocabulary.task_type.len(), 10);
-        assert_eq!(vocabulary.complexity.len(), 4);
         assert_eq!(vocabulary.harness_prompt.len(), 7);
+        assert_eq!(vocabulary.method, ["llm", "header"]);
+        // Every method it offers is one a signal can be written with.
+        for method in &vocabulary.method {
+            let document = with(|d| {
+                d["signals"] = json!([{ "name": "probe", "method": method, "values":
+                    if *method == "llm" { json!([{ "name": "x" }]) } else { json!([]) } }]);
+                d["classifier"] = json!({ "model": "bedrock-claude-haiku-4-5" });
+            });
+            let report = validate(document);
+            assert!(
+                !matches!(report.errors.first(), Some(ValidationError::Parse { .. })),
+                "method `{method}` did not parse: {report:?}"
+            );
+        }
         // Every type the picker offers, with every model it offers, compiles.
         for ty in &vocabulary.provider_type {
             let mut provider = json!({ "type": ty.id, "models": ty.models });
@@ -1677,11 +1738,7 @@ mod tests {
         // The real assertion: every name it offers survives rule validation.
         // A form that offers a label this binary does not know produces a
         // configuration that reads as configured and routes nothing.
-        for (dimension, names) in [
-            ("task_type", &vocabulary.task_type),
-            ("complexity", &vocabulary.complexity),
-            ("harness_prompt", &vocabulary.harness_prompt),
-        ] {
+        for (dimension, names) in [("harness_prompt", &vocabulary.harness_prompt)] {
             for name in names.iter() {
                 let document = with(|d| {
                     routing(d)["rules"] = json!([rule(json!({ dimension: [name] }), "t1")]);

@@ -43,10 +43,11 @@
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tuneloop_core::classify::{self, ClassifyError, Complexity, Endpoint, TaskType};
+use tuneloop_core::classify::{self, ClassifyError, Endpoint, Question};
 use tuneloop_core::config::Wire;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
+use tuneloop_core::signal::Labels;
 
 use crate::client::TransportClient;
 
@@ -59,12 +60,13 @@ use crate::client::TransportClient;
 /// could not read from collapsing into one "the classifier did not work".
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
-    pub task_type: Option<TaskType>,
-    /// The other half of the same answer. One call produces both fields or
-    /// neither, so these two are `Some` and `None` together — the schema makes
-    /// both required, and a response missing either is a `parse` failure rather
-    /// than a half-label.
-    pub complexity: Option<Complexity>,
+    /// A value per `llm` signal, or `None`. One call produces every field or
+    /// none — the schema makes all of them required, and a response missing
+    /// one is a `parse` failure rather than a partial label.
+    pub labels: Option<Labels>,
+    /// Which question produced the labels (signals.md §4). Set whenever a
+    /// question was asked, so a failure is attributable too.
+    pub fingerprint: Option<String>,
     /// Which gateway model id answered — or was asked and did not. Carried on
     /// the outcome rather than read off the gateway's config when the record is
     /// built, so that a row always names the model that actually produced its
@@ -87,8 +89,8 @@ pub struct Outcome {
 impl Outcome {
     fn failed(model: &str, status: &'static str, error: String, took: Duration) -> Self {
         Self {
-            task_type: None,
-            complexity: None,
+            labels: None,
+            fingerprint: None,
             model: model.to_string(),
             status,
             error: Some(error),
@@ -133,6 +135,8 @@ pub struct Classifier {
     /// The price list and key, as `Resolved::price_key` answers them.
     price_key: (String, String),
     deadline: Duration,
+    /// What this organization asks: its `llm` signals and its templates.
+    question: Question,
 }
 
 impl Classifier {
@@ -147,8 +151,10 @@ impl Classifier {
         model_id: &str,
         resolved: &Resolved,
         deadline: Duration,
+        question: Question,
     ) -> Result<Self, classify::EndpointError> {
         Ok(Self {
+            question,
             client,
             endpoint: Endpoint::resolve(model_id, resolved)?,
             model_id: model_id.to_string(),
@@ -193,7 +199,7 @@ impl Classifier {
             );
         };
 
-        let invoke = classify::invoke_body(&context);
+        let invoke = self.question.invoke_body(&context);
         let payload = match serde_json::to_vec(&invoke) {
             Ok(payload) => payload,
             Err(error) => {
@@ -227,20 +233,20 @@ impl Classifier {
         };
 
         let took = started.elapsed();
-        let labels = match classify::labels_of(&response) {
+        let labels = match self.question.labels_of(&response) {
             Ok(labels) => labels,
-            // `NoToolCall` and the two off-enum refusals. All are refusals
-            // rather than coercions — a label outside the enum recorded as
-            // `other` would be indistinguishable from a legitimate `other`,
-            // which is the one thing that would make this column untrustworthy
-            // without looking broken. The same reasoning covers complexity, and
-            // it is why one bad field discards both: a turn labelled on half
-            // the answer would route on a pair that the model never gave.
-            Err(
-                error @ (ClassifyError::NoToolCall
-                | ClassifyError::OffEnum(_)
-                | ClassifyError::OffEnumComplexity(_)),
-            ) => return Outcome::failed(&self.model_id, PARSE, error.to_string(), took),
+            // `NoToolCall` and the off-enum refusal. Both are refusals rather
+            // than coercions — a label outside the enum recorded as `other`
+            // would be indistinguishable from a legitimate `other`, which is
+            // the one thing that would make this column untrustworthy without
+            // looking broken. It is also why one bad field discards all of
+            // them: a turn labelled on part of the answer would route on a
+            // combination the model never gave.
+            Err(error @ (ClassifyError::NoToolCall | ClassifyError::OffEnum { .. })) => {
+                let mut failed = Outcome::failed(&self.model_id, PARSE, error.to_string(), took);
+                failed.fingerprint = Some(self.question.fingerprint().to_string());
+                return failed;
+            }
         };
 
         let usage = classify::usage_of(&response);
@@ -263,8 +269,8 @@ impl Classifier {
         );
 
         Outcome {
-            task_type: Some(labels.task_type),
-            complexity: Some(labels.complexity),
+            labels: Some(labels),
+            fingerprint: Some(self.question.fingerprint().to_string()),
             model: self.model_id.clone(),
             status: OK,
             error: None,
@@ -336,6 +342,7 @@ mod tests {
             "bedrock-claude-haiku-4-5",
             resolved,
             Duration::from_millis(1_200),
+            Question::seed(),
         )
         .expect("a bedrock provider with a bearer token")
     }
@@ -385,6 +392,7 @@ mod tests {
             "claude-haiku-4-5",
             &http,
             Duration::from_millis(1_200),
+            Question::seed(),
         );
         assert!(
             matches!(
@@ -410,6 +418,7 @@ mod tests {
             "bedrock-claude-haiku-4-5",
             &aws,
             Duration::from_millis(1_200),
+            Question::seed(),
         );
         assert!(
             matches!(
@@ -439,7 +448,7 @@ mod tests {
             )
             .await;
         assert_eq!(outcome.status, NOT_EXTRACTABLE);
-        assert_eq!(outcome.task_type, None);
+        assert_eq!(outcome.labels, None);
         assert!(!outcome.timed_out());
         assert!(
             outcome.took < Duration::from_millis(500),
@@ -474,6 +483,7 @@ mod tests {
             "bedrock-claude-haiku-4-5",
             &silent,
             deadline,
+            Question::seed(),
         )
         .unwrap();
 
@@ -489,7 +499,7 @@ mod tests {
 
         assert_eq!(outcome.status, TIMEOUT);
         assert!(outcome.timed_out());
-        assert_eq!(outcome.task_type, None);
+        assert_eq!(outcome.labels, None);
         assert!(outcome.error.unwrap().contains("300ms"));
         assert!(
             outcome.took >= deadline && outcome.took < deadline * 4,

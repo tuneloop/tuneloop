@@ -11,8 +11,8 @@ import { ImportRefused, planImport } from './import'
 import type { Vocabulary } from './validator'
 
 const vocabulary: Vocabulary = {
-  task_type: ['coding:plan', 'coding:implement', 'coding:explore', 'writing:doc', 'other'],
-  complexity: ['trivial', 'routine', 'substantial', 'open-ended'],
+  method: ['llm', 'header'],
+  classifier_defaults: { system_prompt: '{{signals}}', user_template: '{{conversation}}' },
   harness_prompt: ['security_monitor', 'conversation_title'],
   wire: ['anthropic_messages', 'openai_responses', 'openai_chat_completions'],
   transport: ['http', 'bedrock'],
@@ -200,11 +200,10 @@ describe('routing', () => {
     expect(routing!.rules[0]).toMatchObject({
       tierId: 't1',
       matchHarnessPrompt: ['security_monitor'],
-      // A dimension the rule did not state is empty, which is what the
-      // compiler will omit again on the way back out.
-      matchTaskType: [],
-      matchComplexity: [],
+      matches: [],
     })
+    // No `signals:` means the seed, which the store writes from the template.
+    expect(routing!.signals).toBeNull()
   })
 
   it('takes the defaults a form would have taken', () => {
@@ -220,27 +219,53 @@ describe('routing', () => {
     })
   })
 
-  it('accepts a glob the classifier could emit and refuses one it could not', () => {
-    expect(() =>
-      plan({
-        routing: {
-          model_id: 'auto',
-          default_tier: 't1',
-          tiers: [{ id: 't1', options: [{ model: 'm' }] }],
-          rules: [{ match: { task_type: ['writing:*'] }, tier: 't1' }],
-        },
-      }),
-    ).not.toThrow()
-    expect(() =>
-      plan({
-        routing: {
-          model_id: 'auto',
-          default_tier: 't1',
-          tiers: [{ id: 't1', options: [{ model: 'm' }] }],
-          rules: [{ match: { task_type: ['knitting:*'] }, tier: 't1' }],
-        },
-      }),
-    ).toThrow(ImportRefused)
+  /**
+   * Whether a pattern covers a value is a question about the document's own
+   * signals, and the validator asks it at publish -- the organization, not
+   * this package, owns the value list (`docs/signals.md` §11). What import
+   * still refuses is the shape: a bare `*`.
+   */
+  it('maps any signal a rule names and leaves coverage to the validator', () => {
+    const ladder = (match: Record<string, string[]>) => ({
+      routing: {
+        model_id: 'auto',
+        default_tier: 't1',
+        tiers: [{ id: 't1', options: [{ model: 'm' }] }],
+        rules: [{ match, tier: 't1' }],
+      },
+    })
+    const { routing } = plan(ladder({ task_type: ['knitting:*'], repo: ['acme/*'] }))
+    expect(routing!.rules[0]!.matches).toEqual([
+      { signalName: 'task_type', patterns: ['knitting:*'] },
+      { signalName: 'repo', patterns: ['acme/*'] },
+    ])
+    expect(() => plan(ladder({ repo: ['*'] }))).toThrow(ImportRefused)
+  })
+
+  it('carries a `signals:` block and the classifier templates', () => {
+    const { routing } = plan({
+      signals: [
+        { name: 'repo', method: 'header' },
+        { name: 'domain', method: 'llm', values: [{ name: 'billing', description: 'money' }] },
+      ],
+      routing: { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] },
+      classifier: { model: 'h', user_template: '{{conversation}}' },
+    })
+    expect(routing!.signals).toEqual([
+      { name: 'repo', method: 'header', description: '', values: [] },
+      {
+        name: 'domain',
+        method: 'llm',
+        description: '',
+        values: [{ value: 'billing', description: 'money' }],
+      },
+    ])
+    expect(routing!.classifierUserTemplate).toBe('{{conversation}}')
+    expect(routing!.classifierSystemPrompt).toBeNull()
+  })
+
+  it('refuses `signals:` with no ladder to use them', () => {
+    expect(() => plan({ signals: [{ name: 'repo', method: 'header' }] })).toThrow(ImportRefused)
   })
 
   /** `effort:` parses in Rust only so the validator can refuse it by name.

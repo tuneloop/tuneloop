@@ -55,7 +55,14 @@ async function draft(session: Session) {
   const res = await as(h.app, session, { method: 'GET', url: '/api/config/draft' })
   expect(res.statusCode).toBe(200)
   return res.json() as {
-    rows: { providers: unknown[]; tiers: unknown[]; rules: unknown[]; bareAliasFallback: string }
+    rows: {
+      providers: unknown[]
+      tiers: unknown[]
+      rules: unknown[]
+      signals: unknown[]
+      routing: any
+      bareAliasFallback: string
+    }
     compiled: any
     routingSource: string
     activeConfigVersion: number | null
@@ -249,7 +256,7 @@ describe('routing and the platform template', () => {
     const edited = await as(h.app, ladderOrg, {
       method: 'POST',
       url: '/api/rules',
-      payload: { tierId: 't1', matchComplexity: ['trivial'] },
+      payload: { tierId: 't1', matches: [{ signalName: 'complexity', patterns: ['trivial'] }] },
     })
     expect(edited.statusCode).toBe(201)
 
@@ -296,13 +303,116 @@ describe('routing and the platform template', () => {
     expect(res.statusCode).toBe(400)
   })
 
-  it('refuses a label this gateway does not know', async () => {
+  it('refuses a rule on a signal the organization has not defined', async () => {
     const res = await as(h.app, ladderOrg, {
       method: 'POST',
       url: '/api/rules',
-      payload: { tierId: 't1', matchTaskType: ['coding:refactor'] },
+      payload: { tierId: 't1', matches: [{ signalName: 'repo', patterns: ['acme/api'] }] },
+    })
+    expect(res.statusCode).toBe(409)
+    expect((res.json() as { error: string }).error).toMatch(/signal this document does not define/)
+  })
+
+  // ---- signals (docs/signals.md §11) -----------------------------------
+
+  it('seeds the two default signals when routing is enabled', async () => {
+    const state = await draft(ladderOrg)
+    const names = (state.rows.signals as any[]).map((s) => s.name)
+    expect(names).toEqual(['task_type', 'complexity'])
+    const taskType = (state.rows.signals as any[])[0]
+    expect(taskType.values).toHaveLength(10)
+    // The template's rules read them, as rows.
+    const ruleOnTaskType = (state.rows.rules as any[]).find((r) =>
+      r.matches.some((m: any) => m.signalName === 'task_type'),
+    )
+    expect(ruleOnTaskType).toBeDefined()
+  })
+
+  it('refuses to delete a signal rules read, naming them', async () => {
+    const state = await draft(ladderOrg)
+    const taskType = (state.rows.signals as any[]).find((s) => s.name === 'task_type')
+    const res = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: `/api/signals/${taskType.id}/delete`,
+      payload: {},
+    })
+    expect(res.statusCode).toBe(409)
+    expect((res.json() as { error: string }).error).toMatch(/rules? [\d, ]+ match on `task_type`/)
+  })
+
+  it('refuses to drop a value a rule names exactly, and allows one only a glob covers', async () => {
+    const state = await draft(ladderOrg)
+    const taskType = (state.rows.signals as any[]).find((s) => s.name === 'task_type')
+    const values = (taskType.values as any[]).map((v) => ({ value: v.value, description: v.description }))
+    const without = (value: string) => ({
+      name: 'task_type',
+      method: 'llm',
+      description: taskType.description,
+      values: values.filter((v) => v.value !== value),
+    })
+    const named = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: `/api/signals/${taskType.id}`,
+      payload: without('coding:plan'),
+    })
+    expect(named.statusCode).toBe(409)
+    expect((named.json() as { error: string }).error).toMatch(/`coding:plan` exactly/)
+
+    // `writing:summary` is covered by the template's `writing:*` and named by
+    // nothing, so it goes.
+    const globbed = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: `/api/signals/${taskType.id}`,
+      payload: without('writing:summary'),
+    })
+    expect(globbed.statusCode).toBe(200)
+  })
+
+  it('adds a header signal, and a rule on it compiles into the draft', async () => {
+    const created = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/signals',
+      payload: { name: 'repo', method: 'header', description: 'which repository' },
+    })
+    expect(created.statusCode).toBe(201)
+    const rule = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/rules',
+      payload: { tierId: 't1', matches: [{ signalName: 'repo', patterns: ['acme/infra'] }] },
+    })
+    expect(rule.statusCode).toBe(201)
+    const state = await draft(ladderOrg)
+    expect(state.compiled.signals.map((s: any) => s.name)).toContain('repo')
+    expect(state.compiled.routing.rules.some((r: any) => r.match.repo?.[0] === 'acme/infra')).toBe(
+      true,
+    )
+  })
+
+  it('refuses an llm signal with no values, at the form', async () => {
+    const res = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/signals',
+      payload: { name: 'domain', method: 'llm' },
     })
     expect(res.statusCode).toBe(400)
+  })
+
+  it('stores an edited prompt, and null reverts it', async () => {
+    const edited = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/routing/classifier-prompt',
+      payload: { systemPrompt: 'Classify.\n\n{{signals}}', userTemplate: null },
+    })
+    expect(edited.statusCode).toBe(200)
+    let state = await draft(ladderOrg)
+    expect(state.rows.routing.classifierSystemPrompt).toBe('Classify.\n\n{{signals}}')
+    await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/routing/classifier-prompt',
+      payload: { systemPrompt: null, userTemplate: null },
+    })
+    state = await draft(ladderOrg)
+    expect(state.rows.routing.classifierSystemPrompt).toBeNull()
   })
 })
 
