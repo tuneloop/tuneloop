@@ -201,15 +201,21 @@ export function Publish() {
               <span className="ml-auto text-xs text-muted-fg">
                 {new Date(version.publishedAt).toLocaleString()}
               </span>
-              {canEdit && !version.active && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => void run(() => config.rollback(version.version))}
-                >
-                  Roll back to this
-                </Button>
+              {/* The column is there on every row, the active one included, so
+                  the timestamps line up whether or not a row has the button. */}
+              {canEdit && (
+                <div className="flex w-32 justify-end">
+                  {!version.active && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => void run(() => config.rollback(version.version))}
+                    >
+                      Roll back to this
+                    </Button>
+                  )}
+                </div>
               )}
             </div>
           ))}
