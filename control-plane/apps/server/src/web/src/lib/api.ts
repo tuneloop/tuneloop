@@ -433,11 +433,32 @@ export interface UsageSummary {
   tokens: TokenTotals
   billedUsd: number
   notionalUsd: number
-  /** What routing decisions cost. Folded into neither figure above. */
+  /**
+   * What classification cost, from the request path and the signals queue
+   * worker alike. Folded into neither figure above.
+   */
   classifierUsd: number
+  classifierCalls: number
+  /** Calls with no cost figure; a per-call cost excludes them. */
+  classifierUnpriced: number
   unpriced: number
-  p50DurationMs: number | null
-  p95DurationMs: number | null
+  latency: UsageLatency
+}
+
+/**
+ * Time to first token and what the gateway added before it; deliberately not
+ * total duration, which measures how long the answer was. Milliseconds, and
+ * null when no row qualifies. The store's `Latency` says what each one counts.
+ */
+export interface UsageLatency {
+  ttftP50Ms: number | null
+  ttftP95Ms: number | null
+  namedOverheadP50Ms: number | null
+  routedOverheadP50Ms: number | null
+  routedOverheadP95Ms: number | null
+  routed: number
+  classified: number
+  classifierP50Ms: number | null
 }
 
 export interface UsageDay {
@@ -479,9 +500,27 @@ export interface UnpricedReason {
   models: string[]
 }
 
+/**
+ * What `model: auto` did. `costUsd` sums billed and notional -- a share of
+ * routed spend, not money owed; see the store's `AutoRouting`.
+ */
+export interface UsageAuto {
+  requests: number
+  costUsd: number
+  byTier: Array<{ tier: string; requests: number; costUsd: number }>
+  byModel: Array<{ tier: string; model: string; requests: number; costUsd: number }>
+  /** Three of `route_reason`'s values; need not sum to `requests`. */
+  decisions: { ruleMatched: number; noRule: number; inherited: number }
+  /** Over decisions, not requests. */
+  signals: Array<{ signal: string; value: string; decisions: number }>
+  /** An estimate; the store's `AutoSavings` says how it is made. */
+  savings: { defaultModel: string; requests: number; actualUsd: number; defaultUsd: number }
+}
+
 export interface UsageReport {
   window: { from: string; to: string }
   summary: UsageSummary
+  auto: UsageAuto
   byDay: UsageDay[]
   byModel: UsageModel[]
   byKey: UsageKey[]

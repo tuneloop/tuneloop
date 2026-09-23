@@ -58,6 +58,17 @@ async function capture(input: {
   costAbsent?: string | null
   classifierCostUsd?: number | null
   durationMs?: number
+  stream?: boolean
+  ttftMs?: number | null
+  dispatchMs?: number | null
+  classifierMs?: number | null
+  routeReason?: string | null
+  signals?: Record<string, string> | null
+  sessionId?: string | null
+  agentId?: string | null
+  cacheCreationTokens?: number
+  cacheCreation5m?: number
+  cacheCreation1h?: number
 }): Promise<string> {
   const id = `req_${String(++seq).padStart(6, '0')}`
   await h.db.run(
@@ -67,9 +78,12 @@ async function capture(input: {
         input_tokens, output_tokens, cache_read_tokens, thinking_tokens,
         request_bytes, response_bytes, record,
         cost_usd, cost_basis, cost_absent, classifier_cost_usd,
-        route_model, route_tier, org_id)
-     VALUES ($1,$2,$3,'anthropic','http',$4,'upstream-id','/v1/messages',false,$5,$6,$7,'upstream',
-             $8,$9,$10,$11, 0,0,'{}'::jsonb, $12,$13,$14,$15,$16,$17,$18)`,
+        route_model, route_tier, org_id, ttft_ms, dispatch_ms, classifier_ms,
+        route_reason, signals, session_id, agent_id,
+        cache_creation_tokens, cache_creation_5m, cache_creation_1h)
+     VALUES ($1,$2,$3,'anthropic','http',$4,'upstream-id','/v1/messages',$19,$5,$6,$7,'upstream',
+             $8,$9,$10,$11, 0,0,'{}'::jsonb, $12,$13,$14,$15,$16,$17,$18,$20,$21,$22,
+             $23,$24::jsonb,$25,$26,$27,$28,$29)`,
     [
       id,
       input.receivedAt,
@@ -89,6 +103,17 @@ async function capture(input: {
       input.routeModel ?? null,
       input.routeTier ?? null,
       input.orgId,
+      input.stream ?? false,
+      input.ttftMs ?? null,
+      input.dispatchMs ?? null,
+      input.classifierMs ?? null,
+      input.routeReason ?? null,
+      input.signals ? JSON.stringify(input.signals) : null,
+      input.sessionId ?? null,
+      input.agentId ?? null,
+      input.cacheCreationTokens ?? 0,
+      input.cacheCreation5m ?? 0,
+      input.cacheCreation1h ?? 0,
     ],
   )
   return id
@@ -310,8 +335,274 @@ describe('the window', () => {
     // A p95 of zero is a claim about latency; "no requests" is not one.
     const body = (await usage(owner, 'from=2021-01-01T00:00:00.000Z&to=2021-01-08T00:00:00.000Z')).json()
     expect(body.summary.requests).toBe(0)
-    expect(body.summary.p50DurationMs).toBeNull()
-    expect(body.summary.p95DurationMs).toBeNull()
+    expect(body.summary.latency).toEqual({
+      ttftP50Ms: null,
+      ttftP95Ms: null,
+      namedOverheadP50Ms: null,
+      routedOverheadP50Ms: null,
+      routedOverheadP95Ms: null,
+      routed: 0,
+      classified: 0,
+      classifierP50Ms: null,
+    })
+    expect(body.summary.classifierCalls).toBe(0)
+    expect(body.summary.classifierUnpriced).toBe(0)
+  })
+})
+
+describe('latency is what we cost and when the answer starts', () => {
+  // A window of its own, so the rows the other blocks insert (all with null
+  // timings) cannot move a percentile here.
+  const L0 = new Date('2026-08-01T00:00:00.000Z')
+  const LATENCY = `from=2026-08-01T00:00:00.000Z&to=2026-08-02T00:00:00.000Z`
+  const t = (minutes: number) => new Date(L0.getTime() + minutes * 60_000)
+
+  beforeAll(async () => {
+    const org = owner.orgId
+    // Named, streamed, answered.
+    for (const [i, ttft] of [100, 200, 300].entries()) {
+      await capture({ orgId: org, receivedAt: t(i), stream: true, ttftMs: ttft, dispatchMs: i + 1 })
+    }
+    // Routed on a decision the session already held: no classifier call.
+    for (const i of [3, 4, 5]) {
+      await capture({
+        orgId: org, receivedAt: t(i), stream: true, ttftMs: 400, dispatchMs: 2,
+        routeModel: 'claude-haiku-4-5',
+      })
+    }
+    // Routed, and the classifier blocked for it.
+    await capture({
+      orgId: org, receivedAt: t(6), stream: true, ttftMs: 1500, dispatchMs: 1000,
+      classifierMs: 990, classifierCostUsd: 0.003, routeModel: 'claude-sonnet-5',
+    })
+    // Routed, the classifier timed out at its deadline, and the call went
+    // unpriced. It still blocked.
+    await capture({
+      orgId: org, receivedAt: t(12), stream: true, ttftMs: null, dispatchMs: 1001,
+      classifierMs: 1000, routeModel: 'claude-sonnet-5',
+    })
+    // Routed on an inherited decision, labelled afterwards by the queue
+    // worker: a classifier figure longer than the whole dispatch, so it cannot
+    // have been inside it.
+    await capture({
+      orgId: org, receivedAt: t(11), stream: true, ttftMs: null, dispatchMs: 2,
+      classifierMs: 700, classifierCostUsd: 0.002, routeModel: 'claude-haiku-4-5',
+    })
+    // Not streamed: its first byte is the whole body, so it is not a TTFT.
+    await capture({ orgId: org, receivedAt: t(7), stream: false, ttftMs: 5000, dispatchMs: 0 })
+    // Failed after a first byte: not an answer starting.
+    await capture({
+      orgId: org, receivedAt: t(8), stream: true, status: 529, ttftMs: 9000, dispatchMs: 5,
+    })
+    // Named, labelled by the queue worker for signals: real spend, no wait.
+    await capture({
+      orgId: org, receivedAt: t(9), stream: true, ttftMs: null, dispatchMs: 4,
+      classifierMs: 800, classifierCostUsd: 0.001, status: 500,
+    })
+    // Another organization's slow routed traffic.
+    await capture({
+      orgId: other.orgId, receivedAt: t(10), stream: true, ttftMs: 60_000, dispatchMs: 30_000,
+      classifierMs: 30_000, routeModel: 'claude-sonnet-5',
+    })
+  })
+
+  it('reports no total duration', async () => {
+    // Duration is mostly how long the answer was, and read as latency it says
+    // a 400-token reply is slow.
+    const { summary } = (await usage(owner, LATENCY)).json()
+    expect(summary).not.toHaveProperty('p50DurationMs')
+    expect(summary).not.toHaveProperty('p95DurationMs')
+  })
+
+  it('takes time to first token from streamed answers only', async () => {
+    const { latency } = (await usage(owner, LATENCY)).json().summary
+    // 100, 200, 300, 400, 400, 400, 1500 -- not the unstreamed 5000 or the
+    // failed 9000.
+    expect(latency.ttftP50Ms).toBe(400)
+    expect(latency.ttftP95Ms).toBe(1500)
+  })
+
+  it('splits gateway overhead by whether the router chose the model', async () => {
+    const { latency } = (await usage(owner, LATENCY)).json().summary
+    // Named: 0, 1, 2, 3, 4, 5 -- every row that dispatched, answered or not.
+    expect(latency.namedOverheadP50Ms).toBe(2)
+    // Routed: 2, 2, 2, 2, 1000, 1001. The median hides the classifier; the
+    // tail does not.
+    expect(latency.routedOverheadP50Ms).toBe(2)
+    expect(latency.routedOverheadP95Ms).toBe(1001)
+  })
+
+  it('says how often the classifier blocked a routed request, and for how long', async () => {
+    const { latency } = (await usage(owner, LATENCY)).json().summary
+    // 990 and the 1000 timeout. Not the worker's 800 on named traffic, and
+    // not its 700 on the inherited routed turn: neither was waited for.
+    expect(latency.routed).toBe(6)
+    expect(latency.classified).toBe(2)
+    expect(latency.classifierP50Ms).toBe(990)
+  })
+
+  it('counts every classifier call, and the ones it could not price', async () => {
+    const { summary } = (await usage(owner, LATENCY)).json()
+    // Two on the request path, two by the worker. The rival's is not ours.
+    expect(summary.classifierCalls).toBe(4)
+    expect(summary.classifierUnpriced).toBe(1)
+    // A per-call figure divides by the three priced calls, not four: the
+    // timeout's missing cost is not a cost of zero.
+    expect(summary.classifierUsd).toBeCloseTo(0.006, 9)
+  })
+})
+
+describe('where auto sent traffic, and how it decided', () => {
+  // A window of its own again: every figure here is a count over routed rows,
+  // and the other blocks insert some.
+  const A0 = new Date('2026-07-01T00:00:00.000Z')
+  const AUTO = `from=2026-07-01T00:00:00.000Z&to=2026-07-02T00:00:00.000Z`
+  const t = (minutes: number) => new Date(A0.getTime() + minutes * 60_000)
+  const haiku = { routeTier: 't1', routeModel: 'claude-haiku-4-5' }
+  const sonnet = { routeTier: 't2', routeModel: 'claude-sonnet-5' }
+  const opus = { routeTier: 't3', routeModel: 'claude-opus-5' }
+
+  beforeAll(async () => {
+    const org = owner.orgId
+    await capture({
+      orgId: org, receivedAt: t(0), ...haiku, routeReason: 'rule_matched',
+      costUsd: 0.1, costBasis: 'billed',
+      signals: { task_type: 'coding:explore', complexity: 'trivial' },
+    })
+    await capture({
+      orgId: org, receivedAt: t(1), ...haiku, routeReason: 'inherited',
+      costUsd: 0.2, costBasis: 'notional',
+    })
+    // Unpriced: in the request count, adds nothing to the cost.
+    await capture({ orgId: org, receivedAt: t(2), ...haiku, routeReason: 'inherited' })
+    await capture({
+      orgId: org, receivedAt: t(3), ...opus, routeReason: 'no_rule',
+      costUsd: 1.0, costBasis: 'billed',
+      signals: { task_type: 'coding:plan', complexity: 'substantial' },
+    })
+    // Inherited, and labelled afterwards by the queue worker: a label, but
+    // not a decision.
+    await capture({
+      orgId: org, receivedAt: t(4), ...opus, routeReason: 'inherited',
+      costUsd: 0.5, costBasis: 'notional', signals: { task_type: 'other' },
+    })
+    // A fallback: routed traffic, but none of the three decision kinds.
+    await capture({
+      orgId: org, receivedAt: t(5), ...sonnet, routeReason: 'fell_back_in_tier',
+      costUsd: 0.3, costBasis: 'billed', signals: { task_type: 'coding:plan' },
+    })
+    // Named traffic, and another organization's routed traffic.
+    await capture({ orgId: org, receivedAt: t(6), costUsd: 5.0, costBasis: 'billed' })
+    await capture({
+      orgId: other.orgId, receivedAt: t(7), ...opus, routeReason: 'no_rule',
+      costUsd: 9.0, costBasis: 'billed', signals: { task_type: 'coding:debug' },
+    })
+  })
+
+  it('counts routed traffic only, and sums its cost whatever the basis', async () => {
+    const { auto } = (await usage(owner, AUTO)).json()
+    expect(auto.requests).toBe(6)
+    expect(auto.costUsd).toBeCloseTo(2.1, 9)
+  })
+
+  it('shares it out by tier and by model', async () => {
+    const { auto } = (await usage(owner, AUTO)).json()
+    expect(auto.byTier).toEqual([
+      { tier: 't1', requests: 3, costUsd: expect.closeTo(0.3, 9) },
+      { tier: 't2', requests: 1, costUsd: expect.closeTo(0.3, 9) },
+      { tier: 't3', requests: 2, costUsd: expect.closeTo(1.5, 9) },
+    ])
+    expect(auto.byModel).toEqual([
+      { tier: 't1', model: 'claude-haiku-4-5', requests: 3, costUsd: expect.closeTo(0.3, 9) },
+      { tier: 't2', model: 'claude-sonnet-5', requests: 1, costUsd: expect.closeTo(0.3, 9) },
+      { tier: 't3', model: 'claude-opus-5', requests: 2, costUsd: expect.closeTo(1.5, 9) },
+    ])
+  })
+
+  it('says how each request was decided', async () => {
+    const { auto } = (await usage(owner, AUTO)).json()
+    // The fallback is in none of them.
+    expect(auto.decisions).toEqual({ ruleMatched: 1, noRule: 1, inherited: 3 })
+  })
+
+  it('distributes signals over decisions, not requests', async () => {
+    // An inherited turn reuses a decision rather than making one, so its
+    // label -- when the worker wrote one -- would count a decision twice.
+    const { auto } = (await usage(owner, AUTO)).json()
+    expect(auto.signals).toEqual([
+      { signal: 'complexity', value: 'substantial', decisions: 1 },
+      { signal: 'complexity', value: 'trivial', decisions: 1 },
+      { signal: 'task_type', value: 'coding:explore', decisions: 1 },
+      { signal: 'task_type', value: 'coding:plan', decisions: 1 },
+    ])
+  })
+})
+
+describe('what auto saved against the default model', () => {
+  // Opus 5 per million: input 5, output 25, 5m write 6.25, 1h write 10,
+  // read 0.5. Every expected figure below is worked from those by hand.
+  const S0 = new Date('2026-06-01T00:00:00.000Z')
+  const SAVINGS = `from=2026-06-01T00:00:00.000Z&to=2026-06-02T00:00:00.000Z`
+  const t = (minutes: number) => new Date(S0.getTime() + minutes * 60_000)
+  const M = 1_000_000
+  const opus = { routeTier: 't3', routeModel: 'claude-opus-5' }
+  const haiku = { routeTier: 't1', routeModel: 'claude-haiku-4-5' }
+
+  beforeAll(async () => {
+    const org = owner.orgId
+    const s1 = { orgId: org, sessionId: 's1' }
+    // Opens on the default tier: the counterfactual is what happened.   cf 10
+    await capture({
+      ...s1, ...opus, receivedAt: t(0), cacheCreationTokens: M, cacheCreation1h: M,
+      costUsd: 10.0, costBasis: 'billed',
+    })
+    // Down to Haiku, which rebuilds the prefix. On Opus that prefix was
+    // still cached: a read of 1M.                                       cf 0.5
+    await capture({
+      ...s1, ...haiku, receivedAt: t(1), cacheCreationTokens: M, cacheCreation1h: M,
+      costUsd: 2.0, costBasis: 'billed',
+    })
+    // No switch, so the split stands: 1M read, 0.1M 1h write, 10k out.  cf 1.75
+    await capture({
+      ...s1, ...haiku, receivedAt: t(2), cacheReadTokens: M, cacheCreationTokens: 0.1 * M,
+      cacheCreation1h: 0.1 * M, outputTokens: 10_000, costUsd: 0.35, costBasis: 'notional',
+    })
+    // Back up to Opus, rebuilding 1.1M -- which staying on Opus would have
+    // read. Charged to routing: 11 less the 1.1M write, plus the read.  cf 0.55
+    await capture({
+      ...s1, ...opus, receivedAt: t(3), cacheCreationTokens: 1.1 * M, cacheCreation1h: 1.1 * M,
+      costUsd: 11.0, costBasis: 'billed',
+    })
+    // Another lineage, uncached input only.                             cf 5
+    await capture({
+      orgId: org, sessionId: 's2', ...haiku, receivedAt: t(4), inputTokens: M,
+      costUsd: 1.0, costBasis: 'billed',
+    })
+    // A switch after the 5-minute cache had expired: cold on Opus too.
+    const s3 = { orgId: org, sessionId: 's3' }
+    await capture({
+      ...s3, ...opus, receivedAt: t(5), cacheCreationTokens: M, cacheCreation5m: M,
+      costUsd: 6.25, costBasis: 'billed',
+    }) //                                                                cf 6.25
+    await capture({
+      ...s3, ...haiku, receivedAt: t(15), cacheCreationTokens: M, cacheCreation5m: M,
+      costUsd: 1.25, costBasis: 'billed',
+    }) //                                                                cf 6.25
+    // Unpriced, named, and another organization's: none of them count.
+    await capture({ ...s1, ...haiku, receivedAt: t(6), inputTokens: M, costUsd: null })
+    await capture({ orgId: org, sessionId: 's1', receivedAt: t(7), inputTokens: M, costUsd: 9.0 })
+    await capture({
+      orgId: other.orgId, sessionId: 's1', ...haiku, receivedAt: t(8), inputTokens: M, costUsd: 1.0,
+    })
+  })
+
+  it('prices routed traffic as if it had all gone to Opus 5', async () => {
+    const { savings } = (await usage(owner, SAVINGS)).json().auto
+    expect(savings.defaultModel).toBe('claude-opus-5')
+    expect(savings.requests).toBe(7)
+    expect(savings.actualUsd).toBeCloseTo(31.85, 9)
+    // 10 + 0.5 + 1.75 + 0.55 + 5 + 6.25 + 6.25
+    expect(savings.defaultUsd).toBeCloseTo(30.3, 9)
   })
 })
 

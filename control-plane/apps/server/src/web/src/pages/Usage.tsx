@@ -13,13 +13,20 @@
  * if the facts are actually reachable from the same screen.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { usage, type UsageReport, type UsageRequest, type RequestCursor } from '@/lib/api'
+import { usage, type UsageAuto, type UsageLatency, type UsageReport, type UsageRequest, type RequestCursor } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Alert, Badge } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { Table } from '@/components/ui/table'
 import { Tile, TileGrid } from '@/components/ui/tile'
+
+/**
+ * The volume view -- requests, billed, notional and tokens, and the per-day
+ * chart -- is hidden until enough traffic flows through here for its figures
+ * to say something. Kept rather than deleted: flip this to bring it back.
+ */
+const SHOW_VOLUME = false
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const RANGES = [
@@ -51,6 +58,12 @@ function compact(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
   return String(n)
+}
+
+/** Milliseconds, or seconds past one; an em dash when nothing qualified. */
+function millis(ms: number | null): string {
+  if (ms === null) return '—'
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`
 }
 
 export function Usage() {
@@ -88,41 +101,35 @@ export function Usage() {
           onChange={setDays}
         />
         <span className="ml-auto text-xs text-muted-fg">
-          to {new Date(report.window.to).toLocaleString()} · days are UTC
+          to {new Date(report.window.to).toLocaleString()}
+          {SHOW_VOLUME ? ' · days are UTC' : ''}
         </span>
       </div>
 
-      <TileGrid>
-        <Tile label="Requests" value={compact(s.requests)} sub={`${s.errors} failed`} />
-        <Tile
-          label="Billed"
-          value={money(s.billedUsd)}
-          sub="metered credit — money owed"
-          tone="primary"
-        />
-        <Tile
-          label="Notional"
-          value={money(s.notionalUsd)}
-          sub="subscription plan consumed — nothing invoiced"
-        />
-        <Tile
-          label="Tokens"
-          value={compact(tokens)}
-          sub={`${compact(s.tokens.cacheRead)} read from cache`}
-        />
-      </TileGrid>
+      {SHOW_VOLUME ? (
+        <TileGrid>
+          <Tile label="Requests" value={compact(s.requests)} sub={`${s.errors} failed`} />
+          <Tile
+            label="Billed"
+            value={money(s.billedUsd)}
+            sub="metered credit — money owed"
+            tone="primary"
+          />
+          <Tile
+            label="Notional"
+            value={money(s.notionalUsd)}
+            sub="subscription plan consumed — nothing invoiced"
+          />
+          <Tile
+            label="Tokens"
+            value={compact(tokens)}
+            sub={`${compact(s.tokens.cacheRead)} read from cache`}
+          />
+        </TileGrid>
+      ) : null}
 
       <TileGrid>
-        <Tile
-          label="Routing decisions"
-          value={money(s.classifierUsd)}
-          sub="what the classifier cost; counted in neither figure above"
-        />
-        <Tile
-          label="Latency p50"
-          value={s.p50DurationMs === null ? '—' : `${s.p50DurationMs} ms`}
-          sub={s.p95DurationMs === null ? 'no requests' : `p95 ${s.p95DurationMs} ms`}
-        />
+        <ClassifierTile summary={s} />
         <Tile
           label="Aborted"
           value={compact(s.clientAborted)}
@@ -130,7 +137,11 @@ export function Usage() {
         />
       </TileGrid>
 
-      <DayChart report={report} />
+      <LatencyTiles latency={s.latency} />
+
+      <AutoRouting auto={report.auto} />
+
+      {SHOW_VOLUME ? <DayChart report={report} /> : null}
 
       <Card>
         <CardHeader>
@@ -210,6 +221,295 @@ export function Usage() {
  * gap is the honest shape of the data -- so this fills the axis itself and
  * knows it did.
  */
+/**
+ * Tiers are ordinal -- cheapest up to the default -- so they take one hue,
+ * light to dark, rather than categorical colours. Validated for adjacent-step
+ * separation (ΔE ≥ 16, normal and CVD) against the surface; every segment is
+ * also direct-labelled, so no tier is told apart by colour alone.
+ */
+const TIER_RAMP = ['#7cc4a2', '#23946a', '#0a4d36'] as const
+
+function tierColor(index: number, count: number): string {
+  const last = TIER_RAMP.length - 1
+  const step = count <= 1 ? last : Math.round((index * last) / (count - 1))
+  return TIER_RAMP[Math.min(step, last)] ?? '#0a4d36'
+}
+
+function percent(part: number, whole: number): string {
+  return whole > 0 ? `${Math.round((part / whole) * 100)}%` : '—'
+}
+
+/**
+ * What `model: auto` did, right under the KPIs: where it sent traffic, and how
+ * it decided. No savings figure yet -- that needs a counterfactual the gateway
+ * prices, and a number modelled here would be quoted as measured.
+ */
+function AutoRouting({ auto }: { auto: UsageAuto }) {
+  if (auto.requests === 0) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>Auto routing</CardTitle>
+          <CardDescription>No requests used model: auto in this window.</CardDescription>
+        </CardHeader>
+      </Card>
+    )
+  }
+  const tiers = auto.byTier.map((t, i) => ({ ...t, color: tierColor(i, auto.byTier.length) }))
+  const colorOf = new Map(tiers.map((t) => [t.tier, t.color]))
+  const d = auto.decisions
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Auto routing</CardTitle>
+        <CardDescription>
+          {compact(auto.requests)} requests sent to model: auto, costing {money(auto.costUsd)} —
+          billed and notional together.
+        </CardDescription>
+      </CardHeader>
+      <CardBody className="flex flex-col gap-6">
+        <SavingsTiles savings={auto.savings} />
+
+        <div className="flex flex-col gap-2">
+          <ShareBar label="Requests" tiers={tiers} value={(t) => t.requests} total={auto.requests} />
+          <ShareBar label="Cost" tiers={tiers} value={(t) => t.costUsd} total={auto.costUsd} />
+          <div className="flex flex-wrap gap-x-5 gap-y-1 pl-[72px] text-xs text-muted-fg">
+            {tiers.map((t) => (
+              <span key={t.tier} className="flex items-center gap-1.5">
+                <span className="inline-block size-2.5 rounded-[2px]" style={{ background: t.color }} />
+                <span className="font-mono text-fg">{t.tier}</span>
+                {percent(t.requests, auto.requests)} of requests · {percent(t.costUsd, auto.costUsd)} of cost
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <Table
+          columns={[
+            { label: 'Tier' },
+            { label: 'Model' },
+            { label: 'Requests', numeric: true },
+            { label: 'Share', numeric: true },
+            { label: 'Cost', numeric: true },
+            { label: 'Share', numeric: true },
+          ]}
+          rows={auto.byModel.map((m) => [
+            <span className="flex items-center gap-1.5 font-mono text-xs">
+              <span
+                className="inline-block size-2.5 rounded-[2px]"
+                style={{ background: colorOf.get(m.tier) }}
+              />
+              {m.tier}
+            </span>,
+            <span className="font-mono text-xs">{m.model}</span>,
+            compact(m.requests),
+            percent(m.requests, auto.requests),
+            money(m.costUsd),
+            percent(m.costUsd, auto.costUsd),
+          ])}
+        />
+
+        <div>
+          <div className="mb-2 text-[12px] uppercase tracking-[0.06em] text-muted-fg">How it decided</div>
+          <TileGrid>
+            <Tile label="Rule matched" value={compact(d.ruleMatched)} sub="a routing rule picked the tier" />
+            <Tile label="No rule matched" value={compact(d.noRule)} sub="classified, sent to the default tier" />
+            <Tile
+              label="Inherited"
+              value={compact(d.inherited)}
+              sub={`${percent(d.inherited, auto.requests)} of requests reused the session's decision`}
+            />
+          </TileGrid>
+        </div>
+
+        {auto.signals.length > 0 ? <SignalDistribution signals={auto.signals} /> : null}
+      </CardBody>
+    </Card>
+  )
+}
+
+/**
+ * The saving against sending every routed request to the default model.
+ * Labelled an estimate everywhere it appears: with no holdout arm the
+ * counterfactual is modelled, and a figure quoted without that word would be
+ * read as measured.
+ */
+function SavingsTiles({ savings: v }: { savings: UsageAuto['savings'] }) {
+  const saved = v.defaultUsd - v.actualUsd
+  return (
+    <TileGrid>
+      <Tile
+        label="Estimated saving"
+        value={money(saved)}
+        tone="primary"
+        sub={`${percent(saved, v.defaultUsd)} less than all on ${v.defaultModel}`}
+      />
+      <Tile
+        label={`If all on ${v.defaultModel}`}
+        value={money(v.defaultUsd)}
+        sub={`against ${money(v.actualUsd)} actual, over ${compact(v.requests)} priced requests`}
+      />
+    </TileGrid>
+  )
+}
+
+/**
+ * One 100% bar, a segment per tier, with a 2px surface gap between segments.
+ * Requests and cost sit on two bars of the same length rather than one axis:
+ * the point is that a tier's share of one differs from its share of the other.
+ */
+function ShareBar<T extends { tier: string; color: string }>({
+  label,
+  tiers,
+  value,
+  total,
+}: {
+  label: string
+  tiers: T[]
+  value: (t: T) => number
+  total: number
+}) {
+  return (
+    <div className="flex items-center gap-3">
+      <span className="w-[60px] shrink-0 text-xs text-muted-fg">{label}</span>
+      <div className="flex h-5 flex-1 gap-[2px] overflow-hidden rounded-[4px] bg-muted">
+        {total > 0
+          ? tiers
+              .filter((t) => value(t) > 0)
+              .map((t) => (
+                <div
+                  key={t.tier}
+                  className="h-full transition-opacity hover:opacity-85"
+                  style={{ width: `${(value(t) / total) * 100}%`, background: t.color }}
+                  title={`${t.tier} · ${percent(value(t), total)} of ${label.toLowerCase()}`}
+                />
+              ))
+          : null}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Labels on the requests that made a decision, one block per signal. Counted
+ * over decisions: an inherited turn made none, so counting it would weigh a
+ * long session's one decision by its length.
+ */
+function SignalDistribution({ signals }: { signals: UsageAuto['signals'] }) {
+  const bySignal = new Map<string, UsageAuto['signals']>()
+  for (const s of signals) bySignal.set(s.signal, [...(bySignal.get(s.signal) ?? []), s])
+  return (
+    <div>
+      <div className="mb-2 text-[12px] uppercase tracking-[0.06em] text-muted-fg">
+        Signals, over decisions made
+      </div>
+      <div className="grid gap-5 [grid-template-columns:repeat(auto-fit,minmax(260px,1fr))]">
+        {[...bySignal].map(([signal, values]) => {
+          const total = values.reduce((n, v) => n + v.decisions, 0)
+          const peak = Math.max(...values.map((v) => v.decisions))
+          return (
+            <div key={signal}>
+              <div className="mb-1.5 font-mono text-xs text-fg">{signal}</div>
+              <div className="flex flex-col gap-1">
+                {values.map((v) => (
+                  <div key={v.value} className="flex items-center gap-2 text-xs" title={`${v.decisions} decisions`}>
+                    <span className="w-[120px] shrink-0 truncate font-mono text-muted-fg">{v.value}</span>
+                    <div className="h-2 flex-1">
+                      <div
+                        className="h-full rounded-r-[4px] bg-primary"
+                        style={{ width: `${(v.decisions / peak) * 100}%` }}
+                      />
+                    </div>
+                    <span className="w-[64px] shrink-0 text-right font-mono text-muted-fg">
+                      {v.decisions} · {percent(v.decisions, total)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * What classification cost, how many calls that was, and what one costs.
+ *
+ * Every call, not only routing decisions: the signals worker labels named
+ * traffic off the request path and bills the same column. The off-path count
+ * is what separates this tile's calls from the latency tile's blocked ones.
+ * The per-call figure divides by priced calls only -- a timeout's missing cost
+ * is not a cost of zero.
+ */
+function ClassifierTile({ summary: s }: { summary: UsageReport['summary'] }) {
+  const priced = s.classifierCalls - s.classifierUnpriced
+  const offPath = s.classifierCalls - s.latency.classified
+  return (
+    <Tile
+      label="Classifier"
+      value={money(s.classifierUsd)}
+      sub={
+        s.classifierCalls === 0 ? (
+          'no calls; counted in neither figure above'
+        ) : (
+          <>
+            {compact(s.classifierCalls)} calls
+            {priced > 0 ? ` · ${money(s.classifierUsd / priced)} each` : ''}
+            {s.classifierUnpriced > 0 ? ` · ${s.classifierUnpriced} unpriced` : ''}
+            <br />
+            {compact(offPath)} off the request path · in neither figure above
+          </>
+        )
+      }
+    />
+  )
+}
+
+/**
+ * When the answer starts, and how much of the wait before it was ours.
+ *
+ * No total duration: on a streamed turn that is mostly how long the reply was.
+ * Overhead is split by routing because routing is the only thing that makes it
+ * more than a few milliseconds -- and the routed tile leads with its tail and
+ * the classifier line, because most routed requests reuse the session's
+ * decision and the median alone would say routing is free.
+ */
+function LatencyTiles({ latency: l }: { latency: UsageLatency }) {
+  const share = l.routed > 0 ? Math.round((l.classified / l.routed) * 100) : 0
+  return (
+    <TileGrid>
+      <Tile
+        label="Time to first token"
+        value={millis(l.ttftP50Ms)}
+        sub={l.ttftP50Ms === null ? 'no streamed answers' : `p50 · p95 ${millis(l.ttftP95Ms)}`}
+      />
+      <Tile
+        label="Gateway overhead · named"
+        value={millis(l.namedOverheadP50Ms)}
+        sub="p50, before the upstream saw the request"
+      />
+      <Tile
+        label="Gateway overhead · auto"
+        value={millis(l.routedOverheadP50Ms)}
+        sub={
+          l.routed === 0 ? (
+            'no routed requests'
+          ) : (
+            <>
+              p50 · p95 {millis(l.routedOverheadP95Ms)}
+              <br />
+              classifier ran on {share}% of routed
+              {l.classified > 0 ? `, p50 ${millis(l.classifierP50Ms)}` : ''}
+            </>
+          )
+        }
+      />
+    </TileGrid>
+  )
+}
+
 function DayChart({ report }: { report: UsageReport }) {
   const from = new Date(report.window.from)
   const to = new Date(report.window.to)

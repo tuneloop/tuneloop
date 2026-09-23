@@ -70,13 +70,71 @@ export interface UsageSummary {
   billedUsd: number
   /** Plan consumption: `cost_basis = 'notional'`. Never added to the above. */
   notionalUsd: number
-  /** What routing decisions cost. See the module note. */
+  /**
+   * What classification cost. See the module note. Every call, not only
+   * routing decisions: the signals queue worker labels named traffic, and a
+   * routed turn the request path did not classify, off the request path, and
+   * that spend lands in the same column.
+   */
   classifierUsd: number
+  /** Rows carrying a classifier call, from either producer. */
+  classifierCalls: number
+  /**
+   * Calls with no cost figure -- a timeout, typically. A per-call cost divides
+   * by `classifierCalls - classifierUnpriced`, not by all of them.
+   */
+  classifierUnpriced: number
   /** Rows carrying no dollar figure at all. **Not zero-cost rows.** */
   unpriced: number
-  /** Milliseconds. Null when the window holds no rows. */
-  p50DurationMs: number | null
-  p95DurationMs: number | null
+  latency: Latency
+}
+
+/**
+ * Latency, as the two figures that are actually latency.
+ *
+ * **Not total duration.** On a streamed coding-agent turn that is mostly how
+ * long the answer was: a p50 of five seconds says the replies ran to ~400
+ * tokens, not that anything was slow. So what is reported is when the answer
+ * started, and how much of the wait before that was ours.
+ *
+ * Every figure is milliseconds, and null rather than zero when no row
+ * qualifies: a p95 of zero is a claim about latency, and "no requests" is not
+ * one.
+ */
+export interface Latency {
+  /**
+   * Client-observed time to first byte, on successful **streamed** requests
+   * only. An unstreamed response's first byte is its whole body, and a failure
+   * is not an answer starting. One figure, not split by routing: routed and
+   * named traffic go to different models, and the split would show the model
+   * mix rather than what routing costs.
+   */
+  ttftP50Ms: number | null
+  ttftP95Ms: number | null
+  /**
+   * `dispatch_ms` -- arrival to the answering upstream seeing the request --
+   * on named traffic, where it is auth, lookup and header work and nothing
+   * else.
+   */
+  namedOverheadP50Ms: number | null
+  /**
+   * The same on routed traffic, with a p95 because the median hides the
+   * classifier: most routed requests reuse the session's decision and never
+   * call it, so its cost lives in the tail. Includes the round trip of any
+   * option that refused before failover, which also happened before the
+   * answering upstream saw the request.
+   */
+  routedOverheadP50Ms: number | null
+  routedOverheadP95Ms: number | null
+  /** Routed requests, the denominator for `classified`. */
+  routed: number
+  /**
+   * Routed requests the classifier blocked. See `BLOCKED` for how that is
+   * told apart from a worker's label on the same kind of row.
+   */
+  classified: number
+  /** How long it blocked for, over `classified`. */
+  classifierP50Ms: number | null
 }
 
 export interface DayRow {
@@ -153,6 +211,194 @@ export interface RequestRow {
 }
 
 /**
+ * What `model: auto` did: where it sent traffic, and how it decided.
+ *
+ * Routed rows only -- `route_model IS NOT NULL`, the same line `ModelRow.routed`
+ * draws.
+ *
+ * **`costUsd` sums billed and notional**, against the module note, and on
+ * purpose: this is a share -- how the routed spend divides across tiers -- and
+ * a share is the same question whichever way a row is paid for. It lives here
+ * and not on `UsageSummary`, whose contract is that no such total exists; a
+ * figure for money owed still has to come from `billedUsd`. Unpriced rows are
+ * in the request counts and add nothing to the cost.
+ */
+export interface AutoRouting {
+  requests: number
+  costUsd: number
+  /** By tier, in tier order. */
+  byTier: Array<{ tier: string; requests: number; costUsd: number }>
+  /** By the model served, grouped under its tier. */
+  byModel: Array<{ tier: string; model: string; requests: number; costUsd: number }>
+  /**
+   * How each routed request was decided, as three of `route_reason`'s values.
+   * The rest -- fallbacks, timeouts, a tier that could not take the request --
+   * are left out on purpose, so these need not sum to `requests`.
+   */
+  decisions: { ruleMatched: number; noRule: number; inherited: number }
+  /**
+   * Every label on a request that made a decision, by signal and value.
+   *
+   * Over **decisions, not requests**: an inherited turn reuses a decision,
+   * and on prod most routed requests (73-93%) are inherited. It usually carries no
+   * labels, and when the queue worker wrote some afterwards, counting them
+   * would count the session's decision twice.
+   */
+  signals: Array<{ signal: string; value: string; decisions: number }>
+  savings: AutoSavings
+}
+
+/**
+ * What routed traffic cost, against what it would have cost had every request
+ * gone to the default model. **An estimate**: `docs/auto-routing.md` §10 --
+ * without a holdout arm the counterfactual is modelled, not measured.
+ *
+ * The method, and why each piece is there:
+ *
+ * - **Actual is `cost_usd` as recorded**, so this reconciles with every other
+ *   figure on the page. Unpriced rows are left out of both sides.
+ * - **The default tier's own rows are held at what they cost.** A t3 request
+ *   served on Opus 5.5 is the tier's choice, and Opus 5.5 is *cheaper* than
+ *   Opus 5 -- repricing it would credit routing with a saving it did not make.
+ * - **Everything else is repriced at Opus 5 rates, token for token**, output
+ *   included: it assumes Opus would have written as much.
+ * - **The cache split is corrected at switches only.** A request whose
+ *   lineage (session and subagent) had just been served by a different model
+ *   rebuilt a prefix that staying put would have read, so the counterfactual
+ *   reads it -- provided the previous call was within the cache TTL and the
+ *   prompt did not shrink. That correction also charges an escalation's
+ *   rebuild back on Opus to routing. It is applied at switches and nowhere
+ *   else because re-splitting every row "as if warm" failed calibration on
+ *   prod: on unswitched sessions, where the counterfactual must equal what
+ *   was paid, it overpredicted by 38%.
+ *
+ * Hardcoded to one organization's shape for now: the default tier is `t3` and
+ * its model Opus 5. A lineage's first request in the window has no
+ * predecessor to compare with, so a switch across the window's start is
+ * missed.
+ */
+export interface AutoSavings {
+  defaultModel: string
+  /** Priced routed requests, the rows both figures cover. */
+  requests: number
+  actualUsd: number
+  /** The counterfactual. What was saved is this less `actualUsd`. */
+  defaultUsd: number
+}
+
+const DEFAULT_TIER = 't3'
+const DEFAULT_MODEL = 'claude-opus-5'
+/** Opus 5, USD per million tokens, from `crates/core/data/models.json`. */
+const OPUS_5 = { input: 5, output: 25, write5m: 6.25, write1h: 10, read: 0.5 }
+
+/** `route_reason`s that are a decision being made now. */
+const DECIDED = `route_reason IN ('rule_matched', 'no_rule')`
+
+const ROUTED = `route_model IS NOT NULL`
+
+export async function autoRouting(db: DB, orgId: string, window: UsageWindow): Promise<AutoRouting> {
+  const tier = `coalesce(route_tier, '(no tier)')`
+  const writeRate = `(share_1h * ${OPUS_5.write1h} + (1 - share_1h) * ${OPUS_5.write5m})`
+  const [totals, byTier, byModel, signals, savings] = await Promise.all([
+    db.get<Record<string, number>>(
+      `SELECT count(*)::int AS requests,
+              coalesce(sum(cost_usd), 0)::float8 AS "costUsd",
+              count(*) FILTER (WHERE route_reason = 'rule_matched')::int AS "ruleMatched",
+              count(*) FILTER (WHERE route_reason = 'no_rule')::int AS "noRule",
+              count(*) FILTER (WHERE route_reason = 'inherited')::int AS inherited
+         FROM requests WHERE ${SCOPE} AND ${ROUTED}`,
+      params(orgId, window),
+    ),
+    db.all<Record<string, unknown>>(
+      `SELECT ${tier} AS tier, count(*)::int AS requests,
+              coalesce(sum(cost_usd), 0)::float8 AS "costUsd"
+         FROM requests WHERE ${SCOPE} AND ${ROUTED}
+        GROUP BY 1 ORDER BY 1`,
+      params(orgId, window),
+    ),
+    db.all<Record<string, unknown>>(
+      `SELECT ${tier} AS tier, route_model AS model, count(*)::int AS requests,
+              coalesce(sum(cost_usd), 0)::float8 AS "costUsd"
+         FROM requests WHERE ${SCOPE} AND ${ROUTED}
+        GROUP BY 1, 2 ORDER BY 1, count(*) DESC, 2`,
+      params(orgId, window),
+    ),
+    db.all<Record<string, unknown>>(
+      `SELECT s.key AS signal, s.value, count(*)::int AS decisions
+         FROM requests, jsonb_each_text(signals) AS s
+        WHERE ${SCOPE} AND ${ROUTED} AND ${DECIDED}
+        GROUP BY 1, 2 ORDER BY 1, count(*) DESC, 2`,
+      params(orgId, window),
+    ),
+    db.get<Record<string, number>>(
+      `WITH lineage AS (
+         SELECT route_tier, route_model, received_at, cost_usd, input_tokens, output_tokens,
+                cache_read_tokens AS rd, cache_creation_tokens AS wr,
+                cache_creation_5m AS w5, cache_creation_1h AS w1h,
+                lag(route_model) OVER w AS prev_model,
+                lag(received_at) OVER w AS prev_at,
+                lag(cache_read_tokens + cache_creation_tokens) OVER w AS prev_cached,
+                bool_or(cache_creation_1h > 0) OVER (PARTITION BY coalesce(session_id, id), agent_id)
+                  AS uses_1h
+           FROM requests
+          WHERE ${SCOPE} AND ${ROUTED} AND cost_usd IS NOT NULL
+            AND input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens > 0
+         WINDOW w AS (PARTITION BY coalesce(session_id, id), agent_id ORDER BY received_at, id)
+       ), switched AS (
+         SELECT *,
+                prev_model IS NOT NULL AND prev_model <> route_model
+                  AND received_at - prev_at
+                      <= CASE WHEN uses_1h THEN interval '1 hour' ELSE interval '5 minutes' END
+                  AND rd + wr >= prev_cached AS warm,
+                CASE WHEN w5 + w1h > 0 THEN w1h::float8 / (w5 + w1h)
+                     WHEN uses_1h THEN 1.0 ELSE 0.0 END AS share_1h
+           FROM lineage
+       ), split AS (
+         SELECT *,
+                CASE WHEN warm THEN greatest(prev_cached, rd) ELSE rd END AS rd_cf,
+                CASE WHEN warm THEN rd + wr - greatest(prev_cached, rd) ELSE wr END AS wr_cf
+           FROM switched
+       )
+       SELECT count(*)::int AS requests,
+              coalesce(sum(cost_usd), 0)::float8 AS "actualUsd",
+              coalesce(sum(CASE WHEN route_tier = '${DEFAULT_TIER}'
+                THEN cost_usd + ((rd_cf - rd) * ${OPUS_5.read} + (wr_cf - wr) * ${writeRate}) / 1e6
+                ELSE (input_tokens * ${OPUS_5.input} + rd_cf * ${OPUS_5.read}
+                      + wr_cf * ${writeRate} + output_tokens * ${OPUS_5.output}) / 1e6
+              END), 0)::float8 AS "defaultUsd"
+         FROM split`,
+      params(orgId, window),
+    ),
+  ])
+  const share = (row: Record<string, unknown>) => ({
+    requests: Number(row.requests),
+    costUsd: Number(row.costUsd),
+  })
+  return {
+    requests: Number(totals?.requests ?? 0),
+    costUsd: Number(totals?.costUsd ?? 0),
+    byTier: byTier.map((row) => ({ tier: String(row.tier), ...share(row) })),
+    byModel: byModel.map((row) => ({ tier: String(row.tier), model: String(row.model), ...share(row) })),
+    decisions: {
+      ruleMatched: Number(totals?.ruleMatched ?? 0),
+      noRule: Number(totals?.noRule ?? 0),
+      inherited: Number(totals?.inherited ?? 0),
+    },
+    signals: signals.map((row) => ({
+      signal: String(row.signal),
+      value: String(row.value),
+      decisions: Number(row.decisions),
+    })),
+    savings: {
+      defaultModel: DEFAULT_MODEL,
+      requests: Number(savings?.requests ?? 0),
+      actualUsd: Number(savings?.actualUsd ?? 0),
+      defaultUsd: Number(savings?.defaultUsd ?? 0),
+    },
+  }
+}
+
+/**
  * The model a row was actually served on.
  *
  * `route_model` is the gateway id a routing decision chose and is **null on
@@ -164,6 +410,19 @@ export interface RequestRow {
  * pin.
  */
 const SERVED_MODEL = `coalesce(route_model, model_requested, '(unnamed)')`
+
+/**
+ * A classifier call the request waited for.
+ *
+ * No column says which producer wrote `classifier_ms` -- the queue worker's
+ * write-back fills the same one -- so this reads it off the structure. The
+ * request path's call happens before dispatch, and `Timings::classified` nests
+ * it inside `dispatch_ms`, so it can never exceed it. The worker's runs after
+ * the fact and is unrelated to dispatch: on prod its labels on inherited
+ * routed turns run ~700ms against a dispatch of a few. Named traffic never
+ * runs the request-path classifier, so `route_model` rules it out first.
+ */
+const BLOCKED = `route_model IS NOT NULL AND classifier_ms <= dispatch_ms`
 
 /** The window predicate, and the only place `org_id` is applied. */
 const SCOPE = `org_id = $1 AND received_at >= $2 AND received_at < $3`
@@ -238,8 +497,27 @@ export async function usageSummary(
             -- Reported, never folded into either total above: there is no
             -- classifier_cost_basis column, so nothing says which kind it is.
             coalesce(sum(classifier_cost_usd), 0)::float8 AS "classifierUsd",
-            percentile_disc(0.5) WITHIN GROUP (ORDER BY duration_ms)::bigint  AS "p50DurationMs",
-            percentile_disc(0.95) WITHIN GROUP (ORDER BY duration_ms)::bigint AS "p95DurationMs"
+            count(*) FILTER (WHERE classifier_ms IS NOT NULL OR classifier_cost_usd IS NOT NULL)::int
+              AS "classifierCalls",
+            count(*) FILTER (WHERE classifier_ms IS NOT NULL AND classifier_cost_usd IS NULL)::int
+              AS "classifierUnpriced",
+            -- Latency; see the Latency interface. percentile_disc skips nulls, so a row
+            -- that never dispatched or never got a first byte drops out rather
+            -- than counting as zero.
+            percentile_disc(0.5) WITHIN GROUP (ORDER BY ttft_ms)
+              FILTER (WHERE stream AND status < 400)::bigint AS "ttftP50Ms",
+            percentile_disc(0.95) WITHIN GROUP (ORDER BY ttft_ms)
+              FILTER (WHERE stream AND status < 400)::bigint AS "ttftP95Ms",
+            percentile_disc(0.5) WITHIN GROUP (ORDER BY dispatch_ms)
+              FILTER (WHERE route_model IS NULL)::bigint AS "namedOverheadP50Ms",
+            percentile_disc(0.5) WITHIN GROUP (ORDER BY dispatch_ms)
+              FILTER (WHERE route_model IS NOT NULL)::bigint AS "routedOverheadP50Ms",
+            percentile_disc(0.95) WITHIN GROUP (ORDER BY dispatch_ms)
+              FILTER (WHERE route_model IS NOT NULL)::bigint AS "routedOverheadP95Ms",
+            count(*) FILTER (WHERE route_model IS NOT NULL)::int AS routed,
+            count(*) FILTER (WHERE ${BLOCKED})::int AS classified,
+            percentile_disc(0.5) WITHIN GROUP (ORDER BY classifier_ms)
+              FILTER (WHERE ${BLOCKED})::bigint AS "classifierP50Ms"
        FROM requests WHERE ${SCOPE}`,
     params(orgId, window),
   )
@@ -251,12 +529,25 @@ export async function usageSummary(
     billedUsd: Number(row?.billedUsd ?? 0),
     notionalUsd: Number(row?.notionalUsd ?? 0),
     classifierUsd: Number(row?.classifierUsd ?? 0),
+    classifierCalls: Number(row?.classifierCalls ?? 0),
+    classifierUnpriced: Number(row?.classifierUnpriced ?? 0),
     unpriced: Number(row?.unpriced ?? 0),
-    // Null rather than 0 for an empty window: a p95 of zero is a claim about
-    // latency, and "no requests" is not one.
-    p50DurationMs: row?.p50DurationMs == null ? null : Number(row.p50DurationMs),
-    p95DurationMs: row?.p95DurationMs == null ? null : Number(row.p95DurationMs),
+    latency: {
+      ttftP50Ms: ms(row?.ttftP50Ms),
+      ttftP95Ms: ms(row?.ttftP95Ms),
+      namedOverheadP50Ms: ms(row?.namedOverheadP50Ms),
+      routedOverheadP50Ms: ms(row?.routedOverheadP50Ms),
+      routedOverheadP95Ms: ms(row?.routedOverheadP95Ms),
+      routed: Number(row?.routed ?? 0),
+      classified: Number(row?.classified ?? 0),
+      classifierP50Ms: ms(row?.classifierP50Ms),
+    },
   }
+}
+
+/** Null stays null: see `Latency` on why a missing percentile is not zero. */
+function ms(value: number | null | undefined): number | null {
+  return value == null ? null : Number(value)
 }
 
 /**

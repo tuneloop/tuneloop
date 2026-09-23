@@ -21,6 +21,7 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import {
+  autoRouting,
   canReadUsage,
   recentRequests,
   unpricedReasons,
@@ -125,10 +126,11 @@ export function registerUsageRoutes(app: FastifyInstance, deps: UsageDeps): void
     if (!window) return
     const viewer = viewerOf(request)
 
-    // In parallel: five independent reads over the same index range, and none
+    // In parallel: six independent reads over the same index range, and none
     // of them depends on another's answer.
-    const [summary, byDay, byModel, byKey, unpriced] = await Promise.all([
+    const [summary, auto, byDay, byModel, byKey, unpriced] = await Promise.all([
       usageSummary(deps.db, viewer.orgId, window),
+      autoRouting(deps.db, viewer.orgId, window),
       usageByDay(deps.db, viewer.orgId, window),
       usageByModel(deps.db, viewer.orgId, window),
       usageByKey(deps.db, viewer.orgId, window),
@@ -141,6 +143,7 @@ export function registerUsageRoutes(app: FastifyInstance, deps: UsageDeps): void
       // the default. Days are UTC; see `usageByDay`.
       window: { from: window.from.toISOString(), to: window.to.toISOString() },
       summary,
+      auto,
       byDay,
       byModel,
       byKey,
