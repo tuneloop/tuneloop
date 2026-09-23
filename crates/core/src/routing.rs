@@ -55,7 +55,7 @@ use serde::Deserialize;
 use crate::cache::Warmth;
 use crate::capability::{Capabilities, Demands};
 use crate::config::Wire;
-use crate::pricing::ModelPrice;
+use crate::pricing::{CacheTtl, ModelPrice, Rates};
 use crate::registry::Registry;
 use crate::signal::{Labels, Signal, Signals};
 use crate::turn::HarnessPrompt;
@@ -896,6 +896,15 @@ pub struct ModelFacts {
     /// Collapsing them would make a rate limit look like a missing credential
     /// in the only column that could tell them apart.
     pub down: bool,
+    /// The TTL this request's cache writes would carry if this model served
+    /// it, which prices both the rebuild and every token a call appends.
+    ///
+    /// A fact about the *pair*, not the model: the client's own breakpoint
+    /// where the body reaches a Messages upstream as sent, and five minutes
+    /// where the gateway converted it (`translate::mark_anthropic_cache_points`
+    /// writes breakpoints that name no TTL). The gateway knows both halves;
+    /// see `app::write_ttl`.
+    pub write_ttl: CacheTtl,
 }
 
 /// How [`Routing::resolve`] asks about a model it is thinking of routing to.
@@ -1677,9 +1686,10 @@ impl Routing {
                 ..hold
             };
         };
+        let rates = |facts: ModelFacts| facts.price.map(|price| price.rates(facts.write_ttl));
         let (Some(from), Some(to)) = (
-            models.look_up(&model).and_then(|facts| facts.price),
-            models.look_up(&target.model).and_then(|facts| facts.price),
+            models.look_up(&model).and_then(rates),
+            models.look_up(&target.model).and_then(rates),
         ) else {
             // A downgrade that cannot be priced is one that cannot be
             // justified. Escalation already went through above, so refusing
@@ -1711,15 +1721,29 @@ impl Routing {
         route
     }
 
-    /// §2's arithmetic:
+    /// §2's arithmetic, over `H` calls that each append `g` tokens:
     ///
     /// ```text
     /// held   = min(target_prefix_tokens, prefix_tokens)
     /// build  = prefix_tokens - held
-    /// stay   = Σᵢ readᵢ · pin$   · cache_read_rate            + Σᵢ outᵢ · pin$   · output_rate
-    /// switch = build · fresh$ · cache_write_rate + held · fresh$ · cache_read_rate
-    ///                + Σᵢ₌₁ readᵢ · fresh$ · cache_read_rate + Σᵢ outᵢ · fresh$ · output_rate
+    /// stay   = Σᵢ₌₀ (prefix + i·g) · pin.read               + H · g · pin.write   + H · out · pin.output
+    /// switch = build · fresh.write + held · fresh.read
+    ///        + Σᵢ₌₁ (prefix + i·g) · fresh.read             + H · g · fresh.write + H · out · fresh.output
     /// ```
+    ///
+    /// `write` is [`ModelPrice::write_at`] the TTL the request would carry to
+    /// that model ([`ModelFacts::write_ttl`]): its cache-write rate, or its
+    /// input rate on a host that bills no cache creation -- whose `0.0` write
+    /// rate otherwise priced every rebuild onto it at nothing.
+    ///
+    /// `g` is what each call appends to the prompt, and it is set to
+    /// `output_tokens_per_call`: the previous call's output coming back as
+    /// input. That is a floor -- tool results ride along too, and on the
+    /// cluster the whole of it measured about 2.7x the output -- but every
+    /// appended token is written on whichever model serves it, and the cheaper
+    /// tier is the one with the cheaper write, so the floor errs toward
+    /// holding. Without the term at all, a model whose writes cost 3x the
+    /// target's was charged nothing for them.
     ///
     /// `prefix_tokens` is `read₀ + write₀` — `Warmth::Warm { tokens }`, an
     /// observation of what the provider actually reported rather than an
@@ -1732,17 +1756,17 @@ impl Routing {
     /// TTL. `0` is a cold target, and prices exactly as this did before a target
     /// was ever probed.
     ///
-    /// The rebuild is priced at the **5-minute** write rate. That is a
-    /// measurement rather than a default: 2,589 of 2,651 `cache_control`
-    /// breakpoints in the captured corpus declare no TTL, which Anthropic reads
-    /// as 5 minutes, against 62 that ask for an hour. The 2.3% tail is
-    /// under-priced by the ratio between the two write rates, which biases
-    /// those toward switching; `Anchors` already carries the per-anchor TTL if
-    /// that ever stops being a rounding error.
+    /// **The TTL is the request's, not a constant.** It was priced at five
+    /// minutes on the strength of the replay corpus, where 2,589 of 2,651
+    /// breakpoints declared no TTL. On the cluster it follows the credential:
+    /// Claude Code on a subscription writes 70-100% of its cache at the hour
+    /// rate, on an API key 0-25%. At Anthropic's 2x against 1.25x input, a
+    /// five-minute price under-stated a subscription rebuild onto Claude by
+    /// 1.6x -- toward switching.
     pub fn expected_value(
         &self,
-        incumbent: ModelPrice,
-        target: ModelPrice,
+        incumbent: Rates,
+        target: Rates,
         prefix_tokens: u64,
         target_prefix_tokens: u64,
     ) -> Ev {
@@ -1751,7 +1775,19 @@ impl Routing {
         let output = (self.output_tokens_per_call as f64) * calls;
         let per_million = |tokens: f64, rate: f64| tokens * rate / 1_000_000.0;
 
-        let stay = per_million(prefix * calls, incumbent.cache_read)
+        // What each call appends to the prompt: the previous call's output
+        // coming back as input, plus whatever tool results ride with it.
+        // `output_tokens_per_call` is the floor of that -- it counts the output
+        // and none of the tool results -- and the floor is the side to err on,
+        // because every appended token is written on whichever model serves it
+        // and the cheaper tier is the one with the cheaper write. On the
+        // cluster the whole of it measured about 2.7x the output alone.
+        let appended = self.output_tokens_per_call as f64;
+        // Call i reads the prefix plus the i calls' worth appended before it.
+        let grown = appended * calls * (calls - 1.0) / 2.0;
+
+        let stay = per_million(prefix * calls + grown, incumbent.read)
+            + per_million(appended * calls, incumbent.write)
             + per_million(output, incumbent.output);
 
         // Only the *first* call differs: it splits into what the target already
@@ -1767,9 +1803,10 @@ impl Routing {
         let held = target_prefix_tokens.min(prefix_tokens) as f64;
         let build = prefix - held;
 
-        let switch = per_million(build, target.cache_write_5m)
-            + per_million(held, target.cache_read)
-            + per_million(prefix * (calls - 1.0), target.cache_read)
+        let switch = per_million(build, target.write)
+            + per_million(held, target.read)
+            + per_million(prefix * (calls - 1.0) + grown, target.read)
+            + per_million(appended * calls, target.write)
             + per_million(output, target.output);
 
         Ev {
@@ -2215,6 +2252,7 @@ pub fn unpriced(_gateway_model: &str) -> Option<ModelFacts> {
         price: None,
         unavailable: false,
         down: false,
+        write_ttl: CacheTtl::FiveMinutes,
     })
 }
 
@@ -2417,6 +2455,7 @@ rules:
                 price: None,
                 unavailable: false,
                 down: self.0.contains(&gateway_model),
+                write_ttl: CacheTtl::FiveMinutes,
             })
         }
     }
@@ -2736,6 +2775,7 @@ rules:
                     price: None,
                     unavailable: gateway_model == "t1-first",
                     down: false,
+                    write_ttl: CacheTtl::FiveMinutes,
                 })
             }
         }
@@ -2759,6 +2799,7 @@ rules:
             price: None,
             unavailable: false,
             down: true,
+            write_ttl: CacheTtl::FiveMinutes,
         };
         assert!(facts.down && !facts.unavailable);
     }
@@ -2889,6 +2930,12 @@ rules:
         }
     }
 
+    /// [`price`] at the five-minute TTL, in the shape [`Routing::expected_value`]
+    /// takes.
+    fn rates(input: f64, output: f64) -> Rates {
+        price(input, output).rates(CacheTtl::FiveMinutes)
+    }
+
     fn priced(model: &str) -> Option<ModelFacts> {
         let price = match model {
             "bedrock-claude-haiku-4-5" => price(1.0, 5.0),
@@ -2900,6 +2947,7 @@ rules:
             price: Some(price),
             unavailable: false,
             down: false,
+            write_ttl: CacheTtl::FiveMinutes,
         })
     }
 
@@ -4055,7 +4103,7 @@ rules:
     #[test]
     fn a_threshold_above_the_saving_holds() {
         let base = format!("{TIERS}\nhorizon_calls: 20");
-        let ev = routing(&base).expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000, 0);
+        let ev = routing(&base).expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 100_000, 0);
         assert!(ev.saving_usd() > 0.0, "{ev:?}");
 
         let damped = routing(&format!(
@@ -4246,6 +4294,7 @@ rules:
                 price: Some(price(1.0, 5.0)),
                 unavailable: true,
                 down: false,
+                write_ttl: CacheTtl::FiveMinutes,
             })
         };
         let route = routing(TIERS).resolve(
@@ -4443,21 +4492,62 @@ rules:
 
     /// §2's formula, checked against arithmetic done by hand rather than
     /// against itself. Sonnet → Haiku, a 100k warm prefix, three calls of 350
-    /// output tokens each.
+    /// output tokens each -- and each call appending 350 tokens to the prompt,
+    /// the output coming back as the next call's input.
     #[test]
     fn the_expected_value_is_the_formula_in_the_design() {
         let routing = routing(TIERS);
-        let ev = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000, 0);
+        let ev = routing.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 100_000, 0);
 
-        // stay: 3 calls read 100k at Sonnet's 0.30/M, plus 1,050 output at 15/M
-        let stay = 300_000.0 * 0.30 / 1e6 + 1_050.0 * 15.0 / 1e6;
-        // switch: build 100k once at Haiku's 1.25/M, read it twice at 0.10/M,
-        // then 1,050 output at 5/M
-        let switch = 100_000.0 * 1.25 / 1e6 + 200_000.0 * 0.10 / 1e6 + 1_050.0 * 5.0 / 1e6;
+        // The prompt grows 350 a call, so the three calls read 100k, 100.35k
+        // and 100.7k: 1,050 more than three flat reads.
+        //
+        // stay: those reads at Sonnet's 0.30/M, the 3 x 350 appended tokens
+        // written at its 3.75/M, and 1,050 output at 15/M
+        let stay = 301_050.0 * 0.30 / 1e6 + 1_050.0 * 3.75 / 1e6 + 1_050.0 * 15.0 / 1e6;
+        // switch: build 100k once at Haiku's 1.25/M, read the grown prefix on
+        // the two calls after it at 0.10/M, write the appended tokens at its
+        // 1.25/M, then 1,050 output at 5/M
+        let switch = 100_000.0 * 1.25 / 1e6
+            + 201_050.0 * 0.10 / 1e6
+            + 1_050.0 * 1.25 / 1e6
+            + 1_050.0 * 5.0 / 1e6;
 
         assert!((ev.stay_usd - stay).abs() < 1e-12, "{ev:?} vs {stay}");
         assert!((ev.switch_usd - switch).abs() < 1e-12, "{ev:?} vs {switch}");
         assert!((ev.saving_usd() - (stay - switch)).abs() < 1e-12);
+    }
+
+    /// A host that bills no cache writes still bills the prefix. Fireworks
+    /// publishes no cache-creation rate and its catalog row says `0.0`, which is
+    /// right for `cost_of`: its usage carries no creation counter, the uncached
+    /// prefix arrives as plain input and is billed at the input rate. A rebuild
+    /// is priced *before* any usage exists, so reading that `0.0` literally
+    /// priced re-sending a 100k prefix at nothing -- and made every downgrade to
+    /// such a host look free, in the expensive direction.
+    #[test]
+    fn a_host_with_no_cache_write_rate_rebuilds_at_its_input_rate() {
+        let routing = routing(TIERS);
+        let no_write_rate = ModelPrice {
+            cache_write_5m: 0.0,
+            cache_write_1h: 0.0,
+            ..price(1.0, 5.0)
+        };
+        let ev = routing.expected_value(
+            rates(3.0, 15.0),
+            no_write_rate.rates(CacheTtl::FiveMinutes),
+            100_000,
+            0,
+        );
+
+        // build 100k once at the 1.00/M input rate, not at 0.00; read the grown
+        // prefix twice at 0.10/M; the 1,050 appended tokens are uncached input
+        // too, at 1.00/M; then 1,050 output at 5/M
+        let switch = 100_000.0 * 1.0 / 1e6
+            + 201_050.0 * 0.10 / 1e6
+            + 1_050.0 * 1.0 / 1e6
+            + 1_050.0 * 5.0 / 1e6;
+        assert!((ev.switch_usd - switch).abs() < 1e-12, "{ev:?} vs {switch}");
     }
 
     /// The prefix is the thing that makes a switch expensive, so a bigger one
@@ -4466,8 +4556,8 @@ rules:
     #[test]
     fn a_bigger_prefix_favours_staying() {
         let routing = routing(&format!("{TIERS}\nhorizon_calls: 2"));
-        let small = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 1_000, 0);
-        let large = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 10_000_000, 0);
+        let small = routing.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 1_000, 0);
+        let large = routing.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 10_000_000, 0);
         assert!(
             small.saving_usd() > 0.0,
             "a small prefix is cheap to rebuild"
@@ -4482,12 +4572,12 @@ rules:
     #[test]
     fn a_horizon_of_zero_is_clamped_rather_than_multiplying_everything_out() {
         let zero = routing(&format!("{TIERS}\nhorizon_calls: 0"));
-        let ev = zero.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000, 0);
+        let ev = zero.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 100_000, 0);
         assert_eq!(
             ev,
             routing(&format!("{TIERS}\nhorizon_calls: 1")).expected_value(
-                price(3.0, 15.0),
-                price(1.0, 5.0),
+                rates(3.0, 15.0),
+                rates(1.0, 5.0),
                 100_000,
                 0
             )
@@ -4496,6 +4586,39 @@ rules:
             ev.saving_usd() < 0.0,
             "one call cannot pay back a 100k rebuild"
         );
+    }
+
+    /// The TTL the request carries prices both the rebuild and the appended
+    /// tokens, and on Anthropic's list the hour costs 1.6x the five minutes.
+    ///
+    /// One pair of models, one prefix, **only the TTL changes**. Sonnet → Haiku
+    /// at 20k tokens: at five-minute rates the rebuild pays back inside the
+    /// horizon and the turn moves; at hour rates -- what Claude Code asks for
+    /// on a subscription -- it does not, and the lineage holds.
+    #[test]
+    fn a_request_asking_for_the_hour_is_priced_at_the_hour_rate() {
+        struct Ttl(CacheTtl);
+        impl Models for Ttl {
+            fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
+                priced(gateway_model).map(|facts| ModelFacts {
+                    write_ttl: self.0,
+                    ..facts
+                })
+            }
+        }
+        let routing = routing(TIERS);
+        let basis = || asked("coding:explore", warm("bedrock-claude-sonnet-5", 20_000));
+
+        let five = routing.resolve(basis(), &Ttl(CacheTtl::FiveMinutes), &nothing());
+        assert_eq!(
+            five.model, "bedrock-claude-haiku-4-5",
+            "cheap enough to rebuild"
+        );
+        assert_eq!(five.reason, RouteReason::RuleMatched);
+
+        let hour = routing.resolve(basis(), &Ttl(CacheTtl::OneHour), &nothing());
+        assert_eq!(hour.model, "bedrock-claude-sonnet-5", "not at 2x input");
+        assert_eq!(hour.reason, RouteReason::Inherited);
     }
 
     // --- what the target already holds -------------------------------------
@@ -4548,14 +4671,16 @@ rules:
     #[test]
     fn a_target_holding_more_than_the_incumbent_is_clamped_not_credited_twice() {
         let routing = routing(&format!("{TIERS}\nhorizon_calls: 3"));
-        let all = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000, 100_000);
-        let more = routing.expected_value(price(3.0, 15.0), price(1.0, 5.0), 100_000, 10_000_000);
+        let all = routing.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 100_000, 100_000);
+        let more = routing.expected_value(rates(3.0, 15.0), rates(1.0, 5.0), 100_000, 10_000_000);
 
         assert_eq!(more, all, "credit past the prefix is not credit");
 
-        // The whole prefix held: read it three times at Haiku's 0.10/M and pay
-        // no write at all, plus 1,050 output at 5/M. Nothing negative anywhere.
-        let switch = 300_000.0 * 0.10 / 1e6 + 1_050.0 * 5.0 / 1e6;
+        // The whole prefix held: read it (and what the calls append) three
+        // times at Haiku's 0.10/M, write no rebuild at all -- only the 1,050
+        // appended tokens, at 1.25/M -- plus 1,050 output at 5/M. Nothing
+        // negative anywhere.
+        let switch = 301_050.0 * 0.10 / 1e6 + 1_050.0 * 1.25 / 1e6 + 1_050.0 * 5.0 / 1e6;
         assert!(
             (all.switch_usd - switch).abs() < 1e-12,
             "{all:?} vs {switch}"

@@ -90,18 +90,49 @@ bias the whole ladder has; they only look contradictory written side by side.
 
 ### The arithmetic
 
-From PLAN.md §3, with one correction — see below:
+From PLAN.md §3, with three corrections — see below:
 
 ```
 prefix = read₀ + write₀
 held   = min(held[target], prefix)           # what the target is already holding
 build  = prefix − held
+g      = output_tokens_per_call              # what each call appends; a floor
 
-stay   = Σᵢ readᵢ · pin$   · cache_read_rate            + Σᵢ outᵢ · pin$   · output_rate
-switch = build · fresh$ · cache_write_rate + held · fresh$ · cache_read_rate
-                + Σᵢ₌₁ readᵢ · fresh$ · cache_read_rate + Σᵢ outᵢ · fresh$ · output_rate
+stay   = Σᵢ₌₀ (prefix + i·g) · pin.read   + H · g · pin.write   + H · out · pin.output
+switch = build · fresh.write + held · fresh.read
+       + Σᵢ₌₁ (prefix + i·g) · fresh.read + H · g · fresh.write + H · out · fresh.output
 move when stay − switch > threshold
 ```
+
+**`write` is a rate at the request's TTL, and never zero** (`ModelPrice::write_at`):
+
+- The price table records `0.0` as the write rate for hosts that bill no cache
+  creation — every Fireworks row, and the `-` rows of `opencode-go` (20 of 28,
+  including t1's first two options). That is right for pricing usage, since
+  they report no creation tokens, and wrong for pricing a rebuild, which they
+  bill as plain input. Read literally, the `0.0` priced every rebuild onto
+  such a host at nothing, so any downgrade to one looked free. `write_at` falls
+  back to the input rate.
+- The TTL is the one the request would carry to that model
+  (`app::write_ttl`): the client's last breakpoint where the body reaches a
+  Messages upstream as sent, and five minutes where the gateway converted it,
+  because `translate::mark_anthropic_cache_points` writes breakpoints that
+  name no TTL. The rebuild used to be priced at five minutes on the strength
+  of the replay corpus (2,589 of 2,651 breakpoints declared none); on the
+  cluster the TTL follows the credential, and Claude Code on a subscription
+  writes 70–100% of its cache for an hour. At Anthropic's 2x against 1.25x
+  input, that under-stated a subscription rebuild onto Claude by 1.6x. A test
+  in the gateway converts a Codex body and reads the converter's TTL back, so
+  changing the converter's breakpoints fails there rather than here.
+
+**`g` is what each call appends to the prompt**, written on whichever model
+serves it. It was not priced at all, which charged a model whose writes cost 3x
+the target's nothing for them — on the session that found it, Opus 5.5 at the
+hour rate ($8/M) against qwen3.8-max ($2.50/M). It is set to
+`output_tokens_per_call`, which is a floor: the previous call's output comes
+back as input, and tool results ride along too — measured at about 2.7x the
+output alone on that session (1,907 tokens a call, 744 of them output). The
+floor errs toward holding, which is this ladder's bias everywhere else.
 
 `read₀ + write₀` is `Warmth::Warm { tokens }` — an observation of what the
 provider actually reported, not an estimate, and replayed against the next
@@ -1403,6 +1434,17 @@ closes is the one §3 named and §2's pseudocode did not implement — worth abo
 $0.115 per 100k tokens at shipped haiku rates, always in the direction of
 holding, which is why it cost savings rather than money and why nothing in
 production looked wrong.
+
+**All three rows moved when §2 started pricing what each call appends, and none
+flipped.** With `g` = the 350-token output floor, the same steps read $0.0577 vs
+$0.0675 (holds), $0.0962 vs $0.0675 (switches) and $0.0577 vs $0.0192
+(switches); the script's quoted figures were updated and it passes 46/46. That
+none flipped is the check doing its job rather than a coincidence worth
+leaning on: the growth term favours the cheaper write, and on this pair it
+narrows sonnet → haiku's losing margin from $0.0126 to $0.0098 without
+crossing it. The mock's bodies declare no TTL, so the hour-rate half of the
+same change — `write_ttl`, priced per model — is exercised by the unit tests
+instead.
 
 Getting that step to exercise the branch at all took one correction that is
 worth recording, because it is a property of the pin rather than of this change:

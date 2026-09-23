@@ -157,6 +157,9 @@ pub struct Anchors {
     /// The longest lifetime any breakpoint in this request declared, whether or
     /// not it is one we record. See [`Anchors::longest_ttl_ms`].
     longest_ttl_ms: u64,
+    /// The lifetime of the last breakpoint the client declared, if it declared
+    /// any. See [`Anchors::declared_tip_ttl_ms`].
+    tip_ttl_ms: Option<u64>,
 }
 
 impl Anchors {
@@ -212,6 +215,27 @@ impl Anchors {
     /// expire with 55 minutes of cached system prompt still live.
     pub fn longest_ttl_ms(&self) -> u64 {
         self.longest_ttl_ms
+    }
+
+    /// The lifetime the client declared on its *last* breakpoint, or `None`
+    /// where it declared none -- which includes every wire that caches without
+    /// breakpoints at all.
+    ///
+    /// The other half of [`Anchors::longest_ttl_ms`], and deliberately not the
+    /// same number: the pin has to outlive the longest-lived thing the provider
+    /// holds, but what a call's *new* tokens cost to write is decided by the
+    /// breakpoint they land under, which is the tip. A body marking its system
+    /// prompt for an hour and its last message for five minutes writes its
+    /// appended tokens at the five-minute rate.
+    ///
+    /// `None` is not "five minutes". An implicit-caching wire's `longest_ttl_ms`
+    /// is the provider's day-long retention, and reading that as an Anthropic
+    /// TTL would price every converted request at the hour rate --
+    /// `translate::mark_anthropic_cache_points` writes breakpoints that name no
+    /// TTL at all. Which TTL applies is a question about the model serving the
+    /// request as well as the request, so it is answered where both are known.
+    pub fn declared_tip_ttl_ms(&self) -> Option<u64> {
+        self.tip_ttl_ms
     }
 }
 
@@ -727,6 +751,8 @@ pub fn anchors_of(value: &serde_json::Value, wire: Wire) -> Anchors {
                     .collect(),
                 probe,
                 longest_ttl_ms: IMPLICIT_TTL_MS,
+                // No breakpoints on this wire, so none was declared.
+                tip_ttl_ms: None,
             }
         }
         Anchoring::Declared => {
@@ -752,6 +778,9 @@ pub fn anchors_of(value: &serde_json::Value, wire: Wire) -> Anchors {
                     .map(|d| d.anchor.ttl_ms)
                     .max()
                     .unwrap_or_default(),
+                // The tip's, whether or not it is recorded: a fixed tip still
+                // decides what the next write costs.
+                tip_ttl_ms: Some(tip.anchor.ttl_ms),
             }
         }
     }
@@ -1784,6 +1813,48 @@ mod tests {
         assert!(table
             .probe(scope("claude-opus-5"), &anchors, 30 * MINUTE)
             .is_warm());
+    }
+
+    /// What a call's new tokens cost to write is decided by the breakpoint they
+    /// land under, which is the last one -- not the longest-lived. A body
+    /// marking its system prompt for an hour and its last message for five
+    /// minutes holds an hour's worth of prefix and writes at five.
+    #[test]
+    fn the_last_breakpoint_decides_the_write_ttl_not_the_longest() {
+        let mixed = anth(&claude_code("hello", true).replacen(
+            r#""cache_control":{"type":"ephemeral"}"#,
+            r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#,
+            1,
+        ));
+        assert_eq!(
+            mixed.longest_ttl_ms(),
+            HOUR_TTL_MS,
+            "the system block, for the pin"
+        );
+        assert_eq!(
+            mixed.declared_tip_ttl_ms(),
+            Some(DEFAULT_TTL_MS),
+            "the message, for the write"
+        );
+
+        let hour = anth(&claude_code("hello", true).replace(
+            r#""cache_control":{"type":"ephemeral"}"#,
+            r#""cache_control":{"type":"ephemeral","ttl":"1h"}"#,
+        ));
+        assert_eq!(hour.declared_tip_ttl_ms(), Some(HOUR_TTL_MS));
+    }
+
+    /// A wire with no breakpoints declares no TTL, and says so rather than
+    /// passing off the provider's day-long retention as one.
+    #[test]
+    fn an_implicit_caching_wire_declares_no_write_ttl() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}"#,
+        )
+        .unwrap();
+        let anchors = anchors_of(&value, Wire::OpenaiResponses);
+        assert_eq!(anchors.longest_ttl_ms(), IMPLICIT_TTL_MS);
+        assert_eq!(anchors.declared_tip_ttl_ms(), None);
     }
 
     // --- the count, and which anchor carries it ----------------------------

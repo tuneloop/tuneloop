@@ -36,6 +36,73 @@ pub struct ModelPrice {
     pub cache_read: f64,
 }
 
+/// How long a cache write is asked to live, which decides what it costs.
+///
+/// Anthropic prices the two differently (1.25x and 2x input); every other list
+/// in the table carries one write rate in both columns, so there the choice
+/// changes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheTtl {
+    /// Anthropic's default, for a breakpoint that names no TTL.
+    #[default]
+    FiveMinutes,
+    /// `"ttl": "1h"` -- what Claude Code asks for on a subscription credential.
+    OneHour,
+}
+
+impl CacheTtl {
+    /// A breakpoint's lifetime as `cache::Anchors` reports it.
+    pub fn from_ms(ttl_ms: u64) -> Self {
+        if ttl_ms >= 60 * 60 * 1000 {
+            CacheTtl::OneHour
+        } else {
+            CacheTtl::FiveMinutes
+        }
+    }
+}
+
+/// The three rates a routing decision prices one model at, with the write
+/// already resolved to the TTL the request will carry to that model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rates {
+    /// What a token this model has not cached costs to send: see
+    /// [`ModelPrice::write_at`].
+    pub write: f64,
+    pub read: f64,
+    pub output: f64,
+}
+
+impl ModelPrice {
+    /// What sending a token this model has not cached costs, per million, at
+    /// this TTL: the price of a rebuild, and of every token a call appends.
+    ///
+    /// The write rate where the host charges one. A `0.0` write rate is what
+    /// the table records for a host that bills no cache creation at all --
+    /// Fireworks, the `-` rows of `opencode-go` -- and such a host bills the
+    /// uncached prefix as ordinary input. [`cost_of`] never needs this: those
+    /// hosts report no creation tokens for the zero to apply to. A rebuild is
+    /// an estimate made before any usage exists, so it does.
+    pub fn write_at(&self, ttl: CacheTtl) -> f64 {
+        let write = match ttl {
+            CacheTtl::FiveMinutes => self.cache_write_5m,
+            CacheTtl::OneHour => self.cache_write_1h,
+        };
+        if write > 0.0 {
+            write
+        } else {
+            self.input
+        }
+    }
+
+    pub fn rates(&self, ttl: CacheTtl) -> Rates {
+        Rates {
+            write: self.write_at(ttl),
+            read: self.cache_read,
+            output: self.output,
+        }
+    }
+}
+
 fn table() -> &'static BTreeMap<String, BTreeMap<String, ModelPrice>> {
     static TABLE: std::sync::OnceLock<BTreeMap<String, BTreeMap<String, ModelPrice>>> =
         std::sync::OnceLock::new();
@@ -272,6 +339,47 @@ pub fn cost_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No row in the table rebuilds a prefix for free. A `0.0` cache-write rate
+    /// is recorded for hosts that bill no cache creation (Fireworks, the `-`
+    /// rows of `opencode-go`), and those hosts bill the uncached prefix as
+    /// input -- so the rebuild falls back to the input rate, while a host that
+    /// does charge for writes keeps its own write rate.
+    #[test]
+    fn no_catalog_model_rebuilds_a_prefix_for_free() {
+        for (list, models) in table() {
+            for (model, price) in models {
+                for ttl in [CacheTtl::FiveMinutes, CacheTtl::OneHour] {
+                    assert!(
+                        price.write_at(ttl) > 0.0,
+                        "{list}/{model} would price a {ttl:?} rebuild at nothing: {price:?}"
+                    );
+                }
+            }
+        }
+
+        let fireworks = price_for("fireworks", "qwen3.8-max").expect("catalogued");
+        assert_eq!(fireworks.cache_write_5m, 0.0, "the premise of this test");
+        assert_eq!(fireworks.write_at(CacheTtl::FiveMinutes), fireworks.input);
+
+        let opencode = price_for("opencode-go", "qwen3.8-max").expect("catalogued");
+        assert_eq!(
+            opencode.write_at(CacheTtl::FiveMinutes),
+            opencode.cache_write_5m
+        );
+    }
+
+    /// The hour costs more where the host prices the two apart, and that is
+    /// Anthropic's list: 2x input against 1.25x. Priced at five minutes, a
+    /// rebuild onto Claude for a request that asked for an hour is short by
+    /// 1.6x -- in the direction that makes moving look cheap.
+    #[test]
+    fn a_one_hour_write_is_priced_at_the_hour_rate() {
+        let opus = price_for("anthropic", "claude-opus-5-5").expect("catalogued");
+        assert_eq!(opus.write_at(CacheTtl::OneHour), opus.cache_write_1h);
+        assert_eq!(opus.write_at(CacheTtl::FiveMinutes), opus.cache_write_5m);
+        assert!(opus.cache_write_1h > opus.cache_write_5m);
+    }
 
     /// A third-party host serving an Anthropic-format endpoint bills at its own
     /// rates, and the gap is not small: DeepSeek Flash priced as Claude would
