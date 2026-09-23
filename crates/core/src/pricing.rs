@@ -36,6 +36,25 @@ pub struct ModelPrice {
     pub cache_read: f64,
 }
 
+impl ModelPrice {
+    /// What sending a prefix this model has not cached costs, per million, at
+    /// the 5-minute TTL: the price of a rebuild.
+    ///
+    /// The write rate where the host charges one. A `0.0` write rate is what
+    /// the table records for a host that bills no cache creation at all --
+    /// Fireworks, the `-` rows of `opencode-go` -- and such a host bills the
+    /// uncached prefix as ordinary input. [`cost_of`] never needs this: those
+    /// hosts report no creation tokens for the zero to apply to. A rebuild is
+    /// an estimate made before any usage exists, so it does.
+    pub fn rebuild_5m(&self) -> f64 {
+        if self.cache_write_5m > 0.0 {
+            self.cache_write_5m
+        } else {
+            self.input
+        }
+    }
+}
+
 fn table() -> &'static BTreeMap<String, BTreeMap<String, ModelPrice>> {
     static TABLE: std::sync::OnceLock<BTreeMap<String, BTreeMap<String, ModelPrice>>> =
         std::sync::OnceLock::new();
@@ -272,6 +291,30 @@ pub fn cost_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No row in the table rebuilds a prefix for free. A `0.0` cache-write rate
+    /// is recorded for hosts that bill no cache creation (Fireworks, the `-`
+    /// rows of `opencode-go`), and those hosts bill the uncached prefix as
+    /// input -- so the rebuild falls back to the input rate, while a host that
+    /// does charge for writes keeps its own write rate.
+    #[test]
+    fn no_catalog_model_rebuilds_a_prefix_for_free() {
+        for (list, models) in table() {
+            for (model, price) in models {
+                assert!(
+                    price.rebuild_5m() > 0.0,
+                    "{list}/{model} would price a rebuild at nothing: {price:?}"
+                );
+            }
+        }
+
+        let fireworks = price_for("fireworks", "qwen3.8-max").expect("catalogued");
+        assert_eq!(fireworks.cache_write_5m, 0.0, "the premise of this test");
+        assert_eq!(fireworks.rebuild_5m(), fireworks.input);
+
+        let opencode = price_for("opencode-go", "qwen3.8-max").expect("catalogued");
+        assert_eq!(opencode.rebuild_5m(), opencode.cache_write_5m);
+    }
 
     /// A third-party host serving an Anthropic-format endpoint bills at its own
     /// rates, and the gap is not small: DeepSeek Flash priced as Claude would

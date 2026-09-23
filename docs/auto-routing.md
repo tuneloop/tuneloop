@@ -98,10 +98,20 @@ held   = min(held[target], prefix)           # what the target is already holdin
 build  = prefix − held
 
 stay   = Σᵢ readᵢ · pin$   · cache_read_rate            + Σᵢ outᵢ · pin$   · output_rate
-switch = build · fresh$ · cache_write_rate + held · fresh$ · cache_read_rate
+switch = build · fresh$ · rebuild_rate     + held · fresh$ · cache_read_rate
                 + Σᵢ₌₁ readᵢ · fresh$ · cache_read_rate + Σᵢ outᵢ · fresh$ · output_rate
 move when stay − switch > threshold
 ```
+
+`rebuild_rate` is the target's cache-write rate, **or its input rate where the
+host bills no cache creation** (`ModelPrice::rebuild_5m`). The price table
+records `0.0` for those hosts — Fireworks, the `-` rows of `opencode-go` —
+which is right for pricing usage, since they report no creation tokens, and
+wrong for pricing a rebuild, which they bill as plain input. Read literally,
+the `0.0` priced every rebuild onto such a host at nothing, so any downgrade to
+one looked free: on the cluster's t2, a pinned Opus 5.5 lineage whose first
+option was in cooldown would have stepped to `fireworks/qwen3.8-max` and moved
+on a rebuild priced at $0 that costs $2/M.
 
 `read₀ + write₀` is `Warmth::Warm { tokens }` — an observation of what the
 provider actually reported, not an estimate, and replayed against the next

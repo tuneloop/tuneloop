@@ -1717,9 +1717,13 @@ impl Routing {
     /// held   = min(target_prefix_tokens, prefix_tokens)
     /// build  = prefix_tokens - held
     /// stay   = Σᵢ readᵢ · pin$   · cache_read_rate            + Σᵢ outᵢ · pin$   · output_rate
-    /// switch = build · fresh$ · cache_write_rate + held · fresh$ · cache_read_rate
+    /// switch = build · fresh$ · rebuild_rate     + held · fresh$ · cache_read_rate
     ///                + Σᵢ₌₁ readᵢ · fresh$ · cache_read_rate + Σᵢ outᵢ · fresh$ · output_rate
     /// ```
+    ///
+    /// `rebuild_rate` is [`ModelPrice::rebuild_5m`]: the target's cache-write
+    /// rate, or its input rate on a host that bills no cache creation — whose
+    /// `0.0` write rate otherwise priced every rebuild onto it at nothing.
     ///
     /// `prefix_tokens` is `read₀ + write₀` — `Warmth::Warm { tokens }`, an
     /// observation of what the provider actually reported rather than an
@@ -1767,7 +1771,7 @@ impl Routing {
         let held = target_prefix_tokens.min(prefix_tokens) as f64;
         let build = prefix - held;
 
-        let switch = per_million(build, target.cache_write_5m)
+        let switch = per_million(build, target.rebuild_5m())
             + per_million(held, target.cache_read)
             + per_million(prefix * (calls - 1.0), target.cache_read)
             + per_million(output, target.output);
@@ -4458,6 +4462,29 @@ rules:
         assert!((ev.stay_usd - stay).abs() < 1e-12, "{ev:?} vs {stay}");
         assert!((ev.switch_usd - switch).abs() < 1e-12, "{ev:?} vs {switch}");
         assert!((ev.saving_usd() - (stay - switch)).abs() < 1e-12);
+    }
+
+    /// A host that bills no cache writes still bills the prefix. Fireworks
+    /// publishes no cache-creation rate and its catalog row says `0.0`, which is
+    /// right for `cost_of`: its usage carries no creation counter, the uncached
+    /// prefix arrives as plain input and is billed at the input rate. A rebuild
+    /// is priced *before* any usage exists, so reading that `0.0` literally
+    /// priced re-sending a 100k prefix at nothing -- and made every downgrade to
+    /// such a host look free, in the expensive direction.
+    #[test]
+    fn a_host_with_no_cache_write_rate_rebuilds_at_its_input_rate() {
+        let routing = routing(TIERS);
+        let no_write_rate = ModelPrice {
+            cache_write_5m: 0.0,
+            cache_write_1h: 0.0,
+            ..price(1.0, 5.0)
+        };
+        let ev = routing.expected_value(price(3.0, 15.0), no_write_rate, 100_000, 0);
+
+        // build 100k once at the 1.00/M input rate, not at 0.00; read it twice
+        // at 0.10/M, then 1,050 output at 5/M
+        let switch = 100_000.0 * 1.0 / 1e6 + 200_000.0 * 0.10 / 1e6 + 1_050.0 * 5.0 / 1e6;
+        assert!((ev.switch_usd - switch).abs() < 1e-12, "{ev:?} vs {switch}");
     }
 
     /// The prefix is the thing that makes a switch expensive, so a bigger one
