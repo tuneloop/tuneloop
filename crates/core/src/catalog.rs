@@ -247,6 +247,25 @@ mod tests {
         }
     }
 
+    /// Qwen's chat template renders a `system` message only at the start
+    /// (Fireworks, captured 2026-09-23: "jinja template rendering failed.
+    /// System message must be at the beginning."), and Claude Code puts one
+    /// mid-conversation on the turn that loads deferred tools. The template is
+    /// the model's, not the host's, so it is declared once and both hosts
+    /// inherit it -- OpenCode Go's 400 on the same bodies carried no message
+    /// at all, but every one of them had the same mid-conversation `system`.
+    #[test]
+    fn qwen_declines_a_mid_conversation_system_on_every_host() {
+        for ty in [ProviderType::OpenCodeGo, ProviderType::Fireworks] {
+            let qwen = ty.spec().model("qwen3.8-max").unwrap();
+            assert_eq!(
+                qwen.capabilities.supports_mid_conversation_system,
+                Some(false),
+                "{ty}"
+            );
+        }
+    }
+
     /// The per-type override is field by field: Bedrock's refusal of native
     /// structured output on Opus adds a restriction without erasing the shared
     /// `context_1m`.
