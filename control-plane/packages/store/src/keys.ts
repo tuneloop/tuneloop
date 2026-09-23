@@ -138,8 +138,8 @@ export async function createKey(
   const row = await db.get<{ createdAt: Date; expiresAt: Date | null }>(
     `INSERT INTO api_keys (id, org_id, name, prefix, hash, expires_at)
      VALUES ($1, $2, $3, $4, $5,
-             CASE WHEN $6::text IS NULL THEN NULL
-                  ELSE now() + ($6::text || ' milliseconds')::interval END)
+             CASE WHEN $6::double precision IS NULL THEN NULL
+                  ELSE now() + $6::double precision * interval '1 millisecond' END)
      RETURNING created_at AS "createdAt", expires_at AS "expiresAt"`,
     [minted.id, input.orgId, input.name, minted.prefix, minted.hash, ms],
   )
