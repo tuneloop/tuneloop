@@ -10,6 +10,7 @@
  * gateway knows how to call and price.
  */
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { Plus } from 'lucide-react'
 import {
   config,
   type BareAliasFallback,
@@ -28,7 +29,6 @@ import { Alert, Badge, Field } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
-import { ImportYaml } from '@/components/ImportYaml'
 import { cn } from '@/lib/utils'
 
 export function Providers() {
@@ -43,6 +43,15 @@ export function Providers() {
 
   return (
     <div className="flex flex-col gap-6">
+      {canEdit && vocabulary && (
+        <div className="flex justify-end">
+          <Button onClick={() => setAdding((v) => !v)} variant={adding ? 'outline' : 'primary'}>
+            {!adding && <Plus size={16} aria-hidden />}
+            {adding ? 'Cancel' : 'Add a provider'}
+          </Button>
+        </div>
+      )}
+
       {gatewayError && (
         <Alert>
           {gatewayError} — configuration can be read but not changed until it is back.
@@ -50,16 +59,6 @@ export function Providers() {
       )}
       {error && <Alert>{error.message}</Alert>}
       {notice && <Alert>{notice}</Alert>}
-
-      {canEdit && vocabulary && <ImportYaml />}
-
-      {canEdit && vocabulary && (
-        <div>
-          <Button onClick={() => setAdding((v) => !v)} variant={adding ? 'outline' : 'primary'}>
-            {adding ? 'Cancel' : 'Add a provider'}
-          </Button>
-        </div>
-      )}
 
       {adding && vocabulary && (
         <NewProvider

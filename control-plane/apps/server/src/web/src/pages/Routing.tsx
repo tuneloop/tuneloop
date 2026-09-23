@@ -25,7 +25,6 @@ import { Input, Select, Textarea } from '@/components/ui/input'
 import { Alert, Field } from '@/components/ui/misc'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
-import { ImportYaml } from '@/components/ImportYaml'
 import { cn } from '@/lib/utils'
 
 export function Routing() {
@@ -41,9 +40,6 @@ export function Routing() {
     return (
       <div className="flex flex-col gap-6">
         {error && <Alert>{error.message}</Alert>}
-        {/* A pasted `routing:` block turns routing on too -- it writes the same
-            row the button below seeds from the template. */}
-        {canEdit && vocabulary && <ImportYaml />}
         <Card>
           <CardHeader>
             <CardTitle>Routing is off</CardTitle>
@@ -69,8 +65,6 @@ export function Routing() {
     <div className="flex flex-col gap-6">
       {gatewayError && <Alert>{gatewayError}</Alert>}
       {error && <Alert>{error.message}</Alert>}
-
-      {canEdit && vocabulary && <ImportYaml />}
 
       {draft.routingSource === 'template' && (
         <Alert tone="info">
