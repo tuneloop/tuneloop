@@ -43,15 +43,6 @@ export function Providers() {
 
   return (
     <div className="flex flex-col gap-6">
-      {canEdit && vocabulary && (
-        <div className="flex justify-end">
-          <Button onClick={() => setAdding((v) => !v)} variant={adding ? 'outline' : 'primary'}>
-            {!adding && <Plus size={16} aria-hidden />}
-            {adding ? 'Cancel' : 'Add a provider'}
-          </Button>
-        </div>
-      )}
-
       {gatewayError && (
         <Alert>
           {gatewayError} — configuration can be read but not changed until it is back.
@@ -60,36 +51,60 @@ export function Providers() {
       {error && <Alert>{error.message}</Alert>}
       {notice && <Alert>{notice}</Alert>}
 
-      {adding && vocabulary && (
-        <NewProvider
-          vocabulary={vocabulary}
-          existing={draft.rows.providers}
-          onDone={(problem) => {
-            setAdding(false)
-            setNotice(problem)
-          }}
-        />
-      )}
-
-      {draft.rows.providers.length === 0 && (
+      {/* The providers as one collection: a heading panel that owns the add
+          action, and the cards gathered under it at a tighter gap than the
+          page's. */}
+      <section className="flex flex-col gap-4" aria-labelledby="providers-heading">
         <Card>
-          <CardBody className="text-sm text-muted-fg">
-            No providers yet. A gateway with none refuses every request, so this is the first thing
-            to configure.
-          </CardBody>
+          <header className="flex flex-wrap items-center justify-between gap-3 px-5 py-[18px]">
+            <div>
+              <h1 id="providers-heading" className="text-[22px] leading-tight">
+                Routing Model Providers
+              </h1>
+              <p className="mt-1 text-[13px] text-muted-fg">
+                {providerSummary(draft.rows.providers, vocabulary)}
+              </p>
+            </div>
+            {canEdit && vocabulary && (
+              <Button onClick={() => setAdding((v) => !v)} variant={adding ? 'outline' : 'primary'}>
+                {!adding && <Plus size={16} aria-hidden />}
+                {adding ? 'Cancel' : 'Add a provider'}
+              </Button>
+            )}
+          </header>
         </Card>
-      )}
 
-      {draft.rows.providers.map((provider) => (
-        <ProviderCard
-          key={provider.id}
-          provider={provider}
-          type={vocabulary ? typeOf(vocabulary, provider.providerType) : undefined}
-          canEdit={canEdit && !!vocabulary}
-          busy={busy}
-          onDelete={() => void run(() => config.deleteProvider(provider.id))}
-        />
-      ))}
+        {adding && vocabulary && (
+          <NewProvider
+            vocabulary={vocabulary}
+            existing={draft.rows.providers}
+            onDone={(problem) => {
+              setAdding(false)
+              setNotice(problem)
+            }}
+          />
+        )}
+
+        {draft.rows.providers.length === 0 && (
+          <Card>
+            <CardBody className="text-sm text-muted-fg">
+              No providers yet. A gateway with none refuses every request, so this is the first thing
+              to configure.
+            </CardBody>
+          </Card>
+        )}
+
+        {draft.rows.providers.map((provider) => (
+          <ProviderCard
+            key={provider.id}
+            provider={provider}
+            type={vocabulary ? typeOf(vocabulary, provider.providerType) : undefined}
+            canEdit={canEdit && !!vocabulary}
+            busy={busy}
+            onDelete={() => void run(() => config.deleteProvider(provider.id))}
+          />
+        ))}
+      </section>
 
       {draft.rows.providers.length > 0 && <BareNames draft={draft} canEdit={canEdit && !!vocabulary} />}
     </div>
@@ -98,6 +113,25 @@ export function Providers() {
 
 function typeOf(vocabulary: Vocabulary, id: string): ProviderType | undefined {
   return vocabulary.provider_type.find((t) => t.id === id)
+}
+
+/** Whether a provider can serve traffic: the same test its card's badge uses. */
+function isReady(provider: ProviderRow, type: ProviderType | undefined): boolean {
+  return provider.credentialSet || !!type?.allow_client_credential
+}
+
+/**
+ * "6 providers · 2 ready · 4 need a credential". Readiness needs the catalog, so
+ * until the vocabulary has loaded this is only the count.
+ */
+function providerSummary(providers: ProviderRow[], vocabulary: Vocabulary | null): string {
+  const count = providers.length === 1 ? '1 provider' : `${providers.length} providers`
+  if (!vocabulary || providers.length === 0) return count
+  const ready = providers.filter((p) => isReady(p, typeOf(vocabulary, p.providerType))).length
+  const missing = providers.length - ready
+  return missing === 0
+    ? `${count} · all ready`
+    : `${count} · ${ready} ready · ${missing} ${missing === 1 ? 'needs' : 'need'} a credential`
 }
 
 /** The credential kinds a transport takes. The server refuses the rest. */
@@ -380,7 +414,7 @@ function ProviderCard({
           <Badge>{provider.providerType}</Badge>
           {type && <Badge tone={type.billing === 'subscription' ? 'primary' : undefined}>{type.billing}</Badge>}
           {provider.region && <Badge>{provider.region}</Badge>}
-          <Badge tone={provider.credentialSet || type?.allow_client_credential ? 'primary' : 'warn'}>
+          <Badge tone={isReady(provider, type) ? 'primary' : 'warn'}>
             {provider.credentialSet
               ? `credential set · ${provider.credentialKind}`
               : type?.allow_client_credential
