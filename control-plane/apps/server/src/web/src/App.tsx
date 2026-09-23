@@ -79,10 +79,7 @@ export function App() {
       <header className="border-b border-border bg-surface">
         <div className={cn(MEASURE, 'flex items-center gap-3 py-[19px]')}>
           <Logo />
-          <span className="font-serif text-[23px] font-semibold tracking-[-0.01em]">tuneloop</span>
-          <span className="border-l border-border py-[3px] pl-[13px] text-[14px] text-muted-fg">
-            Route every request to the right model
-          </span>
+          <span className="font-serif text-[23px] font-semibold tracking-[-0.01em]">tuneloop-router</span>
           <div className="ml-auto flex min-w-0 flex-col items-end gap-0.5 text-[12px] text-muted-fg">
             <div className="flex items-center gap-1.5">
               <span className="truncate">{me.org?.name ?? 'tuneloop'}</span>
