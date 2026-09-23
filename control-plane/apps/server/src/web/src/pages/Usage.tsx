@@ -60,9 +60,15 @@ function compact(n: number): string {
   return String(n)
 }
 
-/** Milliseconds, or seconds past one; an em dash when nothing qualified. */
+/**
+ * Milliseconds, or seconds past one; an em dash when nothing qualified.
+ *
+ * Zero reads "<1 ms": the gateway stores whole milliseconds, truncated, so a
+ * 0 is anything under one -- and "0 ms" would claim the gateway costs nothing.
+ */
 function millis(ms: number | null): string {
   if (ms === null) return '—'
+  if (ms === 0) return '<1 ms'
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`
 }
 
@@ -129,15 +135,9 @@ export function Usage() {
       ) : null}
 
       <TileGrid>
+        <LatencyTiles latency={s.latency} />
         <ClassifierTile summary={s} />
-        <Tile
-          label="Aborted"
-          value={compact(s.clientAborted)}
-          sub="the client hung up — not a failure"
-        />
       </TileGrid>
-
-      <LatencyTiles latency={s.latency} />
 
       <AutoRouting auto={report.auto} />
 
@@ -263,8 +263,7 @@ function AutoRouting({ auto }: { auto: UsageAuto }) {
       <CardHeader>
         <CardTitle>Auto routing</CardTitle>
         <CardDescription>
-          {compact(auto.requests)} requests sent to model: auto, costing {money(auto.costUsd)} —
-          billed and notional together.
+          {compact(auto.requests)} requests sent to model: auto, costing {money(auto.costUsd)}.
         </CardDescription>
       </CardHeader>
       <CardBody className="flex flex-col gap-6">
@@ -401,7 +400,7 @@ function SignalDistribution({ signals }: { signals: UsageAuto['signals'] }) {
   return (
     <div>
       <div className="mb-2 text-[12px] uppercase tracking-[0.06em] text-muted-fg">
-        Signals, over decisions made
+        What the router saw when it decided
       </div>
       <div className="grid gap-5 [grid-template-columns:repeat(auto-fit,minmax(260px,1fr))]">
         {[...bySignal].map(([signal, values]) => {
@@ -438,30 +437,21 @@ function SignalDistribution({ signals }: { signals: UsageAuto['signals'] }) {
  * What classification cost, how many calls that was, and what one costs.
  *
  * Every call, not only routing decisions: the signals worker labels named
- * traffic off the request path and bills the same column. The off-path count
- * is what separates this tile's calls from the latency tile's blocked ones.
- * The per-call figure divides by priced calls only -- a timeout's missing cost
- * is not a cost of zero.
+ * traffic off the request path and bills the same column, so this count is
+ * larger than the latency tile's blocked ones. The per-call figure divides by
+ * priced calls only -- a timeout's missing cost is not a cost of zero.
  */
 function ClassifierTile({ summary: s }: { summary: UsageReport['summary'] }) {
   const priced = s.classifierCalls - s.classifierUnpriced
-  const offPath = s.classifierCalls - s.latency.classified
   return (
     <Tile
       label="Classifier"
       value={money(s.classifierUsd)}
       sub={
-        s.classifierCalls === 0 ? (
-          'no calls; counted in neither figure above'
-        ) : (
-          <>
-            {compact(s.classifierCalls)} calls
-            {priced > 0 ? ` · ${money(s.classifierUsd / priced)} each` : ''}
-            {s.classifierUnpriced > 0 ? ` · ${s.classifierUnpriced} unpriced` : ''}
-            <br />
-            {compact(offPath)} off the request path · in neither figure above
-          </>
-        )
+        s.classifierCalls === 0
+          ? 'no calls'
+          : `${compact(s.classifierCalls)} calls` +
+            (priced > 0 ? ` · ${money(s.classifierUsd / priced)} each` : '')
       }
     />
   )
@@ -479,14 +469,14 @@ function ClassifierTile({ summary: s }: { summary: UsageReport['summary'] }) {
 function LatencyTiles({ latency: l }: { latency: UsageLatency }) {
   const share = l.routed > 0 ? Math.round((l.classified / l.routed) * 100) : 0
   return (
-    <TileGrid>
+    <>
       <Tile
         label="Time to first token"
         value={millis(l.ttftP50Ms)}
         sub={l.ttftP50Ms === null ? 'no streamed answers' : `p50 · p95 ${millis(l.ttftP95Ms)}`}
       />
       <Tile
-        label="Gateway overhead · named"
+        label="Gateway overhead · named model"
         value={millis(l.namedOverheadP50Ms)}
         sub="p50, before the upstream saw the request"
       />
@@ -506,7 +496,7 @@ function LatencyTiles({ latency: l }: { latency: UsageLatency }) {
           )
         }
       />
-    </TileGrid>
+    </>
   )
 }
 
