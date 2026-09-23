@@ -19,6 +19,7 @@ use tuneloop_core::health::{
     cooldown_ms, worth_avoiding, CredentialScope, Health, HealthKey, LocalHealth,
 };
 use tuneloop_core::pin::{PinKey, PinTable};
+use tuneloop_core::pricing::CacheTtl;
 use tuneloop_core::routing::{
     Basis, Classification, Incumbent, ModelFacts, Models, PinLookup, Probe, Route, RouteReason,
     Routing,
@@ -1671,11 +1672,12 @@ async fn route_auto(
         incumbent,
         sized,
         warmth,
+        declared_ttl,
     } = standing;
     // §2 prices a downgrade against what the target already holds, and this is
     // where that answer joins the decision. Applied after the join because the
     // probes are what the join was for.
-    let models = models.with_warmth(warmth);
+    let models = models.with_warmth(warmth).with_declared_ttl(declared_ttl);
 
     // Recorded from the request path's own read, not the writer's later one:
     // `pin_hit` is the number the router is judged by, and a writer draining
@@ -1822,6 +1824,10 @@ struct RegistryModels<'a> {
     /// [`Models::warmth`]'s default and what this priced before targets were
     /// probed at all.
     warmth: HashMap<String, Probe>,
+    /// The TTL on the client's last breakpoint, when it declared one. `None`
+    /// until [`incumbent_of`] has read the body, which is only where there is
+    /// an incumbent to price against.
+    declared_ttl: Option<CacheTtl>,
 }
 
 impl<'a> RegistryModels<'a> {
@@ -1840,6 +1846,7 @@ impl<'a> RegistryModels<'a> {
             now_ms: crate::capture::now_ms(),
             caller,
             warmth: HashMap::new(),
+            declared_ttl: None,
         }
     }
 
@@ -1848,12 +1855,23 @@ impl<'a> RegistryModels<'a> {
         self.warmth = warmth;
         self
     }
+
+    /// What the client declared, once the body has been read for it.
+    fn with_declared_ttl(mut self, declared_ttl: Option<CacheTtl>) -> Self {
+        self.declared_ttl = declared_ttl;
+        self
+    }
 }
 
 impl Models for RegistryModels<'_> {
     fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
         let resolved = self.registry.resolve(gateway_model, self.protocol).ok()?;
         let mut facts = model_facts(&resolved);
+        facts.write_ttl = write_ttl(
+            resolved.wire,
+            resolved.translate.is_some(),
+            self.declared_ttl,
+        );
         facts.down = self.health.is_down(
             &HealthKey::new(
                 self.tenant,
@@ -1941,6 +1959,24 @@ fn price_of(resolved: &Resolved) -> (String, String) {
     (list.to_string(), key.to_string())
 }
 
+/// The TTL this request's cache writes would carry if `model_wire` served it
+/// -- `converted` when the gateway translates the body to get it there, and
+/// `declared` the TTL on the client's last breakpoint, if it set any.
+///
+/// Only a Messages upstream prices the two TTLs apart, and its breakpoints come
+/// from one of two places. Passed through, they are the client's own, and the
+/// last one is what a call's new tokens land under. Converted, they are the
+/// ones `translate::mark_anthropic_cache_points` writes, which name no TTL --
+/// five minutes, whatever the client's wire said about its own retention.
+/// Every other upstream caches without breakpoints and carries one write rate
+/// in both columns, so five minutes prices it the same as an hour would.
+fn write_ttl(model_wire: Wire, converted: bool, declared: Option<CacheTtl>) -> CacheTtl {
+    match (model_wire, converted) {
+        (Wire::AnthropicMessages, false) => declared.unwrap_or_default(),
+        _ => CacheTtl::FiveMinutes,
+    }
+}
+
 fn model_facts(resolved: &Resolved) -> ModelFacts {
     let (list, key) = resolved.price_key();
     ModelFacts {
@@ -1950,6 +1986,10 @@ fn model_facts(resolved: &Resolved) -> ModelFacts {
         // memo to ask. Left false here so that the registry's answer stays a
         // statement about configuration alone.
         down: false,
+        // Filled in by `RegistryModels` for the same reason as `down`: it
+        // depends on the request as well as the model, and only that knows
+        // what the client declared.
+        write_ttl: CacheTtl::FiveMinutes,
     }
 }
 
@@ -2096,6 +2136,7 @@ async fn incumbent_of<'a>(
     by_scope.insert(scope, warmth);
 
     Incumbency {
+        declared_ttl: anchors.declared_tip_ttl_ms().map(CacheTtl::from_ms),
         pin: pin.clone(),
         incumbent: Incumbent::Running {
             model: model.clone(),
@@ -2130,6 +2171,9 @@ struct Incumbency {
     /// Empty wherever there is no incumbent, which is the same condition that
     /// short-circuits `arbitrate` before the arithmetic.
     warmth: HashMap<String, Probe>,
+    /// The TTL on the client's last breakpoint, read off the same `Anchors`
+    /// the probes used. See [`write_ttl`] for what it decides.
+    declared_ttl: Option<CacheTtl>,
 }
 
 impl Incumbency {
@@ -2140,6 +2184,7 @@ impl Incumbency {
             incumbent: Incumbent::None,
             sized,
             warmth: HashMap::new(),
+            declared_ttl: None,
         }
     }
 }
@@ -3119,6 +3164,60 @@ fn requested_model(body: &Bytes) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which TTL a request's writes carry, for each way it can reach a model.
+    #[test]
+    fn the_write_ttl_follows_the_breakpoints_the_upstream_actually_receives() {
+        let hour = Some(CacheTtl::OneHour);
+        // Passed through to Messages: the client's own last breakpoint.
+        assert_eq!(
+            write_ttl(Wire::AnthropicMessages, false, hour),
+            CacheTtl::OneHour
+        );
+        assert_eq!(
+            write_ttl(Wire::AnthropicMessages, false, Some(CacheTtl::FiveMinutes)),
+            CacheTtl::FiveMinutes
+        );
+        // Declared nothing: Anthropic's default.
+        assert_eq!(
+            write_ttl(Wire::AnthropicMessages, false, None),
+            CacheTtl::FiveMinutes
+        );
+        // Converted to Messages: the gateway's breakpoints, not the client's.
+        assert_eq!(
+            write_ttl(Wire::AnthropicMessages, true, hour),
+            CacheTtl::FiveMinutes
+        );
+        // An OpenAI-style upstream has no breakpoints to carry one.
+        assert_eq!(
+            write_ttl(Wire::OpenaiResponses, true, hour),
+            CacheTtl::FiveMinutes
+        );
+        assert_eq!(
+            write_ttl(Wire::OpenaiChatCompletions, true, hour),
+            CacheTtl::FiveMinutes
+        );
+    }
+
+    /// `write_ttl` says a converted request writes at five minutes because that
+    /// is what the converter writes. That is a fact about `translate`, not about
+    /// this file, so it is checked against `translate`: convert a Codex-shaped
+    /// body, read the breakpoints back the way a Messages body is read, and
+    /// the tip must name the TTL `write_ttl` prices it at. If the converter
+    /// starts asking for an hour, this fails here rather than the router quietly
+    /// under-pricing every converted rebuild by 1.6x.
+    #[test]
+    fn a_converted_request_writes_at_the_ttl_the_converter_marks() {
+        let codex = br#"{"model":"gpt-5.5","instructions":"You are Codex.",
+            "input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}"#;
+        let converted = tuneloop_core::translate::responses_to_anthropic(codex, "claude-opus-5")
+            .expect("converts");
+        let value: serde_json::Value = serde_json::from_slice(&converted.body).unwrap();
+        let marked = cache::anchors_of(&value, Wire::AnthropicMessages)
+            .declared_tip_ttl_ms()
+            .map(CacheTtl::from_ms);
+        assert_eq!(marked, Some(write_ttl(Wire::AnthropicMessages, true, None)));
+    }
 
     /// The organization these tests run as.
     ///

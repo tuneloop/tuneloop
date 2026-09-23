@@ -47,9 +47,9 @@ classifier called them**, which is what makes the EV branch observable rather
 than asserted. Both are downgrades against the same warm 41,928-token prefix,
 and they come out opposite ways because the incumbent differs:
 
-  sonnet -> haiku   stay $0.0535 vs switch $0.0661   holds, and records
+  sonnet -> haiku   stay $0.0577 vs switch $0.0675   holds, and records
                     `predicted_model: claude-haiku-4-5` beside the sonnet it served
-  opus   -> haiku   stay $0.0891 vs switch $0.0661   switches
+  opus   -> haiku   stay $0.0962 vs switch $0.0675   switches
 
 Those two numbers come from the real price table and the real seeded horizon, so
 a change to either flips an assertion here -- which is the point. A hold is
@@ -60,7 +60,7 @@ conversation*. It repeats the first pair exactly -- same rule, same models, same
 41,928-token prefix -- late enough in the session that haiku is still holding
 what it built earlier, and the identical turn comes out the other way:
 
-  sonnet -> haiku   stay $0.0535 vs switch $0.0178   switches, because the
+  sonnet -> haiku   stay $0.0577 vs switch $0.0192   switches, because the
                     target's own probe credits the rebuild it will not pay
 
 That the *first* pair's figures are unchanged by that credit is the other half
@@ -579,9 +579,9 @@ def main():
             # each pins what it served, so the second reads the first's answer
             # as its incumbent.
             #
-            #   held:  sonnet -> haiku   stay $0.0535 vs switch $0.0661   holds
+            #   held:  sonnet -> haiku   stay $0.0577 vs switch $0.0675   holds
             #   plan:  sonnet -> opus    an escalation, never cost-gated
-            #   moved: opus   -> haiku   stay $0.0891 vs switch $0.0661   switches
+            #   moved: opus   -> haiku   stay $0.0962 vs switch $0.0675   switches
             ("explore ask held", turn("tuneloop-auto", ask(
                 "poke around the store module and tell me what is there")), MESSAGES),
             ("plan ask", turn("tuneloop-auto", ask(
