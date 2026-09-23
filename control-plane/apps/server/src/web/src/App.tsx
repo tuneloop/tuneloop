@@ -13,7 +13,6 @@
 import { Auth } from '@/pages/Auth'
 import { AcceptInvite } from '@/pages/AcceptInvite'
 import { Keys } from '@/pages/Keys'
-import { Members } from '@/pages/Members'
 import { Providers } from '@/pages/Providers'
 import { Publish } from '@/pages/Publish'
 import { Routing } from '@/pages/Routing'
@@ -31,9 +30,18 @@ const TABS = [
   { path: '/publish', label: 'Publish' },
   { path: '/usage', label: 'Usage' },
   { path: '/keys', label: 'Keys' },
-  { path: '/members', label: 'Members' },
   { path: '/settings', label: 'Settings' },
 ]
+
+/**
+ * The tab a path shows. Members lives inside Settings now, so `/members` -- an
+ * old bookmark or link -- lands there; any other unknown path (including the
+ * `/client/` asset prefix) is Providers, the first tab, with its tab lit.
+ */
+function tabFor(path: string): string {
+  if (TABS.some((tab) => tab.path === path)) return path
+  return path === '/members' ? '/settings' : '/'
+}
 
 /** The configuration pages share one loader; the rest do not need it. */
 const CONFIG_PATHS = new Set(['/', '/routing', '/publish'])
@@ -73,6 +81,7 @@ export function App() {
     return <div className="flex min-h-full items-center justify-center text-sm text-muted-fg">Loading…</div>
   }
   if (!me) return <Auth />
+  const tab = tabFor(path)
 
   return (
     <div className="flex min-h-full flex-col">
@@ -99,35 +108,33 @@ export function App() {
       </header>
       <nav className="border-b border-border bg-surface">
         <div className={cn(MEASURE, 'flex gap-0.5')}>
-          {TABS.map((tab) => (
+          {TABS.map(({ path: to, label }) => (
             <button
-              key={tab.path}
-              onClick={() => navigate(tab.path)}
+              key={to}
+              onClick={() => navigate(to)}
               className={cn(
                 '-mb-px border-b-2 px-[18px] py-3.5 font-serif text-[15px] transition-colors',
-                path === tab.path
+                tab === to
                   ? 'border-primary text-fg'
                   : 'border-transparent text-muted-fg hover:text-fg',
               )}
             >
-              {tab.label}
+              {label}
             </button>
           ))}
         </div>
       </nav>
       <main className={cn(MEASURE, 'flex-1 py-7')}>
-        {CONFIG_PATHS.has(path) ? (
+        {CONFIG_PATHS.has(tab) ? (
           <ConfigProvider>
-            {path === '/routing' ? <Routing /> : path === '/publish' ? <Publish /> : <Providers />}
+            {tab === '/routing' ? <Routing /> : tab === '/publish' ? <Publish /> : <Providers />}
           </ConfigProvider>
-        ) : path === '/usage' ? (
+        ) : tab === '/usage' ? (
           <Usage />
-        ) : path === '/keys' ? (
+        ) : tab === '/keys' ? (
           <Keys />
-        ) : path === '/settings' ? (
-          <Settings />
         ) : (
-          <Members />
+          <Settings />
         )}
       </main>
       <footer className="mt-9 flex flex-wrap items-center justify-center gap-2.5 border-t border-border px-7 pb-9 pt-7 text-[13px] text-muted-fg">

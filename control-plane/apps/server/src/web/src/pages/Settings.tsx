@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
+import { Members } from '@/pages/Members'
 import { useSession } from '@/session'
 
 export function Settings() {
@@ -104,6 +105,9 @@ export function Settings() {
           </div>
         </CardBody>
       </Card>
+
+      {/* The organization, then the people in it, then you. */}
+      <Members />
 
       <Card>
         <CardHeader>
