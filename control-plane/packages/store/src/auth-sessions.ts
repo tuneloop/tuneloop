@@ -36,7 +36,7 @@ export interface SessionUser {
 export async function createAuthSession(db: DB, userId: string): Promise<string> {
   const id = newSecret()
   await db.run(
-    `INSERT INTO auth_sessions (id, user_id, expires_at) VALUES ($1, $2, now() + ($3 || ' milliseconds')::interval)`,
+    `INSERT INTO auth_sessions (id, user_id, expires_at) VALUES ($1, $2, now() + $3::double precision * interval '1 millisecond')`,
     [id, userId, String(SESSION_TTL_MS)],
   )
   return id
@@ -66,7 +66,7 @@ export async function findValidAuthSession(db: DB, id: string | null | undefined
   if (user) {
     await db.run(
       `UPDATE auth_sessions SET last_seen_at = now()
-        WHERE id = $1 AND last_seen_at < now() - ($2 || ' milliseconds')::interval`,
+        WHERE id = $1 AND last_seen_at < now() - $2::double precision * interval '1 millisecond'`,
       [id, String(LAST_SEEN_THROTTLE_MS)],
     )
   }

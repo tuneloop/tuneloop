@@ -80,7 +80,7 @@ export async function createInvite(
     const inviteId = newInviteId()
     const row = await tx.get<{ expiresAt: Date }>(
       `INSERT INTO invites (id, org_id, user_id, email, token_hash, role, invited_by, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, now() + ($8 || ' milliseconds')::interval)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, now() + $8::double precision * interval '1 millisecond')
        RETURNING expires_at AS "expiresAt"`,
       [
         inviteId,

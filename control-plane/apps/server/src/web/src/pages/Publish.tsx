@@ -7,8 +7,10 @@
  * unreachable, which nobody on this page can do anything about. Collapsing them
  * would have somebody edit a configuration that was never wrong.
  */
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { Check, ClipboardPaste, Copy } from 'lucide-react'
 import { ApiError, config, type AliasReport, type ValidationError } from '@/lib/api'
+import { ImportYaml } from '@/components/ImportYaml'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -19,7 +21,7 @@ import { useSession } from '@/session'
 
 export function Publish() {
   const { me } = useSession()
-  const { draft, reload } = useConfig()
+  const { draft, vocabulary, reload } = useConfig()
   const { run, busy } = useMutate()
   const [errors, setErrors] = useState<ValidationError[] | null>(null)
   const [outcome, setOutcome] = useState<string | null>(null)
@@ -30,9 +32,13 @@ export function Publish() {
   const [aliases, setAliases] = useState<AliasReport[] | null>(null)
   const [warnings, setWarnings] = useState<string[]>([])
   const [snapshot, setSnapshot] = useState<Record<string, unknown> | null>(null)
+  const [importing, setImporting] = useState(false)
 
   const canEdit = me?.user.role === 'owner' || me?.user.role === 'admin'
   if (!draft) return <div className="text-sm text-muted-fg">Loading…</div>
+  // What the last card shows and what Copy puts on the clipboard: one string,
+  // so the two can never disagree.
+  const configText = JSON.stringify(snapshot ?? draft.compiled, null, 2)
 
   function clear() {
     setErrors(null)
@@ -90,6 +96,16 @@ export function Publish() {
 
   return (
     <div className="flex flex-col gap-6">
+      {canEdit && vocabulary && !importing && (
+        <div className="flex justify-end">
+          <Button variant="outline" onClick={() => setImporting(true)}>
+            <ClipboardPaste size={16} aria-hidden />
+            Paste YAML
+          </Button>
+        </div>
+      )}
+      {canEdit && vocabulary && importing && <ImportYaml onClose={() => setImporting(false)} />}
+
       {unavailable && (
         <Alert>
           {unavailable} — nothing was published. This is the gateway being unreachable, not a problem
@@ -185,15 +201,21 @@ export function Publish() {
               <span className="ml-auto text-xs text-muted-fg">
                 {new Date(version.publishedAt).toLocaleString()}
               </span>
-              {canEdit && !version.active && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => void run(() => config.rollback(version.version))}
-                >
-                  Roll back to this
-                </Button>
+              {/* The column is there on every row, the active one included, so
+                  the timestamps line up whether or not a row has the button. */}
+              {canEdit && (
+                <div className="flex w-32 justify-end">
+                  {!version.active && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => void run(() => config.rollback(version.version))}
+                    >
+                      Roll back to this
+                    </Button>
+                  )}
+                </div>
               )}
             </div>
           ))}
@@ -201,22 +223,58 @@ export function Publish() {
       </Card>
 
       <Card>
-        <CardHeader>
-          <CardTitle>{snapshot ? 'Snapshot' : 'Current configuration'}</CardTitle>
-          {snapshot && (
-            <CardDescription>
-              What publishing would store: every provider expanded from its type, and the bare-name
-              table. This is the whole snapshot.
-            </CardDescription>
-          )}
+        <CardHeader className="flex-row items-start gap-3">
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <CardTitle>{snapshot ? 'Snapshot' : 'Current configuration'}</CardTitle>
+            {snapshot && (
+              <CardDescription>
+                What publishing would store: every provider expanded from its type, and the bare-name
+                table. This is the whole snapshot.
+              </CardDescription>
+            )}
+          </div>
+          <CopyButton text={configText} />
         </CardHeader>
         <CardBody>
-          <pre className="max-h-96 overflow-auto rounded-control bg-muted p-3 text-xs">
-            {JSON.stringify(snapshot ?? draft.compiled, null, 2)}
-          </pre>
+          <pre className="max-h-96 overflow-auto rounded-control bg-muted p-3 text-xs">{configText}</pre>
         </CardBody>
       </Card>
     </div>
+  )
+}
+
+/** How long "Copied" stays up before the button goes back to "Copy". */
+const COPIED_MS = 2000
+
+function CopyButton({ text }: { text: string }) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(timer.current), [])
+
+  async function copy() {
+    clearTimeout(timer.current)
+    try {
+      await navigator.clipboard.writeText(text)
+      setState('copied')
+    } catch {
+      // No clipboard permission, or a non-secure origin: say so rather than
+      // pretending it worked.
+      setState('failed')
+    }
+    timer.current = setTimeout(() => setState('idle'), COPIED_MS)
+  }
+
+  return (
+    <Button
+      size="sm"
+      variant="outline"
+      onClick={() => void copy()}
+      aria-live="polite"
+      className={state === 'copied' ? 'border-primary text-primary' : state === 'failed' ? 'border-danger text-danger' : undefined}
+    >
+      {state === 'copied' ? <Check size={14} aria-hidden /> : <Copy size={14} aria-hidden />}
+      {state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed' : 'Copy'}
+    </Button>
   )
 }
 

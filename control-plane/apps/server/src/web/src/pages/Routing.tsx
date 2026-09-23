@@ -8,10 +8,11 @@
  * updates — and silently re-adopting one later would re-route a tenant's
  * traffic without anyone asking.
  */
-import { useState, type FormEvent } from 'react'
-import { ChevronRight } from 'lucide-react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { ArrowRight, ChevronRight, Pencil, Plus } from 'lucide-react'
 import {
   config,
+  type ProviderRow,
   type RoutingRow,
   type RuleRow,
   type SignalRow,
@@ -19,19 +20,26 @@ import {
   type Vocabulary,
 } from '@/lib/api'
 import { Button } from '@/components/ui/button'
+import { ConfirmButton } from '@/components/ui/confirm-button'
 import { Chip } from '@/components/ui/chip'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select, Textarea } from '@/components/ui/input'
 import { Alert, Field } from '@/components/ui/misc'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
-import { ImportYaml } from '@/components/ImportYaml'
+import { groupModels } from '@/lib/model-families'
+import { isReady, typeOf } from '@/lib/providers'
 import { cn } from '@/lib/utils'
+
+/** The sections that open for editing. One at a time: the rest stay readable. */
+type SectionKey = 'rules' | 'tiers' | 'signals' | 'classifier' | 'settings'
 
 export function Routing() {
   const { me } = useSession()
   const { draft, vocabulary, gatewayError } = useConfig()
   const { run, busy, error } = useMutate()
+  const [addingSignal, setAddingSignal] = useState(false)
+  const [editing, setEditing] = useState<SectionKey | null>(null)
   const canEdit = me?.user.role === 'owner' || me?.user.role === 'admin'
 
   if (!draft) return <div className="text-sm text-muted-fg">Loading…</div>
@@ -41,9 +49,6 @@ export function Routing() {
     return (
       <div className="flex flex-col gap-6">
         {error && <Alert>{error.message}</Alert>}
-        {/* A pasted `routing:` block turns routing on too -- it writes the same
-            row the button below seeds from the template. */}
-        {canEdit && vocabulary && <ImportYaml />}
         <Card>
           <CardHeader>
             <CardTitle>Routing is off</CardTitle>
@@ -64,13 +69,25 @@ export function Routing() {
   }
 
   const tierNames = draft.rows.tiers.map((t) => t.tierId)
+  const reach = modelReach(draft.rows.providers, vocabulary)
+  const toggle = (key: SectionKey) => setEditing((open) => (open === key ? null : key))
+  const editButton = (key: SectionKey) =>
+    canEdit && <EditToggle open={editing === key} onClick={() => toggle(key)} />
 
   return (
     <div className="flex flex-col gap-6">
       {gatewayError && <Alert>{gatewayError}</Alert>}
       {error && <Alert>{error.message}</Alert>}
 
-      {canEdit && vocabulary && <ImportYaml />}
+      <RoutingHeader
+        routing={routing}
+        rules={draft.rows.rules.length}
+        tiers={draft.rows.tiers.length}
+        signals={draft.rows.signals}
+        canEdit={canEdit}
+        busy={busy}
+        onDisable={() => void run(() => config.disableRouting())}
+      />
 
       {draft.routingSource === 'template' && (
         <Alert tone="info">
@@ -80,122 +97,709 @@ export function Routing() {
         </Alert>
       )}
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Signals</CardTitle>
-          <CardDescription>
-            What a rule can match on. An <strong>llm</strong> signal is one field the classifier
-            answers, from the values listed; a <strong>header</strong> signal is read from{' '}
+      {/* Each section before the ones that use it: the signals and classifier
+          the rules read, the tiers the rules pick, then the rules. Settings
+          last; it is the least often touched. */}
+      <Section
+        id="routing-signals"
+        title="Signals"
+        description={
+          <>
+            What rules can match on. An <strong>llm</strong> signal is answered by the classifier; a{' '}
+            <strong>header</strong> signal is read from{' '}
             <span className="font-mono">x-tuneloop-&lt;name&gt;</span> on the request.
-          </CardDescription>
-        </CardHeader>
-        <CardBody className="flex flex-col gap-3">
-          {draft.rows.signals.map((signal) => (
-            <SignalEditor
-              key={signal.id}
-              signal={signal}
-              canEdit={canEdit}
-              busy={busy}
-              onSave={(body) => void run(() => config.updateSignal(signal.id, body))}
-              onDelete={() => void run(() => config.deleteSignal(signal.id))}
-            />
-          ))}
-          {canEdit && <NewSignal busy={busy} onCreate={(body) => run(() => config.createSignal(body))} />}
-        </CardBody>
-      </Card>
-
-      {/* Remounted when what it shows is saved anew, as Settings is -- and
-          once the gateway's defaults arrive, since the templates start from
-          them. */}
-      <Classifier
-        key={JSON.stringify([
-          routing.classifierModel,
-          routing.classifierTimeoutMs,
-          routing.classifierSystemPrompt,
-          routing.classifierUserTemplate,
-          vocabulary !== null,
-        ])}
-        routing={routing}
-        defaults={vocabulary?.classifier_defaults ?? null}
-        canEdit={canEdit}
-        busy={busy}
-        onSave={({ settings, prompt }) =>
-          void run(async () => {
-            if (settings) await config.updateRouting(settings)
-            if (prompt) await config.updateClassifierPrompt(prompt)
-          })
+          </>
         }
-      />
-
-      {/* Remounted whenever the saved values change -- a save, or a pasted
-          configuration -- so the inputs never hold one thing while the row
-          says another. */}
-      <RoutingSettings
-        key={JSON.stringify(settingsValue(routing))}
-        routing={routing}
-        tierNames={tierNames}
-        canEdit={canEdit}
-        busy={busy}
-        onSave={(body) => void run(() => config.updateRouting(body))}
-        onDisable={() => void run(() => config.disableRouting())}
-      />
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Tiers</CardTitle>
-          <CardDescription>
-            Ordered cheapest first — <strong>the order is the rank</strong>, and escalation compares
-            positions in this list. Options within a tier are a fallback list, in order: provider/model
-            ids, comma separated.
-          </CardDescription>
-        </CardHeader>
-        {/* One grid under every row, so the columns line up from tier to tier
-            and into the new-tier form, whatever each row's buttons measure. */}
-        <CardBody className="grid gap-3 sm:grid-cols-[8rem_minmax(0,1fr)_auto]">
-          {draft.rows.tiers.map((tier) => (
-            <TierEditor
-              key={tier.id}
-              tier={tier}
-              canEdit={canEdit}
+        editing={editing === 'signals'}
+        actions={
+          <>
+            {editButton('signals')}
+            {canEdit && (
+              <Button
+                size="sm"
+                variant={addingSignal ? 'outline' : 'primary'}
+                onClick={() => setAddingSignal((v) => !v)}
+              >
+                {!addingSignal && <Plus size={14} aria-hidden />}
+                {addingSignal ? 'Cancel' : 'New signal'}
+              </Button>
+            )}
+          </>
+        }
+      >
+        {canEdit && addingSignal && (
+          <div className="px-5 pb-4">
+            <NewSignal
               busy={busy}
-              onSave={(body) => void run(() => config.updateTier(tier.id, body))}
-              onDelete={() => void run(() => config.deleteTier(tier.id))}
+              onCreate={(body) => run(() => config.createSignal(body))}
+              onClose={() => setAddingSignal(false)}
             />
-          ))}
-          {canEdit && <NewTier busy={busy} onCreate={(body) => run(() => config.createTier(body))} />}
-        </CardBody>
-      </Card>
+          </div>
+        )}
+        {editing === 'signals' ? (
+          <div className="flex flex-col gap-3 px-5 pb-5">
+            {draft.rows.signals.map((signal) => (
+              <SignalEditor
+                key={signal.id}
+                signal={signal}
+                canEdit={canEdit}
+                busy={busy}
+                onSave={(body) => void run(() => config.updateSignal(signal.id, body))}
+                onDelete={() => void run(() => config.deleteSignal(signal.id))}
+              />
+            ))}
+          </div>
+        ) : (
+          <SignalsView signals={draft.rows.signals} rules={draft.rows.rules} />
+        )}
+      </Section>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Rules</CardTitle>
-        </CardHeader>
-        <CardBody className="flex flex-col gap-3">
-          {draft.rows.rules.map((rule) => (
-            <RuleEditor
-              key={rule.id}
-              rule={rule}
-              tiers={tierNames}
-              signals={draft.rows.signals}
-              vocabulary={vocabulary}
-              canEdit={canEdit}
-              busy={busy}
-              onSave={(body) => void run(() => config.updateRule(rule.id, body))}
-              onDelete={() => void run(() => config.deleteRule(rule.id))}
-            />
-          ))}
-          {canEdit && vocabulary && tierNames.length > 0 && (
-            <NewRule
-              tiers={tierNames}
-              signals={draft.rows.signals}
-              vocabulary={vocabulary}
-              busy={busy}
-              onCreate={(body) => void run(() => config.createRule(body))}
-            />
-          )}
-        </CardBody>
-      </Card>
+      {editing === 'classifier' ? (
+        // Remounted when what it shows is saved anew, as Settings is -- and
+        // once the gateway's defaults arrive, since the templates start from
+        // them.
+        <div id="routing-classifier" className="scroll-mt-6">
+          <Classifier
+            key={JSON.stringify([
+              routing.classifierModel,
+              routing.classifierTimeoutMs,
+              routing.classifierSystemPrompt,
+              routing.classifierUserTemplate,
+              vocabulary !== null,
+            ])}
+            routing={routing}
+            defaults={vocabulary?.classifier_defaults ?? null}
+            canEdit={canEdit}
+            busy={busy}
+            onDone={() => setEditing(null)}
+            onSave={({ settings, prompt }) =>
+              void run(async () => {
+                if (settings) await config.updateRouting(settings)
+                if (prompt) await config.updateClassifierPrompt(prompt)
+              })
+            }
+          />
+        </div>
+      ) : (
+        <div id="routing-classifier" className="scroll-mt-6">
+          <ClassifierView routing={routing} reach={reach} actions={editButton('classifier')} />
+        </div>
+      )}
+
+      <Section
+        id="routing-tiers"
+        title="Tiers"
+        description="Cheapest first; the order is the rank. Each tier tries its models left to right."
+        editing={editing === 'tiers'}
+        actions={editButton('tiers')}
+      >
+        {editing === 'tiers' ? (
+          // One grid under every row, so the columns line up from tier to tier
+          // and into the new-tier form, whatever each row's buttons measure.
+          <div className="grid gap-3 px-5 pb-5 sm:grid-cols-[8rem_minmax(0,1fr)_auto]">
+            <p className="col-span-full text-[13px] text-muted-fg">
+              Models are <span className="font-mono">provider/model</span> ids, comma separated, in fallback
+              order.
+            </p>
+            {draft.rows.tiers.map((tier) => (
+              <TierEditor
+                key={tier.id}
+                tier={tier}
+                canEdit={canEdit}
+                busy={busy}
+                onSave={(body) => void run(() => config.updateTier(tier.id, body))}
+                onDelete={() => void run(() => config.deleteTier(tier.id))}
+              />
+            ))}
+            <NewTier busy={busy} onCreate={(body) => run(() => config.createTier(body))} />
+          </div>
+        ) : (
+          <TiersView tiers={draft.rows.tiers} defaultTier={routing.defaultTier} reach={reach} />
+        )}
+      </Section>
+
+      <Section
+        id="routing-rules"
+        title="Rules"
+        description="Checked top to bottom; the first match wins."
+        editing={editing === 'rules'}
+        actions={editButton('rules')}
+      >
+        {editing === 'rules' ? (
+          <div className="flex flex-col gap-3 px-5 pb-5">
+            {draft.rows.rules.map((rule) => (
+              <RuleEditor
+                key={rule.id}
+                rule={rule}
+                tiers={tierNames}
+                signals={draft.rows.signals}
+                vocabulary={vocabulary}
+                canEdit={canEdit}
+                busy={busy}
+                onSave={(body) => void run(() => config.updateRule(rule.id, body))}
+                onDelete={() => void run(() => config.deleteRule(rule.id))}
+              />
+            ))}
+            {vocabulary && tierNames.length > 0 && (
+              <NewRule
+                tiers={tierNames}
+                signals={draft.rows.signals}
+                vocabulary={vocabulary}
+                busy={busy}
+                onCreate={(body) => void run(() => config.createRule(body))}
+              />
+            )}
+          </div>
+        ) : (
+          <RulesView rules={draft.rows.rules} defaultTier={routing.defaultTier} />
+        )}
+      </Section>
+
+      {editing === 'settings' ? (
+        // Remounted whenever the saved values change -- a save, or a pasted
+        // configuration -- so the inputs never hold one thing while the row
+        // says another.
+        <div>
+          <RoutingSettings
+            key={JSON.stringify(settingsValue(routing))}
+            routing={routing}
+            tierNames={tierNames}
+            canEdit={canEdit}
+            busy={busy}
+            onDone={() => setEditing(null)}
+            onSave={(body) => void run(() => config.updateRouting(body))}
+          />
+        </div>
+      ) : (
+        <SettingsView routing={routing} actions={editButton('settings')} />
+      )}
     </div>
+  )
+}
+
+// ---- read views ----------------------------------------------------------
+//
+// What each section says when it is not being edited: sentences and ladders,
+// not forms. Every one of them reads the same rows its form writes, so a save
+// shows up here the moment the draft reloads.
+
+/** A card with a title, a line of description, and its actions on the right. */
+function Section({
+  id,
+  title,
+  description,
+  editing,
+  actions,
+  children,
+}: {
+  id?: string
+  title: string
+  description: ReactNode
+  editing?: boolean
+  actions?: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <Card id={id} className={cn('scroll-mt-6', editing && 'border-primary/40 ring-3 ring-primary/10')}>
+      <div className="flex flex-wrap items-start gap-3 px-5 py-4">
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <CardTitle>{title}</CardTitle>
+          <CardDescription>{description}</CardDescription>
+        </div>
+        {actions && <div className="flex items-center gap-1.5">{actions}</div>}
+      </div>
+      {children}
+    </Card>
+  )
+}
+
+function EditToggle({ open, onClick }: { open: boolean; onClick: () => void }) {
+  return (
+    <Button size="sm" variant={open ? 'primary' : 'outline'} onClick={onClick}>
+      {open ? (
+        'Done'
+      ) : (
+        <>
+          <Pencil size={14} aria-hidden />
+          Edit
+        </>
+      )}
+    </Button>
+  )
+}
+
+/**
+ * A configured value -- a model id, a signal, a matched label -- set in green so
+ * the things you chose stand out from the prose explaining them.
+ */
+function Value({ children, plain }: { children: ReactNode; plain?: boolean }) {
+  return (
+    <span
+      className={cn(
+        'font-mono text-[12.5px] text-primary',
+        // Plain inside the header's step boxes, which are already tinted panels.
+        !plain && 'rounded-tag bg-tint-success px-1.5',
+      )}
+    >
+      {children}
+    </span>
+  )
+}
+
+/** "Then": between fallbacks in a tier, and from a rule to the tier it picks. */
+function Arrow() {
+  return <ArrowRight size={16} strokeWidth={2.25} aria-hidden className="flex-none text-muted-fg" />
+}
+
+function TierTag({ tier }: { tier: string }) {
+  return (
+    <span className="inline-block rounded-tag bg-tint-success px-1.5 text-[11.5px] font-semibold text-primary">
+      {tier}
+    </span>
+  )
+}
+
+/** `1200` → "1.2 s"; the gateway stores milliseconds, people read seconds. */
+function seconds(ms: number): string {
+  return `${Number((ms / 1000).toFixed(2))} s`
+}
+
+/**
+ * The page's own header: what routing answers to, how much of it there is,
+ * and the path a request takes -- so the sections below read as steps of one
+ * thing rather than five unrelated forms.
+ */
+function RoutingHeader({
+  routing,
+  rules,
+  tiers,
+  signals,
+  canEdit,
+  busy,
+  onDisable,
+}: {
+  routing: RoutingRow
+  rules: number
+  tiers: number
+  signals: SignalRow[]
+  canEdit: boolean
+  busy: boolean
+  onDisable: () => void
+}) {
+  const labels = signals.filter((s) => s.method === 'llm').map((s) => s.name)
+  const classifier = routing.classifierModel
+  const steps: Array<{ label: string; body: ReactNode; target?: string }> = [
+    {
+      label: 'A client asks',
+      body: (
+        <>
+          for the model <Value plain>{routing.modelId}</Value>. Naming any other
+          model skips routing.
+        </>
+      ),
+    },
+    {
+      label: 'Classify',
+      target: 'routing-signals',
+      body: classifier ? (
+        <>
+          <Value plain>{classifier.split('/').pop()}</Value> labels the turn
+          {labels.length > 0 && ': '}
+          {labels.map((label, i) => (
+            <span key={label}>
+              {i > 0 && ', '}
+              <Value plain>{label}</Value>
+            </span>
+          ))}
+        </>
+      ) : (
+        'No classifier: turns go unlabelled'
+      ),
+    },
+    {
+      label: 'Match a rule',
+      target: 'routing-rules',
+      body: (
+        <>
+          The first matching rule picks a tier; none → <TierTag tier={routing.defaultTier} />
+        </>
+      ),
+    },
+    { label: 'Try the tier', target: 'routing-tiers', body: 'Its models in order, until one answers' },
+  ]
+
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center gap-3 px-5 py-[18px]">
+        <div className="min-w-0">
+          <h1 className="text-[22px] leading-tight">Routing</h1>
+          <p className="mt-1 text-[13px] text-muted-fg">
+            Clients asking for <Value>{routing.modelId}</Value> are routed ·{' '}
+            {rules === 1 ? '1 rule' : `${rules} rules`} · {tiers === 1 ? '1 tier' : `${tiers} tiers`} ·
+            default {routing.defaultTier}
+          </p>
+        </div>
+        <div className="ml-auto flex items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-tint-success px-2.5 py-0.5 text-[12.5px] font-medium text-primary">
+            <span aria-hidden className="size-[7px] rounded-full bg-current" />
+            On
+          </span>
+          {canEdit && (
+            <ConfirmButton idle="Turn off" armed="Turn routing off?" disabled={busy} onConfirm={onDisable} />
+          )}
+        </div>
+      </div>
+      <ol className="grid gap-2.5 px-5 pb-5 sm:grid-cols-2 lg:grid-cols-4">
+        {steps.map((step, i) => {
+          const content = (
+            <>
+              <div className="text-[11px] font-semibold uppercase tracking-[0.04em] text-subtle">
+                {i + 1} · {step.label}
+              </div>
+              {step.body}
+            </>
+          )
+          const box = 'block h-full rounded-control border border-border bg-bg/60 px-3.5 py-2.5 text-[13px]'
+          return (
+            <li key={step.label}>
+              {/* A step with a section below is a way to it. */}
+              {step.target ? (
+                <a
+                  href={`#${step.target}`}
+                  onClick={(event) => {
+                    event.preventDefault()
+                    document.getElementById(step.target!)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                  }}
+                  className={cn(box, 'transition-colors hover:border-primary/40 hover:bg-tint-success/40')}
+                >
+                  {content}
+                </a>
+              ) : (
+                <div className={box}>{content}</div>
+              )}
+            </li>
+          )
+        })}
+      </ol>
+    </Card>
+  )
+}
+
+/** "a or b or c", as the rules read aloud. */
+function either(values: string[]): ReactNode {
+  return values.map((v, i) => (
+    <span key={v}>
+      {i > 0 && <span className="text-muted-fg"> or </span>}
+      <Value>{v}</Value>
+    </span>
+  ))
+}
+
+/** Each rule as a sentence, numbered in the order they are checked, then the fall-through. */
+function RulesView({ rules, defaultTier }: { rules: RuleRow[]; defaultTier: string }) {
+  const row = 'grid grid-cols-[1.75rem_1fr_auto] items-center gap-3 border-t border-border px-5 py-2.5 text-[13.5px]'
+  const number = 'grid size-[22px] place-items-center rounded-full bg-muted text-[11.5px] font-semibold text-muted-fg'
+  return (
+    <ol>
+      {rules.map((rule, i) => {
+        const conditions = [
+          ...rule.matches.filter((m) => m.patterns.length > 0).map((m) => ({ name: m.signalName, values: m.patterns })),
+          ...(rule.matchHarnessPrompt.length > 0 ? [{ name: 'harness prompt', values: rule.matchHarnessPrompt }] : []),
+        ]
+        return (
+          <li key={rule.id} className={row}>
+            <span className={number}>{i + 1}</span>
+            <span className="leading-relaxed">
+              {conditions.length === 0 ? (
+                <span className="text-muted-fg">Always</span>
+              ) : (
+                conditions.map((c, j) => (
+                  <span key={c.name}>
+                    <span className="text-muted-fg">{j === 0 ? 'If ' : ' and '}{c.name} is </span>
+                    {either(c.values)}
+                  </span>
+                ))
+              )}
+            </span>
+            <span className="flex items-center gap-2 text-subtle">
+              <Arrow /> <TierTag tier={rule.tierId} />
+            </span>
+          </li>
+        )
+      })}
+      <li className={cn(row, 'rounded-b-panel bg-bg/60 text-muted-fg')}>
+        <span className={number}>–</span>
+        <span>{rules.length === 0 ? 'Every turn' : 'Otherwise, or when the classifier times out'}</span>
+        <span className="flex items-center gap-2 text-subtle">
+          <Arrow /> <TierTag tier={defaultTier} />
+        </span>
+      </li>
+    </ol>
+  )
+}
+
+/**
+ * For each provider key, whether it can serve traffic -- null while the
+ * catalog has not loaded, when nothing can be said either way.
+ */
+type Reach = ((providerKey: string) => boolean) | null
+
+function modelReach(providers: ProviderRow[], vocabulary: Vocabulary | null): Reach {
+  if (!vocabulary) return null
+  const ready = new Map(providers.map((p) => [p.providerKey, isReady(p, typeOf(vocabulary, p.providerType))]))
+  return (key) => ready.get(key) ?? false
+}
+
+/** `opencode-go/glm-5.3` → provider and model. */
+function splitModel(ref: string): { provider: string; model: string } {
+  const slash = ref.indexOf('/')
+  return slash < 0 ? { provider: '', model: ref } : { provider: ref.slice(0, slash), model: ref.slice(slash + 1) }
+}
+
+/** `claude-opus-5-5` → "Opus 5.5", `glm-5.3` → "GLM 5.3": the family label and version, read aloud. */
+function modelName(id: string): string {
+  const family = groupModels([id])[0]
+  const version = family?.versions[0]?.label
+  return family && version && version !== id ? `${family.label} ${version}` : id
+}
+
+/**
+ * One line that scrolls sideways rather than wrapping, so a long fallback
+ * chain still reads left to right. The edge that has more beyond it fades, and
+ * only that edge: a chain that fits looks exactly as it would without this.
+ */
+function ScrollRow({ children }: { children: ReactNode }) {
+  const row = useRef<HTMLDivElement>(null)
+  const [more, setMore] = useState({ left: false, right: false })
+
+  useEffect(() => {
+    const el = row.current
+    if (!el) return
+    const measure = () =>
+      setMore({ left: el.scrollLeft > 1, right: el.scrollLeft + el.clientWidth < el.scrollWidth - 1 })
+    measure()
+    el.addEventListener('scroll', measure, { passive: true })
+    // The row and what is in it: the row's box can stay the same size while
+    // its contents grow past it, and that is exactly the case to catch.
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    if (el.firstElementChild) observer.observe(el.firstElementChild)
+    return () => {
+      el.removeEventListener('scroll', measure)
+      observer.disconnect()
+    }
+  }, [])
+
+  const fade = `linear-gradient(to right, ${more.left ? 'transparent, black 2.5rem' : 'black'}, ${
+    more.right ? 'black calc(100% - 2.5rem), transparent' : 'black'
+  })`
+  return (
+    <div
+      ref={row}
+      className="min-w-0 overflow-x-auto [scrollbar-width:thin]"
+      style={{ maskImage: fade, WebkitMaskImage: fade }}
+    >
+      {children}
+    </div>
+  )
+}
+
+/**
+ * The ladder. Each tier is a fallback chain: numbered tiles in the order the
+ * gateway tries them, the first choice picked out, each tile naming the model
+ * and the account that serves it, with that account's readiness as the dot.
+ * A tier where no tile can serve is said out loud -- traffic the rules send
+ * there has nowhere to go.
+ */
+function TiersView({ tiers, defaultTier, reach }: { tiers: TierRow[]; defaultTier: string; reach: Reach }) {
+  if (tiers.length === 0) {
+    return <p className="border-t border-border px-5 py-4 text-sm text-muted-fg">No tiers yet. Edit to add one.</p>
+  }
+  return (
+    <div>
+      {tiers.map((tier, i) => {
+        const options = tier.options.map((o) => ({ ...splitModel(o.model), ref: o.model }))
+        const blocked = reach ? [...new Set(options.filter((o) => !reach(o.provider)).map((o) => o.provider))] : []
+        const stranded = reach !== null && options.length > 0 && options.every((o) => !reach(o.provider))
+        const note =
+          tier.tierId === defaultTier ? 'default' : i === 0 ? 'cheapest' : i === tiers.length - 1 ? 'most capable' : null
+        return (
+          <div
+            key={tier.id}
+            className="grid gap-x-5 gap-y-2.5 border-t border-border px-5 py-3.5 sm:grid-cols-[6.5rem_minmax(0,1fr)]"
+          >
+            <div className="flex items-center gap-2 sm:flex-col sm:items-start sm:gap-1 sm:pt-1">
+              <TierTag tier={tier.tierId} />
+              <span className="flex flex-col text-[11.5px] leading-snug text-subtle">
+                {note && <span className="text-muted-fg">{note}</span>}
+                <span>{options.length === 1 ? '1 model' : `${options.length} models`}</span>
+              </span>
+            </div>
+
+            <ScrollRow>
+              <ol className="flex w-max items-center gap-1.5 pb-1">
+                {options.map((o, j) => {
+                  const ok = reach ? reach(o.provider) : true
+                  return (
+                    <li key={o.ref} className="flex flex-none items-center gap-1.5">
+                      {j > 0 && <Arrow />}
+                      <div
+                        title={ok ? o.ref : `${o.ref}: ${o.provider} needs a credential`}
+                        className={cn(
+                          'flex min-w-[8.5rem] items-start gap-2 rounded-control border px-2.5 py-1.5',
+                          !ok
+                            ? 'border-warn/30 bg-tint-warn/40'
+                            : j === 0
+                              ? 'border-primary/30 bg-tint-success/40'
+                              : 'border-border bg-surface',
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'mt-px grid size-[18px] flex-none place-items-center rounded-full text-[10.5px] font-semibold',
+                            j === 0 && ok ? 'bg-primary text-primary-fg' : 'bg-muted text-muted-fg',
+                          )}
+                        >
+                          {j + 1}
+                        </span>
+                        <span className="flex min-w-0 flex-col leading-tight">
+                          <span className="text-[13.5px] font-medium">{modelName(o.model)}</span>
+                          <span className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-muted-fg">
+                            <span aria-hidden className={cn('size-[6px] rounded-full', ok ? 'bg-primary' : 'bg-warn')} />
+                            {o.provider}
+                          </span>
+                        </span>
+                      </div>
+                    </li>
+                  )
+                })}
+                {options.length === 0 && <li className="text-[13px] text-muted-fg">No models.</li>}
+              </ol>
+            </ScrollRow>
+
+            {stranded && (
+              <p className="rounded-control border border-warn/30 bg-tint-warn/40 px-2.5 py-1.5 text-[12.5px] text-warn sm:col-start-2">
+                No model in {tier.tierId} can serve traffic: {blocked.join(', ')}{' '}
+                {blocked.length === 1 ? 'needs' : 'need'} a credential.
+              </p>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/** Each signal: its kind, its values, and whether any rule reads it. */
+function SignalsView({ signals, rules }: { signals: SignalRow[]; rules: RuleRow[] }) {
+  if (signals.length === 0) {
+    return <p className="border-t border-border px-5 py-4 text-sm text-muted-fg">No signals yet.</p>
+  }
+  const used = new Set(rules.flatMap((r) => r.matches.filter((m) => m.patterns.length > 0).map((m) => m.signalName)))
+  return (
+    <div>
+      {signals.map((signal) => (
+        <div
+          key={signal.id}
+          className="grid gap-x-4 gap-y-1.5 border-t border-border px-5 py-3 text-[13.5px] sm:grid-cols-[11rem_1fr]"
+        >
+          <div>
+            <div className="font-semibold">{signal.name}</div>
+            <div className="text-[12px] text-muted-fg">
+              {signal.method === 'llm'
+                ? `llm · ${signal.values.length === 1 ? '1 value' : `${signal.values.length} values`}`
+                : 'header'}
+              {!used.has(signal.name) && ' · used by no rule'}
+            </div>
+          </div>
+          <div className="flex min-w-0 flex-col gap-1.5">
+            {signal.method === 'llm' ? (
+              <div className="flex flex-wrap gap-1.5">
+                {signal.values.map((v) => (
+                  <span
+                    key={v.value}
+                    title={v.description || undefined}
+                    className="rounded-tag bg-muted px-1.5 font-mono text-[12px]"
+                  >
+                    {v.value}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="font-mono text-[12.5px] text-muted-fg">x-tuneloop-{signal.name}</span>
+            )}
+            {signal.method === 'llm' && signal.description && (
+              <p className="line-clamp-2 whitespace-pre-line text-[12.5px] text-muted-fg">{signal.description}</p>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** A two-column list of labels and values, for the smaller cards. */
+function Facts({ rows }: { rows: Array<[string, ReactNode]> }) {
+  return (
+    <dl className="grid grid-cols-[10rem_1fr] gap-x-4 gap-y-2 px-5 pb-5 text-[13.5px]">
+      {rows.map(([label, value]) => (
+        <div key={label} className="contents">
+          <dt className="text-muted-fg">{label}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+function ClassifierView({ routing, reach, actions }: { routing: RoutingRow; reach: Reach; actions: ReactNode }) {
+  const model = routing.classifierModel
+  const provider = model ? splitModel(model).provider : ''
+  const blocked = model && reach ? !reach(provider) : false
+  const modified = routing.classifierSystemPrompt !== null || routing.classifierUserTemplate !== null
+  return (
+    <Section title="Classifier" description="Labels each turn for the rules." actions={actions}>
+      <Facts
+        rows={[
+          [
+            'Model',
+            model ? (
+              <span className="flex flex-wrap items-center gap-2">
+                <Value>{model}</Value>
+                {blocked && (
+                  <span className="rounded-full bg-tint-warn px-2 text-[12px] font-medium text-warn">
+                    {provider} needs a credential
+                  </span>
+                )}
+              </span>
+            ) : (
+              <span className="text-muted-fg">None — turns are not labelled</span>
+            ),
+          ],
+          ['Timeout', `${seconds(routing.classifierTimeoutMs)}, then the default tier`],
+          ['Prompt', modified ? 'Modified from the platform default' : 'Platform default'],
+        ]}
+      />
+    </Section>
+  )
+}
+
+function SettingsView({ routing, actions }: { routing: RoutingRow; actions: ReactNode }) {
+  return (
+    <Section title="Settings" description="What routing answers to, and when it switches." actions={actions}>
+      <Facts
+        rows={[
+          ['Routed model id', <Value>{routing.modelId}</Value>],
+          ['Default tier', <TierTag tier={routing.defaultTier} />],
+          ['Health cooldown', seconds(routing.healthCooldownMs)],
+          [
+            'Horizon · threshold',
+            `${routing.horizonCalls} calls · $${routing.switchThresholdUsd}`,
+          ],
+          ['Output tokens / call', String(routing.outputTokensPerCall)],
+        ]}
+      />
+    </Section>
   )
 }
 
@@ -237,27 +841,30 @@ function RoutingSettings({
   canEdit,
   busy,
   onSave,
-  onDisable,
+  onDone,
 }: {
   routing: RoutingRow
   tierNames: string[]
   canEdit: boolean
   busy: boolean
   onSave: (body: unknown) => void
-  onDisable: () => void
+  onDone: () => void
 }) {
   const saved = settingsValue(routing)
   const [value, setValue] = useState(saved)
   const dirty = Object.entries(saved).some(([name, text]) => value[name] !== text)
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Settings</CardTitle>
-        <CardDescription>
-          <span className="font-mono">{routing.modelId}</span> is the id a client asks for to get a
-          routed model.
-        </CardDescription>
+    <Card className="border-primary/40 ring-3 ring-primary/10">
+      <CardHeader className="flex-row items-start gap-3">
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <CardTitle>Settings</CardTitle>
+          <CardDescription>
+            <span className="font-mono">{routing.modelId}</span> is the id a client asks for to get a
+            routed model.
+          </CardDescription>
+        </div>
+        <EditToggle open onClick={onDone} />
       </CardHeader>
       <CardBody>
         <form
@@ -339,9 +946,6 @@ function RoutingSettings({
             <div className="sm:col-span-2 flex gap-2">
               <Button type="submit" disabled={busy || !dirty}>
                 Save
-              </Button>
-              <Button type="button" variant="ghost" disabled={busy} onClick={onDisable}>
-                Turn routing off
               </Button>
             </div>
           )}
@@ -894,26 +1498,18 @@ function SignalEditor({
   )
 }
 
-/** Closed, a button; open, the form. Like `NewTier`, it closes only once the signal is created. */
-function NewSignal({ busy, onCreate }: { busy: boolean; onCreate: (body: unknown) => Promise<boolean> }) {
-  const blank: SignalValue = { name: '', method: 'header', description: '', values: '' }
-  const [open, setOpen] = useState(false)
-  const [value, setValue] = useState(blank)
-
-  if (!open) {
-    return (
-      <div>
-        <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
-          + New signal
-        </Button>
-      </div>
-    )
-  }
-
-  const close = () => {
-    setOpen(false)
-    setValue(blank)
-  }
+/** The new-signal form. The Signals header owns the button that opens it. */
+function NewSignal({
+  busy,
+  onCreate,
+  onClose,
+}: {
+  busy: boolean
+  onCreate: (body: unknown) => Promise<boolean>
+  onClose: () => void
+}) {
+  const [value, setValue] = useState<SignalValue>({ name: '', method: 'header', description: '', values: '' })
+  const close = onClose
   return (
     <div className="rounded-control border border-dashed border-border px-3 py-3">
       <SignalFields value={value} onChange={setValue} disabled={false} />
@@ -959,6 +1555,7 @@ function Classifier({
   canEdit,
   busy,
   onSave,
+  onDone,
 }: {
   routing: RoutingRow
   /** The gateway's templates: null until the vocabulary loads, or if it cannot. */
@@ -966,6 +1563,7 @@ function Classifier({
   canEdit: boolean
   busy: boolean
   onSave: (changes: { settings?: unknown; prompt?: ClassifierPromptBody }) => void
+  onDone: () => void
 }) {
   const { classifierSystemPrompt: systemPrompt, classifierUserTemplate: userTemplate } = routing
   const [model, setModel] = useState(routing.classifierModel ?? '')
@@ -984,9 +1582,10 @@ function Classifier({
     prompt !== null && (prompt.systemPrompt !== systemPrompt || prompt.userTemplate !== userTemplate)
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Classifier</CardTitle>
+    <Card className="border-primary/40 ring-3 ring-primary/10">
+      <CardHeader className="flex-row items-center gap-3">
+        <CardTitle className="flex-1">Classifier</CardTitle>
+        <EditToggle open onClick={onDone} />
       </CardHeader>
       <CardBody className="flex flex-col gap-4">
         <div className="grid gap-4 sm:grid-cols-2">

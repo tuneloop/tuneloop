@@ -89,7 +89,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   if (client) {
     await app.register(fastifyStatic, { root: client, prefix: '/client/' })
     // Every non-API path is the SPA shell: the router runs in the browser, so
-    // `/invite?token=...` and `/members` have to serve index.html rather than
+    // `/invite?token=...` and `/settings` have to serve index.html rather than
     // 404. Scoped to GET, and `/api/*` is already claimed by the routes above.
     app.setNotFoundHandler((request, reply) => {
       if (request.method === 'GET' && !request.url.startsWith('/api/')) {

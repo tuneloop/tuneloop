@@ -9,7 +9,8 @@
  * the catalog as the gateway serves it, so a model this form offers is one the
  * gateway knows how to call and price.
  */
-import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { Pencil, Plus, Trash2 } from 'lucide-react'
 import {
   config,
   type BareAliasFallback,
@@ -24,11 +25,13 @@ import { Button } from '@/components/ui/button'
 import { Chip } from '@/components/ui/chip'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select } from '@/components/ui/input'
-import { Alert, Badge, Field } from '@/components/ui/misc'
+import { Alert, Field } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
-import { ImportYaml } from '@/components/ImportYaml'
+import { ConfirmButton } from '@/components/ui/confirm-button'
+import { groupModels } from '@/lib/model-families'
+import { isReady, typeOf } from '@/lib/providers'
 import { cn } from '@/lib/utils'
 
 export function Providers() {
@@ -40,6 +43,7 @@ export function Providers() {
 
   const canEdit = me?.user.role === 'owner' || me?.user.role === 'admin'
   if (!draft) return <div className="text-sm text-muted-fg">Loading…</div>
+  const usage = routingUsage(draft)
 
   return (
     <div className="flex flex-col gap-6">
@@ -51,67 +55,97 @@ export function Providers() {
       {error && <Alert>{error.message}</Alert>}
       {notice && <Alert>{notice}</Alert>}
 
-      {canEdit && vocabulary && <ImportYaml />}
-
-      {canEdit && vocabulary && (
-        <div>
-          <Button onClick={() => setAdding((v) => !v)} variant={adding ? 'outline' : 'primary'}>
-            {adding ? 'Cancel' : 'Add a provider'}
-          </Button>
-        </div>
-      )}
-
-      {adding && vocabulary && (
-        <NewProvider
-          vocabulary={vocabulary}
-          existing={draft.rows.providers}
-          onDone={(problem) => {
-            setAdding(false)
-            setNotice(problem)
-          }}
-        />
-      )}
-
-      {draft.rows.providers.length === 0 && (
+      {/* The providers as one collection: a heading panel that owns the add
+          action, and the cards gathered under it at a tighter gap than the
+          page's. */}
+      <section className="flex flex-col gap-4" aria-labelledby="providers-heading">
         <Card>
-          <CardBody className="text-sm text-muted-fg">
-            No providers yet. A gateway with none refuses every request, so this is the first thing
-            to configure.
-          </CardBody>
+          <header className="flex flex-wrap items-center justify-between gap-3 px-5 py-[18px]">
+            <div>
+              <h1 id="providers-heading" className="text-[22px] leading-tight">
+                Routing Model Providers
+              </h1>
+              <p className="mt-1 text-[13px] text-muted-fg">
+                {providerSummary(draft.rows.providers, vocabulary)}
+              </p>
+            </div>
+            {canEdit && vocabulary && (
+              <Button onClick={() => setAdding((v) => !v)} variant={adding ? 'outline' : 'primary'}>
+                {!adding && <Plus size={16} aria-hidden />}
+                {adding ? 'Cancel' : 'Add a provider'}
+              </Button>
+            )}
+          </header>
         </Card>
-      )}
 
-      {draft.rows.providers.map((provider) => (
-        <ProviderCard
-          key={provider.id}
-          provider={provider}
-          type={vocabulary ? typeOf(vocabulary, provider.providerType) : undefined}
-          canEdit={canEdit && !!vocabulary}
-          busy={busy}
-          onDelete={() => void run(() => config.deleteProvider(provider.id))}
-        />
-      ))}
+        {adding && vocabulary && (
+          <NewProvider
+            vocabulary={vocabulary}
+            existing={draft.rows.providers}
+            onDone={(problem) => {
+              setAdding(false)
+              setNotice(problem)
+            }}
+          />
+        )}
+
+        {draft.rows.providers.length === 0 && (
+          <Card>
+            <CardBody className="text-sm text-muted-fg">
+              No providers yet. A gateway with none refuses every request, so this is the first thing
+              to configure.
+            </CardBody>
+          </Card>
+        )}
+
+        {draft.rows.providers.map((provider) => (
+          <ProviderCard
+            key={provider.id}
+            provider={provider}
+            type={vocabulary ? typeOf(vocabulary, provider.providerType) : undefined}
+            usage={usage}
+            canEdit={canEdit && !!vocabulary}
+            busy={busy}
+            onDelete={() => void run(() => config.deleteProvider(provider.id))}
+          />
+        ))}
+      </section>
 
       {draft.rows.providers.length > 0 && <BareNames draft={draft} canEdit={canEdit && !!vocabulary} />}
     </div>
   )
 }
 
-function typeOf(vocabulary: Vocabulary, id: string): ProviderType | undefined {
-  return vocabulary.provider_type.find((t) => t.id === id)
+/** For each `provider/model`, what routing sends to it: tier ids, and "classifier". */
+type RoutingUsage = Map<string, string[]>
+
+/** Read from the draft -- what the forms say now, which is what Publish would send. */
+function routingUsage(draft: Draft): RoutingUsage {
+  const usage: RoutingUsage = new Map()
+  const add = (model: string, tag: string) => usage.set(model, [...(usage.get(model) ?? []), tag])
+  for (const tier of draft.rows.tiers) for (const option of tier.options) add(option.model, tier.tierId)
+  const classifier = draft.rows.routing?.classifierModel
+  if (classifier) add(classifier, 'classifier')
+  return usage
+}
+
+/**
+ * "6 providers · 2 ready · 4 need a credential". Readiness needs the catalog, so
+ * until the vocabulary has loaded this is only the count.
+ */
+function providerSummary(providers: ProviderRow[], vocabulary: Vocabulary | null): string {
+  const count = providers.length === 1 ? '1 provider' : `${providers.length} providers`
+  if (!vocabulary || providers.length === 0) return count
+  const ready = providers.filter((p) => isReady(p, typeOf(vocabulary, p.providerType))).length
+  const missing = providers.length - ready
+  return missing === 0
+    ? `${count} · all ready`
+    : `${count} · ${ready} ready · ${missing} ${missing === 1 ? 'needs' : 'need'} a credential`
 }
 
 /** The credential kinds a transport takes. The server refuses the rest. */
 function kindsFor(transport: string): CredentialKind[] {
   return transport === 'bedrock' ? ['bedrock_bearer', 'aws'] : ['api_key']
-}
-
-/** What a provider with no credential does, in the words a person needs. */
-function withoutCredential(type: ProviderType | undefined): string {
-  if (type?.allow_client_credential) {
-    return "none — callers' own subscription credentials are forwarded, which is the usual setup"
-  }
-  return 'none — published switched off: its models answer 403 until one is set'
 }
 
 /**
@@ -359,259 +393,339 @@ function NewProvider({
   )
 }
 
+/** How a sealed credential's kind reads on screen. */
+const KIND_LABEL: Record<CredentialKind, string> = {
+  api_key: 'API key',
+  bedrock_bearer: 'Bearer token',
+  aws: 'AWS keys',
+}
+
+function shortDate(iso: string): string {
+  return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+}
+
+/**
+ * The one line under a provider's name: its type (only when the name is not
+ * already the type -- a second account of a type), billing, region and how
+ * many models it serves.
+ */
+function providerMeta(provider: ProviderRow, type: ProviderType | undefined): string {
+  const count = provider.models.length === 1 ? '1 model' : `${provider.models.length} models`
+  return [
+    provider.providerKey !== provider.providerType ? provider.providerType : null,
+    type ? type.billing.charAt(0).toUpperCase() + type.billing.slice(1) : null,
+    provider.region,
+    count,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+/** Can it serve traffic, and on whose credential: one pill instead of a badge per fact. */
+function ProviderStatus({ provider, type }: { provider: ProviderRow; type: ProviderType | undefined }) {
+  const ready = isReady(provider, type)
+  const text = provider.credentialSet
+    ? `${provider.credentialKind ? KIND_LABEL[provider.credentialKind] : 'Credential'} set` +
+      (provider.credentialSetAt ? ` · ${shortDate(provider.credentialSetAt)}` : '')
+    : type?.allow_client_credential
+      ? "Uses caller's login"
+      : 'Needs a credential'
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[12.5px] font-medium',
+        ready ? 'bg-tint-success text-primary' : 'bg-tint-warn text-warn',
+      )}
+    >
+      <span aria-hidden className="size-[7px] rounded-full bg-current" />
+      {text}
+    </span>
+  )
+}
+
 function ProviderCard({
   provider,
   type,
+  usage,
   canEdit,
   busy,
   onDelete,
 }: {
   provider: ProviderRow
   type: ProviderType | undefined
+  usage: RoutingUsage
   canEdit: boolean
   busy: boolean
   onDelete: () => void
 }) {
-  const [editing, setEditing] = useState(false)
+  // `credential` is Edit opened from "Add credential": the same form, brought
+  // to the credential block.
+  const [editing, setEditing] = useState<null | 'all' | 'credential'>(null)
+  const ready = isReady(provider, type)
+
   return (
     <Card>
-      <CardHeader>
-        <div className="flex flex-wrap items-center gap-2">
-          <CardTitle>{provider.providerKey}</CardTitle>
-          <Badge>{provider.providerType}</Badge>
-          {type && <Badge tone={type.billing === 'subscription' ? 'primary' : undefined}>{type.billing}</Badge>}
-          {provider.region && <Badge>{provider.region}</Badge>}
-          <Badge tone={provider.credentialSet || type?.allow_client_credential ? 'primary' : 'warn'}>
-            {provider.credentialSet
-              ? `credential set · ${provider.credentialKind}`
-              : type?.allow_client_credential
-                ? 'forwards client credential'
-                : 'no credential'}
-          </Badge>
-          {canEdit && (
-            <div className="ml-auto flex gap-1">
-              <Button variant="ghost" size="sm" disabled={busy || !type} onClick={() => setEditing((v) => !v)}>
-                {editing ? 'Cancel' : 'Edit'}
+      <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 px-5 py-4">
+        <div className="min-w-0">
+          <h2 className="text-[16px] leading-snug">{provider.providerKey}</h2>
+          <p className="text-[13px] text-muted-fg">{providerMeta(provider, type)}</p>
+        </div>
+        <div className="ml-auto flex items-center gap-1.5">
+          <ProviderStatus provider={provider} type={type} />
+          {canEdit && !editing && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                className="ml-1.5"
+                disabled={busy || !type}
+                onClick={() => setEditing('all')}
+              >
+                <Pencil size={14} aria-hidden />
+                Edit
               </Button>
-              <Button variant="ghost" size="sm" disabled={busy} onClick={onDelete}>
-                Remove
-              </Button>
-            </div>
+              <ConfirmButton
+                idle={<Trash2 size={15} aria-hidden />}
+                armed="Remove?"
+                title={`Remove ${provider.providerKey}`}
+                disabled={busy}
+                onConfirm={onDelete}
+              />
+            </>
           )}
         </div>
-        {!type && (
-          <CardDescription>
-            The gateway does not know the type <span className="font-mono">{provider.providerType}</span>, so
-            this provider cannot be edited here or published until it is removed.
-          </CardDescription>
-        )}
-      </CardHeader>
-      <CardBody className="flex flex-col gap-3">
-        <CredentialPanel provider={provider} type={type} canEdit={canEdit} />
-        {editing && type ? (
-          <EditProvider provider={provider} type={type} onDone={() => setEditing(false)} />
-        ) : provider.models.length === 0 ? (
-          <p className="text-sm text-muted-fg">No models enabled. A provider serving none is never chosen.</p>
-        ) : (
-          <ModelList provider={provider} />
-        )}
-      </CardBody>
+      </div>
+
+      {!type && (
+        <p className="px-5 pb-4 text-[13px] text-muted-fg">
+          The gateway does not know the type <span className="font-mono">{provider.providerType}</span>, so this
+          provider cannot be edited here or published until it is removed.
+        </p>
+      )}
+
+      {editing && type ? (
+        <EditProvider
+          provider={provider}
+          type={type}
+          focus={editing}
+          onDone={() => setEditing(null)}
+          onDelete={onDelete}
+        />
+      ) : (
+        <>
+          <ModelFamilies provider={provider} type={type} usage={usage} />
+          {type && !ready && (
+            <div className="mx-5 mb-4 flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-control border border-warn/30 bg-tint-warn/50 px-3 py-2.5 text-[13px]">
+              <span className="font-semibold text-warn">No credential.</span>
+              <span className="text-muted-fg">Requests routed here fail with 403 until one is set.</span>
+              {canEdit && (
+                <Button size="sm" className="ml-auto" disabled={busy} onClick={() => setEditing('credential')}>
+                  Add credential
+                </Button>
+              )}
+            </div>
+          )}
+        </>
+      )}
     </Card>
   )
 }
 
 /**
- * The enabled models, two lines of them until asked for all. How many fit on
- * two lines depends on the width, so whether anything is hidden is measured
- * rather than counted -- and the toggle only appears when something is.
+ * The enabled models by family -- "Opus  5.5 · 5 · 4.8" -- with the ones
+ * routing sends traffic to picked out in emerald and tagged with their tier
+ * (or "classifier"). Everything enabled is listed; routing only decides the
+ * emphasis. The full id is each version's tooltip.
  *
- * The clamp is exact because each chip is a fixed `h-6` and the gap is `gap-2`:
- * two rows and one gap is `3.5rem`.
+ * In catalog order -- newest first -- rather than the order they were enabled
+ * in, which after an import or a few edits is no order a reader can use. A
+ * model the catalog does not list goes last.
  */
-function ModelList({ provider }: { provider: ProviderRow }) {
-  const list = useRef<HTMLDivElement>(null)
-  const [expanded, setExpanded] = useState(false)
-  const [overflows, setOverflows] = useState(false)
-
-  // Measured only while clamped: expanded, nothing overflows by definition,
-  // and the toggle has to stay to collapse it again.
-  useLayoutEffect(() => {
-    const el = list.current
-    if (!el || expanded) return
-    const measure = () => setOverflows(el.scrollHeight > el.clientHeight)
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [expanded])
-
+function ModelFamilies({
+  provider,
+  type,
+  usage,
+}: {
+  provider: ProviderRow
+  type: ProviderType | undefined
+  usage: RoutingUsage
+}) {
+  if (provider.models.length === 0) {
+    return <p className="px-5 pb-4 text-sm text-muted-fg">No models enabled. A provider serving none is never chosen.</p>
+  }
+  const rank = (id: string) => {
+    const i = type?.models.indexOf(id) ?? -1
+    return i === -1 ? Number.MAX_SAFE_INTEGER : i
+  }
+  const families = groupModels(provider.models.map((m) => m.modelId).sort((a, b) => rank(a) - rank(b)))
   return (
-    <div className="flex flex-col gap-2">
-      <div ref={list} className={cn('flex flex-wrap gap-2 overflow-hidden', !expanded && 'max-h-[3.5rem]')}>
-        {provider.models.map((model) => (
-          <span
-            key={model.id}
-            className="inline-flex h-6 items-center rounded-full border border-border bg-muted px-2.5 font-mono text-[12px]"
-          >
-            {provider.providerKey}/{model.modelId}
-          </span>
-        ))}
-      </div>
-      {(overflows || expanded) && (
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          className="w-fit text-[13px] font-medium text-muted-fg transition-colors hover:text-fg"
+    <dl className="grid grid-cols-[minmax(84px,max-content)_1fr] gap-x-5 px-5 pb-4 text-[13px]">
+      {families.map((family, i) => (
+        <div
+          key={family.key}
+          className={cn('col-span-2 grid grid-cols-subgrid py-1', i > 0 && 'border-t border-dashed border-border')}
         >
-          {expanded ? 'Show less' : `Show all ${provider.models.length}`}
-        </button>
-      )}
-    </div>
+          <dt className="text-muted-fg">{family.label}</dt>
+          <dd className="flex flex-wrap items-center gap-x-1.5 gap-y-1 font-mono text-[12.5px]">
+            {family.versions.map((version, j) => {
+              const tags = usage.get(`${provider.providerKey}/${version.id}`)
+              return (
+                <span key={version.id} className="inline-flex items-center gap-1.5">
+                  {j > 0 && (
+                    <span aria-hidden className="text-subtle">
+                      ·
+                    </span>
+                  )}
+                  <span title={version.id} className={cn(tags && 'font-semibold text-primary')}>
+                    {version.label}
+                  </span>
+                  {tags?.map((tag) => (
+                    <span
+                      key={tag}
+                      title={tag === 'classifier' ? 'The routing classifier' : `Routing tier ${tag}`}
+                      className="rounded-tag bg-tint-success px-1 font-sans text-[10.5px] font-semibold text-primary"
+                    >
+                      {tag}
+                    </span>
+                  ))}
+                </span>
+              )
+            })}
+          </dd>
+        </div>
+      ))}
+    </dl>
   )
 }
 
 /**
- * Rename, re-region, re-pick models. Not the type: the models, the credential
- * kind and the region all depend on it, so a different type is a different
- * provider -- remove this one and add that.
+ * Everything about one provider in one form: name, region, models, and the
+ * credential. Not the type -- the models, the credential kind and the region
+ * all depend on it, so a different type is a different provider.
+ *
+ * The credential is still sealed and never read back: the block shows that one
+ * is set, what kind and when, and offers Replace. Save sends the provider and
+ * then, if new credential fields were filled, the credential -- two requests,
+ * so a refused credential says the provider itself was saved.
  */
-function EditProvider({ provider, type, onDone }: { provider: ProviderRow; type: ProviderType; onDone: () => void }) {
+function EditProvider({
+  provider,
+  type,
+  focus,
+  onDone,
+  onDelete,
+}: {
+  provider: ProviderRow
+  type: ProviderType
+  focus: 'all' | 'credential'
+  onDone: () => void
+  onDelete: () => void
+}) {
   const { run, busy, error } = useMutate()
   const [models, setModels] = useState(provider.models.map((m) => m.modelId))
+  const kinds = kindsFor(type.transport)
+  const [kind, setKind] = useState<CredentialKind>(
+    provider.credentialKind && kinds.includes(provider.credentialKind) ? provider.credentialKind : kinds[0]!,
+  )
+  const [replacing, setReplacing] = useState(false)
+  const showInputs = replacing || !provider.credentialSet
+  const credentialBlock = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (focus !== 'credential') return
+    const block = credentialBlock.current
+    block?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    block?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true })
+  }, [focus])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
-    const ok = await run(() =>
-      config.updateProvider(provider.id, {
+    const credential = showInputs ? credentialFrom(kind, form) : null
+    const saved = await run(async () => {
+      await config.updateProvider(provider.id, {
         providerType: provider.providerType,
         providerKey: String(form.get('providerKey') ?? '').trim() || null,
         region: String(form.get('region') ?? '').trim() || null,
         models,
-      }),
-    )
-    if (ok) onDone()
+      })
+      if (!credential) return
+      try {
+        await config.setCredential(provider.id, credential)
+      } catch (err) {
+        throw new Error(`The provider was saved, but the credential was not: ${(err as Error).message}`)
+      }
+    })
+    if (saved) onDone()
   }
 
+  const credentialLine = provider.credentialSet
+    ? `${provider.credentialKind ? KIND_LABEL[provider.credentialKind] : 'Credential'}` +
+      (provider.credentialSetAt ? ` · set ${shortDate(provider.credentialSetAt)}` : '') +
+      ` · sealed under key v${provider.credentialKeyVersion}`
+    : type.allow_client_credential
+      ? "Optional. Without one, callers' own subscription credentials are forwarded."
+      : 'Required before this provider can serve traffic. Sealed when saved and never shown again.'
+
   return (
-    <form className="flex flex-col gap-4 rounded-control border border-border px-3 py-3" onSubmit={submit}>
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Name" hint="Renaming changes every model id it serves, and tiers naming them.">
-          <Input name="providerKey" defaultValue={provider.providerKey} required />
-        </Field>
-        {type.transport === 'bedrock' && (
-          <Field label="Region">
-            <Input name="region" defaultValue={provider.region ?? ''} required />
+    <form onSubmit={submit} className="border-t border-border">
+      <div className="flex flex-col gap-5 px-5 py-5">
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Name" hint="Renaming changes every model id it serves, and tiers naming them.">
+            <Input name="providerKey" defaultValue={provider.providerKey} required />
           </Field>
-        )}
+          {type.transport === 'bedrock' && (
+            <Field label="Region">
+              <Input name="region" defaultValue={provider.region ?? ''} required />
+            </Field>
+          )}
+        </div>
+
+        <Field label={`Models · ${models.length} of ${type.models.length}`}>
+          <ModelPicker type={type} selected={models} onChange={setModels} disabled={busy} />
+        </Field>
+
+        <div ref={credentialBlock} className="rounded-control border border-border px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="min-w-0">
+              <div className="text-[13px] font-semibold">Credential</div>
+              <p className="text-[12.5px] text-muted-fg">{credentialLine}</p>
+            </div>
+            {provider.credentialSet && !replacing && (
+              <div className="ml-auto flex gap-1">
+                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setReplacing(true)}>
+                  Replace
+                </Button>
+                <ConfirmButton
+                  idle="Remove key"
+                  armed="Remove key?"
+                  disabled={busy}
+                  onConfirm={() => void run(() => config.clearCredential(provider.id))}
+                />
+              </div>
+            )}
+          </div>
+          {showInputs && (
+            <div className="mt-3 flex flex-col gap-3">
+              <KindPicker kinds={kinds} kind={kind} onChange={setKind} />
+              <CredentialInputs kind={kind} required={false} />
+            </div>
+          )}
+        </div>
+
+        {error && <Alert>{error.message}</Alert>}
       </div>
-      <Field label="Models">
-        <ModelPicker type={type} selected={models} onChange={setModels} disabled={busy} />
-      </Field>
-      {error && <Alert>{error.message}</Alert>}
-      <div>
+
+      <div className="flex flex-wrap items-center gap-2 rounded-b-panel border-t border-border bg-bg/60 px-5 py-3">
+        <ConfirmButton idle="Remove provider" armed="Remove provider?" danger disabled={busy} onConfirm={onDelete} />
+        <Button type="button" variant="ghost" size="sm" className="ml-auto" disabled={busy} onClick={onDone}>
+          Cancel
+        </Button>
         <Button type="submit" size="sm" disabled={busy}>
-          Save
+          Save changes
         </Button>
       </div>
     </form>
-  )
-}
-
-/**
- * The credential, which can be set and replaced and never read.
- *
- * The screen has to say that out loud, because every other field here shows
- * what it holds and this one cannot: the material is sealed under the
- * organization's id with a key this browser does not have, and no API path
- * returns it. What it can show is that something is set, what kind, and when —
- * so "replace it" is always the answer and "check what it is" never is.
- *
- * Which inputs appear follows the type's transport rather than a choice: an
- * HTTP provider takes an API key and a Bedrock one takes a bearer token or an
- * AWS triple.
- */
-function CredentialPanel({
-  provider,
-  type,
-  canEdit,
-}: {
-  provider: ProviderRow
-  type: ProviderType | undefined
-  canEdit: boolean
-}) {
-  const { run, busy } = useMutate()
-  const [editing, setEditing] = useState(false)
-  const [problem, setProblem] = useState<string | null>(null)
-  const kinds = kindsFor(type?.transport ?? 'http')
-  const [kind, setKind] = useState<CredentialKind>(kinds[0]!)
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    const body = credentialFrom(kind, new FormData(event.currentTarget))
-    if (!body) return
-    setProblem(null)
-    const ok = await run(async () => {
-      try {
-        return await config.setCredential(provider.id, body)
-      } catch (err) {
-        setProblem((err as Error).message)
-        throw err
-      }
-    })
-    if (ok) setEditing(false)
-  }
-
-  return (
-    <div className="rounded-control border border-border px-3 py-2">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm font-medium">Credential</span>
-        <span className="text-xs text-muted-fg">
-          {provider.credentialSet
-            ? `${provider.credentialKind} · sealed under key v${provider.credentialKeyVersion}` +
-              (provider.credentialSetAt ? ` · set ${new Date(provider.credentialSetAt).toLocaleDateString()}` : '')
-            : withoutCredential(type)}
-        </span>
-        {canEdit && type && (
-          <div className="ml-auto flex gap-1">
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={busy}
-              onClick={() => {
-                setEditing((v) => !v)
-                setProblem(null)
-              }}
-            >
-              {editing ? 'Cancel' : provider.credentialSet ? 'Replace' : 'Set'}
-            </Button>
-            {provider.credentialSet && (
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={busy}
-                onClick={() => void run(() => config.clearCredential(provider.id))}
-              >
-                Clear
-              </Button>
-            )}
-          </div>
-        )}
-      </div>
-
-      {editing && (
-        <form className="mt-3 flex flex-col gap-3" onSubmit={submit}>
-          <KindPicker kinds={kinds} kind={kind} onChange={setKind} />
-          <CredentialInputs kind={kind} required />
-          {problem && <p className="text-xs text-danger">{problem}</p>}
-          <div>
-            <Button type="submit" size="sm" disabled={busy}>
-              Seal and save
-            </Button>
-          </div>
-        </form>
-      )}
-    </div>
   )
 }
 

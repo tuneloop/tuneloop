@@ -8,9 +8,10 @@
  * through a browser, for the case the forms are slowest at -- naming eleven
  * models, or moving a tier.
  *
- * Shown on both configuration pages because a document may carry either
- * section or both, and a person who has one in the clipboard should not have
- * to work out which page owns it.
+ * Opened from Publish rather than Providers or Routing: a document may carry
+ * either section or both, so neither of those pages owns it, and Publish is
+ * where the whole document already lives -- and where an import, which only
+ * changes the draft, goes next.
  *
  * Two things this has to say plainly, because both are surprising:
  *
@@ -114,9 +115,9 @@ function Applied({ result }: { result: ImportResult }) {
   )
 }
 
-export function ImportYaml() {
+/** The paste form itself. The page owns the button that opens it. */
+export function ImportYaml({ onClose }: { onClose: () => void }) {
   const { reload } = useConfig()
-  const [open, setOpen] = useState(false)
   const [source, setSource] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ApiError | Error | null>(null)
@@ -138,19 +139,6 @@ export function ImportYaml() {
     } finally {
       setBusy(false)
     }
-  }
-
-  if (!open) {
-    return (
-      <Card>
-        <CardBody className="flex flex-wrap items-center gap-3">
-          <div className="min-w-0 flex-1 text-sm font-medium">Paste a configuration</div>
-          <Button variant="outline" onClick={() => setOpen(true)}>
-            Paste YAML
-          </Button>
-        </CardBody>
-      </Card>
-    )
   }
 
   return (
@@ -187,15 +175,7 @@ export function ImportYaml() {
           <Button disabled={busy || !source.trim()} onClick={() => void run(false)}>
             Import
           </Button>
-          <Button
-            variant="ghost"
-            disabled={busy}
-            onClick={() => {
-              setOpen(false)
-              setError(null)
-              setResult(null)
-            }}
-          >
+          <Button variant="ghost" disabled={busy} onClick={onClose}>
             Close
           </Button>
         </div>
