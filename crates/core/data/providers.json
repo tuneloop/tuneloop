@@ -22,6 +22,9 @@
       "supports_effort": false,
       "supports_mid_conversation_system": false,
       "supports_native_structured_output": true
+    },
+    "qwen3.8-max": {
+      "supports_mid_conversation_system": false
     }
   },
   "types": {
