@@ -169,10 +169,6 @@ export function Publish() {
       <Card>
         <CardHeader>
           <CardTitle>Versions</CardTitle>
-          <CardDescription>
-            Immutable. Rolling back is a single pointer move, which is why a bad publish is
-            recoverable in one click rather than by re-entering a configuration.
-          </CardDescription>
         </CardHeader>
         <div className="divide-y divide-border">
           {draft.versions.length === 0 && (
@@ -206,12 +202,13 @@ export function Publish() {
 
       <Card>
         <CardHeader>
-          <CardTitle>{snapshot ? 'Snapshot' : 'Authored document'}</CardTitle>
-          <CardDescription>
-            {snapshot
-              ? 'What publishing would store: every provider expanded from its type, and the bare-name table. This is the whole snapshot.'
-              : 'What these rows compile to. The gateway expands each provider from its type at publish — check the configuration to see the snapshot it would store.'}
-          </CardDescription>
+          <CardTitle>{snapshot ? 'Snapshot' : 'Current configuration'}</CardTitle>
+          {snapshot && (
+            <CardDescription>
+              What publishing would store: every provider expanded from its type, and the bare-name
+              table. This is the whole snapshot.
+            </CardDescription>
+          )}
         </CardHeader>
         <CardBody>
           <pre className="max-h-96 overflow-auto rounded-control bg-muted p-3 text-xs">

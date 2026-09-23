@@ -144,13 +144,7 @@ export function ImportYaml() {
     return (
       <Card>
         <CardBody className="flex flex-wrap items-center gap-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-sm font-medium">Paste a configuration</div>
-            <div className="text-xs text-muted-fg">
-              The same YAML the gateway reads and <code className="font-mono">router publish</code>{' '}
-              accepts — providers, models, routing, or all of it.
-            </div>
-          </div>
+          <div className="min-w-0 flex-1 text-sm font-medium">Paste a configuration</div>
           <Button variant="outline" onClick={() => setOpen(true)}>
             Paste YAML
           </Button>

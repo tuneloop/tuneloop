@@ -4,9 +4,8 @@
  * The screen is arranged around one refusal: **it never shows a total spend.**
  * Metered credit and subscription consumption are two different facts and the
  * gateway's own schema says adding them produces "neither spend nor usage", so
- * they are two tiles with two labels, and a third tile counts the requests
- * nobody could price at all. A single big number would be the most useful-
- * looking thing here and the only one that would be wrong.
+ * they are two tiles with two labels. A single big number would be the most
+ * useful-looking thing here and the only one that would be wrong.
  *
  * The rows are under the charts on purpose. The argument for aggregating a
  * fact table at read time instead of keeping a rollup is that you can always
@@ -112,23 +111,6 @@ export function Usage() {
           sub={`${compact(s.tokens.cacheRead)} read from cache`}
         />
       </TileGrid>
-
-      {s.unpriced > 0 && (
-        <Alert>
-          <span className="font-medium">
-            {s.unpriced} request{s.unpriced === 1 ? '' : 's'} carry no cost at all
-          </span>{' '}
-          — they are missing from both figures above rather than counted as free.{' '}
-          {report.unpriced.map((u) => (
-            <span key={u.reason} className="block pt-1">
-              <span className="font-mono text-xs">{u.reason}</span> ({u.requests}):{' '}
-              {u.models.join(', ') || '—'}
-              {u.reason === 'unknown_model' && ' — add these to the gateway price table.'}
-              {u.reason === 'usage_absent' && ' — the upstream reported no usage to price.'}
-            </span>
-          ))}
-        </Alert>
-      )}
 
       <TileGrid>
         <Tile

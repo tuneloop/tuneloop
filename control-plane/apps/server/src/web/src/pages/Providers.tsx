@@ -9,7 +9,7 @@
  * the catalog as the gateway serves it, so a model this form offers is one the
  * gateway knows how to call and price.
  */
-import { useState, type FormEvent } from 'react'
+import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import {
   config,
   type BareAliasFallback,
@@ -29,6 +29,7 @@ import { Seg } from '@/components/ui/seg'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
 import { ImportYaml } from '@/components/ImportYaml'
+import { cn } from '@/lib/utils'
 
 export function Providers() {
   const { me } = useSession()
@@ -412,19 +413,60 @@ function ProviderCard({
         ) : provider.models.length === 0 ? (
           <p className="text-sm text-muted-fg">No models enabled. A provider serving none is never chosen.</p>
         ) : (
-          <div className="flex flex-wrap gap-2">
-            {provider.models.map((model) => (
-              <span
-                key={model.id}
-                className="rounded-full border border-border bg-muted px-2.5 py-0.5 font-mono text-[12px]"
-              >
-                {provider.providerKey}/{model.modelId}
-              </span>
-            ))}
-          </div>
+          <ModelList provider={provider} />
         )}
       </CardBody>
     </Card>
+  )
+}
+
+/**
+ * The enabled models, two lines of them until asked for all. How many fit on
+ * two lines depends on the width, so whether anything is hidden is measured
+ * rather than counted -- and the toggle only appears when something is.
+ *
+ * The clamp is exact because each chip is a fixed `h-6` and the gap is `gap-2`:
+ * two rows and one gap is `3.5rem`.
+ */
+function ModelList({ provider }: { provider: ProviderRow }) {
+  const list = useRef<HTMLDivElement>(null)
+  const [expanded, setExpanded] = useState(false)
+  const [overflows, setOverflows] = useState(false)
+
+  // Measured only while clamped: expanded, nothing overflows by definition,
+  // and the toggle has to stay to collapse it again.
+  useLayoutEffect(() => {
+    const el = list.current
+    if (!el || expanded) return
+    const measure = () => setOverflows(el.scrollHeight > el.clientHeight)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [expanded])
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div ref={list} className={cn('flex flex-wrap gap-2 overflow-hidden', !expanded && 'max-h-[3.5rem]')}>
+        {provider.models.map((model) => (
+          <span
+            key={model.id}
+            className="inline-flex h-6 items-center rounded-full border border-border bg-muted px-2.5 font-mono text-[12px]"
+          >
+            {provider.providerKey}/{model.modelId}
+          </span>
+        ))}
+      </div>
+      {(overflows || expanded) && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="w-fit text-[13px] font-medium text-muted-fg transition-colors hover:text-fg"
+        >
+          {expanded ? 'Show less' : `Show all ${provider.models.length}`}
+        </button>
+      )}
+    </div>
   )
 }
 
