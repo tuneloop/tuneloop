@@ -332,7 +332,7 @@
     },
     "fireworks": {
       "wire": "openai_responses",
-      "base_url": "https://api.fireworks.ai/inference/v1",
+      "base_url": "https://api.fireworks.ai/inference",
       "billing": "metered",
       "price_list": "fireworks",
       "models": [
