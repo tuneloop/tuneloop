@@ -4,10 +4,11 @@
  * The palette, as CSS variables so a component names a role -- "border",
  * "muted-fg" -- rather than a colour.
  *
- * The values are tuneloop-enterprise's `:root` set, so the two apps read as one
- * product. There is no dark theme, because enterprise has none: a dark variant
- * here would be invented rather than matched, and the two apps would then agree
- * only in light mode.
+ * A cool neutral set: white panels on a cool grey ground, sans headings, and
+ * the emerald accent kept. This departs from tuneloop-enterprise's warm paper
+ * `:root`, which the values used to copy; the role names still map onto its
+ * variables one to one, so the two can be brought back together by changing
+ * values here or there, not components.
  *
  * One mapping is worth stating, because the two names cross over. Enterprise's
  * `--muted` is a *text* colour and its `--track` is a *fill*; here `--color-muted`
@@ -17,35 +18,36 @@
  */
 @theme {
   /* Grounds and ink. */
-  --color-bg: #f5f3ee; /* enterprise --bg, the page ground */
-  --color-surface: #fffdf9; /* enterprise --paper, panels and controls */
-  --color-fg: #1b1a17; /* enterprise --ink */
-  --color-muted: #ece7dc; /* enterprise --track, a fill */
-  --color-muted-fg: #79746b; /* enterprise --muted, secondary text */
-  --color-subtle: #9a958b; /* enterprise --gray, tertiary text and paths */
-  --color-border: #e6e1d6; /* enterprise --line */
+  --color-bg: #f6f7f9; /* enterprise --bg, the page ground */
+  --color-surface: #ffffff; /* enterprise --paper, panels and controls */
+  --color-fg: #101828; /* enterprise --ink */
+  --color-muted: #f0f2f5; /* enterprise --track, a fill */
+  --color-muted-fg: #667085; /* enterprise --muted, secondary text */
+  --color-subtle: #98a2b3; /* enterprise --gray, tertiary text and paths */
+  --color-border: #e4e7ec; /* enterprise --line */
 
   /* Accents. `warn` is amber and distinct from `danger`: enterprise separates
    * "needs attention" from "failed", and collapsing them makes every pending
    * state look like an error. */
   --color-primary: #0f7a55; /* enterprise --emerald */
-  --color-primary-fg: #f3efe6;
+  --color-primary-fg: #ffffff;
   --color-danger: #b4452f; /* enterprise --red */
-  --color-danger-fg: #f3efe6;
+  --color-danger-fg: #ffffff;
   --color-warn: #b8860b; /* enterprise --amber */
   --color-ring: #0f7a55;
 
-  /* Badge tints. Enterprise tints are opaque rather than an alpha of the accent,
-   * because alpha over the warm paper ground turns grey. */
+  /* Badge tints. Opaque rather than an alpha of the accent, so a badge reads
+   * the same on a panel and on the ground. */
   --color-tint-success: #e2f0e8;
   --color-tint-warn: #f6ecd2;
   --color-tint-danger: #f4ddd6;
-  --color-tint-neutral: #ece9e1;
+  --color-tint-neutral: #f2f4f7;
 
-  /* Type. Serif headings are the most recognisable half of the enterprise look;
-   * numerals are mono everywhere so columns of figures line up. */
+  /* Type. Headings have their own variable, so the heading face is one
+   * decision (enterprise's is Georgia); numerals are mono everywhere so columns
+   * of figures line up. */
   --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --font-serif: Georgia, 'Times New Roman', serif;
+  --font-heading: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: ui-monospace, 'SF Mono', Menlo, monospace;
 
   /* Radii. Enterprise is not on Tailwind's scale, so these are named by role
@@ -55,6 +57,9 @@
   --radius-btn: 7px;
   --radius-panel: 10px;
   --radius-card: 14px;
+
+  /* A hairline lift for panels, just enough to part white from the ground. */
+  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.05);
 
   /* The masthead, tab nav and main column share one measure. */
   --container-page: 1180px;
@@ -77,6 +82,7 @@ body {
 h1,
 h2,
 h3 {
-  font-family: var(--font-serif);
+  font-family: var(--font-heading);
   font-weight: 600;
+  letter-spacing: -0.01em;
 }

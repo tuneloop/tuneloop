@@ -88,7 +88,7 @@ export function App() {
       <header className="border-b border-border bg-surface">
         <div className={cn(MEASURE, 'flex items-center gap-3 py-[19px]')}>
           <Logo />
-          <span className="font-serif text-[23px] font-semibold tracking-[-0.01em]">tuneloop-router</span>
+          <span className="font-heading text-[23px] font-semibold tracking-[-0.01em]">tuneloop-router</span>
           <div className="ml-auto flex min-w-0 flex-col items-end gap-0.5 text-[12px] text-muted-fg">
             <div className="flex items-center gap-1.5">
               <span className="truncate">{me.org?.name ?? 'tuneloop'}</span>
@@ -113,9 +113,10 @@ export function App() {
               key={to}
               onClick={() => navigate(to)}
               className={cn(
-                '-mb-px border-b-2 px-[18px] py-3.5 font-serif text-[15px] transition-colors',
+                // Weights match enterprise's `.tab` (500) and `.tab.on` (600).
+                '-mb-px border-b-2 px-[18px] py-3.5 font-heading text-[15px] font-medium transition-colors',
                 tab === to
-                  ? 'border-primary text-fg'
+                  ? 'border-primary font-semibold text-fg'
                   : 'border-transparent text-muted-fg hover:text-fg',
               )}
             >

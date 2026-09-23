@@ -1,16 +1,15 @@
 /**
  * A panel: enterprise's `.panel`.
  *
- * Flat by design -- a 1px rule and nothing else. Enterprise uses no shadow on
- * any surface except the signed-out auth card, and a drop shadow over the warm
- * paper ground is the single thing that most makes a page look like it came
- * from a different app.
+ * A 1px rule and a hairline shadow (`shadow-card`). White on the cool grey
+ * ground needs the shadow to separate cleanly; anything heavier than a
+ * hairline turns a page of panels into a page of floating tiles.
  */
 import type { HTMLAttributes } from 'react'
 import { cn } from '@/lib/utils'
 
 export function Card({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn('rounded-panel border border-border bg-surface', className)} {...props} />
+  return <div className={cn('rounded-panel border border-border bg-surface shadow-card', className)} {...props} />
 }
 
 export function CardHeader({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
@@ -19,7 +18,7 @@ export function CardHeader({ className, ...props }: HTMLAttributes<HTMLDivElemen
 
 /** Serif, and at a heading size: enterprise's panel heads are `h2`, not labels. */
 export function CardTitle({ className, ...props }: HTMLAttributes<HTMLHeadingElement>) {
-  return <h2 className={cn('font-serif text-[18px] font-semibold', className)} {...props} />
+  return <h2 className={cn('font-heading text-[18px] font-semibold', className)} {...props} />
 }
 
 export function CardDescription({ className, ...props }: HTMLAttributes<HTMLParagraphElement>) {
