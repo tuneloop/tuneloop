@@ -232,9 +232,9 @@ fn insert_secret(headers: &mut HeaderMap, name: &'static str, mut value: HeaderV
 
 /// Response headers on the way back to the client.
 ///
-/// Only connection-scoped fields are removed. `content-length` survives because
-/// we relay the body byte for byte and never decompress, so the length the
-/// upstream declared is still true.
+/// Only connection-scoped fields are removed. `content-length` survives here
+/// for byte-for-byte relays; the streaming response wrapper removes it when it
+/// adds synthesized pings.
 pub fn downstream_headers(upstream: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::with_capacity(upstream.len());
     for (name, value) in upstream {
