@@ -335,16 +335,18 @@ function AutoRouting({ auto }: { auto: UsageAuto }) {
  */
 function SavingsTiles({ savings: v }: { savings: UsageAuto['savings'] }) {
   const saved = v.defaultUsd - v.actualUsd
+  // Two when the window spans a change of default, each row priced at its own.
+  const defaultModel = v.defaultModels.join(' → ')
   return (
     <TileGrid>
       <Tile
         label="Estimated saving"
         value={money(saved)}
         tone="primary"
-        sub={`${percent(saved, v.defaultUsd)} less than all on ${v.defaultModel}`}
+        sub={`${percent(saved, v.defaultUsd)} less than all on ${defaultModel}`}
       />
       <Tile
-        label={`If all on ${v.defaultModel}`}
+        label={`If all on ${defaultModel}`}
         value={money(v.defaultUsd)}
         sub={`against ${money(v.actualUsd)} actual, over ${compact(v.requests)} priced requests`}
       />

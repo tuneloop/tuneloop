@@ -514,7 +514,7 @@ export interface UsageAuto {
   /** Over decisions, not requests. */
   signals: Array<{ signal: string; value: string; decisions: number }>
   /** An estimate; the store's `AutoSavings` says how it is made. */
-  savings: { defaultModel: string; requests: number; actualUsd: number; defaultUsd: number }
+  savings: { defaultModels: string[]; requests: number; actualUsd: number; defaultUsd: number }
 }
 
 export interface UsageReport {
