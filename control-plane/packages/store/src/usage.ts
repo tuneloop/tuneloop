@@ -272,13 +272,17 @@ export interface AutoRouting {
  *   prod: on unswitched sessions, where the counterfactual must equal what
  *   was paid, it overpredicted by 38%.
  *
- * Hardcoded to one organization's shape for now: the default tier is `t3` and
- * its model Opus 5. A lineage's first request in the window has no
- * predecessor to compare with, so a switch across the window's start is
- * missed.
+ * Hardcoded to one organization's shape for now: the default tier is `t3`, and
+ * its model is Opus 5 before 24 September 2026 and Opus 5.5 from then on
+ * ([`DEFAULT_MODELS`]), each row priced at the one in force when it was
+ * received. Both prod orgs actually moved t3 to Opus 5.5 on the 23rd; the
+ * cutoff is a round date until the gateway records the default per row. A
+ * lineage's first request in the window has no predecessor to compare with,
+ * so a switch across the window's start is missed.
  */
 export interface AutoSavings {
-  defaultModel: string
+  /** The default models in force over the window, oldest first. */
+  defaultModels: string[]
   /** Priced routed requests, the rows both figures cover. */
   requests: number
   actualUsd: number
@@ -287,9 +291,36 @@ export interface AutoSavings {
 }
 
 const DEFAULT_TIER = 't3'
-const DEFAULT_MODEL = 'claude-opus-5'
-/** Opus 5, USD per million tokens, from `crates/core/data/models.json`. */
-const OPUS_5 = { input: 5, output: 25, write5m: 6.25, write1h: 10, read: 0.5 }
+/**
+ * The default tier's model over time, oldest first, each in force from `from`
+ * until the next. USD per million tokens, from `crates/core/data/models.json`.
+ */
+const DEFAULT_MODELS = [
+  {
+    from: new Date(0),
+    model: 'claude-opus-5',
+    rates: { input: 5, output: 25, write5m: 6.25, write1h: 10, read: 0.5 },
+  },
+  {
+    from: new Date('2026-09-24T00:00:00Z'),
+    model: 'claude-opus-5-5',
+    rates: { input: 4, output: 20, write5m: 5, write1h: 8, read: 0.2 },
+  },
+]
+
+/** The default models in force at some point in `[from, to)`. */
+function defaultModelsIn(window: UsageWindow): string[] {
+  return DEFAULT_MODELS.filter(
+    (d, i) => d.from < window.to && (DEFAULT_MODELS[i + 1]?.from ?? Infinity) > window.from,
+  ).map((d) => d.model)
+}
+
+/** SQL for one rate of the default model in force at the row's `received_at`. */
+function defaultRate(key: keyof (typeof DEFAULT_MODELS)[number]['rates']): string {
+  const later = DEFAULT_MODELS.slice(1).reverse()
+  const arms = later.map((d) => `WHEN received_at >= '${d.from.toISOString()}' THEN ${d.rates[key]}`)
+  return `(CASE ${arms.join(' ')} ELSE ${DEFAULT_MODELS[0]!.rates[key]} END)`
+}
 
 /** `route_reason`s that are a decision being made now. */
 const DECIDED = `route_reason IN ('rule_matched', 'no_rule')`
@@ -298,7 +329,7 @@ const ROUTED = `route_model IS NOT NULL`
 
 export async function autoRouting(db: DB, orgId: string, window: UsageWindow): Promise<AutoRouting> {
   const tier = `coalesce(route_tier, '(no tier)')`
-  const writeRate = `(share_1h * ${OPUS_5.write1h} + (1 - share_1h) * ${OPUS_5.write5m})`
+  const writeRate = `(share_1h * ${defaultRate('write1h')} + (1 - share_1h) * ${defaultRate('write5m')})`
   const [totals, byTier, byModel, signals, savings] = await Promise.all([
     db.get<Record<string, number>>(
       `SELECT count(*)::int AS requests,
@@ -362,9 +393,9 @@ export async function autoRouting(db: DB, orgId: string, window: UsageWindow): P
        SELECT count(*)::int AS requests,
               coalesce(sum(cost_usd), 0)::float8 AS "actualUsd",
               coalesce(sum(CASE WHEN route_tier = '${DEFAULT_TIER}'
-                THEN cost_usd + ((rd_cf - rd) * ${OPUS_5.read} + (wr_cf - wr) * ${writeRate}) / 1e6
-                ELSE (input_tokens * ${OPUS_5.input} + rd_cf * ${OPUS_5.read}
-                      + wr_cf * ${writeRate} + output_tokens * ${OPUS_5.output}) / 1e6
+                THEN cost_usd + ((rd_cf - rd) * ${defaultRate('read')} + (wr_cf - wr) * ${writeRate}) / 1e6
+                ELSE (input_tokens * ${defaultRate('input')} + rd_cf * ${defaultRate('read')}
+                      + wr_cf * ${writeRate} + output_tokens * ${defaultRate('output')}) / 1e6
               END), 0)::float8 AS "defaultUsd"
          FROM split`,
       params(orgId, window),
@@ -390,7 +421,7 @@ export async function autoRouting(db: DB, orgId: string, window: UsageWindow): P
       decisions: Number(row.decisions),
     })),
     savings: {
-      defaultModel: DEFAULT_MODEL,
+      defaultModels: defaultModelsIn(window),
       requests: Number(savings?.requests ?? 0),
       actualUsd: Number(savings?.actualUsd ?? 0),
       defaultUsd: Number(savings?.defaultUsd ?? 0),

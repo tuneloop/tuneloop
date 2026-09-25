@@ -598,11 +598,53 @@ describe('what auto saved against the default model', () => {
 
   it('prices routed traffic as if it had all gone to Opus 5', async () => {
     const { savings } = (await usage(owner, SAVINGS)).json().auto
-    expect(savings.defaultModel).toBe('claude-opus-5')
+    expect(savings.defaultModels).toEqual(['claude-opus-5'])
     expect(savings.requests).toBe(7)
     expect(savings.actualUsd).toBeCloseTo(31.85, 9)
     // 10 + 0.5 + 1.75 + 0.55 + 5 + 6.25 + 6.25
     expect(savings.defaultUsd).toBeCloseTo(30.3, 9)
+  })
+
+  it('prices from 24 September at Opus 5.5, the default tier from then on', async () => {
+    // A fresh organization, because the window straddles the cutoff and the
+    // default window of other blocks would otherwise see these rows.
+    // Opus 5.5 per million: input 4, output 20, 1h write 8, read 0.2.
+    const fresh = await signup(h.app, { email: 'owner@cutoff.test', orgName: 'Cutoff Co' })
+    const org = fresh.orgId
+    const at = (iso: string) => new Date(iso)
+    const haiku = { routeTier: 't1', routeModel: 'claude-haiku-4-5' }
+    // The day before: still Opus 5.                                     cf 5
+    await capture({
+      orgId: org, sessionId: 'a', ...haiku, receivedAt: at('2026-09-23T23:00:00Z'),
+      inputTokens: M, costUsd: 1.0, costBasis: 'billed',
+    })
+    // After: Opus 5.5, uncached input.                                  cf 4
+    await capture({
+      orgId: org, sessionId: 'b', ...haiku, receivedAt: at('2026-09-24T01:00:00Z'),
+      inputTokens: M, costUsd: 1.0, costBasis: 'billed',
+    })
+    // On the default tier, held at what it cost.                        cf 8
+    const c = { orgId: org, sessionId: 'c' }
+    await capture({
+      ...c, routeTier: 't3', routeModel: 'claude-opus-5-5', receivedAt: at('2026-09-24T02:00:00Z'),
+      cacheCreationTokens: M, cacheCreation1h: M, costUsd: 8.0, costBasis: 'billed',
+    })
+    // A warm switch down: staying would have read 1M at 0.2.            cf 0.2
+    await capture({
+      ...c, ...haiku, receivedAt: at('2026-09-24T02:01:00Z'),
+      cacheCreationTokens: M, cacheCreation1h: M, costUsd: 2.0, costBasis: 'billed',
+    })
+
+    const both = (await usage(fresh, 'from=2026-09-23T00:00:00.000Z&to=2026-09-25T00:00:00.000Z'))
+      .json().auto.savings
+    expect(both.defaultModels).toEqual(['claude-opus-5', 'claude-opus-5-5'])
+    expect(both.actualUsd).toBeCloseTo(12, 9)
+    expect(both.defaultUsd).toBeCloseTo(5 + 4 + 8 + 0.2, 9)
+
+    const after = (await usage(fresh, 'from=2026-09-24T00:00:00.000Z&to=2026-09-25T00:00:00.000Z'))
+      .json().auto.savings
+    expect(after.defaultModels).toEqual(['claude-opus-5-5'])
+    expect(after.defaultUsd).toBeCloseTo(4 + 8 + 0.2, 9)
   })
 })
 
