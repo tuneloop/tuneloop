@@ -263,7 +263,14 @@ impl Drop for TranslatedBody {
         capture.submit(Captured {
             in_flight: state.in_flight,
             status: state.status,
-            error_kind: None,
+            // The status is the upstream's 200; a stream that failed after it
+            // is only visible here. Unset when the client left early, since
+            // the encoder never saw the end.
+            error_kind: self
+                .encoder
+                .failure()
+                .filter(|_| state.finished)
+                .map(|failure| failure.error_kind.to_string()),
             upstream_request_id: state.upstream_request_id,
             response_body: Bytes::from(state.raw),
             response_headers: state.response_headers,

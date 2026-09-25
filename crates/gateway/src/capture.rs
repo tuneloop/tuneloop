@@ -659,7 +659,7 @@ async fn run(
             &captured.in_flight.org_id,
             record.route_model.as_deref(),
             captured.in_flight.health_scope(),
-            record.status,
+            health_status(record.status, record.error_kind.as_deref()),
             record
                 .anthropic_limits
                 .as_ref()
@@ -682,6 +682,19 @@ async fn run(
         ) {
             tracing::error!(id = %record.id, %error, "failed to append to the spool");
         }
+    }
+}
+
+/// The status health should judge a request by.
+///
+/// A stream that failed after its headers answered 200 — the upstream errored
+/// inside it, or stopped before a finish reason — served nothing usable, and a
+/// sibling is exactly what would have answered. For routing that is a 503, not
+/// the 200 on the wire.
+fn health_status(status: u16, error_kind: Option<&str>) -> u16 {
+    match error_kind {
+        Some("upstream_stream_error" | "upstream_stream_truncated") => 503,
+        _ => status,
     }
 }
 
@@ -1244,6 +1257,30 @@ mod tests {
             &health_key(CredentialScope::Shared, "claude-opus-5"),
             now_ms()
         ));
+    }
+
+    /// A stream that failed after its 200 is judged as the 503 it amounted to,
+    /// so routed traffic moves off the model for the cooldown.
+    #[test]
+    fn a_stream_that_failed_after_its_200_marks_the_model_down() {
+        for kind in ["upstream_stream_error", "upstream_stream_truncated"] {
+            let health = LocalHealth::new();
+            assert!(mark_health(
+                TENANT,
+                Some("qwen3.8-max"),
+                CredentialScope::Shared,
+                health_status(200, Some(kind)),
+                None,
+                &health,
+                60_000
+            ));
+            assert!(health.is_down(
+                &health_key(CredentialScope::Shared, "qwen3.8-max"),
+                now_ms()
+            ));
+        }
+        assert_eq!(health_status(200, None), 200);
+        assert_eq!(health_status(429, Some("credential_refused")), 429);
     }
 
     #[test]

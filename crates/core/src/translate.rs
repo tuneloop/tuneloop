@@ -1133,6 +1133,15 @@ impl Encoder {
             Encoder::ChatToResponses(e) => e.finish(),
         }
     }
+
+    /// Why the translated stream failed, if it did. Only the chat-completions
+    /// reader into Anthropic tells a failure apart from an answer so far.
+    pub fn failure(&self) -> Option<&StreamFailure> {
+        match self {
+            Encoder::ChatToAnthropic(e) => e.failure(),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,6 +1169,14 @@ impl Encoder {
 ///   final chunk carries `usage` and no choices, *after* the chunk carrying
 ///   `finish_reason`. Terminal frames therefore wait for the end of the
 ///   stream rather than firing on the finish reason.
+///
+/// And one thing about how it ends: **only a `finish_reason` finishes a turn.**
+/// A stream that errors, or stops before any chunk carried a finish reason,
+/// did not answer — it is told to the client as an Anthropic `error` event, not
+/// dressed up as `end_turn`. An agent reads `end_turn` as "the task is done",
+/// so a Fireworks stream cut off mid-task used to end the whole session with
+/// nothing written; as an error, the client retries the step (opencode does,
+/// up to five times) and the capture records why. See [`StreamFailure`].
 pub struct ChatEncoder {
     model: String,
     message_id: String,
@@ -1167,6 +1184,9 @@ pub struct ChatEncoder {
     open: Option<ChatBlock>,
     usage: Usage,
     stop_reason: Option<String>,
+    /// Set when the upstream reported an error inside the stream, or — at
+    /// `finish` — when it ended without a finish reason.
+    failure: Option<StreamFailure>,
     started: bool,
     finished: bool,
     saw_tool_call: bool,
@@ -1174,6 +1194,103 @@ pub struct ChatEncoder {
     pending_ws: String,
     /// Tool-call index to the identity we gave the client for it.
     tools: std::collections::BTreeMap<u64, ToolIdentity>,
+}
+
+/// Why a chat-completions stream did not end the way an answer ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamFailure {
+    /// The Anthropic error type the client is told (`api_error`,
+    /// `overloaded_error`, `rate_limit_error`, ...): clients decide whether to
+    /// retry on it.
+    pub kind: &'static str,
+    /// The upstream's own message when it sent one, verbatim.
+    pub message: String,
+    /// What the capture records as the request's `error_kind`.
+    pub error_kind: &'static str,
+}
+
+impl StreamFailure {
+    /// The error the upstream reported inside the stream, if this chunk is one.
+    ///
+    /// OpenAI-compatible providers put a failure after the headers (so after
+    /// the 200) into the stream itself: `{"error": {"message", "type", "code"}}`,
+    /// sometimes a bare string, never with `choices` — which is why a reader
+    /// that only looks at `choices` drops it without a trace.
+    fn from_chunk(chunk: &Value) -> Option<Self> {
+        let error = chunk.get("error").filter(|e| !e.is_null())?;
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| error.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| error.to_string());
+        let label = |key: &str| {
+            error
+                .get(key)
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let status = ["code", "status"]
+            .iter()
+            .find_map(|key| {
+                let v = error.get(*key)?;
+                v.as_u64().or_else(|| v.as_str()?.parse().ok())
+            })
+            .unwrap_or(0);
+        let words = format!(
+            "{} {} {}",
+            label("type"),
+            label("code"),
+            message.to_ascii_lowercase()
+        );
+        let kind = if status == 429
+            || words.contains("rate_limit")
+            || words.contains("rate limit")
+            || words.contains("too_many_requests")
+        {
+            "rate_limit_error"
+        } else if matches!(status, 503 | 529)
+            || words.contains("overloaded")
+            || words.contains("unavailable")
+        {
+            "overloaded_error"
+        } else if status == 400 || words.contains("invalid_request") {
+            "invalid_request_error"
+        } else {
+            // Not `api_error`: a stream that broke after its 200 is transient
+            // by construction, and clients treat the two differently —
+            // opencode retries `overloaded_error` whatever the message says,
+            // but gives up on an `api_error` unless the text happens to match
+            // its retry list, which an upstream's own wording rarely does.
+            "overloaded_error"
+        };
+        Some(Self {
+            kind,
+            message,
+            error_kind: "upstream_stream_error",
+        })
+    }
+
+    /// A stream that ended before any chunk said why it stopped.
+    ///
+    /// There is no upstream message to pass on — the connection closed — so
+    /// the wording is ours. The kind is what makes a client retry; "connection
+    /// lost" is on opencode's list too, for a client that reads only the text.
+    fn truncated(model: &str) -> Self {
+        Self {
+            kind: "overloaded_error",
+            message: format!(
+                "upstream connection lost before the response completed \
+                 ({model} sent no finish_reason)"
+            ),
+            error_kind: "upstream_stream_truncated",
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -1203,12 +1320,18 @@ impl ChatEncoder {
             open: None,
             usage: Usage::default(),
             stop_reason: None,
+            failure: None,
             started: false,
             finished: false,
             saw_tool_call: false,
             pending_ws: String::new(),
             tools: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Why the stream failed, once it has; `None` for a stream that answered.
+    pub fn failure(&self) -> Option<&StreamFailure> {
+        self.failure.as_ref()
     }
 
     /// Feed one decoded chat-completions chunk; get the Anthropic frames it
@@ -1218,6 +1341,12 @@ impl ChatEncoder {
 
         if let Some(usage) = chunk.get("usage") {
             self.absorb_usage(usage);
+        }
+
+        // The first error wins: it is the cause, anything after it an echo.
+        if let Some(failure) = StreamFailure::from_chunk(chunk) {
+            self.failure.get_or_insert(failure);
+            return out;
         }
 
         let Some(choice) = chunk.pointer("/choices/0") else {
@@ -1248,6 +1377,19 @@ impl ChatEncoder {
         }
 
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            // Some providers end a failed generation with a finish reason of
+            // "error" and no error object. That is a failure too, not a stop.
+            if reason == "error" {
+                self.failure.get_or_insert(StreamFailure {
+                    kind: "overloaded_error",
+                    message: format!(
+                        "{} ended the response with finish_reason \"error\"",
+                        self.model
+                    ),
+                    error_kind: "upstream_stream_error",
+                });
+                return out;
+            }
             self.stop_reason = Some(
                 match reason {
                     "tool_calls" => "tool_use",
@@ -1268,6 +1410,24 @@ impl ChatEncoder {
 
         // A stream that produced nothing still owes the client a message.
         let mut out = self.start();
+
+        // No finish reason means no answer: the upstream failed, or stopped
+        // mid-stream. Say so. Anthropic itself ends a failed stream with a bare
+        // `error` event — no block stops, no `message_stop` — so this does too.
+        let reason = match (self.failure.clone(), self.stop_reason.clone()) {
+            (None, Some(reason)) => reason,
+            (failure, _) => {
+                let failure = failure.unwrap_or_else(|| StreamFailure::truncated(&self.model));
+                out.extend(sse(
+                    "error",
+                    json!({"type": "error",
+                           "error": {"type": failure.kind, "message": failure.message}}),
+                ));
+                self.failure = Some(failure);
+                return out;
+            }
+        };
+
         out.extend(self.close_open());
         // Whitespace that never became text is dropped rather than emitted as
         // a block of its own.
@@ -1277,10 +1437,10 @@ impl ChatEncoder {
         // at all, or only nameless ones. Repeating that claim would tell the
         // client to wait for a tool result that is never coming, so the reason
         // is demoted to what actually happened.
-        let stop = match self.stop_reason.as_deref() {
-            Some("tool_use") | None if !self.saw_tool_call => "end_turn".to_string(),
-            Some(reason) => reason.to_string(),
-            None => "tool_use".to_string(),
+        let stop = if reason == "tool_use" && !self.saw_tool_call {
+            "end_turn".to_string()
+        } else {
+            reason
         };
         out.extend(sse(
             "message_delta",
@@ -3228,7 +3388,10 @@ mod tests {
 
     #[test]
     fn the_stream_is_well_formed_anthropic_sse() {
-        let sse = chat_stream(&[r#"{"choices":[{"delta":{"content":"hi"}}]}"#]);
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            r#"{"choices":[{"finish_reason":"stop","delta":{}}]}"#,
+        ]);
         for expected in [
             "event: message_start",
             "event: content_block_start",
@@ -3239,6 +3402,140 @@ mod tests {
         ] {
             assert!(sse.contains(expected), "missing {expected}: {sse}");
         }
+    }
+
+    // ---- a stream that fails is not a turn that ended ----
+
+    fn chat_encoder(chunks: &[&str]) -> (String, ChatEncoder) {
+        let mut enc = ChatEncoder::new("qwen3.8-max", "msg_test".into());
+        let mut out = Vec::new();
+        for raw in chunks {
+            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+        }
+        out.extend(enc.finish());
+        (String::from_utf8(out).unwrap(), enc)
+    }
+
+    /// The 2026-09-25 incident: Fireworks closed Qwen streams mid-task, with no
+    /// finish reason and no usage. Told `end_turn`, opencode took the task as
+    /// done and exited with nothing written. It has to be an error, so the
+    /// client retries the step instead.
+    #[test]
+    fn a_stream_cut_off_before_a_finish_reason_is_an_error_not_end_turn() {
+        let (sse, enc) = chat_encoder(&[
+            r#"{"choices":[{"delta":{"reasoning_content":"Next I will read"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Bash","arguments":"{\"comm"}}]}}]}"#,
+        ]);
+        assert!(!sse.contains("end_turn"), "{sse}");
+        assert!(
+            !sse.contains(r#""stop_reason":"tool_use""#),
+            "half a call is not a call: {sse}"
+        );
+        assert!(!sse.contains("event: message_stop"), "{sse}");
+        assert!(sse.contains("event: error"), "{sse}");
+        assert!(
+            sse.contains(r#""type":"overloaded_error""#),
+            "a kind clients retry: {sse}"
+        );
+        assert!(
+            sse.contains("connection lost"),
+            "the phrase opencode retries on: {sse}"
+        );
+        assert_eq!(
+            enc.failure().unwrap().error_kind,
+            "upstream_stream_truncated"
+        );
+    }
+
+    /// The degenerate end of the same thing: headers, then nothing at all.
+    #[test]
+    fn a_stream_with_no_chunks_is_an_error_too() {
+        let (sse, enc) = chat_encoder(&[]);
+        assert!(sse.contains("event: message_start"), "{sse}");
+        assert!(sse.contains("event: error"), "{sse}");
+        assert!(!sse.contains("end_turn"), "{sse}");
+        assert!(enc.failure().is_some());
+    }
+
+    /// An error the upstream sends inside the stream carries no `choices`, so
+    /// it used to be skipped and the stream "ended" instead. Its own message
+    /// is what the client should see.
+    #[test]
+    fn an_upstream_error_in_the_stream_is_passed_on_with_its_own_message() {
+        let (sse, enc) = chat_encoder(&[
+            r#"{"choices":[{"delta":{"content":"partial"}}]}"#,
+            r#"{"error":{"message":"The server had an error while processing your request","type":"internal_server_error","code":500}}"#,
+        ]);
+        assert!(
+            sse.contains("The server had an error while processing your request"),
+            "{sse}"
+        );
+        // A 500 inside a 200 stream is still worth another try.
+        assert!(sse.contains(r#""type":"overloaded_error""#), "{sse}");
+        assert!(!sse.contains("end_turn"), "{sse}");
+        assert_eq!(enc.failure().unwrap().error_kind, "upstream_stream_error");
+    }
+
+    /// The type decides whether a client retries, so it follows the upstream's
+    /// own classification.
+    #[test]
+    fn an_upstream_error_keeps_its_kind() {
+        let kind = |raw: &str| {
+            let (_, enc) = chat_encoder(&[raw]);
+            enc.failure().unwrap().kind
+        };
+        assert_eq!(
+            kind(r#"{"error":{"message":"slow down","code":429}}"#),
+            "rate_limit_error"
+        );
+        assert_eq!(
+            kind(r#"{"error":{"message":"x","type":"rate_limit_exceeded"}}"#),
+            "rate_limit_error"
+        );
+        assert_eq!(
+            kind(r#"{"error":{"message":"Service Unavailable","code":"503"}}"#),
+            "overloaded_error"
+        );
+        assert_eq!(
+            kind(r#"{"error":{"message":"model is overloaded"}}"#),
+            "overloaded_error"
+        );
+        assert_eq!(
+            kind(r#"{"error":{"message":"bad","type":"invalid_request_error"}}"#),
+            "invalid_request_error"
+        );
+        assert_eq!(kind(r#"{"error":"something broke"}"#), "overloaded_error");
+    }
+
+    /// The first error is the cause; a second one after it does not replace it.
+    #[test]
+    fn the_first_upstream_error_wins() {
+        let (sse, _) = chat_encoder(&[
+            r#"{"error":{"message":"first","code":503}}"#,
+            r#"{"error":{"message":"second"}}"#,
+        ]);
+        assert!(sse.contains("first") && !sse.contains("second"), "{sse}");
+        assert_eq!(sse.matches("event: error").count(), 1, "{sse}");
+    }
+
+    /// Some providers end a failed generation with `finish_reason: "error"`.
+    #[test]
+    fn a_finish_reason_of_error_is_a_failure_not_a_stop() {
+        let (sse, enc) = chat_encoder(&[r#"{"choices":[{"finish_reason":"error","delta":{}}]}"#]);
+        assert!(sse.contains("event: error"), "{sse}");
+        assert!(!sse.contains("end_turn"), "{sse}");
+        assert!(enc.failure().is_some());
+    }
+
+    /// A stream that answered reports no failure — nothing for the capture to record.
+    #[test]
+    fn a_finished_stream_reports_no_failure() {
+        let (sse, enc) = chat_encoder(&[
+            r#"{"choices":[{"delta":{"content":"done"}}]}"#,
+            r#"{"choices":[{"finish_reason":"stop","delta":{}}]}"#,
+        ]);
+        assert!(sse.contains(r#""stop_reason":"end_turn""#), "{sse}");
+        assert!(enc.failure().is_none());
     }
 
     // ---- degenerate tool calls ----

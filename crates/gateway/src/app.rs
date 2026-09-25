@@ -4189,7 +4189,13 @@ providers:
                     .unwrap();
                     tokio::spawn(async move {
                         let _ = receiver.await;
-                        let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+                        // A finished answer carries its finish reason; without
+                        // one the stream would end as an error, not a stop.
+                        let _ = tx
+                            .send(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                            ))
+                            .await;
                     });
                     ([(http::header::CONTENT_TYPE, "text/event-stream")], axum::body::Body::from_stream(
                         futures_util::stream::unfold(rx, |mut rx| async move {
@@ -4266,6 +4272,80 @@ providers:
             .response_body
             .windows(b"event: ping".len())
             .any(|w| w == b"event: ping"));
+        server.abort();
+    }
+
+    /// The 2026-09-25 incident end to end: a chat upstream answers 200, streams
+    /// a little, and closes with no finish reason. The client must be told an
+    /// error — not `end_turn`, which an agent reads as "task done" — and the
+    /// record must say the stream failed rather than a clean 200.
+    #[tokio::test]
+    async fn a_chat_stream_cut_off_mid_answer_reaches_the_client_as_an_error() {
+        use tower::ServiceExt;
+
+        let stub = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    [(http::header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Reading the \"}}]}\n\n",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: openai\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"openai/m","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("event: error"), "{body}");
+        assert!(body.contains("connection lost"), "{body}");
+        assert!(!body.contains("end_turn"), "{body}");
+        assert!(!body.contains("event: message_stop"), "{body}");
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recorded.error_kind.as_deref(),
+            Some("upstream_stream_truncated")
+        );
         server.abort();
     }
 
