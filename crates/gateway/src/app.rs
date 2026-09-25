@@ -2895,6 +2895,11 @@ async fn relay(
                 ));
             }
 
+            // Keep the client and the ingress alive while any Anthropic SSE
+            // stream is silent. Wrap the emitted body rather than the upstream:
+            // translated streams may buffer partial events and capture must keep
+            // only the provider's bytes, not our synthesized pings.
+            let keepalive = in_flight.wire == Wire::AnthropicMessages && in_flight.stream;
             let out = if let Some(encoder) = encoder {
                 // One format in, another out. The client cannot read what the
                 // provider sent.
@@ -2941,7 +2946,22 @@ async fn relay(
                     None => axum::body::Body::new(body),
                 }
             };
-            build_response(status, &headers, out, &served)
+            let out = if keepalive {
+                axum::body::Body::new(crate::keepalive::KeepAliveBody::new(
+                    out,
+                    crate::keepalive::PING_INTERVAL,
+                ))
+            } else {
+                out
+            };
+            let mut response = build_response(status, &headers, out, &served);
+            if keepalive {
+                // These bytes are no longer the upstream's exact length. A
+                // forwarded Content-Length would truncate the downstream stream
+                // at the original boundary (or leave it waiting for bytes).
+                response.headers_mut().remove(http::header::CONTENT_LENGTH);
+            }
+            response
         }
     })
 }
@@ -4148,6 +4168,105 @@ providers:
                 "claude-opus-5".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_silent_translated_stream_sends_a_ping_before_the_client_watchdog() {
+        use tower::ServiceExt;
+
+        let (sent, release) = tokio::sync::oneshot::channel::<()>();
+        let release = Arc::new(std::sync::Mutex::new(Some(release)));
+        let stub = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let receiver = release.lock().unwrap().take().unwrap();
+                async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(2);
+                    tx.send(Bytes::from_static(
+                        b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"first\"}}]}\n\n",
+                    ))
+                    .await
+                    .unwrap();
+                    tokio::spawn(async move {
+                        let _ = receiver.await;
+                        let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+                    });
+                    ([(http::header::CONTENT_TYPE, "text/event-stream")], axum::body::Body::from_stream(
+                        futures_util::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|bytes| (Ok::<_, std::io::Error>(bytes), rx))
+                        }),
+                    ))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: openai\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"openai/m","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(first
+            .windows(b"event: message_start".len())
+            .any(|w| w == b"event: message_start"));
+
+        let ping = tokio::time::timeout(Duration::from_secs(17), body.frame())
+            .await
+            .expect("client must receive a frame while chat upstream is silent")
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert!(ping
+            .windows(b"event: ping".len())
+            .any(|w| w == b"event: ping"));
+        sent.send(()).unwrap();
+        let rest = axum::body::to_bytes(body, 4096).await.unwrap();
+        assert!(rest
+            .windows(b"event: message_stop".len())
+            .any(|w| w == b"event: message_stop"));
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!recorded.client_aborted);
+        assert!(!recorded
+            .response_body
+            .windows(b"event: ping".len())
+            .any(|w| w == b"event: ping"));
+        server.abort();
     }
 
     // ---- Bare-alias fallback (docs/provider-types-and-catalog.md §4) -------
