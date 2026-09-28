@@ -538,10 +538,9 @@ async fn messages(
 
 /// Claude Code calls this internally and degrades without it.
 ///
-/// When the resolved provider is Bedrock, this hits the separate CountTokens
-/// API (`/model/{id}/count-tokens`) rather than InvokeModel — the two are
-/// different endpoints with different body and response shapes. When the
-/// provider is not Bedrock it relays verbatim to the upstream's own
+/// When the resolved model uses Bedrock InvokeModel, this hits the separate
+/// CountTokens API (`/model/{id}/count-tokens`) — the two are different endpoints
+/// with different body and response shapes. Other models relay to the upstream's
 /// `count_tokens` endpoint.
 ///
 /// It calls [`relay`] rather than going back through [`proxy`], and that is a
@@ -633,7 +632,9 @@ async fn count_tokens(
     };
     in_flight.record_route(route);
 
-    if resolved.transport != Transport::Bedrock {
+    // Only InvokeModel requests use Bedrock's CountTokens path; OpenAI-format
+    // models keep the normal relay path.
+    if !resolved.invokes_bedrock() {
         let attempt = relay(
             &state,
             &resolved,
@@ -2403,6 +2404,9 @@ fn outbound_for(
     // the response arrives as binary frames; and a translated request, because
     // the upstream does not speak the protocol the client used.
     let bedrock = resolved.transport == Transport::Bedrock;
+    // Only Claude models take InvokeModel. An OpenAI-format model on Bedrock is
+    // served at its `/openai` path in plain SSE, with `model` left in the body.
+    let invoke = resolved.invokes_bedrock();
 
     in_flight.provider_id = resolved.provider_id.clone();
     in_flight.upstream_wire = resolved.price_list.clone();
@@ -2433,7 +2437,7 @@ fn outbound_for(
     // Whatever this request becomes, it must name the *upstream's* model rather
     // than ours whenever `upstream_id` renamed it. Each branch below discharges
     // that differently and all three have to: translation rebuilds the body and
-    // writes the name into it, Bedrock removes `model` from the body entirely
+    // writes the name into it, InvokeModel removes `model` from the body entirely
     // and carries it in the URL, and a same-wire relay forwards the client's
     // bytes and so has to rewrite the one field. Missing it in the third is why
     // a renamed model reached the provider under the gateway's own id.
@@ -2470,7 +2474,7 @@ fn outbound_for(
                 // bedrock-runtime, which answers 200 with an
                 // `UnknownOperationException` and no frames at all -- a stream
                 // that closes before it starts, from the client's side.
-                if bedrock {
+                if invoke {
                     match bedrock_req::transform_request(
                         &converted,
                         &bedrock_betas(inbound.headers, &resolved.upstream_model),
@@ -2505,7 +2509,7 @@ fn outbound_for(
                 ))
             }
         }
-    } else if bedrock {
+    } else if invoke {
         match bedrock_req::transform_request(
             client_body,
             &bedrock_betas(inbound.headers, &resolved.upstream_model),
@@ -2545,6 +2549,11 @@ fn outbound_for(
             peek::Rewrite::Rewritten(rewritten) => (upstream_path, Bytes::from(rewritten), false),
         }
     };
+    let path_and_query = if bedrock && !invoke {
+        bedrock_req::openai_path(&path_and_query)
+    } else {
+        path_and_query
+    };
 
     let uri = match Outbound::uri_for(&resolved.base_url, &path_and_query) {
         Ok(uri) => uri,
@@ -2569,7 +2578,7 @@ fn outbound_for(
         in_flight.credential_mode = "client";
     }
 
-    in_flight.event_stream = bedrock && wants_stream;
+    in_flight.event_stream = invoke && wants_stream;
     in_flight.upstream_url = uri.to_string();
 
     let mut headers =
@@ -2732,9 +2741,8 @@ async fn relay(
 
     // Read while `in_flight` is still ours: it is moved into the capture record
     // on the streaming path below, and both of these are needed after that.
-    // `event_stream` is exactly the `bedrock && wants_stream` the response path
-    // used to recompute, now that the request half has moved out of this
-    // function.
+    // `event_stream` is whether InvokeModel is streaming back binary frames,
+    // settled when the request was built.
     let event_stream = in_flight.event_stream;
     // The decision is settled by here — `record_route` and the classifier both
     // ran upstream of this.
@@ -3633,6 +3641,132 @@ mod tests {
     fn a_response_that_is_not_json_is_refused() {
         assert!(normalize_count_tokens(b"not json").is_none());
         assert!(normalize_count_tokens(b"").is_none());
+    }
+
+    fn bedrock(
+        wire: Wire,
+        upstream_model: &str,
+        translate: Option<translate::Translation>,
+    ) -> Resolved {
+        Resolved {
+            provider_id: "bedrock".to_string(),
+            wire,
+            transport: Transport::Bedrock,
+            base_url: "https://bedrock-runtime.us-east-1.amazonaws.com".to_string(),
+            upstream_model: upstream_model.to_string(),
+            translate,
+            ..provider(false, Credential::BedrockBearer("br-token".to_string()))
+        }
+    }
+
+    fn outbound(resolved: &Resolved, path: &str, body: &str) -> (Outbound, InFlight) {
+        let uri: http::Uri = path.parse().unwrap();
+        let headers = HeaderMap::new();
+        let inbound = Inbound {
+            method: &Method::POST,
+            uri: &uri,
+            headers: &headers,
+            client_credential_available: false,
+            config_version: None,
+        };
+        let mut in_flight = InFlight::begin("org", "tl", "POST", path, &headers);
+        let out = outbound_for(
+            resolved,
+            &Bytes::from(body.to_string()),
+            &inbound,
+            &mut in_flight,
+        )
+        .unwrap_or_else(|_| panic!("refused"));
+        (out, in_flight)
+    }
+
+    fn json(body: &Bytes) -> serde_json::Value {
+        serde_json::from_slice(body).unwrap()
+    }
+
+    #[test]
+    fn a_responses_request_reaches_an_openai_model_on_bedrock_at_its_openai_path() {
+        let resolved = bedrock(Wire::OpenaiResponses, "us.openai.gpt-5.4", None);
+        let (out, in_flight) = outbound(
+            &resolved,
+            "/v1/responses",
+            r#"{"model":"gpt-5.4","input":"Say hi","stream":true}"#,
+        );
+        assert_eq!(out.uri.path(), "/openai/v1/responses");
+        let body = json(&out.body);
+        assert_eq!(body["model"], "us.openai.gpt-5.4");
+        assert_eq!(body["stream"], true);
+        assert!(body.get("store").is_none(), "the caller's store is its own");
+        assert!(
+            !in_flight.event_stream,
+            "plain SSE, not event-stream frames"
+        );
+        assert_eq!(out.headers[http::header::AUTHORIZATION], "Bearer br-token");
+    }
+
+    #[test]
+    fn a_messages_request_is_translated_to_an_openai_model_on_bedrock_without_invoke() {
+        let resolved = bedrock(
+            Wire::OpenaiResponses,
+            "us.openai.gpt-5.4",
+            Some(translate::Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiResponses,
+            )),
+        );
+        let (out, in_flight) = outbound(
+            &resolved,
+            "/v1/messages",
+            r#"{"model":"gpt-5.4","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"Say hi"}]}"#,
+        );
+        assert_eq!(out.uri.path(), "/openai/v1/responses");
+        let body = json(&out.body);
+        assert_eq!(body["model"], "us.openai.gpt-5.4");
+        assert!(body.get("anthropic_version").is_none());
+        assert!(!in_flight.event_stream);
+        assert_eq!(in_flight.response_wire, Some(Wire::OpenaiResponses));
+    }
+
+    #[test]
+    fn a_claude_model_on_bedrock_still_takes_invoke() {
+        let resolved = bedrock(Wire::AnthropicMessages, "us.anthropic.claude-opus-5", None);
+        let (out, in_flight) = outbound(
+            &resolved,
+            "/v1/messages",
+            r#"{"model":"claude-opus-5","stream":true,"max_tokens":16,"messages":[]}"#,
+        );
+        assert_eq!(
+            out.uri.path(),
+            "/model/us.anthropic.claude-opus-5/invoke-with-response-stream"
+        );
+        assert!(json(&out.body).get("model").is_none());
+        assert!(in_flight.event_stream);
+    }
+
+    #[test]
+    fn a_responses_request_is_translated_to_a_claude_model_on_bedrock_through_invoke() {
+        let resolved = bedrock(
+            Wire::AnthropicMessages,
+            "us.anthropic.claude-opus-5",
+            Some(translate::Translation::new(
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages,
+            )),
+        );
+        let (out, in_flight) = outbound(
+            &resolved,
+            "/v1/responses",
+            r#"{"model":"claude-opus-5","input":"Say hi","stream":true}"#,
+        );
+        assert_eq!(
+            out.uri.path(),
+            "/model/us.anthropic.claude-opus-5/invoke-with-response-stream"
+        );
+        let body = json(&out.body);
+        assert!(body.get("model").is_none());
+        assert_eq!(body["anthropic_version"], "bedrock-2023-05-31");
+        assert!(in_flight.event_stream);
+        assert_eq!(in_flight.response_wire, Some(Wire::AnthropicMessages));
     }
 
     // --- §5's branch table, on the request path -----------------------------

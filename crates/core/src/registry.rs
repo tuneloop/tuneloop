@@ -151,6 +151,12 @@ impl Resolved {
             None => (&self.price_list, &self.upstream_model),
         }
     }
+
+    /// Whether this model is reached through Bedrock's InvokeModel. Only Claude
+    /// models are; an OpenAI-format one on Bedrock keeps only the signing.
+    pub fn invokes_bedrock(&self) -> bool {
+        self.transport == Transport::Bedrock && self.wire == Wire::AnthropicMessages
+    }
 }
 
 /// One exactly-named model, and everything its declaration said about it.
