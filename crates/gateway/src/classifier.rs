@@ -430,6 +430,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_openai_model_on_bedrock_is_refused_as_the_classifier() {
+        let mut gpt = bedrock();
+        gpt.wire = Wire::OpenaiResponses;
+        gpt.upstream_model = "us.openai.gpt-5.6-luna".to_string();
+        let built = Classifier::new(
+            crate::client::build(),
+            "bedrock/gpt-5.6-luna",
+            &gpt,
+            Duration::from_millis(1_200),
+            Question::seed(),
+        );
+        assert!(
+            matches!(
+                built.as_ref().err(),
+                Some(classify::EndpointError::NotInvokeModel { .. })
+            ),
+            "the classifier only speaks InvokeModel: {:?}",
+            built.as_ref().err()
+        );
+    }
+
     /// A body turn detection called a turn start and the extractor found no ask
     /// in. It must not reach the upstream at all, and it must not be reported
     /// as an upstream failure: no retry helps, and counting it as one would

@@ -1126,6 +1126,11 @@ pub enum EndpointError {
     )]
     UnsupportedTransport { model: String, transport: String },
     #[error(
+        "the classifier model `{model}` is served in OpenAI format on bedrock; the classifier \
+         sends an Anthropic Messages body through InvokeModel, so pick a Claude model"
+    )]
+    NotInvokeModel { model: String },
+    #[error(
         "provider `{provider}` serves the classifier model `{model}` but has no Bedrock API key; \
          SigV4 for the classifier is not implemented"
     )]
@@ -1147,6 +1152,11 @@ impl Endpoint {
             return Err(EndpointError::UnsupportedTransport {
                 model: model_id.to_string(),
                 transport: resolved.transport.to_string(),
+            });
+        }
+        if !resolved.invokes_bedrock() {
+            return Err(EndpointError::NotInvokeModel {
+                model: model_id.to_string(),
             });
         }
         let Credential::BedrockBearer(token) = &resolved.credential else {
