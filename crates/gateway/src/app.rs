@@ -540,8 +540,8 @@ async fn messages(
 ///
 /// When the resolved model uses Bedrock InvokeModel, this hits the separate
 /// CountTokens API (`/model/{id}/count-tokens`) — the two are different endpoints
-/// with different body and response shapes. Other models relay to the upstream's
-/// `count_tokens` endpoint.
+/// with different body and response shapes. Other models go through [`relay`],
+/// which refuses non-streaming cross-wire translation before sending upstream.
 ///
 /// It calls [`relay`] rather than going back through [`proxy`], and that is a
 /// correctness point rather than a tidiness one. `proxy` is a prologue and a
@@ -632,8 +632,8 @@ async fn count_tokens(
     };
     in_flight.record_route(route);
 
-    // Only InvokeModel requests use Bedrock's CountTokens path; OpenAI-format
-    // models keep the normal relay path.
+    // InvokeModel uses Bedrock's CountTokens path. OpenAI-format models go
+    // through `relay`, which refuses this non-streaming translation with 501.
     if !resolved.invokes_bedrock() {
         let attempt = relay(
             &state,
@@ -2400,9 +2400,9 @@ fn outbound_for(
         .map(|pq| pq.as_str())
         .unwrap_or(inbound.uri.path());
 
-    // Two paths cannot relay bytes. Bedrock, because the body is signed and
-    // the response arrives as binary frames; and a translated request, because
-    // the upstream does not speak the protocol the client used.
+    // InvokeModel needs Bedrock's body and binary event-stream framing;
+    // cross-wire translation needs a body in the upstream format. A same-wire
+    // OpenAI-format request on Bedrock can relay its bytes, even when signed.
     let bedrock = resolved.transport == Transport::Bedrock;
     // Only Claude models take InvokeModel. An OpenAI-format model on Bedrock is
     // served at its `/openai` path in plain SSE, with `model` left in the body.
@@ -2584,7 +2584,7 @@ fn outbound_for(
     let mut headers =
         upstream_headers(inbound.headers, plan, resolved.wire, &resolved.capabilities);
     if bedrock {
-        if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, &path_and_query, &body) {
+        if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, uri.path(), &body) {
             return Err(Refusal::new(response, "bedrock_signing"));
         }
     }
@@ -3702,6 +3702,51 @@ mod tests {
             "plain SSE, not event-stream frames"
         );
         assert_eq!(out.headers[http::header::AUTHORIZATION], "Bearer br-token");
+    }
+
+    #[test]
+    fn a_bedrock_responses_query_is_signed_in_canonical_order() {
+        let credentials = sigv4::AwsCredentials {
+            access_key: "AKIDEXAMPLE",
+            secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            session_token: None,
+            region: "us-east-1",
+        };
+        let mut resolved = bedrock(Wire::OpenaiResponses, "us.openai.gpt-5.4", None);
+        resolved.credential = Credential::Aws {
+            access_key: credentials.access_key.to_string(),
+            secret_key: credentials.secret_key.to_string(),
+            session_token: None,
+            region: credentials.region.to_string(),
+        };
+        let before = now_secs();
+        let (out, _) = outbound(
+            &resolved,
+            "/v1/responses?version=2&trace=1",
+            r#"{"model":"gpt-5.4","input":"Say hi","stream":true}"#,
+        );
+        let after = now_secs();
+
+        assert_eq!(out.uri.path(), "/openai/v1/responses");
+        assert_eq!(out.uri.query(), Some("version=2&trace=1"));
+        let actual = out.headers[http::header::AUTHORIZATION].to_str().unwrap();
+        assert!(
+            (before..=after).any(|timestamp| {
+                sigv4::sign_post(
+                    &credentials,
+                    bedrock_req::SERVICE,
+                    "bedrock-runtime.us-east-1.amazonaws.com",
+                    "/openai/v1/responses",
+                    "trace=1&version=2",
+                    "application/json",
+                    &out.body,
+                    timestamp,
+                )
+                .authorization
+                    == actual
+            }),
+            "the signature must cover the upstream path and query in canonical order"
+        );
     }
 
     #[test]
