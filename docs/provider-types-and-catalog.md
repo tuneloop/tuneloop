@@ -176,6 +176,17 @@ Example catalog entry:
 
 Two providers serving Haiku both get the same capability flags—no divergence, no risk of one entry silently omitting a restriction.
 
+A declared restriction is acted on by remedies, which rewrite the body for the model that serves it, routed or named. They run on the client's body and again on a translated one, since a translated request only states some fields once translated:
+
+| Declaration | What the gateway does |
+|---|---|
+| `supports_adaptive_thinking: false` | adaptive thinking becomes a thinking budget (Haiku) |
+| `supports_thinking_budget: false` | a thinking budget becomes adaptive thinking plus `output_config.effort` (Opus 5.5, which refuses `thinking.type.enabled`; pi and opencode send budgets) |
+| `supports_effort: false` | `output_config.effort` becomes a thinking budget, including one translated from a Responses `reasoning.effort` |
+| `reasoning_effort_levels` | an effort moves to the nearest declared rung, on Anthropic's `output_config.effort` and on a translated `reasoning_effort` / `reasoning.effort` (Gemini stops at `high`) |
+| `supports_mid_conversation_system: false` | a mid-conversation system turn becomes a user turn |
+| `supports_hosted_search: false` | a hosted `web_search` tool is taken out of a Responses request (Bedrock's GPT models: "web search is not supported for this request") |
+
 Per-type capability differences (rare, e.g., Bedrock's structural restriction on structured output) are declared on that type's catalog entry for the model, and override the shared declaration.
 
 ### 6. Pricing Integration

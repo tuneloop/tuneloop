@@ -589,7 +589,9 @@ pub struct CaptureRecord {
     pub unmatched_route: bool,
 
     pub provider_id: String,
-    /// The message format this provider serves.
+    /// The message format the serving model speaks (`anthropic_messages`,
+    /// `openai_responses`, `openai_chat_completions`) -- per model, since one
+    /// provider can serve several.
     pub wire: String,
     /// How it was reached. `http` for almost everything; `bedrock` is the one
     /// envelope that rewrites bytes.

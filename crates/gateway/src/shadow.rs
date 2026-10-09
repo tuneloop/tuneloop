@@ -162,7 +162,15 @@ impl RoutingShadow {
         // above -- a read after the write would find this request's own
         // decision and report a 100% hit rate that means nothing.
         let key = PinKey::new(&in_flight.org_id, &in_flight.lineage);
-        let existing = match self.pins.read(&key, in_flight.received_at_ms).await {
+        // A request naming no session neither reads nor writes one: see
+        // `Lineage::is_anonymous`. A miss here also skips the refresh below.
+        let anonymous = in_flight.lineage.is_anonymous();
+        let looked_up = if anonymous {
+            Ok(None)
+        } else {
+            self.pins.read(&key, in_flight.received_at_ms).await
+        };
+        let existing = match looked_up {
             Ok(pin) => Some(pin),
             Err(error) => {
                 // Recorded as nothing rather than as a miss. A miss is a
@@ -176,7 +184,7 @@ impl RoutingShadow {
         // Only a turn that pins writes one, and `pins()` is now
         // `User | Subagent`: a subagent has its own key, so it governs its own
         // continuations instead of leaving every one of them to the default.
-        if read.turn.pins() {
+        if read.turn.pins() && !anonymous {
             let pin = Pin {
                 // The gateway model id this request was served on: the routed
                 // model where R2 chose one, and the client's own name
@@ -721,6 +729,30 @@ mod tests {
         );
     }
 
+    /// A request naming no session keys into one slot per organization, shared
+    /// by every such client. Captured: a Hermes continuation served on the
+    /// model a pi session had just pinned. So it writes no pin, and the next
+    /// sessionless request finds none rather than a stranger's.
+    #[tokio::test]
+    async fn a_request_naming_no_session_neither_writes_nor_finds_a_pin() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let anonymous = headers(&[]);
+
+        let opening = in_flight_from(&ask("plan the migration"), &anonymous);
+        assert!(opening.lineage.is_anonymous());
+        let key = PinKey::new(TENANT, &opening.lineage);
+        let start = opening.received_at_ms;
+        shadow.decide(&exchange(opening, 200, 500), &usage(0, 0)).await;
+        assert!(pins.read(&key, start + 1).await.unwrap().is_none());
+
+        let mut next = in_flight_from(&tool_result(), &anonymous);
+        next.received_at_ms = start + 5_000;
+        let second = shadow.decide(&exchange(next, 200, 500), &usage(0, 0)).await;
+        assert_eq!(second.pin_hit, Some(false));
+        assert!(second.pin_model.is_none());
+    }
+
     // --- the recorded size -------------------------------------------------
 
     /// Everything the provider had to read, which is the number a window is
@@ -1219,8 +1251,10 @@ mod tests {
         }
 
         let shadow = RoutingShadow::new(Arc::new(LocalTable::default()), Arc::new(Broken));
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let opening = in_flight_from(&ask("add a retry"), &session);
         let got = shadow
-            .decide(&served(&ask("add a retry")), &usage(0, 41_928))
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
             .await;
         assert_eq!(
             got.pin_hit, None,

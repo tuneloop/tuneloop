@@ -5,7 +5,8 @@
       "context_1m": true
     },
     "claude-opus-5-5": {
-      "context_1m": true
+      "context_1m": true,
+      "supports_thinking_budget": false
     },
     "claude-opus-5": {
       "context_1m": true
@@ -379,6 +380,7 @@
           "id": "gpt-6-astra",
           "upstream_id": "us.openai.gpt-6-astra",
           "wire": "openai_responses",
+          "supports_hosted_search": false,
           "price": {
             "list": "openai",
             "key": "gpt-6-astra"
@@ -388,6 +390,7 @@
           "id": "gpt-6-sol",
           "upstream_id": "us.openai.gpt-6-sol",
           "wire": "openai_responses",
+          "supports_hosted_search": false,
           "price": {
             "list": "openai",
             "key": "gpt-6-sol"
@@ -397,6 +400,7 @@
           "id": "gpt-6-luna",
           "upstream_id": "us.openai.gpt-6-luna",
           "wire": "openai_responses",
+          "supports_hosted_search": false,
           "price": {
             "list": "openai",
             "key": "gpt-6-luna"
@@ -406,6 +410,7 @@
           "id": "gpt-5.6-sol",
           "upstream_id": "us.openai.gpt-5.6-sol",
           "wire": "openai_responses",
+          "supports_hosted_search": false,
           "price": {
             "list": "openai",
             "key": "gpt-5.6-sol"
@@ -415,6 +420,7 @@
           "id": "gpt-5.6-terra",
           "upstream_id": "us.openai.gpt-5.6-terra",
           "wire": "openai_responses",
+          "supports_hosted_search": false,
           "price": {
             "list": "openai",
             "key": "gpt-5.6-terra"
@@ -424,6 +430,7 @@
           "id": "gpt-5.6-luna",
           "upstream_id": "us.openai.gpt-5.6-luna",
           "wire": "openai_responses",
+          "supports_hosted_search": false,
           "price": {
             "list": "openai",
             "key": "gpt-5.6-luna"
@@ -433,6 +440,7 @@
           "id": "gpt-5.5",
           "upstream_id": "us.openai.gpt-5.5",
           "wire": "openai_responses",
+          "supports_hosted_search": false,
           "price": {
             "list": "openai",
             "key": "gpt-5.5"
@@ -442,6 +450,7 @@
           "id": "gpt-5.4",
           "upstream_id": "us.openai.gpt-5.4",
           "wire": "openai_responses",
+          "supports_hosted_search": false,
           "price": {
             "list": "openai",
             "key": "gpt-5.4"

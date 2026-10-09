@@ -38,6 +38,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::config::Wire;
 use crate::translate::Effort;
 
 /// The beta that asks an Anthropic model for its 1M-token context window.
@@ -76,6 +77,11 @@ pub struct Capabilities {
     /// `thinking: {"type": "adaptive"}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_adaptive_thinking: Option<bool>,
+    /// `thinking: {"type": "enabled", "budget_tokens": N}`, the legacy way to
+    /// ask for reasoning. Opus 5.5 takes only adaptive thinking and refuses a
+    /// budget: "`thinking.type.enabled` is not supported for this model".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_thinking_budget: Option<bool>,
     /// The `effort` slot of `output_config`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_effort: Option<bool>,
@@ -87,6 +93,12 @@ pub struct Capabilities {
     /// A `role: "system"` message after the conversation has started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_mid_conversation_system: Option<bool>,
+    /// A hosted search tool on a Responses request (`type: web_search`), which
+    /// the provider runs itself. Codex declares one on every request; Bedrock's
+    /// GPT models refuse the request outright: "web search is not supported
+    /// for this request".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_hosted_search: Option<bool>,
     /// Which rungs the `effort` slot accepts, when it accepts any.
     ///
     /// A set rather than the five booleans LiteLLM spells this with, because
@@ -156,6 +168,9 @@ impl Capabilities {
             supports_adaptive_thinking: over
                 .supports_adaptive_thinking
                 .or(self.supports_adaptive_thinking),
+            supports_thinking_budget: over
+                .supports_thinking_budget
+                .or(self.supports_thinking_budget),
             supports_effort: over.supports_effort.or(self.supports_effort),
             supports_native_structured_output: over
                 .supports_native_structured_output
@@ -163,6 +178,9 @@ impl Capabilities {
             supports_mid_conversation_system: over
                 .supports_mid_conversation_system
                 .or(self.supports_mid_conversation_system),
+            supports_hosted_search: over
+                .supports_hosted_search
+                .or(self.supports_hosted_search),
             reasoning_effort_levels: over
                 .reasoning_effort_levels
                 .clone()
@@ -178,6 +196,9 @@ impl Capabilities {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Demands {
     pub adaptive_thinking: bool,
+    /// `thinking: {"type": "enabled", "budget_tokens": N}`: the budget asked
+    /// for, which is how pi and opencode ask every model for reasoning.
+    pub thinking_budget: Option<u64>,
     /// From `output_config.effort`. `None` covers both "absent" and a label we
     /// do not know, and the second is deliberate: an unrecognised rung is not
     /// evidence that the model refuses it.
@@ -186,6 +207,8 @@ pub struct Demands {
     pub structured_output: bool,
     /// A `system` message after the leading run.
     pub mid_conversation_system: bool,
+    /// A hosted search tool among a Responses request's `tools`.
+    pub hosted_search: bool,
     /// One of those sits between an assistant `tool_use` and the `tool_result`
     /// answering it, where converting it to a user turn would separate the two.
     ///
@@ -221,12 +244,15 @@ pub struct Demands {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unmet {
     AdaptiveThinking,
+    /// A legacy thinking budget, on a model that takes only adaptive thinking.
+    ThinkingBudget(u64),
     /// The `effort` slot at all.
     EffortUnsupported,
     /// The slot, but not at this rung.
     EffortLevel(Effort),
     StructuredOutput,
     MidConversationSystem,
+    HostedSearch,
     /// The conversation does not fit, with the answer reserved for.
     ///
     /// Carries both numbers because this is the one gap whose severity is a
@@ -254,6 +280,13 @@ impl Demands {
                 .and_then(|thinking| thinking.get("type"))
                 .and_then(Value::as_str)
                 == Some("adaptive"),
+            thinking_budget: body
+                .get("thinking")
+                .filter(|thinking| {
+                    thinking.get("type").and_then(Value::as_str) == Some("enabled")
+                })
+                .and_then(|thinking| thinking.get("budget_tokens"))
+                .and_then(Value::as_u64),
             effort: output_config
                 .and_then(|config| config.get("effort"))
                 .and_then(Value::as_str)
@@ -262,6 +295,10 @@ impl Demands {
                 .and_then(|config| config.get("format"))
                 .is_some(),
             mid_conversation_system: mid_conversation_system(body),
+            hosted_search: body
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| tools.iter().any(is_hosted_search)),
             system_splits_a_tool_pair: system_splits_a_tool_pair(body),
             max_tokens: body.get("max_tokens").and_then(Value::as_u64),
             // Not in the body. See the field.
@@ -390,6 +427,12 @@ impl Capabilities {
             unmet.push(Unmet::AdaptiveThinking);
         }
 
+        if let Some(budget) = demands.thinking_budget {
+            if declines(self.supports_thinking_budget) {
+                unmet.push(Unmet::ThinkingBudget(budget));
+            }
+        }
+
         if let Some(effort) = demands.effort {
             if declines(self.supports_effort) {
                 unmet.push(Unmet::EffortUnsupported);
@@ -408,6 +451,10 @@ impl Capabilities {
 
         if demands.mid_conversation_system && declines(self.supports_mid_conversation_system) {
             unmet.push(Unmet::MidConversationSystem);
+        }
+
+        if demands.hosted_search && declines(self.supports_hosted_search) {
+            unmet.push(Unmet::HostedSearch);
         }
 
         // The window, with the answer reserved out of it. `max_input_tokens` is
@@ -463,9 +510,37 @@ impl Capabilities {
         let declines = |flag: Option<bool>| flag == Some(false);
         (declines(self.supports_adaptive_thinking)
             && memchr::memmem::find(body, b"\"adaptive\"").is_some())
+            || (declines(self.supports_thinking_budget)
+                && memchr::memmem::find(body, b"\"budget_tokens\"").is_some())
             || ((declines(self.supports_effort) || self.reasoning_effort_levels.is_some())
                 && memchr::memmem::find(body, b"\"effort\"").is_some())
             || (declines(self.supports_mid_conversation_system) && has_system_value(body))
+            || (declines(self.supports_hosted_search)
+                && memchr::memmem::find(body, b"web_search").is_some())
+    }
+
+    /// Move an OpenAI-shaped effort to a rung this model declares, on a body
+    /// translated into `wire`. Returns the remedy's record entry when it moved.
+    ///
+    /// The Anthropic remedies above read Anthropic's vocabulary, and run on the
+    /// client's bytes. A body translated onto an OpenAI wire states its effort
+    /// only once translated -- pi's thinking budget becomes `reasoning_effort:
+    /// xhigh`, which Gemini refuses with "Valid values are: high, low, medium,
+    /// minimal, none" -- so the ladder is applied here, to the bytes that go.
+    pub fn clamp_openai_effort(&self, body: &mut Value, wire: Wire) -> Option<String> {
+        let levels = self.reasoning_effort_levels.as_ref()?;
+        let slot = match wire {
+            Wire::OpenaiChatCompletions => body.get_mut("reasoning_effort")?,
+            Wire::OpenaiResponses => body.get_mut("reasoning")?.get_mut("effort")?,
+            Wire::AnthropicMessages => return None,
+        };
+        let wanted = Effort::from_label(slot.as_str()?)?;
+        if levels.contains(&wanted) {
+            return None;
+        }
+        let label = self.nearest_rung(wanted)?.openai_label();
+        *slot = Value::String(label.to_string());
+        Some(format!("clamp_effort:{label}"))
     }
 
     /// Whether [`LONG_CONTEXT_BETA`] must come off before this model sees it.
@@ -522,6 +597,19 @@ impl Capabilities {
         for gap in unmet {
             match gap {
                 Unmet::AdaptiveThinking | Unmet::EffortUnsupported => restate_reasoning = true,
+                // The reverse move: the budget said as the effort it buckets
+                // into, on the rung nearest it when the model declares a ladder.
+                // An effort the request already names wins over the budget's.
+                Unmet::ThinkingBudget(budget) => {
+                    let wanted = demands
+                        .effort
+                        .unwrap_or_else(|| Effort::from_thinking_budget(budget));
+                    let rung = match &self.reasoning_effort_levels {
+                        Some(_) => self.nearest_rung(wanted)?,
+                        None => wanted,
+                    };
+                    remedies.push(Remedy::AdaptiveThinking(rung));
+                }
                 Unmet::EffortLevel(wanted) => {
                     // Move to a rung the model has rather than abandon the
                     // vocabulary. This keeps adaptive thinking *and*
@@ -535,6 +623,10 @@ impl Capabilities {
                     }
                     remedies.push(Remedy::SystemAsUserTurn);
                 }
+                // The provider runs the tool, so a host without one cannot be
+                // handed it; the model answers without searching, as it does on
+                // every translated model, where the tool has no equivalent.
+                Unmet::HostedSearch => remedies.push(Remedy::DropHostedSearch),
                 // The schema is the request. There is no smaller version of it
                 // to send, and inlining it into the prompt as LiteLLM does on
                 // Bedrock Invoke is unenforced -- a caller that asked for a
@@ -609,11 +701,17 @@ pub enum Remedy {
     LegacyThinking(u64),
     /// The same move for `effort: none`, which legacy says as a type.
     DisableThinking,
+    /// The reverse: restate a legacy budget as `thinking: {type: adaptive}`
+    /// with this rung in `output_config.effort`, keeping `format` and the
+    /// thinking block's `display`.
+    AdaptiveThinking(Effort),
     /// Move `output_config.effort` to a rung this model accepts, touching that
     /// one key.
     ClampEffort(Effort),
     /// Convert each mid-conversation `system` entry to a `user` turn, in place.
     SystemAsUserTurn,
+    /// Take hosted search tools out of `tools`, and a `tool_choice` naming one.
+    DropHostedSearch,
 }
 
 /// The remedies one request needs before one model will serve it.
@@ -658,6 +756,16 @@ impl Plan {
                     take_effort(body);
                     applied.push("disable_thinking".to_string());
                 }
+                Remedy::AdaptiveThinking(rung) => {
+                    let mut thinking = json!({"type": "adaptive"});
+                    if let Some(display) = body.get("thinking").and_then(|t| t.get("display")) {
+                        thinking["display"] = display.clone();
+                    }
+                    set(body, "thinking", thinking);
+                    let label = rung.anthropic_label().unwrap_or("low");
+                    set_effort(body, label);
+                    applied.push(format!("adaptive_thinking:{label}"));
+                }
                 Remedy::ClampEffort(rung) => {
                     if let Some(label) = rung.anthropic_label() {
                         if let Some(config) = body.get_mut("output_config") {
@@ -673,9 +781,58 @@ impl Plan {
                         applied.push("system_as_user_turn".to_string());
                     }
                 }
+                Remedy::DropHostedSearch => {
+                    if drop_hosted_search(body) {
+                        applied.push("drop_hosted_search".to_string());
+                    }
+                }
             }
         }
         applied
+    }
+}
+
+/// A Responses hosted search tool: `web_search`, and its dated and preview
+/// spellings.
+fn is_hosted_search(tool: &Value) -> bool {
+    tool.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("web_search"))
+}
+
+/// Remove hosted search from `tools` (the key with it, when nothing is left)
+/// and a `tool_choice` that names it. True when anything was removed.
+fn drop_hosted_search(body: &mut Value) -> bool {
+    let Some(object) = body.as_object_mut() else {
+        return false;
+    };
+    let mut removed = false;
+    if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+        let before = tools.len();
+        tools.retain(|tool| !is_hosted_search(tool));
+        removed = tools.len() != before;
+        if tools.is_empty() {
+            object.remove("tools");
+        }
+    }
+    if object.get("tool_choice").is_some_and(is_hosted_search) {
+        object.remove("tool_choice");
+        removed = true;
+    }
+    removed
+}
+
+/// Write `output_config.effort`, creating the container if the body has none
+/// and leaving `format` beside it untouched.
+fn set_effort(body: &mut Value, label: &str) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    let config = object
+        .entry("output_config")
+        .or_insert_with(|| json!({}));
+    if let Some(config) = config.as_object_mut() {
+        config.insert("effort".to_string(), json!(label));
     }
 }
 
@@ -791,11 +948,19 @@ mod tests {
 
     #[test]
     fn legacy_thinking_alone_demands_nothing() {
-        // The shape 24 of 25 captured t1 successes carry. If this reads as a
-        // demand, every working request starts escalating a tier.
+        // The shape 24 of 25 captured t1 successes carry. If this reads as an
+        // unmet demand, every working request starts escalating a tier. The
+        // budget is recorded, and only an adaptive-only model declines it.
         let body = json!({"thinking": {"type": "enabled", "budget_tokens": 31999}});
-        assert_eq!(Demands::of(&body), Demands::default());
+        assert_eq!(
+            Demands::of(&body),
+            Demands {
+                thinking_budget: Some(31999),
+                ..Demands::default()
+            }
+        );
         assert!(haiku().serves(&Demands::of(&body)));
+        assert!(Capabilities::default().serves(&Demands::of(&body)));
     }
 
     #[test]
@@ -1390,6 +1555,161 @@ mod tests {
             json!({"type": "adaptive"}),
             "still adaptive"
         );
+    }
+
+    /// Opus 5.5 takes only adaptive thinking. pi and opencode ask for a
+    /// budget, captured as `{"type":"enabled","budget_tokens":N,"display":
+    /// "summarized"}`, which Azure refused with "`thinking.type.enabled` is not
+    /// supported for this model. Use `thinking.type.adaptive` and
+    /// `output_config.effort`".
+    fn adaptive_only() -> Capabilities {
+        Capabilities {
+            supports_thinking_budget: Some(false),
+            ..Capabilities::default()
+        }
+    }
+
+    #[test]
+    fn a_budget_on_an_adaptive_only_model_becomes_the_effort_it_buckets_into() {
+        let body = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 8192, "display": "summarized"},
+            "output_config": {"format": {"type": "json_schema"}},
+            "messages": [{"role": "user", "content": []}],
+        });
+        let plan = adaptive_only().plan(&Demands::of(&body)).expect("a plan");
+        assert_eq!(plan.remedies, vec![Remedy::AdaptiveThinking(Effort::XHigh)]);
+
+        let mut out = body.clone();
+        assert_eq!(plan.apply(&mut out), vec!["adaptive_thinking:xhigh"]);
+        assert_eq!(
+            out["thinking"],
+            json!({"type": "adaptive", "display": "summarized"})
+        );
+        assert_eq!(out["output_config"]["effort"], "xhigh");
+        assert_eq!(out["output_config"]["format"], body["output_config"]["format"]);
+    }
+
+    #[test]
+    fn an_effort_the_request_names_wins_over_its_budget() {
+        let body = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 16000},
+            "output_config": {"effort": "low"},
+            "messages": [],
+        });
+        let plan = adaptive_only().plan(&Demands::of(&body)).expect("a plan");
+        assert_eq!(plan.remedies, vec![Remedy::AdaptiveThinking(Effort::Low)]);
+    }
+
+    #[test]
+    fn a_budget_restated_as_effort_lands_on_a_declared_rung() {
+        let laddered = Capabilities {
+            supports_thinking_budget: Some(false),
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
+            ..Capabilities::default()
+        };
+        let body = json!({"thinking": {"type": "enabled", "budget_tokens": 20000}, "messages": []});
+        let plan = laddered.plan(&Demands::of(&body)).expect("a plan");
+        assert_eq!(plan.remedies, vec![Remedy::AdaptiveThinking(Effort::High)]);
+    }
+
+    #[test]
+    fn a_budget_is_left_alone_where_the_model_takes_one() {
+        let body = json!({"thinking": {"type": "enabled", "budget_tokens": 4096}, "messages": []});
+        assert!(Capabilities::default().serves(&Demands::of(&body)));
+        assert!(haiku().serves(&Demands::of(&body)));
+        let disabled = json!({"thinking": {"type": "disabled"}, "messages": []});
+        assert!(adaptive_only().serves(&Demands::of(&disabled)));
+    }
+
+    #[test]
+    fn the_scan_hits_a_budget_on_an_adaptive_only_model() {
+        let body = br#"{"thinking":{"type":"enabled","budget_tokens":4096},"messages":[]}"#;
+        assert!(adaptive_only().may_need_remedy(body));
+        assert!(!Capabilities::default().may_need_remedy(body));
+    }
+
+    fn gemini_flash() -> Capabilities {
+        Capabilities {
+            reasoning_effort_levels: Some(vec![
+                Effort::None,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+            ]),
+            ..Capabilities::default()
+        }
+    }
+
+    /// pi's default budget (8192) translated onto chat completions arrives at
+    /// Gemini as `xhigh`, which it refuses: "Invalid reasoning_effort: xhigh.
+    /// Valid values are: high, low, medium, minimal, none".
+    #[test]
+    fn a_translated_openai_effort_moves_to_a_declared_rung() {
+        let mut chat = json!({"reasoning_effort": "xhigh", "messages": []});
+        assert_eq!(
+            gemini_flash().clamp_openai_effort(&mut chat, Wire::OpenaiChatCompletions),
+            Some("clamp_effort:high".to_string())
+        );
+        assert_eq!(chat["reasoning_effort"], "high");
+
+        let mut responses = json!({"reasoning": {"effort": "minimal", "summary": "auto"}, "input": []});
+        assert_eq!(
+            gemini_flash().clamp_openai_effort(&mut responses, Wire::OpenaiResponses),
+            Some("clamp_effort:low".to_string())
+        );
+        assert_eq!(responses["reasoning"], json!({"effort": "low", "summary": "auto"}));
+    }
+
+    #[test]
+    fn a_declared_or_undeclared_openai_effort_is_left_alone() {
+        let mut chat = json!({"reasoning_effort": "high", "messages": []});
+        assert_eq!(gemini_flash().clamp_openai_effort(&mut chat, Wire::OpenaiChatCompletions), None);
+        let mut chat = json!({"reasoning_effort": "xhigh", "messages": []});
+        assert_eq!(
+            Capabilities::default().clamp_openai_effort(&mut chat, Wire::OpenaiChatCompletions),
+            None
+        );
+        assert_eq!(chat["reasoning_effort"], "xhigh");
+    }
+
+    fn no_hosted_search() -> Capabilities {
+        Capabilities {
+            supports_hosted_search: Some(false),
+            ..Capabilities::default()
+        }
+    }
+
+    /// Codex's tools as captured, toward Bedrock's GPT, which refuses the
+    /// request: "web search is not supported for this request".
+    #[test]
+    fn hosted_search_is_taken_out_for_a_model_without_it() {
+        let body = json!({
+            "tools": [
+                {"type": "function", "name": "exec_command", "parameters": {}},
+                {"type": "web_search", "external_web_access": false, "search_content_types": ["text"]}
+            ],
+            "input": [],
+        });
+        assert!(no_hosted_search().may_need_remedy(&serde_json::to_vec(&body).unwrap()));
+        let plan = no_hosted_search().plan(&Demands::of(&body)).expect("a plan");
+        assert_eq!(plan.remedies, vec![Remedy::DropHostedSearch]);
+        let mut out = body.clone();
+        assert_eq!(plan.apply(&mut out), vec!["drop_hosted_search"]);
+        assert_eq!(out["tools"], json!([{"type": "function", "name": "exec_command", "parameters": {}}]));
+
+        let alone = json!({"tools": [{"type": "web_search_preview"}], "tool_choice": {"type": "web_search_preview"}});
+        let mut out = alone.clone();
+        no_hosted_search().plan(&Demands::of(&alone)).unwrap().apply(&mut out);
+        assert!(out.get("tools").is_none() && out.get("tool_choice").is_none(), "{out}");
+    }
+
+    #[test]
+    fn hosted_search_is_left_where_the_model_serves_it() {
+        let body = json!({"tools": [{"type": "web_search"}], "input": []});
+        assert!(Capabilities::default().serves(&Demands::of(&body)));
+        assert!(!Capabilities::default().may_need_remedy(&serde_json::to_vec(&body).unwrap()));
+        let plain = json!({"tools": [{"type": "function", "name": "f"}]});
+        assert!(no_hosted_search().serves(&Demands::of(&plain)));
     }
 
     #[test]

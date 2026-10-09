@@ -154,6 +154,10 @@ Open the model picker with `/model` — the Bedrock models show up as:
 
 ## Codex
 
+Codex speaks only the OpenAI Responses API. The gateway translates it onward,
+so every model in the [list](#complete-list-of-supported-models) is reachable,
+`tuneloop-auto` included.
+
 Set the gateway key:
 
 ```bash
@@ -164,7 +168,58 @@ Add a model provider to `~/.codex/config.toml`:
 
 ```toml
 model_provider = "tuneloop"
+model = "tuneloop-auto"
+model_catalog_json = "~/.codex/tuneloop-models.json"
 
+[model_providers.tuneloop]
+name = "tuneloop"
+base_url = "https://gateway-int.tuneloop.io/v1"
+env_key = "TUNELOOP_API_KEY"
+wire_api = "responses"
+stream_idle_timeout_ms = 7200000
+```
+
+`env_key` sends the gateway key as the bearer token, so there is no login
+prompt.
+
+Then generate the model catalog the config names:
+
+```bash
+codex debug models --bundled > /tmp/codex-bundled.json
+deploy/codex-models.py --gateway https://gateway-int.tuneloop.io \
+  --bundled /tmp/codex-bundled.json > ~/.codex/tuneloop-models.json
+```
+
+Codex only knows the models in its catalog. Without this file every gateway id
+prints `Model metadata for '<id>' not found`, and Codex refuses to start a
+subagent on any id that isn't OpenAI's. The script writes one entry per model
+`GET /v1/models` serves. Re-run it when the model list changes.
+
+Codex's hosted web search is a tool the provider runs. It works on OpenAI's
+models. The gateway drops it for Bedrock's GPT models, which refuse it, and for
+every translated model, which has no equivalent. There the model answers
+without searching.
+
+```bash
+codex -m tuneloop-auto                    # auto-routing
+codex -m openai-platform-gpt-6-astra      # a named model
+codex exec resume --last "next prompt"    # continue a session headlessly
+```
+
+Codex states its session, thread and turn in `x-codex-turn-metadata`, so auto
+routing keeps a decision per session and per subagent with nothing to set.
+
+Subagents take their model from `[agents] default_subagent_model`, or from a
+role file's `model`, and can be spawned from a session on any model.
+
+### Subscription users
+
+If you have a ChatGPT subscription, the bare OpenAI model ids below bill your
+subscription (same pattern as `claude-*` above). This needs the provider to
+carry the gateway key in its own header, so Codex's `Authorization` is your
+ChatGPT credential:
+
+```toml
 [model_providers.tuneloop]
 name = "tuneloop"
 base_url = "https://gateway-int.tuneloop.io/v1"
@@ -174,34 +229,13 @@ stream_idle_timeout_ms = 7200000
 requires_openai_auth = true
 ```
 
-### Subscription users
-
-If you have a ChatGPT subscription: you can use the bare OpenAI model ids
-below, and they bill your subscription (same pattern as `claude-*` above).
-
 ```bash
 codex -m gpt-6-astra
 ```
 
-When Codex asks for authentication, choose "Sign in with ChatGPT" and authenticate
-with your paid plan. The gateway forwards your credential to OpenAI, so your
-subscription is what is billed.
-
-### Non-subscription users
-
-If you don't have a ChatGPT subscription: use the `openai-platform-*` model ids
-below instead. They bill the org's OpenAI account. When Codex prompts for
-authentication, you can enter any dummy value (e.g., `dummy`) as an API key and
-press enter — the gateway holds its own platform API key and will ignore what
-you provide.
-
-```bash
-codex -m openai-platform-gpt-6-astra
-```
-
-The authentication prompt appears because `requires_openai_auth = true` tells
-Codex to ask about credentials, even though this path doesn't strictly need it.
-Entering a dummy value is harmless: the gateway will use its own key instead.
+When Codex asks for authentication, choose "Sign in with ChatGPT" and
+authenticate with your paid plan. The gateway forwards your credential to
+OpenAI, so your subscription is what is billed.
 
 ---
 
@@ -219,46 +253,100 @@ Add a provider to `~/.config/opencode/opencode.jsonc`:
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
+  "model": "tuneloop/tuneloop-auto",
+  // Title generation. Without this opencode sends it to a model of its own
+  // choosing, outside the gateway.
+  "small_model": "tuneloop/gemini/gemini-3.8-flash",
   "provider": {
     "tuneloop": {
       "name": "Tuneloop",
-      // `@ai-sdk/openai` is the Responses API, so this provider speaks
-      // openai_responses to the gateway, which translates onward.
-      "npm": "@ai-sdk/openai",
+      // `@ai-sdk/anthropic` speaks the Anthropic Messages API.
+      "npm": "@ai-sdk/anthropic",
       "options": {
-        // The /v1 matters: the SDK appends `/responses` to this.
+        // The /v1 matters: the SDK appends `/messages` to this.
         "baseURL": "https://gateway-int.tuneloop.io/v1",
         "apiKey": "{env:TUNELOOP_API_KEY}"
       },
       "models": {
-        "claude-sonnet-5": { "name": "Claude Sonnet 5" },
-        "opencode-go-deepseek-v4.1-flash": { "name": "OpenCode Go DeepSeek V4.1 Flash" }
+        "tuneloop-auto": { "name": "auto", "reasoning": true, "limit": { "context": 200000, "output": 32000 } },
+        "bedrock/claude-opus-5-5": { "reasoning": true, "limit": { "context": 1000000, "output": 32000 } }
       }
     }
   }
 }
 ```
 
+The npm package decides which API opencode speaks. Use `@ai-sdk/anthropic`.
+`@ai-sdk/openai` (the Responses API) also works. Don't use
+`@ai-sdk/openai-compatible`: the gateway doesn't support chat completions from
+clients.
+
 opencode only offers what the config names, so the `models` block is the whole
-picker. Every id the gateway serves works — generate the full block rather than
-maintaining it by hand:
+picker. Give each model `reasoning: true` so `--variant` (effort) is offered, and
+a `limit`, which opencode otherwise takes as zero. Every id the gateway serves
+works. To generate the full block rather than maintaining it by hand:
 
 ```bash
 curl -s https://gateway-int.tuneloop.io/v1/models \
   -H "authorization: Bearer $TUNELOOP_API_KEY" \
   | python3 -c 'import sys,json
-models = sorted(m["id"].removesuffix("[1m]") for m in json.load(sys.stdin)["data"])
-print(",\n".join("        \"%s\": {}" % m for m in models))'
+models = sorted({m["id"].removesuffix("[1m]") for m in json.load(sys.stdin)["data"]})
+print(",\n".join("        \"%s\": {\"reasoning\": true, \"limit\": {\"context\": 200000, \"output\": 32000}}" % m for m in models))'
 ```
 
-Paste the result into `"models"`. Names are optional — opencode falls back to
-the id, which is already readable.
+opencode sends its session id on every request (`x-session-id`), so auto routing
+keeps one decision per session. A Task subagent is a session of its own.
 
-Two things worth knowing. The `[1m]` suffix on some Bedrock ids is a Claude Code
-context-window hint and is stripped above; the gateway strips it too, so either
-form routes. And a model the gateway does not serve is not refused — it falls
-through to the default provider for the wire and reaches an upstream that has
-never heard of it, so generate the list rather than guessing at ids.
+`opencode debug config` prints the resolved config with `{env:…}` expanded,
+so it shows your key. Don't paste its output anywhere.
+
+---
+
+## pi
+
+pi has no environment variable for a base URL. Add a provider to
+`~/.pi/agent/models.json`:
+
+```json
+{
+  "providers": {
+    "tuneloop": {
+      "baseUrl": "https://gateway-int.tuneloop.io",
+      "api": "anthropic-messages",
+      "apiKey": "$TUNELOOP_API_KEY",
+      "compat": { "sendSessionAffinityHeaders": true },
+      "models": [
+        { "id": "tuneloop-auto", "reasoning": true, "contextWindow": 200000, "maxTokens": 32000 },
+        { "id": "bedrock/claude-opus-5-5", "reasoning": true, "contextWindow": 1000000, "maxTokens": 32000 }
+      ]
+    }
+  }
+}
+```
+
+```bash
+export TUNELOOP_API_KEY=<your-gateway-key>
+pi --provider tuneloop --model tuneloop-auto
+pi -p "next prompt" -c        # continue the last session headlessly
+```
+
+- `apiKey: "$TUNELOOP_API_KEY"` is read from the environment, so the key stays
+  out of the file.
+- **`sendSessionAffinityHeaders: true` is what gives auto routing a session.**
+  It makes pi send its session id as `x-session-affinity`. Without it pi names
+  no session, and auto routing decides every turn afresh with nothing held
+  between them.
+- `--thinking <level>` sets effort. pi sends it as a thinking budget, and the
+  gateway restates it for each model, as adaptive thinking on Opus 5.5 or as
+  an effort level Gemini accepts.
+- pi lists only the models `models.json` names. Any id from the
+  [list](#complete-list-of-supported-models) works.
+- Use `api: "openai-responses"` with `baseUrl` ending in `/v1` if you prefer the
+  Responses API. Don't use `openai-completions`: the gateway doesn't support
+  chat completions from clients.
+
+pi has no subagents. Its compaction calls ("summarize this conversation") are
+recognised and kept out of routing decisions.
 
 ---
 

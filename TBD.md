@@ -416,6 +416,26 @@ Correct by design, but it leaves no way to pin a label when testing rules apart 
 - **Jev on OpenRouter is a preview.** OpenRouter documents `/api/alpha/decisions`; this gateway uses
   the TypeSafe-compatible `/v1/systemone`. Either may change before it leaves preview.
 
+### Clients (docs/clients.md)
+- **Chat completions from clients is not supported.** Turns on that wire are never read
+  (`turn.rs`), so auto routing classifies nothing, and nothing converts it to Anthropic- or
+  Responses-served models. opencode's `@ai-sdk/openai-compatible` and pi's `openai-completions`
+  are the clients that would send it.
+- **Hermes sends no session id to a custom endpoint.** It sends one only to the providers it has
+  profiles for (OpenRouter's body `session_id`, Codex's backend, xAI, Nous). Its `llm_request`
+  middleware can add a `session-id` header; neither that plugin nor a Hermes section in CONNECT.md
+  exists yet.
+- **Hosted `web_search` on other Responses hosts is unverified.** Bedrock's GPT models refuse it and
+  declare `supports_hosted_search: false`; Azure Foundry's, Fireworks' and OpenCode Go's
+  Responses-wire models have not been tried with it, and get it relayed.
+- **pi's compaction calls name no session** (it drops `x-session-affinity` when cache retention is
+  `none`), so they route on their own by rule with no pin. Recognised as `conversation_summary`.
+- **Opus 5.5 refuses a replayed thinking block once the system prompt changes.** opencode lists
+  `~/.claude/skills` paths in its system prompt, so a skill moved mid-session changed it, and Azure
+  answered the next turn with "Invalid `signature` in `thinking` block. The block is bound to a
+  different conversation". Anthropic offers `thinking.block_binding.prefix_mismatch_behavior:
+  "drop_block"` behind the `thinking-binding-controls-2026-08-01` beta; nothing sends it.
+
 ## Carried from the plan
 
 These are `docs/control-plane.md`'s own "Track in `TBD.md` from day one" list, restated here so one

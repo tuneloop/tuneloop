@@ -57,6 +57,10 @@ const NEVER_FORWARD: &[&str] = &[
     "x-tuneloop-key",
 ];
 
+const ANTHROPIC_VERSION: &str = "anthropic-version";
+/// The only version Anthropic has published, and what its SDKs send.
+const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+
 /// Prefixes a client can never set: these are computed by the SigV4 signer.
 const NEVER_FORWARD_PREFIXES: &[&str] = &["x-amz-"];
 
@@ -120,6 +124,23 @@ pub fn upstream_headers(
         apply_credential(&mut out, credential, wire);
     }
     out
+}
+
+/// Give a request translated onto Anthropic's wire the version header its
+/// client never sent.
+///
+/// Anthropic's API and Azure's `/anthropic` refuse a request without
+/// `anthropic-version`, and a Responses client (Codex) has none to send. Only
+/// translated requests: a client speaking Anthropic sends its own, and its
+/// headers are relayed as they came. Bedrock reads the version from the body,
+/// so the header is inert there.
+pub fn ensure_anthropic_version(out: &mut HeaderMap) {
+    if !out.contains_key(ANTHROPIC_VERSION) {
+        out.insert(
+            HeaderName::from_static(ANTHROPIC_VERSION),
+            HeaderValue::from_static(DEFAULT_ANTHROPIC_VERSION),
+        );
+    }
 }
 
 /// Remove the betas `refused` names from `anthropic-beta`, leaving every other.
@@ -323,6 +344,20 @@ mod tests {
         ] {
             assert!(out.contains_key(name), "dropped {name}: {:?}", names(&out));
         }
+    }
+
+    /// A Responses client (Codex) translated onto Azure's `/anthropic` sends
+    /// no version of its own, and Azure refuses the request without one.
+    #[test]
+    fn a_translated_anthropic_request_gets_a_version_and_keeps_its_own() {
+        let mut out = headers(&[("content-type", "application/json")]);
+        ensure_anthropic_version(&mut out);
+        assert_eq!(out["anthropic-version"], "2023-06-01");
+
+        let mut own = headers(&[("anthropic-version", "2024-01-01")]);
+        ensure_anthropic_version(&mut own);
+        assert_eq!(own.get_all("anthropic-version").iter().count(), 1);
+        assert_eq!(own["anthropic-version"], "2024-01-01");
     }
 
     #[test]

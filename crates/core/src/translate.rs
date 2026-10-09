@@ -120,12 +120,47 @@ pub struct Translated {
     /// Things the upstream will not be told about, named so a capability going
     /// missing shows up in a query rather than nowhere.
     pub dropped: Vec<String>,
-    /// Tools the request declared as freeform rather than as functions. The
-    /// response side needs this: an Anthropic `tool_use` carries no trace of
-    /// which kind it answers, and returning the wrong one hands the client a
-    /// freeform string where it declared parameters.
-    pub custom_tools: Vec<String>,
+    /// What the response side needs to know about the request's tools, which
+    /// an upstream's tool call carries no trace of.
+    pub client_tools: ClientTools,
 }
+
+/// How a Responses client declared its tools, for the response side.
+///
+/// An Anthropic `tool_use` or a chat `tool_call` names a function and nothing
+/// else, and Codex refuses a call that comes back in the wrong shape --
+/// `unsupported call: spawn_agent` for one missing its namespace. So the
+/// request-side conversion records what the flattening lost.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ClientTools {
+    /// Declared freeform (`type: custom`): returned as a `custom_tool_call`
+    /// with its one-field wrapper unwrapped, not as JSON arguments.
+    pub freeform: Vec<String>,
+    /// A function declared inside a `namespace` group, by the flat name the
+    /// upstream sees, to that namespace: returned with `namespace` set.
+    pub namespaces: std::collections::BTreeMap<String, String>,
+    /// `tool_search` was declared. A call to it is returned as a
+    /// `tool_search_call`, which Codex answers with the tools it found.
+    pub tool_search: bool,
+}
+
+impl ClientTools {
+    fn is_freeform(&self, name: &str) -> bool {
+        self.freeform.iter().any(|tool| tool == name)
+    }
+
+    fn namespace(&self, name: &str) -> Option<&str> {
+        self.namespaces.get(name).map(String::as_str)
+    }
+
+    fn searches(&self, name: &str) -> bool {
+        self.tool_search && name == TOOL_SEARCH
+    }
+}
+
+/// The name a client-executed `tool_search` is declared under once flattened.
+/// Codex declares it with `type: tool_search` and no name at all.
+const TOOL_SEARCH: &str = "tool_search";
 
 /// The reasoning intent a request carries, normalised across vocabularies.
 ///
@@ -280,7 +315,7 @@ pub fn responses_to_chat_completions(
     };
 
     let mut dropped = Vec::new();
-    let mut custom_tools: Vec<String> = Vec::new();
+    let mut client_tools = ClientTools::default();
     let mut messages: Vec<Value> = Vec::new();
 
     if let Some(text) = request
@@ -316,12 +351,34 @@ pub fn responses_to_chat_completions(
             .and_then(Value::as_str)
             .unwrap_or("message");
         match kind {
-            "additional_tools" => {
-                collect_chat_tools(item.get("tools"), &mut Vec::new(), &mut dropped);
-            }
+            // Collected below, after the messages, so the tool list is built
+            // in one place.
+            "additional_tools" => {}
             // Reasoning we did not write, and cannot re-issue: OpenAI's items
             // are ciphertext bound to the issuing organisation.
             "reasoning" => note_once("reasoning.encrypted_content", &mut dropped),
+            "tool_search_call" => {
+                let arguments = match item.get("arguments") {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".to_string(),
+                };
+                pending_calls.push(json!({
+                    "id": item.get("call_id").or_else(|| item.get("id"))
+                        .and_then(Value::as_str).unwrap_or(""),
+                    "type": "function",
+                    "function": {"name": TOOL_SEARCH, "arguments": arguments},
+                }));
+            }
+            "tool_search_output" => {
+                flush_calls(&mut messages, &mut pending_calls);
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": item.get("call_id").or_else(|| item.get("id"))
+                        .and_then(Value::as_str).unwrap_or(""),
+                    "content": found_tools_summary(item.get("tools")),
+                }));
+            }
             "function_call" | "custom_tool_call" => {
                 let arguments = if kind == "function_call" {
                     item.get("arguments")
@@ -423,33 +480,20 @@ pub fn responses_to_chat_completions(
     out.insert("model".into(), json!(upstream_model));
     out.insert("messages".into(), Value::Array(messages));
 
+    // Declared up front, grouped into an `additional_tools` item, or loaded
+    // mid-conversation by a `tool_search` whose output carries their
+    // definitions: a model can only call what the request declares, and
+    // Codex defers its subagent tools behind the search.
     let mut tools: Vec<Value> = Vec::new();
-    collect_chat_tools(request.get("tools"), &mut tools, &mut dropped);
+    collect_chat_tools(request.get("tools"), &mut tools, &mut dropped, &mut client_tools);
     for item in &items {
-        if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
-            collect_chat_tools(item.get("tools"), &mut tools, &mut dropped);
+        if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("additional_tools" | "tool_search_output")
+        ) {
+            collect_chat_tools(item.get("tools"), &mut tools, &mut dropped, &mut client_tools);
         }
     }
-    for tool in &tools {
-        if tool
-            .get("__freeform")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            if let Some(name) = tool.pointer("/function/name").and_then(Value::as_str) {
-                custom_tools.push(name.to_string());
-            }
-        }
-    }
-    let tools: Vec<Value> = tools
-        .into_iter()
-        .map(|mut tool| {
-            if let Some(object) = tool.as_object_mut() {
-                object.remove("__freeform");
-            }
-            tool
-        })
-        .collect();
     if !tools.is_empty() {
         out.insert("tools".into(), Value::Array(tools));
     }
@@ -502,8 +546,30 @@ pub fn responses_to_chat_completions(
         body: serde_json::to_vec(&Value::Object(out)).unwrap_or_default(),
         stream,
         dropped,
-        custom_tools,
+        client_tools,
     })
+}
+
+/// What a `tool_search` found, as the text of its tool result.
+///
+/// The definitions themselves join the request's tool list, which is the only
+/// place a model reads a callable tool from; the result tells the model which
+/// of them its search just made available.
+fn found_tools_summary(tools: Option<&Value>) -> String {
+    let mut names = Vec::new();
+    for group in tools.and_then(Value::as_array).into_iter().flatten() {
+        match group.get("tools").and_then(Value::as_array) {
+            Some(nested) => names.extend(
+                nested.iter().filter_map(|t| t.get("name").and_then(Value::as_str)),
+            ),
+            None => names.extend(group.get("name").and_then(Value::as_str)),
+        }
+    }
+    if names.is_empty() {
+        "No tools matched.".to_string()
+    } else {
+        format!("Tools now available: {}", names.join(", "))
+    }
 }
 
 /// The single field a freeform tool's text is carried in once it has been
@@ -521,26 +587,47 @@ fn note_once(field: &str, dropped: &mut Vec<String>) {
 ///
 /// A freeform tool has no parameter schema, so it becomes a function with one
 /// string field and is flagged; the caller strips the flag and keeps the name.
-fn collect_chat_tools(tools: Option<&Value>, out: &mut Vec<Value>, dropped: &mut Vec<String>) {
+fn collect_chat_tools(
+    tools: Option<&Value>,
+    out: &mut Vec<Value>,
+    dropped: &mut Vec<String>,
+    client: &mut ClientTools,
+) {
     let Some(groups) = tools.and_then(Value::as_array) else {
         return;
     };
     for group in groups {
+        let namespace = namespace_of(group);
         let candidates = match group.get("tools").and_then(Value::as_array) {
             Some(nested) => nested.clone(),
             None => vec![group.clone()],
         };
         for tool in candidates {
-            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            let Some(name) = tool_name(&tool, client) else {
                 continue;
             };
+            let name = name.as_str();
+            // One definition per name: a tool declared up front and loaded
+            // again by a search is the same tool.
+            if out
+                .iter()
+                .any(|seen| seen.pointer("/function/name").and_then(Value::as_str) == Some(name))
+            {
+                continue;
+            }
+            if let Some(namespace) = &namespace {
+                client.namespaces.insert(name.to_string(), namespace.clone());
+            }
             let description = tool
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let freeform = tool.get("type").and_then(Value::as_str) == Some("custom");
-            if freeform && tool.get("format").is_some() {
-                dropped.push(format!("tools.{name}.format"));
+            if freeform {
+                client.freeform.push(name.to_string());
+                if tool.get("format").is_some() {
+                    dropped.push(format!("tools.{name}.format"));
+                }
             }
             let parameters = if freeform {
                 json!({
@@ -556,7 +643,6 @@ fn collect_chat_tools(tools: Option<&Value>, out: &mut Vec<Value>, dropped: &mut
             };
             out.push(json!({
                 "type": "function",
-                "__freeform": freeform,
                 "function": {
                     "name": name,
                     "description": description,
@@ -565,6 +651,24 @@ fn collect_chat_tools(tools: Option<&Value>, out: &mut Vec<Value>, dropped: &mut
             }));
         }
     }
+}
+
+/// The namespace a tool group declares, when it is one.
+fn namespace_of(group: &Value) -> Option<String> {
+    (group.get("type").and_then(Value::as_str) == Some("namespace"))
+        .then(|| group.get("name").and_then(Value::as_str).map(str::to_string))
+        .flatten()
+}
+
+/// A tool's flat name: its own, or [`TOOL_SEARCH`] for the client-executed
+/// search Codex declares with no name. `None` is a tool nothing can call --
+/// hosted tools such as `web_search` -- which is dropped.
+fn tool_name(tool: &Value, client: &mut ClientTools) -> Option<String> {
+    if tool.get("type").and_then(Value::as_str) == Some("tool_search") {
+        client.tool_search = true;
+        return Some(TOOL_SEARCH.to_string());
+    }
+    tool.get("name").and_then(Value::as_str).map(str::to_string)
 }
 
 /// Anthropic caches only what a request marks, at no more than four points.
@@ -738,7 +842,7 @@ pub fn responses_to_anthropic(
     let mut system: Vec<Value> = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
     let mut tools: Vec<Value> = Vec::new();
-    let mut custom_tools: Vec<String> = Vec::new();
+    let mut client_tools = ClientTools::default();
 
     // `instructions` is the shape's dedicated system field. Codex sends none
     // and uses developer-role items instead, so both feed the same place.
@@ -762,7 +866,7 @@ pub fn responses_to_anthropic(
         request.get("tools"),
         &mut tools,
         &mut dropped,
-        &mut custom_tools,
+        &mut client_tools,
     );
 
     let mut pending: Vec<Value> = Vec::new();
@@ -781,8 +885,39 @@ pub fn responses_to_anthropic(
                     item.get("tools"),
                     &mut tools,
                     &mut dropped,
-                    &mut custom_tools,
+                    &mut client_tools,
                 );
+            }
+            // Codex's deferred tools: the model searches, Codex answers with
+            // the definitions it found. The call and its result go across as
+            // an ordinary tool round trip, and the definitions join the tool
+            // list, since that is the only place a model reads one from.
+            "tool_search_call" => {
+                flush(&mut messages, &mut pending, &mut pending_role, "assistant");
+                let input = match item.get("arguments") {
+                    Some(Value::String(text)) => {
+                        serde_json::from_str(text).unwrap_or_else(|_| json!({}))
+                    }
+                    Some(other) => other.clone(),
+                    None => json!({}),
+                };
+                let id = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                pending.push(json!({"type": "tool_use", "id": id, "name": TOOL_SEARCH, "input": input}));
+            }
+            "tool_search_output" => {
+                flush(&mut messages, &mut pending, &mut pending_role, "user");
+                let id = item
+                    .get("call_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                pending.push(json!({"type": "tool_result", "tool_use_id": id,
+                    "content": found_tools_summary(item.get("tools"))}));
+                collect_tools(item.get("tools"), &mut tools, &mut dropped, &mut client_tools);
             }
             // Reasoning we did not write. See the module docs.
             "reasoning" => {
@@ -887,7 +1022,7 @@ pub fn responses_to_anthropic(
         body: serde_json::to_vec(&Value::Object(out)).unwrap_or_default(),
         stream,
         dropped,
-        custom_tools,
+        client_tools,
     })
 }
 
@@ -1001,36 +1136,39 @@ fn collect_tools(
     tools: Option<&Value>,
     out: &mut Vec<Value>,
     dropped: &mut Vec<String>,
-    custom: &mut Vec<String>,
+    client: &mut ClientTools,
 ) {
     let Some(groups) = tools.and_then(Value::as_array) else {
         return;
     };
     for group in groups {
-        match group.get("tools").and_then(Value::as_array) {
-            Some(nested) => {
-                for tool in nested {
-                    if let Some(converted) = convert_tool(tool, dropped, custom) {
-                        out.push(converted);
-                    }
-                }
-            }
+        let namespace = namespace_of(group);
+        let candidates = match group.get("tools").and_then(Value::as_array) {
+            Some(nested) => nested.clone(),
             // A group naming no nested tools is itself the tool.
-            None => {
-                if let Some(converted) = convert_tool(group, dropped, custom) {
-                    out.push(converted);
-                }
+            None => vec![group.clone()],
+        };
+        for tool in candidates {
+            let Some(converted) = convert_tool(&tool, dropped, client) else {
+                continue;
+            };
+            let name = converted["name"].as_str().unwrap_or_default().to_string();
+            // One definition per name: a tool declared up front and loaded
+            // again by a search is the same tool, and Anthropic refuses two.
+            if out.iter().any(|seen| seen["name"].as_str() == Some(name.as_str())) {
+                continue;
             }
+            if let Some(namespace) = &namespace {
+                client.namespaces.insert(name, namespace.clone());
+            }
+            out.push(converted);
         }
     }
 }
 
-fn convert_tool(
-    tool: &Value,
-    dropped: &mut Vec<String>,
-    custom: &mut Vec<String>,
-) -> Option<Value> {
-    let name = tool.get("name").and_then(Value::as_str)?;
+fn convert_tool(tool: &Value, dropped: &mut Vec<String>, client: &mut ClientTools) -> Option<Value> {
+    let name = tool_name(tool, client)?;
+    let name = name.as_str();
     let description = tool
         .get("description")
         .and_then(Value::as_str)
@@ -1041,7 +1179,7 @@ fn convert_tool(
         // express. The grammar is what is lost; the description, which carries
         // every nested tool's documentation, is not.
         Some("custom") => {
-            custom.push(name.to_string());
+            client.freeform.push(name.to_string());
             if tool.get("format").is_some() {
                 dropped.push(format!("tools.{name}.format"));
             }
@@ -1088,7 +1226,7 @@ impl Encoder {
         model: &str,
         id: String,
         created_at: u64,
-        custom_tools: &[String],
+        client_tools: &ClientTools,
     ) -> Option<Self> {
         match (conversion.from, conversion.to) {
             // A Responses client reading an Anthropic upstream.
@@ -1097,7 +1235,7 @@ impl Encoder {
                     model,
                     format!("resp_{id}"),
                     created_at,
-                    custom_tools,
+                    client_tools,
                 ))))
             }
             // An Anthropic client reading a Responses upstream.
@@ -1114,7 +1252,7 @@ impl Encoder {
                     model,
                     format!("resp_{id}"),
                     created_at,
-                    custom_tools,
+                    client_tools,
                 ))))
             }
             _ => None,
@@ -1215,9 +1353,35 @@ fn sign_gemini_turn(messages: &mut [Value]) {
 /// to each other, but the client is shown one minted from this response's own
 /// id; anything else -- Kimi's `functions.Read:0`, which its
 /// model is trained to read back -- is kept as sent.
-fn numbered_per_response(id: &str) -> bool {
-    let index = id.strip_prefix("call_").unwrap_or(id);
-    !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+///
+/// Kimi K3 numbers them by tool instead -- `Read_0`, `Read_1`, `Edit_2` -- and
+/// starts again on the next response, so `<name>_<n>` for the call's own name
+/// is the same per-response numbering.
+fn numbered_per_response(id: &str, name: &str) -> bool {
+    let digits = |index: &str| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit());
+    digits(id.strip_prefix("call_").unwrap_or(id))
+        || id
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('_'))
+            .is_some_and(digits)
+}
+
+/// A Responses `function_call` item, carrying the namespace its tool was
+/// declared under when there was one.
+fn function_call_item(
+    item_id: &str,
+    status: &str,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    namespace: Option<&str>,
+) -> Value {
+    let mut item = json!({"id": item_id, "type": "function_call", "status": status,
+                          "call_id": call_id, "name": name, "arguments": arguments});
+    if let Some(namespace) = namespace {
+        item["namespace"] = json!(namespace);
+    }
+    item
 }
 
 /// Which of an encoder's tool slots a chat tool-call delta belongs to.
@@ -1745,7 +1909,7 @@ impl ChatEncoder {
         }
 
         let name = entry.name.clone();
-        let id = if entry.id.is_empty() || numbered_per_response(&entry.id) {
+        let id = if entry.id.is_empty() || numbered_per_response(&entry.id, &name) {
             format!("toolu_{}_{slot}", self.message_id)
         } else {
             entry.id.clone()
@@ -1817,10 +1981,10 @@ impl ChatEncoder {
 ///   blocks would need wrapping so Codex can replay them — see the notes on
 ///   `encrypted_content` in `docs/litellm-notes.md`.
 pub struct ResponsesEncoder {
-    /// Tools the request declared freeform. An Anthropic `tool_use` does not
-    /// say which kind it answers, and the two are different item types on the
-    /// way back, so the request has to tell us.
-    custom_tools: Vec<String>,
+    /// How the request declared its tools. An upstream's tool call says none
+    /// of it -- freeform or function, which namespace, a search -- and each is
+    /// a different item on the way back, so the request has to tell us.
+    client_tools: ClientTools,
     response_id: String,
     model: String,
     created_at: u64,
@@ -1853,15 +2017,24 @@ enum OpenItem {
         /// Declared freeform, so it goes back as a `custom_tool_call` with its
         /// one-field wrapper unwrapped rather than as JSON arguments.
         freeform: bool,
+        /// Declared inside this namespace, which the call carries back.
+        namespace: Option<String>,
+        /// The client's `tool_search`, returned as a `tool_search_call`.
+        search: bool,
     },
     /// A block shape we do not emit — thinking, or anything added later.
     Ignored,
 }
 
 impl ResponsesEncoder {
-    pub fn new(model: &str, response_id: String, created_at: u64, custom_tools: &[String]) -> Self {
+    pub fn new(
+        model: &str,
+        response_id: String,
+        created_at: u64,
+        client_tools: &ClientTools,
+    ) -> Self {
         Self {
-            custom_tools: custom_tools.to_vec(),
+            client_tools: client_tools.clone(),
             pending_text: String::new(),
             chat_tools: std::collections::BTreeMap::new(),
             last_chat_tool_slot: None,
@@ -2000,8 +2173,12 @@ impl ResponsesEncoder {
         {
             let call_id = call_id.to_string();
             let name = name.to_string();
-            let freeform = self.custom_tools.contains(&name);
-            let item_id = if freeform {
+            let search = self.client_tools.searches(&name);
+            let freeform = !search && self.client_tools.is_freeform(&name);
+            let namespace = self.client_tools.namespace(&name).map(str::to_string);
+            let item_id = if search {
+                format!("tsc_{call_id}")
+            } else if freeform {
                 format!("ctc_{call_id}")
             } else {
                 format!("fc_{call_id}")
@@ -2012,13 +2189,17 @@ impl ResponsesEncoder {
                 name: name.clone(),
                 json: String::new(),
                 freeform,
+                namespace: namespace.clone(),
+                search,
             });
-            let item = if freeform {
+            let item = if search {
+                json!({"id": item_id, "type": "tool_search_call", "status": "in_progress",
+                           "call_id": call_id, "execution": "client", "arguments": {}})
+            } else if freeform {
                 json!({"id": item_id, "type": "custom_tool_call", "status": "in_progress",
                            "call_id": call_id, "name": name, "input": ""})
             } else {
-                json!({"id": item_id, "type": "function_call", "status": "in_progress",
-                           "call_id": call_id, "name": name, "arguments": ""})
+                function_call_item(&item_id, "in_progress", &call_id, &name, "", namespace.as_deref())
             };
             self.frame(
                 "response.output_item.added",
@@ -2154,7 +2335,7 @@ impl ResponsesEncoder {
             return Vec::new();
         }
         let name = entry.name.clone();
-        let id = if entry.id.is_empty() || numbered_per_response(&entry.id) {
+        let id = if entry.id.is_empty() || numbered_per_response(&entry.id, &name) {
             format!("call_{}_{slot}", self.response_id)
         } else {
             entry.id.clone()
@@ -2259,7 +2440,23 @@ impl ResponsesEncoder {
                 name,
                 json: buffer,
                 freeform,
+                namespace,
+                search,
             } => {
+                if search {
+                    // Codex reads the search from the finished item and runs
+                    // it itself; the arguments are an object, not a string.
+                    let arguments = serde_json::from_str::<Value>(&buffer)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    return self.frame(
+                        "response.output_item.done",
+                        json!({"output_index": index, "item": {
+                            "id": item_id, "type": "tool_search_call", "status": "completed",
+                            "call_id": call_id, "execution": "client", "arguments": arguments}}),
+                    );
+                }
                 if !freeform {
                     // A function tool's arguments are a JSON string and travel
                     // as one. Unwrapping anything here is what handed the
@@ -2277,9 +2474,9 @@ impl ResponsesEncoder {
                     ));
                     out.extend(self.frame(
                         "response.output_item.done",
-                        json!({"output_index": index, "item": {
-                            "id": item_id, "type": "function_call", "status": "completed",
-                            "call_id": call_id, "name": name, "arguments": arguments}}),
+                        json!({"output_index": index, "item": function_call_item(
+                            &item_id, "completed", &call_id, &name, &arguments,
+                            namespace.as_deref())}),
                     ));
                     return out;
                 }
@@ -2496,6 +2693,94 @@ mod tests {
             tools[1]["input_schema"]["properties"]["cell_id"]["type"],
             "string"
         );
+    }
+
+    /// Codex 0.162's tools on a non-OpenAI slug, as captured: a nameless
+    /// client-executed `tool_search`, the hosted `web_search`, and the subagent
+    /// tools in a `multi_agent_v1` namespace -- deferred, so they arrive
+    /// mid-conversation in a `tool_search_output`.
+    const CODEX_DEFERRED: &str = r#"{"tools":[
+        {"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}},
+        {"type":"tool_search","execution":"client","description":"Searches over deferred tool metadata",
+         "parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"number"}},"required":["query"]}},
+        {"type":"web_search","external_web_access":false,"search_content_types":["text","image"]}],
+      "input":[
+        {"type":"message","role":"user","content":[{"type":"input_text","text":"count lines with a subagent"}]},
+        {"type":"tool_search_call","call_id":"call_s1","status":"completed","execution":"client",
+         "arguments":{"query":"spawn_agent","limit":5}},
+        {"type":"tool_search_output","call_id":"call_s1","status":"completed","execution":"client",
+         "tools":[{"type":"namespace","name":"multi_agent_v1","description":"Sub-agents.","tools":[
+            {"type":"function","name":"spawn_agent","defer_loading":true,"description":"Spawn",
+             "parameters":{"type":"object","properties":{"message":{"type":"string"}}}},
+            {"type":"function","name":"wait_agent","defer_loading":true,"description":"Wait",
+             "parameters":{"type":"object","properties":{"targets":{"type":"array"}}}}]}]},
+        {"type":"function_call","call_id":"call_f1","name":"spawn_agent","namespace":"multi_agent_v1",
+         "arguments":"{\"message\":\"count\"}"},
+        {"type":"function_call_output","call_id":"call_f1","output":"{\"agent_id\":\"a1\"}"}]}"#;
+
+    #[test]
+    fn codex_deferred_tools_reach_an_anthropic_model() {
+        let t = translate(CODEX_DEFERRED);
+        let out = parse(&t);
+        let names: Vec<&str> = out["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["exec_command", "tool_search", "spawn_agent", "wait_agent"]);
+        assert_eq!(out["tools"][1]["input_schema"]["required"], json!(["query"]));
+
+        assert!(t.client_tools.tool_search);
+        assert_eq!(t.client_tools.namespace("spawn_agent"), Some("multi_agent_v1"));
+        assert_eq!(t.client_tools.namespace("exec_command"), None);
+
+        // The search round trip, as an ordinary tool call and its result.
+        let messages = out["messages"].as_array().unwrap();
+        let search = &messages[1]["content"][0];
+        assert_eq!(search["type"], "tool_use");
+        assert_eq!(search["name"], "tool_search");
+        assert_eq!(search["input"], json!({"query": "spawn_agent", "limit": 5}));
+        let found = &messages[2]["content"][0];
+        assert_eq!(found["tool_use_id"], "call_s1");
+        assert_eq!(found["content"], "Tools now available: spawn_agent, wait_agent");
+    }
+
+    #[test]
+    fn codex_deferred_tools_reach_a_chat_model() {
+        let t = responses_to_chat_completions(CODEX_DEFERRED.as_bytes(), "kimi-k3").unwrap();
+        let out = parse(&t);
+        let names: Vec<&str> = out["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["exec_command", "tool_search", "spawn_agent", "wait_agent"]);
+        assert!(out["tools"][0].get("__freeform").is_none());
+        assert!(t.client_tools.tool_search);
+        assert_eq!(t.client_tools.namespace("wait_agent"), Some("multi_agent_v1"));
+
+        let messages = out["messages"].as_array().unwrap();
+        let call = &messages[1]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], "tool_search");
+        assert_eq!(
+            serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(),
+            json!({"query": "spawn_agent", "limit": 5})
+        );
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[2]["tool_call_id"], "call_s1");
+    }
+
+    #[test]
+    fn a_tool_declared_twice_is_sent_once() {
+        let out = parse(&translate(
+            r#"{"tools":[{"type":"function","name":"spawn_agent","parameters":{"type":"object"}}],
+                "input":[{"type":"tool_search_output","call_id":"s","tools":[
+                  {"type":"namespace","name":"multi_agent_v1","tools":[
+                    {"type":"function","name":"spawn_agent","parameters":{"type":"object"}}]}]}]}"#,
+        ));
+        assert_eq!(out["tools"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -3065,7 +3350,7 @@ mod tests {
             "m",
             "x".into(),
             0,
-            &[],
+            &ClientTools::default(),
         )
         .unwrap();
         enc.push(
@@ -3103,7 +3388,7 @@ mod tests {
     #[test]
     fn the_encoder_is_chosen_by_the_pair_not_the_target() {
         let enc =
-            |from, to| Encoder::for_conversion(Translation::new(from, to), "m", "x".into(), 0, &[]);
+            |from, to| Encoder::for_conversion(Translation::new(from, to), "m", "x".into(), 0, &ClientTools::default());
 
         assert!(matches!(
             enc(Wire::OpenaiResponses, Wire::AnthropicMessages),
@@ -3372,7 +3657,11 @@ mod tests {
     // ---- function vs custom tool calls on the way back ----
 
     fn responses_sse(custom: &[String], events: &[&str]) -> String {
-        let mut enc = ResponsesEncoder::new("claude-sonnet-5", "resp_x".into(), 0, custom);
+        let tools = ClientTools {
+            freeform: custom.to_vec(),
+            ..ClientTools::default()
+        };
+        let mut enc = ResponsesEncoder::new("claude-sonnet-5", "resp_x".into(), 0, &tools);
         let mut out = Vec::new();
         for raw in events {
             out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
@@ -3438,7 +3727,7 @@ mod tests {
             "claude-sonnet-5",
         )
         .unwrap();
-        assert_eq!(out.custom_tools, vec!["freeform".to_string()]);
+        assert_eq!(out.client_tools.freeform, vec!["freeform".to_string()]);
     }
 
     // ---- Responses <-> chat completions, composed from the other two ----
@@ -3474,7 +3763,7 @@ mod tests {
     /// The response half, composed the same way.
     #[test]
     fn a_chat_completions_stream_comes_back_as_responses_events() {
-        let mut enc = ResponsesEncoder::new("glm-5.3", "resp_x".into(), 0, &[]);
+        let mut enc = ResponsesEncoder::new("glm-5.3", "resp_x".into(), 0, &ClientTools::default());
         let mut out = Vec::new();
         for raw in [
             r#"{"choices":[{"delta":{"content":"Hello"}}]}"#,
@@ -3500,7 +3789,7 @@ mod tests {
     /// A tool call has to survive both hops and land as a function_call.
     #[test]
     fn a_tool_call_survives_the_chat_to_responses_path() {
-        let mut enc = ResponsesEncoder::new("glm-5.3", "resp_x".into(), 0, &[]);
+        let mut enc = ResponsesEncoder::new("glm-5.3", "resp_x".into(), 0, &ClientTools::default());
         let mut out = Vec::new();
         for raw in [
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"exec_command","arguments":"{\"cmd\":"}}]}}]}"#,
@@ -3817,9 +4106,14 @@ mod tests {
         assert!(!sse.contains(r#""id":"call_0""#), "{sse}");
         assert!(sse.contains(r#""id":"toolu_msg_test_0""#), "{sse}");
         assert!(sse.contains(r#""id":"toolu_msg_test_1""#), "{sse}");
-        assert!(numbered_per_response("7"));
-        assert!(!numbered_per_response("functions.Read:0"));
-        assert!(!numbered_per_response("call_Xk29q"));
+        assert!(numbered_per_response("7", "Read"));
+        assert!(!numbered_per_response("functions.Read:0", "Read"));
+        assert!(!numbered_per_response("call_Xk29q", "Read"));
+        // Kimi K3's own numbering, captured on Together and Bedrock.
+        assert!(numbered_per_response("Read_0", "Read"));
+        assert!(numbered_per_response("spawn_agent_12", "spawn_agent"));
+        assert!(!numbered_per_response("Read_0", "Edit"));
+        assert!(!numbered_per_response("Read_x1", "Read"));
     }
 
     /// The block the client kept comes back as the signature on the call it
@@ -4109,15 +4403,81 @@ mod tests {
         assert!(sse.contains("1}"), "{sse}");
     }
 
+    // ---- Codex's deferred tools on the way back ----
+
+    fn codex_tools() -> ClientTools {
+        ClientTools {
+            tool_search: true,
+            namespaces: [("spawn_agent".to_string(), "multi_agent_v1".to_string())].into(),
+            ..ClientTools::default()
+        }
+    }
+
+    fn done_items(sse: &str) -> Vec<Value> {
+        sse.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| event["item"].clone())
+            .collect()
+    }
+
+    /// Codex refused the flattened call: `unsupported call: spawn_agent`. It
+    /// dispatches a namespaced tool only with its namespace on the call.
+    #[test]
+    fn a_namespaced_tool_call_comes_back_with_its_namespace() {
+        let mut enc = ResponsesEncoder::new("claude-opus-5-5", "resp_x".into(), 0, &codex_tools());
+        let mut out = Vec::new();
+        for raw in [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"spawn_agent","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"message\":\"count\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+        }
+        let items = done_items(&String::from_utf8(out).unwrap());
+        assert_eq!(items[0]["type"], "function_call");
+        assert_eq!(items[0]["name"], "spawn_agent");
+        assert_eq!(items[0]["namespace"], "multi_agent_v1");
+        assert_eq!(items[0]["arguments"], "{\"message\":\"count\"}");
+    }
+
+    #[test]
+    fn a_search_call_comes_back_as_codex_runs_it() {
+        let mut enc = ResponsesEncoder::new("kimi-k3", "resp_x".into(), 0, &codex_tools());
+        let mut out = Vec::new();
+        for raw in [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tool_search_0","type":"function","function":{"name":"tool_search","arguments":"{\"query\":\"spawn"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":" agent\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ] {
+            out.extend(enc.push_chat(&serde_json::from_str::<Value>(raw).unwrap()));
+        }
+        out.extend(enc.finish());
+        let items = done_items(&String::from_utf8(out).unwrap());
+        assert_eq!(items[0]["type"], "tool_search_call");
+        assert_eq!(items[0]["execution"], "client");
+        assert_eq!(items[0]["arguments"], json!({"query": "spawn agent"}));
+        // Kimi's per-response `tool_search_0` is replaced, so the next
+        // response's `tool_search_0` cannot collide with it.
+        assert_eq!(items[0]["call_id"], "call_resp_x_0");
+    }
+
     // ---- the response direction ----
 
     /// `exec` is declared freeform, which is what Codex's custom tool is called
     /// in these fixtures. A tool not named here is an ordinary function and
     /// comes back as a `function_call`.
     fn encode(events: &[&str]) -> String {
-        let custom = vec!["exec".to_string()];
+        let tools = ClientTools {
+            freeform: vec!["exec".to_string()],
+            ..ClientTools::default()
+        };
         let mut enc =
-            ResponsesEncoder::new("claude-haiku-4-5", "resp_test".into(), 1700000000, &custom);
+            ResponsesEncoder::new("claude-haiku-4-5", "resp_test".into(), 1700000000, &tools);
         let mut out = Vec::new();
         for raw in events {
             let event: Value = serde_json::from_str(raw).unwrap();
@@ -4277,7 +4637,7 @@ mod tests {
     fn a_stream_cannot_finish_twice() {
         // `finish` is called both on message_stop and at end-of-body, because
         // an upstream that dies mid-turn sends no message_stop at all.
-        let mut enc = ResponsesEncoder::new("m", "resp_x".into(), 0, &[]);
+        let mut enc = ResponsesEncoder::new("m", "resp_x".into(), 0, &ClientTools::default());
         let stop: Value = serde_json::from_str(r#"{"type":"message_stop"}"#).unwrap();
         assert!(!enc.push(&stop).is_empty());
         assert!(enc.finish().is_empty(), "the client must not be told twice");
@@ -4501,7 +4861,7 @@ pub fn anthropic_to_responses(
         stream,
         dropped,
         // Neither of these shapes has a freeform-tool concept.
-        custom_tools: Vec::new(),
+        client_tools: ClientTools::default(),
     })
 }
 
@@ -4789,7 +5149,7 @@ pub fn anthropic_to_chat_completions(
         stream,
         dropped,
         // Neither of these shapes has a freeform-tool concept.
-        custom_tools: Vec::new(),
+        client_tools: ClientTools::default(),
     })
 }
 

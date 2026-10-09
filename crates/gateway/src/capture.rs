@@ -76,10 +76,10 @@ pub struct InFlight {
     pub path: String,
     pub unmatched_route: bool,
     pub provider_id: String,
-    /// Tools the client declared freeform, carried from the request conversion
-    /// to the response one. An Anthropic `tool_use` does not say which kind it
-    /// answers and the two are different item types going back.
-    pub custom_tools: Vec<String>,
+    /// How the client declared its tools (freeform, namespaced, a search),
+    /// carried from the request conversion to the response one. An upstream's
+    /// tool call says none of it, and each is a different item going back.
+    pub client_tools: tuneloop_core::translate::ClientTools,
     pub upstream_wire: String,
     /// The price list and key this turn is priced at, from
     /// `Resolved::price_key` at dispatch -- the same lookup publish checked
@@ -337,7 +337,7 @@ impl InFlight {
             path: path.to_string(),
             unmatched_route: false,
             provider_id: String::new(),
-            custom_tools: Vec::new(),
+            client_tools: Default::default(),
             upstream_wire: String::new(),
             price: None,
             subscription: false,

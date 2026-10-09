@@ -691,7 +691,9 @@ async fn bedrock_count_tokens(
 ) -> Response {
     in_flight.transport = resolved.transport.to_string();
     in_flight.provider_id = resolved.provider_id.clone();
-    in_flight.upstream_wire = resolved.price_list.clone();
+    // The format this model is served in, per model: Bedrock serves Claude on
+    // Anthropic's and GPT on Responses, under one provider and one price list.
+    in_flight.upstream_wire = resolved.wire.to_string();
     in_flight.price = Some(price_of(&resolved));
     in_flight.served_model = Some(resolved.gateway_model.clone());
     in_flight.subscription = resolved.billing == Billing::Subscription;
@@ -1796,6 +1798,39 @@ fn reshape(capabilities: &Capabilities, body: Bytes) -> (Bytes, Vec<String>) {
     }
 }
 
+/// [`reshape`], on a body translated into `wire` rather than the client's own.
+///
+/// The remedies run on the client's bytes, which on a translated request are
+/// in the wrong vocabulary to say what the upstream will refuse: Codex's
+/// `reasoning.effort` only becomes the `output_config.effort` Haiku refuses
+/// once translated, and pi's thinking budget only becomes the `xhigh` Gemini
+/// refuses. So the translated body is checked too -- by the same remedies onto
+/// Anthropic's wire, and by the effort ladder onto OpenAI's.
+fn reshape_translated(
+    capabilities: &Capabilities,
+    wire: Wire,
+    body: Vec<u8>,
+) -> (Bytes, Vec<String>) {
+    if wire == Wire::AnthropicMessages {
+        return reshape(capabilities, Bytes::from(body));
+    }
+    if capabilities.reasoning_effort_levels.is_none()
+        || !body.windows(b"effort".len()).any(|window| window == b"effort")
+    {
+        return (Bytes::from(body), Vec::new());
+    }
+    let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return (Bytes::from(body), Vec::new());
+    };
+    match capabilities.clamp_openai_effort(&mut parsed, wire) {
+        Some(applied) => match serde_json::to_vec(&parsed) {
+            Ok(rewritten) => (Bytes::from(rewritten), vec![applied]),
+            Err(_) => (Bytes::from(body), Vec::new()),
+        },
+        None => (Bytes::from(body), Vec::new()),
+    }
+}
+
 /// The registry, answering the two questions routing asks about a candidate.
 ///
 /// A struct rather than the closure this used to be, because [`Models`] now has
@@ -2055,7 +2090,13 @@ async fn incumbent_of<'a>(
     // The size travels beside the lookup rather than inside it: `PinLookup` is
     // the branch table's input and answers *what is this lineage running on*,
     // which a number about the conversation's size is no part of.
-    let (pin, sized, labels) = match pins.read(&key, now_ms).await {
+    let read = if lineage.is_anonymous() {
+        // No session, so no pin: see `Lineage::is_anonymous`.
+        Ok(None)
+    } else {
+        pins.read(&key, now_ms).await
+    };
+    let (pin, sized, labels) = match read {
         Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens, pin.signals),
         Ok(None) => (
             PinLookup::Missing,
@@ -2233,7 +2274,13 @@ impl Incumbency {
 /// and it reaches the decision the way every other demand does.
 async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, Option<u64>) {
     let key = PinKey::new(&in_flight.org_id, &in_flight.lineage);
-    let (lookup, sized) = match pins.read(&key, in_flight.received_at_ms).await {
+    let read = if in_flight.lineage.is_anonymous() {
+        // No session, so no pin: see `Lineage::is_anonymous`.
+        Ok(None)
+    } else {
+        pins.read(&key, in_flight.received_at_ms).await
+    };
+    let (lookup, sized) = match read {
         Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
         Ok(None) => (PinLookup::Missing, None),
         Err(error) => {
@@ -2400,7 +2447,7 @@ fn strip_configured_prefix(resolved: &Resolved, path_and_query: &str) -> String 
 /// nothing here survives a change of model. §3.9: `sign_bedrock` signs a
 /// SHA-256 of the exact body against a path that embeds the model, so a reused
 /// signature 403s; `upstream_headers` attaches the credential in the shape the
-/// *wire* wants; and `response_wire`/`custom_tools` are set from the
+/// *wire* wants; and `response_wire`/`client_tools` are set from the
 /// translation and must be reset — including back to `None` when the fallback
 /// is same-wire and the first attempt was not.
 ///
@@ -2437,7 +2484,9 @@ fn outbound_for(
     let invoke = resolved.invokes_bedrock();
 
     in_flight.provider_id = resolved.provider_id.clone();
-    in_flight.upstream_wire = resolved.price_list.clone();
+    // The format this model is served in, per model: Bedrock serves Claude on
+    // Anthropic's and GPT on Responses, under one provider and one price list.
+    in_flight.upstream_wire = resolved.wire.to_string();
     in_flight.price = Some(price_of(resolved));
     in_flight.served_model = Some(resolved.gateway_model.clone());
     in_flight.subscription = resolved.billing == Billing::Subscription;
@@ -2459,7 +2508,7 @@ fn outbound_for(
     // translated first attempt must go back to `None`, or the response path
     // encodes a conversion that is not happening.
     in_flight.response_wire = None;
-    in_flight.custom_tools = Vec::new();
+    in_flight.client_tools = Default::default();
     in_flight.credential_mode = "provider";
 
     // Whatever this request becomes, it must name the *upstream's* model rather
@@ -2509,8 +2558,10 @@ fn outbound_for(
                     ));
                 }
                 in_flight.response_wire = Some(conversion.to);
-                in_flight.custom_tools = translated.custom_tools;
-                let converted = Bytes::from(translated.body);
+                in_flight.client_tools = translated.client_tools;
+                let (converted, remedied) =
+                    reshape_translated(&resolved.capabilities, conversion.to, translated.body);
+                in_flight.remedies_applied.extend(remedied);
                 // Translation and Bedrock are not alternatives. A Bedrock
                 // provider reached by translation needs both: the body rebuilt
                 // in the format it speaks, and then Bedrock's envelope around
@@ -2627,6 +2678,9 @@ fn outbound_for(
     let mut headers =
         upstream_headers(inbound.headers, plan, resolved.wire, &resolved.capabilities);
     drop_refused_betas(&mut headers, resolved);
+    if resolved.translate.is_some() && resolved.wire == Wire::AnthropicMessages {
+        crate::headers::ensure_anthropic_version(&mut headers);
+    }
     if bedrock {
         if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, uri.path(), &body) {
             return Err(Refusal::new(response, "bedrock_signing"));
@@ -2921,7 +2975,7 @@ async fn relay(
                     &in_flight.gateway_model(),
                     in_flight.id.clone(),
                     in_flight.received_at_ms / 1000,
-                    &in_flight.custom_tools,
+                    &in_flight.client_tools,
                 )
             });
             // Routing and encoding decide what is convertible in two separate
@@ -3976,6 +4030,108 @@ mod tests {
         assert_eq!(body["anthropic_version"], "bedrock-2023-05-31");
         assert!(in_flight.event_stream);
         assert_eq!(in_flight.response_wire, Some(Wire::AnthropicMessages));
+    }
+
+    /// Codex onto a Claude model on Azure's `/anthropic`: the Responses client
+    /// sends no `anthropic-version`, and Azure refuses the request without one.
+    /// A client already speaking Anthropic is relayed with its headers as sent.
+    #[test]
+    fn a_request_translated_onto_anthropic_over_http_carries_a_version() {
+        let azure = |translate| Resolved {
+            provider_id: "azure".to_string(),
+            wire: Wire::AnthropicMessages,
+            base_url: "https://example.services.ai.azure.com/anthropic".to_string(),
+            upstream_model: "claude-opus-5-5".to_string(),
+            translate,
+            ..provider(false, Credential::ApiKey("az-key".to_string()))
+        };
+        let translated = azure(Some(translate::Translation::new(
+            Wire::OpenaiResponses,
+            Wire::AnthropicMessages,
+        )));
+        let (out, _) = outbound(
+            &translated,
+            "/v1/responses",
+            r#"{"model":"claude-opus-5-5","input":"Say hi","stream":true}"#,
+        );
+        assert_eq!(out.headers["anthropic-version"], "2023-06-01");
+
+        let (out, _) = outbound(
+            &azure(None),
+            "/v1/messages",
+            r#"{"model":"claude-opus-5-5","stream":true,"max_tokens":16,"messages":[]}"#,
+        );
+        assert!(!out.headers.contains_key("anthropic-version"));
+    }
+
+    /// pi's default budget, translated onto Gemini's chat completions, states
+    /// `reasoning_effort: xhigh` only once translated -- and Gemini's ladder
+    /// stops at `high`.
+    #[test]
+    fn an_effort_translated_onto_chat_is_clamped_to_the_models_ladder() {
+        use tuneloop_core::translate::Effort;
+        let resolved = Resolved {
+            provider_id: "gemini".to_string(),
+            wire: Wire::OpenaiChatCompletions,
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+            upstream_model: "gemini-3.8-flash".to_string(),
+            translate: Some(translate::Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiChatCompletions,
+            )),
+            capabilities: Capabilities {
+                reasoning_effort_levels: Some(vec![
+                    Effort::None,
+                    Effort::Low,
+                    Effort::Medium,
+                    Effort::High,
+                ]),
+                ..Capabilities::default()
+            },
+            ..provider(false, Credential::ApiKey("g-key".to_string()))
+        };
+        let (out, in_flight) = outbound(
+            &resolved,
+            "/v1/messages",
+            r#"{"model":"gemini-3.8-flash","stream":true,"max_tokens":16000,
+                "thinking":{"type":"enabled","budget_tokens":8192,"display":"summarized"},
+                "messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(json(&out.body)["reasoning_effort"], "high");
+        assert_eq!(in_flight.remedies_applied, vec!["clamp_effort:high"]);
+    }
+
+    /// Codex's `reasoning.effort` becomes `output_config.effort` on the way to
+    /// Anthropic, which Haiku refuses: "This model does not support the effort
+    /// parameter". The remedies run on the translated body and restate it.
+    #[test]
+    fn an_effort_translated_onto_anthropic_is_remedied_for_the_model() {
+        let resolved = Resolved {
+            provider_id: "azure".to_string(),
+            wire: Wire::AnthropicMessages,
+            base_url: "https://example.services.ai.azure.com/anthropic".to_string(),
+            upstream_model: "claude-haiku-4-5".to_string(),
+            translate: Some(translate::Translation::new(
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages,
+            )),
+            capabilities: Capabilities {
+                supports_effort: Some(false),
+                supports_adaptive_thinking: Some(false),
+                ..Capabilities::default()
+            },
+            ..provider(false, Credential::ApiKey("az-key".to_string()))
+        };
+        let (out, in_flight) = outbound(
+            &resolved,
+            "/v1/responses",
+            r#"{"model":"claude-haiku-4-5","input":"Say hi","stream":true,
+                "max_output_tokens":16000,"reasoning":{"effort":"high","summary":"auto"}}"#,
+        );
+        let body = json(&out.body);
+        assert!(body.get("output_config").is_none(), "{body}");
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(in_flight.remedies_applied, vec!["legacy_thinking:4096"]);
     }
 
     // --- §5's branch table, on the request path -----------------------------
@@ -5984,7 +6140,7 @@ providers:
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["harness_prompt"].as_array().expect("a list").len(), 7);
+        assert_eq!(body["harness_prompt"].as_array().expect("a list").len(), 8);
         assert_eq!(body["method"], serde_json::json!(["llm", "header"]));
         // An organization's signals are its own rows now, not a closed set
         // this binary serves (signals.md §11).
