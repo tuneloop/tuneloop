@@ -106,6 +106,12 @@ export interface ProviderTypeEntry {
   /** Whether it forwards the caller's own credential, so an instance with no
    * credential of its own is the ordinary setup. */
   allow_client_credential: boolean
+  /** Set on a type reached at the customer's own resource: the form asks for
+   * its address, and this is what a valid one looks like. */
+  endpoint_example: string | null
+  /** Whether each enabled model may carry this account's own name for it --
+   * an Azure deployment name. */
+  custom_upstream_ids: boolean
   /** Catalog model ids, in catalog order. */
   models: string[]
 }

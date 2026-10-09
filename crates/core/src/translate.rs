@@ -304,7 +304,7 @@ pub fn responses_to_chat_completions(
         if !calls.is_empty() {
             messages.push(json!({
                 "role": "assistant",
-                "content": Value::Null,
+                "content": "",
                 "tool_calls": Value::Array(std::mem::take(calls)),
             }));
         }
@@ -413,6 +413,11 @@ pub fn responses_to_chat_completions(
         }
     }
     flush_calls(&mut messages, &mut pending_calls);
+    // Codex keeps no Gemini signature (its reasoning items are OpenAI's), so a
+    // Gemini turn reached from Codex always takes the documented stand-in.
+    if is_gemini(upstream_model) {
+        sign_gemini_turn(&mut messages);
+    }
 
     let mut out = Map::new();
     out.insert("model".into(), json!(upstream_model));
@@ -1149,6 +1154,103 @@ impl Encoder {
 // The response direction: chat-completions SSE back into Anthropic SSE.
 // ---------------------------------------------------------------------------
 
+/// The marker on a thinking block that carries a Gemini thought signature
+/// rather than reasoning. See [`ChatEncoder`]'s tool calls and
+/// [`crate::peek::GATEWAY_SIGNATURE_PREFIX`], which it extends.
+const GEMINI_SIGNATURE_PREFIX: &str = "tuneloop:gemini:";
+
+/// What Gemini accepts in place of a thought signature it issued, for a tool
+/// call whose real one was never seen -- history from another model, or from a
+/// client that did not keep it. Documented by Google as the escape hatch, at
+/// some cost to the model's reasoning, and the only alternative to a 400.
+const GEMINI_UNSIGNED: &str = "skip_thought_signature_validator";
+
+/// Whether the upstream model is a Gemini, by name: AI Studio's `gemini-*`
+/// and Vertex's `google/gemini-*` alike. The one place a conversion asks who
+/// it is talking to, because the thought-signature contract is Gemini's alone
+/// and an `extra_content` sent to another host is an unknown field it may
+/// refuse.
+fn is_gemini(upstream_model: &str) -> bool {
+    upstream_model
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with("gemini-"))
+}
+
+/// Give every tool-call step of the current turn the thought signature Gemini
+/// requires.
+///
+/// Gemini 3 refuses a request whose current turn -- the steps after the last
+/// user message -- has a tool call without one: "Function call is missing a
+/// thought_signature". The real signature is restored where the conversation
+/// kept it (see [`ChatEncoder`]); a step that never had one, because another
+/// model produced it or a client dropped the block, gets
+/// [`GEMINI_UNSIGNED`] on its first call. Earlier turns are not checked.
+fn sign_gemini_turn(messages: &mut [Value]) {
+    let turn_start = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .map_or(0, |i| i + 1);
+    for message in &mut messages[turn_start..] {
+        let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let signed = calls.iter().any(|c| {
+            c.pointer("/extra_content/google/thought_signature")
+                .is_some()
+        });
+        if let (false, Some(first)) = (signed, calls.first_mut()) {
+            first["extra_content"] = json!({"google": {"thought_signature": GEMINI_UNSIGNED}});
+        }
+    }
+}
+
+/// Whether a chat-completions tool-call id only numbers the calls within one
+/// response: `call_0`, `call_1`, or a bare index.
+///
+/// Grok on Bedrock Mantle starts again at `call_0` on every response, so a
+/// conversation relayed with those ids holds several `tool_use` blocks with
+/// the same id, and Claude Code pairs results to the wrong call and abandons
+/// them as interrupted. Such an id is still what matches a call's deltas
+/// to each other, but the client is shown one minted from this response's own
+/// id; anything else -- Kimi's `functions.Read:0`, which its
+/// model is trained to read back -- is kept as sent.
+fn numbered_per_response(id: &str) -> bool {
+    let index = id.strip_prefix("call_").unwrap_or(id);
+    !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Which of an encoder's tool slots a chat tool-call delta belongs to.
+///
+/// By `index` when the host sends one, which is the spec and nearly everyone.
+/// Gemini sends none: each call arrives whole in a chunk of its own, so a delta
+/// with an id this stream has not seen is a new call rather than more of the
+/// last one -- reading the missing index as 0 merged parallel calls into one
+/// block whose arguments were two JSON objects end to end. A delta with neither
+/// continues whatever came last.
+fn chat_tool_slot(
+    call: &Value,
+    tools: &std::collections::BTreeMap<u64, ToolIdentity>,
+    last: &mut Option<u64>,
+) -> u64 {
+    let slot = if let Some(index) = call.get("index").and_then(Value::as_u64) {
+        index
+    } else if let Some(id) = call
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        match tools.iter().find(|(_, tool)| tool.id == id) {
+            Some((slot, _)) => *slot,
+            None => tools.keys().next_back().map_or(0, |max| max + 1),
+        }
+    } else {
+        last.unwrap_or(0)
+    };
+    *last = Some(slot);
+    slot
+}
+
 /// Rebuilds an Anthropic event stream from a chat-completions one.
 ///
 /// Four things make this harder than the Responses conversion, and all four
@@ -1195,6 +1297,8 @@ pub struct ChatEncoder {
     pending_ws: String,
     /// Tool-call index to the identity we gave the client for it.
     tools: std::collections::BTreeMap<u64, ToolIdentity>,
+    /// The slot the last tool-call delta landed in. See [`chat_tool_slot`].
+    last_tool_slot: Option<u64>,
 }
 
 /// Why a translated stream did not end the way an answer ends.
@@ -1353,6 +1457,7 @@ impl ChatEncoder {
             saw_tool_call: false,
             pending_ws: String::new(),
             tools: std::collections::BTreeMap::new(),
+            last_tool_slot: None,
         }
     }
 
@@ -1467,10 +1572,14 @@ impl ChatEncoder {
         // at all, or only nameless ones. Repeating that claim would tell the
         // client to wait for a tool result that is never coming, so the reason
         // is demoted to what actually happened.
-        let stop = if reason == "tool_use" && !self.saw_tool_call {
-            "end_turn".to_string()
-        } else {
-            reason
+        //
+        // The other way round too: Gemini finishes a streamed turn that called
+        // tools with `stop`, not `tool_calls`. A client told `end_turn` after a
+        // `tool_use` block never runs the tool, so the calls decide.
+        let stop = match reason.as_str() {
+            "tool_use" if !self.saw_tool_call => "end_turn".to_string(),
+            "end_turn" if self.saw_tool_call => "tool_use".to_string(),
+            _ => reason,
         };
         out.extend(sse(
             "message_delta",
@@ -1563,7 +1672,40 @@ impl ChatEncoder {
     }
 
     fn tool_call(&mut self, call: &Value) -> Vec<u8> {
-        let slot = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let slot = chat_tool_slot(call, &self.tools, &mut self.last_tool_slot);
+        // Gemini signs the first call of a step, and wants the signature back
+        // on it next turn. Anthropic's shape has one place a client keeps an
+        // opaque string and returns it -- a thinking block's signature -- so it
+        // travels there, marked as ours so no Anthropic upstream is shown it.
+        let mut out = Vec::new();
+        if let Some(signature) = call
+            .pointer("/extra_content/google/thought_signature")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            out.extend(self.close_open());
+            out.extend(sse(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": self.index,
+                       "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            ));
+            out.extend(sse(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": self.index,
+                       "delta": {"type": "signature_delta",
+                                 "signature": format!("{GEMINI_SIGNATURE_PREFIX}{signature}")}}),
+            ));
+            out.extend(sse(
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": self.index}),
+            ));
+            self.index += 1;
+        }
+        out.extend(self.tool_call_block(call, slot));
+        out
+    }
+
+    fn tool_call_block(&mut self, call: &Value, slot: u64) -> Vec<u8> {
         let entry = self.tools.entry(slot).or_insert_with(|| ToolIdentity {
             id: String::new(),
             name: String::new(),
@@ -1603,7 +1745,7 @@ impl ChatEncoder {
         }
 
         let name = entry.name.clone();
-        let id = if entry.id.is_empty() {
+        let id = if entry.id.is_empty() || numbered_per_response(&entry.id) {
             format!("toolu_{}_{slot}", self.message_id)
         } else {
             entry.id.clone()
@@ -1642,7 +1784,7 @@ impl ChatEncoder {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let prompt = n("prompt_tokens");
-        let completion = n("completion_tokens");
+        let completion = crate::openai::chat_output_tokens(usage);
         if prompt > 0 || completion > 0 {
             self.usage = Usage {
                 input: prompt.saturating_sub(cached),
@@ -1694,6 +1836,8 @@ pub struct ResponsesEncoder {
     /// id, because providers omit the id on later deltas.
     pending_text: String,
     chat_tools: std::collections::BTreeMap<u64, ToolIdentity>,
+    /// The slot the last chat tool-call delta landed in.
+    last_chat_tool_slot: Option<u64>,
 }
 
 enum OpenItem {
@@ -1720,6 +1864,7 @@ impl ResponsesEncoder {
             custom_tools: custom_tools.to_vec(),
             pending_text: String::new(),
             chat_tools: std::collections::BTreeMap::new(),
+            last_chat_tool_slot: None,
             response_id,
             model: model.to_string(),
             created_at,
@@ -1973,7 +2118,7 @@ impl ResponsesEncoder {
     }
 
     fn chat_tool_call(&mut self, call: &Value) -> Vec<u8> {
-        let slot = call.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let slot = chat_tool_slot(call, &self.chat_tools, &mut self.last_chat_tool_slot);
         let entry = self.chat_tools.entry(slot).or_insert_with(|| ToolIdentity {
             id: String::new(),
             name: String::new(),
@@ -2009,7 +2154,7 @@ impl ResponsesEncoder {
             return Vec::new();
         }
         let name = entry.name.clone();
-        let id = if entry.id.is_empty() {
+        let id = if entry.id.is_empty() || numbered_per_response(&entry.id) {
             format!("call_{}_{slot}", self.response_id)
         } else {
             entry.id.clone()
@@ -2040,7 +2185,7 @@ impl ResponsesEncoder {
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let prompt = n("prompt_tokens");
-        let completion = n("completion_tokens");
+        let completion = crate::openai::chat_output_tokens(usage);
         if prompt > 0 || completion > 0 {
             self.usage = json!({
                 "input_tokens": prompt,
@@ -3614,7 +3759,7 @@ mod tests {
     #[test]
     fn tool_calls_are_keyed_by_index_and_arguments_accumulate() {
         let sse = chat_stream(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Bash","arguments":"{\"com"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_Xk29q","function":{"name":"Bash","arguments":"{\"com"}}]}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"mand\":\"ls\"}"}}]}}]}"#,
             r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
         ]);
@@ -3623,11 +3768,114 @@ mod tests {
             1,
             "one block, not one per delta: {sse}"
         );
-        assert!(sse.contains(r#""id":"call_1""#), "{sse}");
+        assert!(sse.contains(r#""id":"call_Xk29q""#), "{sse}");
         assert!(sse.contains(r#""name":"Bash""#), "{sse}");
         assert!(sse.contains(r#"{\"com"#), "{sse}");
         assert!(sse.contains(r#"mand\":\"ls\"}"#), "{sse}");
         assert!(sse.contains(r#""stop_reason":"tool_use""#), "{sse}");
+    }
+
+    /// Gemini, captured 2026-10-08: parallel calls arrive whole, one per chunk,
+    /// with no `index`, and the turn finishes `stop`. Reading the missing index
+    /// as 0 merged them into one block with `{"city":"Paris"}{"city":"Tokyo"}`
+    /// as its input, and `stop` read as `end_turn` left Claude Code never
+    /// running either.
+    #[test]
+    fn gemini_parallel_calls_stay_apart_and_end_the_turn_as_tool_use() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"id":"fc_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"},"extra_content":{"google":{"thought_signature":"CiQBsig"}}}]}}]}"#,
+            r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"id":"fc_2","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Tokyo\"}"}}]}}]}"#,
+            r#"{"choices":[{"finish_reason":"stop","delta":{"role":"assistant"}}],"usage":{"prompt_tokens":40,"completion_tokens":20,"total_tokens":95}}"#,
+        ]);
+        assert_eq!(sse.matches(r#""type":"tool_use""#).count(), 2, "{sse}");
+        assert!(
+            sse.contains(r#""id":"fc_1""#) && sse.contains(r#""id":"fc_2""#),
+            "{sse}"
+        );
+        assert!(!sse.contains(r#"Paris\"}{\"city"#), "merged: {sse}");
+        assert!(sse.contains(r#""stop_reason":"tool_use""#), "{sse}");
+        // Thought tokens are in the total and nowhere else.
+        assert!(sse.contains(r#""output_tokens":55"#), "{sse}");
+        // The signature rides in a thinking block ahead of the call it signs.
+        let signature_at = sse
+            .find(r#""signature":"tuneloop:gemini:CiQBsig""#)
+            .expect(&sse);
+        assert!(signature_at < sse.find(r#""id":"fc_1""#).unwrap(), "{sse}");
+    }
+
+    /// Grok on Bedrock Mantle, captured 2026-10-08: every response numbers its
+    /// calls from `call_0`. Relayed as sent, the second turn's call had the
+    /// first turn's id and Claude Code abandoned both as interrupted. A
+    /// per-response number is shown to the client as an id of this response's
+    /// own; one that is already unique is not touched.
+    #[test]
+    fn a_call_numbered_per_response_gets_an_id_of_its_own() {
+        let sse = chat_stream(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","function":{"name":"Read","arguments":"{}"}},{"index":1,"id":"call_1","function":{"name":"Bash","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
+        ]);
+        assert!(!sse.contains(r#""id":"call_0""#), "{sse}");
+        assert!(sse.contains(r#""id":"toolu_msg_test_0""#), "{sse}");
+        assert!(sse.contains(r#""id":"toolu_msg_test_1""#), "{sse}");
+        assert!(numbered_per_response("7"));
+        assert!(!numbered_per_response("functions.Read:0"));
+        assert!(!numbered_per_response("call_Xk29q"));
+    }
+
+    /// The block the client kept comes back as the signature on the call it
+    /// preceded; a step with none takes the documented stand-in, and only in
+    /// the current turn.
+    #[test]
+    fn a_gemini_signature_returns_on_its_call_and_a_missing_one_is_stood_in_for() {
+        let body = json!({
+            "model": "g", "stream": true, "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "old"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "old_1", "name": "f", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "old_1", "content": "x"}, {"type": "text", "text": "now"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "", "signature": "tuneloop:gemini:REAL"},
+                    {"type": "tool_use", "id": "a", "name": "f", "input": {}},
+                    {"type": "tool_use", "id": "b", "name": "f", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "1"}, {"type": "tool_result", "tool_use_id": "b", "content": "2"}]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "c", "name": "f", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": "3"}]},
+            ]
+        });
+        let gemini =
+            anthropic_to_chat_completions(body.to_string().as_bytes(), "gemini-3.8-flash").unwrap();
+        let out: Value = serde_json::from_slice(&gemini.body).unwrap();
+        let calls = |id: &str| -> Value {
+            out["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|m| m["tool_calls"].as_array().cloned().unwrap_or_default())
+                .find(|c| c["id"] == id)
+                .unwrap()
+        };
+        let signature = |id: &str| {
+            calls(id)
+                .pointer("/extra_content/google/thought_signature")
+                .cloned()
+        };
+        assert_eq!(signature("a"), Some(json!("REAL")));
+        assert_eq!(
+            signature("b"),
+            None,
+            "only the first call of a step is signed"
+        );
+        assert_eq!(signature("c"), Some(json!(GEMINI_UNSIGNED)));
+        assert_eq!(signature("old_1"), None, "an earlier turn is not checked");
+        assert!(out["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("reasoning_content").is_none()));
+
+        // Another host is never sent Gemini's field.
+        let glm = anthropic_to_chat_completions(body.to_string().as_bytes(), "glm-5.3").unwrap();
+        assert!(!String::from_utf8_lossy(&glm.body).contains("extra_content"));
     }
 
     /// With `stream_options.include_usage` the counts arrive in a final chunk
@@ -4319,6 +4567,9 @@ pub fn anthropic_to_chat_completions(
         let mut tool_calls: Vec<Value> = Vec::new();
         let mut tool_messages: Vec<Value> = Vec::new();
         let mut image_parts: Vec<Value> = Vec::new();
+        // A Gemini thought signature, carried in a thinking block, waiting for
+        // the tool call it belongs on.
+        let mut gemini_signature: Option<String> = None;
 
         match message.get("content") {
             Some(Value::String(text)) => text_parts.push(text.clone()),
@@ -4344,7 +4595,14 @@ pub fn anthropic_to_chat_completions(
                         // refuse a turn whose history omits the reasoning it
                         // produced. See docs/chat-completions-adapter.md.
                         Some("thinking") => {
-                            if let Some(text) = block.get("thinking").and_then(Value::as_str) {
+                            if let Some(signature) = block
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .and_then(|s| s.strip_prefix(GEMINI_SIGNATURE_PREFIX))
+                            {
+                                gemini_signature = Some(signature.to_string());
+                            } else if let Some(text) = block.get("thinking").and_then(Value::as_str)
+                            {
                                 if !text.is_empty() {
                                     reasoning.push(text.to_string());
                                 }
@@ -4353,18 +4611,29 @@ pub fn anthropic_to_chat_completions(
                         // Ciphertext issued by another provider, and meaningless
                         // to this one.
                         Some("redacted_thinking") => note("redacted_thinking", &mut dropped),
-                        Some("tool_use") => tool_calls.push(json!({
-                            "id": block.get("id").and_then(Value::as_str).unwrap_or(""),
-                            "type": "function",
-                            "function": {
-                                "name": block.get("name").and_then(Value::as_str).unwrap_or(""),
-                                // A JSON *string*, not an object.
-                                "arguments": block
-                                    .get("input")
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "{}".into()),
+                        Some("tool_use") => {
+                            let mut call = json!({
+                                "id": block.get("id").and_then(Value::as_str).unwrap_or(""),
+                                "type": "function",
+                                "function": {
+                                    "name": block.get("name").and_then(Value::as_str).unwrap_or(""),
+                                    // A JSON *string*, not an object.
+                                    "arguments": block
+                                        .get("input")
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_else(|| "{}".into()),
+                                }
+                            });
+                            // Only to the model that issued it: history moved to
+                            // another host leaves the signature behind.
+                            if let Some(signature) = gemini_signature.take() {
+                                if is_gemini(upstream_model) {
+                                    call["extra_content"] =
+                                        json!({"google": {"thought_signature": signature}});
+                                }
                             }
-                        })),
+                            tool_calls.push(call);
+                        }
                         Some("tool_result") => {
                             tool_messages.push(json!({
                                 "role": "tool",
@@ -4407,10 +4676,14 @@ pub fn anthropic_to_chat_completions(
                 // the array form exists only to carry an image.
                 out.insert(
                     "content".into(),
+                    // `""` rather than `null` when there is no text: the
+                    // spec allows both, and Together's gpt-oss answers a
+                    // `null` beside `tool_calls` with "prompt cannot be
+                    // empty" -- every second turn of a tool call, refused.
                     if has_text {
                         json!(text_parts.join("\n"))
                     } else {
-                        Value::Null
+                        json!("")
                     },
                 );
             } else {
@@ -4429,6 +4702,10 @@ pub fn anthropic_to_chat_completions(
             }
             messages.push(Value::Object(out));
         }
+    }
+
+    if is_gemini(upstream_model) {
+        sign_gemini_turn(&mut messages);
     }
 
     let mut out = Map::new();

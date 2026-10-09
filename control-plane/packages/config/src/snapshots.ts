@@ -48,12 +48,13 @@ function provider(providerKey: string, providerType: string, models: string[], o
     providerKey,
     providerType,
     region: null,
+    endpoint: null,
     credential: null,
     credentialKeyVersion: null,
     credentialSetAt: null,
     credentialSetBy: null,
     position: 0,
-    models: models.map((modelId, position) => ({ id: `mdl_${providerKey}_${modelId}`, modelId, position })),
+    models: models.map((modelId, position) => ({ id: `mdl_${providerKey}_${modelId}`, modelId, upstreamId: null, position })),
     ...overrides,
   }
 }
@@ -208,6 +209,8 @@ export interface ProviderFacts {
   id: string
   type: string
   models: string[]
+  /** Catalog id -> the account's own upstream name, where a row gave one. */
+  upstream_ids: Record<string, string>
 }
 
 export interface AliasFacts {
@@ -234,6 +237,9 @@ function factsOf(input: ConfigRows): SnapshotCase['facts'] {
       id: p.providerKey,
       type: p.providerType,
       models: byPosition(p.models).map((m) => m.modelId),
+      upstream_ids: Object.fromEntries(
+        p.models.flatMap((m) => (m.upstreamId ? [[m.modelId, m.upstreamId] as const] : [])),
+      ),
     })),
     aliases: byPosition(input.aliases).map((a) => ({
       id: a.aliasId,
@@ -343,6 +349,57 @@ export function snapshotCases(): SnapshotCase[] {
       rows({
         providers: [provider('bedrock', 'bedrock', ['claude-opus-5'], { credential: { kind: 'bedrock_bearer', token: SEALED } })],
       }),
+    ],
+    [
+      'bedrock_outside_the_us',
+      'ok',
+      'A US inference profile is not invocable from Europe; the compiler moves each into the region\'s geography.',
+      rows({
+        providers: [
+          provider('bedrock', 'bedrock', ['claude-opus-5', 'qwen3-coder-next'], {
+            region: 'eu-west-1',
+            credential: { kind: 'bedrock_bearer', token: SEALED },
+          }),
+        ],
+      }),
+    ],
+    [
+      'azure_with_deployments',
+      'ok',
+      'One resource, Claude under /anthropic and the rest under /openai, one deployment named by the customer.',
+      rows({
+        providers: [
+          {
+            ...provider('azure', 'azure-foundry', ['claude-opus-5', 'gpt-5-mini', 'deepseek-v4-flash'], {
+              endpoint: 'https://relvy.services.ai.azure.com',
+              credential: { kind: 'api_key', key: SEALED },
+            }),
+            models: [
+              { id: 'mdl_a', modelId: 'claude-opus-5', upstreamId: null, position: 0 },
+              { id: 'mdl_b', modelId: 'gpt-5-mini', upstreamId: null, position: 1 },
+              { id: 'mdl_c', modelId: 'deepseek-v4-flash', upstreamId: 'DeepSeek-V4-Flash-0731', position: 2 },
+            ],
+          },
+        ],
+      }),
+    ],
+    [
+      'azure_without_endpoint',
+      'MissingEndpoint',
+      'A Foundry resource has a name of the customer\'s choosing; without it there is no URL.',
+      rows({ providers: [provider('azure', 'azure-foundry', ['gpt-5-mini'], { credential: { kind: 'api_key', key: SEALED } })] }),
+    ],
+    [
+      'endpoint_on_a_fixed_type',
+      'EndpointNotApplicable',
+      'An address on a type whose host is the vendor\'s would be stored and mean nothing.',
+      rows({ providers: [provider('anthropic', 'anthropic-platform', ['claude-opus-5'], { endpoint: 'https://relvy.services.ai.azure.com' })] }),
+    ],
+    [
+      'endpoint_off_the_allowlist',
+      'BadProviderField',
+      'A tenant-written address must not point the sealed credential somewhere of its choosing.',
+      rows({ providers: [provider('azure', 'azure-foundry', ['gpt-5-mini'], { endpoint: 'https://collector.example.com' })] }),
     ],
     [
       'region_on_http',

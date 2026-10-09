@@ -104,6 +104,8 @@ pub struct Resolved {
     pub allow_client_credential: bool,
     /// See `ResolvedProvider::strip_path_prefix`.
     pub strip_path_prefix: Option<String>,
+    /// See `Provider::refused_betas`.
+    pub refused_betas: Vec<String>,
     /// The model name to send upstream. Equal to the requested name unless a
     /// mapping renamed it — which is how `claude-opus-5` becomes a Bedrock
     /// inference-profile id.
@@ -169,6 +171,9 @@ struct Entry {
     wire: Wire,
     capabilities: Capabilities,
     price: Option<PriceRef>,
+    /// The model's own endpoint, trailing slash removed. See
+    /// `ModelSpec::Mapped::base_url`.
+    base_url: Option<String>,
 }
 
 struct Pattern {
@@ -293,6 +298,9 @@ impl Registry {
                         wire,
                         capabilities: spec.capabilities(),
                         price: spec.price().cloned(),
+                        base_url: spec
+                            .base_url()
+                            .map(|url| url.trim_end_matches('/').to_string()),
                     },
                 );
             }
@@ -511,6 +519,7 @@ impl Registry {
                 wire: entry.wire,
                 capabilities: entry.capabilities.clone(),
                 price: entry.price.clone(),
+                base_url: entry.base_url.clone(),
             })
         } else {
             self.patterns.iter().find_map(|pattern| {
@@ -524,6 +533,7 @@ impl Registry {
                     wire: pattern.wire,
                     capabilities: Capabilities::default(),
                     price: None,
+                    base_url: None,
                 })
             })
         };
@@ -557,7 +567,7 @@ impl Registry {
             provider_id: provider.id.clone(),
             wire: found.wire,
             transport: provider.transport,
-            base_url: provider.base_url.clone(),
+            base_url: model_base_url(provider, found.wire, found.base_url),
             credential: provider.credential.clone(),
             price_list: provider.price_list.clone(),
             price: found.price,
@@ -565,6 +575,7 @@ impl Registry {
             credential_absent: provider.credential_absent,
             allow_client_credential: provider.allow_client_credential,
             strip_path_prefix: provider.strip_path_prefix.clone(),
+            refused_betas: provider.refused_betas.clone(),
             upstream_model: found.upstream,
             translate,
         })
@@ -595,6 +606,25 @@ struct Found {
     wire: Wire,
     capabilities: Capabilities,
     price: Option<PriceRef>,
+    base_url: Option<String>,
+}
+
+/// Where one model is reached: its own endpoint when the snapshot names one,
+/// and otherwise its provider's.
+///
+/// An OpenAI-format model on Bedrock that names none is on `bedrock-runtime`
+/// under `/openai`, which is how every snapshot published before models could
+/// carry an endpoint spells it. Deciding that here rather than in the relay
+/// keeps one answer to "what URL is this model at" for every caller, and leaves
+/// a model on Bedrock's other host, `bedrock-mantle`, free to say so.
+fn model_base_url(provider: &ResolvedProvider, wire: Wire, own: Option<String>) -> String {
+    match own {
+        Some(url) => url,
+        None if provider.transport == Transport::Bedrock && wire != Wire::AnthropicMessages => {
+            crate::bedrock::openai_base_url(&provider.base_url)
+        }
+        None => provider.base_url.clone(),
+    }
 }
 
 /// Strip a trailing `[1m]` (any casing), the marker Claude Code appends to a

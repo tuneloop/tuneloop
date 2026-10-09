@@ -84,7 +84,17 @@ function providerEntry(vocabulary: Vocabulary) {
       id: identifier.optional(),
       type: z.enum(vocabulary.provider_type.map((t) => t.id) as [string, ...string[]]),
       region: z.string().trim().max(64).optional(),
-      models: z.array(modelName).optional(),
+      endpoint: z.string().trim().max(256).optional(),
+      // A catalog id, or `{id, upstream_id}` on a type whose models the
+      // customer names -- the same two spellings `compile.rs` takes.
+      models: z
+        .array(
+          z.union([
+            modelName,
+            z.object({ id: modelName, upstream_id: modelName.optional() }).strict(),
+          ]),
+        )
+        .optional(),
     })
     .strict()
 }
@@ -224,7 +234,10 @@ export interface ImportedProvider {
    * own is not something to warn about. */
   forwardsClientCredential: boolean
   region: string | null
+  endpoint: string | null
   models: string[]
+  /** Catalog id -> this account's name for it, where the document gave one. */
+  upstreamIds: Record<string, string>
 }
 
 export interface ImportedAlias {
@@ -406,7 +419,13 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
       transport: type.transport,
       forwardsClientCredential: type.allow_client_credential,
       region: p.region ?? null,
-      models: p.models ?? [],
+      endpoint: p.endpoint ?? null,
+      models: (p.models ?? []).map((m) => (typeof m === 'string' ? m : m.id)),
+      upstreamIds: Object.fromEntries(
+        (p.models ?? []).flatMap((m) =>
+          typeof m === 'string' || !m.upstream_id ? [] : [[m.id, m.upstream_id] as const],
+        ),
+      ),
     }
   })
 

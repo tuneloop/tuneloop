@@ -70,6 +70,8 @@ const VOCABULARY: Vocabulary = {
       transport: 'http',
       billing: 'subscription',
       allow_client_credential: true,
+      endpoint_example: null,
+      custom_upstream_ids: false,
       models: ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'],
     },
     {
@@ -77,6 +79,8 @@ const VOCABULARY: Vocabulary = {
       transport: 'http',
       billing: 'metered',
       allow_client_credential: false,
+      endpoint_example: null,
+      custom_upstream_ids: false,
       models: ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'],
     },
     {
@@ -84,6 +88,8 @@ const VOCABULARY: Vocabulary = {
       transport: 'bedrock',
       billing: 'metered',
       allow_client_credential: false,
+      endpoint_example: null,
+      custom_upstream_ids: false,
       models: ['claude-opus-5', 'claude-haiku-4-5'],
     },
   ],

@@ -193,6 +193,48 @@ function ModelPicker({
   )
 }
 
+/**
+ * What this account calls each enabled model, on a type whose models the
+ * customer names: an Azure deployment is named by whoever created it. Blank is
+ * the catalog's own id, which is also Foundry's default deployment name.
+ */
+function DeploymentNames({
+  models,
+  names,
+  onChange,
+  disabled,
+}: {
+  models: string[]
+  names: Record<string, string>
+  onChange: (names: Record<string, string>) => void
+  disabled?: boolean
+}) {
+  if (models.length === 0) return null
+  return (
+    <Field label="Deployment names" hint="Blank uses the model id as the deployment name.">
+      <div className="grid gap-2 sm:grid-cols-2">
+        {models.map((model) => (
+          <label key={model} className="flex items-center gap-2 text-sm">
+            <span className="w-40 shrink-0 truncate font-mono text-muted-fg">{model}</span>
+            <Input
+              value={names[model] ?? ''}
+              placeholder={model}
+              disabled={disabled}
+              autoComplete="off"
+              onChange={(e) => onChange({ ...names, [model]: e.target.value })}
+            />
+          </label>
+        ))}
+      </div>
+    </Field>
+  )
+}
+
+/** Only the names for models still enabled, and only non-blank ones. */
+function namesFor(models: string[], names: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(models.flatMap((m) => (names[m]?.trim() ? [[m, names[m]!.trim()]] : [])))
+}
+
 /** The inputs for one credential kind. Read back with `credentialFrom`. */
 function CredentialInputs({ kind, required }: { kind: CredentialKind; required: boolean }) {
   if (kind === 'api_key') {
@@ -282,7 +324,10 @@ function NewProvider({
   const { run, busy, error } = useMutate()
   const [typeId, setTypeId] = useState(vocabulary.provider_type[0]?.id ?? '')
   const type = typeOf(vocabulary, typeId)
-  const [models, setModels] = useState<string[]>(type?.models ?? [])
+  // Every catalog model by default, except where the customer deploys models
+  // one at a time and the list is what they deployed.
+  const [models, setModels] = useState<string[]>(type && !type.custom_upstream_ids ? type.models : [])
+  const [names, setNames] = useState<Record<string, string>>({})
   const kinds = kindsFor(type?.transport ?? 'http')
   const [kind, setKind] = useState<CredentialKind>(kinds[0]!)
   // The instance name defaults to the type's, which a second account of the
@@ -292,7 +337,8 @@ function NewProvider({
   function pickType(id: string) {
     const next = typeOf(vocabulary, id)
     setTypeId(id)
-    setModels(next?.models ?? [])
+    setModels(next && !next.custom_upstream_ids ? next.models : [])
+    setNames({})
     setKind(kindsFor(next?.transport ?? 'http')[0]!)
   }
 
@@ -307,7 +353,9 @@ function NewProvider({
         providerType: typeId,
         providerKey: str('providerKey'),
         region: str('region'),
+        endpoint: str('endpoint'),
         models,
+        upstreamIds: namesFor(models, names),
       })
       if (credential) {
         try {
@@ -362,11 +410,20 @@ function NewProvider({
                 <Input name="region" placeholder="us-east-1" required />
               </Field>
             )}
+            {type.endpoint_example && (
+              <Field label="Resource address" hint="The resource's address alone, with no path.">
+                <Input name="endpoint" placeholder={type.endpoint_example} required />
+              </Field>
+            )}
           </div>
 
-          <Field label="Models" hint="The ones this account has access to.">
+          <Field
+            label="Models"
+            hint={type.custom_upstream_ids ? 'The ones deployed on this resource.' : 'The ones this account has access to.'}
+          >
             <ModelPicker type={type} selected={models} onChange={setModels} />
           </Field>
+          {type.custom_upstream_ids && <DeploymentNames models={models} names={names} onChange={setNames} />}
 
           <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
             <div className="text-sm font-medium">
@@ -415,6 +472,7 @@ function providerMeta(provider: ProviderRow, type: ProviderType | undefined): st
     provider.providerKey !== provider.providerType ? provider.providerType : null,
     type ? type.billing.charAt(0).toUpperCase() + type.billing.slice(1) : null,
     provider.region,
+    provider.endpoint?.replace(/^https:\/\//, ''),
     count,
   ]
     .filter(Boolean)
@@ -623,6 +681,9 @@ function EditProvider({
 }) {
   const { run, busy, error } = useMutate()
   const [models, setModels] = useState(provider.models.map((m) => m.modelId))
+  const [names, setNames] = useState<Record<string, string>>(
+    Object.fromEntries(provider.models.flatMap((m) => (m.upstreamId ? [[m.modelId, m.upstreamId]] : []))),
+  )
   const kinds = kindsFor(type.transport)
   const [kind, setKind] = useState<CredentialKind>(
     provider.credentialKind && kinds.includes(provider.credentialKind) ? provider.credentialKind : kinds[0]!,
@@ -647,7 +708,9 @@ function EditProvider({
         providerType: provider.providerType,
         providerKey: String(form.get('providerKey') ?? '').trim() || null,
         region: String(form.get('region') ?? '').trim() || null,
+        endpoint: String(form.get('endpoint') ?? '').trim() || null,
         models,
+        upstreamIds: namesFor(models, names),
       })
       if (!credential) return
       try {
@@ -679,11 +742,24 @@ function EditProvider({
               <Input name="region" defaultValue={provider.region ?? ''} required />
             </Field>
           )}
+          {type.endpoint_example && (
+            <Field label="Resource address" hint="The resource's address alone, with no path.">
+              <Input
+                name="endpoint"
+                defaultValue={provider.endpoint ?? ''}
+                placeholder={type.endpoint_example}
+                required
+              />
+            </Field>
+          )}
         </div>
 
         <Field label={`Models · ${models.length} of ${type.models.length}`}>
           <ModelPicker type={type} selected={models} onChange={setModels} disabled={busy} />
         </Field>
+        {type.custom_upstream_ids && (
+          <DeploymentNames models={models} names={names} onChange={setNames} disabled={busy} />
+        )}
 
         <div ref={credentialBlock} className="rounded-control border border-border px-4 py-3">
           <div className="flex flex-wrap items-center gap-2">

@@ -33,6 +33,9 @@ export type { SealedCredential }
 export interface ModelRow {
   id: string
   modelId: string
+  /** What this account calls the model, on a type whose catalog lets the
+   * customer name it (an Azure deployment). Null is the catalog's own id. */
+  upstreamId: string | null
   position: number
 }
 
@@ -44,6 +47,9 @@ export interface ProviderRow {
   providerType: string
   /** Bedrock only, where it is required. */
   region: string | null
+  /** The customer's own resource, on a type reached at one (Azure AI
+   * Foundry), where it is required. */
+  endpoint: string | null
   /**
    * The sealed material, as the compiled document carries it.
    *

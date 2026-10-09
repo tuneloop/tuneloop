@@ -80,7 +80,7 @@ fn is_never_forward(name: &str) -> bool {
 /// `capabilities` belongs to the model this request is actually going to, which
 /// on a routed request is the one the router picked and not the one the client
 /// named. It is read for exactly one thing today — see
-/// [`drop_long_context_beta`] — and the removal happens here rather than at the
+/// [`drop_betas`] — and the removal happens here rather than at the
 /// capture site on purpose: the record must keep saying what the *client* sent,
 /// or the evidence that a beta was ever asked for disappears along with it.
 pub fn upstream_headers(
@@ -113,7 +113,7 @@ pub fn upstream_headers(
     // and Bedrock reads the body -- so this is belt and braces there and the
     // actual fix on the direct Anthropic path, which forwards the header as sent.
     if wire == Wire::AnthropicMessages && capabilities.declines_long_context() {
-        drop_long_context_beta(&mut out);
+        drop_betas(&mut out, |beta| beta == LONG_CONTEXT_BETA);
     }
 
     if let CredentialPlan::Provider(credential) = plan {
@@ -122,7 +122,11 @@ pub fn upstream_headers(
     out
 }
 
-/// Remove [`LONG_CONTEXT_BETA`] from `anthropic-beta`, leaving every other beta.
+/// Remove the betas `refused` names from `anthropic-beta`, leaving every other.
+///
+/// Used for [`LONG_CONTEXT_BETA`] and for a provider's own `refused_betas`
+/// (see `Provider::refused_betas`), which `app` applies once the provider is
+/// known.
 ///
 /// Anthropic refuses the whole request when a model is handed a beta it has no
 /// variant for — "The long context beta is not yet available for this
@@ -138,12 +142,12 @@ pub fn upstream_headers(
 ///
 /// Absent is the common case and costs one scan with no allocation — the map is
 /// only rebuilt once the beta is actually found.
-fn drop_long_context_beta(out: &mut HeaderMap) {
+pub fn drop_betas(out: &mut HeaderMap, refused: impl Fn(&str) -> bool) {
     let name = HeaderName::from_static("anthropic-beta");
     let carries = |value: &HeaderValue| {
         value
             .to_str()
-            .is_ok_and(|text| text.split(',').any(|beta| beta.trim() == LONG_CONTEXT_BETA))
+            .is_ok_and(|text| text.split(',').any(|beta| refused(beta.trim())))
     };
     if !out.get_all(&name).iter().any(carries) {
         return;
@@ -160,7 +164,7 @@ fn drop_long_context_beta(out: &mut HeaderMap) {
                 let remaining = text
                     .split(',')
                     .map(str::trim)
-                    .filter(|beta| !beta.is_empty() && *beta != LONG_CONTEXT_BETA)
+                    .filter(|beta| !beta.is_empty() && !refused(beta))
                     .collect::<Vec<_>>()
                     .join(", ");
                 // A header that held nothing else is dropped rather than sent
@@ -617,6 +621,21 @@ mod tests {
             &unrestricted(),
         );
         assert!(betas(&out).contains(&LONG_CONTEXT_BETA.to_string()));
+    }
+
+    /// Azure AI Foundry, 2026-10-08: of the betas Claude Code sends it 400s on
+    /// `advisor-tool-2026-03-01` alone, naming it. Only that one goes.
+    #[test]
+    fn a_provider_refused_beta_goes_and_the_rest_stay() {
+        let mut out = headers(&[(
+            "anthropic-beta",
+            "claude-code-20250219,advisor-tool-2026-03-01,effort-2025-11-24",
+        )]);
+        drop_betas(&mut out, |beta| beta == "advisor-tool-2026-03-01");
+        assert_eq!(
+            betas(&out),
+            ["claude-code-20250219", "effort-2025-11-24"].map(String::from)
+        );
     }
 
     #[test]

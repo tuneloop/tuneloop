@@ -57,7 +57,15 @@ export function providerSchema(vocabulary: Vocabulary) {
       // serves, so the identifier rule's refusal of `/` is load-bearing.
       providerKey: identifier.nullable().default(null),
       region: z.string().trim().max(64).nullable().default(null),
+      // Shape only: the gateway's compiler holds the host allowlist and says
+      // at publish what an address must look like.
+      endpoint: z.string().trim().max(256).nullable().default(null),
       models: z.array(z.string().trim().min(1).max(200)).default([]),
+      // Catalog id -> this account's name for it. Only on a type that lets the
+      // customer name its models; an empty name is no override.
+      upstreamIds: z
+        .record(z.string(), z.string().trim().max(200).regex(/^\S*$/, 'a name with no spaces'))
+        .default({}),
     })
     .superRefine((p, ctx) => {
       const type = providerTypeOf(vocabulary, p.providerType)!
@@ -66,6 +74,32 @@ export function providerSchema(vocabulary: Vocabulary) {
       }
       if (type.transport !== 'bedrock' && p.region) {
         ctx.addIssue({ code: 'custom', message: 'only a Bedrock provider takes a region', path: ['region'] })
+      }
+      if (type.endpoint_example && !p.endpoint) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `a ${type.id} provider needs its resource address, like ${type.endpoint_example}`,
+          path: ['endpoint'],
+        })
+      }
+      if (!type.endpoint_example && p.endpoint) {
+        ctx.addIssue({ code: 'custom', message: `a ${type.id} provider's address is fixed`, path: ['endpoint'] })
+      }
+      for (const [model, name] of Object.entries(p.upstreamIds)) {
+        if (!name) continue
+        if (!type.custom_upstream_ids) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `a ${type.id} provider serves each model under the catalog's own name`,
+            path: ['upstreamIds', model],
+          })
+        } else if (!p.models.includes(model)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `\`${model}\` is named but not enabled`,
+            path: ['upstreamIds', model],
+          })
+        }
       }
       const seen = new Set<string>()
       p.models.forEach((model, index) => {
@@ -82,7 +116,11 @@ export function providerSchema(vocabulary: Vocabulary) {
         seen.add(model)
       })
     })
-    .transform((p) => ({ ...p, providerKey: p.providerKey ?? p.providerType }))
+    .transform((p) => ({
+      ...p,
+      providerKey: p.providerKey ?? p.providerType,
+      upstreamIds: Object.fromEntries(Object.entries(p.upstreamIds).filter(([, name]) => name)),
+    }))
 }
 
 /** `routing.bare_alias_fallback`, on its own because it is not routing's. */

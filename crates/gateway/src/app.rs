@@ -750,6 +750,7 @@ async fn bedrock_count_tokens(
         resolved.wire,
         &resolved.capabilities,
     );
+    drop_refused_betas(&mut headers, &resolved);
     if let Some(response) = sign_bedrock(&mut headers, &resolved, &uri, &path, &body) {
         return response;
     }
@@ -1025,10 +1026,12 @@ async fn proxy(
     // makes it cost more.
     timings: Timings,
 ) -> Response {
-    let protocol = match wire {
-        Wire::AnthropicMessages => Wire::AnthropicMessages,
-        Wire::OpenaiResponses | Wire::OpenaiChatCompletions => Wire::OpenaiResponses,
-    };
+    // The body is in the format of the route it arrived on, and resolution must
+    // be asked in that format. Folding chat completions into Responses -- a
+    // leftover of when both were one `Protocol::Openai` -- handed a chat body
+    // to the Responses-to-chat adapter, which found no `input` and sent the
+    // upstream an empty `messages`.
+    let protocol = wire;
     let mut in_flight = InFlight::begin(
         &key.org_id,
         &key.prefix,
@@ -1202,10 +1205,19 @@ async fn proxy(
     // stacking one model's on top of another's would send the sibling a body
     // remedied for a stranger. `Bytes` is refcounted, so keeping it is a clone
     // of a pointer.
+    //
+    // Named traffic keeps its bytes -- unless the upstream speaks another wire,
+    // where the body is rewritten by the adapter regardless and there are no
+    // bytes to keep. Leaving it alone there only forwards a request the catalog
+    // already knows will be refused: Claude Code's default `effort: high` to
+    // Together's Qwen, whose ladder has no `high`.
     let client_body = body.clone();
+    let translated = resolved.wire != protocol;
     let body = match (route.as_ref(), &alias, &alias_pick) {
         (Some(route), _, _) => reshape(&key.org.registry, &route.model, body),
+        (None, Some(_), Some(pick)) if translated => reshape(&key.org.registry, pick, body),
         (None, Some(walk), Some(pick)) => walk.reshape(&key.org.registry, pick, body),
+        _ if translated => reshape(&key.org.registry, &model, body),
         _ => body,
     };
 
@@ -2353,11 +2365,10 @@ impl Refusal {
 /// The client's inbound path, with the provider's configured prefix removed
 /// if it is there.
 ///
-/// Only the same-wire relay branch of `outbound_for` calls this: translation
-/// and Bedrock already build their own upstream path from the model rather
-/// than reusing the client's, so they have no `/v1` to strip in the first
-/// place. See `Provider::strip_path_prefix` for why a plain relay can need
-/// this at all.
+/// Applied to the client's path on a same-wire relay and to the path
+/// translation builds, both of which are `/v1/...`. Not to InvokeModel, whose
+/// path is Bedrock's own. See `Provider::strip_path_prefix` for why a provider
+/// can need this at all.
 fn strip_configured_prefix(resolved: &Resolved, path_and_query: &str) -> String {
     match &resolved.strip_path_prefix {
         Some(prefix) if path_and_query.starts_with(prefix.as_str()) => {
@@ -2445,6 +2456,22 @@ fn outbound_for(
     // and carries it in the URL, and a same-wire relay forwards the client's
     // bytes and so has to rewrite the one field. Missing it in the third is why
     // a renamed model reached the provider under the gateway's own id.
+    // A conversation that passed through a non-Anthropic model carries thinking
+    // blocks Anthropic never signed, and an Anthropic-format upstream verifies
+    // every signature it is sent. Removed before the body goes anywhere that
+    // checks; the captured request stays the client's own bytes.
+    let stripped;
+    let client_body = if resolved.translate.is_none() && resolved.wire == Wire::AnthropicMessages {
+        match peek::strip_unverifiable_thinking(client_body) {
+            Some(rewritten) => {
+                stripped = Bytes::from(rewritten);
+                &stripped
+            }
+            None => client_body,
+        }
+    } else {
+        client_body
+    };
     let (path_and_query, body, wants_stream) = if let Some(conversion) = resolved.translate {
         match translate::request(client_body, conversion, &resolved.upstream_model) {
             Ok(translated) => {
@@ -2499,8 +2526,13 @@ fn outbound_for(
                         }
                     }
                 } else {
+                    // The provider's prefix applies to a path we built as much
+                    // as to one the client sent: Gemini's OpenAI endpoint is
+                    // `/v1beta/openai/chat/completions`, so a Claude Code turn
+                    // translated to `/v1/chat/completions` reaches it only with
+                    // the `/v1` taken off.
                     (
-                        translate::upstream_path(conversion.to).to_string(),
+                        strip_configured_prefix(resolved, translate::upstream_path(conversion.to)),
                         converted,
                         translated.stream,
                     )
@@ -2553,12 +2585,6 @@ fn outbound_for(
             peek::Rewrite::Rewritten(rewritten) => (upstream_path, Bytes::from(rewritten), false),
         }
     };
-    let path_and_query = if bedrock && !invoke {
-        bedrock_req::openai_path(&path_and_query)
-    } else {
-        path_and_query
-    };
-
     let uri = match Outbound::uri_for(&resolved.base_url, &path_and_query) {
         Ok(uri) => uri,
         Err(error) => {
@@ -2587,6 +2613,7 @@ fn outbound_for(
 
     let mut headers =
         upstream_headers(inbound.headers, plan, resolved.wire, &resolved.capabilities);
+    drop_refused_betas(&mut headers, resolved);
     if bedrock {
         if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, uri.path(), &body) {
             return Err(Refusal::new(response, "bedrock_signing"));
@@ -2999,6 +3026,16 @@ fn stored_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, Str
     )
 }
 
+/// Take the betas this provider refuses whole requests for out of the header.
+/// The record keeps what the client sent; see `upstream_headers`.
+fn drop_refused_betas(headers: &mut HeaderMap, resolved: &Resolved) {
+    if !resolved.refused_betas.is_empty() {
+        crate::headers::drop_betas(headers, |beta| {
+            resolved.refused_betas.iter().any(|refused| refused == beta)
+        });
+    }
+}
+
 /// Attach the SigV4 headers.
 ///
 /// `content-type` is forced rather than forwarded so the value we sign and the
@@ -3055,7 +3092,7 @@ fn sign_bedrock(
             session_token: session_token.as_deref(),
             region,
         },
-        bedrock_req::SERVICE,
+        bedrock_req::signing_service(host),
         host,
         path,
         uri.query().unwrap_or(""),
@@ -3531,6 +3568,7 @@ mod tests {
             credential_absent: false,
             allow_client_credential,
             strip_path_prefix: None,
+            refused_betas: Vec::new(),
             upstream_model: "claude-opus-5".to_string(),
             translate: None,
         }
@@ -3655,11 +3693,18 @@ mod tests {
         upstream_model: &str,
         translate: Option<translate::Translation>,
     ) -> Resolved {
+        // What the registry hands back: an OpenAI-format model on
+        // `bedrock-runtime` is at `/openai`.
+        let runtime = "https://bedrock-runtime.us-east-1.amazonaws.com";
         Resolved {
             provider_id: "bedrock".to_string(),
             wire,
             transport: Transport::Bedrock,
-            base_url: "https://bedrock-runtime.us-east-1.amazonaws.com".to_string(),
+            base_url: if wire == Wire::AnthropicMessages {
+                runtime.to_string()
+            } else {
+                bedrock_req::openai_base_url(runtime)
+            },
             upstream_model: upstream_model.to_string(),
             translate,
             ..provider(false, Credential::BedrockBearer("br-token".to_string()))
@@ -3777,6 +3822,83 @@ mod tests {
         assert!(body.get("anthropic_version").is_none());
         assert!(!in_flight.event_stream);
         assert_eq!(in_flight.response_wire, Some(Wire::OpenaiResponses));
+    }
+
+    /// A GLM turn left an unsigned thinking block in the history; Claude would
+    /// 400 on it. The upstream gets the history without it, and the capture
+    /// keeps what the client sent.
+    #[test]
+    fn an_unsigned_thinking_block_never_reaches_an_anthropic_upstream() {
+        let resolved = provider(false, Credential::ApiKey("sk".to_string()));
+        let body = r#"{"model":"claude-opus-5","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"glm","signature":""},{"type":"text","text":"hello"}]},{"role":"user","content":"again"}]}"#;
+        let (out, in_flight) = outbound(&resolved, "/v1/messages", body);
+        let sent = json(&out.body);
+        assert_eq!(sent["messages"][1]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(sent["messages"][1]["content"][0]["type"], "text");
+        assert_eq!(in_flight.request_body, Bytes::from(body.to_string()));
+
+        // And through InvokeModel, whose transform runs on the stripped body.
+        let resolved = bedrock(Wire::AnthropicMessages, "us.anthropic.claude-opus-5", None);
+        let (out, _) = outbound(&resolved, "/v1/messages", body);
+        assert!(!String::from_utf8_lossy(&out.body).contains("\"thinking\":\"glm\""));
+    }
+
+    /// Gemini's OpenAI endpoint is `/v1beta/openai/chat/completions`: the
+    /// provider strips `/v1`, and that must hold for the path translation
+    /// builds, not only for one a client sent.
+    #[test]
+    fn a_translated_path_takes_the_providers_prefix_off_too() {
+        let resolved = Resolved {
+            wire: Wire::OpenaiChatCompletions,
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+            strip_path_prefix: Some("/v1".to_string()),
+            refused_betas: Vec::new(),
+            upstream_model: "gemini-3.8-flash".to_string(),
+            translate: Some(translate::Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiChatCompletions,
+            )),
+            ..provider(false, Credential::ApiKey("g".to_string()))
+        };
+        let (out, _) = outbound(
+            &resolved,
+            "/v1/messages",
+            r#"{"model":"gemini","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(out.uri.path(), "/v1beta/openai/chat/completions");
+        assert_eq!(out.headers[http::header::AUTHORIZATION], "Bearer g");
+    }
+
+    /// An open-weight model on Bedrock is on `bedrock-mantle`, which has no
+    /// `/openai` segment: the model's own endpoint is used as it is.
+    #[test]
+    fn a_mantle_model_is_reached_at_its_own_endpoint() {
+        let resolved = Resolved {
+            wire: Wire::OpenaiChatCompletions,
+            base_url: "https://bedrock-mantle.us-east-1.api.aws".to_string(),
+            translate: Some(translate::Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiChatCompletions,
+            )),
+            ..bedrock(
+                Wire::OpenaiChatCompletions,
+                "qwen.qwen3-coder-480b-a35b-instruct",
+                None,
+            )
+        };
+        let (out, in_flight) = outbound(
+            &resolved,
+            "/v1/messages",
+            r#"{"model":"qwen3-coder","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(out.uri.host(), Some("bedrock-mantle.us-east-1.api.aws"));
+        assert_eq!(out.uri.path(), "/v1/chat/completions");
+        assert_eq!(
+            json(&out.body)["model"],
+            "qwen.qwen3-coder-480b-a35b-instruct"
+        );
+        assert!(!in_flight.event_stream);
+        assert_eq!(out.headers[http::header::AUTHORIZATION], "Bearer br-token");
     }
 
     #[test]
@@ -4824,6 +4946,7 @@ providers:
             credential_absent: false,
             allow_client_credential: false,
             strip_path_prefix: None,
+            refused_betas: Vec::new(),
             upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
             translate: None,
         };

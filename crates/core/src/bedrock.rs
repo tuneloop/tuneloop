@@ -149,6 +149,18 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
 pub const ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
 pub const SERVICE: &str = "bedrock";
 
+/// The SigV4 service a request to `host` is signed for. Bedrock's
+/// OpenAI-compatible host for open-weight models is a service of its own --
+/// IAM action `bedrock-mantle:CreateInference` -- and a signature scoped to
+/// `bedrock` is refused there. A bearer key needs neither.
+pub fn signing_service(host: &str) -> &'static str {
+    if host.starts_with("bedrock-mantle.") {
+        "bedrock-mantle"
+    } else {
+        SERVICE
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BedrockError {
     #[error("request body is not a JSON object")]
@@ -172,10 +184,30 @@ pub fn upstream_path(model_id: &str, stream: bool) -> String {
     format!("/model/{model_id}/{verb}")
 }
 
-/// Where an OpenAI-format model is served. Bedrock has no InvokeModel for these;
-/// the body keeps `model` and `stream`, so one path serves both forms.
-pub fn openai_path(client_path: &str) -> String {
-    format!("/openai{client_path}")
+/// Where an OpenAI-format model on `bedrock-runtime` is served. Bedrock has no
+/// InvokeModel for these; the body keeps `model` and `stream`, so one base
+/// serves both forms, with the client's `/v1/...` path joined on as it is.
+pub fn openai_base_url(runtime: &str) -> String {
+    format!("{runtime}/openai")
+}
+
+/// The geography prefix of the cross-region inference profiles invocable from
+/// `region`, or `None` for a region this does not know one for.
+///
+/// A profile id names its geography (`us.`, `eu.`, `apac.`) and Bedrock only
+/// accepts it from a source region inside that geography. The catalog writes
+/// US profiles; [`crate::compile`] moves each into the provider's own.
+pub fn inference_profile_geography(region: &str) -> Option<&'static str> {
+    const GEOGRAPHIES: [(&str, &str); 4] = [
+        ("us-gov-", "us-gov"),
+        ("us-", "us"),
+        ("eu-", "eu"),
+        ("ap-", "apac"),
+    ];
+    GEOGRAPHIES
+        .iter()
+        .find(|(prefix, _)| region.starts_with(prefix))
+        .map(|(_, geography)| *geography)
 }
 
 /// The path for Bedrock's CountTokens API.

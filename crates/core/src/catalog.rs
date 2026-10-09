@@ -47,11 +47,17 @@ pub enum ProviderType {
     Bedrock,
     #[serde(rename = "fireworks")]
     Fireworks,
+    #[serde(rename = "together")]
+    Together,
+    #[serde(rename = "gemini")]
+    Gemini,
+    #[serde(rename = "azure-foundry")]
+    AzureFoundry,
 }
 
 impl ProviderType {
     /// Every type, for the control plane's type picker.
-    pub const ALL: [ProviderType; 7] = [
+    pub const ALL: [ProviderType; 10] = [
         ProviderType::AnthropicSubscription,
         ProviderType::AnthropicPlatform,
         ProviderType::OpenaiSubscription,
@@ -59,6 +65,9 @@ impl ProviderType {
         ProviderType::OpenCodeGo,
         ProviderType::Bedrock,
         ProviderType::Fireworks,
+        ProviderType::Together,
+        ProviderType::Gemini,
+        ProviderType::AzureFoundry,
     ];
 
     /// The spelling in a document, and this type's key in `providers.json`.
@@ -73,6 +82,9 @@ impl ProviderType {
             ProviderType::OpenCodeGo => "opencode-go",
             ProviderType::Bedrock => "bedrock",
             ProviderType::Fireworks => "fireworks",
+            ProviderType::Together => "together",
+            ProviderType::Gemini => "gemini",
+            ProviderType::AzureFoundry => "azure-foundry",
         }
     }
 
@@ -127,6 +139,10 @@ pub struct TypeSpec {
     pub base_url: Option<String>,
     #[serde(default)]
     pub strip_path_prefix: Option<String>,
+    /// `anthropic-beta` values this host refuses the whole request for. See
+    /// `Provider::refused_betas`.
+    #[serde(default)]
+    pub refused_betas: Vec<String>,
     #[serde(default)]
     pub allow_client_credential: bool,
     pub billing: Billing,
@@ -135,7 +151,35 @@ pub struct TypeSpec {
     /// models as unavailable, rather than refuse.
     #[serde(default)]
     pub optional: bool,
+    /// Set on a type whose host is the customer's own resource rather than a
+    /// fixed address: an instance must then name its `endpoint`, and
+    /// `base_url` here is a template over it. See [`EndpointSpec`].
+    #[serde(default)]
+    pub endpoint: Option<EndpointSpec>,
+    /// Whether an instance may name its own upstream id per model.
+    ///
+    /// For a host where the upstream name is one the customer chose: an Azure
+    /// deployment is named by whoever created it, so `gpt-5.4` may be deployed
+    /// as `gpt54-prod`. The catalog still says what the model *is*; the
+    /// instance only says what its account calls it.
+    #[serde(default)]
+    pub custom_upstream_ids: bool,
     models: Vec<TypeModel>,
+}
+
+/// What an instance's `endpoint` must look like.
+///
+/// An `https://` origin -- no path, no query -- on one of `hosts`. The host
+/// allowlist is what keeps a tenant-written field from pointing the gateway's
+/// credentials at an address of the tenant's choosing: a typed provider only
+/// ever reaches the vendor its type names.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointSpec {
+    /// Host suffixes, each starting with `.`.
+    pub hosts: Vec<String>,
+    /// What the form shows, and what a refusal quotes.
+    pub example: String,
 }
 
 /// One model as a type serves it: the host's name for it, and anything about it
@@ -147,6 +191,10 @@ struct TypeModel {
     upstream_id: Option<String>,
     #[serde(default)]
     wire: Option<Wire>,
+    /// Where this model is served when not at the type's `base_url`, as a
+    /// template over `{region}` and `{endpoint}`.
+    #[serde(default)]
+    base_url: Option<String>,
     #[serde(default)]
     context_1m: Option<bool>,
     #[serde(default)]
@@ -164,6 +212,8 @@ pub struct CatalogModel {
     pub upstream_id: String,
     /// `Some` only when it differs from the type's default wire.
     pub wire: Option<Wire>,
+    /// A template over `{region}` and `{endpoint}`; `None` is the type's.
+    pub base_url: Option<String>,
     pub context_1m: bool,
     pub capabilities: Capabilities,
     /// As declared, if declared; `None` is {list: the type's, key: upstream id}.
@@ -195,6 +245,7 @@ impl TypeSpec {
             id: own.id.clone(),
             upstream_id: own.upstream_id.clone().unwrap_or_else(|| own.id.clone()),
             wire: own.wire.filter(|wire| *wire != self.wire),
+            base_url: own.base_url.clone(),
             context_1m: own
                 .context_1m
                 .or_else(|| shared.and_then(|s| s.context_1m))
@@ -351,8 +402,15 @@ mod tests {
             for model in spec["models"].as_array().unwrap() {
                 for key in model.as_object().unwrap().keys() {
                     assert!(
-                        ["id", "upstream_id", "wire", "context_1m", "price"]
-                            .contains(&key.as_str())
+                        [
+                            "id",
+                            "upstream_id",
+                            "wire",
+                            "base_url",
+                            "context_1m",
+                            "price"
+                        ]
+                        .contains(&key.as_str())
                             || capability(key),
                         "types.{ty}: {key} on {} is read by nothing",
                         model["id"]

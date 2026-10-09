@@ -34,6 +34,12 @@
     },
     "gpt-6.1-sol": {
       "context_1m": true
+    },
+    "devstral-2": {
+      "supports_mid_conversation_system": false
+    },
+    "mistral-large-3": {
+      "supports_mid_conversation_system": false
     }
   },
   "types": {
@@ -439,6 +445,174 @@
             "list": "openai",
             "key": "gpt-5.4"
           }
+        },
+        {
+          "id": "qwen3-coder-480b",
+          "upstream_id": "qwen.qwen3-coder-480b-a35b-instruct",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "max_input_tokens": 128000,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "qwen3-coder-480b"
+          }
+        },
+        {
+          "id": "qwen3-coder-next",
+          "upstream_id": "qwen.qwen3-coder-next",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "max_input_tokens": 256000,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "qwen3-coder-next"
+          }
+        },
+        {
+          "id": "qwen3-235b",
+          "upstream_id": "qwen.qwen3-235b-a22b-2507",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "price": {
+            "list": "aws-bedrock",
+            "key": "qwen3-235b"
+          }
+        },
+        {
+          "id": "glm-5",
+          "upstream_id": "zai.glm-5",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "max_input_tokens": 200000,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "glm-5"
+          }
+        },
+        {
+          "id": "glm-4.7",
+          "upstream_id": "zai.glm-4.7",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "price": {
+            "list": "aws-bedrock",
+            "key": "glm-4.7"
+          }
+        },
+        {
+          "id": "kimi-k2.5",
+          "upstream_id": "moonshotai.kimi-k2.5",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "max_input_tokens": 256000,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "kimi-k2.5"
+          }
+        },
+        {
+          "id": "kimi-k2-thinking",
+          "upstream_id": "moonshotai.kimi-k2-thinking",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "price": {
+            "list": "aws-bedrock",
+            "key": "kimi-k2-thinking"
+          }
+        },
+        {
+          "id": "deepseek-v3.2",
+          "upstream_id": "deepseek.v3.2",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "max_input_tokens": 164000,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "deepseek-v3.2"
+          }
+        },
+        {
+          "id": "minimax-m2.5",
+          "upstream_id": "minimax.minimax-m2.5",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "max_input_tokens": 196000,
+          "supports_mid_conversation_system": false,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "minimax-m2.5"
+          }
+        },
+        {
+          "id": "devstral-2",
+          "upstream_id": "mistral.devstral-2-123b",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "price": {
+            "list": "aws-bedrock",
+            "key": "devstral-2"
+          }
+        },
+        {
+          "id": "mistral-large-3",
+          "upstream_id": "mistral.mistral-large-3-675b-instruct",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "price": {
+            "list": "aws-bedrock",
+            "key": "mistral-large-3"
+          }
+        },
+        {
+          "id": "gpt-oss-120b",
+          "upstream_id": "openai.gpt-oss-120b",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws",
+          "supports_native_structured_output": false,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "gpt-oss-120b"
+          }
+        },
+        {
+          "id": "grok-4.3",
+          "upstream_id": "xai.grok-4.3",
+          "wire": "openai_chat_completions",
+          "base_url": "https://bedrock-mantle.{region}.api.aws/openai",
+          "context_1m": true,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "grok-4.3"
+          }
+        },
+        {
+          "id": "kimi-k3",
+          "upstream_id": "global.moonshotai.kimi-k3",
+          "wire": "openai_chat_completions",
+          "context_1m": true,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "kimi-k3"
+          }
+        },
+        {
+          "id": "grok-4.6",
+          "upstream_id": "global.xai.grok-4.6",
+          "wire": "openai_chat_completions",
+          "price": {
+            "list": "aws-bedrock",
+            "key": "grok-4.6"
+          }
+        },
+        {
+          "id": "grok-4.7",
+          "upstream_id": "global.xai.grok-4.7",
+          "wire": "openai_chat_completions",
+          "max_input_tokens": 500000,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "grok-4.7"
+          }
         }
       ]
     },
@@ -486,6 +660,440 @@
           "context_1m": true,
           "price": {
             "key": "kimi-k3"
+          }
+        }
+      ]
+    },
+    "together": {
+      "wire": "openai_chat_completions",
+      "base_url": "https://api.together.xyz",
+      "billing": "metered",
+      "price_list": "together",
+      "models": [
+        {
+          "id": "glm-5.3",
+          "upstream_id": "zai-org/GLM-5.3",
+          "context_1m": true,
+          "price": {
+            "key": "glm-5.3"
+          }
+        },
+        {
+          "id": "glm-5.3-flash",
+          "upstream_id": "zai-org/GLM-5.3-Flash",
+          "context_1m": true,
+          "price": {
+            "key": "glm-5.3-flash"
+          }
+        },
+        {
+          "id": "kimi-k3",
+          "upstream_id": "moonshotai/Kimi-K3",
+          "context_1m": true,
+          "price": {
+            "key": "kimi-k3"
+          }
+        },
+        {
+          "id": "deepseek-v4-pro",
+          "upstream_id": "deepseek-ai/DeepSeek-V4-Pro-0813",
+          "context_1m": true,
+          "price": {
+            "key": "deepseek-v4-pro"
+          }
+        },
+        {
+          "id": "deepseek-v4.1-flash",
+          "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "context_1m": true,
+          "price": {
+            "key": "deepseek-v4.1-flash"
+          }
+        },
+        {
+          "id": "deepseek-v4-flash",
+          "upstream_id": "deepseek-ai/DeepSeek-V4-Flash-0731",
+          "context_1m": true,
+          "price": {
+            "key": "deepseek-v4-flash"
+          }
+        },
+        {
+          "id": "qwen3.8-max",
+          "upstream_id": "Qwen/Qwen3.8-2.4T-A95B",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "xhigh"
+          ],
+          "price": {
+            "key": "qwen3.8-max"
+          }
+        },
+        {
+          "id": "qwen3.7-max",
+          "upstream_id": "Qwen/Qwen3.7-Max",
+          "context_1m": true,
+          "price": {
+            "key": "qwen3.7-max"
+          }
+        },
+        {
+          "id": "qwen3.7-plus",
+          "upstream_id": "Qwen/Qwen3.7-Plus",
+          "context_1m": true,
+          "price": {
+            "key": "qwen3.7-plus"
+          }
+        },
+        {
+          "id": "qwen3.8-flash",
+          "upstream_id": "Qwen/Qwen3.8-Flash",
+          "context_1m": true,
+          "price": {
+            "key": "qwen3.8-flash"
+          }
+        },
+        {
+          "id": "minimax-m3",
+          "upstream_id": "MiniMaxAI/MiniMax-M3",
+          "max_input_tokens": 524288,
+          "price": {
+            "key": "minimax-m3"
+          }
+        },
+        {
+          "id": "gpt-oss-120b",
+          "upstream_id": "openai/gpt-oss-120b",
+          "max_input_tokens": 131072,
+          "price": {
+            "key": "gpt-oss-120b"
+          }
+        }
+      ]
+    },
+    "gemini": {
+      "wire": "openai_chat_completions",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "strip_path_prefix": "/v1",
+      "billing": "metered",
+      "price_list": "gemini",
+      "models": [
+        {
+          "id": "gemini-3.1-pro-preview",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "gemini-3.8-flash",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "gemini-3.7-flash",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "none",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "gemini-3.5-flash-lite",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "id": "gemini-3.1-flash-lite",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      ]
+    },
+    "azure-foundry": {
+      "wire": "openai_chat_completions",
+      "base_url": "{endpoint}/openai",
+      "endpoint": {
+        "hosts": [
+          ".services.ai.azure.com",
+          ".openai.azure.com",
+          ".cognitiveservices.azure.com"
+        ],
+        "example": "https://NAME.services.ai.azure.com"
+      },
+      "refused_betas": ["advisor-tool-2026-03-01"],
+      "custom_upstream_ids": true,
+      "billing": "metered",
+      "price_list": "azure-foundry",
+      "models": [
+        {
+          "id": "claude-opus-5-5",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-opus-5-5"
+          }
+        },
+        {
+          "id": "claude-opus-5",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-opus-5"
+          }
+        },
+        {
+          "id": "claude-sonnet-5",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-sonnet-5"
+          }
+        },
+        {
+          "id": "claude-haiku-4-5",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-haiku-4-5"
+          }
+        },
+        {
+          "id": "claude-opus-4-8",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-opus-4-8"
+          }
+        },
+        {
+          "id": "claude-opus-4-7",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-opus-4-7"
+          }
+        },
+        {
+          "id": "claude-opus-4-6",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-opus-4-6"
+          }
+        },
+        {
+          "id": "claude-opus-4-5",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-opus-4-5"
+          }
+        },
+        {
+          "id": "claude-sonnet-4-6",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-sonnet-4-6"
+          }
+        },
+        {
+          "id": "claude-sonnet-4-5",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-sonnet-4-5"
+          }
+        },
+        {
+          "id": "claude-fable-5-1",
+          "wire": "anthropic_messages",
+          "base_url": "{endpoint}/anthropic",
+          "price": {
+            "list": "anthropic",
+            "key": "claude-fable-5-1"
+          }
+        },
+        {
+          "id": "gpt-6-astra",
+          "wire": "openai_responses",
+          "price": {
+            "list": "openai",
+            "key": "gpt-6-astra"
+          }
+        },
+        {
+          "id": "gpt-6-sol",
+          "wire": "openai_responses",
+          "price": {
+            "list": "openai",
+            "key": "gpt-6-sol"
+          }
+        },
+        {
+          "id": "gpt-6-luna",
+          "wire": "openai_responses",
+          "price": {
+            "list": "openai",
+            "key": "gpt-6-luna"
+          }
+        },
+        {
+          "id": "gpt-5.6-sol",
+          "wire": "openai_responses",
+          "price": {
+            "list": "openai",
+            "key": "gpt-5.6-sol"
+          }
+        },
+        {
+          "id": "gpt-5.6-terra",
+          "wire": "openai_responses",
+          "price": {
+            "list": "openai",
+            "key": "gpt-5.6-terra"
+          }
+        },
+        {
+          "id": "gpt-5.6-luna",
+          "wire": "openai_responses",
+          "price": {
+            "list": "openai",
+            "key": "gpt-5.6-luna"
+          }
+        },
+        {
+          "id": "gpt-5.5",
+          "wire": "openai_responses",
+          "price": {
+            "list": "openai",
+            "key": "gpt-5.5"
+          }
+        },
+        {
+          "id": "gpt-5.4",
+          "wire": "openai_responses",
+          "price": {
+            "list": "openai",
+            "key": "gpt-5.4"
+          }
+        },
+        {
+          "id": "gpt-5-mini",
+          "wire": "openai_responses",
+          "price": {
+            "list": "openai",
+            "key": "gpt-5-mini"
+          }
+        },
+        {
+          "id": "grok-4.6",
+          "upstream_id": "grok-4.6",
+          "price": {
+            "key": "grok-4.6"
+          }
+        },
+        {
+          "id": "grok-4.3",
+          "upstream_id": "grok-4.3",
+          "price": {
+            "key": "grok-4.3"
+          }
+        },
+        {
+          "id": "deepseek-v4-pro",
+          "upstream_id": "DeepSeek-V4-Pro",
+          "price": {
+            "key": "deepseek-v4-pro"
+          }
+        },
+        {
+          "id": "deepseek-v4-flash",
+          "upstream_id": "DeepSeek-V4-Flash",
+          "price": {
+            "key": "deepseek-v4-flash"
+          }
+        },
+        {
+          "id": "deepseek-v3.2",
+          "upstream_id": "DeepSeek-V3.2",
+          "price": {
+            "key": "deepseek-v3.2"
+          }
+        },
+        {
+          "id": "kimi-k2.7-code",
+          "upstream_id": "Kimi-K2.7-Code",
+          "price": {
+            "key": "kimi-k2.7-code"
+          }
+        },
+        {
+          "id": "kimi-k2.6",
+          "upstream_id": "Kimi-K2.6",
+          "price": {
+            "key": "kimi-k2.6"
+          }
+        },
+        {
+          "id": "kimi-k2.5",
+          "upstream_id": "Kimi-K2.5",
+          "price": {
+            "key": "kimi-k2.5"
+          }
+        },
+        {
+          "id": "mistral-large-3",
+          "upstream_id": "Mistral-Large-3",
+          "price": {
+            "key": "mistral-large-3"
+          }
+        },
+        {
+          "id": "llama-4-maverick",
+          "upstream_id": "Llama-4-Maverick-17B-128E-Instruct-FP8",
+          "price": {
+            "key": "llama-4-maverick"
+          }
+        },
+        {
+          "id": "gpt-oss-120b",
+          "upstream_id": "gpt-oss-120b",
+          "price": {
+            "key": "gpt-oss-120b"
           }
         }
       ]

@@ -40,8 +40,13 @@ function compileProvider(provider: ProviderRow): Record<string, unknown> {
   // does not take, and a document that says only what is true is one a person
   // can read in a diff.
   if (provider.region) entry.region = provider.region
+  if (provider.endpoint) entry.endpoint = provider.endpoint
   if (provider.credential) entry.credential = provider.credential as SealedCredential
-  entry.models = byPosition(provider.models).map((model) => model.modelId)
+  // A bare catalog id unless this account names the model itself -- the one
+  // case where an entry carries more than which model is enabled.
+  entry.models = byPosition(provider.models).map((model) =>
+    model.upstreamId ? { id: model.modelId, upstream_id: model.upstreamId } : model.modelId,
+  )
   return entry
 }
 

@@ -31,12 +31,13 @@ import { newConfigId } from './ids'
 // ---- reads -------------------------------------------------------------
 
 const PROVIDER_COLUMNS = `id, provider_key AS "providerKey", provider_type AS "providerType",
-                          region, credential,
+                          region, endpoint, credential,
                           credential_key_version AS "credentialKeyVersion",
                           credential_set_at AS "credentialSetAt",
                           credential_set_by AS "credentialSetBy", position`
 
-const MODEL_COLUMNS = `id, provider_id AS "providerId", model_id AS "modelId", position`
+const MODEL_COLUMNS = `id, provider_id AS "providerId", model_id AS "modelId",
+                       upstream_id AS "upstreamId", position`
 
 /**
  * Everything one organization's snapshot is compiled from, in a handful of
@@ -78,7 +79,12 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
   return {
     providers: providers.map((p) => ({
       ...p,
-      models: (byProvider.get(p.id) ?? []).map(({ id, modelId, position }) => ({ id, modelId, position })),
+      models: (byProvider.get(p.id) ?? []).map(({ id, modelId, upstreamId, position }) => ({
+        id,
+        modelId,
+        upstreamId,
+        position,
+      })),
     })),
     aliases: await readAliases(db, orgId),
     bareAliasFallback: await readBareAliasFallback(db, orgId),
@@ -184,22 +190,32 @@ export interface ProviderInputRow {
   providerKey: string
   providerType: string
   region: string | null
+  endpoint: string | null
   /** Catalog ids, in the order enabled. */
   models: string[]
+  /** Catalog id -> this account's name for it, where the type allows one. */
+  upstreamIds: Record<string, string>
 }
 
 /**
  * Replace a provider's enabled models with this list, in this order.
  *
- * Wholesale rather than matched up: a model row is a catalog id and a
- * position, and nothing points at one, so there is nothing to preserve.
+ * Wholesale rather than matched up: a model row is a catalog id, an optional
+ * name for it and a position, and nothing points at one, so there is nothing
+ * to preserve.
  */
-async function writeModels(db: DB, providerId: string, models: string[]): Promise<void> {
+export async function writeModels(
+  db: DB,
+  providerId: string,
+  models: string[],
+  upstreamIds: Record<string, string> = {},
+): Promise<void> {
   await db.run(`DELETE FROM org_provider_models WHERE provider_id = $1`, [providerId])
   for (const [position, modelId] of models.entries()) {
     await db.run(
-      `INSERT INTO org_provider_models (id, provider_id, model_id, position) VALUES ($1,$2,$3,$4)`,
-      [newConfigId('mdl'), providerId, modelId, position],
+      `INSERT INTO org_provider_models (id, provider_id, model_id, upstream_id, position)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [newConfigId('mdl'), providerId, modelId, upstreamIds[modelId] ?? null, position],
     )
   }
 }
@@ -209,17 +225,17 @@ export async function createProvider(db: DB, orgId: string, input: ProviderInput
   await db.tx(async (tx) => {
     const position = await nextPosition(tx, 'org_providers', 'org_id', orgId)
     await tx.run(
-      `INSERT INTO org_providers (id, org_id, provider_key, provider_type, region, position)
-       VALUES ($1,$2,$3,$4,$5,$6)`,
-      [id, orgId, input.providerKey, input.providerType, input.region, position],
+      `INSERT INTO org_providers (id, org_id, provider_key, provider_type, region, endpoint, position)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [id, orgId, input.providerKey, input.providerType, input.region, input.endpoint, position],
     )
-    await writeModels(tx, id, input.models)
+    await writeModels(tx, id, input.models, input.upstreamIds)
   })
   return id
 }
 
 /**
- * Change a provider: its name, type, region or enabled models.
+ * Change a provider: its name, type, region, endpoint or enabled models.
  *
  * The credential columns are not in this statement. The route refuses a type
  * change that would leave a held credential of the wrong kind, before this.
@@ -232,12 +248,12 @@ export async function updateProvider(
 ): Promise<boolean> {
   return db.tx(async (tx) => {
     const n = await tx.run(
-      `UPDATE org_providers SET provider_key = $3, provider_type = $4, region = $5
+      `UPDATE org_providers SET provider_key = $3, provider_type = $4, region = $5, endpoint = $6
         WHERE org_id = $1 AND id = $2`,
-      [orgId, providerId, input.providerKey, input.providerType, input.region],
+      [orgId, providerId, input.providerKey, input.providerType, input.region, input.endpoint],
     )
     if (n === 0) return false
-    await writeModels(tx, providerId, input.models)
+    await writeModels(tx, providerId, input.models, input.upstreamIds)
     return true
   })
 }

@@ -298,6 +298,17 @@ pub enum ModelSpec {
         /// always did.
         #[serde(default)]
         wire: Option<Wire>,
+        /// Where this model is served, when it is not the provider's
+        /// `base_url`.
+        ///
+        /// One account can answer different models at different hosts: Bedrock
+        /// serves Claude and GPT from `bedrock-runtime` and its open-weight
+        /// models only from `bedrock-mantle`, and an Azure AI Foundry resource
+        /// serves Claude under `/anthropic` and everything else under
+        /// `/openai`. The compiler writes the concrete URL here from the
+        /// catalog; nothing on the request path derives it.
+        #[serde(default)]
+        base_url: Option<String>,
         /// Where this model's rates are, when not at the provider's price list
         /// under its upstream id. See [`PriceRef`].
         #[serde(default)]
@@ -343,6 +354,14 @@ impl ModelSpec {
         match self {
             ModelSpec::Bare(_) => None,
             ModelSpec::Mapped { wire, .. } => *wire,
+        }
+    }
+
+    /// This model's own endpoint, when it has one. See `ModelSpec::Mapped`.
+    pub fn base_url(&self) -> Option<&str> {
+        match self {
+            ModelSpec::Bare(_) => None,
+            ModelSpec::Mapped { base_url, .. } => base_url.as_deref(),
         }
     }
 
@@ -442,6 +461,17 @@ pub struct Provider {
     /// component the upstream has never heard of and 404s.
     #[serde(default)]
     pub strip_path_prefix: Option<String>,
+
+    /// `anthropic-beta` values taken out of the header before it is
+    /// forwarded, because this host refuses the whole request for them.
+    ///
+    /// A denylist rather than an allowlist, and that is the measured shape:
+    /// Azure AI Foundry accepted fourteen of the fifteen betas Claude Code
+    /// sends (2026-10-08) and 400s on `advisor-tool-2026-03-01` alone. An
+    /// allowlist would silently drop every beta Claude Code adds next that the
+    /// host does support; this drops only what it is known to refuse.
+    #[serde(default)]
+    pub refused_betas: Vec<String>,
 
     /// Serve the rest of this configuration without this provider's
     /// credential, rather than refusing the whole of it.
@@ -824,6 +854,8 @@ pub struct ResolvedProvider {
     pub allow_client_credential: bool,
     /// See `Provider::strip_path_prefix`.
     pub strip_path_prefix: Option<String>,
+    /// See `Provider::refused_betas`.
+    pub refused_betas: Vec<String>,
     /// Resolved: the provider's own list if it named one, else the wire's.
     pub price_list: String,
     pub billing: Billing,
@@ -955,6 +987,7 @@ impl Config {
                 credential,
                 allow_client_credential: provider.allow_client_credential,
                 strip_path_prefix: provider.strip_path_prefix,
+                refused_betas: provider.refused_betas,
                 price_list: provider
                     .price_list
                     .unwrap_or_else(|| provider.wire.price_list().to_string()),

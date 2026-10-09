@@ -362,6 +362,42 @@ and what lets a replay say which configuration served a request. Nothing prunes 
 `compiled` column is a whole document per publish. Harmless at a publish a day; worth a retention
 rule before it is a publish a minute.
 
+### Two Gemini Flash prices double on 2027-01-01
+`gemini-3.8-flash` and `gemini-3.7-flash` are priced at Google's promotional rate ($0.75/$3.75),
+which ends 2026-12-31. The schema has one rate per model and no date, so from 2027-01-01 every Flash
+turn is under-priced by half until `models.json` is edited.
+
+### A Codex turn on Gemini always sends the stand-in thought signature
+`docs/providers-together-gemini-bedrock-azure.md` §5. The Responses shape has no field a client
+keeps and returns for us (its reasoning items are OpenAI ciphertext), so every tool-call step Codex
+sends to Gemini carries `skip_thought_signature_validator`. Google documents that as working at some
+cost to reasoning quality. Unmeasured; a real fix needs a reasoning item Codex echoes back.
+
+### SigV4 to `bedrock-mantle` is unverified
+An AWS access key signs for service `bedrock-mantle` on the Mantle host (`bedrock::signing_service`),
+as AWS's examples and its IAM action (`bedrock-mantle:CreateInference`) imply. Only a Bedrock API key
+(bearer, no signing) has been exercised live. A `bedrock` provider holding an access key and serving
+a Mantle model may 403 until this is checked.
+
+### Bedrock Claude on a geographic profile is priced 10% low
+Bedrock bills a geographic (`us.`, `eu.`, `apac.`) inference profile at 10% over the `global.` one,
+and the catalog's Claude entries are geographic profiles priced at Anthropic's list rate, which is
+the global rate. Moving the catalog to `global.` profiles would fix the price and lose the
+data-residency a geographic profile gives, which is an organization's choice rather than the
+catalog's; the honest fix is a per-geography price, which the schema has no dimension for.
+
+### `gpt-5.4` on Bedrock stops streaming after `response.created`
+Directly against `bedrock-runtime`, a streaming Responses request for `us.openai.gpt-5.4` returns
+`response.created` and nothing more, while `gpt-5.5` and `gpt-6-luna` stream to completion and the
+same request non-streaming answers. Bedrock's to fix; until it does, a Codex turn to
+`bedrock/gpt-5.4` hangs until the client gives up.
+
+### A catalog change reaches an organization only when it republishes
+The gateway serves snapshots and never reads the catalog, so a change that lives in catalog data --
+a type's `refused_betas`, a model's `reasoning_effort_levels` -- does nothing for an organization
+until its configuration is published again. Either republish every organization on a catalog
+change, or say so in the release.
+
 ## Carried from the plan
 
 These are `docs/control-plane.md`'s own "Track in `TBD.md` from day one" list, restated here so one

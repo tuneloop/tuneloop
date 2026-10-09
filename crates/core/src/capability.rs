@@ -444,11 +444,11 @@ impl Capabilities {
             match gap {
                 Unmet::AdaptiveThinking | Unmet::EffortUnsupported => restate_reasoning = true,
                 Unmet::EffortLevel(wanted) => {
-                    // Lower the rung rather than abandon the vocabulary. This
-                    // keeps adaptive thinking *and* `output_config.format`,
-                    // which the fold below gives up -- so it is tried first
-                    // wherever the model takes the slot at all.
-                    remedies.push(Remedy::ClampEffort(self.highest_rung_under(wanted)?));
+                    // Move to a rung the model has rather than abandon the
+                    // vocabulary. This keeps adaptive thinking *and*
+                    // `output_config.format`, which the fold below gives up --
+                    // so it is tried first wherever the model takes the slot.
+                    remedies.push(Remedy::ClampEffort(self.nearest_rung(wanted)?));
                 }
                 Unmet::MidConversationSystem => {
                     if demands.system_splits_a_tool_pair {
@@ -477,14 +477,17 @@ impl Capabilities {
         Some(Plan { remedies })
     }
 
-    /// The dearest rung this model declares that is no dearer than `wanted`.
-    fn highest_rung_under(&self, wanted: Effort) -> Option<Effort> {
-        self.reasoning_effort_levels
-            .as_ref()?
-            .iter()
-            .copied()
-            .filter(|rung| *rung <= wanted)
-            .max()
+    /// The rung to send for `wanted`: the cheapest declared rung at or above
+    /// it, else the dearest below it.
+    ///
+    /// Up first, because a client asking for `high` asked for real thinking: on
+    /// Together's Qwen (low, medium, xhigh) the next rung down halves it, and
+    /// `xhigh` is that model's own default. Down only when nothing is higher --
+    /// `max` on a Gemini whose ladder stops at `high`.
+    fn nearest_rung(&self, wanted: Effort) -> Option<Effort> {
+        let levels = self.reasoning_effort_levels.as_ref()?;
+        let above = levels.iter().copied().filter(|rung| *rung >= wanted).min();
+        above.or_else(|| levels.iter().copied().filter(|rung| *rung <= wanted).max())
     }
 
     /// The reasoning request restated in the vocabulary this model does speak.
@@ -527,7 +530,7 @@ pub enum Remedy {
     LegacyThinking(u64),
     /// The same move for `effort: none`, which legacy says as a type.
     DisableThinking,
-    /// Lower `output_config.effort` to a rung this model accepts, touching that
+    /// Move `output_config.effort` to a rung this model accepts, touching that
     /// one key.
     ClampEffort(Effort),
     /// Convert each mid-conversation `system` entry to a `user` turn, in place.
@@ -795,6 +798,35 @@ mod tests {
             capped.unmet(&demands(Effort::Max)),
             vec![Unmet::EffortLevel(Effort::Max)]
         );
+    }
+
+    #[test]
+    fn an_undeclared_rung_moves_up_to_the_next_declared_one_and_down_only_past_the_top() {
+        let qwen = Capabilities {
+            supports_effort: Some(true),
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::XHigh]),
+            ..Capabilities::default()
+        };
+        let clamp = |effort| {
+            qwen.plan(&Demands {
+                effort: Some(effort),
+                ..Demands::default()
+            })
+            .map(|plan| plan.remedies)
+        };
+        assert_eq!(
+            clamp(Effort::High),
+            Some(vec![Remedy::ClampEffort(Effort::XHigh)])
+        );
+        assert_eq!(
+            clamp(Effort::Max),
+            Some(vec![Remedy::ClampEffort(Effort::XHigh)])
+        );
+        assert_eq!(
+            clamp(Effort::Minimal),
+            Some(vec![Remedy::ClampEffort(Effort::Low)])
+        );
+        assert_eq!(clamp(Effort::Medium), Some(vec![]));
     }
 
     // --- context windows ---------------------------------------------------

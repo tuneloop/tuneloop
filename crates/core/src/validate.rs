@@ -184,6 +184,15 @@ pub enum ValidationError {
         provider: String,
         message: String,
     },
+    /// A type reached at the customer's own resource, with none named.
+    MissingEndpoint {
+        provider: String,
+        message: String,
+    },
+    EndpointNotApplicable {
+        provider: String,
+        message: String,
+    },
     /// A model the provider's type does not serve.
     UnknownCatalogModel {
         provider: String,
@@ -445,6 +454,22 @@ fn from_compile_error(err: CompileError) -> ValidationError {
             ValidationError::RegionNotApplicable { provider, message }
         }
         E::MissingRegion { provider } => ValidationError::MissingRegion { provider, message },
+        E::NoInferenceProfile { provider, .. } => ValidationError::BadProviderField {
+            provider,
+            field: "region".to_string(),
+            message,
+        },
+        E::MissingEndpoint { provider, .. } => {
+            ValidationError::MissingEndpoint { provider, message }
+        }
+        E::EndpointNotApplicable { provider, .. } => {
+            ValidationError::EndpointNotApplicable { provider, message }
+        }
+        E::UpstreamIdNotApplicable { provider, .. } => ValidationError::BadProviderField {
+            provider,
+            field: "models".to_string(),
+            message,
+        },
         E::UnknownModel {
             provider, model, ..
         } => ValidationError::UnknownCatalogModel {
@@ -725,6 +750,12 @@ pub struct ProviderTypeEntry {
     /// with no credential of its own is the ordinary setup rather than an
     /// account switched off. The form says which, beside the credential.
     pub allow_client_credential: bool,
+    /// Set on a type reached at the customer's own resource: the form asks
+    /// for its address, and this is what a valid one looks like.
+    pub endpoint_example: Option<&'static str>,
+    /// Whether the form offers a per-model upstream name -- an Azure
+    /// deployment name -- beside each enabled model.
+    pub custom_upstream_ids: bool,
     /// Catalog model ids, in catalog order.
     pub models: Vec<&'static str>,
 }
@@ -765,6 +796,8 @@ pub fn vocabulary() -> Vocabulary {
                     transport: spec.transport.as_str(),
                     billing: spec.billing.as_str(),
                     allow_client_credential: spec.allow_client_credential,
+                    endpoint_example: spec.endpoint.as_ref().map(|e| e.example.as_str()),
+                    custom_upstream_ids: spec.custom_upstream_ids,
                     models: spec.model_ids().collect(),
                 }
             })
@@ -1636,9 +1669,19 @@ mod tests {
 
             for model in &provider.models {
                 let catalog = spec.model(model.pattern()).expect("checked above");
+                // The account's own name where the rows gave one; otherwise the
+                // catalog's, moved into the provider's geography on Bedrock.
+                let expected = match expected["upstream_ids"][model.pattern()].as_str() {
+                    Some(own) => own.to_string(),
+                    None => match &provider.region {
+                        Some(region) => crate::compile::in_geography(&catalog.upstream_id, region)
+                            .expect("an accepted case has a geography"),
+                        None => catalog.upstream_id.clone(),
+                    },
+                };
                 assert_eq!(
                     model.upstream_template(),
-                    Some(catalog.upstream_id.as_str()),
+                    Some(expected.as_str()),
                     "{where_}, model `{}`: upstream id",
                     model.pattern()
                 );
@@ -1730,6 +1773,9 @@ mod tests {
             let mut provider = json!({ "type": ty.id, "models": ty.models });
             if ty.transport == "bedrock" {
                 provider["region"] = json!("us-east-1");
+            }
+            if let Some(example) = ty.endpoint_example {
+                provider["endpoint"] = json!(example.replace("NAME", "test"));
             }
             let report = validate(json!({ "providers": [provider] }));
             assert!(report.ok, "type `{}` was refused: {report:?}", ty.id);
