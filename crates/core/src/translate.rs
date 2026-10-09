@@ -1208,6 +1208,14 @@ pub struct StreamFailure {
     pub message: String,
     /// What the capture records as the request's `error_kind`.
     pub error_kind: &'static str,
+    /// The status this failure would have had if it had come before the
+    /// stream started, which is what health judges it by.
+    ///
+    /// Not the same question as `kind`. A `server_error` is told to the client
+    /// as `overloaded_error` so that it retries, but it is still the 500 it
+    /// was, and a 500 does not mark a model down whether it arrives in the
+    /// headers or inside the stream. See `health::worth_avoiding`.
+    pub status: u16,
 }
 
 impl StreamFailure {
@@ -1258,31 +1266,35 @@ impl StreamFailure {
             label("code"),
             message.to_ascii_lowercase()
         );
-        let kind = if status == 429
+        // The message is checked before the type: Fireworks has sent a rate
+        // limit typed as `invalid_request_error`.
+        let (kind, equivalent) = if status == 429
             || words.contains("rate_limit")
             || words.contains("rate limit")
             || words.contains("too_many_requests")
         {
-            "rate_limit_error"
+            ("rate_limit_error", 429)
         } else if matches!(status, 503 | 529)
             || words.contains("overloaded")
             || words.contains("unavailable")
         {
-            "overloaded_error"
+            ("overloaded_error", 503)
         } else if status == 400 || words.contains("invalid_request") {
-            "invalid_request_error"
+            ("invalid_request_error", 400)
         } else {
             // Not `api_error`: a stream that broke after its 200 is transient
             // by construction, and clients treat the two differently —
             // opencode retries `overloaded_error` whatever the message says,
             // but gives up on an `api_error` unless the text happens to match
             // its retry list, which an upstream's own wording rarely does.
-            "overloaded_error"
+            // For health it is still the 500 it was.
+            ("overloaded_error", 500)
         };
         Self {
             kind,
             message,
             error_kind: "upstream_stream_error",
+            status: equivalent,
         }
     }
 
@@ -1293,6 +1305,8 @@ impl StreamFailure {
     /// There is no upstream message to pass on — the connection closed — so
     /// the wording is ours. The kind is what makes a client retry; "connection
     /// lost" is on opencode's list too, for a client that reads only the text.
+    /// For health it is a 502, the status the gateway gives when it cannot
+    /// reach an upstream at all.
     fn truncated(model: &str, missing: &str) -> Self {
         Self {
             kind: "overloaded_error",
@@ -1301,6 +1315,7 @@ impl StreamFailure {
                  ({model} sent no {missing})"
             ),
             error_kind: "upstream_stream_truncated",
+            status: 502,
         }
     }
 }
@@ -1399,6 +1414,8 @@ impl ChatEncoder {
                         self.model
                     ),
                     error_kind: "upstream_stream_error",
+                    // Failed, and said no more: the 500 an unexplained failure is.
+                    status: 500,
                 });
                 return out;
             }
@@ -2828,6 +2845,70 @@ mod tests {
             assert!(!sse.contains("event: error"), "{sse}");
             assert!(enc.failure().is_none());
         }
+    }
+
+    /// Health judges an in-stream failure by the status it would have had
+    /// before the stream started, which is not always what the client is told:
+    /// a `server_error` is retried as `overloaded_error` but counts as a 500.
+    #[test]
+    fn a_failure_carries_the_status_it_would_have_had_before_the_stream() {
+        let chat = |chunks: &[&str]| {
+            let (_, enc) = chat_encoder(chunks);
+            let failure = enc.failure().unwrap();
+            (failure.kind, failure.status)
+        };
+        let responses = |events: &[&str]| {
+            let (_, enc) = anthropic_encoder(events);
+            let failure = enc.failure().unwrap();
+            (failure.kind, failure.status)
+        };
+        assert_eq!(
+            chat(&[r#"{"error":{"message":"slow down","code":429}}"#]),
+            ("rate_limit_error", 429)
+        );
+        assert_eq!(
+            chat(&[r#"{"error":{"message":"model is overloaded"}}"#]),
+            ("overloaded_error", 503)
+        );
+        assert_eq!(
+            chat(&[r#"{"error":{"message":"bad","type":"invalid_request_error"}}"#]),
+            ("invalid_request_error", 400)
+        );
+        assert_eq!(
+            chat(&[r#"{"error":{"message":"The server had an error","code":500}}"#]),
+            ("overloaded_error", 500)
+        );
+        assert_eq!(
+            chat(&[r#"{"choices":[{"finish_reason":"error","delta":{}}]}"#]),
+            ("overloaded_error", 500)
+        );
+        assert_eq!(
+            chat(&[r#"{"choices":[{"delta":{"content":"partial"}}]}"#]),
+            ("overloaded_error", 502),
+            "a lost connection is the 502 the gateway gives when it cannot reach one"
+        );
+        // Fireworks, 2026-09-25: a rate limit typed as a bad request. The
+        // message is the truth, and it is not the request's fault.
+        assert_eq!(
+            responses(&[
+                r#"{"type":"response.failed","response":{"status":"failed","error":{"type":"invalid_request_error","code":"invalid_request_error","message":"rate limit exceeded, please try again later"}}}"#
+            ]),
+            ("rate_limit_error", 429)
+        );
+        assert_eq!(
+            responses(&[
+                r#"{"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","code":"server_error","message":"Connection reset by peer"}}}"#
+            ]),
+            ("overloaded_error", 500)
+        );
+        assert_eq!(
+            responses(&[r#"{"type":"response.failed","response":{"status":"failed"}}"#]),
+            ("overloaded_error", 500)
+        );
+        assert_eq!(
+            responses(&[r#"{"type":"response.created","response":{"id":"r"}}"#]),
+            ("overloaded_error", 502)
+        );
     }
 
     /// The gateway asks the `Encoder`, not the concrete type, whether the
@@ -4614,6 +4695,8 @@ impl AnthropicEncoder {
                             self.model
                         ),
                         error_kind: "upstream_stream_error",
+                        // Failed, and said no more: the 500 an unexplained failure is.
+                        status: 500,
                     });
                 self.failure.get_or_insert(failure);
                 self.finish()

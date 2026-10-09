@@ -466,6 +466,7 @@ mod tests {
     fn exchange(in_flight: InFlight, status: u16, took_ms: u64) -> Captured {
         let first_byte_at_ms = in_flight.received_at_ms + took_ms;
         Captured {
+            stream_failure_status: None,
             in_flight,
             status,
             error_kind: None,

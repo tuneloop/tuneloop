@@ -772,6 +772,7 @@ async fn bedrock_count_tokens(
             } => {
                 if let Some(capture) = &state.capture {
                     capture.submit(Captured {
+                        stream_failure_status: None,
                         in_flight,
                         status: status.as_u16(),
                         error_kind: Some("upstream_error".to_string()),
@@ -819,6 +820,7 @@ async fn bedrock_count_tokens(
                     );
                     if let Some(capture) = &state.capture {
                         capture.submit(Captured {
+                            stream_failure_status: None,
                             in_flight,
                             status: 502,
                             error_kind: Some("upstream_error".to_string()),
@@ -850,6 +852,7 @@ async fn bedrock_count_tokens(
 
                 if let Some(capture) = &state.capture {
                     capture.submit(Captured {
+                        stream_failure_status: None,
                         in_flight,
                         status: status.as_u16(),
                         error_kind: None,
@@ -888,6 +891,7 @@ async fn bedrock_count_tokens(
             );
             if let Some(capture) = &state.capture {
                 capture.submit(Captured {
+                    stream_failure_status: None,
                     in_flight,
                     status: 502,
                     error_kind: Some("upstream_unreachable".to_string()),
@@ -2609,6 +2613,7 @@ fn refused(
     );
     if let Some(capture) = capture {
         capture.submit(Captured {
+            stream_failure_status: None,
             in_flight,
             status: refusal.status,
             error_kind: Some(refusal.kind.to_string()),
@@ -2756,6 +2761,7 @@ async fn relay(
             return Attempt::Refused(Box::new(Refused {
                 response: upstream_unreachable(&error.to_string()),
                 captured: Captured {
+                    stream_failure_status: None,
                     in_flight,
                     status: 502,
                     error_kind: Some("upstream_unreachable".to_string()),
@@ -2801,6 +2807,7 @@ async fn relay(
             body,
         } => {
             let captured = Captured {
+                stream_failure_status: None,
                 in_flight,
                 status: status.as_u16(),
                 error_kind: Some("upstream_error".to_string()),
@@ -4360,23 +4367,38 @@ providers:
             data: [DONE]\n\n";
         let cut_off =
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n";
-        for (upstream, says, error_kind) in [
-            (failed, "Connection reset by peer", "upstream_stream_error"),
-            (cut_off, "connection lost", "upstream_stream_truncated"),
+        // The status health judges by: Fireworks' `server_error` is the 500 it
+        // was, which marks nothing; a lost connection is a 502, which does.
+        for (upstream, says, error_kind, health_status) in [
+            (
+                failed,
+                "Connection reset by peer",
+                "upstream_stream_error",
+                500,
+            ),
+            (cut_off, "connection lost", "upstream_stream_truncated", 502),
         ] {
             let (body, recorded) = through_a_responses_upstream(upstream).await;
             assert!(body.contains("event: error"), "{body}");
             assert!(body.contains(says), "{body}");
             assert!(!body.contains("end_turn"), "{body}");
             assert!(!body.contains("event: message_stop"), "{body}");
-            assert_eq!(recorded.as_deref(), Some(error_kind), "{body}");
+            assert_eq!(recorded.error_kind.as_deref(), Some(error_kind), "{body}");
+            assert_eq!(recorded.status, 200, "the record keeps what the client got");
+            assert_eq!(
+                recorded.stream_failure_status,
+                Some(health_status),
+                "{body}"
+            );
         }
     }
 
     /// One streamed `/v1/messages` call through a Responses-wire upstream that
-    /// answers `upstream`: what the client received, and the `error_kind` the
-    /// capture recorded.
-    async fn through_a_responses_upstream(upstream: &'static str) -> (String, Option<String>) {
+    /// answers `upstream`: what the client received, and what the capture was
+    /// handed.
+    async fn through_a_responses_upstream(
+        upstream: &'static str,
+    ) -> (String, crate::capture::Captured) {
         use tower::ServiceExt;
 
         let stub = Router::new().route(
@@ -4434,10 +4456,7 @@ providers:
             .unwrap()
             .unwrap();
         server.abort();
-        (
-            String::from_utf8_lossy(&body).into_owned(),
-            recorded.error_kind,
-        )
+        (String::from_utf8_lossy(&body).into_owned(), recorded)
     }
 
     // ---- Bare-alias fallback (docs/provider-types-and-catalog.md §4) -------

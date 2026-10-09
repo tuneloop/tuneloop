@@ -170,6 +170,7 @@ impl Drop for BedrockBody {
             .timings
             .first_byte_at_ms(state.in_flight.received_at_ms, state.first_byte_at);
         capture.submit(Captured {
+            stream_failure_status: None,
             in_flight: state.in_flight,
             status: state.status,
             error_kind: state.decode_error.map(|_| "eventstream_decode".to_string()),
