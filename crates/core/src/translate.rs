@@ -1134,11 +1134,12 @@ impl Encoder {
         }
     }
 
-    /// Why the translated stream failed, if it did. Only the chat-completions
-    /// reader into Anthropic tells a failure apart from an answer so far.
+    /// Why the translated stream failed, if it did. Only the readers into
+    /// Anthropic tell a failure apart from an answer so far.
     pub fn failure(&self) -> Option<&StreamFailure> {
         match self {
             Encoder::ChatToAnthropic(e) => e.failure(),
+            Encoder::ToAnthropic(e) => e.failure(),
             _ => None,
         }
     }
@@ -1196,7 +1197,7 @@ pub struct ChatEncoder {
     tools: std::collections::BTreeMap<u64, ToolIdentity>,
 }
 
-/// Why a chat-completions stream did not end the way an answer ends.
+/// Why a translated stream did not end the way an answer ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamFailure {
     /// The Anthropic error type the client is told (`api_error`,
@@ -1217,7 +1218,16 @@ impl StreamFailure {
     /// sometimes a bare string, never with `choices` — which is why a reader
     /// that only looks at `choices` drops it without a trace.
     fn from_chunk(chunk: &Value) -> Option<Self> {
-        let error = chunk.get("error").filter(|e| !e.is_null())?;
+        chunk
+            .get("error")
+            .filter(|e| !e.is_null())
+            .map(Self::from_error)
+    }
+
+    /// An error object the upstream sent, whichever wire it came on: a chat
+    /// chunk's `error`, a Responses `response.failed`'s `response.error`, or a
+    /// Responses `error` event, whose fields sit at the top level.
+    fn from_error(error: &Value) -> Self {
         let message = error
             .get("message")
             .and_then(Value::as_str)
@@ -1269,24 +1279,26 @@ impl StreamFailure {
             // its retry list, which an upstream's own wording rarely does.
             "overloaded_error"
         };
-        Some(Self {
+        Self {
             kind,
             message,
             error_kind: "upstream_stream_error",
-        })
+        }
     }
 
-    /// A stream that ended before any chunk said why it stopped.
+    /// A stream that ended before any chunk said why it stopped. `missing` is
+    /// what an answer on that wire would have carried: `finish_reason`, or a
+    /// terminal Responses event.
     ///
     /// There is no upstream message to pass on — the connection closed — so
     /// the wording is ours. The kind is what makes a client retry; "connection
     /// lost" is on opencode's list too, for a client that reads only the text.
-    fn truncated(model: &str) -> Self {
+    fn truncated(model: &str, missing: &str) -> Self {
         Self {
             kind: "overloaded_error",
             message: format!(
                 "upstream connection lost before the response completed \
-                 ({model} sent no finish_reason)"
+                 ({model} sent no {missing})"
             ),
             error_kind: "upstream_stream_truncated",
         }
@@ -1417,7 +1429,8 @@ impl ChatEncoder {
         let reason = match (self.failure.clone(), self.stop_reason.clone()) {
             (None, Some(reason)) => reason,
             (failure, _) => {
-                let failure = failure.unwrap_or_else(|| StreamFailure::truncated(&self.model));
+                let failure = failure
+                    .unwrap_or_else(|| StreamFailure::truncated(&self.model, "finish_reason"));
                 out.extend(sse(
                     "error",
                     json!({"type": "error",
@@ -2626,6 +2639,7 @@ mod tests {
             r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message"}}"#,
             r#"{"type":"response.output_text.delta","delta":"hi"}"#,
             r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
         ]);
         assert!(
             !sse.contains("gAAAAAB"),
@@ -2663,6 +2677,178 @@ mod tests {
         .unwrap();
         assert!(!enc.push(&done).is_empty());
         assert!(enc.finish().is_empty());
+    }
+
+    // ---- a Responses stream that fails is not a turn that ended ----
+
+    fn anthropic_encoder(events: &[&str]) -> (String, AnthropicEncoder) {
+        let mut enc = AnthropicEncoder::new("qwen3.8-max", "msg_test".into());
+        let mut out = Vec::new();
+        for raw in events {
+            out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+        }
+        out.extend(enc.finish());
+        (String::from_utf8(out).unwrap(), enc)
+    }
+
+    /// The 2026-09-25 incident as Fireworks actually sent it: Qwen reasoned,
+    /// then the provider lost its own backend and said so with
+    /// `response.failed`. Reasoning is dropped on this path, so the client saw
+    /// nothing but an `end_turn` and opencode exited mid-task.
+    #[test]
+    fn a_failed_responses_stream_is_an_error_not_end_turn() {
+        let (sse, enc) = anthropic_encoder(&[
+            r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#,
+            r#"{"type":"response.in_progress","response":{"id":"resp_1","status":"in_progress"}}"#,
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"Next I will read"}"#,
+            r#"{"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{
+                "type":"server_error","code":"server_error",
+                "message":"Response payload is not completed. ConnectionResetError(104, 'Connection reset by peer')"}}}"#,
+        ]);
+        assert!(!sse.contains("end_turn"), "{sse}");
+        assert!(!sse.contains("event: message_delta"), "{sse}");
+        assert!(!sse.contains("event: message_stop"), "{sse}");
+        assert!(sse.contains("event: error"), "{sse}");
+        assert!(
+            sse.contains("Connection reset by peer"),
+            "the upstream's own message: {sse}"
+        );
+        assert!(
+            sse.contains(r#""type":"overloaded_error""#),
+            "a kind clients retry: {sse}"
+        );
+        assert_eq!(enc.failure().unwrap().error_kind, "upstream_stream_error");
+    }
+
+    /// The type decides whether a client retries, so it follows the upstream's
+    /// own classification. The first is what Claude Code met on 2026-09-23.
+    #[test]
+    fn a_failed_responses_stream_keeps_its_kind() {
+        let kind = |error: &str| {
+            let failed = format!(
+                r#"{{"type":"response.failed","response":{{"status":"failed","error":{error}}}}}"#
+            );
+            let (_, enc) = anthropic_encoder(&[&failed]);
+            enc.failure().unwrap().kind
+        };
+        assert_eq!(
+            kind(
+                r#"{"type":"invalid_request_error","code":"invalid_request_error","message":"jinja template rendering failed. System message must be at the beginning."}"#
+            ),
+            "invalid_request_error"
+        );
+        assert_eq!(
+            kind(r#"{"code":"rate_limit_exceeded","message":"slow down"}"#),
+            "rate_limit_error"
+        );
+        assert_eq!(
+            kind(r#"{"code":"server_error","message":"x"}"#),
+            "overloaded_error"
+        );
+    }
+
+    /// A `response.failed` with no error object is still a failure.
+    #[test]
+    fn a_failed_responses_stream_without_an_error_object_is_still_an_error() {
+        let (sse, enc) =
+            anthropic_encoder(&[r#"{"type":"response.failed","response":{"status":"failed"}}"#]);
+        assert!(sse.contains("event: error"), "{sse}");
+        assert!(!sse.contains("end_turn"), "{sse}");
+        assert_eq!(enc.failure().unwrap().error_kind, "upstream_stream_error");
+    }
+
+    /// The Responses stream's own `error` event carries its fields at the top
+    /// level. It used to be ignored; nothing after it may reach the client.
+    #[test]
+    fn a_responses_error_event_is_passed_on_and_ends_the_stream() {
+        let (sse, enc) = anthropic_encoder(&[
+            r#"{"type":"response.created","response":{"id":"r","status":"in_progress"}}"#,
+            r#"{"type":"error","code":"rate_limit_exceeded","message":"slow down","param":null}"#,
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"late"}"#,
+            r#"{"type":"response.failed","response":{"status":"failed","error":{"message":"second"}}}"#,
+        ]);
+        assert!(sse.contains("slow down"), "{sse}");
+        assert!(
+            !sse.contains("late") && !sse.contains("second"),
+            "nothing after the first failure: {sse}"
+        );
+        assert_eq!(sse.matches("event: error").count(), 1, "{sse}");
+        assert_eq!(enc.failure().unwrap().kind, "rate_limit_error");
+    }
+
+    /// The other shape on prod: Qwen reasons for minutes and the stream simply
+    /// stops, with no terminal event at all.
+    #[test]
+    fn a_responses_stream_cut_off_before_a_terminal_event_is_an_error() {
+        let (sse, enc) = anthropic_encoder(&[
+            r#"{"type":"response.created","response":{"id":"r","status":"in_progress"}}"#,
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"bash"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","delta":"{\"comm"}"#,
+        ]);
+        assert!(!sse.contains("end_turn"), "{sse}");
+        assert!(
+            !sse.contains(r#""stop_reason":"tool_use""#),
+            "half a call is not a call: {sse}"
+        );
+        assert!(!sse.contains("event: message_stop"), "{sse}");
+        assert!(sse.contains("event: error"), "{sse}");
+        assert!(sse.contains(r#""type":"overloaded_error""#), "{sse}");
+        assert!(
+            sse.contains("connection lost"),
+            "the phrase opencode retries on: {sse}"
+        );
+        assert_eq!(
+            enc.failure().unwrap().error_kind,
+            "upstream_stream_truncated"
+        );
+    }
+
+    #[test]
+    fn a_responses_stream_with_no_events_is_an_error_too() {
+        let (sse, enc) = anthropic_encoder(&[]);
+        assert!(sse.contains("event: error"), "{sse}");
+        assert!(!sse.contains("end_turn"), "{sse}");
+        assert!(enc.failure().is_some());
+    }
+
+    /// A stream that answered, or stopped at the ceiling, reports no failure.
+    #[test]
+    fn a_finished_responses_stream_reports_no_failure() {
+        for terminal in [
+            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
+        ] {
+            let (sse, enc) = anthropic_encoder(&[
+                r#"{"type":"response.created","response":{"id":"r","status":"in_progress"}}"#,
+                terminal,
+            ]);
+            assert!(sse.contains("event: message_stop"), "{sse}");
+            assert!(!sse.contains("event: error"), "{sse}");
+            assert!(enc.failure().is_none());
+        }
+    }
+
+    /// The gateway asks the `Encoder`, not the concrete type, whether the
+    /// stream failed; that is what puts `error_kind` on the record.
+    #[test]
+    fn the_encoder_reports_a_failed_responses_stream() {
+        let mut enc = Encoder::for_conversion(
+            Translation::new(Wire::AnthropicMessages, Wire::OpenaiResponses),
+            "m",
+            "x".into(),
+            0,
+            &[],
+        )
+        .unwrap();
+        enc.push(
+            &serde_json::from_str::<Value>(
+                r#"{"type":"response.failed","response":{"status":"failed"}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(enc.failure().unwrap().error_kind, "upstream_stream_error");
     }
 
     /// A direction is a pair, not a destination.
@@ -4292,6 +4478,14 @@ fn tool_result_text(content: Option<&Value>) -> String {
 /// Anthropic has nowhere legitimate to put them — a `thinking` block needs a
 /// signature Anthropic would verify and reject. So they are dropped, and the
 /// client simply sees no thinking. Degraded, not broken, and no wrapper needed.
+///
+/// The same rule as [`ChatEncoder`] for how it ends: **only `response.completed`
+/// or `response.incomplete` finishes a turn.** `response.failed`, an `error`
+/// event, or a stream that stops before any terminal event is told to the
+/// client as an Anthropic `error` event. Dropped reasoning makes this matter
+/// more here, not less: a Qwen stream that failed after minutes of reasoning
+/// used to reach the client as an empty `end_turn`, which an agent reads as
+/// "the task is done". See [`StreamFailure`].
 pub struct AnthropicEncoder {
     model: String,
     message_id: String,
@@ -4304,6 +4498,12 @@ pub struct AnthropicEncoder {
     started: bool,
     finished: bool,
     incomplete_reason: Option<String>,
+    /// Whether the stream reached `response.completed` or
+    /// `response.incomplete`. Without one, `finish` is a truncation.
+    answered: bool,
+    /// Set by `response.failed` or an `error` event, or — at `finish` — when
+    /// the stream stopped before answering.
+    failure: Option<StreamFailure>,
 }
 
 enum AnthropicBlock {
@@ -4359,6 +4559,8 @@ impl AnthropicEncoder {
             started: false,
             finished: false,
             incomplete_reason: None,
+            answered: false,
+            failure: None,
         }
     }
 
@@ -4366,8 +4568,18 @@ impl AnthropicEncoder {
         sse(kind, body)
     }
 
+    /// Why the stream failed, once it has; `None` for a stream that answered.
+    pub fn failure(&self) -> Option<&StreamFailure> {
+        self.failure.as_ref()
+    }
+
     /// Feed one decoded Responses event; get the Anthropic frames it produces.
     pub fn push(&mut self, event: &Value) -> Vec<u8> {
+        // The terminal frames have gone out — an answer's or an error's — and
+        // nothing may follow them.
+        if self.finished {
+            return Vec::new();
+        }
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "response.created" | "response.in_progress" => self.start(event),
@@ -4377,7 +4589,7 @@ impl AnthropicEncoder {
                 self.tool_delta(event)
             }
             "response.output_item.done" => self.close_block(),
-            "response.completed" | "response.incomplete" | "response.failed" => {
+            "response.completed" | "response.incomplete" => {
                 if let Some(usage) = event.pointer("/response/usage") {
                     self.absorb_usage(usage);
                 }
@@ -4385,6 +4597,30 @@ impl AnthropicEncoder {
                     .pointer("/response/incomplete_details/reason")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                self.answered = true;
+                self.finish()
+            }
+            // The upstream's own word that the response failed, in
+            // `response.error`. One without an error object is a failure too.
+            "response.failed" => {
+                let failure = event
+                    .pointer("/response/error")
+                    .filter(|e| !e.is_null())
+                    .map(StreamFailure::from_error)
+                    .unwrap_or_else(|| StreamFailure {
+                        kind: "overloaded_error",
+                        message: format!(
+                            "{} ended the response with status \"failed\"",
+                            self.model
+                        ),
+                        error_kind: "upstream_stream_error",
+                    });
+                self.failure.get_or_insert(failure);
+                self.finish()
+            }
+            // The Responses stream's own error event, its fields at the top level.
+            "error" => {
+                self.failure.get_or_insert(StreamFailure::from_error(event));
                 self.finish()
             }
             _ => Vec::new(),
@@ -4495,6 +4731,20 @@ impl AnthropicEncoder {
             return Vec::new();
         }
         self.finished = true;
+
+        // No terminal event, or a failed one, means no answer. Anthropic ends
+        // a failed stream with a bare `error` event — no block stops, no
+        // `message_stop` — so this does too.
+        if self.failure.is_some() || !self.answered {
+            let failure = self
+                .failure
+                .get_or_insert_with(|| StreamFailure::truncated(&self.model, "terminal event"));
+            return Self::frame(
+                "error",
+                json!({"type": "error",
+                       "error": {"type": failure.kind, "message": failure.message}}),
+            );
+        }
 
         // Anthropic's stop reasons, from what the Responses stream reported.
         let stop_reason = match self.incomplete_reason.as_deref() {

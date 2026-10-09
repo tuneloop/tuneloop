@@ -4349,6 +4349,97 @@ providers:
         server.abort();
     }
 
+    /// The incident as Fireworks actually sent it, over the Responses wire:
+    /// `response.failed` inside the 200, and — the other shape on prod — a
+    /// stream that simply stops. Both must reach an Anthropic client as an
+    /// error, and be recorded as one.
+    #[tokio::test]
+    async fn a_failed_responses_stream_reaches_an_anthropic_client_as_an_error() {
+        let failed = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n\
+            data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"code\":\"server_error\",\"message\":\"Connection reset by peer\"}}}\n\n\
+            data: [DONE]\n\n";
+        let cut_off =
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n";
+        for (upstream, says, error_kind) in [
+            (failed, "Connection reset by peer", "upstream_stream_error"),
+            (cut_off, "connection lost", "upstream_stream_truncated"),
+        ] {
+            let (body, recorded) = through_a_responses_upstream(upstream).await;
+            assert!(body.contains("event: error"), "{body}");
+            assert!(body.contains(says), "{body}");
+            assert!(!body.contains("end_turn"), "{body}");
+            assert!(!body.contains("event: message_stop"), "{body}");
+            assert_eq!(recorded.as_deref(), Some(error_kind), "{body}");
+        }
+    }
+
+    /// One streamed `/v1/messages` call through a Responses-wire upstream that
+    /// answers `upstream`: what the client received, and the `error_kind` the
+    /// capture recorded.
+    async fn through_a_responses_upstream(upstream: &'static str) -> (String, Option<String>) {
+        use tower::ServiceExt;
+
+        let stub = Router::new().route(
+            "/v1/responses",
+            post(move || async move {
+                (
+                    [(http::header::CONTENT_TYPE, "text/event-stream")],
+                    upstream,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: fireworks\n    wire: openai_responses\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"fireworks/m","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        (
+            String::from_utf8_lossy(&body).into_owned(),
+            recorded.error_kind,
+        )
+    }
+
     // ---- Bare-alias fallback (docs/provider-types-and-catalog.md §4) -------
 
     /// Two providers behind one stub: `a` answers every message with
