@@ -132,6 +132,11 @@ pub struct InFlight {
     /// row cannot be told from one that was routed to the sibling in the first
     /// place, and a rate limit cannot be told from an outage.
     pub failover_status: Option<u16>,
+    /// What the gateway changed so the serving model would accept the body:
+    /// each remedy's name and what it chose (`legacy_thinking:4096`). Empty when
+    /// the body went as the client sent it. On every request, named ones
+    /// included -- see `reshape` in `app`.
+    pub remedies_applied: Vec<String>,
     /// What the pin table said when the **request path** asked, and `None` when
     /// it never asked — which from R5 means a named request only: §2's
     /// comparison needs the incumbent on every deciding turn, so the read is
@@ -346,6 +351,7 @@ impl InFlight {
             predicted_model: None,
             target_prefix_tokens: None,
             failover_status: None,
+            remedies_applied: Vec::new(),
             pin_read: None,
             warmth_probe: None,
             classified: None,
@@ -931,6 +937,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         classifier_ms: captured.classifier_ms,
         failover_ms: captured.failover_ms,
         failover_status: in_flight.failover_status,
+        remedies_applied: in_flight.remedies_applied.clone(),
         request_bytes: request_body.len() as u64,
         response_bytes: captured.response_body.len() as u64,
         response_truncated: captured.response_truncated,
@@ -1172,6 +1179,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         classifier_ms: captured.classifier_ms,
         failover_ms: captured.failover_ms,
         failover_status: in_flight.failover_status,
+        remedies_applied: in_flight.remedies_applied.clone(),
         request_bytes: in_flight.request_body.len() as u64,
         response_bytes: captured.response_body.len() as u64,
         response_truncated: captured.response_truncated,
@@ -1811,6 +1819,22 @@ mod tests {
         assert_eq!(record.stop_reason.as_deref(), Some("end_turn"));
         assert_eq!(record.upstream_message_id.as_deref(), Some("msg_2"));
         assert_eq!(record.sse_event_count, 0);
+    }
+
+    /// A body the gateway changed says so on its row, whichever builder the
+    /// response shape takes it through.
+    #[test]
+    fn the_remedies_applied_reach_the_record() {
+        for event_stream in [false, true] {
+            let mut c = captured(false, br#"{"id":"msg_2","stop_reason":"end_turn"}"#);
+            c.in_flight.event_stream = event_stream;
+            c.in_flight.remedies_applied = vec!["system_as_user_turn".into()];
+            assert_eq!(
+                build_record(&c).remedies_applied,
+                ["system_as_user_turn"],
+                "event_stream={event_stream}"
+            );
+        }
     }
 
     #[test]

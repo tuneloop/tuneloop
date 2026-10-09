@@ -17,6 +17,16 @@ is not a nice-to-have: `dispatch_ms` measures **under 1ms** on a verbatim relay
 today and the launch post publishes it. §4 below is the part of this design that
 exists to keep that number true.
 
+**Amended 2026-10-09: named traffic is reshaped too.** A remedy
+(`capability.rs`) changes the body and never the model, so it was never the
+question this guarantee answers -- and a body the configuration says the named
+model will refuse is not worth relaying byte for byte. A model that declares a
+restriction now costs its named requests a byte scan, and only a body the scan
+flags is parsed and reshaped: a parse paid by a request that would otherwise
+fail. A body that needs nothing still goes verbatim. The trigger was Fireworks'
+qwen3.8-max, named directly from Claude Code, failing every turn on a
+mid-conversation `system` message the remedy existed for.
+
 **In scope** — the pin and cache tables in Redis, turn-kind-aware routing, the
 blocking classifier, tier config, the EV decision, and the shadow-to-live
 transition.
@@ -350,7 +360,7 @@ named-versus-auto.**
 
 | | request path | capture task |
 |---|---|---|
-| **named** | nothing — verbatim relay intact | anchors, cache write, pin write |
+| **named** | nothing — verbatim relay intact (since 2026-10-09: a byte scan where the model declares a restriction, and a parse only on a hit) | anchors, cache write, pin write |
 | **auto, inherit** | parse, turn detect, pin read, model rewrite | cache write, **pin refresh** |
 | **auto, seam** | parse, turn detect, probe, classify, decide | cache write, **pin write** |
 

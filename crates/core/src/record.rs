@@ -667,6 +667,18 @@ pub struct CaptureRecord {
     /// different actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_status: Option<u16>,
+    /// What the gateway changed so the serving model would accept the body,
+    /// one entry per remedy with what it chose: `legacy_thinking:4096`,
+    /// `clamp_effort:high`, `disable_thinking`, `system_as_user_turn`. Empty
+    /// when the body went as the client sent it, which is nearly always.
+    ///
+    /// On named traffic too, where a client chose the model and a wrong
+    /// capability declaration would rewrite a request that would have worked --
+    /// this is how that shows up. The request blob is captured after remedies
+    /// and before any wire translation, so a non-empty list also says that
+    /// blob is partly the gateway's rather than the client's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remedies_applied: Vec<String>,
     pub request_bytes: u64,
     pub response_bytes: u64,
     /// The response exceeded the capture cap and was recorded short.

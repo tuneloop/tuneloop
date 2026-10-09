@@ -54,7 +54,7 @@ fall back to when it rate-limits.
 
 | | |
 |---|---|
-| **Scope** | `tuneloop-auto` only. Named traffic keeps the verbatim guarantee and its upstream errors pass through unchanged — `error.rs:3-6`, `app.rs:1213-1215`. |
+| **Scope** | `tuneloop-auto` only. Named traffic never fails over, and its upstream errors pass through unchanged — `error.rs:3-6`. It is reshaped like any other request (since 2026-10-09): a remedy changes the body, not the model, so it is not a failover. |
 | **What an option may be** | Anything the registry resolves. Same model on another provider, or a different model entirely. Not constrained at load. |
 | **Mechanism** | Both halves: an in-gateway retry onto the next option, *and* a health memo so later requests skip a known-down option at decision time. |
 | **Cooldown TTL** | A static configured value. Not derived from `anthropic-ratelimit-*`, which only one provider sends and which the §13 incident (Bedrock 503) does not carry at all. |

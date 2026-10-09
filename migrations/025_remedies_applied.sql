@@ -1,0 +1,27 @@
+-- What the gateway changed so the serving model would accept a body.
+--
+-- Remedies (crates/core/src/capability.rs) used to run on routed traffic and
+-- on alias siblings only. From this build they run on every request, named ones
+-- included, so a client that chose a model by name can have that model sent a
+-- body that differs from the one it sent: a mid-conversation `system` turn
+-- converted to a `user` one, reasoning restated as a legacy budget, an effort
+-- rung moved. That is the right answer where the configuration says the model
+-- would refuse the original -- Fireworks' qwen3.8-max failed every Claude Code
+-- turn on 2026-10-09 for want of it -- and the wrong one wherever that
+-- declaration is wrong. This column is how the second case gets seen.
+--
+-- One entry per remedy, with what it chose:
+--
+--   legacy_thinking:4096    adaptive thinking / effort restated as a budget
+--   disable_thinking        `effort: none`, said the legacy way
+--   clamp_effort:high       an effort rung the model lacks, moved to one it has
+--   system_as_user_turn     mid-conversation `system` turns, as reminders
+--
+-- Null rather than an empty array on the rows nothing was applied to, which is
+-- nearly all of them. The request blob is captured after remedies and before
+-- any wire translation, so a non-null value also says that blob is partly the
+-- gateway's rather than the client's.
+--
+-- Nullable and additive: pods on the previous build keep inserting their
+-- shorter column list through the rolling deploy.
+alter table requests add column if not exists remedies_applied text[];
