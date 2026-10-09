@@ -248,11 +248,11 @@ fn day_of(millis: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::record::{Shape, Usage};
 
-    fn record(id: &str, millis: u64) -> CaptureRecord {
+    pub(crate) fn record(id: &str, millis: u64) -> CaptureRecord {
         CaptureRecord {
             id: id.to_string(),
             received_at_ms: millis,
@@ -262,6 +262,7 @@ mod tests {
             classifier_fingerprint: None,
             failover_ms: None,
             failover_status: None,
+            remedies_applied: Vec::new(),
             inbound_protocol: "anthropic".into(),
             method: "POST".into(),
             path: "/v1/messages".into(),
