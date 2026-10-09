@@ -398,6 +398,15 @@ a type's `refused_betas`, a model's `reasoning_effort_levels` -- does nothing fo
 until its configuration is published again. Either republish every organization on a catalog
 change, or say so in the release.
 
+### The warmth probe may read a warm cache as cold
+On Azure Opus it read `cold` on turns the upstream reported 25-45k cached tokens for, which makes a
+downgrade free and skips the EV check. Kimi on Bedrock reports no cache reads at all, so it always
+reads cold. Which side is wrong is unverified.
+
+### No way to force an `llm` signal's value
+`x-tuneloop-task-type` sets nothing: only a `method: header` signal reads a header (signals.md §7).
+Correct by design, but it leaves no way to pin a label when testing rules apart from the classifier.
+
 ## Carried from the plan
 
 These are `docs/control-plane.md`'s own "Track in `TBD.md` from day one" list, restated here so one

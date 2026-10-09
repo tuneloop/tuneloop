@@ -529,17 +529,11 @@ pub enum RouteReason {
     RuleMatched,
     /// Classified — or named by the harness — and no rule matched.
     ///
-    /// **This holds the lineage where it is**, and takes the default tier only
-    /// where there is nothing to hold. The other way round was a live bug: the
-    /// no-match fallback is `default_tier`, which sits at the *top* of the
-    /// ladder, so an unmatched label read as an escalation and pulled a cheap
-    /// conversation up to the dearest tier. A turn we cannot place is the last
-    /// one that should move anything.
-    ///
-    /// `other` is the label this matters most for, and it is why the shipped
-    /// config no longer names it: the classifier answers `other` when there is
-    /// not enough in the turn to tell, which is a statement about our
-    /// confidence rather than about the work.
+    /// **Its target is the default tier**, arbitrated like a matched rule's:
+    /// escalate to it always, downgrade to it only where the EV says so. An
+    /// organization that writes rules for a few labels means "everything else"
+    /// by its default tier. On a ladder whose default is its top tier an
+    /// `other` turn escalates; name `other` in a rule to keep it cheap.
     ///
     /// Held back through R3 and R4 on purpose (see [`RouteReason::DefaultTier`])
     /// and spent here. `harness_thread` is the kind §7 deliberately leaves
@@ -1497,20 +1491,18 @@ impl Routing {
         };
 
         let (target, matched) = self.by_rules(labels.as_ref(), None, models, demands);
-        if !matched {
-            // **Nothing chose a tier, so nothing is asking us to move.** This
-            // is §8's rule everywhere else in this function -- unknown defaults
-            // to hold -- arriving at the one branch that used to ignore it, and
-            // ignoring it was a live bug rather than a preference: the
-            // no-match fallback is `default_tier`, which is the *top* of the
-            // ladder, so a label with no rule read as an escalation and pulled
-            // a cheap lineage up to Opus. A turn we cannot place is the last
-            // one that should move a conversation.
+        if !matched && (skipped || labels.is_none()) {
+            // **Nothing was labelled, so nothing is asking us to move** -- §8's
+            // rule that unknown defaults to hold. A labelled turn that no rule
+            // names is different, and goes on below: its target is the default
+            // tier, arbitrated like any other, so it escalates to it and
+            // downgrades to it only where the arithmetic says so.
             //
-            // `other` is the case this matters most for, and it is why the
-            // shipped config no longer names it: the classifier says `other`
-            // when there is not enough in the turn to tell, which is a
-            // statement about our confidence and not about the work.
+            // An unmatched label is one the organization wrote no rule for --
+            // `coding:implement` under rules naming only explore, email and
+            // plan -- and the default tier is what an operator means by
+            // "everything else". On a ladder whose default is its top tier an
+            // `other` turn escalates, so name `other` in a rule to keep it cheap.
             let reason = if skipped {
                 RouteReason::ClassifierSkipped
             } else {
@@ -3775,38 +3767,25 @@ tiers:
         );
     }
 
-    /// **A label with no rule must not move a conversation**, and before this
-    /// was fixed it moved every one of them the same way: the no-match fallback
-    /// is `default_tier`, which sits at the *top* of the ladder, so an
-    /// unmatched label read as an escalation and pulled a cheap lineage up to
-    /// Opus. §8's rule everywhere else is that unknown defaults to hold, and
-    /// this is that branch obeying it.
+    /// **A label with no rule goes to the default tier**, as an escalation
+    /// like any other: an organization that wrote rules for explore, email
+    /// and plan means "everything else" by its default tier.
     #[test]
-    fn a_label_with_no_rule_holds_the_lineage_where_it_is() {
+    fn a_label_with_no_rule_takes_the_default_tier() {
         let routing = routing(TIERS);
         // `coding:debug` is in no rule in TIERS, and the lineage is on t1 --
-        // two rungs below the default tier, so a router that applied the
-        // fallback would visibly escalate.
+        // two rungs below the default tier, so this is an escalation.
         let route = routing.resolve(
             asked("coding:debug", warm("bedrock-claude-haiku-4-5", 100_000)),
             &priced,
             &nothing(),
         );
-        assert_eq!(
-            route.model, "bedrock-claude-haiku-4-5",
-            "an unmatched label escalated the lineage to the default tier"
-        );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "bedrock-claude-opus-5");
         assert_eq!(route.reason, RouteReason::NoRule);
-        assert_eq!(
-            route.predicted.as_deref(),
-            Some("bedrock-claude-opus-5"),
-            "the counterfactual still says where the rules came out"
-        );
 
-        // The same holds with no label at all -- a gateway with no classifier
-        // should not drag a running conversation to the top of the ladder
-        // either.
+        // With no label at all it still holds -- unknown defaults to hold, so
+        // a gateway with no classifier does not drag a running conversation
+        // to the default tier.
         let unlabelled = routing.resolve(
             decides(
                 Classification::NotAttempted,
@@ -3822,7 +3801,7 @@ tiers:
     /// `writing:*` is every writing label there is and every one there will be.
     /// The alternative is a list that has to be edited whenever the
     /// classifier's enum grows, where the failure of not editing it is silent:
-    /// an unlisted label matches no rule and, from now on, holds.
+    /// an unlisted label matches no rule and lands on the default tier.
     #[test]
     fn a_glob_covers_a_whole_family_of_labels() {
         let routing = routing(
