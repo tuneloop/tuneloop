@@ -172,6 +172,12 @@ pub fn upstream_path(model_id: &str, stream: bool) -> String {
     format!("/model/{model_id}/{verb}")
 }
 
+/// Where an OpenAI-format model is served. Bedrock has no InvokeModel for these;
+/// the body keeps `model` and `stream`, so one path serves both forms.
+pub fn openai_path(client_path: &str) -> String {
+    format!("/openai{client_path}")
+}
+
 /// The path for Bedrock's CountTokens API.
 ///
 /// Separate from `upstream_path` because CountTokens is a different endpoint

@@ -300,6 +300,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bedrock_serves_openai_models_over_responses_at_openai_prices() {
+        let bedrock = ProviderType::Bedrock.spec();
+        assert_eq!(bedrock.model("claude-opus-5").unwrap().wire, None);
+        let gpt = bedrock.model("gpt-5.4").unwrap();
+        assert_eq!(gpt.upstream_id, "us.openai.gpt-5.4");
+        assert_eq!(gpt.wire, Some(Wire::OpenaiResponses));
+        let price = gpt.price.unwrap();
+        let (list, key) = (price.list.unwrap(), price.key.unwrap());
+        assert!(crate::pricing::price_for(&list, &key).is_some());
+    }
+
     /// `Capabilities` is flattened into each entry, and a flatten cannot deny
     /// unknown fields -- so a misspelled capability here would parse, declare
     /// nothing, and fail open. This walks the raw file instead. The known keys

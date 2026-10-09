@@ -66,10 +66,10 @@ The user never picks a wire. On hosts like OpenCode Go the model decides it, and
 |---|---|---|
 | `anthropic-subscription`, `anthropic-platform` | `anthropic_messages` | — |
 | `openai-subscription`, `openai-platform` | `openai_responses` | — |
-| `bedrock` | `anthropic_messages` | — (see below) |
+| `bedrock` | `anthropic_messages` | OpenAI GPT models on `openai_responses` (see below) |
 | `opencode-go` | `anthropic_messages` | GLM, Kimi K2.x, MiMo, … on `openai_chat_completions`; `gpt-5.6-luna`, `grok-4.6`, Muse Spark on `openai_responses` |
 
-**Bedrock**: wire and transport are orthogonal. `transport: bedrock` is an envelope (signing, region endpoint, path rewrite) around a body that is otherwise ordinary Anthropic Messages, so Bedrock's wire is `anthropic_messages`. A non-Claude Bedrock model on a different body format would be a catalog entry naming its own wire, exactly like OpenCode's exceptions.
+**Bedrock**: wire and transport are orthogonal. `transport: bedrock` is an envelope (signing, region endpoint, path rewrite) around a body that is otherwise ordinary Anthropic Messages, so Bedrock's wire is `anthropic_messages`. A non-Claude Bedrock model on a different body format is a catalog entry naming its own wire, exactly like OpenCode's exceptions. The OpenAI GPT entries do this (`wire: openai_responses`, priced from the `openai` list): Bedrock serves them only at `/openai/v1/responses`, with `model` and `stream` left in the body and plain SSE back, so they skip InvokeModel and keep only the signing.
 
 At runtime, `Registry::resolve` reads the wire from the resolved model instead of `providers[index].wire`; the relay / translate / refuse decision is otherwise unchanged. `apply_credential` already keys on wire, so a chat-completions model on OpenCode Go gets a bearer token while its Messages siblings get `x-api-key`, from the same credential.
 

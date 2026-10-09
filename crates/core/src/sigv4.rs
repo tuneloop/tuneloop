@@ -45,8 +45,10 @@ pub struct SignedRequest {
 
 /// Sign a POST.
 ///
-/// `path` is the raw request path as it will be sent. `host` must match the
-/// `Host` the request carries, since it is signed.
+/// `path` is the raw request path as it will be sent, with no query in it:
+/// SigV4 canonicalises the two separately, and `query` is what carries the
+/// parameters. `host` must match the `Host` the request carries, since it is
+/// signed.
 // Every argument is a distinct part of the canonical request; bundling them
 // into a struct would add ceremony without removing a decision.
 #[allow(clippy::too_many_arguments)]
@@ -87,7 +89,7 @@ pub fn sign_post(
     let canonical_request = format!(
         "POST\n{}\n{}\n{}\n{}\n{}",
         canonical_path(path),
-        query,
+        canonical_query(query),
         canonical_headers,
         signed_header_list,
         payload_hash
@@ -130,8 +132,12 @@ fn canonical_path(path: &str) -> String {
 }
 
 fn uri_encode(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.as_bytes() {
+    uri_encode_bytes(segment.as_bytes())
+}
+
+fn uri_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for byte in bytes {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(*byte as char)
@@ -140,6 +146,61 @@ fn uri_encode(segment: &str) -> String {
         }
     }
     out
+}
+
+/// The canonical query string: each name and value encoded and sorted.
+///
+/// AWS sorts after encoding, so the order here is not the order on the wire --
+/// `/v1/responses?version=2&trace=1` signs as `trace=1&version=2`. The input
+/// is already URL-encoded, so decode its escapes once before encoding the raw
+/// bytes again; a `%20` must not become `%2520`. `+` is a literal plus, not a
+/// space.
+fn canonical_query(query: &str) -> String {
+    let mut pairs: Vec<(String, String)> = query
+        .split('&')
+        .filter(|field| !field.is_empty())
+        .map(|field| {
+            let (name, value) = field.split_once('=').unwrap_or((field, ""));
+            (
+                uri_encode_bytes(&percent_decode(name)),
+                uri_encode_bytes(&percent_decode(value)),
+            )
+        })
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Decode `%XX` escapes without interpreting the bytes as text.
+fn percent_decode(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
+                out.push(high << 4 | low);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn derive_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8> {
@@ -215,8 +276,8 @@ mod tests {
 
     #[test]
     fn a_different_body_produces_a_different_signature() {
-        // SigV4 signs a hash of the payload, which is exactly why Bedrock
-        // cannot relay bytes verbatim: the body must be final before signing.
+        // SigV4 signs the payload hash, so two different bodies cannot share
+        // an authorization header even when their path and headers match.
         let a = sign(None, br#"{"model":"x"}"#);
         let b = sign(None, br#"{"model":"y"}"#);
         assert_ne!(a.authorization, b.authorization);
@@ -249,6 +310,53 @@ mod tests {
         let signed = sign(Some("FQoGZXIvYXdzEP//"), b"{}");
         assert!(signed.authorization.contains("x-amz-security-token"));
         assert_eq!(signed.session_token.as_deref(), Some("FQoGZXIvYXdzEP//"));
+    }
+
+    #[test]
+    fn query_parameters_are_sorted_after_encoding() {
+        assert_eq!(canonical_query("version=2&trace=1"), "trace=1&version=2");
+        assert_eq!(canonical_query(""), "");
+        assert_eq!(canonical_query("acl"), "acl=");
+    }
+
+    #[test]
+    fn an_already_encoded_query_is_not_encoded_twice() {
+        assert_eq!(canonical_query("q=hello%20world"), "q=hello%20world");
+        assert_eq!(canonical_query("q=%FF"), "q=%FF");
+        assert_eq!(canonical_query("q=a+b"), "q=a%2Bb");
+        assert_eq!(canonical_query("a=2&a=1&a=10"), "a=1&a=10&a=2");
+    }
+
+    #[test]
+    fn a_query_is_signed_into_the_canonical_request() {
+        // The regression: a path carrying its own query signed differently
+        // from the same path and query passed separately, and only the second
+        // is what AWS recomputes.
+        let sign = |path: &str, query: &str| {
+            sign_post(
+                &creds(None),
+                "bedrock",
+                "bedrock-runtime.us-east-1.amazonaws.com",
+                path,
+                query,
+                "application/json",
+                b"{}",
+                1_440_938_160,
+            )
+            .authorization
+        };
+        assert_eq!(
+            sign("/openai/v1/responses", "version=2&trace=1"),
+            sign("/openai/v1/responses", "trace=1&version=2")
+        );
+        assert_ne!(
+            sign("/openai/v1/responses", "trace=1"),
+            sign("/openai/v1/responses", "trace=2")
+        );
+        assert_ne!(
+            sign("/openai/v1/responses?trace=1", ""),
+            sign("/openai/v1/responses", "trace=1")
+        );
     }
 
     #[test]
