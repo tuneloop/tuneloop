@@ -197,7 +197,8 @@
           "id": "gpt-6-sol"
         },
         {
-          "id": "gpt-6-luna"
+          "id": "gpt-6-luna",
+          "decisions": "openai"
         },
         {
           "id": "gpt-5.6-sol"
@@ -1094,6 +1095,40 @@
           "upstream_id": "gpt-oss-120b",
           "price": {
             "key": "gpt-oss-120b"
+          }
+        }
+      ]
+    },
+    "typesafe": {
+      "wire": "openai_chat_completions",
+      "base_url": "https://api.typesafe.ai",
+      "billing": "metered",
+      "price_list": "decisions",
+      "models": [
+        {
+          "id": "jev-1.13",
+          "upstream_id": "jev-1.13.0",
+          "decisions": "typesafe",
+          "serves_traffic": false,
+          "price": {
+            "key": "jev-1.13"
+          }
+        }
+      ]
+    },
+    "openrouter": {
+      "wire": "openai_chat_completions",
+      "base_url": "https://openrouter.ai/api",
+      "billing": "metered",
+      "price_list": "decisions",
+      "models": [
+        {
+          "id": "jev-1.13",
+          "upstream_id": "typesafe/jev-1.13",
+          "decisions": "typesafe",
+          "serves_traffic": false,
+          "price": {
+            "key": "jev-1.13"
           }
         }
       ]

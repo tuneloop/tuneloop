@@ -196,6 +196,10 @@ export interface ProviderType {
   custom_upstream_ids: boolean
   /** Catalog model ids, in catalog order: the form's checkboxes. */
   models: string[]
+  /** The ones a `decision` classifier can name: they have a decision API. */
+  decision_models: string[]
+  /** The ones that serve no traffic: offered only as a decision classifier. */
+  decision_only_models: string[]
 }
 
 export type BareAliasFallback = 'none' | 'same_billing' | 'any'
@@ -299,6 +303,9 @@ export interface RoutingRow {
   outputTokensPerCall: number
   switchThresholdUsd: number
   healthCooldownMs: number
+  /** `llm`: any model, asked for a structured answer. `decision`: a model
+   * with a decision API (OpenAI's gpt-6-luna, TypeSafe's Jev). */
+  classifierKind: 'llm' | 'decision'
   classifierModel: string | null
   classifierTimeoutMs: number
   /** Null is the gateway's default template. */

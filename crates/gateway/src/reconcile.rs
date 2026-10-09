@@ -316,7 +316,7 @@ fn build(
     let classifier = match (&routing, &config.classifier) {
         (Some(_), Some(configured)) => {
             let resolved = registry
-                .resolve(&configured.model, config::Wire::AnthropicMessages)
+                .resolve_for_classifier(&configured.model)
                 .map_err(|e| {
                     format!("resolving the classifier model `{}`: {e}", configured.model)
                 })?;
@@ -327,6 +327,7 @@ fn build(
                 .expect("a classifier section asks a question");
             let classifier = crate::classifier::Classifier::new(
                 client.clone(),
+                configured.kind,
                 &configured.model,
                 &resolved,
                 deadline,

@@ -1,8 +1,8 @@
 # Together, Gemini, more of Bedrock, and Azure AI Foundry
 
 Extends [provider-types-and-catalog.md](provider-types-and-catalog.md);
-everything there still holds. Vertex and OpenRouter are deliberately not here
-(§8).
+everything there still holds. Vertex and OpenRouter as a traffic provider are
+deliberately not here (§8).
 
 Most of these types are catalog entries and nothing else. This note covers the
 places where "a type fixes everything but the credential and a region" does
@@ -186,7 +186,9 @@ V4.1 Flash, and the Qwen models Foundry offers (only small ones).
 ## 8. Not here, and why
 
 - **OpenRouter as a traffic provider.** Left for later: pass-through only, and
-  the cache question (its backends hold separate caches) is unresolved.
+  the cache question (its backends hold separate caches) is unresolved. The
+  `openrouter` type exists, serving only Jev to the classifier
+  ([classifier-models.md](classifier-models.md)).
 - **Vertex.** Needs a transport of its own (OAuth from a service account,
   `:streamRawPredict`).
 - **402 as a reason to fall back.** A payment failure is a misconfiguration in

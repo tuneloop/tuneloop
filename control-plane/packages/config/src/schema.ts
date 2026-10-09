@@ -249,6 +249,7 @@ export const routingSchema = z.object({
   outputTokensPerCall: z.number().int().positive().max(1_000_000).default(350),
   switchThresholdUsd: z.number().min(0).default(0),
   healthCooldownMs: z.number().int().min(1_000).max(24 * 60 * 60 * 1000).default(60_000),
+  classifierKind: z.enum(['llm', 'decision']).default('llm'),
   classifierModel: z.string().trim().max(200).nullable().default(null),
   classifierTimeoutMs: z.number().int().min(100).max(60_000).default(1_200),
 })

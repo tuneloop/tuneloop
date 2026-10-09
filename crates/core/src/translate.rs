@@ -231,7 +231,7 @@ impl Effort {
     }
 
     /// OpenAI's vocabulary. It has no `max`, so that clamps to the level below.
-    fn openai_label(self) -> &'static str {
+    pub(crate) fn openai_label(self) -> &'static str {
         match self {
             Effort::None => "none",
             Effort::Minimal => "minimal",

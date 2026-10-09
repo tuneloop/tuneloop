@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tuneloop_core::blob::AnyBlobStore;
-use tuneloop_core::config::{self, Opener, Wire};
+use tuneloop_core::config::{self, Opener};
 use tuneloop_core::record::CaptureRecord;
 use tuneloop_core::sealed::{ConfigKey, CONFIG_KEY_ENV};
 use tuneloop_core::spool::{Frame, Spool, SpoolReader};
@@ -1359,7 +1359,7 @@ fn build_worker(
     }
 
     let resolved = registry
-        .resolve(&classifier.model, Wire::AnthropicMessages)
+        .resolve_for_classifier(&classifier.model)
         .map_err(|e| format!("resolving the classifier model `{}`: {e}", classifier.model))?;
 
     classify::Worker::new(
@@ -1368,6 +1368,7 @@ fn build_worker(
         blobs.clone(),
         client.clone(),
         resolved,
+        classifier.kind,
         classifier.model,
         question,
     )

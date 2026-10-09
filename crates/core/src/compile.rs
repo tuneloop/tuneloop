@@ -678,7 +678,12 @@ fn alias_table(
     let mut order: Vec<&str> = Vec::new();
     let mut servers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (position, provider) in providers.iter().enumerate() {
-        for model in &provider.models {
+        // A decision model gets no alias: nothing a client sends can reach it.
+        for model in provider
+            .models
+            .iter()
+            .filter(|model| !model.capabilities.decision_only())
+        {
             let entry = servers.entry(model.id.as_str()).or_default();
             if entry.is_empty() {
                 order.push(model.id.as_str());

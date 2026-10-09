@@ -55,22 +55,23 @@ impl Client {
     /// A non-2xx carries the upstream's own body into the error, because the
     /// message Bedrock returns names the field it objected to and that is the
     /// whole diagnostic.
-    pub async fn post_json(
-        &self,
-        url: &str,
-        bearer: &str,
-        payload: Vec<u8>,
-    ) -> Result<serde_json::Value> {
-        let mut authorization = http::HeaderValue::from_str(&format!("Bearer {bearer}"))
-            .context("the configured Bedrock API key is not a valid header value")?;
-        authorization.set_sensitive(true);
-
-        let request = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(url)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(http::header::AUTHORIZATION, authorization)
-            .body(Full::new(bytes::Bytes::from(payload)))?;
+    /// POST a classifier call as `classify::Endpoint::call` built it --
+    /// deliberately not through the gateway's own inbound route, where each
+    /// classification would arrive as a captured request that satisfies the
+    /// queue's own predicate and schedules another.
+    pub async fn post(&self, call: &tuneloop_core::classify::Call) -> Result<serde_json::Value> {
+        let url = call.url.as_str();
+        let mut request = http::Request::builder().method(http::Method::POST).uri(url);
+        for (name, value) in &call.headers {
+            let mut value = http::HeaderValue::from_str(value).with_context(|| {
+                format!("the classifier's `{name}` is not a valid header value")
+            })?;
+            if matches!(*name, "authorization" | "x-api-key") {
+                value.set_sensitive(true);
+            }
+            request = request.header(*name, value);
+        }
+        let request = request.body(Full::new(bytes::Bytes::from(call.body.clone())))?;
 
         let response = tokio::time::timeout(TIMEOUT, self.inner.request(request))
             .await

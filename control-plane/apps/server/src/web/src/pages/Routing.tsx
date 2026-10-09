@@ -161,6 +161,7 @@ export function Routing() {
         <div id="routing-classifier" className="scroll-mt-6">
           <Classifier
             key={JSON.stringify([
+              routing.classifierKind,
               routing.classifierModel,
               routing.classifierTimeoutMs,
               routing.classifierSystemPrompt,
@@ -169,6 +170,7 @@ export function Routing() {
             ])}
             routing={routing}
             defaults={vocabulary?.classifier_defaults ?? null}
+            choices={classifierChoices(draft.rows.providers, vocabulary)}
             canEdit={canEdit}
             busy={busy}
             onDone={() => setEditing(null)}
@@ -766,6 +768,9 @@ function ClassifierView({ routing, reach, actions }: { routing: RoutingRow; reac
             model ? (
               <span className="flex flex-wrap items-center gap-2">
                 <Value>{model}</Value>
+                <span className="text-[13px] text-muted-fg">
+                  {routing.classifierKind === 'decision' ? 'decision model' : 'LLM'}
+                </span>
                 {blocked && (
                   <span className="rounded-full bg-tint-warn px-2 text-[12px] font-medium text-warn">
                     {provider} needs a credential
@@ -817,6 +822,7 @@ function fullRouting(routing: RoutingRow, changes: Partial<RoutingRow>) {
     outputTokensPerCall: routing.outputTokensPerCall,
     switchThresholdUsd: routing.switchThresholdUsd,
     healthCooldownMs: routing.healthCooldownMs,
+    classifierKind: routing.classifierKind,
     classifierModel: routing.classifierModel,
     classifierTimeoutMs: routing.classifierTimeoutMs,
     ...changes,
@@ -1537,6 +1543,31 @@ function NewSignal({
 
 type ClassifierPromptBody = { systemPrompt: string | null; userTemplate: string | null }
 
+type ClassifierKind = RoutingRow['classifierKind']
+
+/** The `provider/model` ids each classifier kind can name. */
+type ClassifierChoices = Record<ClassifierKind, string[]>
+
+/**
+ * From the providers enabled here: a decision classifier names a model with a
+ * decision API, an LLM classifier any model that serves traffic. Empty until
+ * the catalog loads, when nothing can be said about either.
+ */
+function classifierChoices(providers: ProviderRow[], vocabulary: Vocabulary | null): ClassifierChoices {
+  const choices: ClassifierChoices = { llm: [], decision: [] }
+  if (!vocabulary) return choices
+  for (const provider of providers) {
+    const type = typeOf(vocabulary, provider.providerType)
+    if (!type) continue
+    for (const { modelId } of provider.models) {
+      const ref = `${provider.providerKey}/${modelId}`
+      if (type.decision_models.includes(modelId)) choices.decision.push(ref)
+      if (!type.decision_only_models.includes(modelId)) choices.llm.push(ref)
+    }
+  }
+  return choices
+}
+
 /**
  * The classifier's model and timeout, and its two templates. The model and
  * timeout are columns of the routing row, saved through `/api/routing` as
@@ -1552,6 +1583,7 @@ type ClassifierPromptBody = { systemPrompt: string | null; userTemplate: string 
 function Classifier({
   routing,
   defaults,
+  choices,
   canEdit,
   busy,
   onSave,
@@ -1560,19 +1592,28 @@ function Classifier({
   routing: RoutingRow
   /** The gateway's templates: null until the vocabulary loads, or if it cannot. */
   defaults: Vocabulary['classifier_defaults'] | null
+  /** What each kind can name, from the providers enabled here. */
+  choices: ClassifierChoices
   canEdit: boolean
   busy: boolean
   onSave: (changes: { settings?: unknown; prompt?: ClassifierPromptBody }) => void
   onDone: () => void
 }) {
   const { classifierSystemPrompt: systemPrompt, classifierUserTemplate: userTemplate } = routing
+  const [kind, setKind] = useState<ClassifierKind>(routing.classifierKind)
   const [model, setModel] = useState(routing.classifierModel ?? '')
   const [timeoutMs, setTimeoutMs] = useState(String(routing.classifierTimeoutMs))
+  // The saved model stays offered even if it is no longer enabled anywhere,
+  // so opening the form never silently changes it.
+  const offered = [...choices[kind]]
+  if (model && kind === routing.classifierKind && !offered.includes(model)) offered.unshift(model)
   const [system, setSystem] = useState(systemPrompt ?? defaults?.system_prompt ?? '')
   const [user, setUser] = useState(userTemplate ?? defaults?.user_template ?? '')
 
   const settingsDirty =
-    model.trim() !== (routing.classifierModel ?? '') || timeoutMs !== String(routing.classifierTimeoutMs)
+    kind !== routing.classifierKind ||
+    model.trim() !== (routing.classifierModel ?? '') ||
+    timeoutMs !== String(routing.classifierTimeoutMs)
   const orNull = (text: string, fallback: string) => (text === fallback ? null : text)
   const prompt: ClassifierPromptBody | null = defaults && {
     systemPrompt: orNull(system, defaults.system_prompt),
@@ -1588,14 +1629,46 @@ function Classifier({
         <EditToggle open onClick={onDone} />
       </CardHeader>
       <CardBody className="flex flex-col gap-4">
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Model" hint="Blank publishes no classifier and leaves turns unlabelled.">
-            <Input
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
+        <div className="grid gap-4 sm:grid-cols-3">
+          <Field
+            label="Kind"
+            hint={
+              kind === 'decision'
+                ? 'A model that picks among the labels and answers with probabilities. Cheaper and faster than an LLM.'
+                : 'Any model a provider serves, asked for the labels as structured output.'
+            }
+          >
+            <Select
+              value={kind}
               disabled={!canEdit}
-              placeholder="claude-haiku-4-5"
-            />
+              onChange={(e) => {
+                const next = e.target.value as ClassifierKind
+                setKind(next)
+                if (!choices[next].includes(model)) setModel('')
+              }}
+            >
+              <option value="llm">LLM</option>
+              <option value="decision">Decision model</option>
+            </Select>
+          </Field>
+          <Field
+            label="Model"
+            hint={
+              offered.length === 0
+                ? kind === 'decision'
+                  ? 'No decision model is enabled. Add an OpenAI provider with gpt-6-luna, or a TypeSafe or OpenRouter provider with Jev, on Providers.'
+                  : 'No model is enabled. Add a provider on Providers.'
+                : 'None publishes no classifier and leaves turns unlabelled.'
+            }
+          >
+            <Select value={model} onChange={(e) => setModel(e.target.value)} disabled={!canEdit}>
+              <option value="">None</option>
+              {offered.map((ref) => (
+                <option key={ref} value={ref}>
+                  {ref}
+                </option>
+              ))}
+            </Select>
           </Field>
           <Field label="Timeout (ms)">
             <Input
@@ -1661,6 +1734,7 @@ function Classifier({
                 onSave({
                   settings: settingsDirty
                     ? fullRouting(routing, {
+                        classifierKind: kind,
                         classifierModel: model.trim() || null,
                         classifierTimeoutMs: Number(timeoutMs),
                       })

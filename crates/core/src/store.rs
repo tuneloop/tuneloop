@@ -482,6 +482,47 @@ impl Store {
             .collect())
     }
 
+    /// The labels of the turn before `request_id` in its lineage -- the same
+    /// session and agent -- when that turn was labelled.
+    ///
+    /// What a continuation is labelled with. The request path routes a turn
+    /// the classifier says continues the task in flight on the lineage's
+    /// pinned labels; the worker has no pin, so it reads the previous labelled
+    /// turn instead, and the two agree on what "the task in flight" was. The
+    /// worker labels oldest first, one at a time, so that turn is labelled
+    /// before this one is reached -- by the worker, or by the request path if
+    /// it was routed. `None` for a lineage's first turn, a request with no
+    /// session id, or a previous turn that failed to label.
+    pub async fn previous_labels(
+        &self,
+        org_id: &str,
+        request_id: &str,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        let row = self
+            .client
+            .query_opt(
+                "select prior.signals
+                   from requests me
+                   join requests prior
+                     on prior.org_id = me.org_id
+                    and prior.session_id = me.session_id
+                    and prior.agent_id is not distinct from me.agent_id
+                    and prior.received_at < me.received_at
+                  where me.id = $2
+                    and me.org_id = $1
+                    and me.session_id is not null
+                    and prior.turn_kind in ('user', 'subagent')
+                    and prior.classifier_status = 'ok'
+                    and prior.signals is not null
+                  order by prior.received_at desc
+                  limit 1",
+                &[&org_id, &request_id],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(row.map(|row| row.get(0)))
+    }
+
     /// Hand back rows a previous run of *this organization's* worker claimed
     /// and did not finish.
     ///
@@ -1396,6 +1437,63 @@ mod postgres_backed {
             )
             .await
             .expect("queueing a turn");
+    }
+
+    /// A continuation is labelled as the task it continues: the lookup finds
+    /// the previous *labelled* turn of the same session and agent, and nothing
+    /// from another session, another agent, a later turn or a failed label.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_continuation_finds_the_previous_labelled_turn_of_its_lineage() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        let turn = |id: &'static str,
+                    age_s: i64,
+                    session: &'static str,
+                    agent: Option<&'static str>,
+                    status: &'static str,
+                    task: &'static str| {
+            let store = &store;
+            async move {
+                queued(store, id, "org_alpha", age_s).await;
+                store
+                    .client
+                    .execute(
+                        "update requests set session_id = $2, agent_id = $3,
+                             classifier_status = $4,
+                             signals = jsonb_build_object('task_type', $5::text)
+                         where id = $1",
+                        &[&id, &session, &agent, &status, &task],
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        turn("plan", 50, "s1", None, "ok", "coding:plan").await;
+        turn("implement", 40, "s1", None, "ok", "coding:implement").await;
+        turn("broken", 35, "s1", None, "parse", "other").await;
+        turn("other-agent", 32, "s1", Some("a1"), "ok", "coding:explore").await;
+        turn("other-session", 31, "s2", None, "ok", "writing:email").await;
+        turn("ok-go-on", 30, "s1", None, "running", "other").await;
+        turn("later", 10, "s1", None, "ok", "coding:testing").await;
+
+        let found = store
+            .previous_labels("org_alpha", "ok-go-on")
+            .await
+            .unwrap();
+        assert_eq!(
+            found,
+            Some(serde_json::json!({ "task_type": "coding:implement" }))
+        );
+
+        assert_eq!(
+            store.previous_labels("org_alpha", "plan").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.previous_labels("org_beta", "ok-go-on").await.unwrap(),
+            None
+        );
     }
 
     async fn status_of(store: &Store, id: &str) -> Option<String> {

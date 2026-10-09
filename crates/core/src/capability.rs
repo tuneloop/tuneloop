@@ -115,6 +115,32 @@ pub struct Capabilities {
     /// because Anthropic's window covers input and output together.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<u64>,
+    /// The decision API that answers for this model, when one does: a typed
+    /// choice among supplied values rather than generated text. What a
+    /// `kind: decision` classifier calls (see [`DecisionApi`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<DecisionApi>,
+    /// Whether this model serves traffic at all. `false` is a decision-only
+    /// model -- TypeSafe's Jev has no chat endpoint -- which can answer the
+    /// classifier and nothing else: no tier, alias, `/v1/models` entry or
+    /// named request reaches it. Absent is the ordinary model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serves_traffic: Option<bool>,
+}
+
+/// Which decision API a model is reached through. Both take a context and a
+/// set of named questions and answer each with a supplied value and its
+/// probability; they differ in spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionApi {
+    /// OpenAI's `POST /v1/decisions` (beta, 2026-10-06): `input` and a list of
+    /// `predicate` / `choice` / `score` questions.
+    Openai,
+    /// TypeSafe's `POST /v1/systemone` (2026-09-15), also served by OpenRouter
+    /// under the same path: `state` and a map of `noul` / `choice` / `score`
+    /// questions.
+    Typesafe,
 }
 
 impl Capabilities {
@@ -142,6 +168,8 @@ impl Capabilities {
                 .clone()
                 .or_else(|| self.reasoning_effort_levels.clone()),
             max_input_tokens: over.max_input_tokens.or(self.max_input_tokens),
+            decisions: over.decisions.or(self.decisions),
+            serves_traffic: over.serves_traffic.or(self.serves_traffic),
         }
     }
 }
@@ -386,7 +414,16 @@ impl Capabilities {
     /// skip building [`Demands`] for it entirely — which is what keeps the
     /// request path for every un-annotated model exactly as cheap as it was.
     pub fn declares_nothing(&self) -> bool {
-        *self == Capabilities::default()
+        Capabilities {
+            decisions: None,
+            serves_traffic: None,
+            ..self.clone()
+        } == Capabilities::default()
+    }
+
+    /// Whether this is a decision-only model, which no traffic may reach.
+    pub fn decision_only(&self) -> bool {
+        self.serves_traffic == Some(false)
     }
 
     /// Whether [`LONG_CONTEXT_BETA`] must come off before this model sees it.
@@ -694,6 +731,7 @@ mod tests {
             supports_mid_conversation_system: Some(false),
             reasoning_effort_levels: None,
             max_input_tokens: None,
+            ..Capabilities::default()
         }
     }
 

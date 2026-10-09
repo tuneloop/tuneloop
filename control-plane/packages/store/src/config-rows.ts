@@ -100,6 +100,7 @@ export async function readRouting(db: DB, orgId: string): Promise<RoutingRow | n
     `SELECT model_id AS "modelId", default_tier AS "defaultTier",
             horizon_calls AS "horizonCalls", output_tokens_per_call AS "outputTokensPerCall",
             switch_threshold_usd AS "switchThresholdUsd", health_cooldown_ms AS "healthCooldownMs",
+            classifier_kind AS "classifierKind",
             classifier_model AS "classifierModel", classifier_timeout_ms AS "classifierTimeoutMs",
             classifier_system_prompt AS "classifierSystemPrompt",
             classifier_user_template AS "classifierUserTemplate"

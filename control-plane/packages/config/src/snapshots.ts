@@ -149,6 +149,7 @@ const ROUTING: RoutingRow = {
   outputTokensPerCall: 350,
   switchThresholdUsd: 0,
   healthCooldownMs: 60000,
+  classifierKind: 'llm' as const,
   classifierModel: null,
   classifierTimeoutMs: 1200,
   classifierSystemPrompt: null,

@@ -855,6 +855,7 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         record.classifier_input_tokens = Some(outcome.input_tokens);
         record.classifier_output_tokens = Some(outcome.output_tokens);
         record.classifier_cost_usd = outcome.cost_usd;
+        record.classifier_new_task = outcome.starts_new_task;
     }
     record
 }
@@ -953,6 +954,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         classifier_input_tokens: None,
         classifier_output_tokens: None,
         classifier_cost_usd: None,
+        classifier_new_task: None,
         turn_kind: None,
         harness_prompt_kind: None,
         turn_id: None,
@@ -1193,6 +1195,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         classifier_input_tokens: None,
         classifier_output_tokens: None,
         classifier_cost_usd: None,
+        classifier_new_task: None,
         turn_kind: None,
         harness_prompt_kind: None,
         turn_id: None,

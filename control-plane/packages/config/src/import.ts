@@ -200,6 +200,7 @@ function routingEntry(vocabulary: Vocabulary) {
 
 const classifierEntry = z
   .object({
+    kind: z.enum(['llm', 'decision']).optional(),
     model: z.string().trim().min(1).max(200),
     timeout_ms: z.number().int().min(100).max(60_000).optional(),
     system_prompt: z.string().max(50_000).optional(),
@@ -253,6 +254,7 @@ export interface ImportedRouting {
   outputTokensPerCall: number
   switchThresholdUsd: number
   healthCooldownMs: number
+  classifierKind: 'llm' | 'decision'
   classifierModel: string | null
   classifierTimeoutMs: number
   classifierSystemPrompt: string | null
@@ -479,6 +481,7 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
         switchThresholdUsd:
           ladder!.switch_threshold_usd ?? ROUTING_DEFAULTS.switchThresholdUsd,
         healthCooldownMs: ladder!.health_cooldown_ms ?? ROUTING_DEFAULTS.healthCooldownMs,
+        classifierKind: doc.classifier?.kind ?? 'llm',
         classifierModel: doc.classifier?.model ?? null,
         classifierTimeoutMs: doc.classifier?.timeout_ms ?? ROUTING_DEFAULTS.classifierTimeoutMs,
         classifierSystemPrompt: doc.classifier?.system_prompt ?? null,

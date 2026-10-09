@@ -407,6 +407,15 @@ reads cold. Which side is wrong is unverified.
 `x-tuneloop-task-type` sets nothing: only a `method: header` signal reads a header (signals.md §7).
 Correct by design, but it leaves no way to pin a label when testing rules apart from the classifier.
 
+### Classifier
+- **`classifier_new_task` is in the spool record only**, not a `requests` column, so the usage
+  screen cannot show how often a turn was routed on its lineage's pinned labels.
+- **Accuracy on real traffic is unmeasured.** The comparison in docs/classifier-models.md §5 is eight
+  synthetic turns. Replay captured Claude Code turns through each classifier before choosing one for
+  production.
+- **Jev on OpenRouter is a preview.** OpenRouter documents `/api/alpha/decisions`; this gateway uses
+  the TypeSafe-compatible `/v1/systemone`. Either may change before it leaves preview.
+
 ## Carried from the plan
 
 These are `docs/control-plane.md`'s own "Track in `TBD.md` from day one" list, restated here so one

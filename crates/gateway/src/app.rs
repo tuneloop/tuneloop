@@ -1690,6 +1690,7 @@ async fn route_auto(
         sized,
         warmth,
         declared_ttl,
+        labels: pinned_labels,
     } = standing;
     // §2 prices a downgrade against what the target already holds, and this is
     // where that answer joins the decision. Applied after the join because the
@@ -1726,6 +1727,14 @@ async fn route_auto(
             // Every field or none: `labels_of` reads one tool call and refuses
             // a partial answer.
             let classification = match outcome.labels.clone() {
+                // The classifier's two answers, combined here rather than in
+                // its prompt: a turn that continues the task in flight routes
+                // on the labels that task was decided on, and only new work
+                // on its own. With nothing pinned there is nothing to
+                // continue, and the turn's labels stand.
+                Some(_) if outcome.continues() && !pinned_labels.is_empty() => {
+                    Classification::Labelled(pinned_labels.clone())
+                }
                 Some(labels) => Classification::Labelled(labels),
                 None => {
                     tracing::warn!(
@@ -2060,15 +2069,23 @@ async fn incumbent_of<'a>(
     // The size travels beside the lookup rather than inside it: `PinLookup` is
     // the branch table's input and answers *what is this lineage running on*,
     // which a number about the conversation's size is no part of.
-    let (pin, sized) = match pins.read(&key, now_ms).await {
-        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
-        Ok(None) => (PinLookup::Missing, None),
+    let (pin, sized, labels) = match pins.read(&key, now_ms).await {
+        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens, pin.signals),
+        Ok(None) => (
+            PinLookup::Missing,
+            None,
+            tuneloop_core::signal::Labels::new(),
+        ),
         Err(error) => {
             // Degraded, not failed. §8 is explicit that this must not be read
             // as a miss on the inheriting path; on this one the two happen to
             // agree, because neither leaves anything to hold against.
             tracing::warn!(%error, "pin table unavailable on read; deciding with no incumbent");
-            (PinLookup::Unavailable, None)
+            (
+                PinLookup::Unavailable,
+                None,
+                tuneloop_core::signal::Labels::new(),
+            )
         }
     };
 
@@ -2076,7 +2093,7 @@ async fn incumbent_of<'a>(
     // before any arithmetic -- so neither needs candidate warmth either, and the
     // probes below are naturally scoped to the requests that can use them.
     let (PinLookup::Found(model), Some(value)) = (&pin, parsed) else {
-        return Incumbency::inherited(pin, sized);
+        return Incumbency::inherited(pin, sized, labels);
     };
 
     // The incumbent has to resolve before it can be probed, because the scope
@@ -2084,7 +2101,7 @@ async fn incumbent_of<'a>(
     // longer serves has nothing to probe and nothing to hold: `arbitrate`
     // reaches the same place through §3's orphan rule.
     let Ok(resolved) = registry.resolve(model, protocol) else {
-        return Incumbency::inherited(pin.clone(), sized);
+        return Incumbency::inherited(pin.clone(), sized, labels);
     };
     let scope = CacheScope::new(tenant, &resolved.provider_id, &resolved.upstream_model);
     let anchors: Anchors = cache::anchors_of(value, wire);
@@ -2154,6 +2171,7 @@ async fn incumbent_of<'a>(
 
     Incumbency {
         declared_ttl: anchors.declared_tip_ttl_ms().map(CacheTtl::from_ms),
+        labels,
         pin: pin.clone(),
         incumbent: Incumbent::Running {
             model: model.clone(),
@@ -2191,17 +2209,26 @@ struct Incumbency {
     /// The TTL on the client's last breakpoint, read off the same `Anchors`
     /// the probes used. See [`write_ttl`] for what it decides.
     declared_ttl: Option<CacheTtl>,
+    /// What the decision this lineage runs on was labelled. A turn the
+    /// classifier says continues the task in flight is routed on these rather
+    /// than on its own labels.
+    labels: tuneloop_core::signal::Labels,
 }
 
 impl Incumbency {
     /// Nothing to hold against, and therefore nothing to price.
-    fn inherited(pin: PinLookup, sized: Option<u64>) -> Self {
+    fn inherited(
+        pin: PinLookup,
+        sized: Option<u64>,
+        labels: tuneloop_core::signal::Labels,
+    ) -> Self {
         Self {
             pin,
             incumbent: Incumbent::None,
             sized,
             warmth: HashMap::new(),
             declared_ttl: None,
+            labels,
         }
     }
 }
@@ -4952,6 +4979,7 @@ providers:
         };
         crate::classifier::Classifier::new(
             crate::client::build(),
+            tuneloop_core::classify::ClassifierKind::Llm,
             "bedrock-claude-haiku-4-5",
             &resolved,
             deadline,

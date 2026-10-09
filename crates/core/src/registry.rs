@@ -55,6 +55,13 @@ pub enum ResolveError {
          enumerates every model it serves"
     )]
     GlobNotAllowed { provider: String, pattern: String },
+    /// A model that answers decision questions only -- TypeSafe's Jev -- named
+    /// for traffic: a tier, an alias, or a request.
+    #[error(
+        "`{model}` is a decision model: it answers the routing classifier (`classifier.kind: \
+         decision`) and serves no requests"
+    )]
+    DecisionOnly { model: String },
     #[error("provider `{provider}` lists the model `{model}` twice")]
     DuplicateModel { provider: String, model: String },
     #[error("the alias `{alias}` is defined twice")]
@@ -442,6 +449,9 @@ impl Registry {
         let mut names: Vec<String> = self
             .exact
             .iter()
+            // A decision model answers the classifier and nothing a client
+            // could send it.
+            .filter(|(_, entry)| !entry.capabilities.decision_only())
             .map(|(name, entry)| spelled(name, entry.context_1m))
             .chain(
                 self.aliases
@@ -506,6 +516,21 @@ impl Registry {
     /// bare id -- an unstripped suffix silently missing the exact match would
     /// route a Bedrock-picked model straight past Bedrock.
     pub fn resolve(&self, model: &str, wire: Wire) -> Result<Resolved, ResolveError> {
+        self.resolve_inner(model, Some(wire), false)
+    }
+
+    /// The model the classifier names, at its own wire, decision-only models
+    /// included: the one caller a decision model is for.
+    pub fn resolve_for_classifier(&self, model: &str) -> Result<Resolved, ResolveError> {
+        self.resolve_inner(model, None, true)
+    }
+
+    fn resolve_inner(
+        &self,
+        model: &str,
+        wire: Option<Wire>,
+        decision_only_allowed: bool,
+    ) -> Result<Resolved, ResolveError> {
         let model = strip_1m_suffix(model);
         let model = self
             .aliases
@@ -544,6 +569,12 @@ impl Registry {
             });
         };
 
+        if found.capabilities.decision_only() && !decision_only_allowed {
+            return Err(ResolveError::DecisionOnly {
+                model: model.to_string(),
+            });
+        }
+        let wire = wire.unwrap_or(found.wire);
         let provider = &self.providers[found.provider];
         let translate = if found.wire == wire {
             None
@@ -592,8 +623,9 @@ impl Registry {
             .filter_map(|id| {
                 let entry = &self.exact[id];
                 // Resolved at the model's own wire so no adapter question
-                // arises; this is about the model, not a caller.
-                self.resolve(id, entry.wire).ok()
+                // arises; this is about the model, not a caller -- and so a
+                // decision model is included, priced like any other.
+                self.resolve_inner(id, Some(entry.wire), true).ok()
             })
             .collect()
     }

@@ -103,6 +103,8 @@ export function compile(rows: ConfigRows): CompiledConfig {
         model: routing.classifierModel,
         timeout_ms: routing.classifierTimeoutMs,
       }
+      // Omitted at its default, as the gateway reads an absent kind.
+      if (routing.classifierKind === 'decision') classifier.kind = 'decision'
       // Omitted when null, which is the gateway's own default -- and the
       // gateway drops one equal to the default too, so "modified from
       // default" is a null test on the row and nothing else.

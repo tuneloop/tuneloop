@@ -63,6 +63,7 @@ const VOCABULARY: Vocabulary = {
   transport: ['http', 'bedrock'],
   billing: ['metered', 'subscription'],
   credential_kind: ['api_key', 'bedrock_bearer', 'aws'],
+  classifier_kind: ["llm", "decision"],
   reasoning_effort: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   provider_type: [
     {
@@ -73,6 +74,8 @@ const VOCABULARY: Vocabulary = {
       endpoint_example: null,
       custom_upstream_ids: false,
       models: ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'],
+      decision_models: [],
+      decision_only_models: [],
     },
     {
       id: 'anthropic-platform',
@@ -82,6 +85,8 @@ const VOCABULARY: Vocabulary = {
       endpoint_example: null,
       custom_upstream_ids: false,
       models: ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5'],
+      decision_models: [],
+      decision_only_models: [],
     },
     {
       id: 'bedrock',
@@ -91,6 +96,8 @@ const VOCABULARY: Vocabulary = {
       endpoint_example: null,
       custom_upstream_ids: false,
       models: ['claude-opus-5', 'claude-haiku-4-5'],
+      decision_models: [],
+      decision_only_models: [],
     },
   ],
 }

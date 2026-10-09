@@ -89,6 +89,12 @@ pub enum ConfigError {
         #[source]
         source: Box<crate::registry::ResolveError>,
     },
+    #[error("the `classifier:` model `{model}` cannot answer the classifier: {source}")]
+    ClassifierUnreachable {
+        model: String,
+        #[source]
+        source: Box<crate::classify::EndpointError>,
+    },
     #[error(transparent)]
     Routing(#[from] Box<crate::routing::RoutingError>),
     #[error(transparent)]
@@ -647,6 +653,10 @@ pub struct AliasOption {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Classifier {
+    /// Whether `model` is asked as an LLM or as a decision model. Absent is
+    /// `llm`, which is what every classifier was before decision models.
+    #[serde(default)]
+    pub kind: crate::classify::ClassifierKind,
     pub model: String,
     /// How long the request path waits for a label before giving up and
     /// holding what the lineage was already running on (§8).
@@ -1056,12 +1066,29 @@ impl Config {
     pub fn check_models(&self, registry: &Registry) -> Result<(), ConfigError> {
         self.check_signals()?;
         if let Some(classifier) = &self.classifier {
-            registry
-                .resolve(&classifier.model, Wire::AnthropicMessages)
-                .map_err(|source| ConfigError::ClassifierUnresolvable {
+            let resolved =
+                registry
+                    .resolve_for_classifier(&classifier.model)
+                    .map_err(|source| ConfigError::ClassifierUnresolvable {
+                        model: classifier.model.clone(),
+                        source: Box::new(source),
+                    })?;
+            // The call itself, built as the request path would build it: the
+            // protocol, the URL and the credential. What cannot be called is
+            // refused here rather than discovered on a developer's turn. A
+            // provider whose credential is not set yet is a different refusal,
+            // made elsewhere, and not this one's to repeat.
+            let unset = matches!(
+                crate::classify::Endpoint::resolve(classifier.kind, &classifier.model, &resolved),
+                Err(crate::classify::EndpointError::NoCredential { .. })
+            ) && resolved.credential_absent;
+            if !unset {
+                crate::classify::Endpoint::resolve(classifier.kind, &classifier.model, &resolved)
+                    .map_err(|source| ConfigError::ClassifierUnreachable {
                     model: classifier.model.clone(),
                     source: Box::new(source),
                 })?;
+            }
         }
         if let Some(routing) = &self.routing {
             routing.check().map_err(Box::new)?;
@@ -1249,6 +1276,7 @@ mod tests {
         assert_eq!(
             config.classifier,
             Some(Classifier {
+                kind: crate::classify::ClassifierKind::Llm,
                 model: "bedrock-claude-haiku-4-5".into(),
                 timeout_ms: 1_200,
                 system_prompt: None,

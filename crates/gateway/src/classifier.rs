@@ -43,7 +43,7 @@
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tuneloop_core::classify::{self, ClassifyError, Endpoint, Question};
+use tuneloop_core::classify::{self, ClassifierKind, ClassifyError, Endpoint, Question};
 use tuneloop_core::config::Wire;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
@@ -84,6 +84,10 @@ pub struct Outcome {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: Option<f64>,
+    /// The probability the turn starts a new task (a decision model's), or
+    /// 1.0 / 0.0 (an LLM's answer). `None` when the call did not say, which
+    /// reads as new: the labels then stand on their own.
+    pub starts_new_task: Option<f64>,
 }
 
 impl Outcome {
@@ -98,7 +102,15 @@ impl Outcome {
             input_tokens: 0,
             output_tokens: 0,
             cost_usd: None,
+            starts_new_task: None,
         }
+    }
+
+    /// Whether this turn continues the task in flight, by the classifier's own
+    /// answer. Below one half: the coin-flip cases go to "new", because the
+    /// expensive mistake is the escalation a continuation would hold back.
+    pub fn continues(&self) -> bool {
+        self.starts_new_task.is_some_and(|p| p < 0.5)
     }
 
     /// Whether this ran out of time, as opposed to answering badly. §8 gives
@@ -132,7 +144,7 @@ pub struct Classifier {
     /// a change in `classifier_model` rather than being folded into the
     /// upstream name.
     model_id: String,
-    /// The price list and key, as `Resolved::price_key` answers them.
+    /// The price list and key, as [`Endpoint::price_key`] answers them.
     price_key: (String, String),
     deadline: Duration,
     /// What this organization asks: its `llm` signals and its templates.
@@ -148,20 +160,19 @@ impl Classifier {
     /// *worker* and does no routing at all.
     pub fn new(
         client: TransportClient,
+        kind: ClassifierKind,
         model_id: &str,
         resolved: &Resolved,
         deadline: Duration,
         question: Question,
     ) -> Result<Self, classify::EndpointError> {
+        let endpoint = Endpoint::resolve(kind, model_id, resolved)?;
         Ok(Self {
             question,
             client,
-            endpoint: Endpoint::resolve(model_id, resolved)?,
+            price_key: endpoint.price_key(resolved),
+            endpoint,
             model_id: model_id.to_string(),
-            price_key: {
-                let (list, key) = resolved.price_key();
-                (list.to_string(), key.to_string())
-            },
             deadline,
         })
     }
@@ -199,15 +210,12 @@ impl Classifier {
             );
         };
 
-        let invoke = self.question.invoke_body(&context);
-        let payload = match serde_json::to_vec(&invoke) {
-            Ok(payload) => payload,
-            Err(error) => {
-                return Outcome::failed(&self.model_id, PARSE, error.to_string(), started.elapsed())
-            }
-        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let call = self.endpoint.call(&self.question, &context, now);
 
-        let response = match tokio::time::timeout(self.deadline, self.invoke(payload)).await {
+        let response = match tokio::time::timeout(self.deadline, self.invoke(call)).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
                 return Outcome::failed(
@@ -233,8 +241,8 @@ impl Classifier {
         };
 
         let took = started.elapsed();
-        let labels = match self.question.labels_of(&response) {
-            Ok(labels) => labels,
+        let answer = match self.endpoint.answer(&self.question, &response) {
+            Ok(answer) => answer,
             // `NoToolCall` and the off-enum refusal. Both are refusals rather
             // than coercions — a label outside the enum recorded as `other`
             // would be indistinguishable from a legitimate `other`, which is
@@ -249,7 +257,7 @@ impl Classifier {
             }
         };
 
-        let usage = classify::usage_of(&response);
+        let usage = answer.usage;
         // Priced through the same table as served traffic. The classifier's own
         // spend is the easiest cost in this system to forget, and it is charged
         // per routed turn rather than per session.
@@ -269,7 +277,8 @@ impl Classifier {
         );
 
         Outcome {
-            labels: Some(labels),
+            labels: Some(answer.labels),
+            starts_new_task: answer.starts_new_task,
             fingerprint: Some(self.question.fingerprint().to_string()),
             model: self.model_id.clone(),
             status: OK,
@@ -281,19 +290,21 @@ impl Classifier {
         }
     }
 
-    /// One non-streaming Bedrock `InvokeModel` call.
-    async fn invoke(&self, payload: Vec<u8>) -> anyhow::Result<Value> {
-        let mut authorization =
-            http::HeaderValue::from_str(&format!("Bearer {}", self.endpoint.bearer))
-                .map_err(|_| anyhow::anyhow!("the Bedrock API key is not a valid header value"))?;
-        authorization.set_sensitive(true);
-
-        let request = http::Request::builder()
+    /// One non-streaming call, as [`Endpoint::call`] spelled it.
+    async fn invoke(&self, call: classify::Call) -> anyhow::Result<Value> {
+        let mut request = http::Request::builder()
             .method(http::Method::POST)
-            .uri(&self.endpoint.url)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(http::header::AUTHORIZATION, authorization)
-            .body(http_body_util::Full::new(bytes::Bytes::from(payload)))?;
+            .uri(&call.url);
+        for (name, value) in &call.headers {
+            let mut value = http::HeaderValue::from_str(value).map_err(|_| {
+                anyhow::anyhow!("the classifier's `{name}` is not a valid header value")
+            })?;
+            if matches!(*name, "authorization" | "x-api-key") {
+                value.set_sensitive(true);
+            }
+            request = request.header(*name, value);
+        }
+        let request = request.body(http_body_util::Full::new(bytes::Bytes::from(call.body)))?;
 
         let response = self.client.request(request).await?;
         let status = response.status();
@@ -340,6 +351,7 @@ mod tests {
     fn classifier(resolved: &Resolved) -> Classifier {
         Classifier::new(
             crate::client::build(),
+            ClassifierKind::Llm,
             "bedrock-claude-haiku-4-5",
             resolved,
             Duration::from_millis(1_200),
@@ -364,7 +376,8 @@ mod tests {
     /// would read as "the classifier is down" rather than as a config error.
     #[test]
     fn the_endpoint_names_the_upstream_model_and_the_non_streaming_call() {
-        let endpoint = Endpoint::resolve("bedrock-claude-haiku-4-5", &bedrock()).unwrap();
+        let endpoint =
+            Endpoint::resolve(ClassifierKind::Llm, "bedrock-claude-haiku-4-5", &bedrock()).unwrap();
         assert!(
             endpoint.url.starts_with("https://bedrock-runtime."),
             "{endpoint:?}"
@@ -379,34 +392,50 @@ mod tests {
         );
     }
 
-    /// Refused at construction, which is the earliest anything can say so —
-    /// and `main` builds this before the listener binds, so an unsupported
-    /// transport stops the process rather than failing the first developer ask
-    /// that needed a decision.
+    /// Any provider can classify now, each over its own wire: an Anthropic
+    /// host with its own header, GPT on Bedrock over Responses, and a
+    /// subscription that forwards each caller's credential is the one refused
+    /// -- the classifier has no caller to borrow one from.
     #[test]
-    fn a_non_bedrock_classifier_is_refused_where_it_is_built() {
-        let mut http = bedrock();
-        http.transport = Transport::Http;
-        http.credential = Credential::ApiKey("sk-test".to_string());
-        let built = Classifier::new(
-            crate::client::build(),
-            "claude-haiku-4-5",
-            &http,
-            Duration::from_millis(1_200),
-            Question::seed(),
+    fn a_classifier_is_reached_over_whatever_its_model_speaks() {
+        let mut anthropic = bedrock();
+        anthropic.transport = Transport::Http;
+        anthropic.base_url = "https://api.anthropic.com".to_string();
+        anthropic.credential = Credential::ApiKey("sk-test".to_string());
+        let endpoint = Endpoint::resolve(
+            ClassifierKind::Llm,
+            "anthropic/claude-haiku-4-5",
+            &anthropic,
+        )
+        .unwrap();
+        assert_eq!(endpoint.url, "https://api.anthropic.com/v1/messages");
+        assert_eq!(endpoint.protocol, classify::Protocol::Messages);
+
+        let mut gpt = bedrock();
+        gpt.wire = Wire::OpenaiResponses;
+        gpt.base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/openai".to_string();
+        let endpoint = Endpoint::resolve(ClassifierKind::Llm, "bedrock/gpt-5.5", &gpt).unwrap();
+        assert_eq!(
+            endpoint.url,
+            "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses"
         );
-        assert!(
-            matches!(
-                built.as_ref().err(),
-                Some(classify::EndpointError::UnsupportedTransport { .. })
+
+        let mut forwarded = anthropic.clone();
+        forwarded.credential = Credential::None;
+        assert!(matches!(
+            Endpoint::resolve(
+                ClassifierKind::Llm,
+                "anthropic/claude-haiku-4-5",
+                &forwarded
             ),
-            "only bedrock is implemented: {:?}",
-            built.as_ref().err()
-        );
+            Err(classify::EndpointError::NoCredential { .. })
+        ));
     }
 
+    /// AWS access keys sign the call for the host's own service, rather than
+    /// being refused as they were when only a Bedrock API key worked.
     #[test]
-    fn a_bedrock_provider_with_no_bearer_token_is_refused_too() {
+    fn an_access_key_signs_the_classifier_call() {
         let mut aws = bedrock();
         aws.credential = Credential::Aws {
             access_key: "AKIA".to_string(),
@@ -414,43 +443,48 @@ mod tests {
             session_token: None,
             region: "us-east-1".to_string(),
         };
-        let built = Classifier::new(
-            crate::client::build(),
-            "bedrock-claude-haiku-4-5",
-            &aws,
-            Duration::from_millis(1_200),
-            Question::seed(),
+        let endpoint =
+            Endpoint::resolve(ClassifierKind::Llm, "bedrock-claude-haiku-4-5", &aws).unwrap();
+        let call = endpoint.call(
+            &Question::seed(),
+            &classify::extract(
+                Wire::AnthropicMessages,
+                |_| None,
+                &serde_json::json!({"messages": [{"role": "user", "content": "plan it"}]}),
+            )
+            .unwrap(),
+            1_791_500_000,
+        );
+        let authorization = call
+            .headers
+            .iter()
+            .find(|(name, _)| *name == "authorization")
+            .map(|(_, value)| value.as_str())
+            .unwrap();
+        assert!(
+            authorization.starts_with("AWS4-HMAC-SHA256"),
+            "{authorization}"
         );
         assert!(
-            matches!(
-                built.as_ref().err(),
-                Some(classify::EndpointError::NoBearerToken { .. })
-            ),
-            "SigV4 for the classifier is not implemented: {:?}",
-            built.as_ref().err()
+            authorization.contains("/bedrock/aws4_request"),
+            "{authorization}"
         );
+        assert!(call.headers.iter().any(|(name, _)| *name == "x-amz-date"));
     }
 
+    /// A continuation is the classifier saying so, below one half; a coin
+    /// flip, or no answer at all, is new work, because a held-back escalation
+    /// is the expensive mistake.
     #[test]
-    fn an_openai_model_on_bedrock_is_refused_as_the_classifier() {
-        let mut gpt = bedrock();
-        gpt.wire = Wire::OpenaiResponses;
-        gpt.upstream_model = "us.openai.gpt-5.6-luna".to_string();
-        let built = Classifier::new(
-            crate::client::build(),
-            "bedrock/gpt-5.6-luna",
-            &gpt,
-            Duration::from_millis(1_200),
-            Question::seed(),
-        );
-        assert!(
-            matches!(
-                built.as_ref().err(),
-                Some(classify::EndpointError::NotInvokeModel { .. })
-            ),
-            "the classifier only speaks InvokeModel: {:?}",
-            built.as_ref().err()
-        );
+    fn only_a_confident_continuation_keeps_the_pinned_labels() {
+        let with = |p: Option<f64>| Outcome {
+            starts_new_task: p,
+            ..Outcome::failed("m", OK, String::new(), Duration::ZERO)
+        };
+        assert!(with(Some(0.03)).continues());
+        assert!(!with(Some(0.5)).continues());
+        assert!(!with(Some(0.97)).continues());
+        assert!(!with(None).continues());
     }
 
     /// A body turn detection called a turn start and the extractor found no ask
@@ -503,6 +537,7 @@ mod tests {
         let deadline = Duration::from_millis(300);
         let classifier = Classifier::new(
             crate::client::build(),
+            ClassifierKind::Llm,
             "bedrock-claude-haiku-4-5",
             &silent,
             deadline,

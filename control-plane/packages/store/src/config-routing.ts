@@ -58,6 +58,7 @@ export interface RoutingInputRow {
   outputTokensPerCall: number
   switchThresholdUsd: number
   healthCooldownMs: number
+  classifierKind: 'llm' | 'decision'
   classifierModel: string | null
   classifierTimeoutMs: number
 }
@@ -197,7 +198,7 @@ export async function updateRouting(db: DB, orgId: string, input: RoutingInputRo
     `UPDATE org_routing
         SET model_id = $2, default_tier = $3, horizon_calls = $4, output_tokens_per_call = $5,
             switch_threshold_usd = $6, health_cooldown_ms = $7, classifier_model = $8,
-            classifier_timeout_ms = $9, updated_at = now()
+            classifier_timeout_ms = $9, classifier_kind = $10, updated_at = now()
       WHERE org_id = $1`,
     [
       orgId,
@@ -209,6 +210,7 @@ export async function updateRouting(db: DB, orgId: string, input: RoutingInputRo
       input.healthCooldownMs,
       input.classifierModel,
       input.classifierTimeoutMs,
+      input.classifierKind,
     ],
   )
   if (n > 0) await markForked(db, orgId)

@@ -252,6 +252,12 @@ pub enum ValidationError {
         model: String,
         message: String,
     },
+    /// A decision-only model named where traffic would reach it: a tier, an
+    /// alias, or an `llm` classifier.
+    DecisionModel {
+        model: String,
+        message: String,
+    },
     /// Served, but not in a format the caller would be speaking.
     NoAdapter {
         model: String,
@@ -525,6 +531,11 @@ fn from_config_error(err: config::ConfigError) -> ValidationError {
             reason: source.to_string(),
             message,
         },
+        E::ClassifierUnreachable { model, source } => ValidationError::ClassifierUnresolvable {
+            model,
+            reason: source.to_string(),
+            message,
+        },
         E::Routing(source) => from_routing_error(*source),
         E::Template(source) => ValidationError::InvalidTemplate {
             field: source.field().to_string(),
@@ -591,6 +602,7 @@ fn from_resolve_error(err: ResolveError) -> ValidationError {
             ValidationError::NamespacedAlias { alias, message }
         }
         ResolveError::EmptyAlias { alias } => ValidationError::EmptyAlias { alias, message },
+        ResolveError::DecisionOnly { model } => ValidationError::DecisionModel { model, message },
         ResolveError::UnknownAliasOption { alias, option } => ValidationError::UnknownAliasOption {
             alias,
             option,
@@ -726,6 +738,8 @@ pub struct Vocabulary {
     /// The `kind` tag on a `SealedCredential`, which decides which fields a
     /// provider form asks for.
     pub credential_kind: Vec<&'static str>,
+    /// `classifier.kind`: `llm` or `decision`.
+    pub classifier_kind: Vec<&'static str>,
     /// The rungs a model's `reasoning_effort_levels` may name.
     pub reasoning_effort: Vec<&'static str>,
     /// Every provider type, with the models each serves -- the type picker
@@ -758,6 +772,12 @@ pub struct ProviderTypeEntry {
     pub custom_upstream_ids: bool,
     /// Catalog model ids, in catalog order.
     pub models: Vec<&'static str>,
+    /// The ones a `kind: decision` classifier can name: they have a decision
+    /// API.
+    pub decision_models: Vec<&'static str>,
+    /// The ones that serve no traffic at all, so are offered nowhere but as a
+    /// decision classifier.
+    pub decision_only_models: Vec<&'static str>,
 }
 
 pub fn vocabulary() -> Vocabulary {
@@ -783,6 +803,10 @@ pub fn vocabulary() -> Vocabulary {
         // a form cannot render them from a name alone anyway. A test below
         // asserts each one still deserializes.
         credential_kind: vec!["api_key", "bedrock_bearer", "aws"],
+        classifier_kind: crate::classify::ClassifierKind::ALL
+            .iter()
+            .map(|k| k.as_str())
+            .collect(),
         reasoning_effort: crate::translate::Effort::ALL
             .iter()
             .map(|e| e.as_str())
@@ -799,6 +823,20 @@ pub fn vocabulary() -> Vocabulary {
                     endpoint_example: spec.endpoint.as_ref().map(|e| e.example.as_str()),
                     custom_upstream_ids: spec.custom_upstream_ids,
                     models: spec.model_ids().collect(),
+                    decision_models: spec
+                        .model_ids()
+                        .filter(|id| {
+                            spec.model(id)
+                                .is_some_and(|m| m.capabilities.decisions.is_some())
+                        })
+                        .collect(),
+                    decision_only_models: spec
+                        .model_ids()
+                        .filter(|id| {
+                            spec.model(id)
+                                .is_some_and(|m| m.capabilities.decision_only())
+                        })
+                        .collect(),
                 }
             })
             .collect(),
@@ -1868,6 +1906,56 @@ mod tests {
         })
     }
 
+    /// A classifier on a subscription has no credential to call with -- the
+    /// provider forwards each caller's -- and is refused at publish, where it
+    /// was refused only when the gateway built it.
+    #[test]
+    fn a_classifier_on_a_forwarding_provider_is_refused() {
+        let mut doc = typed();
+        doc["classifier"] = json!({ "model": "anthropic/claude-haiku-4-5" });
+        match refusal(doc) {
+            ValidationError::ClassifierUnresolvable { reason, .. } => {
+                assert!(reason.contains("forwards each caller"), "{reason}")
+            }
+            other => panic!("expected ClassifierUnresolvable, got {other:?}"),
+        }
+    }
+
+    /// A decision classifier needs a model with a decision API, and a
+    /// decision-only model can be nothing but a decision classifier.
+    #[test]
+    fn decision_models_answer_the_classifier_and_nothing_else() {
+        let mut doc = typed();
+        doc["providers"].as_array_mut().unwrap().push(json!({
+            "id": "openrouter", "type": "openrouter",
+            "credential": sealed_api_key(), "models": ["jev-1.13"],
+        }));
+        doc["classifier"] = json!({ "kind": "decision", "model": "openrouter/jev-1.13" });
+        let report = validate(doc.clone());
+        assert!(report.ok, "{report:?}");
+        assert!(
+            !report.aliases.iter().any(|a| a.id == "jev-1.13"),
+            "a decision model gets no alias"
+        );
+
+        doc["classifier"] = json!({ "kind": "llm", "model": "openrouter/jev-1.13" });
+        assert!(matches!(
+            refusal(doc.clone()),
+            ValidationError::ClassifierUnresolvable { .. }
+        ));
+
+        doc["classifier"] = json!({ "kind": "decision", "model": "bedrock/claude-opus-5" });
+        assert!(matches!(
+            refusal(doc.clone()),
+            ValidationError::ClassifierUnresolvable { .. }
+        ));
+
+        doc["classifier"] = json!({ "kind": "decision", "model": "openrouter/jev-1.13" });
+        doc["routing"]["tiers"][0]["options"] = json!([{ "model": "openrouter/jev-1.13" }]);
+        let report = validate(doc);
+        assert!(!report.ok, "a decision model in a tier: {report:?}");
+    }
+
     /// An organization that adds values to `task_type` and routes on them
     /// publishes. It did not: the validator deserialized the document itself
     /// and never handed `signals:` to `routing:`, so every rule was checked
@@ -1884,7 +1972,9 @@ mod tests {
                 .push(json!({"name": v, "description": ""}));
         }
         doc["signals"] = seed;
-        doc["classifier"] = json!({ "model": "anthropic/claude-haiku-4-5" });
+        // On the provider with a credential of its own: a subscription forwards
+        // each caller's, and the classifier has no caller.
+        doc["classifier"] = json!({ "model": "bedrock/claude-opus-5" });
         doc["routing"]["rules"] = json!([
             { "match": { "task_type": ["strategy"] }, "tier": "t3" },
             { "match": { "task_type": ["model_training"] }, "tier": "t1" },
@@ -1905,6 +1995,10 @@ mod tests {
 
     fn sealed_bearer() -> Value {
         json!({ "kind": "bedrock_bearer", "token": { "nonce": "00", "ciphertext": "00" } })
+    }
+
+    fn sealed_api_key() -> Value {
+        json!({ "kind": "api_key", "key": { "nonce": "00", "ciphertext": "00" } })
     }
 
     /// Publish answers with the document to store: expanded, with the alias

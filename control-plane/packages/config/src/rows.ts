@@ -91,6 +91,9 @@ export interface TierRow {
   options: TierOptionRow[]
 }
 
+/** Whether the classifier is asked as an LLM or as a decision model. */
+export type ClassifierKind = 'llm' | 'decision'
+
 /** `llm`: one field of the classifier's tool call. `header`: read from
  * `x-tuneloop-<name>` on the request. `docs/signals.md` §2. */
 export type SignalMethod = 'llm' | 'header'
@@ -141,6 +144,8 @@ export interface RoutingRow {
   outputTokensPerCall: number
   switchThresholdUsd: number
   healthCooldownMs: number
+  /** `llm` or `decision`. See migration 010. */
+  classifierKind: ClassifierKind
   classifierModel: string | null
   classifierTimeoutMs: number
   /** Null is the gateway's default template. See migration 008. */

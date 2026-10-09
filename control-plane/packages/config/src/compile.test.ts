@@ -169,6 +169,7 @@ describe('routing', () => {
     outputTokensPerCall: 350,
     switchThresholdUsd: 0,
     healthCooldownMs: 60000,
+    classifierKind: 'llm' as const,
     classifierModel: null,
     classifierTimeoutMs: 1200,
     classifierSystemPrompt: null,
@@ -298,6 +299,16 @@ describe('routing', () => {
 
     const without = compile(rows({ routing })) as any
     expect(without).not.toHaveProperty('classifier')
+  })
+
+  it('writes `kind` only for a decision classifier, its one non-default', () => {
+    const decision = compile(
+      rows({ routing: { ...routing, classifierKind: 'decision', classifierModel: 'openrouter/jev-1.13' } }),
+    ) as any
+    expect(decision.classifier).toMatchObject({ kind: 'decision', model: 'openrouter/jev-1.13' })
+
+    const llm = compile(rows({ routing: { ...routing, classifierModel: 'bedrock/claude-haiku-4-5' } })) as any
+    expect(llm.classifier).not.toHaveProperty('kind')
   })
 
   it('writes a prompt template only where the organization changed it', () => {

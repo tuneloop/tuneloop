@@ -63,6 +63,7 @@ export interface ImportedRoutingRows {
   outputTokensPerCall: number
   switchThresholdUsd: number
   healthCooldownMs: number
+  classifierKind: 'llm' | 'decision'
   classifierModel: string | null
   classifierTimeoutMs: number
   classifierSystemPrompt: string | null
@@ -279,8 +280,8 @@ export async function replaceRouting(
     `INSERT INTO org_routing
        (org_id, model_id, default_tier, horizon_calls, output_tokens_per_call,
         switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms,
-        classifier_system_prompt, classifier_user_template)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        classifier_system_prompt, classifier_user_template, classifier_kind)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
      ON CONFLICT (org_id) DO UPDATE SET
        model_id = EXCLUDED.model_id,
        default_tier = EXCLUDED.default_tier,
@@ -291,7 +292,8 @@ export async function replaceRouting(
        classifier_model = EXCLUDED.classifier_model,
        classifier_timeout_ms = EXCLUDED.classifier_timeout_ms,
        classifier_system_prompt = EXCLUDED.classifier_system_prompt,
-       classifier_user_template = EXCLUDED.classifier_user_template`,
+       classifier_user_template = EXCLUDED.classifier_user_template,
+       classifier_kind = EXCLUDED.classifier_kind`,
     [
       orgId,
       routing.modelId,
@@ -304,6 +306,7 @@ export async function replaceRouting(
       routing.classifierTimeoutMs,
       routing.classifierSystemPrompt,
       routing.classifierUserTemplate,
+      routing.classifierKind,
     ],
   )
 

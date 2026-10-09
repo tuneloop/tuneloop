@@ -871,7 +871,7 @@ impl Question {
     }
 
     fn input_schema(&self) -> Value {
-        let properties: serde_json::Map<String, Value> = self
+        let mut properties: serde_json::Map<String, Value> = self
             .signals
             .iter()
             .map(|s| {
@@ -881,6 +881,17 @@ impl Question {
                 )
             })
             .collect();
+        // Asked beside the labels rather than folded into them. One answer
+        // carrying both "is this new work" and "what kind" is sticky: a task
+        // change mid-session tends to come back as the previous turn's type.
+        // Asked apart, the gateway combines them -- a continuation keeps the
+        // pinned labels -- and each half can be measured on its own.
+        properties.insert(
+            STARTS_NEW_TASK.to_string(),
+            json!({ "type": "boolean", "description": NEW_TASK_INSTRUCTIONS }),
+        );
+        let mut required: Vec<&str> = self.signal_names().collect();
+        required.push(STARTS_NEW_TASK);
         json!({
             "type": "object",
             "properties": properties,
@@ -889,7 +900,7 @@ impl Question {
             // whole reason this is read as one set of labels is that a
             // half-answered call is not a thing the row should be able to
             // represent.
-            "required": self.signal_names().collect::<Vec<_>>(),
+            "required": required,
             // Without this the enum above is advice. The processor added it
             // after seeing models return `writing:review` and `coding:edit` in
             // production. We refuse an off-enum label rather than coercing it
@@ -960,7 +971,7 @@ impl Question {
     /// turn labelled on half the answer would route on a combination the model
     /// never gave.
     pub fn labels_of(&self, response: &Value) -> Result<Labels, ClassifyError> {
-        let block = response
+        let input = response
             .get("content")
             .and_then(Value::as_array)
             .into_iter()
@@ -969,15 +980,41 @@ impl Question {
                 b.get("type").and_then(Value::as_str) == Some("tool_use")
                     && b.get("name").and_then(Value::as_str) == Some(TOOL_NAME)
             })
+            .and_then(|block| block.get("input"))
             .ok_or(ClassifyError::NoToolCall)?;
-        let input = block.get("input").ok_or(ClassifyError::NoToolCall)?;
+        Ok(self.read_object(input)?.0)
+    }
 
+    /// Every label, and the new-task answer, out of the object an LLM returned
+    /// -- a tool call's input, or a `json_schema` answer's text.
+    ///
+    /// All or nothing for the labels, deliberately. A response missing any
+    /// field is [`ClassifyError::NoToolCall`] rather than a partial answer: a
+    /// turn labelled on half the answer would route on a combination the
+    /// model never gave. `starts_new_task` is required by the schema (strict
+    /// `json_schema` requires every property) but read leniently: an answer
+    /// without it still labels, and the labels then stand on their own.
+    pub(crate) fn read_object(
+        &self,
+        input: &Value,
+    ) -> Result<(Labels, Option<f64>), ClassifyError> {
+        let labels = self.read_decisions(|name| input.get(name).and_then(Value::as_str), None)?;
+        let new_task = input
+            .get(STARTS_NEW_TASK)
+            .and_then(Value::as_bool)
+            .map(|new| if new { 1.0 } else { 0.0 });
+        Ok((labels.0, new_task))
+    }
+
+    /// Every label from a lookup by signal name, refusing an off-enum value.
+    pub(crate) fn read_decisions<'v>(
+        &self,
+        value_of: impl Fn(&str) -> Option<&'v str>,
+        starts_new_task: Option<f64>,
+    ) -> Result<(Labels, Option<f64>), ClassifyError> {
         let mut labels = Labels::new();
         for signal in &self.signals {
-            let value = input
-                .get(&signal.name)
-                .and_then(Value::as_str)
-                .ok_or(ClassifyError::NoToolCall)?;
+            let value = value_of(&signal.name).ok_or(ClassifyError::NoToolCall)?;
             if !signal.value_names().any(|v| v == value) {
                 return Err(ClassifyError::OffEnum {
                     signal: signal.name.clone(),
@@ -986,7 +1023,129 @@ impl Question {
             }
             labels.insert(signal.name.clone(), value.to_string());
         }
-        Ok(labels)
+        Ok((labels, starts_new_task))
+    }
+
+    /// The request body for `endpoint`'s protocol.
+    pub(crate) fn body_for(&self, endpoint: &Endpoint, context: &TurnContext) -> Value {
+        let model = endpoint.upstream_model.as_str();
+        let effort = endpoint.lowest_effort.map(|e| e.openai_label());
+        match endpoint.protocol {
+            Protocol::BedrockInvoke => self.invoke_body(context),
+            Protocol::Messages => {
+                let mut body = self.invoke_body(context);
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("anthropic_version");
+                    object.insert("model".into(), json!(model));
+                }
+                body
+            }
+            // A reasoning model's thinking is counted in the output budget, so
+            // the budget is far above what the answer needs: running out is a
+            // truncated answer and a `parse` failure, and an unused ceiling
+            // costs nothing.
+            Protocol::Responses => json!({
+                "model": model,
+                "instructions": self.system,
+                "input": [{"role": "user", "content": [
+                    {"type": "input_text", "text": self.user_prompt(context)}
+                ]}],
+                "text": {"format": {
+                    "type": "json_schema", "name": TOOL_NAME,
+                    "schema": self.input_schema(), "strict": true
+                }},
+                "reasoning": {"effort": effort.unwrap_or("low")},
+                "max_output_tokens": 4096,
+                "store": false,
+            }),
+            Protocol::Chat => {
+                let mut body = json!({
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": self.system},
+                        {"role": "user", "content": self.user_prompt(context)},
+                    ],
+                    "response_format": {"type": "json_schema", "json_schema": {
+                        "name": TOOL_NAME, "schema": self.input_schema(), "strict": true
+                    }},
+                    "max_tokens": 4096,
+                    "stream": false,
+                });
+                if let Some(effort) = effort {
+                    body["reasoning_effort"] = json!(effort);
+                }
+                body
+            }
+            Protocol::OpenaiDecisions => {
+                let mut questions: Vec<Value> = self
+                    .signals
+                    .iter()
+                    .map(|signal| {
+                        json!({
+                            "type": "choice",
+                            "name": signal.name,
+                            "instructions": decision_instructions(signal),
+                            "choices": signal.values.iter().map(|v| json!({
+                                "value": v.name,
+                                "description": if v.description.is_empty() { v.name.as_str() } else { v.description.as_str() },
+                            })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                questions.push(json!({
+                    "type": "predicate",
+                    "name": STARTS_NEW_TASK,
+                    "instructions": NEW_TASK_INSTRUCTIONS,
+                }));
+                json!({
+                    "model": model,
+                    "input": self.decision_input(context),
+                    "questions": questions,
+                })
+            }
+            Protocol::TypesafeDecisions => {
+                let mut questions = serde_json::Map::new();
+                for signal in &self.signals {
+                    let criteria: serde_json::Map<String, Value> = signal
+                        .values
+                        .iter()
+                        .map(|v| {
+                            let description = if v.description.is_empty() {
+                                v.name.clone()
+                            } else {
+                                v.description.clone()
+                            };
+                            (v.name.clone(), json!(description))
+                        })
+                        .collect();
+                    questions.insert(
+                        signal.name.clone(),
+                        json!({
+                            "type": "choice",
+                            "instructions": decision_instructions(signal),
+                            "criteria": criteria,
+                        }),
+                    );
+                }
+                questions.insert(
+                    STARTS_NEW_TASK.to_string(),
+                    json!({"type": "noul", "instructions": NEW_TASK_INSTRUCTIONS}),
+                );
+                json!({
+                    "model": model,
+                    "state": self.decision_input(context),
+                    "questions": questions,
+                })
+            }
+        }
+    }
+
+    /// What a decision model reads: the conversation as the LLM prompt lays
+    /// it out, with the organization's system prompt in front -- it carries
+    /// the procedure and the task boundaries, which a decision model reads
+    /// as instructions the same way.
+    fn decision_input(&self, context: &TurnContext) -> String {
+        format!("{}\n\n{}", self.system, self.user_prompt(context))
     }
 }
 
@@ -1100,41 +1259,141 @@ pub fn turn_chunks(context: &TurnContext) -> Vec<String> {
 
 const TOOL_NAME: &str = "classify_turn";
 
-/// Where a classification call goes, and what authenticates it.
+/// The question beside the labels: does the last turn start new work? See
+/// [`Question::input_schema`] for why it is asked apart.
+pub const STARTS_NEW_TASK: &str = "starts_new_task";
+
+const NEW_TASK_INSTRUCTIONS: &str = "Does the LAST turn start a new task, rather than continue \
+the one already in flight? A new task is a new goal, topic or ticket, or a change of phase on \
+the same subject: deciding how to build something, building it, and testing it as an ask of its \
+own are different tasks. Follow-up questions, refinements, corrections, \"yes\" / \"ok\" / \
+\"continue\", pasted output and progress steps continue the task in flight. The first turn of a \
+conversation always starts a new task.";
+
+/// One signal's question to a decision model: its own description, and that
+/// the answer is about the last turn judged by what it asks for.
+fn decision_instructions(signal: &Signal) -> String {
+    let what = if signal.description.trim().is_empty() {
+        signal.name.as_str()
+    } else {
+        signal.description.trim()
+    };
+    format!(
+        "{what}\n\nAnswer for the LAST turn of the conversation, by what that turn itself asks \
+         for."
+    )
+}
+
+/// `classifier.kind`: whether the classifier is a generative model asked for a
+/// structured answer, or a decision model asked typed questions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClassifierKind {
+    /// Any model a provider serves traffic with, asked for one JSON object
+    /// over whichever wire it speaks: a forced tool call on Anthropic's, a
+    /// strict `json_schema` on OpenAI's two.
+    #[default]
+    Llm,
+    /// A model with a decision API ([`DecisionApi`]): OpenAI's
+    /// `/v1/decisions`, TypeSafe's `/v1/systemone`. One `choice` question per
+    /// signal and a yes/no question for [`STARTS_NEW_TASK`], answered with
+    /// probabilities, at a fraction of the price and latency of an LLM.
+    Decision,
+}
+
+impl ClassifierKind {
+    pub const ALL: [ClassifierKind; 2] = [ClassifierKind::Llm, ClassifierKind::Decision];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClassifierKind::Llm => "llm",
+            ClassifierKind::Decision => "decision",
+        }
+    }
+}
+
+/// How one classification call is spelled on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// Bedrock `InvokeModel`, Anthropic Messages body.
+    BedrockInvoke,
+    /// `POST /v1/messages` on an Anthropic-speaking host.
+    Messages,
+    /// `POST /v1/responses`.
+    Responses,
+    /// `POST /v1/chat/completions`.
+    Chat,
+    /// OpenAI's `POST /v1/decisions`.
+    OpenaiDecisions,
+    /// TypeSafe's `POST /v1/systemone`, also at OpenRouter.
+    TypesafeDecisions,
+}
+
+/// What authenticates the call.
+#[derive(Clone)]
+enum Auth {
+    Bearer(String),
+    /// Anthropic's own header.
+    XApiKey(String),
+    /// SigV4, scoped to `service`.
+    Aws {
+        access_key: String,
+        secret_key: String,
+        session_token: Option<String>,
+        region: String,
+        service: &'static str,
+    },
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Auth::Bearer(_) => "Bearer([REDACTED])",
+            Auth::XApiKey(_) => "XApiKey([REDACTED])",
+            Auth::Aws { .. } => "Aws([REDACTED])",
+        })
+    }
+}
+
+/// Where a classification call goes, how it is spelled, and what
+/// authenticates it -- for any model a provider serves, and any decision model.
 ///
-/// One place knows that this is Bedrock-only, and the reason it is one place is
-/// that there are now two callers: the queue worker in `cli/classify.rs` and the
-/// request path. The body [`invoke_body`] builds is an Anthropic Messages body
-/// whatever the transport, but the URL and the credential are not — and the
-/// failure of guessing at an untested transport is a call that fails on the
-/// first request rather than at startup, which on the request path means a
-/// developer's turn rather than a log line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One place for both callers, the queue worker in `cli/classify.rs` and the
+/// request path, so neither can support a provider the other does not. Each
+/// builds the request with [`Endpoint::call`] and reads the answer with
+/// [`Endpoint::answer`]; neither knows which protocol it is speaking.
+///
+/// Resolved once, at startup: a classifier that cannot be reached is a refusal
+/// at publish rather than a developer's first turn timing out.
+#[derive(Debug, Clone)]
 pub struct Endpoint {
-    /// The full URL of the non-streaming `InvokeModel` call.
+    pub protocol: Protocol,
+    /// The full URL.
     pub url: String,
-    /// The Bedrock API key, as a bearer token.
-    pub bearer: String,
+    auth: Auth,
+    upstream_model: String,
+    /// The cheapest reasoning rung the model declares, sent where the wire has
+    /// a slot for one: a classification is a lookup, not a problem to think
+    /// about, and every rung above the floor is latency on a developer's turn.
+    lowest_effort: Option<crate::translate::Effort>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum EndpointError {
     #[error(
-        "the classifier model `{model}` resolves to a `{transport}` transport; only bedrock is \
-         implemented. The classifier body is an Anthropic Messages body on any transport, but \
-         the URL and the auth are not"
+        "the classifier model `{model}` has no decision API; a `kind: decision` classifier \
+         needs one (OpenAI's gpt-6-luna, or TypeSafe's Jev)"
     )]
-    UnsupportedTransport { model: String, transport: String },
+    NotADecisionModel { model: String },
+    #[error("the classifier model `{model}` is a decision model; set `kind: decision` to use it")]
+    DecisionOnly { model: String },
     #[error(
-        "the classifier model `{model}` is served in OpenAI format on bedrock; the classifier \
-         sends an Anthropic Messages body through InvokeModel, so pick a Claude model"
+        "provider `{provider}` serves the classifier model `{model}` with no credential of its \
+         own -- it forwards each caller's -- and the classifier has no caller to borrow one from"
     )]
-    NotInvokeModel { model: String },
-    #[error(
-        "provider `{provider}` serves the classifier model `{model}` but has no Bedrock API key; \
-         SigV4 for the classifier is not implemented"
-    )]
-    NoBearerToken { provider: String, model: String },
+    NoCredential { provider: String, model: String },
+    #[error("the classifier model `{model}` cannot be called: {reason}")]
+    Unsupported { model: String, reason: String },
 }
 
 impl Endpoint {
@@ -1147,30 +1406,300 @@ impl Endpoint {
     /// would be worse still, a live relay calling itself. Both callers reach
     /// the provider directly, which is what makes the recursion unavailable
     /// rather than merely avoided.
-    pub fn resolve(model_id: &str, resolved: &Resolved) -> Result<Self, EndpointError> {
-        if resolved.transport != Transport::Bedrock {
-            return Err(EndpointError::UnsupportedTransport {
-                model: model_id.to_string(),
-                transport: resolved.transport.to_string(),
-            });
-        }
-        if !resolved.invokes_bedrock() {
-            return Err(EndpointError::NotInvokeModel {
-                model: model_id.to_string(),
-            });
-        }
-        let Credential::BedrockBearer(token) = &resolved.credential else {
-            return Err(EndpointError::NoBearerToken {
-                provider: resolved.provider_id.clone(),
-                model: model_id.to_string(),
-            });
+    pub fn resolve(
+        kind: ClassifierKind,
+        model_id: &str,
+        resolved: &Resolved,
+    ) -> Result<Self, EndpointError> {
+        let base = resolved.base_url.trim_end_matches('/');
+        let unsupported = |reason: &str| EndpointError::Unsupported {
+            model: model_id.to_string(),
+            reason: reason.to_string(),
         };
-        let path = crate::bedrock::upstream_path(&resolved.upstream_model, false);
+        let lowest_effort = resolved
+            .capabilities
+            .reasoning_effort_levels
+            .as_ref()
+            .and_then(|levels| levels.iter().copied().min());
+
+        let (protocol, url) = match kind {
+            ClassifierKind::Decision => match resolved.capabilities.decisions {
+                Some(crate::capability::DecisionApi::Openai) => {
+                    (Protocol::OpenaiDecisions, format!("{base}/v1/decisions"))
+                }
+                Some(crate::capability::DecisionApi::Typesafe) => {
+                    (Protocol::TypesafeDecisions, format!("{base}/v1/systemone"))
+                }
+                None => {
+                    return Err(EndpointError::NotADecisionModel {
+                        model: model_id.to_string(),
+                    })
+                }
+            },
+            ClassifierKind::Llm if resolved.capabilities.decision_only() => {
+                return Err(EndpointError::DecisionOnly {
+                    model: model_id.to_string(),
+                })
+            }
+            ClassifierKind::Llm => match (resolved.transport, resolved.wire) {
+                (Transport::Bedrock, Wire::AnthropicMessages) => (
+                    Protocol::BedrockInvoke,
+                    format!(
+                        "{base}{}",
+                        crate::bedrock::upstream_path(&resolved.upstream_model, false)
+                    ),
+                ),
+                (_, Wire::AnthropicMessages) => (
+                    Protocol::Messages,
+                    format!("{base}{}", strip_prefix(resolved, "/v1/messages")),
+                ),
+                (_, Wire::OpenaiResponses) => (
+                    Protocol::Responses,
+                    format!("{base}{}", strip_prefix(resolved, "/v1/responses")),
+                ),
+                (_, Wire::OpenaiChatCompletions) => (
+                    Protocol::Chat,
+                    format!("{base}{}", strip_prefix(resolved, "/v1/chat/completions")),
+                ),
+            },
+        };
+
+        let auth = match (&resolved.credential, resolved.transport) {
+            (Credential::BedrockBearer(token), _) => Auth::Bearer(token.clone()),
+            (
+                Credential::Aws {
+                    access_key,
+                    secret_key,
+                    session_token,
+                    region,
+                },
+                Transport::Bedrock,
+            ) => {
+                let host = url
+                    .split("://")
+                    .nth(1)
+                    .and_then(|rest| rest.split('/').next())
+                    .ok_or_else(|| unsupported("its URL has no host"))?;
+                Auth::Aws {
+                    access_key: access_key.clone(),
+                    secret_key: secret_key.clone(),
+                    session_token: session_token.clone(),
+                    region: region.clone(),
+                    service: crate::bedrock::signing_service(host),
+                }
+            }
+            (Credential::ApiKey(key), _) if protocol == Protocol::Messages => {
+                Auth::XApiKey(key.clone())
+            }
+            (Credential::ApiKey(key), _) => Auth::Bearer(key.clone()),
+            (Credential::None, _) => {
+                return Err(EndpointError::NoCredential {
+                    provider: resolved.provider_id.clone(),
+                    model: model_id.to_string(),
+                })
+            }
+            (Credential::Aws { .. }, _) => {
+                return Err(unsupported(
+                    "AWS credentials on a provider that is not Bedrock",
+                ))
+            }
+        };
+
         Ok(Endpoint {
-            url: format!("{}{path}", resolved.base_url),
-            bearer: token.clone(),
+            protocol,
+            url,
+            auth,
+            upstream_model: resolved.upstream_model.clone(),
+            lowest_effort,
         })
     }
+
+    /// The price list and key a call is charged under: the model's own, or for
+    /// a decision call the `decisions` list -- OpenAI bills `/v1/decisions` at
+    /// its own rate, not gpt-6-luna's Responses one.
+    pub fn price_key(&self, resolved: &Resolved) -> (String, String) {
+        let (list, key) = resolved.price_key();
+        match self.protocol {
+            Protocol::OpenaiDecisions | Protocol::TypesafeDecisions => {
+                ("decisions".to_string(), key.to_string())
+            }
+            _ => (list.to_string(), key.to_string()),
+        }
+    }
+
+    /// The request for one classification, signed where the provider signs.
+    pub fn call(&self, question: &Question, context: &TurnContext, now_secs: u64) -> Call {
+        let body = question.body_for(self, context);
+        let body = serde_json::to_vec(&body).expect("a JSON value serializes");
+        let mut headers: Vec<(&'static str, String)> =
+            vec![("content-type", "application/json".to_string())];
+        match &self.auth {
+            Auth::Bearer(token) => headers.push(("authorization", format!("Bearer {token}"))),
+            Auth::XApiKey(key) => {
+                headers.push(("x-api-key", key.clone()));
+                headers.push(("anthropic-version", "2023-06-01".to_string()));
+            }
+            Auth::Aws {
+                access_key,
+                secret_key,
+                session_token,
+                region,
+                service,
+            } => {
+                let after_scheme = self.url.split("://").nth(1).unwrap_or("");
+                let (host, path) = after_scheme
+                    .find('/')
+                    .map_or((after_scheme, "/"), |at| after_scheme.split_at(at));
+                let signed = crate::sigv4::sign_post(
+                    &crate::sigv4::AwsCredentials {
+                        access_key,
+                        secret_key,
+                        session_token: session_token.as_deref(),
+                        region,
+                    },
+                    service,
+                    host,
+                    path,
+                    "",
+                    "application/json",
+                    &body,
+                    now_secs,
+                );
+                headers.push(("x-amz-date", signed.amz_date));
+                headers.push(("x-amz-content-sha256", signed.content_sha256));
+                if let Some(token) = signed.session_token {
+                    headers.push(("x-amz-security-token", token));
+                }
+                headers.push(("authorization", signed.authorization));
+            }
+        }
+        Call {
+            url: self.url.clone(),
+            headers,
+            body,
+        }
+    }
+
+    /// Every label, and whether the turn starts a new task, out of a response.
+    pub fn answer(&self, question: &Question, response: &Value) -> Result<Answer, ClassifyError> {
+        let (labels, starts_new_task) = match self.protocol {
+            Protocol::BedrockInvoke | Protocol::Messages => {
+                let input = response
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .find(|b| {
+                        b.get("type").and_then(Value::as_str) == Some("tool_use")
+                            && b.get("name").and_then(Value::as_str) == Some(TOOL_NAME)
+                    })
+                    .and_then(|block| block.get("input"))
+                    .ok_or(ClassifyError::NoToolCall)?;
+                question.read_object(input)?
+            }
+            Protocol::Responses => {
+                let text = response
+                    .get("output")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item.get("content").and_then(Value::as_array))
+                    .flatten()
+                    .find(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
+                    .and_then(|part| part.get("text").and_then(Value::as_str))
+                    .ok_or(ClassifyError::NoToolCall)?;
+                question.read_object(&json_in(text)?)?
+            }
+            Protocol::Chat => {
+                let text = response
+                    .pointer("/choices/0/message/content")
+                    .and_then(Value::as_str)
+                    .ok_or(ClassifyError::NoToolCall)?;
+                question.read_object(&json_in(text)?)?
+            }
+            Protocol::OpenaiDecisions => {
+                let answers = response
+                    .get("answers")
+                    .and_then(Value::as_array)
+                    .ok_or(ClassifyError::NoToolCall)?;
+                let named = |name: &str| {
+                    answers
+                        .iter()
+                        .find(|a| a.get("name").and_then(Value::as_str) == Some(name))
+                };
+                question.read_decisions(
+                    |name| {
+                        named(name)
+                            .and_then(|a| a.get("choice"))
+                            .and_then(Value::as_str)
+                    },
+                    named(STARTS_NEW_TASK)
+                        .and_then(|a| a.get("probability"))
+                        .and_then(Value::as_f64),
+                )?
+            }
+            Protocol::TypesafeDecisions => {
+                let answers = response.get("answers").ok_or(ClassifyError::NoToolCall)?;
+                question.read_decisions(
+                    |name| {
+                        answers
+                            .pointer(&format!("/{name}/choice"))
+                            .and_then(Value::as_str)
+                    },
+                    answers
+                        .pointer(&format!("/{STARTS_NEW_TASK}/noul"))
+                        .and_then(Value::as_f64),
+                )?
+            }
+        };
+        Ok(Answer {
+            labels,
+            starts_new_task,
+            usage: usage_of(response),
+        })
+    }
+}
+
+/// The path the provider takes for `path`, with its configured prefix off.
+/// Gemini's OpenAI endpoint has no `/v1`; the same rule the relay applies.
+fn strip_prefix(resolved: &Resolved, path: &'static str) -> &'static str {
+    match &resolved.strip_path_prefix {
+        Some(prefix) if path.starts_with(prefix.as_str()) => &path[prefix.len()..],
+        _ => path,
+    }
+}
+
+/// The JSON object in a model's text answer. Strict `json_schema` makes it the
+/// whole text; a host that honours the schema loosely may still fence it.
+fn json_in(text: &str) -> Result<Value, ClassifyError> {
+    let trimmed = text.trim();
+    let unfenced = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.strip_suffix("```"))
+        .unwrap_or(trimmed);
+    serde_json::from_str(unfenced.trim()).map_err(|_| ClassifyError::NoToolCall)
+}
+
+/// A request ready to send: both callers POST it as is.
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub url: String,
+    /// Includes the credential; mark `authorization` and `x-api-key` sensitive.
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
+/// What one classification answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer {
+    pub labels: Labels,
+    /// The probability that the turn starts a new task rather than continuing
+    /// the one in flight (a decision model's), or 1.0 / 0.0 (an LLM's
+    /// boolean). `None` only from a response that did not say, which a
+    /// caller reads as "new" -- the label then stands on its own.
+    pub starts_new_task: Option<f64>,
+    pub usage: ClassifierUsage,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1212,6 +1741,15 @@ pub fn usage_of(response: &Value) -> ClassifierUsage {
             .and_then(Value::as_u64)
             .unwrap_or(0)
     };
+    // Anthropic, Responses and both decision APIs say `input_tokens`;
+    // chat-completions says `prompt_tokens`, and counts thinking only in
+    // its total (`openai::chat_output_tokens`).
+    if usage.is_some_and(|u| u.get("prompt_tokens").is_some()) {
+        return ClassifierUsage {
+            input_tokens: read("prompt_tokens"),
+            output_tokens: usage.map_or(0, crate::openai::chat_output_tokens),
+        };
+    }
     ClassifierUsage {
         input_tokens: read("input_tokens"),
         output_tokens: read("output_tokens"),
@@ -1807,6 +2345,124 @@ mod tests {
     }
 
     /// A context of plain asks and nothing else.
+    fn endpoint(protocol: Protocol) -> Endpoint {
+        Endpoint {
+            protocol,
+            url: "https://upstream.test".to_string(),
+            auth: Auth::Bearer("k".to_string()),
+            upstream_model: "m".to_string(),
+            lowest_effort: None,
+        }
+    }
+
+    /// OpenAI's Decisions API: one `choice` per signal with its values, a
+    /// `predicate` for the new-task question, and both read back by name.
+    #[test]
+    fn an_openai_decision_asks_a_choice_per_signal_and_reads_the_answers_back() {
+        let question = Question::seed();
+        let endpoint = endpoint(Protocol::OpenaiDecisions);
+        let body = question.body_for(&endpoint, &asked(None, &["plan the cache"]));
+        let questions = body["questions"].as_array().unwrap();
+        assert_eq!(questions.len(), 3, "{body}");
+        assert_eq!(questions[0]["name"], "task_type");
+        assert_eq!(questions[0]["type"], "choice");
+        assert!(questions[0]["choices"].as_array().unwrap().len() >= 10);
+        assert_eq!(questions[2]["type"], "predicate");
+        assert!(body["input"].as_str().unwrap().contains("plan the cache"));
+
+        let response = json!({"answers": [
+            {"type": "choice", "name": "task_type", "choice": "coding:plan", "confidence": 1.0},
+            {"type": "choice", "name": "complexity", "choice": "routine"},
+            {"type": "predicate", "name": "starts_new_task", "probability": 0.85},
+        ], "usage": {"input_tokens": 176, "output_tokens": 0}});
+        let answer = endpoint.answer(&question, &response).unwrap();
+        assert_eq!(answer.labels["task_type"], "coding:plan");
+        assert_eq!(answer.starts_new_task, Some(0.85));
+        assert_eq!(answer.usage.input_tokens, 176);
+    }
+
+    /// TypeSafe's (and OpenRouter's) spelling of the same: a map of questions,
+    /// `criteria` for the values, `noul` for yes/no.
+    #[test]
+    fn a_typesafe_decision_is_the_same_questions_spelled_its_way() {
+        let question = Question::seed();
+        let endpoint = endpoint(Protocol::TypesafeDecisions);
+        let body = question.body_for(&endpoint, &asked(None, &["write an email"]));
+        assert_eq!(body["questions"]["task_type"]["type"], "choice");
+        assert!(body["questions"]["task_type"]["criteria"]["writing:email"].is_string());
+        assert_eq!(body["questions"]["starts_new_task"]["type"], "noul");
+        assert!(body["state"].as_str().unwrap().contains("write an email"));
+
+        let response = json!({"answers": {
+            "task_type": {"type": "choice", "choice": "writing:email"},
+            "complexity": {"type": "choice", "choice": "trivial"},
+            "starts_new_task": {"type": "noul", "noul": 0.2},
+        }, "usage": {"input_tokens": 411, "output_tokens": 83}});
+        let answer = endpoint.answer(&question, &response).unwrap();
+        assert_eq!(answer.labels["task_type"], "writing:email");
+        assert_eq!(answer.starts_new_task, Some(0.2));
+
+        let off = json!({"answers": {
+            "task_type": {"choice": "knitting"}, "complexity": {"choice": "trivial"}
+        }});
+        assert!(matches!(
+            endpoint.answer(&question, &off),
+            Err(ClassifyError::OffEnum { .. })
+        ));
+    }
+
+    /// The two OpenAI wires answer in text, under a strict schema; a fenced
+    /// answer from a host that honours it loosely still reads.
+    #[test]
+    fn a_json_schema_answer_reads_from_either_openai_wire() {
+        let question = Question::seed();
+        let object =
+            r#"{"task_type":"coding:explore","complexity":"routine","starts_new_task":false}"#;
+
+        let chat = endpoint(Protocol::Chat);
+        let body = question.body_for(&chat, &asked(None, &["how does X work"]));
+        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+        let response = json!({
+            "choices": [{"message": {"content": format!("```json\n{object}\n```")}}],
+            "usage": {"prompt_tokens": 900, "completion_tokens": 12, "total_tokens": 950},
+        });
+        let answer = chat.answer(&question, &response).unwrap();
+        assert_eq!(answer.labels["task_type"], "coding:explore");
+        assert_eq!(answer.starts_new_task, Some(0.0));
+        assert_eq!(
+            answer.usage.output_tokens, 50,
+            "thinking counted from the total"
+        );
+
+        let responses = endpoint(Protocol::Responses);
+        let body = question.body_for(&responses, &asked(None, &["how does X work"]));
+        assert_eq!(body["text"]["format"]["type"], "json_schema");
+        let response = json!({
+            "output": [{"type": "reasoning"}, {"type": "message", "content": [
+                {"type": "output_text", "text": object}
+            ]}],
+            "usage": {"input_tokens": 900, "output_tokens": 40},
+        });
+        assert_eq!(
+            responses.answer(&question, &response).unwrap().labels["task_type"],
+            "coding:explore"
+        );
+    }
+
+    /// Anthropic's own API takes the model in the body and no
+    /// `anthropic_version`; Bedrock the reverse.
+    #[test]
+    fn a_messages_body_names_its_model_where_bedrock_names_a_version() {
+        let question = Question::seed();
+        let context = asked(None, &["x"]);
+        let messages = question.body_for(&endpoint(Protocol::Messages), &context);
+        assert_eq!(messages["model"], "m");
+        assert!(messages.get("anthropic_version").is_none());
+        let invoke = question.body_for(&endpoint(Protocol::BedrockInvoke), &context);
+        assert!(invoke.get("model").is_none());
+        assert!(invoke.get("anthropic_version").is_some());
+    }
+
     fn asked(repo: Option<&str>, texts: &[&str]) -> TurnContext {
         TurnContext {
             repo: repo.map(str::to_string),
@@ -1971,7 +2627,7 @@ mod tests {
         // than a label routed on a combination the model never gave.
         assert_eq!(
             body["tools"][0]["input_schema"]["required"],
-            json!(["task_type", "complexity"])
+            json!(["task_type", "complexity", STARTS_NEW_TASK])
         );
     }
 
@@ -2137,7 +2793,7 @@ mod tests {
         );
         assert_eq!(
             schema["required"],
-            json!(["task_type", "complexity", "domain"])
+            json!(["task_type", "complexity", "domain", STARTS_NEW_TASK])
         );
         assert!(
             schema["properties"].get("repo").is_none(),

@@ -53,11 +53,15 @@ pub enum ProviderType {
     Gemini,
     #[serde(rename = "azure-foundry")]
     AzureFoundry,
+    #[serde(rename = "typesafe")]
+    Typesafe,
+    #[serde(rename = "openrouter")]
+    Openrouter,
 }
 
 impl ProviderType {
     /// Every type, for the control plane's type picker.
-    pub const ALL: [ProviderType; 10] = [
+    pub const ALL: [ProviderType; 12] = [
         ProviderType::AnthropicSubscription,
         ProviderType::AnthropicPlatform,
         ProviderType::OpenaiSubscription,
@@ -68,6 +72,8 @@ impl ProviderType {
         ProviderType::Together,
         ProviderType::Gemini,
         ProviderType::AzureFoundry,
+        ProviderType::Typesafe,
+        ProviderType::Openrouter,
     ];
 
     /// The spelling in a document, and this type's key in `providers.json`.
@@ -85,6 +91,8 @@ impl ProviderType {
             ProviderType::Together => "together",
             ProviderType::Gemini => "gemini",
             ProviderType::AzureFoundry => "azure-foundry",
+            ProviderType::Typesafe => "typesafe",
+            ProviderType::Openrouter => "openrouter",
         }
     }
 
@@ -370,13 +378,15 @@ mod tests {
     /// deserializes, so the list cannot go stale in the permissive direction.
     #[test]
     fn every_key_in_the_catalog_is_one_something_reads() {
-        const CAPABILITY_KEYS: [(&str, &str); 6] = [
+        const CAPABILITY_KEYS: [(&str, &str); 8] = [
             ("supports_adaptive_thinking", "false"),
             ("supports_effort", "false"),
             ("supports_native_structured_output", "false"),
             ("supports_mid_conversation_system", "false"),
             ("reasoning_effort_levels", "[\"low\"]"),
             ("max_input_tokens", "1"),
+            ("decisions", "\"openai\""),
+            ("serves_traffic", "false"),
         ];
         for (key, value) in CAPABILITY_KEYS {
             let parsed: Capabilities =
