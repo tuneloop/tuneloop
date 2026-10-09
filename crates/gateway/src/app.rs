@@ -1074,6 +1074,9 @@ async fn proxy(
     // Named traffic takes no branch at all: `routes` is false for every id that
     // is not the configured one, which is the verbatim guarantee stated as a
     // return type. Nothing below runs -- no parse, no pin read, no decision.
+    // (The one parse a named request can meet is `reshape`'s, after
+    // resolution, and only when its model declares a restriction the body
+    // trips.)
     let mut timings = timings;
     // `demands` comes back beside the route because a failover needs it and
     // cannot recompute it: by the time an option refuses, `body` has been
@@ -1183,18 +1186,12 @@ async fn proxy(
         Err(error) => return not_found(&error.to_string()),
     };
 
-    // Reshape the body so the model just chosen will accept it.
-    //
-    // Routing already declined every option it could not reconcile, so anything
-    // left here is a difference it knows how to close -- restating reasoning in
-    // the legacy vocabulary, lowering an effort rung, converting a
-    // mid-conversation `system` turn where it stands. A request needing none of
-    // that is untouched and keeps the verbatim byte relay.
-    //
-    // The parse is a second one, and it is bought rather than assumed: a model
-    // that declares nothing cannot refuse anything, so `declares_nothing`
-    // short-circuits before any body is read. Only traffic aimed at an annotated
-    // model pays, and only that traffic was 400ing.
+    // Reshape the body so the model about to serve will accept it -- routed,
+    // aliased or named alike; see `reshape` for why named traffic is no longer
+    // the exception. On routed traffic, routing already declined every option
+    // it could not reconcile, so anything left is a difference it knows how to
+    // close: restating reasoning in the legacy vocabulary, moving an effort
+    // rung, converting a mid-conversation `system` turn where it stands.
     //
     // The client's own bytes are kept, because a second attempt reshapes *these*
     // rather than the ones the first model was handed. Remedies are per-model --
@@ -1203,11 +1200,8 @@ async fn proxy(
     // remedied for a stranger. `Bytes` is refcounted, so keeping it is a clone
     // of a pointer.
     let client_body = body.clone();
-    let body = match (route.as_ref(), &alias, &alias_pick) {
-        (Some(route), _, _) => reshape(&key.org.registry, &route.model, body),
-        (None, Some(walk), Some(pick)) => walk.reshape(&key.org.registry, pick, body),
-        _ => body,
-    };
+    let (body, remedies) = reshape(&resolved.capabilities, body);
+    in_flight.remedies_applied = remedies;
 
     in_flight.record_route(route.clone());
 
@@ -1343,6 +1337,11 @@ async fn proxy(
     timings.redispatched();
     in_flight.failover_status = Some(refused.status);
     in_flight.record_route(Some(next.clone()));
+    // Reshaped afresh for the sibling, from the client's bytes, and recorded
+    // over whatever the refused attempt needed: the row describes the attempt
+    // that served.
+    let (body, remedies) = reshape(&resolved.capabilities, client_body);
+    in_flight.remedies_applied = remedies;
 
     // One hop, not a walk (§4.4). A second refusal is recorded and returned: if
     // two options in a tier are both refusing, the memo now has both of them and
@@ -1358,7 +1357,7 @@ async fn proxy(
         &method,
         uri,
         &headers,
-        reshape(&key.org.registry, &next.model, client_body),
+        body,
         timings,
     )
     .await
@@ -1406,18 +1405,6 @@ impl AliasWalk {
         let options: Vec<&str> = self.options.iter().map(String::as_str).collect();
         tuneloop_core::routing::pick_among(&options, models, &self.demands)
             .map_or_else(|| self.options[0].clone(), |pick| pick.model)
-    }
-
-    /// Reshape for a sibling, never for the owner. A client that named the
-    /// bare id and reached its first option is the ordinary named request and
-    /// keeps its bytes; one moved onto a sibling consented to that sibling by
-    /// naming an alias with fallback, and gets a body it will accept.
-    fn reshape(&self, registry: &Registry, pick: &str, body: Bytes) -> Bytes {
-        if self.options.first().is_some_and(|head| head == pick) {
-            body
-        } else {
-            reshape(registry, pick, body)
-        }
     }
 }
 
@@ -1492,6 +1479,8 @@ async fn alias_failover(
     let mut timings = refused.timings;
     timings.redispatched();
     in_flight.failover_status = Some(refused.status);
+    let (body, remedies) = reshape(&resolved.capabilities, client_body);
+    in_flight.remedies_applied = remedies;
 
     match relay(
         state,
@@ -1502,7 +1491,7 @@ async fn alias_failover(
         method,
         uri,
         headers,
-        walk.reshape(&key.org.registry, &next, client_body),
+        body,
         timings,
     )
     .await
@@ -1748,44 +1737,45 @@ async fn route_auto(
     (route, demands)
 }
 
-/// Apply whatever the chosen model needs before the body goes upstream.
+/// Apply whatever the serving model needs before the body goes upstream, and
+/// say what was applied.
 ///
-/// Returns the original bytes unless a remedy actually fired, so the common case
-/// costs one capability lookup and no allocation.
-fn reshape(registry: &Registry, gateway_model: &str, body: Bytes) -> Bytes {
-    let capabilities = registry.capabilities(gateway_model);
-    if capabilities.declares_nothing() {
-        return body;
+/// **Every request, named ones included.** A remedy changes the body, never the
+/// model, so it is not the failover question the verbatim guarantee answers --
+/// and a body the configuration says this model will refuse is not worth
+/// keeping byte for byte. This used to run for routed traffic and alias
+/// siblings only, so a client naming `fireworks/qwen3.8-max` itself sent every
+/// mid-conversation `system` straight to a template that refuses one, and
+/// Claude Code's turns failed outright (2026-10-09).
+///
+/// The verbatim relay survives where it was ever worth anything: on a body that
+/// needs nothing. [`Capabilities::may_need_remedy`] scans the bytes first, and
+/// only a body carrying a word some remediable demand cannot be spelled without
+/// is parsed. A model that declares nothing never even scans.
+///
+/// Returns the original bytes unless a remedy actually fired.
+fn reshape(capabilities: &Capabilities, body: Bytes) -> (Bytes, Vec<String>) {
+    if !capabilities.may_need_remedy(&body) {
+        return (body, Vec::new());
     }
     let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return body;
+        return (body, Vec::new());
     };
     let Some(plan) = capabilities.plan(&Demands::of(&parsed)) else {
-        // Routing should not have chosen a model with an unremediable gap, so
-        // this is a disagreement between the two rather than a live case. Send
-        // what the client sent and let the upstream be the authority, which is
-        // the same answer every other unreadable-body path gives.
-        return body;
+        // A gap with no remedy. Routing declines such a model, so on routed
+        // traffic this is a disagreement between the two; on named traffic it
+        // is a request for something this model does not do. Either way the
+        // upstream is the authority, and gets what the client sent -- the same
+        // answer every other unreadable-body path gives.
+        return (body, Vec::new());
     };
     if plan.is_empty() {
-        return body;
+        return (body, Vec::new());
     }
     let applied = plan.apply(&mut parsed);
     match serde_json::to_vec(&parsed) {
-        Ok(rewritten) => {
-            // Logged and not yet a column, which is the same place a
-            // cross-wire translation's `dropped` list sits today. It belongs on
-            // the row -- "how often is a body reshaped, and into what" is an
-            // aggregate question -- and that is a capture change rather than a
-            // routing one.
-            tracing::debug!(
-                model = gateway_model,
-                ?applied,
-                "reshaped the body for the target model"
-            );
-            Bytes::from(rewritten)
-        }
-        Err(_) => body,
+        Ok(rewritten) if !applied.is_empty() => (Bytes::from(rewritten), applied),
+        _ => (body, Vec::new()),
     }
 }
 
@@ -4780,6 +4770,233 @@ providers:
             alias_app(429, "aliases:\n  - id: m\n    options: [{model: a/m}]").await;
         assert_eq!(ask_for(&app, "m").await, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(asked.lock().unwrap().as_slice(), ["a"]);
+        server.abort();
+    }
+
+    // ---- Remedies reach every request, named ones included -----------------
+
+    /// Three providers behind one stub that keeps every body it is sent, all
+    /// three declining a mid-conversation `system`. `a/m` and `b/m` are one
+    /// model on two hosts behind the bare alias `m` -- prod's `qwen3.8-max`,
+    /// opencode-go then fireworks -- and `r/q` speaks Responses, which is
+    /// fireworks' own wire and the 2026-10-09 incident.
+    async fn remedy_app() -> (
+        Router,
+        Arc<std::sync::Mutex<Vec<(&'static str, Bytes)>>>,
+        tokio::sync::mpsc::Receiver<crate::capture::Captured>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let seen: Arc<std::sync::Mutex<Vec<(&'static str, Bytes)>>> = Arc::default();
+        let message = |provider: &'static str| {
+            let seen = seen.clone();
+            post(move |body: Bytes| async move {
+                seen.lock().unwrap().push((provider, body));
+                axum::Json(serde_json::json!({
+                    "id": "msg", "type": "message", "role": "assistant",
+                    "content": [], "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }))
+            })
+        };
+        let on_responses = seen.clone();
+        let stub = Router::new()
+            .route("/a/v1/messages", message("a"))
+            .route("/b/v1/messages", message("b"))
+            .route(
+                "/r/v1/responses",
+                post(move |body: Bytes| async move {
+                    on_responses.lock().unwrap().push(("r", body));
+                    (
+                        [(http::header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                r#"
+providers:
+  - id: a
+    wire: anthropic_messages
+    base_url: http://127.0.0.1:{port}/a
+    models: [{{id: m, upstream_id: m, supports_mid_conversation_system: false}}]
+  - id: b
+    wire: anthropic_messages
+    base_url: http://127.0.0.1:{port}/b
+    models: [{{id: m, upstream_id: m, supports_mid_conversation_system: false}}]
+  - id: r
+    wire: openai_responses
+    base_url: http://127.0.0.1:{port}/r
+    models: [{{id: q, upstream_id: q, supports_mid_conversation_system: false}}]
+{FALLING_BACK}
+"#
+            ),
+            "test",
+        )
+        .expect("parses");
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .expect("resolves");
+        let (capture, records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).expect("builds"), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        (app, seen, records, server)
+    }
+
+    /// Claude Code's shape: a top-level `system`, and a reminder in the
+    /// middle of the conversation.
+    fn with_a_mid_conversation_system(model: &str, stream: bool) -> String {
+        format!(
+            r#"{{"model":"{model}","max_tokens":16,"stream":{stream},"system":"be terse",
+            "messages":[{{"role":"user","content":"hi"}},
+                        {{"role":"system","content":"The user opened PLAN.md."}},
+                        {{"role":"assistant","content":"ok"}},
+                        {{"role":"user","content":"go on"}}]}}"#
+        )
+    }
+
+    /// Send `body`, and return what the upstream was handed and what the
+    /// capture recorded.
+    async fn sent(
+        app: &Router,
+        body: String,
+        seen: &std::sync::Mutex<Vec<(&'static str, Bytes)>>,
+        records: &mut tokio::sync::mpsc::Receiver<crate::capture::Captured>,
+    ) -> (
+        (&'static str, serde_json::Value, Bytes),
+        crate::capture::Captured,
+    ) {
+        use tower::ServiceExt;
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (provider, raw) = seen.lock().unwrap().pop().expect("the upstream was asked");
+        let parsed = serde_json::from_slice(&raw).expect("JSON upstream");
+        ((provider, parsed, raw), recorded)
+    }
+
+    /// The named path, same wire: opencode-go's qwen3.8-max from Claude Code.
+    /// It used to forward the client's bytes to a model the configuration
+    /// says will refuse them, because only routed traffic was reshaped.
+    #[tokio::test]
+    async fn a_named_request_is_remedied_for_the_model_it_names() {
+        let (app, seen, mut records, server) = remedy_app().await;
+        let ((provider, upstream, _), recorded) = sent(
+            &app,
+            with_a_mid_conversation_system("a/m", false),
+            &seen,
+            &mut records,
+        )
+        .await;
+        assert_eq!(provider, "a");
+        assert_eq!(
+            upstream["messages"][1],
+            serde_json::json!({"role": "user",
+                "content": "<system-reminder>\nThe user opened PLAN.md.\n</system-reminder>"})
+        );
+        assert_eq!(upstream["system"], "be terse", "the top-level block stays");
+        assert_eq!(
+            upstream["model"], "m",
+            "and the upstream id is still spliced in"
+        );
+        assert_eq!(recorded.in_flight.remedies_applied, ["system_as_user_turn"]);
+        server.abort();
+    }
+
+    /// The incident itself. Fireworks speaks Responses, so the translator
+    /// carried each mid-conversation `system` across as an `input` item with
+    /// that role, and Qwen's template refused it in a `response.failed`. The
+    /// remedy runs on the client's body before translation, so nothing with
+    /// role `system` reaches `input`.
+    #[tokio::test]
+    async fn a_named_request_on_another_wire_is_remedied_before_translation() {
+        let (app, seen, mut records, server) = remedy_app().await;
+        let ((provider, upstream, _), recorded) = sent(
+            &app,
+            with_a_mid_conversation_system("r/q", true),
+            &seen,
+            &mut records,
+        )
+        .await;
+        assert_eq!(provider, "r");
+        let roles: Vec<&str> = upstream["input"]
+            .as_array()
+            .expect("input")
+            .iter()
+            .filter_map(|item| item["role"].as_str())
+            .collect();
+        assert!(!roles.contains(&"system"), "{upstream}");
+        assert!(!roles.contains(&"developer"), "{upstream}");
+        assert_eq!(upstream["instructions"], "be terse");
+        assert_eq!(recorded.in_flight.remedies_applied, ["system_as_user_turn"]);
+        server.abort();
+    }
+
+    /// A bare alias's owner is the model the client asked for, and gets a body
+    /// it will accept like any other. It used to keep its bytes on the theory
+    /// that only a sibling had been consented to -- which is a rule about
+    /// *failover*, applied to a remedy that changes no model at all.
+    ///
+    /// Only reachable when every option needs the remedy: the walk prefers an
+    /// option that serves as sent, so an owner needing a reshape beside a
+    /// sibling that does not is passed over before this question arises. Every
+    /// option needing it is exactly prod's `qwen3.8-max`, both hosts declining.
+    #[tokio::test]
+    async fn a_bare_alias_remedies_its_owner_too() {
+        let (app, seen, mut records, server) = remedy_app().await;
+        let ((provider, upstream, _), recorded) = sent(
+            &app,
+            with_a_mid_conversation_system("m", false),
+            &seen,
+            &mut records,
+        )
+        .await;
+        assert_eq!(provider, "a", "the owner served");
+        assert_eq!(upstream["messages"][1]["role"], "user");
+        assert_eq!(recorded.in_flight.remedies_applied, ["system_as_user_turn"]);
+        server.abort();
+    }
+
+    /// The other half, and the verbatim relay's guarantee: a model that
+    /// declares a restriction, asked for nothing it declines, gets the client's
+    /// own bytes -- every one of them but the model id `upstream_id` renames.
+    #[tokio::test]
+    async fn a_named_request_needing_nothing_keeps_its_bytes() {
+        let (app, seen, mut records, server) = remedy_app().await;
+        let body = r#"{"model":"a/m","max_tokens":16,"system":"be terse","messages":[{"role":"user","content":"hi"}]}"#;
+        let ((_, _, raw), recorded) = sent(&app, body.to_string(), &seen, &mut records).await;
+        assert_eq!(
+            raw,
+            body.replace(r#""model":"a/m""#, r#""model":"m""#)
+                .as_bytes()
+        );
+        assert!(recorded.in_flight.remedies_applied.is_empty());
         server.abort();
     }
 

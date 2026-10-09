@@ -310,6 +310,24 @@ fn system_splits_a_tool_pair(body: &Value) -> bool {
     })
 }
 
+/// Whether `"system"` appears anywhere as a JSON string *value*.
+///
+/// A `role: "system"` message cannot be written without it. The top-level
+/// `system` key, which every Claude Code body has, is told apart by what follows
+/// it: a key is followed by `:`. A `"system"` inside some other string is
+/// escaped as `\"system\"`, so its closing quote is not adjacent and it does not
+/// match. Any other `"system"` value -- a tool argument, say -- is a false hit,
+/// which costs a parse and nothing else.
+fn has_system_value(body: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"system\"";
+    memchr::memmem::find_iter(body, NEEDLE).any(|at| {
+        body[at + NEEDLE.len()..]
+            .iter()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(&b':')
+    })
+}
+
 /// Whether a `system` message appears after the conversation has started.
 ///
 /// The leading run is skipped, and the distinction is not pedantry: a *leading*
@@ -387,6 +405,30 @@ impl Capabilities {
     /// request path for every un-annotated model exactly as cheap as it was.
     pub fn declares_nothing(&self) -> bool {
         *self == Capabilities::default()
+    }
+
+    /// Whether a remedy might change `body` for this model, from a byte scan.
+    ///
+    /// The gate in front of the parse. Remedies run on every request now, named
+    /// ones included, and named traffic is the verbatim relay: a parse there has
+    /// to be bought by something the body actually asks for, not by the model
+    /// merely having declared a restriction. So the scan looks for the words a
+    /// remediable demand cannot be spelled without -- `"adaptive"`, an
+    /// `"effort"` key, `"system"` as a value -- and only a hit pays for the
+    /// parse.
+    ///
+    /// **It over-approximates and never misses.** A false hit costs one parse,
+    /// after which [`Capabilities::plan`] finds nothing and the original bytes
+    /// go upstream. A miss forwards a body the model is declared to refuse.
+    /// Gaps with no remedy are not scanned for at all: their plan is `None`, and
+    /// a `None` plan sends the client's bytes, so parsing for them buys nothing.
+    pub fn may_need_remedy(&self, body: &[u8]) -> bool {
+        let declines = |flag: Option<bool>| flag == Some(false);
+        (declines(self.supports_adaptive_thinking)
+            && memchr::memmem::find(body, b"\"adaptive\"").is_some())
+            || ((declines(self.supports_effort) || self.reasoning_effort_levels.is_some())
+                && memchr::memmem::find(body, b"\"effort\"").is_some())
+            || (declines(self.supports_mid_conversation_system) && has_system_value(body))
     }
 
     /// Whether [`LONG_CONTEXT_BETA`] must come off before this model sees it.
@@ -548,14 +590,17 @@ impl Plan {
 
     /// Rewrite the body so the chosen model will serve it.
     ///
-    /// Returns what was changed, for the record rather than for the client --
-    /// the same reason [`crate::translate::Translated::dropped`] exists, so a
-    /// capability going missing shows up in a query rather than nowhere.
+    /// Returns what was changed, for the record rather than for the client:
+    /// each remedy's name, with the value it chose where it chose one
+    /// (`legacy_thinking:4096`, `clamp_effort:high`). It lands in the
+    /// `remedies_applied` column, so how often a body is reshaped, and into
+    /// what, is a query -- the more so now that named traffic is reshaped too,
+    /// where a wrong declaration rewrites a request the client chose a model for.
     ///
     /// Mutates in place, and the caller reserialises only if this returns a
-    /// non-empty list: a request needing nothing keeps the verbatim-forward path
-    /// and never pays for a parse it did not already owe.
-    pub fn apply(&self, body: &mut Value) -> Vec<&'static str> {
+    /// non-empty list: a request needing nothing goes upstream as the client's
+    /// own bytes.
+    pub fn apply(&self, body: &mut Value) -> Vec<String> {
         let mut applied = Vec::new();
         for remedy in &self.remedies {
             match remedy {
@@ -566,26 +611,26 @@ impl Plan {
                         json!({"type": "enabled", "budget_tokens": budget}),
                     );
                     take_effort(body);
-                    applied.push("output_config.effort->thinking.budget_tokens");
+                    applied.push(format!("legacy_thinking:{budget}"));
                 }
                 Remedy::DisableThinking => {
                     set(body, "thinking", json!({"type": "disabled"}));
                     take_effort(body);
-                    applied.push("output_config.effort->thinking.disabled");
+                    applied.push("disable_thinking".to_string());
                 }
                 Remedy::ClampEffort(rung) => {
                     if let Some(label) = rung.anthropic_label() {
                         if let Some(config) = body.get_mut("output_config") {
                             if let Some(effort) = config.get_mut("effort") {
                                 *effort = Value::String(label.to_string());
-                                applied.push("output_config.effort clamped");
+                                applied.push(format!("clamp_effort:{label}"));
                             }
                         }
                     }
                 }
                 Remedy::SystemAsUserTurn => {
                     if convert_system_turns(body) {
-                        applied.push("role:system->role:user");
+                        applied.push("system_as_user_turn".to_string());
                     }
                 }
             }
@@ -624,11 +669,18 @@ fn take_effort(body: &mut Value) {
     }
 }
 
-/// An operator note on a turn the developer did not write, so the model is not
-/// told a reminder was a request.
-const CONVERTED_SYSTEM_NOTE: &str =
-    "Operator note (not from the user): the following was originally a \
-mid-conversation system-role reminder.";
+/// Mark a converted turn's text as the harness's, not the developer's.
+///
+/// Claude Code's own shape for a reminder it places in a user turn, copied from
+/// a captured request: the tags on lines of their own around each text block.
+/// Its system prompt calls these blocks background context rather than user
+/// instructions, so a converted turn reads as one more of what the harness
+/// already sends -- where the note this replaced described our plumbing ("a
+/// mid-conversation system-role reminder") to a model that never saw a system
+/// role, and said so once per converted message.
+fn as_system_reminder(text: &str) -> String {
+    format!("<system-reminder>\n{text}\n</system-reminder>")
+}
 
 /// Convert each mid-conversation `system` entry to a `user` turn, in place.
 ///
@@ -662,11 +714,13 @@ fn convert_system_turns(body: &mut Value) -> bool {
         };
         object.insert("role".to_string(), Value::String("user".to_string()));
         match object.get_mut("content") {
-            Some(Value::String(text)) => {
-                *text = format!("{CONVERTED_SYSTEM_NOTE}\n\n{text}");
-            }
+            Some(Value::String(text)) => *text = as_system_reminder(text),
             Some(Value::Array(blocks)) => {
-                blocks.insert(0, json!({"type": "text", "text": CONVERTED_SYSTEM_NOTE}));
+                for block in blocks.iter_mut() {
+                    if let Some(Value::String(text)) = block.get_mut("text") {
+                        *text = as_system_reminder(text);
+                    }
+                }
             }
             _ => {}
         }
@@ -907,7 +961,7 @@ mod tests {
     // --- remedies ----------------------------------------------------------
 
     /// Apply whatever `haiku()` needs for this body and hand back the result.
-    fn remedied(body: &Value) -> (Value, Vec<&'static str>) {
+    fn remedied(body: &Value) -> (Value, Vec<String>) {
         let demands = Demands::of(body);
         let plan = haiku().plan(&demands).expect("a plan");
         let mut out = body.clone();
@@ -1051,11 +1105,175 @@ mod tests {
             "converted in place, same index"
         );
         assert_eq!(out["messages"][2], body["messages"][2]);
-        assert!(out["messages"][1]["content"][0]["text"]
-            .as_str()
-            .expect("a note")
-            .starts_with("Operator note"));
-        assert!(applied.contains(&"role:system->role:user"));
+        assert_eq!(
+            out["messages"][1]["content"],
+            json!([{"type": "text", "text": "<system-reminder>\nreminder\n</system-reminder>"}])
+        );
+        assert_eq!(applied, ["system_as_user_turn"]);
+    }
+
+    /// Claude Code's own shape for a reminder it puts in a user turn, copied
+    /// from a captured request (2026-10-09): each text block wrapped on its
+    /// own, the tags on lines of their own. Its system prompt calls these
+    /// blocks background context rather than user instructions, so a converted
+    /// turn reads like one the harness wrote rather than a request.
+    ///
+    /// Wrapping touches only `text`, so a block's `cache_control` survives and
+    /// the same input converts to the same bytes on every turn.
+    #[test]
+    fn a_converted_system_turn_reads_as_the_harness_s_own_reminder() {
+        let body = json!({"messages": [
+            {"role": "user", "content": "ask"},
+            {"role": "system", "content": "The user opened PLAN.md."},
+            {"role": "assistant", "content": "ok"},
+            {"role": "system", "content": [
+                {"type": "text", "text": "one"},
+                {"type": "text", "text": "two", "cache_control": {"type": "ephemeral"}},
+            ]},
+        ]});
+        let (out, _) = remedied(&body);
+        assert_eq!(
+            out["messages"][1],
+            json!({"role": "user", "content": "<system-reminder>\nThe user opened PLAN.md.\n</system-reminder>"})
+        );
+        assert_eq!(
+            out["messages"][3],
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>\none\n</system-reminder>"},
+                {"type": "text", "text": "<system-reminder>\ntwo\n</system-reminder>",
+                 "cache_control": {"type": "ephemeral"}},
+            ]})
+        );
+        assert_eq!(remedied(&body).0, out, "deterministic, so the cache holds");
+    }
+
+    /// What lands in `remedies_applied`: the remedy's own name, and the value
+    /// it chose where it chose one -- "how often is a body reshaped, and into
+    /// what" is the question the column exists for.
+    #[test]
+    fn each_remedy_records_its_name_and_what_it_chose() {
+        let messages = json!([{"role": "user", "content": "ask"}]);
+        let named = |capabilities: &Capabilities, body: Value| {
+            let plan = capabilities.plan(&Demands::of(&body)).expect("a plan");
+            plan.apply(&mut body.clone())
+        };
+        assert_eq!(
+            named(
+                &haiku(),
+                json!({"max_tokens": 32000, "output_config": {"effort": "high"}, "messages": messages})
+            ),
+            ["legacy_thinking:4096"]
+        );
+        assert_eq!(
+            named(
+                &haiku(),
+                json!({"output_config": {"effort": "none"}, "messages": messages})
+            ),
+            ["disable_thinking"]
+        );
+        let capped = Capabilities {
+            supports_effort: Some(true),
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::High]),
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            named(
+                &capped,
+                json!({"output_config": {"effort": "max"}, "messages": messages})
+            ),
+            ["clamp_effort:high"]
+        );
+        assert_eq!(
+            named(
+                &haiku(),
+                json!({"messages": [
+                    {"role": "user", "content": "ask"},
+                    {"role": "system", "content": "reminder"},
+                ]})
+            ),
+            ["system_as_user_turn"]
+        );
+    }
+
+    // --- the scan in front of the parse -----------------------------------
+
+    /// The gate may over-approximate -- a false hit costs one parse and the
+    /// original bytes still go -- but a miss forwards a body the model is
+    /// declared to refuse, which is the failure this whole module exists to
+    /// prevent. So: every corpus body a remedy would change must be a hit, in
+    /// both the compact form clients send and a spaced one.
+    #[test]
+    fn the_scan_never_misses_a_body_a_remedy_would_change() {
+        let corpus: Value = serde_json::from_str(CORPUS).expect("corpus parses");
+        let mut changed = 0;
+        for case in corpus["cases"].as_array().expect("cases") {
+            let name = case["name"].as_str().expect("name");
+            let body = &case["body"];
+            let needs = haiku()
+                .plan(&Demands::of(body))
+                .is_some_and(|plan| !plan.is_empty());
+            if !needs {
+                continue;
+            }
+            changed += 1;
+            for bytes in [
+                serde_json::to_vec(body).unwrap(),
+                serde_json::to_vec_pretty(body).unwrap(),
+            ] {
+                assert!(haiku().may_need_remedy(&bytes), "{name}: missed");
+            }
+        }
+        assert_eq!(changed, 21);
+    }
+
+    /// The other direction, which is what keeps the relay verbatim: a body that
+    /// asks for none of what the model declines is not a hit, even though
+    /// Claude Code's top-level `system` key carries the very word scanned for.
+    #[test]
+    fn the_scan_passes_a_body_that_asks_for_nothing_declined() {
+        let qwen = Capabilities {
+            supports_mid_conversation_system: Some(false),
+            ..Capabilities::default()
+        };
+        let plain = json!({
+            "system": [{"type": "text", "text": "You are a coding agent."}],
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high"},
+            "messages": [
+                {"role": "user", "content": "ask"},
+                {"role": "assistant", "content": "answer"},
+            ],
+        });
+        for bytes in [
+            serde_json::to_vec(&plain).unwrap(),
+            serde_json::to_vec_pretty(&plain).unwrap(),
+        ] {
+            assert!(!qwen.may_need_remedy(&bytes), "qwen declines none of it");
+            assert!(
+                !Capabilities::default().may_need_remedy(&bytes),
+                "declares nothing, so refuses nothing"
+            );
+            assert!(haiku().may_need_remedy(&bytes), "haiku declines adaptive");
+        }
+
+        let mid = json!({"messages": [
+            {"role": "user", "content": "ask"},
+            {"role": "system", "content": "reminder"},
+        ]});
+        assert!(qwen.may_need_remedy(&serde_json::to_vec(&mid).unwrap()));
+    }
+
+    /// Effort is a hit for a model with a ladder as well as for one that
+    /// declines the slot: `ClampEffort` changes the body too.
+    #[test]
+    fn the_scan_hits_effort_on_a_model_with_a_ladder() {
+        let capped = Capabilities {
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::High]),
+            ..Capabilities::default()
+        };
+        let body = br#"{"output_config":{"effort":"max"},"messages":[]}"#;
+        assert!(capped.may_need_remedy(body));
+        assert!(!capped.may_need_remedy(br#"{"messages":[]}"#));
     }
 
     #[test]

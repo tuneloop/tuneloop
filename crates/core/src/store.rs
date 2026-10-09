@@ -111,6 +111,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "024_drop_label_columns",
         include_str!("../../../migrations/024_drop_label_columns.sql"),
     ),
+    (
+        "025_remedies_applied",
+        include_str!("../../../migrations/025_remedies_applied.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -309,6 +313,9 @@ impl Store {
         let classifier = record.classifier_ms.map(|v| v as i64);
         let failover = record.failover_ms.map(|v| v as i64);
         let failover_status = record.failover_status.map(|v| v as i32);
+        // Null rather than `{}` on the rows nothing was applied to (025).
+        let remedies_applied =
+            (!record.remedies_applied.is_empty()).then_some(record.remedies_applied.as_slice());
         let classifier_input = record.classifier_input_tokens.map(|v| v as i64);
         let classifier_output = record.classifier_output_tokens.map(|v| v as i64);
         let cost_absent = record.cost.absent.map(|reason| {
@@ -403,8 +410,10 @@ impl Store {
         all.push(&record.classifier_cost_usd);
         all.push(&failover);
         all.push(&failover_status);
-        // $67. Last, matching the column list -- see the comment on `INSERT`.
+        // $67 and on: appended, matching the column list -- see the comment on
+        // `INSERT`.
         all.push(&record.org_id);
+        all.push(&remedies_applied);
 
         let written =
             self.client
@@ -811,13 +820,14 @@ insert into requests (
     classifier_input_tokens, classifier_output_tokens, classifier_cost_usd,
     failover_ms, failover_status,
     -- Appended, not placed beside `key_prefix` where it belongs logically.
-    -- The parameter list below is a 34-element array followed by 32 `push`
+    -- The parameter list below is a 34-element array followed by 34 `push`
     -- calls, so a column inserted anywhere but the end renumbers every
-    -- placeholder after it by hand -- across a `values` list of 67 that are
+    -- placeholder after it by hand -- across a `values` list of 68 that are
     -- matched to their columns by position alone and by nothing the compiler
     -- can check. Append is the one edit that cannot silently shift a value
-    -- into the wrong column.
-    org_id
+    -- into the wrong column; every column since has been added here.
+    org_id,
+    remedies_applied
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -837,7 +847,8 @@ insert into requests (
     $57, $58, $59, $60, $61,
     $62, $63, $64,
     $65, $66,
-    $67
+    $67,
+    $68
 )
 on conflict (id) do nothing
 ";
@@ -878,9 +889,9 @@ mod tests {
         );
     }
 
-    /// `INSERT` matches values to columns by **position alone**, over 67 of
+    /// `INSERT` matches values to columns by **position alone**, over 68 of
     /// them, with nothing the compiler can check in between: `insert` builds a
-    /// 34-element array and then pushes 32 more, and the statement lists its
+    /// 34-element array and then pushes 34 more, and the statement lists its
     /// columns in a separate string entirely.
     ///
     /// The failure this guards is quiet. A column added in the middle shifts
@@ -1396,6 +1407,47 @@ mod postgres_backed {
             )
             .await
             .expect("queueing a turn");
+    }
+
+    /// 025's column, written by `insert` from the record: what was applied, in
+    /// order, and null -- not `{}` -- on the row nothing was applied to, which
+    /// is nearly every row.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_remedies_applied_land_in_their_column() {
+        let (store, _schema) = migrated().await;
+        let mut reshaped = crate::spool::tests::record("reshaped", 1_791_564_306_159);
+        reshaped.remedies_applied = vec![
+            "legacy_thinking:4096".to_string(),
+            "system_as_user_turn".to_string(),
+        ];
+        let untouched = crate::spool::tests::record("untouched", 1_791_564_306_160);
+        for record in [&reshaped, &untouched] {
+            assert!(store.insert(record, None, None).await.expect("inserts"));
+        }
+
+        let column = |row: tokio_postgres::Row| row.get::<_, Option<Vec<String>>>(0);
+        let select = "select remedies_applied from requests where id = $1";
+        assert_eq!(
+            column(
+                store
+                    .client
+                    .query_one(select, &[&"reshaped"])
+                    .await
+                    .unwrap()
+            ),
+            Some(reshaped.remedies_applied.clone())
+        );
+        assert_eq!(
+            column(
+                store
+                    .client
+                    .query_one(select, &[&"untouched"])
+                    .await
+                    .unwrap()
+            ),
+            None
+        );
     }
 
     async fn status_of(store: &Store, id: &str) -> Option<String> {
