@@ -1464,6 +1464,18 @@ impl Endpoint {
             },
         };
 
+        // Responses and chat completions are asked for a strict `json_schema`;
+        // a model that declares no native structured output would fail every
+        // call. Anthropic's wire asks with a forced tool call instead.
+        if matches!(protocol, Protocol::Responses | Protocol::Chat)
+            && resolved.capabilities.supports_native_structured_output == Some(false)
+        {
+            return Err(unsupported(
+                "it declares no native structured output, which the classifier asks for on this \
+                 wire; pick another model",
+            ));
+        }
+
         let auth = match (&resolved.credential, resolved.transport) {
             (Credential::BedrockBearer(token), _) => Auth::Bearer(token.clone()),
             (

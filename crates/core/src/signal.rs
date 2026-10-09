@@ -229,7 +229,7 @@ pub const MAX_VALUE_LEN: usize = 64;
 ///
 /// Checked on the name rather than at request time: a signal that cannot be
 /// read is a configuration error, not a runtime miss (§7).
-pub const RESERVED: [&str; 3] = [
+pub const RESERVED: [&str; 4] = [
     // `x-tuneloop-key` is the gateway credential. A signal reading it would
     // put a secret on the row and into a routing rule.
     "key",
@@ -237,6 +237,8 @@ pub const RESERVED: [&str; 3] = [
     "route_model",
     // Already a key in `match:`, derived by the gateway rather than defined.
     "harness_prompt",
+    // A field of the classifier's own answer, beside the signals.
+    crate::classify::STARTS_NEW_TASK,
 ];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -249,8 +251,8 @@ pub enum SignalError {
     #[error("signal `{0}` is defined twice")]
     Duplicate(String),
     #[error(
-        "signal `{0}` is reserved: `x-tuneloop-{header}` or the `match:` key already means \
-         something else",
+        "signal `{0}` is reserved: the name already means something else to the gateway -- \
+         `x-tuneloop-{header}`, a `match:` key, or a field of the classifier's answer",
         header = .0.replace('_', "-")
     )]
     Reserved(String),
@@ -480,7 +482,7 @@ mod tests {
     #[test]
     fn each_refusal_fires() {
         type Expect = fn(&SignalError) -> bool;
-        let cases: [(&str, Expect); 8] = [
+        let cases: [(&str, Expect); 9] = [
             ("- {name: Repo, method: header}", |e| {
                 matches!(e, SignalError::BadName(_))
             }),
@@ -488,6 +490,9 @@ mod tests {
                 matches!(e, SignalError::Reserved(_))
             }),
             ("- {name: harness_prompt, method: header}", |e| {
+                matches!(e, SignalError::Reserved(_))
+            }),
+            ("- {name: starts_new_task, method: header}", |e| {
                 matches!(e, SignalError::Reserved(_))
             }),
             (

@@ -1726,15 +1726,20 @@ async fn route_auto(
             timings.classified(outcome.took);
             // Every field or none: `labels_of` reads one tool call and refuses
             // a partial answer.
-            let classification = match outcome.labels.clone() {
-                // The classifier's two answers, combined here rather than in
-                // its prompt: a turn that continues the task in flight routes
-                // on the labels that task was decided on, and only new work
-                // on its own. With nothing pinned there is nothing to
-                // continue, and the turn's labels stand.
-                Some(_) if outcome.continues() && !pinned_labels.is_empty() => {
-                    Classification::Labelled(pinned_labels.clone())
-                }
+            // The classifier's two answers, combined here rather than in its
+            // prompt: a turn that continues the task in flight routes on the
+            // labels that task was decided on, and only new work on its own.
+            // Only the classifier's signals carry over -- a header signal is
+            // read off this request or not at all -- and a value the pin lacks
+            // is the turn's own. What routing used is what the record and the
+            // next pin carry, so a run of continuations keeps the task's
+            // labels rather than the classifier's per-turn answer.
+            let effective = outcome
+                .labels
+                .clone()
+                .map(|answered| effective_labels(answered, outcome.continues(), &pinned_labels));
+            in_flight.classified_labels = effective.clone();
+            let classification = match effective {
                 Some(labels) => Classification::Labelled(labels),
                 None => {
                     tracing::warn!(
@@ -3051,6 +3056,28 @@ fn stored_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, Str
             .iter()
             .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
     )
+}
+
+/// The classifier's labels as a turn is routed on them. New work stands on its
+/// own answer; a continuation takes the pinned value of each signal the
+/// classifier answers, and its own where the pin has none. Only those signals:
+/// a header signal is read off the current request or not at all, so a value
+/// one turn sent is never carried into a turn that did not.
+fn effective_labels(
+    answered: tuneloop_core::signal::Labels,
+    continues: bool,
+    pinned: &tuneloop_core::signal::Labels,
+) -> tuneloop_core::signal::Labels {
+    if !continues {
+        return answered;
+    }
+    answered
+        .into_iter()
+        .map(|(signal, own)| {
+            let value = pinned.get(&signal).cloned().unwrap_or(own);
+            (signal, value)
+        })
+        .collect()
 }
 
 /// Take the betas this provider refuses whole requests for out of the header.
@@ -4942,6 +4969,50 @@ providers:
                         {{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"bash","input":{{}}}}]}},
                         {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"{result}"}}]}}]}}"#
         )
+    }
+
+    /// A continuation routes on the task's labels, and those are what the
+    /// record and the next pin carry -- so a run of continuations keeps them
+    /// rather than drifting to the classifier's per-turn answer. A header
+    /// signal on the pin is never carried into a turn that did not send it.
+    #[test]
+    fn a_continuation_keeps_the_tasks_labels_and_no_stale_header() {
+        let labels = |pairs: &[(&str, &str)]| -> tuneloop_core::signal::Labels {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let pinned = labels(&[
+            ("task_type", "coding:implement"),
+            ("complexity", "substantial"),
+            ("repo", "acme/api"),
+        ]);
+        let answered = labels(&[("task_type", "other"), ("complexity", "trivial")]);
+
+        let continued = effective_labels(answered.clone(), true, &pinned);
+        assert_eq!(
+            continued,
+            labels(&[
+                ("task_type", "coding:implement"),
+                ("complexity", "substantial")
+            ])
+        );
+        assert_eq!(effective_labels(answered.clone(), false, &pinned), answered);
+        assert_eq!(
+            effective_labels(answered.clone(), true, &Default::default()),
+            answered,
+            "nothing pinned, nothing to continue"
+        );
+
+        let mut flight =
+            InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        flight.classified_labels = Some(continued);
+        assert_eq!(
+            flight.labels().unwrap()["task_type"],
+            "coding:implement",
+            "the record and the pin carry what routing used"
+        );
     }
 
     /// A classifier pointed at an upstream that accepts the connection and then

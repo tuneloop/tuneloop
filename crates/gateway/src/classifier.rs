@@ -432,6 +432,27 @@ mod tests {
         ));
     }
 
+    /// Responses and chat completions are asked for a strict `json_schema`, so
+    /// a model that declares no native structured output is refused where the
+    /// classifier is built -- at publish -- not on every call.
+    #[test]
+    fn a_model_without_structured_output_cannot_classify_over_openais_wires() {
+        let mut gpt_oss = bedrock();
+        gpt_oss.wire = Wire::OpenaiChatCompletions;
+        gpt_oss.base_url = "https://bedrock-mantle.us-east-1.api.aws".to_string();
+        gpt_oss.capabilities.supports_native_structured_output = Some(false);
+        assert!(matches!(
+            Endpoint::resolve(ClassifierKind::Llm, "bedrock/gpt-oss-120b", &gpt_oss),
+            Err(classify::EndpointError::Unsupported { .. })
+        ));
+
+        // On Anthropic's wire the answer is a forced tool call, which needs no
+        // native structured output.
+        let mut haiku = bedrock();
+        haiku.capabilities.supports_native_structured_output = Some(false);
+        assert!(Endpoint::resolve(ClassifierKind::Llm, "bedrock-claude-haiku-4-5", &haiku).is_ok());
+    }
+
     /// AWS access keys sign the call for the host's own service, rather than
     /// being refused as they were when only a Bedrock API key worked.
     #[test]

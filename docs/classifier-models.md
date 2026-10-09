@@ -14,7 +14,9 @@ Extends [auto-routing.md](auto-routing.md) §6 and [signals.md](signals.md) §3.
 An `llm` classifier can be on Anthropic's API, Azure, Bedrock (API key or
 access keys), or any OpenAI-format host. The one provider that cannot classify
 is one that forwards each caller's credential (a subscription): the classifier
-has no caller to borrow one from.
+has no caller to borrow one from. Nor can a model the catalog declares
+`supports_native_structured_output: false` on an OpenAI wire (Bedrock's
+gpt-oss-120b): those wires are asked for a strict `json_schema`.
 
 Decision models are **providers like any other**, not a key typed into the
 classifier form. Keys stay sealed and rotate in one place, spend lands under
@@ -66,8 +68,10 @@ The classifier answers `starts_new_task` beside its labels:
 - for an LLM, as a required boolean in the schema;
 - for a decision model, as a `predicate` / `noul` with a probability.
 
-A turn below 0.5 is routed on the lineage's **pinned** labels rather than its
-own. A coin flip counts as new work, because a held-back escalation is the
+A turn below 0.5 is routed on the lineage's **pinned** value of each signal the
+classifier answers, rather than its own; header signals always come from the
+current request. The labels routing used are what the record and the next pin
+carry, so a run of continuations keeps the task's labels. A coin flip counts as new work, because a held-back escalation is the
 expensive mistake.
 
 Asked apart because one answer carrying both "is this new work" and "what kind
