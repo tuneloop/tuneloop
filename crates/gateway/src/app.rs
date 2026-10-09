@@ -773,6 +773,7 @@ async fn bedrock_count_tokens(
             } => {
                 if let Some(capture) = &state.capture {
                     capture.submit(Captured {
+                        stream_failure_status: None,
                         in_flight,
                         status: status.as_u16(),
                         error_kind: Some("upstream_error".to_string()),
@@ -820,6 +821,7 @@ async fn bedrock_count_tokens(
                     );
                     if let Some(capture) = &state.capture {
                         capture.submit(Captured {
+                            stream_failure_status: None,
                             in_flight,
                             status: 502,
                             error_kind: Some("upstream_error".to_string()),
@@ -851,6 +853,7 @@ async fn bedrock_count_tokens(
 
                 if let Some(capture) = &state.capture {
                     capture.submit(Captured {
+                        stream_failure_status: None,
                         in_flight,
                         status: status.as_u16(),
                         error_kind: None,
@@ -889,6 +892,7 @@ async fn bedrock_count_tokens(
             );
             if let Some(capture) = &state.capture {
                 capture.submit(Captured {
+                    stream_failure_status: None,
                     in_flight,
                     status: 502,
                     error_kind: Some("upstream_unreachable".to_string()),
@@ -2618,6 +2622,7 @@ fn refused(
     );
     if let Some(capture) = capture {
         capture.submit(Captured {
+            stream_failure_status: None,
             in_flight,
             status: refusal.status,
             error_kind: Some(refusal.kind.to_string()),
@@ -2764,6 +2769,7 @@ async fn relay(
             return Attempt::Refused(Box::new(Refused {
                 response: upstream_unreachable(&error.to_string()),
                 captured: Captured {
+                    stream_failure_status: None,
                     in_flight,
                     status: 502,
                     error_kind: Some("upstream_unreachable".to_string()),
@@ -2809,6 +2815,7 @@ async fn relay(
             body,
         } => {
             let captured = Captured {
+                stream_failure_status: None,
                 in_flight,
                 status: status.as_u16(),
                 error_kind: Some("upstream_error".to_string()),
@@ -4368,7 +4375,13 @@ providers:
                     .unwrap();
                     tokio::spawn(async move {
                         let _ = receiver.await;
-                        let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
+                        // A finished answer carries its finish reason; without
+                        // one the stream would end as an error, not a stop.
+                        let _ = tx
+                            .send(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                            ))
+                            .await;
                     });
                     ([(http::header::CONTENT_TYPE, "text/event-stream")], axum::body::Body::from_stream(
                         futures_util::stream::unfold(rx, |mut rx| async move {
@@ -4446,6 +4459,183 @@ providers:
             .windows(b"event: ping".len())
             .any(|w| w == b"event: ping"));
         server.abort();
+    }
+
+    /// The 2026-09-25 incident end to end: a chat upstream answers 200, streams
+    /// a little, and closes with no finish reason. The client must be told an
+    /// error — not `end_turn`, which an agent reads as "task done" — and the
+    /// record must say the stream failed rather than a clean 200.
+    #[tokio::test]
+    async fn a_chat_stream_cut_off_mid_answer_reaches_the_client_as_an_error() {
+        use tower::ServiceExt;
+
+        let stub = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    [(http::header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Reading the \"}}]}\n\n",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: openai\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"openai/m","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("event: error"), "{body}");
+        assert!(body.contains("connection lost"), "{body}");
+        assert!(!body.contains("end_turn"), "{body}");
+        assert!(!body.contains("event: message_stop"), "{body}");
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recorded.error_kind.as_deref(),
+            Some("upstream_stream_truncated")
+        );
+        server.abort();
+    }
+
+    /// The incident as Fireworks actually sent it, over the Responses wire:
+    /// `response.failed` inside the 200, and — the other shape on prod — a
+    /// stream that simply stops. Both must reach an Anthropic client as an
+    /// error, and be recorded as one.
+    #[tokio::test]
+    async fn a_failed_responses_stream_reaches_an_anthropic_client_as_an_error() {
+        let failed = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n\
+            data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"code\":\"server_error\",\"message\":\"Connection reset by peer\"}}}\n\n\
+            data: [DONE]\n\n";
+        let cut_off =
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n";
+        // The status health judges by: Fireworks' `server_error` is the 500 it
+        // was, which marks nothing; a lost connection is a 502, which does.
+        for (upstream, says, error_kind, health_status) in [
+            (
+                failed,
+                "Connection reset by peer",
+                "upstream_stream_error",
+                500,
+            ),
+            (cut_off, "connection lost", "upstream_stream_truncated", 502),
+        ] {
+            let (body, recorded) = through_a_responses_upstream(upstream).await;
+            assert!(body.contains("event: error"), "{body}");
+            assert!(body.contains(says), "{body}");
+            assert!(!body.contains("end_turn"), "{body}");
+            assert!(!body.contains("event: message_stop"), "{body}");
+            assert_eq!(recorded.error_kind.as_deref(), Some(error_kind), "{body}");
+            assert_eq!(recorded.status, 200, "the record keeps what the client got");
+            assert_eq!(
+                recorded.stream_failure_status,
+                Some(health_status),
+                "{body}"
+            );
+        }
+    }
+
+    /// One streamed `/v1/messages` call through a Responses-wire upstream that
+    /// answers `upstream`: what the client received, and what the capture was
+    /// handed.
+    async fn through_a_responses_upstream(
+        upstream: &'static str,
+    ) -> (String, crate::capture::Captured) {
+        use tower::ServiceExt;
+
+        let stub = Router::new().route(
+            "/v1/responses",
+            post(move || async move {
+                (
+                    [(http::header::CONTENT_TYPE, "text/event-stream")],
+                    upstream,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: fireworks\n    wire: openai_responses\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"fireworks/m","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        (String::from_utf8_lossy(&body).into_owned(), recorded)
     }
 
     // ---- Bare-alias fallback (docs/provider-types-and-catalog.md §4) -------

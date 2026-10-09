@@ -260,10 +260,15 @@ impl Drop for TranslatedBody {
         let first_byte_at_ms = state
             .timings
             .first_byte_at_ms(state.in_flight.received_at_ms, state.first_byte_at);
+        // The status is the upstream's 200; a stream that failed after it is
+        // only visible here. Unset when the client left early, since the
+        // encoder never saw the end.
+        let failure = self.encoder.failure().filter(|_| state.finished);
         capture.submit(Captured {
+            stream_failure_status: failure.map(|failure| failure.status),
             in_flight: state.in_flight,
             status: state.status,
-            error_kind: None,
+            error_kind: failure.map(|failure| failure.error_kind.to_string()),
             upstream_request_id: state.upstream_request_id,
             response_body: Bytes::from(state.raw),
             response_headers: state.response_headers,

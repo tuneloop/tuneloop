@@ -540,6 +540,11 @@ pub struct Captured {
     pub in_flight: InFlight,
     pub status: u16,
     pub error_kind: Option<String>,
+    /// For a translated stream that failed after its 200: the status the
+    /// failure would have had before the stream started (see
+    /// `StreamFailure::status`). Health judges the request by it; `status`
+    /// stays the 200 the client actually got. `None` everywhere else.
+    pub stream_failure_status: Option<u16>,
     pub upstream_request_id: Option<String>,
     pub response_body: Bytes,
     pub response_headers: std::collections::BTreeMap<String, String>,
@@ -659,7 +664,7 @@ async fn run(
             &captured.in_flight.org_id,
             record.route_model.as_deref(),
             captured.in_flight.health_scope(),
-            record.status,
+            health_status(record.status, captured.stream_failure_status),
             record
                 .anthropic_limits
                 .as_ref()
@@ -683,6 +688,18 @@ async fn run(
             tracing::error!(id = %record.id, %error, "failed to append to the spool");
         }
     }
+}
+
+/// The status health should judge a request by.
+///
+/// A stream that failed after its headers answered 200 — the upstream errored
+/// inside it, or stopped before a finish reason — is judged by the status the
+/// same failure would have had before the stream started, not by the 200 on
+/// the wire. `worth_avoiding` then decides as it does for any other status, so
+/// an in-stream 400 or 500 marks nothing and an in-stream 429, 503 or lost
+/// connection (502) does — one rule, wherever the failure arrived.
+fn health_status(status: u16, stream_failure_status: Option<u16>) -> u16 {
+    stream_failure_status.unwrap_or(status)
 }
 
 /// Note a routed request that failed in a way a sibling option could have
@@ -1051,6 +1068,7 @@ impl Drop for CaptureBody {
             .timings
             .first_byte_at_ms(state.in_flight.received_at_ms, state.first_byte_at);
         self.capture.submit(Captured {
+            stream_failure_status: None,
             in_flight: state.in_flight,
             status: state.status,
             error_kind: None,
@@ -1244,6 +1262,46 @@ mod tests {
             &health_key(CredentialScope::Shared, "claude-opus-5"),
             now_ms()
         ));
+    }
+
+    /// A stream that failed after its 200 is judged by the status it amounted
+    /// to, through the same rule as any other: a lost connection, a 503 or a
+    /// 429 moves routed traffic off the model; a 400 the request caused, or a
+    /// 500, does not — as neither would have before the stream started.
+    #[test]
+    fn a_stream_that_failed_after_its_200_is_judged_by_the_status_it_amounted_to() {
+        for (stream_status, marks) in [
+            (502, true),
+            (503, true),
+            (429, true),
+            (400, false),
+            (500, false),
+        ] {
+            let health = LocalHealth::new();
+            assert_eq!(
+                mark_health(
+                    TENANT,
+                    Some("qwen3.8-max"),
+                    CredentialScope::Shared,
+                    health_status(200, Some(stream_status)),
+                    None,
+                    &health,
+                    60_000
+                ),
+                marks,
+                "{stream_status}"
+            );
+            assert_eq!(
+                health.is_down(
+                    &health_key(CredentialScope::Shared, "qwen3.8-max"),
+                    now_ms()
+                ),
+                marks,
+                "{stream_status}"
+            );
+        }
+        assert_eq!(health_status(200, None), 200);
+        assert_eq!(health_status(429, None), 429);
     }
 
     #[test]
@@ -1684,6 +1742,7 @@ mod tests {
         );
         let in_flight_received_at = in_flight.received_at_ms;
         Captured {
+            stream_failure_status: None,
             in_flight,
             status: 200,
             error_kind: None,
@@ -1777,6 +1836,7 @@ mod tests {
         in_flight.request_body = Bytes::from_static(request);
         let in_flight_received_at = in_flight.received_at_ms;
         Captured {
+            stream_failure_status: None,
             in_flight,
             status: 200,
             error_kind: None,
