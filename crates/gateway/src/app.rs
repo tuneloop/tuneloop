@@ -12,7 +12,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable, Warmth};
-use tuneloop_core::capability::{tokens_from_bytes, Capabilities, Demands};
+use tuneloop_core::capability::{tokens_from_bytes, Capabilities, Demands, THINKING_BINDING_BETA};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::health::{
@@ -701,7 +701,7 @@ async fn bedrock_count_tokens(
 
     // Transform the body: strip model/stream, inject anthropic_version, wrap
     // in the CountTokens envelope.
-    let betas = bedrock_betas(&inbound_headers, &resolved.upstream_model);
+    let betas = bedrock_betas(&inbound_headers, &resolved.upstream_model, &body);
     let transformed = match bedrock_req::transform_count_tokens_request(&body, &betas) {
         Ok(t) => {
             if !t.dropped.is_empty() {
@@ -1949,14 +1949,22 @@ impl Models for RegistryModels<'_> {
 /// them Bedrock takes on *this* model. The header itself is still forwarded,
 /// like every other header, and Bedrock still ignores it; the body is what
 /// decides.
-fn bedrock_betas(headers: &HeaderMap, upstream_model: &str) -> Vec<String> {
-    tuneloop_core::bedrock::betas_for(
-        headers
-            .get_all("anthropic-beta")
-            .iter()
-            .filter_map(|value| value.to_str().ok()),
-        upstream_model,
-    )
+fn bedrock_betas(headers: &HeaderMap, upstream_model: &str, body: &[u8]) -> Vec<String> {
+    let requested = headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|value| value.to_str().ok());
+    // A body carrying `thinking.block_binding` needs its beta whether the
+    // client asked for it or a remedy wrote the field.
+    let binding = carries_block_binding(body).then_some(THINKING_BINDING_BETA);
+    tuneloop_core::bedrock::betas_for(requested.chain(binding), upstream_model)
+}
+
+/// Whether a body asks how a replayed thinking block is treated, which only
+/// parses with [`THINKING_BINDING_BETA`].
+fn carries_block_binding(body: &[u8]) -> bool {
+    body.windows(b"\"block_binding\"".len())
+        .any(|window| window == b"\"block_binding\"")
 }
 
 /// Whose quota a refusal of *this* model would be about.
@@ -2572,7 +2580,7 @@ fn outbound_for(
                 if invoke {
                     match bedrock_req::transform_request(
                         &converted,
-                        &bedrock_betas(inbound.headers, &resolved.upstream_model),
+                        &bedrock_betas(inbound.headers, &resolved.upstream_model, &converted),
                     ) {
                         Ok(transformed) => (
                             bedrock_req::upstream_path(
@@ -2612,7 +2620,7 @@ fn outbound_for(
     } else if invoke {
         match bedrock_req::transform_request(
             client_body,
-            &bedrock_betas(inbound.headers, &resolved.upstream_model),
+            &bedrock_betas(inbound.headers, &resolved.upstream_model, client_body),
         ) {
             Ok(transformed) => {
                 if !transformed.dropped.is_empty() {
@@ -2680,6 +2688,11 @@ fn outbound_for(
     drop_refused_betas(&mut headers, resolved);
     if resolved.translate.is_some() && resolved.wire == Wire::AnthropicMessages {
         crate::headers::ensure_anthropic_version(&mut headers);
+    }
+    // Bedrock takes its betas in the body, from the allowlist; this is the
+    // header for an HTTP Anthropic upstream (Anthropic's API, Azure).
+    if !bedrock && resolved.wire == Wire::AnthropicMessages && carries_block_binding(&body) {
+        crate::headers::ensure_beta(&mut headers, THINKING_BINDING_BETA);
     }
     if bedrock {
         if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, uri.path(), &body) {
@@ -4132,6 +4145,33 @@ mod tests {
         assert!(body.get("output_config").is_none(), "{body}");
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(in_flight.remedies_applied, vec!["legacy_thinking:4096"]);
+    }
+
+    /// `thinking.block_binding` only parses with its beta. On an HTTP
+    /// Anthropic upstream that is the header; on Bedrock it goes in the body.
+    #[test]
+    fn a_body_with_block_binding_carries_its_beta() {
+        let bound = r#"{"model":"m","stream":true,"max_tokens":2048,
+            "thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}},
+            "messages":[{"role":"user","content":"hi"}]}"#;
+
+        let azure = Resolved {
+            provider_id: "azure".to_string(),
+            wire: Wire::AnthropicMessages,
+            base_url: "https://example.services.ai.azure.com/anthropic".to_string(),
+            upstream_model: "claude-opus-5-5".to_string(),
+            ..provider(false, Credential::ApiKey("az-key".to_string()))
+        };
+        let (out, _) = outbound(&azure, "/v1/messages", bound);
+        assert_eq!(out.headers["anthropic-beta"], THINKING_BINDING_BETA);
+
+        let unbound = r#"{"model":"m","stream":true,"max_tokens":16,"messages":[]}"#;
+        let (out, _) = outbound(&azure, "/v1/messages", unbound);
+        assert!(!out.headers.contains_key("anthropic-beta"));
+
+        let fable = bedrock(Wire::AnthropicMessages, "us.anthropic.claude-fable-5-1", None);
+        let (out, _) = outbound(&fable, "/v1/messages", bound);
+        assert_eq!(json(&out.body)["anthropic_beta"], serde_json::json!([THINKING_BINDING_BETA]));
     }
 
     // --- §5's branch table, on the request path -----------------------------

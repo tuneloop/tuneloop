@@ -69,7 +69,7 @@ struct BedrockBeta {
     models: &'static [&'static str],
 }
 
-/// The allowlist. One entry, on purpose.
+/// The allowlist.
 ///
 /// This grows the way `UNSUPPORTED_FIELDS` below does: from a documented fact
 /// or a real request, never from someone else's list. A beta enabled on
@@ -85,6 +85,20 @@ const SUPPORTED_BETAS: &[BedrockBeta] = &[
     BedrockBeta {
         name: "mid-conversation-tool-changes-2026-07-01",
         models: &["claude-opus-5"],
+    },
+    // `thinking.block_binding`, asked for by a client (opencode on a Claude
+    // 5.1+ id) or added by the gateway's `drop_mismatched_thinking` remedy.
+    // Each of these refuses the field without the beta ("Extra inputs are not
+    // permitted") and serves it with, tested on Bedrock 2026-10-09.
+    BedrockBeta {
+        name: crate::capability::THINKING_BINDING_BETA,
+        models: &[
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-1",
+        ],
     },
 ];
 
@@ -381,6 +395,16 @@ mod tests {
 
     const OPUS: &str = "us.anthropic.claude-opus-5";
     const HAIKU: &str = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
+
+    /// Tested on Bedrock directly: Opus 5 and Fable 5.1 refuse
+    /// `thinking.block_binding` without this beta and serve it with.
+    #[test]
+    fn the_thinking_binding_beta_reaches_the_models_that_take_it() {
+        let asked = [crate::capability::THINKING_BINDING_BETA];
+        assert_eq!(betas_for(asked, OPUS), vec![crate::capability::THINKING_BINDING_BETA]);
+        assert!(!betas_for(asked, "us.anthropic.claude-fable-5-1").is_empty());
+        assert!(betas_for(asked, HAIKU).is_empty());
+    }
 
     #[test]
     fn the_one_documented_beta_is_taken_and_the_other_fourteen_are_not() {

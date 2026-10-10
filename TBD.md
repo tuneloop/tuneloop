@@ -425,16 +425,20 @@ Correct by design, but it leaves no way to pin a label when testing rules apart 
   profiles for (OpenRouter's body `session_id`, Codex's backend, xAI, Nous). Its `llm_request`
   middleware can add a `session-id` header; neither that plugin nor a Hermes section in CONNECT.md
   exists yet.
-- **Hosted `web_search` on other Responses hosts is unverified.** Bedrock's GPT models refuse it and
-  declare `supports_hosted_search: false`; Azure Foundry's, Fireworks' and OpenCode Go's
-  Responses-wire models have not been tried with it, and get it relayed.
+- **Hosted `web_search` on Azure Foundry's and OpenCode Go's Responses models is unverified**, and
+  they get it relayed. Bedrock's GPT models refuse it and declare `supports_hosted_search: false`.
+  Fireworks takes it and runs a `web_search_call`; on an account without web search enabled the call
+  errors inside the response and the model answers without it, so nothing is declared there.
 - **pi's compaction calls name no session** (it drops `x-session-affinity` when cache retention is
   `none`), so they route on their own by rule with no pin. Recognised as `conversation_summary`.
-- **Opus 5.5 refuses a replayed thinking block once the system prompt changes.** opencode lists
-  `~/.claude/skills` paths in its system prompt, so a skill moved mid-session changed it, and Azure
-  answered the next turn with "Invalid `signature` in `thinking` block. The block is bound to a
-  different conversation". Anthropic offers `thinking.block_binding.prefix_mismatch_behavior:
-  "drop_block"` behind the `thinking-binding-controls-2026-08-01` beta; nothing sends it.
+- **Bedrock's Opus 5.5 is reached through its `global.` profile.** The `us.anthropic.claude-opus-5-5`
+  profile answered every request "Bedrock is unable to process your request" (2026-10-09) while
+  `global.` served, so the catalog names `global.`, which may serve from any region. Move back to
+  `us.` when it serves, if requests have to stay in US regions.
+- **Thinking-block binding is enforced on Azure, not on Bedrock.** Azure's Opus 5.5 refused a block
+  replayed under a changed system prompt; Bedrock's Opus 5.5, Sonnet 5.5, Haiku 5.5 and Opus 5
+  served it. `binds_thinking` is declared per model, so the `drop_block` field goes to both hosts,
+  and both accept it with the beta.
 
 ## Carried from the plan
 

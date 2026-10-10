@@ -143,6 +143,31 @@ pub fn ensure_anthropic_version(out: &mut HeaderMap) {
     }
 }
 
+/// Add `beta` to `anthropic-beta` unless it is already there, keeping every
+/// other beta the client sent.
+///
+/// For a field the gateway itself writes into the body that only parses with
+/// a beta: `thinking.block_binding` needs `thinking-binding-controls-2026-08-01`.
+pub fn ensure_beta(out: &mut HeaderMap, beta: &str) {
+    let name = HeaderName::from_static("anthropic-beta");
+    let present: Vec<String> = out
+        .get_all(&name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if present.iter().any(|seen| seen == beta) {
+        return;
+    }
+    let mut all = present;
+    all.push(beta.to_string());
+    if let Ok(value) = HeaderValue::from_str(&all.join(",")) {
+        out.insert(name, value);
+    }
+}
+
 /// Remove the betas `refused` names from `anthropic-beta`, leaving every other.
 ///
 /// Used for [`LONG_CONTEXT_BETA`] and for a provider's own `refused_betas`
@@ -358,6 +383,20 @@ mod tests {
         ensure_anthropic_version(&mut own);
         assert_eq!(own.get_all("anthropic-version").iter().count(), 1);
         assert_eq!(own["anthropic-version"], "2024-01-01");
+    }
+
+    #[test]
+    fn a_beta_is_added_once_beside_the_clients_own() {
+        let mut out = headers(&[("anthropic-beta", "interleaved-thinking-2025-05-14")]);
+        ensure_beta(&mut out, "thinking-binding-controls-2026-08-01");
+        ensure_beta(&mut out, "thinking-binding-controls-2026-08-01");
+        assert_eq!(
+            betas(&out),
+            ["interleaved-thinking-2025-05-14", "thinking-binding-controls-2026-08-01"]
+        );
+        let mut empty = headers(&[]);
+        ensure_beta(&mut empty, "thinking-binding-controls-2026-08-01");
+        assert_eq!(betas(&empty), ["thinking-binding-controls-2026-08-01"]);
     }
 
     #[test]

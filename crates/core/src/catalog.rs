@@ -378,8 +378,9 @@ mod tests {
     /// deserializes, so the list cannot go stale in the permissive direction.
     #[test]
     fn every_key_in_the_catalog_is_one_something_reads() {
-        const CAPABILITY_KEYS: [(&str, &str); 10] = [
+        const CAPABILITY_KEYS: [(&str, &str); 11] = [
             ("supports_adaptive_thinking", "false"),
+            ("binds_thinking", "true"),
             ("supports_hosted_search", "false"),
             ("supports_thinking_budget", "false"),
             ("supports_effort", "false"),
