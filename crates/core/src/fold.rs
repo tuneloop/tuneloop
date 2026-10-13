@@ -119,15 +119,16 @@ impl Block {
         }
     }
 
+    /// In place. Copying the text so far on every delta is quadratic in the
+    /// block, and a long reasoning block arrives a token at a time.
     fn append(&mut self, key: &str, more: &str) {
-        let mut joined = self
-            .block
-            .get(key)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        joined.push_str(more);
-        self.block.insert(key.into(), Value::String(joined));
+        match self.block.get_mut(key) {
+            Some(Value::String(joined)) => joined.push_str(more),
+            _ => {
+                self.block
+                    .insert(key.into(), Value::String(more.to_string()));
+            }
+        }
     }
 
     /// The block as a non-streamed message carries it.
