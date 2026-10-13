@@ -69,7 +69,8 @@ PROVIDERS = {
     "gemini": {
         "env": ["GEMINI_API_KEY"],
         "yaml": lambda: "  - id: gemini\n    type: gemini\n    api_key_env: GEMINI_API_KEY\n",
-        "models": ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"],
+        "models": ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.5-flash-lite",
+                   "gemini-3.1-pro-preview"],
     },
     "bedrock": {
         "env": ["AWS_BEARER_TOKEN_BEDROCK"],
