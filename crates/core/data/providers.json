@@ -671,6 +671,15 @@
       "price_list": "gemini",
       "models": [
         {
+          "id": "gemini-4-argon",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
           "id": "gemini-3.1-pro-preview",
           "context_1m": true,
           "reasoning_effort_levels": [
