@@ -23,8 +23,9 @@ is relayed and never converted, because until now no client we serve needed it.
 - **chat-completions SSE → Anthropic SSE** on the response.
 
 The reverse is not needed: no client we serve speaks chat-completions, since
-Codex dropped it in v0.153.4 (§2). And the translated path already refuses
-non-streaming requests, so there is no buffered path to write.
+Codex dropped it in v0.153.4 (§2). And there is no buffered path to write: a
+non-streaming Anthropic request still streams from the upstream, and the
+gateway folds the converted stream into one message (`core/src/fold.rs`).
 
 `upstream_path()` already returns `/v1/chat/completions`. `adapter_exists` is
 two lines.
