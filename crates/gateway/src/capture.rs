@@ -206,6 +206,11 @@ pub struct InFlight {
     /// The response arrived as AWS event-stream frames rather than SSE, so
     /// usage is read by decoding rather than by parsing SSE.
     pub event_stream: bool,
+    /// The client asked for one JSON body and the upstream was asked to stream
+    /// regardless, so the stream is folded into a message before anything is
+    /// sent (`tuneloop_core::fold`). Only an Anthropic client reading a
+    /// translated upstream sets it; settled when the request is built.
+    pub fold_stream: bool,
     pub harness: Option<String>,
     pub harness_version: Option<String>,
     /// Which conversation and which thread of it — the key a routing decision
@@ -357,6 +362,7 @@ impl InFlight {
             wire: Wire::AnthropicMessages,
             response_wire: None,
             event_stream: false,
+            fold_stream: false,
             harness,
             harness_version,
             // One derivation for both wires, because the pin key depends on
@@ -549,7 +555,9 @@ pub struct Captured {
     /// For a translated stream that failed after its 200: the status the
     /// failure would have had before the stream started (see
     /// `StreamFailure::status`). Health judges the request by it; `status`
-    /// stays the 200 the client actually got. `None` everywhere else.
+    /// stays what the client actually got -- the 200 on a stream, and this
+    /// same status on one folded for a client that did not ask to stream,
+    /// which was sent nothing until the end. `None` everywhere else.
     pub stream_failure_status: Option<u16>,
     pub upstream_request_id: Option<String>,
     pub response_body: Bytes,

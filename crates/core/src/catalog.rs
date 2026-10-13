@@ -55,11 +55,13 @@ pub enum ProviderType {
     AzureFoundry,
     #[serde(rename = "typesafe")]
     Typesafe,
+    #[serde(rename = "meta")]
+    Meta,
 }
 
 impl ProviderType {
     /// Every type, for the control plane's type picker.
-    pub const ALL: [ProviderType; 11] = [
+    pub const ALL: [ProviderType; 12] = [
         ProviderType::AnthropicSubscription,
         ProviderType::AnthropicPlatform,
         ProviderType::OpenaiSubscription,
@@ -71,6 +73,7 @@ impl ProviderType {
         ProviderType::Gemini,
         ProviderType::AzureFoundry,
         ProviderType::Typesafe,
+        ProviderType::Meta,
     ];
 
     /// The spelling in a document, and this type's key in `providers.json`.
@@ -89,6 +92,7 @@ impl ProviderType {
             ProviderType::Gemini => "gemini",
             ProviderType::AzureFoundry => "azure-foundry",
             ProviderType::Typesafe => "typesafe",
+            ProviderType::Meta => "meta",
         }
     }
 
@@ -272,6 +276,7 @@ fn catalog() -> &'static Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translate::Effort;
     use serde_json::Value;
 
     #[test]
@@ -365,6 +370,36 @@ mod tests {
         let price = gpt.price.unwrap();
         let (list, key) = (price.list.unwrap(), price.key.unwrap());
         assert!(crate::pricing::price_for(&list, &key).is_some());
+    }
+
+    /// Meta's Muse models take every rung but `none`, and `max` above `xhigh`
+    /// -- a vocabulary neither OpenAI's nor Anthropic's, so it is written down
+    /// rather than left to either default.
+    #[test]
+    fn meta_serves_muse_over_responses_on_six_rungs() {
+        let meta = ProviderType::parse("meta").expect("a type");
+        let spec = meta.spec();
+        assert_eq!(spec.wire, Wire::OpenaiResponses);
+        assert_eq!(spec.base_url.as_deref(), Some("https://api.meta.ai"));
+        assert_eq!(spec.billing, Billing::Metered);
+        for id in ["muse-wonder-1.0", "muse-spark-1.3"] {
+            let muse = spec.model(id).unwrap();
+            assert!(muse.context_1m, "{id}");
+            assert_eq!(
+                muse.capabilities.reasoning_effort_levels.as_deref(),
+                Some(
+                    &[
+                        Effort::Minimal,
+                        Effort::Low,
+                        Effort::Medium,
+                        Effort::High,
+                        Effort::XHigh,
+                        Effort::Max
+                    ][..]
+                ),
+                "{id}"
+            );
+        }
     }
 
     /// `Capabilities` is flattened into each entry, and a flatten cannot deny
