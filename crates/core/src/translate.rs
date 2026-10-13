@@ -2519,6 +2519,37 @@ mod tests {
         );
     }
 
+    /// Text an assistant wrote before calling a tool is a preamble, and the
+    /// Responses shape says so with `phase: "commentary"`. Sent back without
+    /// it, the text reads as a final answer: Meta's Muse then writes its next
+    /// preamble as one and ends the turn there, about one Claude Code turn in
+    /// fifty on 2026-10-13. A message with no `phase` is a final answer, so an
+    /// answer gets none rather than a value some upstream might refuse.
+    #[test]
+    fn a_preamble_goes_back_as_commentary_and_an_answer_as_itself() {
+        let out = to_responses(
+            r#"{"messages":[
+                {"role":"user","content":"look"},
+                {"role":"assistant","content":[
+                    {"type":"text","text":"Checking the config:"},
+                    {"type":"tool_use","id":"toolu_1","name":"ls","input":{}}]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"toolu_1","content":"a"}]},
+                {"role":"assistant","content":[{"type":"text","text":"It holds a."}]}]}"#,
+        );
+        let items = out["input"].as_array().unwrap();
+        assert_eq!(items[1]["role"], "assistant");
+        assert_eq!(items[1]["phase"], "commentary");
+        assert_eq!(items[2]["type"], "function_call");
+        let answer = items.last().unwrap();
+        assert_eq!(answer["content"][0]["text"], "It holds a.");
+        assert!(answer.get("phase").is_none(), "{answer}");
+        assert!(
+            items[0].get("phase").is_none(),
+            "phase is not used on user messages"
+        );
+    }
+
     #[test]
     fn a_tool_only_assistant_turn_emits_no_empty_message() {
         let out = to_responses(
@@ -4276,8 +4307,16 @@ pub fn anthropic_to_responses(
         // An assistant's text leads into its calls, and the calls stay together.
         // A user's results answer those calls, so they come before its text:
         // a message between parallel calls and their outputs is refused.
-        let message = (!content.is_empty()).then(|| json!({"role": role, "content": content}));
+        let mut message = (!content.is_empty()).then(|| json!({"role": role, "content": content}));
         if assistant {
+            // Text before a call is a preamble. Anthropic blocks cannot carry
+            // the `phase` the upstream stamped on it, so it is restated from
+            // the shape here; without it the text reads as a final answer, and
+            // the model learns to end a turn on a preamble. An answer is left
+            // unmarked, which is what an answer is.
+            if let (Some(message), false) = (message.as_mut(), lifted.is_empty()) {
+                message["phase"] = json!("commentary");
+            }
             input.extend(message);
             input.extend(lifted);
         } else {
