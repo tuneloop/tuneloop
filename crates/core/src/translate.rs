@@ -50,9 +50,9 @@ impl Translation {
 /// name it is sent as.
 ///
 /// Also who may be shown a reasoning item again. A Responses upstream's
-/// reasoning is ciphertext bound to the credential that produced it, and
-/// nothing says another model of the same host reads it, so it goes back to
-/// this exact pair or not at all. See [`AnthropicEncoder`].
+/// reasoning item can be ciphertext bound to the credential that produced
+/// it, and nothing says another model of the same host reads one, so it goes
+/// back to this exact pair or not at all. See [`AnthropicEncoder`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
     pub provider: String,
@@ -3184,6 +3184,112 @@ mod tests {
         assert!(!String::from_utf8(chat.body).unwrap().contains("Q-PaDg"));
     }
 
+    fn fireworks_glm() -> Upstream {
+        Upstream::new("fireworks", "accounts/fireworks/models/glm-5p3")
+    }
+
+    /// A reasoning item streamed the way Fireworks streams one: readable
+    /// summary parts, delta by delta, and no ciphertext anywhere.
+    fn summary_events(index: u32, parts: &[&[&str]], done_item: &str) -> Vec<String> {
+        let mut events = vec![format!(
+            r#"{{"type":"response.output_item.added","output_index":{index},
+                "item":{{"type":"reasoning","id":"rs_062a","status":"in_progress","summary":[]}}}}"#
+        )];
+        for (part, deltas) in parts.iter().enumerate() {
+            events.push(format!(
+                r#"{{"type":"response.reasoning_summary_part.added","item_id":"rs_062a",
+                    "output_index":{index},"summary_index":{part},
+                    "part":{{"type":"summary_text","text":""}}}}"#
+            ));
+            for delta in *deltas {
+                events.push(format!(
+                    r#"{{"type":"response.reasoning_summary_text.delta","item_id":"rs_062a",
+                        "output_index":{index},"summary_index":{part},"delta":"{delta}"}}"#
+                ));
+            }
+            events.push(format!(
+                r#"{{"type":"response.reasoning_summary_part.done","item_id":"rs_062a",
+                    "output_index":{index},"summary_index":{part}}}"#
+            ));
+        }
+        events.push(format!(
+            r#"{{"type":"response.output_item.done","output_index":{index},"item":{done_item}}}"#
+        ));
+        events
+    }
+
+    /// GLM 5.3 on Fireworks, 2026-10-12, with a second part added: its whole
+    /// chain of thought, as summary text.
+    const GLM_REASONING: &str = r#"{"type":"reasoning","id":"rs_062a","status":"completed","summary":[{"type":"summary_text","text":"Committed. Now summarize the fixes."},{"type":"summary_text","text":"Then stop."}]}"#;
+
+    /// Readable reasoning is the model's to show, as the chat path already
+    /// shows `reasoning_content`, and it goes back like ciphertext does: the
+    /// item as returned, to the model that wrote it. Fireworks' GLM and
+    /// DeepSeek sessions never had their reasoning back before.
+    #[test]
+    fn readable_reasoning_is_shown_and_carried() {
+        let events = stream(vec![
+            summary_events(
+                0,
+                &[
+                    &["Committed. ", "Now summarize ", "the fixes."],
+                    &["Then stop."],
+                ],
+                GLM_REASONING,
+            ),
+            call_events(1, "call_1"),
+        ]);
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(fireworks_glm(), &events);
+
+        let shown: String = payloads(&sse)
+            .iter()
+            .filter(|v| {
+                v["type"] == "content_block_delta" && v["delta"]["type"] == "thinking_delta"
+            })
+            .map(|v| v["delta"]["thinking"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(shown, "Committed. Now summarize the fixes.\n\nThen stop.");
+
+        let turn = crate::fold::anthropic_message(sse.as_bytes()).unwrap()["content"].clone();
+        assert_eq!(turn[0]["type"], "thinking");
+        assert_eq!(turn[0]["thinking"], shown.as_str());
+        assert_eq!(turn[1]["type"], "tool_use");
+
+        let t = anthropic_to_responses(next_request(turn).as_bytes(), &fireworks_glm()).unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        assert_eq!(
+            out["input"][1],
+            serde_json::from_str::<Value>(GLM_REASONING).unwrap(),
+            "the item exactly as Fireworks returned it"
+        );
+        assert_eq!(out["input"][2]["type"], "function_call");
+    }
+
+    /// A host that sends no summary deltas still finishes the item with its
+    /// text, and that is shown rather than lost.
+    #[test]
+    fn readable_reasoning_sent_only_whole_is_still_shown() {
+        let events = stream(vec![
+            vec![format!(
+                r#"{{"type":"response.output_item.done","output_index":0,"item":{GLM_REASONING}}}"#
+            )],
+            call_events(1, "call_1"),
+        ]);
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(fireworks_glm(), &events);
+        let turn = crate::fold::anthropic_message(sse.as_bytes()).unwrap()["content"].clone();
+        assert_eq!(turn[0]["type"], "thinking");
+        assert_eq!(
+            turn[0]["thinking"],
+            "Committed. Now summarize the fixes.\n\nThen stop."
+        );
+        assert!(turn[0]["signature"]
+            .as_str()
+            .unwrap()
+            .starts_with("tuneloop:responses:"));
+    }
+
     #[test]
     fn hitting_the_ceiling_maps_to_the_anthropic_stop_reason() {
         let sse = encode_anthropic(&[
@@ -5339,15 +5445,37 @@ fn tool_result_text(content: Option<&Value>) -> String {
 /// [`crate::peek::GATEWAY_SIGNATURE_PREFIX`], which it extends.
 const REASONING_SIGNATURE_PREFIX: &str = "tuneloop:responses:";
 
+/// A reasoning item's readable text: its summary parts, then any raw
+/// reasoning text, a paragraph each. What the streamed deltas add up to.
+fn readable_reasoning(item: &Value) -> String {
+    ["summary", "content"]
+        .iter()
+        .filter_map(|key| item.get(key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn has_ciphertext(item: &Value) -> bool {
+    item.get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|c| !c.is_empty())
+}
+
 /// Rebuilds an Anthropic event stream from a Responses one.
 ///
-/// The mirror of [`ResponsesEncoder`]. **Reasoning is carried, not shown.** A
-/// Responses upstream's reasoning item is ciphertext only it can read -- Meta
-/// and OpenAI return one unasked under `store: false` -- and it is the model's
-/// own record of why it made the call that follows. Dropped, every call starts
-/// without it: Muse Wonder ran one grep 130 times in a row on 2026-10-13. So a
-/// finished item becomes a thinking block with no text, whose signature holds
-/// the item as returned, tagged with the provider and model that issued it.
+/// The mirror of [`ResponsesEncoder`]. **Reasoning is carried back.** A
+/// Responses upstream's reasoning item is the model's own record of why it
+/// made the call that follows. Dropped, every call starts without it: Muse
+/// Wonder ran one grep 130 times in a row on 2026-10-13. So a finished item
+/// becomes a thinking block whose signature holds the item as returned,
+/// tagged with the provider and model that issued it. What the item holds
+/// decides only what is shown: readable text -- Fireworks' summary, an
+/// open-weight host's reasoning text -- is the block's text, streamed as it
+/// arrives; ciphertext, which Meta and OpenAI return unasked under
+/// `store: false`, shows nothing.
 /// Claude Code keeps a signature and sends it back untouched, and
 /// [`anthropic_to_responses`] restores the item for that same pair only. The
 /// prefix keeps it from Anthropic, which verifies every signature it is sent.
@@ -5384,7 +5512,14 @@ pub struct AnthropicEncoder {
 enum AnthropicBlock {
     Text,
     Tool,
-    /// A reasoning item, or anything else we do not carry.
+    /// A reasoning item. Its thinking block opens with the first readable
+    /// text, or at `done` when there is only ciphertext to carry; `part` is
+    /// the text part last shown, so the next one starts a paragraph.
+    Reasoning {
+        opened: bool,
+        part: Option<String>,
+    },
+    /// Anything added to the shape later.
     Ignored,
 }
 
@@ -5461,6 +5596,9 @@ impl AnthropicEncoder {
             "response.created" | "response.in_progress" => self.start(event),
             "response.output_item.added" => self.open_block(event),
             "response.output_text.delta" => self.text_delta(event),
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                self.reasoning_delta(event)
+            }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 self.tool_delta(event)
             }
@@ -5552,8 +5690,16 @@ impl AnthropicEncoder {
                                "input": {}}}),
                 )
             }
-            // Reasoning, and anything added to the shape later. Opening no
-            // block is what keeps Anthropic's indices contiguous.
+            // Nothing is opened until there is something to show or carry.
+            Some("reasoning") => {
+                self.open = Some(AnthropicBlock::Reasoning {
+                    opened: false,
+                    part: None,
+                });
+                Vec::new()
+            }
+            // Anything added to the shape later. Opening no block is what
+            // keeps Anthropic's indices contiguous.
             _ => {
                 self.open = Some(AnthropicBlock::Ignored);
                 Vec::new()
@@ -5575,6 +5721,49 @@ impl AnthropicEncoder {
         )
     }
 
+    /// Readable reasoning -- a summary, or the raw text an open-weight host
+    /// sends -- shown as it arrives. A new part starts a new paragraph.
+    fn reasoning_delta(&mut self, event: &Value) -> Vec<u8> {
+        let Some(AnthropicBlock::Reasoning { opened, part }) = self.open.as_mut() else {
+            return Vec::new();
+        };
+        let Some(text) = event
+            .get("delta")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        else {
+            return Vec::new();
+        };
+        let this_part = format!(
+            "{}:{}",
+            event.get("type").and_then(Value::as_str).unwrap_or(""),
+            event
+                .get("summary_index")
+                .or_else(|| event.get("content_index"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        let mut out = Vec::new();
+        let mut text = text.to_string();
+        if !*opened {
+            *opened = true;
+            out.extend(Self::frame(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": self.index,
+                       "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            ));
+        } else if part.as_deref() != Some(this_part.as_str()) {
+            text.insert_str(0, "\n\n");
+        }
+        *part = Some(this_part);
+        out.extend(Self::frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": self.index,
+                   "delta": {"type": "thinking_delta", "thinking": text}}),
+        ));
+        out
+    }
+
     fn tool_delta(&mut self, event: &Value) -> Vec<u8> {
         if !matches!(self.open, Some(AnthropicBlock::Tool)) {
             return Vec::new();
@@ -5591,7 +5780,12 @@ impl AnthropicEncoder {
 
     fn close_block(&mut self, event: &Value) -> Vec<u8> {
         match self.open.take() {
-            Some(AnthropicBlock::Ignored) | None => self.carry_reasoning(event.get("item")),
+            Some(AnthropicBlock::Reasoning { opened, .. }) => {
+                self.close_reasoning(event.get("item"), opened)
+            }
+            // A `done` with no `added` before it is read for what it is.
+            None => self.close_reasoning(event.get("item"), false),
+            Some(AnthropicBlock::Ignored) => Vec::new(),
             Some(_) => {
                 let out = Self::frame(
                     "content_block_stop",
@@ -5603,37 +5797,52 @@ impl AnthropicEncoder {
         }
     }
 
-    /// A finished reasoning item, as the thinking block that carries it.
+    /// A finished reasoning item: the thinking block that shows its text, if
+    /// any, and carries the item back.
     ///
-    /// Read at `done` rather than `added`, which is where the ciphertext is
-    /// whole. An item with none -- Fireworks sends its reasoning as readable
-    /// summary text instead -- has nothing to carry and opens no block.
-    fn carry_reasoning(&mut self, item: Option<&Value>) -> Vec<u8> {
-        let Some(item) = item.filter(|item| {
-            item.get("type").and_then(Value::as_str) == Some("reasoning")
-                && item
-                    .get("encrypted_content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| !c.is_empty())
-        }) else {
-            return Vec::new();
-        };
-        let carried = json!({
-            "provider": self.upstream.provider,
-            "model": self.upstream.model,
-            "item": item,
-        });
-        let mut out = Self::frame(
-            "content_block_start",
-            json!({"type": "content_block_start", "index": self.index,
-                   "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
-        );
-        out.extend(Self::frame(
-            "content_block_delta",
-            json!({"type": "content_block_delta", "index": self.index,
-                   "delta": {"type": "signature_delta",
-                             "signature": format!("{REASONING_SIGNATURE_PREFIX}{carried}")}}),
-        ));
+    /// Carried at `done`, where the item is whole, ciphertext included, and as
+    /// returned whatever it holds: Meta and OpenAI send ciphertext, Fireworks
+    /// readable summary text. Text is taken from the item when none streamed.
+    /// An item with neither has nothing to show or carry and opens no block.
+    fn close_reasoning(&mut self, item: Option<&Value>, opened: bool) -> Vec<u8> {
+        let item =
+            item.filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"));
+        let text = item.map(readable_reasoning).unwrap_or_default();
+        let carried = item
+            .filter(|item| !text.is_empty() || has_ciphertext(item))
+            .map(|item| {
+                json!({
+                    "provider": self.upstream.provider,
+                    "model": self.upstream.model,
+                    "item": item,
+                })
+            });
+        let mut out = Vec::new();
+        if !opened {
+            if carried.is_none() {
+                return out;
+            }
+            out.extend(Self::frame(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": self.index,
+                       "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            ));
+            if !text.is_empty() {
+                out.extend(Self::frame(
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": self.index,
+                           "delta": {"type": "thinking_delta", "thinking": text}}),
+                ));
+            }
+        }
+        if let Some(carried) = carried {
+            out.extend(Self::frame(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": self.index,
+                       "delta": {"type": "signature_delta",
+                                 "signature": format!("{REASONING_SIGNATURE_PREFIX}{carried}")}}),
+            ));
+        }
         out.extend(Self::frame(
             "content_block_stop",
             json!({"type": "content_block_stop", "index": self.index}),

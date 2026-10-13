@@ -11,11 +11,12 @@ The interesting asymmetries this covers:
 * Anthropic nests tool calls inside a message; the Responses shape lifts them
   out as top-level items, so this direction expands where the other collapsed.
 * Anthropic thinking blocks carry a signature only Anthropic verifies, so they
-  are dropped. OpenAI reasoning comes back as ciphertext only the issuing
-  provider reads, and it is the model's record of why it made its next call, so
-  it is carried: the client gets a thinking block whose signature holds the
-  item, sends it back as history, and the next request to that same provider
-  and model has the item in place again. An Anthropic upstream never sees it.
+  are dropped. OpenAI reasoning comes back as a summary to show and ciphertext
+  only the issuing provider reads, and it is the model's record of why it made
+  its next call, so it is carried: the client gets a thinking block showing the
+  summary, whose signature holds the item, sends it back as history, and the
+  next request to that same provider and model has the item in place again. An
+  Anthropic upstream never sees it.
 * Usage runs the other way: Responses reports `input_tokens` inclusive, and an
   Anthropic client expects the three counts disjoint.
 """
@@ -46,11 +47,26 @@ RESPONSES_EVENTS = [
                           "response": {"id": "resp_x1", "model": "gpt-5.6-sol",
                                        "status": "in_progress"}}),
     ("response.output_item.added", {"type": "response.output_item.added", "output_index": 0,
-                                    "item": {"id": "rs_1", "type": "reasoning",
-                                             "encrypted_content": "gAAAAABopaque", "summary": []}}),
+                                    "item": {"id": "rs_1", "type": "reasoning", "summary": []}}),
+    ("response.reasoning_summary_part.added",
+     {"type": "response.reasoning_summary_part.added", "item_id": "rs_1", "output_index": 0,
+      "summary_index": 0, "part": {"type": "summary_text", "text": ""}}),
+    ("response.reasoning_summary_text.delta",
+     {"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "output_index": 0,
+      "summary_index": 0, "delta": "Look at the "}),
+    ("response.reasoning_summary_text.delta",
+     {"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "output_index": 0,
+      "summary_index": 0, "delta": "repo first."}),
+    ("response.reasoning_summary_part.done",
+     {"type": "response.reasoning_summary_part.done", "item_id": "rs_1", "output_index": 0,
+      "summary_index": 0}),
+    # Both kinds at once, as OpenAI sends when a summary is asked for: text to
+    # show, and ciphertext only OpenAI reads.
     ("response.output_item.done", {"type": "response.output_item.done", "output_index": 0,
                                    "item": {"id": "rs_1", "type": "reasoning",
-                                            "encrypted_content": "gAAAAABopaque"}}),
+                                            "encrypted_content": "gAAAAABopaque",
+                                            "summary": [{"type": "summary_text",
+                                                         "text": "Look at the repo first."}]}}),
     ("response.output_item.added", {"type": "response.output_item.added", "output_index": 1,
                                     "item": {"id": "msg_1", "type": "message",
                                              "role": "assistant", "content": []}}),
@@ -108,7 +124,8 @@ class MockOpenAI(BaseHTTPRequestHandler):
 
 
 # The reasoning item as the upstream finished it, which is what is carried.
-REASONING_ITEM = RESPONSES_EVENTS[2][1]["item"]
+REASONING_ITEM = next(p["item"] for name, p in RESPONSES_EVENTS
+                      if name == "response.output_item.done" and p["item"]["type"] == "reasoning")
 
 
 def carried(signature):
@@ -281,6 +298,11 @@ def main():
         signature = "".join(p["delta"]["signature"] for p in payloads
                             if p["type"] == "content_block_delta"
                             and p["delta"]["type"] == "signature_delta")
+        thought = "".join(p["delta"]["thinking"] for p in payloads
+                          if p["type"] == "content_block_delta"
+                          and p["delta"]["type"] == "thinking_delta")
+        failures += [not check("the readable summary is shown as thinking",
+                               thought == "Look at the repo first.", repr(thought))]
         failures += [not check("the reasoning item rides in the signature",
                                carried(signature) == {"provider": "openai",
                                                       "model": "gpt-5.6-sol",
@@ -378,6 +400,7 @@ def main():
                                    {"type": "tool_use", "id": "call_77", "name": "list_dir",
                                     "input": {"path": "/repo"}}]
                                and content[0].get("type") == "thinking"
+                               and content[0].get("thinking") == "Look at the repo first."
                                and carried(content[0].get("signature", ""))["item"]
                                == REASONING_ITEM,
                                json.dumps(content)[:120])]
