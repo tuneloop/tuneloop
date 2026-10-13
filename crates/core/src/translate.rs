@@ -2482,6 +2482,43 @@ mod tests {
         assert_eq!(items[2]["output"], "a.txt");
     }
 
+    /// Results answer the previous assistant turn, so they come before any text
+    /// the same user message carries -- the order the chat-completions side
+    /// already used, and Anthropic's own rule for a user turn. Meta 400s when
+    /// the text sits between *parallel* calls and their outputs; a single call
+    /// it lets through, which is how the old order went unnoticed.
+    #[test]
+    fn tool_results_precede_the_text_that_follows_them() {
+        let out = to_responses(
+            r#"{"messages":[
+                {"role":"assistant","content":[
+                    {"type":"text","text":"checking both"},
+                    {"type":"tool_use","id":"toolu_1","name":"ls","input":{}},
+                    {"type":"tool_use","id":"toolu_2","name":"ls","input":{}}]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"toolu_1","content":"a"},
+                    {"type":"tool_result","tool_use_id":"toolu_2","content":"b"},
+                    {"type":"text","text":"now summarise"}]}]}"#,
+        );
+        let shape: Vec<&str> = out["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["type"].as_str().or(item["role"].as_str()).unwrap())
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "assistant",
+                "function_call",
+                "function_call",
+                "function_call_output",
+                "function_call_output",
+                "user"
+            ]
+        );
+    }
+
     #[test]
     fn a_tool_only_assistant_turn_emits_no_empty_message() {
         let out = to_responses(
@@ -4175,10 +4212,17 @@ pub fn anthropic_to_responses(
             _ => {}
         }
 
-        if !content.is_empty() {
-            input.push(json!({"role": role, "content": content}));
+        // An assistant's text leads into its calls, and the calls stay together.
+        // A user's results answer those calls, so they come before its text:
+        // a message between parallel calls and their outputs is refused.
+        let message = (!content.is_empty()).then(|| json!({"role": role, "content": content}));
+        if assistant {
+            input.extend(message);
+            input.extend(lifted);
+        } else {
+            input.extend(lifted);
+            input.extend(message);
         }
-        input.extend(lifted);
     }
 
     let mut out = Map::new();
