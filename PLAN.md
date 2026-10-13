@@ -158,9 +158,12 @@ quoted anywhere.
 | M3 — session correlation with the enterprise store, eval export | not started |
 | OpenCode Go as a provider; `optional:` providers; notional pricing for subscription turns | **provider entry, per-provider pricing and the cost-basis column done**, not yet dogfooded; `count_tokens` and per-developer credentials deferred — [docs/opencode-go-provider.md](docs/opencode-go-provider.md) |
 
-Non-streaming is refused rather than mistranslated on a converted request, and
-chat completions converts to neither format — Codex dropped it in v0.153.4 and
-nothing we serve needs one.
+A non-streaming request from an Anthropic client to a converted model — Claude
+Code's fallback when a stream fails — is answered by asking the upstream to
+stream anyway and folding that stream into one message (`core/src/fold.rs`). A
+non-streaming Codex request is still refused: Codex always streams, and there is
+no fold into a Responses body. Chat completions converts to neither format —
+Codex dropped it in v0.153.4 and nothing we serve needs one.
 
 Two §7 fields were dropped on purpose rather than left pending: `sse_blob`
 collapsed into `response_blob`, because for a stream the response bytes *are*

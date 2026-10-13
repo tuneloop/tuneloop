@@ -15,9 +15,12 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use bytes::Bytes;
+use http::StatusCode;
 use http_body::{Body, Frame};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use tuneloop_core::eventstream::{transcode, EventStreamDecoder};
+use tuneloop_core::fold;
 use tuneloop_core::translate::Encoder;
 
 use crate::capture::{Capture, Captured, InFlight, Timings};
@@ -51,6 +54,15 @@ struct Pending {
     timings: Timings,
     first_byte_at: Option<Instant>,
     finished: bool,
+    /// Why a folded stream was answered with an error the encoder did not
+    /// report. `None` everywhere else.
+    error_kind: Option<&'static str>,
+}
+
+/// What a client that asked for one JSON body is sent instead of the stream.
+pub struct Folded {
+    pub status: StatusCode,
+    pub body: Bytes,
 }
 
 impl TranslatedBody {
@@ -83,8 +95,71 @@ impl TranslatedBody {
                 timings,
                 first_byte_at: None,
                 finished: false,
+                error_kind: None,
             }),
         }
+    }
+
+    /// Read the whole stream and answer with the one message it describes.
+    ///
+    /// For a client that did not ask to stream. The status is the client's:
+    /// a 200 with the message, or -- since nothing has been sent yet -- the
+    /// status a failure would have had before the stream started, with an
+    /// Anthropic error body. That status is recorded as the request's, which
+    /// for this client is what it got.
+    pub async fn into_message(mut self) -> Folded {
+        let mut sse = Vec::new();
+        while let Some(frame) = self.frame().await {
+            match frame {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        sse.extend_from_slice(&data);
+                    }
+                }
+                Err(error) => {
+                    // The connection broke mid-stream. Closing is what makes the
+                    // encoder call it the truncation it is.
+                    tracing::warn!(%error, "upstream stream broke while folding it");
+                    self.close();
+                    while let Some(frame) = self.ready.pop_front() {
+                        sse.extend_from_slice(&frame);
+                    }
+                    break;
+                }
+            }
+        }
+
+        let (status, body, error_kind) = match self.encoder.failure() {
+            Some(failure) => (
+                StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_GATEWAY),
+                error_body(failure.kind, &failure.message),
+                None,
+            ),
+            None => match fold::anthropic_message(&sse) {
+                Some(message) => (
+                    StatusCode::from_u16(self.state.as_ref().map_or(200, |s| s.status))
+                        .unwrap_or(StatusCode::OK),
+                    Bytes::from(serde_json::to_vec(&message).unwrap_or_default()),
+                    None,
+                ),
+                // The encoder answered and the fold could not read it. Only a
+                // bug between the two gets here, so it is named rather than
+                // dressed up as the upstream's failure.
+                None => (
+                    StatusCode::BAD_GATEWAY,
+                    error_body(
+                        "api_error",
+                        "the upstream's answer could not be assembled into a message",
+                    ),
+                    Some("unfoldable_stream"),
+                ),
+            },
+        };
+        if let Some(state) = self.state.as_mut() {
+            state.status = status.as_u16();
+            state.error_kind = error_kind;
+        }
+        Folded { status, body }
     }
 
     /// Push upstream bytes through the encoder, queueing whatever comes out.
@@ -158,6 +233,17 @@ impl TranslatedBody {
             self.ready.push_back(Bytes::from(out));
         }
     }
+}
+
+/// An Anthropic error body, as `crate::error` writes one.
+fn error_body(kind: &str, message: &str) -> Bytes {
+    Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "type": "error",
+            "error": {"type": kind, "message": message},
+        }))
+        .unwrap_or_default(),
+    )
 }
 
 /// Index just past the blank line ending the first complete event, if any.
@@ -268,7 +354,10 @@ impl Drop for TranslatedBody {
             stream_failure_status: failure.map(|failure| failure.status),
             in_flight: state.in_flight,
             status: state.status,
-            error_kind: failure.map(|failure| failure.error_kind.to_string()),
+            error_kind: failure
+                .map(|failure| failure.error_kind)
+                .or(state.error_kind)
+                .map(str::to_string),
             upstream_request_id: state.upstream_request_id,
             response_body: Bytes::from(state.raw),
             response_headers: state.response_headers,

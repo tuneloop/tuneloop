@@ -540,7 +540,9 @@ async fn messages(
 /// When the resolved model uses Bedrock InvokeModel, this hits the separate
 /// CountTokens API (`/model/{id}/count-tokens`) — the two are different endpoints
 /// with different body and response shapes. Other models go through [`relay`],
-/// which refuses non-streaming cross-wire translation before sending upstream.
+/// which refuses it for a model served over another protocol before sending
+/// upstream: translation only converts a generation, and has no count to
+/// convert this into.
 ///
 /// It calls [`relay`] rather than going back through [`proxy`], and that is a
 /// correctness point rather than a tidiness one. `proxy` is a prologue and a
@@ -632,7 +634,7 @@ async fn count_tokens(
     in_flight.record_route(route);
 
     // InvokeModel uses Bedrock's CountTokens path. OpenAI-format models go
-    // through `relay`, which refuses this non-streaming translation with 501.
+    // through `relay`, which refuses a count it would have to translate with 501.
     if !resolved.invokes_bedrock() {
         let attempt = relay(
             &state,
@@ -2398,6 +2400,7 @@ fn outbound_for(
     in_flight.response_wire = None;
     in_flight.custom_tools = Vec::new();
     in_flight.credential_mode = "provider";
+    in_flight.fold_stream = false;
 
     // Whatever this request becomes, it must name the *upstream's* model rather
     // than ours whenever `upstream_id` renamed it. Each branch below discharges
@@ -2438,17 +2441,39 @@ fn outbound_for(
                         "fields with no equivalent in the target protocol"
                     );
                 }
-                // Only the streaming shape is converted on the way back.
-                // Codex always streams, so refusing plainly beats handing a
-                // client an Anthropic JSON body it cannot read.
-                if !translated.stream {
+                // Translation sends the converted body to its own path, never
+                // the client's, so it only ever turns one generation into
+                // another. Anything else reaching here -- `count_tokens`, which
+                // calls `relay` directly -- would go out as a full, billed
+                // generation, and the client would be handed a message where it
+                // reads a count. There is no equivalent to convert it into.
+                if inbound.uri.path() != translate::upstream_path(conversion.from) {
                     return Err(Refusal::new(
-                        not_implemented(
-                            "this gateway can only translate streaming requests between \
-                             protocols; send `stream: true`",
-                        ),
-                        "translation_needs_stream",
+                        not_implemented(&format!(
+                            "`{}` has no equivalent for this model, which is served over {}",
+                            inbound.uri.path(),
+                            conversion.to,
+                        )),
+                        "translation_needs_generation",
                     ));
+                }
+                // Only a stream is read back. An Anthropic client that asked
+                // for one JSON body -- Claude Code's fallback after a stream
+                // fails -- gets the stream folded into a message, which is why
+                // the converter asks the upstream to stream regardless. Codex
+                // always streams and there is no fold into a Responses body, so
+                // refusing it plainly beats handing it an Anthropic one.
+                if !translated.stream {
+                    if conversion.from != Wire::AnthropicMessages {
+                        return Err(Refusal::new(
+                            not_implemented(
+                                "this gateway can only translate streaming requests between \
+                                 protocols; send `stream: true`",
+                            ),
+                            "translation_needs_stream",
+                        ));
+                    }
+                    in_flight.fold_stream = true;
                 }
                 in_flight.response_wire = Some(conversion.to);
                 in_flight.custom_tools = translated.custom_tools;
@@ -2857,7 +2882,7 @@ async fn relay(
             // not the id that asked. A passthrough relay already reports the
             // real thing, having never rewritten the response at all, so this
             // is what keeps the two paths saying the same kind of name.
-            let encoder = resolved.translate.and_then(|c| {
+            let mut encoder = resolved.translate.and_then(|c| {
                 Encoder::for_conversion(
                     c,
                     &in_flight.gateway_model(),
@@ -2890,6 +2915,49 @@ async fn relay(
                     ),
                     &timings,
                 ));
+            }
+
+            // A client that asked for one JSON body gets one: the stream is read
+            // to its end and folded before anything is sent. Nothing being sent
+            // yet is also what lets a failure be a real status here rather than
+            // an `error` event after a 200. No keepalive either -- a ping is
+            // not JSON -- so a silent upstream meets the ingress's idle limit,
+            // the same ten minutes Anthropic gives a non-streaming request.
+            //
+            // `fold_stream` is only set on a translated request, and one with no
+            // encoder was refused just above, so the `Some` always matches.
+            if let Some(encoder) = encoder.take_if(|_| in_flight.fold_stream) {
+                let folded = crate::translate::TranslatedBody::new(
+                    body,
+                    encoder,
+                    if event_stream {
+                        Some(tuneloop_core::eventstream::EventStreamDecoder::new())
+                    } else {
+                        None
+                    },
+                    state.capture.clone(),
+                    in_flight,
+                    status.as_u16(),
+                    request_id(&headers),
+                    stored_headers(&headers),
+                    timings,
+                )
+                .into_message()
+                .await;
+                let mut response = build_response(
+                    folded.status,
+                    &headers,
+                    axum::body::Body::from(folded.body),
+                    &served,
+                );
+                // What the upstream said about its stream does not describe
+                // this body.
+                response.headers_mut().insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                response.headers_mut().remove(http::header::CONTENT_LENGTH);
+                return Attempt::Done(response);
             }
 
             // Keep the client and the ingress alive while any Anthropic SSE
@@ -4773,6 +4841,283 @@ providers:
             .unwrap();
         server.abort();
         (String::from_utf8_lossy(&body).into_owned(), recorded)
+    }
+
+    // ---- Non-streaming requests to a translated model ----------------------
+
+    /// What one `stream: false` call through a translated upstream came to.
+    struct Unstreamed {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: serde_json::Value,
+        /// The body the upstream was sent.
+        sent: serde_json::Value,
+        recorded: crate::capture::Captured,
+    }
+
+    /// One `/v1/messages` call that did not ask to stream, through an upstream
+    /// on `wire` that answers `upstream` at `path` -- Claude Code's fallback
+    /// after a stream fails, which is the same request with `stream: false`.
+    async fn unstreamed_through(
+        wire: &str,
+        path: &'static str,
+        upstream: &'static str,
+    ) -> Unstreamed {
+        use tower::ServiceExt;
+
+        let sent: Arc<std::sync::Mutex<Option<serde_json::Value>>> = Arc::default();
+        let seen = sent.clone();
+        let stub = Router::new().route(
+            path,
+            post(move |body: Bytes| async move {
+                *seen.lock().unwrap() = serde_json::from_slice(&body).ok();
+                (
+                    [(http::header::CONTENT_TYPE, "text/event-stream")],
+                    upstream,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: up\n    wire: {wire}\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"up/m","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&body).unwrap_or_else(|_| {
+            panic!(
+                "a non-streaming client is owed one JSON body, got {}",
+                String::from_utf8_lossy(&body)
+            )
+        });
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        let sent = sent.lock().unwrap().take();
+        Unstreamed {
+            status,
+            headers,
+            body,
+            sent: sent.unwrap_or_default(),
+            recorded,
+        }
+    }
+
+    /// The fallback Claude Code sends after a failed stream used to be a 501
+    /// on every model served over another protocol. It is one JSON message,
+    /// folded from a stream the upstream was asked for regardless.
+    #[tokio::test]
+    async fn a_non_streaming_request_to_a_responses_model_gets_one_message() {
+        let got = unstreamed_through(
+            "openai_responses",
+            "/v1/responses",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n\
+             data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n\
+             data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n\
+             data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo.\"}\n\n\
+             data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":3}}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+        assert_eq!(
+            got.headers.get(http::header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(got.headers.get(ROUTE_MODEL_HEADER).unwrap(), "up/m");
+        assert_eq!(got.body["type"], "message");
+        assert_eq!(got.body["role"], "assistant");
+        assert_eq!(got.body["model"], "up/m");
+        assert_eq!(
+            got.body["content"],
+            serde_json::json!([{"type": "text", "text": "Hello."}])
+        );
+        assert_eq!(got.body["stop_reason"], "end_turn");
+        assert_eq!(got.body["usage"]["input_tokens"], 20);
+        assert_eq!(got.body["usage"]["output_tokens"], 3);
+
+        assert_eq!(
+            got.sent["stream"], true,
+            "the upstream is always asked to stream"
+        );
+        // The provider's own bytes, as on every translated path.
+        assert!(String::from_utf8_lossy(&got.recorded.response_body).contains("response.completed"));
+        assert_eq!(got.recorded.status, 200);
+        assert_eq!(got.recorded.error_kind, None);
+        assert!(!got.recorded.client_aborted);
+    }
+
+    /// The same over chat completions, where a tool call's arguments arrive
+    /// in fragments and a non-streaming client reads them as one object.
+    #[tokio::test]
+    async fn a_non_streaming_request_to_a_chat_model_gets_its_tool_call_whole() {
+        let got = unstreamed_through(
+            "openai_chat_completions",
+            "/v1/chat/completions",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+        assert_eq!(
+            got.body["content"],
+            serde_json::json!([{"type": "tool_use", "id": "call_1", "name": "Bash",
+                                "input": {"command": "ls"}}])
+        );
+        assert_eq!(got.body["stop_reason"], "tool_use");
+        assert_eq!(got.body["usage"]["output_tokens"], 5);
+        assert_eq!(got.sent["stream"], true);
+        assert_eq!(got.sent["stream_options"]["include_usage"], true);
+    }
+
+    /// Nothing has reached the client when the stream fails, so the failure
+    /// can be what a non-streaming client is owed: a real status and an
+    /// Anthropic error body -- the status the encoder judged it by, which is
+    /// what decides whether the client retries.
+    #[tokio::test]
+    async fn a_failed_upstream_stream_is_a_non_streaming_error_status() {
+        let failed = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n\
+            data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"code\":\"server_error\",\"message\":\"Connection reset by peer\"}}}\n\n\
+            data: [DONE]\n\n";
+        let cut_off =
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n";
+        for (upstream, status, says, error_kind) in [
+            (
+                failed,
+                500,
+                "Connection reset by peer",
+                "upstream_stream_error",
+            ),
+            (cut_off, 502, "connection lost", "upstream_stream_truncated"),
+        ] {
+            let got = unstreamed_through("openai_responses", "/v1/responses", upstream).await;
+            assert_eq!(got.status.as_u16(), status, "{}", got.body);
+            assert_eq!(
+                got.headers.get(http::header::CONTENT_TYPE).unwrap(),
+                "application/json"
+            );
+            assert_eq!(got.body["type"], "error");
+            assert_eq!(got.body["error"]["type"], "overloaded_error");
+            assert!(
+                got.body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(says),
+                "{}",
+                got.body
+            );
+            assert_eq!(
+                got.recorded.status, status,
+                "the record keeps what the client got"
+            );
+            assert_eq!(got.recorded.error_kind.as_deref(), Some(error_kind));
+            assert_eq!(got.recorded.stream_failure_status, Some(status));
+        }
+    }
+
+    /// `count_tokens` reaches `relay` like any request, and translation builds
+    /// its own upstream path -- so a count against a model served over another
+    /// protocol would go out as a full, billed generation, and the client would
+    /// get a message where it reads `{input_tokens}`. Refused instead, before
+    /// anything is sent.
+    #[tokio::test]
+    async fn count_tokens_never_becomes_a_generation_on_a_translated_model() {
+        use tower::ServiceExt;
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        let stub = Router::new().fallback(move || async move {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ([(http::header::CONTENT_TYPE, "text/event-stream")], "")
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        for wire in ["openai_responses", "openai_chat_completions"] {
+            let config = tuneloop_core::config::Config::from_yaml(
+                &format!(
+                    "providers:\n  - id: up\n    wire: {wire}\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+                ),
+                "test",
+            )
+            .unwrap();
+            let providers = config
+                .clone()
+                .resolve(&|_| Ok("test-credential".to_string()))
+                .unwrap();
+            let app = router(AppState {
+                orgs: one_org(config.registry(providers).unwrap(), None),
+                pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+                prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+                client: crate::client::build(),
+                keys: KeySet::for_tests(TEST_KEY, TENANT),
+                capture: None,
+                health: Arc::new(LocalHealth::new()),
+                validator_token: TEST_VALIDATOR_TOKEN.into(),
+            });
+            let request = http::Request::builder()
+                .method("POST")
+                .uri("/v1/messages/count_tokens")
+                .header(GATEWAY_KEY_HEADER, TEST_KEY)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"model":"up/m","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{wire}");
+        }
+
+        server.abort();
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a count must never reach a translated upstream"
+        );
     }
 
     // ---- Bare-alias fallback (docs/provider-types-and-catalog.md §4) -------
