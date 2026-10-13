@@ -153,11 +153,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::translate::{AnthropicEncoder, ChatEncoder};
+    use crate::translate::{AnthropicEncoder, ChatEncoder, Upstream};
 
     /// What `AnthropicEncoder` emits for a Responses stream.
     fn from_responses(events: &[&str]) -> Vec<u8> {
-        let mut enc = AnthropicEncoder::new("gpt-5.6-sol", "msg_test".into());
+        let mut enc = AnthropicEncoder::new(
+            "gpt-5.6-sol",
+            "msg_test".into(),
+            Upstream::new("openai-platform", "gpt-5.6-sol"),
+        );
         let mut out = Vec::new();
         for raw in events {
             out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));

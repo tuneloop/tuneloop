@@ -36,7 +36,7 @@ use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use crate::orgs::{OrgRuntime, Orgs};
 use tuneloop_core::config::{Billing, Credential, Transport};
 use tuneloop_core::record::{anthropic_limits_from, redact_headers, AnthropicLimits};
-use tuneloop_core::translate::{self, Encoder};
+use tuneloop_core::translate::{self, Encoder, Upstream};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
@@ -2330,6 +2330,12 @@ fn strip_configured_prefix(resolved: &Resolved, path_and_query: &str) -> String 
     }
 }
 
+/// Who a translated request goes to, and so who its reasoning may go back to:
+/// the provider the attempt resolved to and the name the model is sent as.
+fn upstream_of(resolved: &Resolved) -> Upstream {
+    Upstream::new(&resolved.provider_id, &resolved.upstream_model)
+}
+
 /// Everything between a resolved model and a request on the wire: the body
 /// rewrite, the URI, the credential plan, the headers, and Bedrock's signature.
 ///
@@ -2431,7 +2437,7 @@ fn outbound_for(
         client_body
     };
     let (path_and_query, body, wants_stream) = if let Some(conversion) = resolved.translate {
-        match translate::request(client_body, conversion, &resolved.upstream_model) {
+        match translate::request(client_body, conversion, &upstream_of(resolved)) {
             Ok(translated) => {
                 if !translated.dropped.is_empty() {
                     // A capability the upstream is not being told about. Visible
@@ -2889,6 +2895,7 @@ async fn relay(
                     in_flight.id.clone(),
                     in_flight.received_at_ms / 1000,
                     &in_flight.custom_tools,
+                    &upstream_of(resolved),
                 )
             });
             // Routing and encoding decide what is convertible in two separate
