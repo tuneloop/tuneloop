@@ -3236,6 +3236,33 @@ mod tests {
         assert_eq!(out["max_tokens"], 100);
     }
 
+    /// Claude Code's fallback when a stream fails is the same request with
+    /// `stream: false`. The upstream streams anyway -- only a stream is read
+    /// back, and the gateway folds it into the one body the client asked for --
+    /// but `stream` on the result still says what the client asked.
+    #[test]
+    fn a_request_that_will_not_stream_still_streams_upstream() {
+        for body in [
+            r#"{"model":"m","max_tokens":100,"stream":false,
+                "messages":[{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}"#,
+        ] {
+            let chat = anthropic_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap();
+            let sent: Value = serde_json::from_slice(&chat.body).unwrap();
+            assert_eq!(sent["stream"], true, "{body}");
+            assert_eq!(sent["stream_options"]["include_usage"], true, "{body}");
+            assert!(!chat.stream, "the client did not ask to stream: {body}");
+
+            let responses = anthropic_to_responses(body.as_bytes(), "gpt-5.6-sol").unwrap();
+            let sent: Value = serde_json::from_slice(&responses.body).unwrap();
+            assert_eq!(sent["stream"], true, "{body}");
+            assert!(
+                !responses.stream,
+                "the client did not ask to stream: {body}"
+            );
+        }
+    }
+
     #[test]
     fn cache_control_is_dropped_and_said_so() {
         let (_, dropped) = to_chat(CC_TURN);
@@ -4361,11 +4388,14 @@ pub fn anthropic_to_responses(
         out.insert("temperature".into(), temp.clone());
     }
 
+    // What the client asked for, which is not what the upstream is asked for:
+    // only a stream is read back, and one the client did not want is folded
+    // into a single body on the way out (`crate::fold`).
     let stream = request
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    out.insert("stream".into(), json!(stream));
+    out.insert("stream".into(), json!(true));
     // Nothing here should be persisted at the provider: the gateway is the only
     // thing that needs to see a conversation whole, and it already does.
     out.insert("store".into(), json!(false));
@@ -4616,16 +4646,17 @@ pub fn anthropic_to_chat_completions(
         out.insert("stop".into(), stop.clone());
     }
 
+    // What the client asked for, which is not what the upstream is asked for:
+    // only a stream is read back, and one the client did not want is folded
+    // into a single body on the way out (`crate::fold`).
     let stream = request
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    out.insert("stream".into(), json!(stream));
-    if stream {
-        // Without this an OpenAI-compatible stream carries no usage at all, and
-        // every turn on this path would price as `UsageAbsent`.
-        out.insert("stream_options".into(), json!({"include_usage": true}));
-    }
+    out.insert("stream".into(), json!(true));
+    // Without this an OpenAI-compatible stream carries no usage at all, and
+    // every turn on this path would price as `UsageAbsent`.
+    out.insert("stream_options".into(), json!({"include_usage": true}));
 
     if let Some(effort) = effort_from_anthropic(request) {
         out.insert("reasoning_effort".into(), json!(effort.openai_label()));

@@ -222,6 +222,9 @@ metadata:
     # model generates. The gateway now emits Anthropic SSE pings every 15s of
     # downstream silence; retain this 600s idle limit as ingress headroom for
     # non-Anthropic streams and for deployments rolling out an older gateway.
+    # It is also the whole budget for a non-streaming request to a translated
+    # model: its stream is folded into one JSON body, and JSON cannot carry a
+    # ping, so the client hears nothing until the upstream finishes.
     alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=600
 spec:
   ingressClassName: alb

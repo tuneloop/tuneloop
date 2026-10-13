@@ -312,6 +312,57 @@ def main():
                                record.get("session_id") == "sess-reverse",
                                str(record.get("session_id")))]
 
+        # Claude Code's fallback when a stream fails: the same request, not
+        # streamed. The upstream is asked to stream anyway, and the client gets
+        # the stream folded into one message.
+        print("── the same turn, not streamed ────────────────────")
+        unstreamed = dict(CLAUDE_REQUEST, stream=False)
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/v1/messages",
+            data=json.dumps(unstreamed).encode(), method="POST")
+        request.add_header("content-type", "application/json")
+        request.add_header("x-api-key", key)
+        request.add_header("anthropic-version", "2023-06-01")
+        request.add_header("x-claude-code-session-id", "sess-reverse")
+        request.add_header("user-agent", "claude-cli/2.1.263 (external, cli)")
+        with urllib.request.urlopen(request, timeout=30) as response:
+            content_type = response.headers.get("content-type", "")
+            raw = response.read().decode()
+        failures += [not check("the upstream was still asked to stream",
+                               received["body"].get("stream") is True,
+                               str(received["body"].get("stream")))]
+        failures += [not check("answered as JSON, not SSE",
+                               content_type.startswith("application/json"), content_type)]
+        message = json.loads(raw)
+        failures += [not check("one message", message.get("type") == "message",
+                               str(message.get("type")))]
+        failures += [not check("text, then the tool call with its input parsed",
+                               message.get("content") == [
+                                   {"type": "text", "text": "Checking the directory."},
+                                   {"type": "tool_use", "id": "call_77", "name": "list_dir",
+                                    "input": {"path": "/repo"}}],
+                               json.dumps(message.get("content"))[:120])]
+        failures += [not check("stop reason carried", message.get("stop_reason") == "tool_use",
+                               str(message.get("stop_reason")))]
+        usage = message.get("usage", {})
+        failures += [not check("usage disjoint, as when streamed",
+                               usage.get("input_tokens") == 500
+                               and usage.get("cache_read_input_tokens") == 4200
+                               and usage.get("cache_creation_input_tokens") == 300
+                               and usage.get("output_tokens") == 88, json.dumps(usage))]
+        failures += [not check("openai ciphertext never reached the client",
+                               "gAAAAAB" not in raw)]
+        time.sleep(1.0)
+        out = subprocess.run([os.path.join(BIN, "router"), "--spool", spool,
+                              "tail", "-n", "1", "--json"],
+                             capture_output=True, text=True, check=True)
+        record = json.loads(out.stdout.strip().splitlines()[-1])
+        u = record["usage"]
+        failures += [not check("recorded from the provider's stream",
+                               record["status"] == 200 and u["output_tokens"] == 88
+                               and u["cache_read_tokens"] == 4200,
+                               f"status {record['status']} out {u['output_tokens']}")]
+
     finally:
         proc.terminate()
         proc.wait(timeout=5)
