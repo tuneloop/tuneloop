@@ -2577,6 +2577,57 @@ mod tests {
         );
     }
 
+    /// Claude Code's Artifact tool, as it sends it. Meta answers the whole
+    /// request with `"^[^\\0]*$" is not a "regex"`.
+    const NUL_PATTERN_TOOL: &str = r#"{"messages":[],"tools":[{"name":"Artifact",
+        "input_schema":{"type":"object","properties":{"file_paths":{"type":"array",
+            "items":{"type":"string","minLength":1,"pattern":"^[^\\0]*$"}}}}}]}"#;
+
+    #[test]
+    fn a_nul_escape_reaches_a_responses_upstream_spelled_out() {
+        let out = to_responses(NUL_PATTERN_TOOL);
+        assert_eq!(
+            out["tools"][0]["parameters"]["properties"]["file_paths"]["items"]["pattern"],
+            r"^[^\x00]*$"
+        );
+    }
+
+    #[test]
+    fn only_a_nul_escape_is_respelled() {
+        let respelled = |regex: &str| {
+            portable_patterns(json!({"pattern": regex}))["pattern"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(respelled(r"^[^\0]*$"), r"^[^\x00]*$");
+        assert_eq!(respelled(r"a\0"), r"a\x00", "at the very end");
+        assert_eq!(respelled(r"\\0"), r"\\0", "an escaped backslash, then a 0");
+        assert_eq!(
+            respelled(r"\\\0"),
+            r"\\\x00",
+            "an escaped backslash, then NUL"
+        );
+        assert_eq!(respelled(r"\012"), r"\012", "legacy octal is not NUL");
+        assert_eq!(respelled(r"^\d+$"), r"^\d+$");
+    }
+
+    #[test]
+    fn every_regex_in_a_schema_is_respelled_and_nothing_else() {
+        let out = portable_patterns(json!({
+            "type": "object",
+            // Grep's own argument is *named* pattern; its value is a schema.
+            "properties": {"pattern": {"type": "string", "description": r"like \0"}},
+            "patternProperties": {r"^[^\0]+$": {"type": "string", "pattern": r"\0"}},
+            "anyOf": [{"pattern": r"x\0"}],
+        }));
+        assert_eq!(out["properties"]["pattern"]["description"], r"like \0");
+        let props = out["patternProperties"].as_object().unwrap();
+        assert_eq!(props.keys().collect::<Vec<_>>(), [r"^[^\x00]+$"]);
+        assert_eq!(props[r"^[^\x00]+$"]["pattern"], r"\x00");
+        assert_eq!(out["anyOf"][0]["pattern"], r"x\x00");
+    }
+
     #[test]
     fn an_image_survives_the_change_of_spelling() {
         let out = to_responses(
@@ -3091,6 +3142,16 @@ mod tests {
             "chat-completions carries arguments as a JSON string, not an object"
         );
         assert_eq!(assistant["content"], "Running it.");
+    }
+
+    #[test]
+    fn a_nul_escape_reaches_a_chat_upstream_spelled_out() {
+        let (out, _) = to_chat(NUL_PATTERN_TOOL);
+        assert_eq!(
+            out["tools"][0]["function"]["parameters"]["properties"]["file_paths"]["items"]
+                ["pattern"],
+            r"^[^\x00]*$"
+        );
     }
 
     /// Anthropic puts tool results in a *user* message; chat-completions wants
@@ -4244,6 +4305,7 @@ pub fn anthropic_to_responses(
                     "parameters": tool
                         .get("input_schema")
                         .cloned()
+                        .map(portable_patterns)
                         .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
                 }))
             })
@@ -4492,6 +4554,7 @@ pub fn anthropic_to_chat_completions(
                         "parameters": tool
                             .get("input_schema")
                             .cloned()
+                            .map(portable_patterns)
                             .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
                     }
                 }))
@@ -4580,6 +4643,61 @@ fn responses_image(block: &Value) -> Option<Value> {
         "type": "input_image",
         "image_url": format!("data:{media};base64,{data}"),
     }))
+}
+
+/// A tool schema with every `\0` in its regexes spelled `\x00`.
+///
+/// JSON Schema patterns are ECMA-262, where `\0` is the NUL character. An
+/// engine with no octal escapes reads a backslash-digit as a backreference
+/// instead and refuses the pattern -- Rust's `regex` does, and Meta refuses the
+/// whole request over Claude Code's Artifact tool, whose paths match
+/// `^[^\0]*$`. `\x00` is the same character in every dialect, so this changes
+/// no pattern's meaning, only its spelling.
+fn portable_patterns(schema: Value) -> Value {
+    match schema {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| {
+                    let value = match (key.as_str(), value) {
+                        ("pattern", Value::String(regex)) => Value::String(nul_spelled_out(&regex)),
+                        // Here the *keys* are the regexes.
+                        ("patternProperties", Value::Object(properties)) => Value::Object(
+                            properties
+                                .into_iter()
+                                .map(|(regex, schema)| {
+                                    (nul_spelled_out(&regex), portable_patterns(schema))
+                                })
+                                .collect(),
+                        ),
+                        (_, value) => portable_patterns(value),
+                    };
+                    (key, value)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(portable_patterns).collect()),
+        other => other,
+    }
+}
+
+/// `regex` with each `\0` escape written `\x00`. Escapes are walked in pairs,
+/// so `\\0` -- a backslash, then a 0 -- is left alone, and so is `\0` before
+/// another digit, which is legacy octal rather than NUL.
+fn nul_spelled_out(regex: &str) -> String {
+    let mut out = String::with_capacity(regex.len());
+    let mut chars = regex.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '\\' {
+            continue;
+        }
+        match chars.next() {
+            Some('0') if !chars.peek().is_some_and(char::is_ascii_digit) => out.push_str("x00"),
+            Some(escaped) => out.push(escaped),
+            None => {}
+        }
+    }
+    out
 }
 
 /// A tool result's content, which Anthropic allows as a string or blocks.
