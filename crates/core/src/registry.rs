@@ -55,6 +55,13 @@ pub enum ResolveError {
          enumerates every model it serves"
     )]
     GlobNotAllowed { provider: String, pattern: String },
+    /// A model that answers decision questions only -- TypeSafe's Jev -- named
+    /// for traffic: a tier, an alias, or a request.
+    #[error(
+        "`{model}` is a decision model: it answers the routing classifier (`classifier.kind: \
+         decision`) and serves no requests"
+    )]
+    DecisionOnly { model: String },
     #[error("provider `{provider}` lists the model `{model}` twice")]
     DuplicateModel { provider: String, model: String },
     #[error("the alias `{alias}` is defined twice")]
@@ -104,6 +111,8 @@ pub struct Resolved {
     pub allow_client_credential: bool,
     /// See `ResolvedProvider::strip_path_prefix`.
     pub strip_path_prefix: Option<String>,
+    /// See `Provider::refused_betas`.
+    pub refused_betas: Vec<String>,
     /// The model name to send upstream. Equal to the requested name unless a
     /// mapping renamed it — which is how `claude-opus-5` becomes a Bedrock
     /// inference-profile id.
@@ -169,6 +178,9 @@ struct Entry {
     wire: Wire,
     capabilities: Capabilities,
     price: Option<PriceRef>,
+    /// The model's own endpoint, trailing slash removed. See
+    /// `ModelSpec::Mapped::base_url`.
+    base_url: Option<String>,
 }
 
 struct Pattern {
@@ -293,6 +305,9 @@ impl Registry {
                         wire,
                         capabilities: spec.capabilities(),
                         price: spec.price().cloned(),
+                        base_url: spec
+                            .base_url()
+                            .map(|url| url.trim_end_matches('/').to_string()),
                     },
                 );
             }
@@ -434,6 +449,9 @@ impl Registry {
         let mut names: Vec<String> = self
             .exact
             .iter()
+            // A decision model answers the classifier and nothing a client
+            // could send it.
+            .filter(|(_, entry)| !entry.capabilities.decision_only())
             .map(|(name, entry)| spelled(name, entry.context_1m))
             .chain(
                 self.aliases
@@ -498,6 +516,21 @@ impl Registry {
     /// bare id -- an unstripped suffix silently missing the exact match would
     /// route a Bedrock-picked model straight past Bedrock.
     pub fn resolve(&self, model: &str, wire: Wire) -> Result<Resolved, ResolveError> {
+        self.resolve_inner(model, Some(wire), false)
+    }
+
+    /// The model the classifier names, at its own wire, decision-only models
+    /// included: the one caller a decision model is for.
+    pub fn resolve_for_classifier(&self, model: &str) -> Result<Resolved, ResolveError> {
+        self.resolve_inner(model, None, true)
+    }
+
+    fn resolve_inner(
+        &self,
+        model: &str,
+        wire: Option<Wire>,
+        decision_only_allowed: bool,
+    ) -> Result<Resolved, ResolveError> {
         let model = strip_1m_suffix(model);
         let model = self
             .aliases
@@ -511,6 +544,7 @@ impl Registry {
                 wire: entry.wire,
                 capabilities: entry.capabilities.clone(),
                 price: entry.price.clone(),
+                base_url: entry.base_url.clone(),
             })
         } else {
             self.patterns.iter().find_map(|pattern| {
@@ -524,6 +558,7 @@ impl Registry {
                     wire: pattern.wire,
                     capabilities: Capabilities::default(),
                     price: None,
+                    base_url: None,
                 })
             })
         };
@@ -534,6 +569,12 @@ impl Registry {
             });
         };
 
+        if found.capabilities.decision_only() && !decision_only_allowed {
+            return Err(ResolveError::DecisionOnly {
+                model: model.to_string(),
+            });
+        }
+        let wire = wire.unwrap_or(found.wire);
         let provider = &self.providers[found.provider];
         let translate = if found.wire == wire {
             None
@@ -557,7 +598,7 @@ impl Registry {
             provider_id: provider.id.clone(),
             wire: found.wire,
             transport: provider.transport,
-            base_url: provider.base_url.clone(),
+            base_url: model_base_url(provider, found.wire, found.base_url),
             credential: provider.credential.clone(),
             price_list: provider.price_list.clone(),
             price: found.price,
@@ -565,6 +606,7 @@ impl Registry {
             credential_absent: provider.credential_absent,
             allow_client_credential: provider.allow_client_credential,
             strip_path_prefix: provider.strip_path_prefix.clone(),
+            refused_betas: provider.refused_betas.clone(),
             upstream_model: found.upstream,
             translate,
         })
@@ -581,8 +623,9 @@ impl Registry {
             .filter_map(|id| {
                 let entry = &self.exact[id];
                 // Resolved at the model's own wire so no adapter question
-                // arises; this is about the model, not a caller.
-                self.resolve(id, entry.wire).ok()
+                // arises; this is about the model, not a caller -- and so a
+                // decision model is included, priced like any other.
+                self.resolve_inner(id, Some(entry.wire), true).ok()
             })
             .collect()
     }
@@ -595,6 +638,24 @@ struct Found {
     wire: Wire,
     capabilities: Capabilities,
     price: Option<PriceRef>,
+    base_url: Option<String>,
+}
+
+/// Where one model is reached: its own endpoint when the snapshot names one,
+/// and otherwise its provider's.
+///
+/// An OpenAI-format model on Bedrock that names none is on `bedrock-runtime`
+/// under `/openai`, which is how every snapshot published before models could
+/// carry an endpoint spells it. Deciding that here rather than in the relay
+/// keeps one answer to "what URL is this model at" for every caller.
+fn model_base_url(provider: &ResolvedProvider, wire: Wire, own: Option<String>) -> String {
+    match own {
+        Some(url) => url,
+        None if provider.transport == Transport::Bedrock && wire != Wire::AnthropicMessages => {
+            crate::bedrock::openai_base_url(&provider.base_url)
+        }
+        None => provider.base_url.clone(),
+    }
 }
 
 /// Strip a trailing `[1m]` (any casing), the marker Claude Code appends to a

@@ -123,7 +123,8 @@ user:    ... preamble ...      {{conversation}}  ... suffix ...
 `{{signals}}` renders one block per `llm` signal, from the signal's own
 `description` and its values' descriptions. So adding a signal in the UI tells
 the model about it as an invariant rather than as a thing the operator
-remembered to do. Today's prompt already anticipates this: it substitutes
+remembered to do. Since classifier-models.md §3 a signal's block carries all of
+its instructions, and the default template only what holds for any signal. Today's prompt already anticipates this: it substitutes
 `Values: {values}` and `Values: {complexities}` (`classify.rs:682-762`), with
 the four complexity descriptions sitting inline underneath. Those descriptions
 move onto the value rows and render from there.
@@ -169,7 +170,10 @@ are cheap:
 
 - **The shipped default is byte-identical to today's.** The rendered template,
   with the two default signals, must equal the current `system_prompt()` output
-  exactly. This is an assertion in a test, not an intention.
+  exactly. This is an assertion in a test, not an intention. It held until the
+  per-signal split (classifier-models.md §3), which changed the default on
+  purpose: the test now pins the new rendering, and the change was measured by
+  replaying captured turns rather than assumed harmless.
 - **The UI says *modified from default*, and offers a revert.** An organization
   that edited the prompt in March should be able to see that in November.
 - **The row carries a fingerprint** of the signal set and the prompt text. This
@@ -357,6 +361,12 @@ Two conditions, both checkable at publish:
   from `classifier_timeout`. `auto-routing.md` §8's whole argument is that a
   fallback without a recorded reason makes a working router and a broken one
   look identical.
+
+That reason, and the hold that goes with it, is for a turn that carried no
+header label either. A skipped turn whose header label no rule names is
+`no_rule` and targets the default tier, exactly as it would with no classifier
+configured. The skip means no rule asked the classifier anything; it says
+nothing about the label the turn did carry.
 
 ## 9. What the row and the pin carry
 

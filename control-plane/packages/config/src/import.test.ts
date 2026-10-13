@@ -18,6 +18,7 @@ const vocabulary: Vocabulary = {
   transport: ['http', 'bedrock'],
   billing: ['metered', 'subscription'],
   credential_kind: ['api_key', 'bedrock_bearer', 'aws'],
+  classifier_kind: ["llm", "decision"],
   reasoning_effort: ['none', 'low', 'medium', 'high'],
   provider_type: [
     {
@@ -25,14 +26,22 @@ const vocabulary: Vocabulary = {
       transport: 'http',
       billing: 'subscription',
       allow_client_credential: true,
+      endpoint_example: null,
+      custom_upstream_ids: false,
       models: ['claude-opus-5', 'claude-haiku-4-5'],
+      decision_models: [],
+      decision_only_models: [],
     },
     {
       id: 'bedrock',
       transport: 'bedrock',
       billing: 'metered',
       allow_client_credential: false,
+      endpoint_example: null,
+      custom_upstream_ids: false,
       models: ['claude-opus-5'],
+      decision_models: [],
+      decision_only_models: [],
     },
   ],
 }
@@ -60,7 +69,19 @@ describe('providers', () => {
       transport: 'http',
       forwardsClientCredential: true,
       region: null,
+      endpoint: null,
       models: ['claude-opus-5'],
+      upstreamIds: {},
+    })
+  })
+
+  it("reads a model entry that carries the account's own name for it", () => {
+    const [provider] = plan({
+      providers: [{ ...anthropic, models: ['claude-haiku-4-5', { id: 'claude-opus-5', upstream_id: 'opus-prod' }] }],
+    }).providers!
+    expect(provider).toMatchObject({
+      models: ['claude-haiku-4-5', 'claude-opus-5'],
+      upstreamIds: { 'claude-opus-5': 'opus-prod' },
     })
   })
 

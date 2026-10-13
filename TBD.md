@@ -362,6 +362,70 @@ and what lets a replay say which configuration served a request. Nothing prunes 
 `compiled` column is a whole document per publish. Harmless at a publish a day; worth a retention
 rule before it is a publish a minute.
 
+### Two Gemini Flash prices double on 2027-01-01
+`gemini-3.8-flash` and `gemini-3.7-flash` are priced at Google's promotional rate ($0.75/$3.75),
+which ends 2026-12-31. The schema has one rate per model and no date, so from 2027-01-01 every Flash
+turn is under-priced by half until `models.json` is edited.
+
+### A Codex turn on Gemini always sends the stand-in thought signature
+`docs/providers-together-gemini-bedrock-azure.md` §5. The Responses shape has no field a client
+keeps and returns for us (its reasoning items are OpenAI ciphertext), so every tool-call step Codex
+sends to Gemini carries `skip_thought_signature_validator`. Google documents that as working at some
+cost to reasoning quality. Unmeasured; a real fix needs a reasoning item Codex echoes back.
+
+### Bedrock Claude on a geographic profile is priced 10% low
+Bedrock bills a geographic (`us.`, `eu.`, `apac.`) inference profile at 10% over the `global.` one,
+and the catalog's Claude entries are geographic profiles priced at Anthropic's list rate, which is
+the global rate. Moving the catalog to `global.` profiles would fix the price and lose the
+data-residency a geographic profile gives, which is an organization's choice rather than the
+catalog's; the honest fix is a per-geography price, which the schema has no dimension for.
+
+### `gpt-5.4` on Bedrock stops streaming after `response.created`
+Directly against `bedrock-runtime`, a streaming Responses request for `us.openai.gpt-5.4` returns
+`response.created` and nothing more, while `gpt-5.5` and `gpt-6-luna` stream to completion and the
+same request non-streaming answers. Bedrock's to fix; until it does, a Codex turn to
+`bedrock/gpt-5.4` hangs until the client gives up.
+
+### GLM 5.3 on Bedrock has never been run
+AWS opens `global.zai.glm-5.3` only to accounts it approves, and ours answers 403 ("not available
+for this account", 2026-10-12). The catalog entry follows the model card and the AWS launch post
+(Responses on `bedrock-runtime …/openai/v1`, 1M context), but no request has been served.
+`live-smoke.py --provider bedrock` fails its four GLM cases until the account is approved.
+
+### MiniMax on Bedrock shows its reasoning as text
+`minimax.minimax-m2.5` on `bedrock-runtime`'s chat completions puts its reasoning in `content`,
+wrapped in `<reasoning>…</reasoning>` and split across several such spans, rather than in
+`reasoning_content`, which the chat adapter turns into a thinking block. A Claude Code turn on it
+therefore opens with the model's reasoning as visible text. Whether Bedrock has a request field
+that separates it is unchecked. The other fix is parsing the tags in the adapter for this model.
+
+### A catalog change reaches an organization only when it republishes
+The gateway serves snapshots and never reads the catalog, so a change that lives in catalog data --
+a type's `refused_betas`, a model's `reasoning_effort_levels` -- does nothing for an organization
+until its configuration is published again. Either republish every organization on a catalog
+change, or say so in the release.
+
+### The warmth probe may read a warm cache as cold
+On Azure Opus it read `cold` on turns the upstream reported 25-45k cached tokens for, which makes a
+downgrade free and skips the EV check. Kimi on Bedrock reports no cache reads at all, so it always
+reads cold. Which side is wrong is unverified.
+
+### No way to force an `llm` signal's value
+`x-tuneloop-task-type` sets nothing: only a `method: header` signal reads a header (signals.md §7).
+Correct by design, but it leaves no way to pin a label when testing rules apart from the classifier.
+
+### Classifier
+- **opencode's `[Current time: …]` prefix reaches the classifier as part of the ask.** The
+  extractor strips Claude Code's reminders and Codex's environment block, not this. Under the
+  per-signal prompt Haiku reads a follow-up like "[Current time: …] use your judgment" as harness
+  machinery and labels it `other` more often than before: four fewer of 51 production follow-ups kept
+  their task (docs/classifier-models.md §4). Strip the prefix in `classify::extract`, and re-run
+  `scripts/classifier-replay.py --prod --ids …` on the same sample to confirm.
+- **The decision models and Haiku disagree on `complexity`** on 30–60% of turns. Nothing measured
+  says which is right. Settle it before routing on complexity with a decision classifier.
+- **A pasted error with no task in flight moved from `coding:debug` to `other`** in early spool
+  replays (one turn). It's small, but on a seed ladder `other` goes to the default tier.
+
 ## Carried from the plan
 
 These are `docs/control-plane.md`'s own "Track in `TBD.md` from day one" list, restated here so one

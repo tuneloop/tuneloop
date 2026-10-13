@@ -671,7 +671,9 @@ the offline processor is the only external check either label has, and a prompt
 that has drifted quietly gives that up. One forced tool call answers both
 fields, both `required`, so the fields are `Some` together or the response is a
 `parse` failure — a turn labelled on half the answer would route on a pair the
-model never gave.
+model never gave. (The per-signal split, classifier-models.md §3, rearranged
+this text by signal; its agreement with the deployed prompt was measured by
+replay, §4 there.)
 
 **The precedence definition above no longer holds, and this is what replaces
 it.** R5 could define "most specific match wins" as first-match-in-file-order
@@ -763,10 +765,11 @@ bill rather than an error.
 | *(none — a rule matched)* | serve the tier it named | `rule_matched` |
 | classifier exceeds deadline | inherit; `default_tier` if no pin | `classifier_timeout` |
 | classifier errors — `NoToolCall`, `OffEnum`, upstream | inherit; `default_tier` if no pin | `classifier_error` |
+| classifier skipped (no rule reads an `llm` signal) and no header label | inherit; `default_tier` if no pin | `classifier_skipped` |
 | Redis unreachable on pin read | `default_tier` | `pin_unavailable` |
 | Redis unreachable on probe | **treat as warm and hold** | `warmth_unavailable` |
 | pin absent | `default_tier` | `pin_missed` |
-| no rule matches | hold on incumbent; `default_tier` if none | `no_rule` |
+| no rule matches | target `default_tier`, arbitrated like a matched rule | `no_rule` |
 | target model will not resolve | hold on incumbent | `target_unresolvable` |
 | target provider missing credential | hold on incumbent | `target_unavailable` |
 | body unparseable | inherit (`Indeterminate`) | `indeterminate` |
@@ -1567,27 +1570,23 @@ agreement check both remain outstanding alongside the savings figure; and §7's
 **Three corrections after the first read of the shipped rules**, all of which
 change what R5 does rather than how it says it.
 
-- **An unmatched label used to move the conversation, and always the same way.**
-  The no-match fallback is `default_tier`, which sits at the **top** of the
-  ladder — so a label with no rule read as an escalation and pulled a cheap
-  lineage up to Opus. §8's rule everywhere else is that unknown defaults to
-  hold, and this was the one branch not obeying it. `no_rule` now holds on the
-  incumbent and takes the default tier only where there is nothing to hold.
-  The one case that still does not hold is an own-lineage harness call, which
-  reads no pin at all: it does not share the developer's cache, so their model
-  is not evidence about it, and §7 wants a compaction turn on the safe tier
-  rather than on whatever the developer happens to be doing.
-- **`other` is deliberately not a rule.** The classifier answers `other` when
-  there is not enough in the turn to tell, which is a statement about our
-  confidence rather than about the work — so it should keep whatever model the
-  lineage is on, which is exactly what the correction above gives it for free.
-  **The exposure is a subagent spawn**, which has no incumbent to hold and
-  therefore takes `default_tier`: §9 puts subagents at 47% of captured bytes
-  and predicts that spawns may come back overwhelmingly `other`. Left out
-  anyway, because Opus is the safe direction and §9 already records the query
-  that settles it. If spawns do land there, the fix is a rule keyed on
-  `turn_kind` rather than on the label — the two cases want opposite answers
-  and one rule on `task_type` cannot give both.
+- **An unmatched label targets the default tier, through the same
+  arbitration as a matched rule.** An organization that writes rules for a few
+  labels means "everything else" by its default tier, so an unruled
+  `coding:implement` after a cheap explore turn escalates to it, and a
+  downgrade to it happens only where the EV says so. A turn with no label at
+  all -- a classifier timeout or error, or a skipped classifier on a turn with
+  no header label -- holds instead, by §8's rule that unknown defaults to hold.
+  A header label on a skipped turn is a label like any other: unmatched, it
+  targets the default tier, as it does with no classifier configured. An own-lineage harness call reads no pin, so it has
+  nothing to hold and takes the default tier: it does not share the
+  developer's cache, and §7 wants a compaction turn on the safe tier.
+- **`other` escalates unless a rule names it.** The classifier answers `other`
+  when there is not enough in the turn to tell, so on a ladder whose default
+  is its top tier an `other` turn moves a cheap lineage up. Name `other` in a
+  rule on the cheap tier to keep it there. A subagent spawn labelled `other`
+  has no incumbent either way; §9 records the query that says how often that
+  happens, and a rule keyed on `turn_kind` is the fix if it matters.
 - **`writing:summary` was the only writing label with a rule**, so
   `writing:doc` and `writing:email` matched nothing and went to Opus. Rules now
   take a trailing-`*` prefix and the shipped config says `writing:*`. A glob is

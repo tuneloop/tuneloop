@@ -13,7 +13,7 @@ import { compile } from './compile'
 import type { AliasRow, ConfigRows, ModelRow, ProviderRow, SealedCredential } from './rows'
 
 function model(modelId: string, position = 0): ModelRow {
-  return { id: `mdl_${modelId}`, modelId, position }
+  return { id: `mdl_${modelId}`, modelId, upstreamId: null, position }
 }
 
 function provider(overrides: Partial<ProviderRow> = {}): ProviderRow {
@@ -22,6 +22,7 @@ function provider(overrides: Partial<ProviderRow> = {}): ProviderRow {
     providerKey: 'anthropic',
     providerType: 'anthropic-subscription',
     region: null,
+    endpoint: null,
     credential: null,
     credentialKeyVersion: null,
     credentialSetAt: null,
@@ -73,6 +74,27 @@ describe('providers', () => {
       region: 'us-east-1',
       credential,
       models: ['claude-opus-5'],
+    })
+  })
+
+  it("carries an endpoint, and a model's own upstream name as `{id, upstream_id}`", () => {
+    const compiled = compile(
+      rows({
+        providers: [
+          provider({
+            providerKey: 'azure',
+            providerType: 'azure-foundry',
+            endpoint: 'https://relvy.services.ai.azure.com',
+            models: [model('gpt-5.4', 0), { ...model('claude-opus-5', 1), upstreamId: 'opus-prod' }],
+          }),
+        ],
+      }),
+    ) as any
+    expect(compiled.providers[0]).toEqual({
+      id: 'azure',
+      type: 'azure-foundry',
+      endpoint: 'https://relvy.services.ai.azure.com',
+      models: ['gpt-5.4', { id: 'claude-opus-5', upstream_id: 'opus-prod' }],
     })
   })
 
@@ -147,6 +169,7 @@ describe('routing', () => {
     outputTokensPerCall: 350,
     switchThresholdUsd: 0,
     healthCooldownMs: 60000,
+    classifierKind: 'llm' as const,
     classifierModel: null,
     classifierTimeoutMs: 1200,
     classifierSystemPrompt: null,
@@ -276,6 +299,16 @@ describe('routing', () => {
 
     const without = compile(rows({ routing })) as any
     expect(without).not.toHaveProperty('classifier')
+  })
+
+  it('writes `kind` only for a decision classifier, its one non-default', () => {
+    const decision = compile(
+      rows({ routing: { ...routing, classifierKind: 'decision', classifierModel: 'typesafe/jev-1.13' } }),
+    ) as any
+    expect(decision.classifier).toMatchObject({ kind: 'decision', model: 'typesafe/jev-1.13' })
+
+    const llm = compile(rows({ routing: { ...routing, classifierModel: 'bedrock/claude-haiku-4-5' } })) as any
+    expect(llm.classifier).not.toHaveProperty('kind')
   })
 
   it('writes a prompt template only where the organization changed it', () => {

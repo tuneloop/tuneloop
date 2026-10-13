@@ -115,6 +115,42 @@ pub struct Capabilities {
     /// because Anthropic's window covers input and output together.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<u64>,
+    /// The decision API that answers for this model, when one does: a typed
+    /// choice among supplied values rather than generated text. What a
+    /// `kind: decision` classifier calls (see [`DecisionApi`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<DecisionApi>,
+    /// Whether this model serves traffic at all. `false` is a decision-only
+    /// model -- TypeSafe's Jev has no chat endpoint -- which can answer the
+    /// classifier and nothing else: no tier, alias, `/v1/models` entry or
+    /// named request reaches it. Absent is the ordinary model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serves_traffic: Option<bool>,
+    /// Whether the host checks the signature on a `thinking` block it is sent.
+    ///
+    /// Anthropic verifies every one, so a conversation that passed through a
+    /// non-Claude model carries blocks it would 400 on, and the gateway strips
+    /// them before an Anthropic-format upstream sees them. `false` is a host
+    /// measured not to verify -- OpenCode Go -- whose non-Claude models then
+    /// get their own earlier reasoning back rather than losing it every turn.
+    /// Absent strips, which is what every snapshot published before this field
+    /// existed does, and is safe for a Claude model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifies_thinking_signatures: Option<bool>,
+}
+
+/// Which decision API a model is reached through. Both take a context and a
+/// set of named questions and answer each with a supplied value and its
+/// probability; they differ in spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionApi {
+    /// OpenAI's `POST /v1/decisions` (beta, 2026-10-06): `input` and a list of
+    /// `predicate` / `choice` / `score` questions.
+    Openai,
+    /// TypeSafe's `POST /v1/systemone` (2026-09-15): `state` and a map of
+    /// `noul` / `choice` / `score` questions.
+    Typesafe,
 }
 
 impl Capabilities {
@@ -142,6 +178,11 @@ impl Capabilities {
                 .clone()
                 .or_else(|| self.reasoning_effort_levels.clone()),
             max_input_tokens: over.max_input_tokens.or(self.max_input_tokens),
+            decisions: over.decisions.or(self.decisions),
+            serves_traffic: over.serves_traffic.or(self.serves_traffic),
+            verifies_thinking_signatures: over
+                .verifies_thinking_signatures
+                .or(self.verifies_thinking_signatures),
         }
     }
 }
@@ -404,7 +445,17 @@ impl Capabilities {
     /// skip building [`Demands`] for it entirely — which is what keeps the
     /// request path for every un-annotated model exactly as cheap as it was.
     pub fn declares_nothing(&self) -> bool {
-        *self == Capabilities::default()
+        Capabilities {
+            decisions: None,
+            serves_traffic: None,
+            verifies_thinking_signatures: None,
+            ..self.clone()
+        } == Capabilities::default()
+    }
+
+    /// Whether this is a decision-only model, which no traffic may reach.
+    pub fn decision_only(&self) -> bool {
+        self.serves_traffic == Some(false)
     }
 
     /// Whether a remedy might change `body` for this model, from a byte scan.
@@ -745,6 +796,7 @@ mod tests {
             supports_mid_conversation_system: Some(false),
             reasoning_effort_levels: None,
             max_input_tokens: None,
+            ..Capabilities::default()
         }
     }
 
@@ -849,6 +901,38 @@ mod tests {
             capped.unmet(&demands(Effort::Max)),
             vec![Unmet::EffortLevel(Effort::Max)]
         );
+    }
+
+    /// An undeclared rung clamps **down**, never up: the applied effort never
+    /// exceeds what was asked. On Together's Qwen (low, medium, xhigh) Claude
+    /// Code's default `high` runs at `medium`. A client that wants more asks
+    /// for `xhigh`; a tier that wants more is R12's effort floor, not a rounding
+    /// rule here. With nothing at or below the ask there is no clamp to make,
+    /// so the model is ineligible and routing steps around it.
+    #[test]
+    fn an_undeclared_rung_clamps_down_to_the_dearest_declared_one_under_it() {
+        let qwen = Capabilities {
+            supports_effort: Some(true),
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::XHigh]),
+            ..Capabilities::default()
+        };
+        let clamp = |effort| {
+            qwen.plan(&Demands {
+                effort: Some(effort),
+                ..Demands::default()
+            })
+            .map(|plan| plan.remedies)
+        };
+        assert_eq!(
+            clamp(Effort::High),
+            Some(vec![Remedy::ClampEffort(Effort::Medium)])
+        );
+        assert_eq!(
+            clamp(Effort::Max),
+            Some(vec![Remedy::ClampEffort(Effort::XHigh)])
+        );
+        assert_eq!(clamp(Effort::Medium), Some(vec![]));
+        assert_eq!(clamp(Effort::Minimal), None);
     }
 
     // --- context windows ---------------------------------------------------

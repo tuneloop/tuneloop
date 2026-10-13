@@ -464,6 +464,15 @@ After this change, `org_config_versions` gains a new row when published. Old sna
 - **Client-sent ids change**: anyone who configured a client with today's renamed ids (`bedrock-claude-opus-5`, `openai-platform-gpt-5.5`, `opencode-go-glm-5.3`) moves to the namespaced form (`bedrock/claude-opus-5`, …). Claude Code's `/model` picker keeps discovered ids containing `claude` or `anthropic` (≥ 2.1.223), so the namespaced Claude ids still show there.
 - **Validation at publish**: Every detail — missing prices, alias options naming non-existent models, tiers naming aliases, untyped providers — must be caught and reported at publish time, before the compiled config reaches the gateway. This is what the existing validator endpoint does; the schema for the report grows new fields, including the generated alias table.
 
+## More types
+
+Together, Gemini, Bedrock's open-weight models and Azure AI Foundry, with what
+they add to this design -- a per-model endpoint, a resource address of the
+customer's own, per-model upstream names, and Bedrock geographies -- are in
+[providers-together-gemini-bedrock-azure.md](providers-together-gemini-bedrock-azure.md).
+The decision-model type (`typesafe`) and the `decisions` /
+`serves_traffic` capabilities are in [classifier-models.md](classifier-models.md).
+
 ## Implementation notes
 
 What was built, and where it departs from or adds to the sections above.

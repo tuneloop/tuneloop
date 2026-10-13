@@ -60,6 +60,14 @@ pub enum ConfigError {
         "provider `{0}` uses the bedrock transport and needs a region (or an explicit base_url)"
     )]
     MissingRegion(String),
+    /// A region that is not an AWS region name. It becomes part of the host
+    /// the credential is sent to, so anything a URL could carry -- a dot, a
+    /// slash, an `@` -- would send the key somewhere else.
+    #[error(
+        "provider `{provider}` has region `{region}`, which is not an AWS region name like \
+         `us-east-1`"
+    )]
+    BadRegion { provider: String, region: String },
     /// The provider asked for a credential and there is none to give it.
     ///
     /// One variant for two eras: `reason` says either that a named environment
@@ -88,6 +96,12 @@ pub enum ConfigError {
         model: String,
         #[source]
         source: Box<crate::registry::ResolveError>,
+    },
+    #[error("the `classifier:` model `{model}` cannot answer the classifier: {source}")]
+    ClassifierUnreachable {
+        model: String,
+        #[source]
+        source: Box<crate::classify::EndpointError>,
     },
     #[error(transparent)]
     Routing(#[from] Box<crate::routing::RoutingError>),
@@ -298,6 +312,15 @@ pub enum ModelSpec {
         /// always did.
         #[serde(default)]
         wire: Option<Wire>,
+        /// Where this model is served, when it is not the provider's
+        /// `base_url`.
+        ///
+        /// One account can answer different models at different paths: an
+        /// Azure AI Foundry resource serves Claude under `/anthropic` and
+        /// everything else under `/openai`. The compiler writes the concrete
+        /// URL here from the catalog; nothing on the request path derives it.
+        #[serde(default)]
+        base_url: Option<String>,
         /// Where this model's rates are, when not at the provider's price list
         /// under its upstream id. See [`PriceRef`].
         #[serde(default)]
@@ -343,6 +366,14 @@ impl ModelSpec {
         match self {
             ModelSpec::Bare(_) => None,
             ModelSpec::Mapped { wire, .. } => *wire,
+        }
+    }
+
+    /// This model's own endpoint, when it has one. See `ModelSpec::Mapped`.
+    pub fn base_url(&self) -> Option<&str> {
+        match self {
+            ModelSpec::Bare(_) => None,
+            ModelSpec::Mapped { base_url, .. } => base_url.as_deref(),
         }
     }
 
@@ -442,6 +473,17 @@ pub struct Provider {
     /// component the upstream has never heard of and 404s.
     #[serde(default)]
     pub strip_path_prefix: Option<String>,
+
+    /// `anthropic-beta` values taken out of the header before it is
+    /// forwarded, because this host refuses the whole request for them.
+    ///
+    /// A denylist rather than an allowlist, and that is the measured shape:
+    /// Azure AI Foundry accepted fourteen of the fifteen betas Claude Code
+    /// sends (2026-10-08) and 400s on `advisor-tool-2026-03-01` alone. An
+    /// allowlist would silently drop every beta Claude Code adds next that the
+    /// host does support; this drops only what it is known to refuse.
+    #[serde(default)]
+    pub refused_betas: Vec<String>,
 
     /// Serve the rest of this configuration without this provider's
     /// credential, rather than refusing the whole of it.
@@ -617,6 +659,10 @@ pub struct AliasOption {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Classifier {
+    /// Whether `model` is asked as an LLM or as a decision model. Absent is
+    /// `llm`, which is what every classifier was before decision models.
+    #[serde(default)]
+    pub kind: crate::classify::ClassifierKind,
     pub model: String,
     /// How long the request path waits for a label before giving up and
     /// holding what the lineage was already running on (§8).
@@ -824,6 +870,8 @@ pub struct ResolvedProvider {
     pub allow_client_credential: bool,
     /// See `Provider::strip_path_prefix`.
     pub strip_path_prefix: Option<String>,
+    /// See `Provider::refused_betas`.
+    pub refused_betas: Vec<String>,
     /// Resolved: the provider's own list if it named one, else the wire's.
     pub price_list: String,
     pub billing: Billing,
@@ -955,6 +1003,7 @@ impl Config {
                 credential,
                 allow_client_credential: provider.allow_client_credential,
                 strip_path_prefix: provider.strip_path_prefix,
+                refused_betas: provider.refused_betas,
                 price_list: provider
                     .price_list
                     .unwrap_or_else(|| provider.wire.price_list().to_string()),
@@ -1023,12 +1072,29 @@ impl Config {
     pub fn check_models(&self, registry: &Registry) -> Result<(), ConfigError> {
         self.check_signals()?;
         if let Some(classifier) = &self.classifier {
-            registry
-                .resolve(&classifier.model, Wire::AnthropicMessages)
-                .map_err(|source| ConfigError::ClassifierUnresolvable {
+            let resolved =
+                registry
+                    .resolve_for_classifier(&classifier.model)
+                    .map_err(|source| ConfigError::ClassifierUnresolvable {
+                        model: classifier.model.clone(),
+                        source: Box::new(source),
+                    })?;
+            // The call itself, built as the request path would build it: the
+            // protocol, the URL and the credential. What cannot be called is
+            // refused here rather than discovered on a developer's turn. A
+            // provider whose credential is not set yet is a different refusal,
+            // made elsewhere, and not this one's to repeat.
+            let unset = matches!(
+                crate::classify::Endpoint::resolve(classifier.kind, &classifier.model, &resolved),
+                Err(crate::classify::EndpointError::NoCredential { .. })
+            ) && resolved.credential_absent;
+            if !unset {
+                crate::classify::Endpoint::resolve(classifier.kind, &classifier.model, &resolved)
+                    .map_err(|source| ConfigError::ClassifierUnreachable {
                     model: classifier.model.clone(),
                     source: Box::new(source),
                 })?;
+            }
         }
         if let Some(routing) = &self.routing {
             routing.check().map_err(Box::new)?;
@@ -1059,6 +1125,17 @@ impl Config {
 }
 
 fn resolve_base_url(provider: &Provider) -> Result<String, ConfigError> {
+    // Whether or not it builds the host, a Bedrock region is where the
+    // credential is signed for; one that is not a region name is refused here,
+    // on every load, as well as at publish.
+    if let Some(region) = &provider.region {
+        if !crate::bedrock::is_region(region) {
+            return Err(ConfigError::BadRegion {
+                provider: provider.id.clone(),
+                region: region.clone(),
+            });
+        }
+    }
     let raw = match (&provider.base_url, provider.transport, &provider.region) {
         (Some(url), _, _) => url.clone(),
         (None, Transport::Bedrock, Some(region)) => bedrock_base_url(region),
@@ -1216,6 +1293,7 @@ mod tests {
         assert_eq!(
             config.classifier,
             Some(Classifier {
+                kind: crate::classify::ClassifierKind::Llm,
                 model: "bedrock-claude-haiku-4-5".into(),
                 timeout_ms: 1_200,
                 system_prompt: None,
@@ -1871,6 +1949,55 @@ providers:
             .resolve(&any_credential)
             .expect_err("no region");
         assert!(matches!(err, ConfigError::MissingRegion(ref id) if id == "b"));
+    }
+
+    /// The region is pasted into the host the credential is sent to, so one
+    /// that could carry a URL (`evil.com/` makes the host
+    /// `bedrock-runtime.evil.com/.amazonaws.com`) is refused before anything is
+    /// sent. Checked here, on every load, as well as at publish: a snapshot
+    /// published before the check, or a hand-written file, never went through
+    /// publish's.
+    #[test]
+    fn a_region_that_could_carry_a_url_is_refused() {
+        for region in [
+            "evil.com/",
+            "us-east-1.evil.com",
+            "us-east-1@evil",
+            "us east 1",
+            "",
+        ] {
+            let yaml = format!(
+                "providers:\n  - {{id: b, wire: anthropic_messages, transport: bedrock, region: '{region}'}}"
+            );
+            let err = Config::from_yaml(&yaml, "test")
+                .unwrap()
+                .resolve(&any_credential)
+                .expect_err(region);
+            assert!(
+                matches!(err, ConfigError::BadRegion { ref provider, .. } if provider == "b"),
+                "{region}: {err}"
+            );
+        }
+        for region in [
+            "us-east-1",
+            "us-gov-west-1",
+            "ap-southeast-2",
+            "eu-central-2",
+        ] {
+            let yaml = format!(
+                "providers:\n  - {{id: b, wire: anthropic_messages, transport: bedrock, region: {region}, \
+                 credential: {{kind: bedrock_bearer, token: {token}}}, models: [m]}}",
+                token = sealed("bedrock-token"),
+            );
+            let providers = Config::from_yaml(&yaml, "test")
+                .unwrap()
+                .resolve(&opened())
+                .unwrap_or_else(|e| panic!("{region}: {e}"));
+            assert_eq!(
+                providers[0].base_url,
+                format!("https://bedrock-runtime.{region}.amazonaws.com")
+            );
+        }
     }
 
     #[test]

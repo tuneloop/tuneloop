@@ -137,16 +137,20 @@ pub struct Worker<B: BlobStore> {
 }
 
 impl<B: BlobStore> Worker<B> {
+    // One more since the classifier took a kind; each is a distinct thing the
+    // worker holds, and a struct for them would only rename the list.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         org_id: String,
         store: Arc<Store>,
         blobs: Arc<B>,
         client: Arc<crate::http::Client>,
         resolved: Resolved,
+        kind: classify::ClassifierKind,
         model_id: String,
         question: Question,
     ) -> Result<Self> {
-        let endpoint = classify::Endpoint::resolve(&model_id, &resolved)?;
+        let endpoint = classify::Endpoint::resolve(kind, &model_id, &resolved)?;
         Ok(Self {
             org_id,
             store,
@@ -216,26 +220,32 @@ impl<B: BlobStore> Worker<B> {
         evidence.prompt_user = Some(self.question.user_prompt(&context));
 
         let started = Instant::now();
-        let response = match self.invoke(&self.question.invoke_body(&context)).await {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let call = self.endpoint.call(&self.question, &context, now);
+        let response = match self.client.post(&call).await {
             Ok(response) => response,
             Err(error) => return Outcome::Upstream(error.to_string()),
         };
         let took = started.elapsed();
         evidence.response = Some(response.clone());
 
-        let labels = match self.question.labels_of(&response) {
-            Ok(labels) => labels,
+        let answer = match self.endpoint.answer(&self.question, &response) {
+            Ok(answer) => answer,
             Err(error) => return Outcome::Parse(error.to_string()),
         };
+        let labels = answer.labels;
 
-        let usage = classify::usage_of(&response);
+        let usage = answer.usage;
         // Priced through the same table as served traffic, keyed on the
-        // provider's list and the upstream id, so the classifier's own spend is
-        // measured the way everything else is.
-        let (price_list, price_model) = self.resolved.price_key();
+        // provider's list and the upstream id -- or the `decisions` list for a
+        // decision call -- so the classifier's own spend is measured the way
+        // everything else is.
+        let (price_list, price_model) = self.endpoint.price_key(&self.resolved);
         let cost = cost_of(
-            price_list,
-            price_model,
+            &price_list,
+            &price_model,
             Tokens {
                 input: usage.input_tokens,
                 output: usage.output_tokens,
@@ -255,23 +265,6 @@ impl<B: BlobStore> Worker<B> {
             cost_usd: cost.usd,
             took,
         }
-    }
-
-    /// One non-streaming Bedrock `InvokeModel` call.
-    ///
-    /// Deliberately not through this gateway's own inbound route. That would be
-    /// tempting — the credentials are already configured — but each
-    /// classification would then arrive as a captured request that satisfies
-    /// the queue's own predicate and schedules another classification. It is
-    /// 1:1 rather than exponential, so it would not blow up; it would simply
-    /// never stop.
-    async fn invoke(&self, body: &serde_json::Value) -> Result<serde_json::Value> {
-        let payload = serde_json::to_vec(body)?;
-        let response = self
-            .client
-            .post_json(&self.endpoint.url, &self.endpoint.bearer, payload)
-            .await?;
-        Ok(response)
     }
 
     /// Write the outcome back, but only if nothing else got there first.

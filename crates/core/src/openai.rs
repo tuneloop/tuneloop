@@ -411,7 +411,7 @@ fn usage_from_chat_object(usage: &Value) -> Option<Usage> {
         input_tokens: number(usage, "prompt_tokens")
             .saturating_sub(cached)
             .saturating_sub(written),
-        output_tokens: number(usage, "completion_tokens"),
+        output_tokens: chat_output_tokens(usage),
         cache_read_tokens: cached,
         cache_creation_tokens: written,
         cache_creation_5m: written,
@@ -419,6 +419,20 @@ fn usage_from_chat_object(usage: &Value) -> Option<Usage> {
         thinking_tokens: counter(usage, &["completion_tokens_details", "reasoning_tokens"]),
         reports_cache_writes: reports_cache_writes(usage, "prompt_tokens_details"),
     })
+}
+
+/// What a chat-completions turn produced, thinking included.
+///
+/// `completion_tokens` is that number on every host but one: Gemini's
+/// OpenAI-compatible endpoint leaves its thought tokens out of it and reports no
+/// `reasoning_tokens` either, so they show only as `total_tokens` minus
+/// `prompt_tokens` -- a turn reporting 2 completion tokens had generated 69.
+/// They are billed as output, so the larger of the two readings is the one that
+/// prices the turn. Equal everywhere else.
+pub fn chat_output_tokens(usage: &Value) -> u64 {
+    let completion = number(usage, "completion_tokens");
+    let total = number(usage, "total_tokens");
+    completion.max(total.saturating_sub(number(usage, "prompt_tokens")))
 }
 
 fn number(value: &Value, key: &str) -> u64 {

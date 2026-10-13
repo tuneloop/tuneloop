@@ -90,8 +90,16 @@ impl Default for Signals {
 }
 
 impl Signals {
-    /// `task_type` and `complexity`, with the values and wording the
-    /// classifier has always used.
+    /// `task_type` and `complexity`: their values, and everything the
+    /// classifier is told about each.
+    ///
+    /// **Each signal carries its own instructions.** What a `task_type` value
+    /// means, where one task ends and the next begins, and `complexity`'s
+    /// tie-break all live here, on the signal and its values, rather than in
+    /// the shared prompt -- which says only what holds for any signal (see
+    /// [`crate::classify::DEFAULT_SYSTEM_TEMPLATE`]). So an organization that
+    /// renames a value or adds a signal gets a prompt about its own signals,
+    /// and a decision model's `choices` carry each value's definition.
     ///
     /// **This is data, not a type.** Before signals.md these were the enums
     /// `TaskType` and `Complexity`, ported exactly from `classify-turns.ts`;
@@ -113,10 +121,8 @@ impl Signals {
             Signal {
                 name: "task_type".into(),
                 method: Method::Llm,
-                description: "the USER'S GOAL, not the agent's activity (an implement task\n\
-                              where the agent reads code all turn is still coding:implement)."
-                    .into(),
-                values: values(&SEED_TASK_TYPES.map(|t| (t, ""))),
+                description: SEED_TASK_TYPE_DESCRIPTION.into(),
+                values: values(&SEED_TASK_TYPES),
             },
             Signal {
                 name: "complexity".into(),
@@ -124,7 +130,8 @@ impl Signals {
                 description: "how big the TASK this turn advances looked WHEN IT\n\
                               WAS ASKED \u{2014} no hindsight. Complexity belongs to the task, so every turn\n\
                               inside it inherits it: \"do phase 5 now\" inside a multi-phase build is\n\
-                              substantial, because the task is the build, not the phase."
+                              substantial, because the task is the build, not the phase.\n\
+                              Unsure between two levels? Pick the LOWER one."
                     .into(),
                 values: values(&SEED_COMPLEXITIES),
             },
@@ -144,18 +151,64 @@ impl Signals {
     }
 }
 
-/// `task_type`'s seed values, in `classify-turns.ts`'s order.
-pub const SEED_TASK_TYPES: [&str; 10] = [
-    "coding:plan",
-    "coding:implement",
-    "coding:debug",
-    "coding:review",
-    "coding:explore",
-    "coding:testing",
-    "writing:doc",
-    "writing:email",
-    "writing:summary",
-    "other",
+/// What `task_type` is, and where one task ends and the next begins.
+///
+/// The phases are `task_type`'s vocabulary, so they are here rather than in
+/// the shared prompt, which says only that a change of phase starts a new
+/// task. Explore is a phase: "how should we restructure this?" after "how does
+/// this work?" moves from explore to plan.
+const SEED_TASK_TYPE_DESCRIPTION: &str =
+    "the USER'S GOAL, not the agent's activity (an implement task
+where the agent reads code all turn is still coding:implement). A question
+inside an implementation is coding:implement, not coding:explore. For a turn
+that starts a new task, the DELIVERABLE the user wants.
+Its phases are DIFFERENT tasks even on the same subject: understanding how
+something works (explore), deciding how to change it (plan), building it
+(implement), and testing it as an ask of its own (testing). \"How does this
+work?\" \u{2192} explore; \"how should we structure this?\" \u{2192} plan; \"ok, implement it\"
+\u{2192} a new implement task starts there.
+But execution keeps its satellites: while building, fixing what was just built
+(its test fails, review findings on its fresh code), clarifying the plan being
+executed, and tests that ride along with the build (\"implement X with tests\")
+all stay coding:implement.
+Watching a feature's output to understand its behaviour is coding:explore, not
+testing or debug.";
+
+/// `task_type`'s seed values, in `classify-turns.ts`'s order, each with the
+/// deliverable it names.
+pub const SEED_TASK_TYPES: [(&str, &str); 10] = [
+    (
+        "coding:plan",
+        "a decision about how to build something (\"how should we\u{2026}\", weighing \
+         options or trade-offs). A decision is a deliverable: plan applies even though no \
+         change is requested yet. Judgment on an approach not yet built is plan.",
+    ),
+    ("coding:implement", "new code or changed behavior"),
+    (
+        "coding:debug",
+        "something broken BEFORE this task started, made to work again. Diagnosing a \
+         reported problem is debug even while every turn is a question \u{2014} the \
+         deliverable is the thing working again. Analyzing data from production or \
+         elsewhere is typically debug.",
+    ),
+    ("coding:review", "judgment on written code or a diff"),
+    (
+        "coding:explore",
+        "an answer about how things currently work: the code, the repository, what has \
+         changed in it",
+    ),
+    (
+        "coding:testing",
+        "tests or a verification pass as the ask in itself",
+    ),
+    ("writing:doc", "a document"),
+    ("writing:email", "a message to humans"),
+    ("writing:summary", "a summary"),
+    (
+        "other",
+        "harness machinery with NO work in flight. The same content while a task is in \
+         flight belongs to that task.",
+    ),
 ];
 
 /// `complexity`'s seed values, in `classify-turns.ts`'s order, with the
@@ -249,8 +302,8 @@ pub enum SignalError {
     #[error("signal `{0}` is defined twice")]
     Duplicate(String),
     #[error(
-        "signal `{0}` is reserved: `x-tuneloop-{header}` or the `match:` key already means \
-         something else",
+        "signal `{0}` is reserved: the name already means something else to the gateway -- \
+         `x-tuneloop-{header}`, a `match:` key, or a field of the classifier's answer",
         header = .0.replace('_', "-")
     )]
     Reserved(String),
@@ -441,7 +494,10 @@ mod tests {
     /// block equal to the seed -- so the copy is held to the original here.
     #[test]
     fn the_control_plane_seeds_what_the_gateway_calls_the_seed() {
-        let sql = include_str!("../../../control-plane/packages/store/migrations/008_signals.sql");
+        // The latest migration to write the seed; 008 wrote the first.
+        let sql = include_str!(
+            "../../../control-plane/packages/store/migrations/011_signal_definitions.sql"
+        );
         let (_, rest) = sql.split_once("$seed$").expect("an opening marker");
         let (json, _) = rest.split_once("$seed$").expect("a closing marker");
         let copied: Signals = serde_json::from_str(json).expect("the seed block parses");

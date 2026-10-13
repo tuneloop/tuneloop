@@ -93,6 +93,8 @@ export interface Vocabulary {
   transport: string[]
   billing: string[]
   credential_kind: string[]
+  /** `classifier.kind`: `llm`, `decision`. */
+  classifier_kind: string[]
   reasoning_effort: string[]
   /** Every provider type, for the provider form's picker and checkboxes. */
   provider_type: ProviderTypeEntry[]
@@ -106,6 +108,16 @@ export interface ProviderTypeEntry {
   /** Whether it forwards the caller's own credential, so an instance with no
    * credential of its own is the ordinary setup. */
   allow_client_credential: boolean
+  /** Set on a type reached at the customer's own resource: the form asks for
+   * its address, and this is what a valid one looks like. */
+  endpoint_example: string | null
+  /** Whether each enabled model may carry this account's own name for it --
+   * an Azure deployment name. */
+  custom_upstream_ids: boolean
+  /** Models a `decision` classifier can name: they have a decision API. */
+  decision_models: string[]
+  /** Models that serve no traffic: offered only as a decision classifier. */
+  decision_only_models: string[]
   /** Catalog model ids, in catalog order. */
   models: string[]
 }

@@ -230,8 +230,8 @@ pub struct InFlight {
 
 impl InFlight {
     /// Every label this turn carries: the headers it sent, and what the
-    /// request-path classifier answered. `None` when there is neither, so an
-    /// unlabelled row stays null rather than becoming `{}`.
+    /// classifier answered. `None` when there is neither, so an unlabelled row
+    /// stays null rather than becoming `{}`.
     pub fn labels(&self) -> Option<tuneloop_core::signal::Labels> {
         let mut labels = self.header_labels.clone();
         if let Some(answered) = self.classified.as_ref().and_then(|o| o.labels.as_ref()) {

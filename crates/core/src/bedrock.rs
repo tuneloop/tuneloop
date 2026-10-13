@@ -172,10 +172,54 @@ pub fn upstream_path(model_id: &str, stream: bool) -> String {
     format!("/model/{model_id}/{verb}")
 }
 
-/// Where an OpenAI-format model is served. Bedrock has no InvokeModel for these;
-/// the body keeps `model` and `stream`, so one path serves both forms.
-pub fn openai_path(client_path: &str) -> String {
-    format!("/openai{client_path}")
+/// Where an OpenAI-format model on `bedrock-runtime` is served. Bedrock has no
+/// InvokeModel for these; the body keeps `model` and `stream`, so one base
+/// serves both forms, with the client's `/v1/...` path joined on as it is.
+pub fn openai_base_url(runtime: &str) -> String {
+    format!("{runtime}/openai")
+}
+
+/// Whether `region` is an AWS region name: lowercase letters, then hyphenated
+/// words, then a number -- `us-east-1`, `us-gov-west-1`, `ap-southeast-2`.
+///
+/// The region becomes the host the credential is sent to
+/// (`bedrock-runtime.{region}.amazonaws.com`), so this is what stops a provider
+/// field from naming another one: nothing that passes can carry a dot, a slash,
+/// an `@` or a port. A shape rather than a list of regions, so a region AWS
+/// opens tomorrow needs no release; a well-formed name that does not exist
+/// fails to resolve, with nothing sent anywhere.
+pub fn is_region(region: &str) -> bool {
+    let parts: Vec<&str> = region.split('-').collect();
+    let lower = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
+    match parts.as_slice() {
+        [area, words @ .., number] if !words.is_empty() => {
+            (2..=4).contains(&area.len())
+                && lower(area)
+                && words.iter().all(|word| lower(word))
+                && (1..=2).contains(&number.len())
+                && number.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// The geography prefix of the cross-region inference profiles invocable from
+/// `region`, or `None` for a region this does not know one for.
+///
+/// A profile id names its geography (`us.`, `eu.`, `apac.`) and Bedrock only
+/// accepts it from a source region inside that geography. The catalog writes
+/// US profiles; [`crate::compile`] moves each into the provider's own.
+pub fn inference_profile_geography(region: &str) -> Option<&'static str> {
+    const GEOGRAPHIES: [(&str, &str); 4] = [
+        ("us-gov-", "us-gov"),
+        ("us-", "us"),
+        ("eu-", "eu"),
+        ("ap-", "apac"),
+    ];
+    GEOGRAPHIES
+        .iter()
+        .find(|(prefix, _)| region.starts_with(prefix))
+        .map(|(_, geography)| *geography)
 }
 
 /// The path for Bedrock's CountTokens API.

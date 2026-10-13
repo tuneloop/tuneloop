@@ -29,8 +29,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::catalog::{CatalogModel, ProviderType, TypeSpec};
-use crate::config::{Alias, AliasOption, Billing, Transport};
+use crate::catalog::{CatalogModel, EndpointSpec, ProviderType, TypeSpec};
+use crate::config::{Alias, AliasOption, Billing, PriceRef, Transport};
 
 /// What happens to the bare name of a model two providers both serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, Serialize)]
@@ -93,6 +93,43 @@ pub enum CompileError {
     },
     #[error("provider `{provider}` is a `bedrock` provider and needs a `region:`")]
     MissingRegion { provider: String },
+    #[error(
+        "provider `{provider}` is a `bedrock` provider in `{region}`, and `{model}` is reached \
+         through a cross-region inference profile this gateway has no geography for in that \
+         region; use a `us-`, `eu-` or `ap-` region"
+    )]
+    NoInferenceProfile {
+        provider: String,
+        region: String,
+        model: String,
+    },
+    #[error(
+        "provider `{provider}` is a `{provider_type}`, which is reached at your own resource; \
+         give its address as `endpoint:`, like {example}"
+    )]
+    MissingEndpoint {
+        provider: String,
+        provider_type: ProviderType,
+        example: String,
+    },
+    #[error(
+        "provider `{provider}` is a `{provider_type}`, whose address is fixed; only a provider \
+         reached at your own resource takes an `endpoint:`"
+    )]
+    EndpointNotApplicable {
+        provider: String,
+        provider_type: ProviderType,
+    },
+    #[error(
+        "provider `{provider}` names `{model}` as `{upstream_id}`, but a `{provider_type}` \
+         serves each model under the catalog's own name; list it as `{model}`"
+    )]
+    UpstreamIdNotApplicable {
+        provider: String,
+        provider_type: ProviderType,
+        model: String,
+        upstream_id: String,
+    },
     #[error(
         "provider `{provider}` enables `{model}`, which a `{provider_type}` does not serve; it \
          serves: {known}"
@@ -181,16 +218,17 @@ pub struct Compiled {
 
 /// The fields a typed provider may carry. Everything else on a `Provider` is
 /// the type's.
-const AUTHORED_FIELDS: [&str; 5] = ["id", "type", "credential", "region", "models"];
+const AUTHORED_FIELDS: [&str; 6] = ["id", "type", "credential", "region", "endpoint", "models"];
 
 /// `Provider` fields the type fixes, named so the refusal can say so rather
 /// than calling a familiar field unknown.
-const FIXED_FIELDS: [&str; 8] = [
+const FIXED_FIELDS: [&str; 9] = [
     "wire",
     "transport",
     "base_url",
     "allow_client_credential",
     "strip_path_prefix",
+    "refused_betas",
     "optional",
     "billing",
     "price_list",
@@ -406,7 +444,14 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
     let spec = provider_type.spec();
     let region = match provider.get("region") {
         None | Some(Value::Null) => None,
-        Some(Value::String(region)) => Some(region.clone()),
+        Some(Value::String(region)) if crate::bedrock::is_region(region) => Some(region.clone()),
+        Some(Value::String(_)) => {
+            return Err(bad(
+                "region",
+                "must be an AWS region name, like `us-east-1`: it becomes the host the \
+                 credential is sent to",
+            ))
+        }
         Some(_) => return Err(bad("region", "must be a string")),
     };
     match (spec.transport, &region) {
@@ -420,31 +465,114 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
         _ => {}
     }
 
-    let enabled: Vec<String> = match provider.get("models") {
+    let endpoint = match (&spec.endpoint, provider.get("endpoint")) {
+        (None, None | Some(Value::Null)) => None,
+        (None, Some(_)) => {
+            return Err(CompileError::EndpointNotApplicable {
+                provider: id,
+                provider_type,
+            })
+        }
+        (Some(endpoint), None | Some(Value::Null)) => {
+            return Err(CompileError::MissingEndpoint {
+                provider: id,
+                provider_type,
+                example: endpoint.example.clone(),
+            })
+        }
+        (Some(endpoint), Some(Value::String(raw))) => {
+            Some(check_endpoint(raw, endpoint).map_err(|problem| bad("endpoint", &problem))?)
+        }
+        (Some(_), Some(_)) => return Err(bad("endpoint", "must be a string")),
+    };
+
+    // Each entry is a catalog id, or -- on a type whose upstream names are the
+    // customer's -- `{id, upstream_id}` saying what this account calls it.
+    let mut models: Vec<CatalogModel> = Vec::new();
+    let entries = match provider.get("models") {
         None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(models)) => models
-            .iter()
-            .map(|m| m.as_str().map(str::to_string))
-            .collect::<Option<_>>()
-            .ok_or_else(|| bad("models", "must be a list of catalog model ids"))?,
+        Some(Value::Array(models)) => models.clone(),
         Some(_) => return Err(bad("models", "must be a list of catalog model ids")),
     };
-    let mut models = Vec::with_capacity(enabled.len());
-    for model in &enabled {
-        if models.iter().any(|m: &CatalogModel| &m.id == model) {
+    for entry in &entries {
+        let (model, upstream_id) = match entry {
+            Value::String(model) => (model.clone(), None),
+            Value::Object(fields) => {
+                let model = fields.get("id").and_then(Value::as_str);
+                let upstream = fields.get("upstream_id").and_then(Value::as_str);
+                let known = fields.keys().all(|k| k == "id" || k == "upstream_id");
+                match (model, known) {
+                    (Some(model), true) => (model.to_string(), upstream.map(str::to_string)),
+                    _ => {
+                        return Err(bad(
+                            "models",
+                            "entries are a catalog model id, or `{id, upstream_id}`",
+                        ))
+                    }
+                }
+            }
+            _ => return Err(bad("models", "must be a list of catalog model ids")),
+        };
+        if models.iter().any(|m| m.id == model) {
             return Err(CompileError::DuplicateModel {
                 provider: id,
-                model: model.clone(),
+                model,
             });
         }
-        let found = spec
-            .model(model)
+        let mut found = spec
+            .model(&model)
             .ok_or_else(|| CompileError::UnknownModel {
                 provider: id.clone(),
                 provider_type,
                 model: model.clone(),
                 known: spec.model_ids().collect::<Vec<_>>().join(", "),
             })?;
+        match upstream_id {
+            None => {}
+            Some(upstream) if !spec.custom_upstream_ids => {
+                return Err(CompileError::UpstreamIdNotApplicable {
+                    provider: id,
+                    provider_type,
+                    model,
+                    upstream_id: upstream,
+                })
+            }
+            Some(upstream) => {
+                let upstream = upstream.trim();
+                if upstream.is_empty() || upstream.chars().any(char::is_whitespace) {
+                    return Err(bad(
+                        "models",
+                        &format!("`{model}`'s upstream_id must be a name with no spaces"),
+                    ));
+                }
+                // Priced as the catalog model, whatever the account calls it:
+                // a deployment name is not a key in any price list.
+                if found.price.is_none() {
+                    found.price = Some(PriceRef {
+                        list: None,
+                        key: Some(found.upstream_id.clone()),
+                    });
+                }
+                found.upstream_id = upstream.to_string();
+            }
+        }
+        if let Some(region) = &region {
+            found.upstream_id = match in_geography(&found.upstream_id, region) {
+                Some(upstream) => upstream,
+                None => {
+                    return Err(CompileError::NoInferenceProfile {
+                        provider: id,
+                        region: region.clone(),
+                        model,
+                    })
+                }
+            };
+        }
+        if let Some(endpoint) = &endpoint {
+            found.base_url = found
+                .base_url
+                .map(|url| url.replace("{endpoint}", endpoint));
+        }
         models.push(found);
     }
 
@@ -458,6 +586,10 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
         out.insert("transport".into(), json!(spec.transport.as_str()));
     }
     if let Some(base_url) = &spec.base_url {
+        let base_url = match &endpoint {
+            Some(endpoint) => base_url.replace("{endpoint}", endpoint),
+            None => base_url.clone(),
+        };
         out.insert("base_url".into(), json!(base_url));
     }
     if let Some(region) = region {
@@ -471,6 +603,9 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
     }
     if let Some(prefix) = &spec.strip_path_prefix {
         out.insert("strip_path_prefix".into(), json!(prefix));
+    }
+    if !spec.refused_betas.is_empty() {
+        out.insert("refused_betas".into(), json!(spec.refused_betas));
     }
     // A typed provider always wants its credential, so one published without
     // it is an account switched off rather than a local model server that
@@ -510,6 +645,9 @@ fn model_document(model: &CatalogModel) -> Value {
     if let Some(wire) = model.wire {
         out.insert("wire".into(), json!(wire.as_str()));
     }
+    if let Some(base_url) = &model.base_url {
+        out.insert("base_url".into(), json!(base_url));
+    }
     if model.context_1m {
         out.insert("context_1m".into(), json!(true));
     }
@@ -541,7 +679,12 @@ fn alias_table(
     let mut order: Vec<&str> = Vec::new();
     let mut servers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (position, provider) in providers.iter().enumerate() {
-        for model in &provider.models {
+        // A decision model gets no alias: nothing a client sends can reach it.
+        for model in provider
+            .models
+            .iter()
+            .filter(|model| !model.capabilities.decision_only())
+        {
             let entry = servers.entry(model.id.as_str()).or_default();
             if entry.is_empty() {
                 order.push(model.id.as_str());
@@ -614,6 +757,59 @@ fn alias_table(
         }
     }
     (aliases, report)
+}
+
+/// An `endpoint:` as the origin it names, or why it is not one.
+///
+/// Trailing slashes are forgiven; a path is not, because the paths are the
+/// type's to append -- a resource URL pasted with `/openai/v1/chat/completions`
+/// on the end would otherwise become a base that every model's own path is
+/// appended to again.
+fn check_endpoint(raw: &str, spec: &EndpointSpec) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(format!(
+            "must be an https:// address, like {}",
+            spec.example
+        ));
+    };
+    if rest.contains(['/', '?', '#', '@']) {
+        return Err(format!(
+            "must be the resource's address alone, with no path, like {}",
+            spec.example
+        ));
+    }
+    let host = rest.to_ascii_lowercase();
+    let host_only = host.split(':').next().unwrap_or(&host);
+    let allowed = spec.hosts.iter().any(|suffix| {
+        host_only
+            .strip_suffix(suffix.as_str())
+            .is_some_and(|name| !name.is_empty() && !name.contains('.'))
+    });
+    if !allowed {
+        return Err(format!(
+            "must be an address on {}, like {}",
+            spec.hosts.join(" or "),
+            spec.example
+        ));
+    }
+    Ok(format!("https://{host}"))
+}
+
+/// A catalog upstream id moved into `region`'s geography.
+///
+/// The catalog spells Bedrock's cross-region inference profiles for the US
+/// (`us.anthropic.claude-opus-5`), and a profile is only invocable from a
+/// region in its own geography: the same request from `eu-west-1` must name
+/// `eu.anthropic.claude-opus-5`. An id with no such prefix -- a `global.`
+/// profile, or MiniMax's in-region id -- is the same everywhere and passes
+/// through.
+/// `None` when the id needs a geography this region has none for.
+pub(crate) fn in_geography(upstream: &str, region: &str) -> Option<String> {
+    let Some(rest) = upstream.strip_prefix("us.") else {
+        return Some(upstream.to_string());
+    };
+    crate::bedrock::inference_profile_geography(region).map(|geo| format!("{geo}.{rest}"))
 }
 
 fn hand_report(alias: &Alias) -> AliasReport {
@@ -1007,6 +1203,182 @@ mod tests {
         ));
     }
 
+    /// A US inference profile is not invocable from Europe: the same catalog
+    /// model names `eu.` there, and still prices as the model it is.
+    #[test]
+    fn a_bedrock_profile_moves_into_the_regions_geography() {
+        for (region, expected) in [
+            ("us-west-2", "us.anthropic.claude-opus-5"),
+            ("eu-west-1", "eu.anthropic.claude-opus-5"),
+            ("ap-northeast-1", "apac.anthropic.claude-opus-5"),
+        ] {
+            let out = compiled(&format!(
+                "providers:\n  - type: bedrock\n    region: {region}\n    credential: {BEARER}\n    models: [claude-opus-5, gpt-5.4]\n"
+            ));
+            let r = registry(&out);
+            let opus = r
+                .resolve("bedrock/claude-opus-5", Wire::AnthropicMessages)
+                .unwrap();
+            assert_eq!(opus.upstream_model, expected, "{region}");
+            let (list, key) = opus.price_key();
+            assert!(
+                crate::pricing::price_for(list, key).is_some(),
+                "{region}: {list}/{key}"
+            );
+            let gpt = r.resolve("bedrock/gpt-5.4", Wire::OpenaiResponses).unwrap();
+            assert!(gpt.upstream_model.ends_with(".openai.gpt-5.4"), "{region}");
+        }
+    }
+
+    /// Publish refuses a region that is not an AWS region name, whichever
+    /// models the provider serves: a provider of only `global.` models never
+    /// reaches the geography check, and its region still becomes the host.
+    #[test]
+    fn a_region_is_refused_unless_it_is_an_aws_region_name() {
+        for region in ["evil.com/", "us-east-1.evil.com", "us-east-1#", "US-EAST-1"] {
+            let error = refused(&format!(
+                "providers:\n  - type: bedrock\n    region: '{region}'\n    credential: {BEARER}\n    models: [kimi-k3]\n"
+            ));
+            assert!(
+                matches!(error, CompileError::BadField { ref field, .. } if field == "region"),
+                "{region}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_region_with_no_geography_is_refused_for_a_profile_model() {
+        let error = refused(&format!(
+            "providers:\n  - type: bedrock\n    region: sa-east-1\n    credential: {BEARER}\n    models: [claude-opus-5]\n"
+        ));
+        assert!(
+            matches!(error, CompileError::NoInferenceProfile { ref model, .. } if model == "claude-opus-5"),
+            "{error}"
+        );
+    }
+
+    /// One Foundry resource, three paths: Claude under `/anthropic`, GPT and
+    /// the rest under `/openai`. A deployment named by the customer reaches
+    /// the wire and is still priced as the model it is.
+    #[test]
+    fn an_azure_resource_serves_each_model_at_its_own_path_under_its_own_name() {
+        let out = compiled(&format!(
+            "providers:\n  - id: azure\n    type: azure-foundry\n    endpoint: https://relvy.services.ai.azure.com/\n    credential: {KEY}\n    models: [claude-opus-5, gpt-5-mini, {{id: deepseek-v4-flash, upstream_id: DeepSeek-V4-Flash-0731}}]\n"
+        ));
+        let r = registry(&out);
+        let claude = r
+            .resolve("azure/claude-opus-5", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(
+            claude.base_url,
+            "https://relvy.services.ai.azure.com/anthropic"
+        );
+        assert_eq!(claude.wire, Wire::AnthropicMessages);
+        let gpt = r
+            .resolve("azure/gpt-5-mini", Wire::OpenaiResponses)
+            .unwrap();
+        assert_eq!(gpt.base_url, "https://relvy.services.ai.azure.com/openai");
+        let deepseek = r
+            .resolve("azure/deepseek-v4-flash", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(deepseek.upstream_model, "DeepSeek-V4-Flash-0731");
+        assert_eq!(deepseek.wire, Wire::OpenaiChatCompletions);
+        for model in [&claude, &gpt, &deepseek] {
+            let (list, key) = model.price_key();
+            assert!(
+                crate::pricing::price_for(list, key).is_some(),
+                "{list}/{key}"
+            );
+        }
+        assert!(matches!(
+            refused("providers:\n  - type: azure-foundry\n    models: [gpt-5-mini]\n"),
+            CompileError::MissingEndpoint { .. }
+        ));
+    }
+
+    /// Every Bedrock model that is not Claude is on `bedrock-runtime` under
+    /// `/openai`, in the provider's own region, whatever its name: the open
+    /// models on Responses as `global.` profiles that no region moves, and
+    /// MiniMax, which has no Responses and no profile, on chat completions
+    /// under its in-region id.
+    #[test]
+    fn a_bedrock_model_is_at_the_host_and_name_that_serve_it() {
+        let out = compiled(&format!(
+            "providers:\n  - type: bedrock\n    region: eu-west-1\n    credential: {BEARER}\n    models: [glm-5.3, kimi-k3, grok-4.7, minimax-m2.5]\n"
+        ));
+        let r = registry(&out);
+        let runtime = "https://bedrock-runtime.eu-west-1.amazonaws.com/openai";
+        for (model, upstream, wire) in [
+            ("glm-5.3", "global.zai.glm-5.3", Wire::OpenaiResponses),
+            (
+                "kimi-k3",
+                "global.moonshotai.kimi-k3",
+                Wire::OpenaiResponses,
+            ),
+            ("grok-4.7", "global.xai.grok-4.7", Wire::OpenaiResponses),
+            (
+                "minimax-m2.5",
+                "minimax.minimax-m2.5",
+                Wire::OpenaiChatCompletions,
+            ),
+        ] {
+            let resolved = r
+                .resolve(&format!("bedrock/{model}"), Wire::AnthropicMessages)
+                .unwrap();
+            assert_eq!(resolved.base_url, runtime, "{model}");
+            assert_eq!(resolved.upstream_model, upstream, "{model}");
+            assert_eq!(resolved.wire, wire, "{model}");
+            let (list, key) = resolved.price_key();
+            assert!(
+                crate::pricing::price_for(list, key).is_some(),
+                "{model}: {list}/{key}"
+            );
+        }
+    }
+
+    /// Only a type reached at the customer's own resource takes an address,
+    /// and only a type whose models the customer names takes a name for one.
+    #[test]
+    fn an_endpoint_and_an_upstream_id_belong_to_the_types_that_take_them() {
+        let error = refused(
+            "providers:\n  - type: anthropic-platform\n    endpoint: https://x.services.ai.azure.com\n",
+        );
+        assert!(
+            matches!(error, CompileError::EndpointNotApplicable { .. }),
+            "{error}"
+        );
+        let error = refused(
+            "providers:\n  - type: anthropic-platform\n    models: [{id: claude-opus-5, upstream_id: mine}]\n",
+        );
+        assert!(
+            matches!(error, CompileError::UpstreamIdNotApplicable { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_is_an_origin_on_an_allowed_host() {
+        let spec = EndpointSpec {
+            hosts: vec![".services.ai.azure.com".to_string()],
+            example: "https://NAME.services.ai.azure.com".to_string(),
+        };
+        assert_eq!(
+            check_endpoint("https://Relvy.services.ai.azure.com/", &spec).unwrap(),
+            "https://relvy.services.ai.azure.com"
+        );
+        for bad in [
+            "http://relvy.services.ai.azure.com",
+            "https://relvy.services.ai.azure.com/openai/v1/chat/completions",
+            "https://evil.example.com",
+            "https://services.ai.azure.com",
+            "https://a.b.services.ai.azure.com",
+            "https://relvy.services.ai.azure.com.evil.com",
+            "https://user@relvy.services.ai.azure.com",
+        ] {
+            assert!(check_endpoint(bad, &spec).is_err(), "{bad} was accepted");
+        }
+    }
+
     #[test]
     fn a_fallback_policy_is_one_of_three_and_needs_typed_providers() {
         assert!(matches!(
@@ -1037,8 +1409,15 @@ mod tests {
                 } else {
                     KEY
                 };
+                let endpoint = match &ty.spec().endpoint {
+                    Some(endpoint) => format!(
+                        "\n    endpoint: {}",
+                        endpoint.example.replace("NAME", "test")
+                    ),
+                    None => String::new(),
+                };
                 format!(
-                    "  - type: {ty}{region}\n    credential: {credential}\n    models: [{}]",
+                    "  - type: {ty}{region}{endpoint}\n    credential: {credential}\n    models: [{}]",
                     ty.spec().model_ids().collect::<Vec<_>>().join(", ")
                 )
             })

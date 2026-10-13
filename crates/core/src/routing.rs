@@ -529,17 +529,11 @@ pub enum RouteReason {
     RuleMatched,
     /// Classified — or named by the harness — and no rule matched.
     ///
-    /// **This holds the lineage where it is**, and takes the default tier only
-    /// where there is nothing to hold. The other way round was a live bug: the
-    /// no-match fallback is `default_tier`, which sits at the *top* of the
-    /// ladder, so an unmatched label read as an escalation and pulled a cheap
-    /// conversation up to the dearest tier. A turn we cannot place is the last
-    /// one that should move anything.
-    ///
-    /// `other` is the label this matters most for, and it is why the shipped
-    /// config no longer names it: the classifier answers `other` when there is
-    /// not enough in the turn to tell, which is a statement about our
-    /// confidence rather than about the work.
+    /// **Its target is the default tier**, arbitrated like a matched rule's:
+    /// escalate to it always, downgrade to it only where the EV says so. An
+    /// organization that writes rules for a few labels means "everything else"
+    /// by its default tier. On a ladder whose default is its top tier an
+    /// `other` turn escalates; name `other` in a rule to keep it cheap.
     ///
     /// Held back through R3 and R4 on purpose (see [`RouteReason::DefaultTier`])
     /// and spent here. `harness_thread` is the kind §7 deliberately leaves
@@ -587,7 +581,9 @@ pub enum RouteReason {
     /// beside it and not lossy.
     ClassifierTimeout,
     /// No rule reads an `llm` signal, so the blocking classifier call was not
-    /// made, and no rule matched on what the request did carry.
+    /// made, and the request carried no header label either: nothing to
+    /// match on, so it holds. A header label that no rule names is
+    /// [`RouteReason::NoRule`], as it is with no classifier at all.
     ///
     /// signals.md §8. A header signal is known before the classifier would be
     /// asked, so an organization whose rules read only headers never waits for
@@ -595,8 +591,9 @@ pub enum RouteReason {
     /// afterwards, because a skipped turn leaves `classifier_status` null. A
     /// reason of its own because §8's whole argument is that a fall-through
     /// without one makes a working router and a broken one look identical:
-    /// this is neither `default_tier` (there may well be labels) nor
-    /// `classifier_timeout` (nothing was waited for).
+    /// this is neither `default_tier` (a classifier exists, and the turn will
+    /// be labelled afterwards) nor `classifier_timeout` (nothing was waited
+    /// for).
     ClassifierSkipped,
     /// The same fall-through, because the classifier answered with something
     /// unusable rather than late: an upstream error, a response with no tool
@@ -826,7 +823,8 @@ pub enum Classification {
     NotAttempted,
     /// A classifier is configured and was not asked, because no rule reads an
     /// `llm` signal (signals.md §8). The rules still run on the header signals
-    /// in [`Basis::Decides::headers`]; where none matches, the reason is
+    /// in [`Basis::Decides::headers`], exactly as under
+    /// [`Classification::NotAttempted`]; only a turn with none at all is
     /// [`RouteReason::ClassifierSkipped`].
     Skipped,
     /// It ran and did not answer in time. Hold.
@@ -1497,20 +1495,21 @@ impl Routing {
         };
 
         let (target, matched) = self.by_rules(labels.as_ref(), None, models, demands);
-        if !matched {
-            // **Nothing chose a tier, so nothing is asking us to move.** This
-            // is §8's rule everywhere else in this function -- unknown defaults
-            // to hold -- arriving at the one branch that used to ignore it, and
-            // ignoring it was a live bug rather than a preference: the
-            // no-match fallback is `default_tier`, which is the *top* of the
-            // ladder, so a label with no rule read as an escalation and pulled
-            // a cheap lineage up to Opus. A turn we cannot place is the last
-            // one that should move a conversation.
+        if !matched && labels.is_none() {
+            // **Nothing was labelled, so nothing is asking us to move** -- §8's
+            // rule that unknown defaults to hold. A labelled turn that no rule
+            // names is different, and goes on below: its target is the default
+            // tier, arbitrated like any other, so it escalates to it and
+            // downgrades to it only where the arithmetic says so. That holds
+            // for a header label on a turn whose classifier was skipped, too:
+            // the skip means no rule asked the classifier anything, not that
+            // the label the turn did carry is unknown.
             //
-            // `other` is the case this matters most for, and it is why the
-            // shipped config no longer names it: the classifier says `other`
-            // when there is not enough in the turn to tell, which is a
-            // statement about our confidence and not about the work.
+            // An unmatched label is one the organization wrote no rule for --
+            // `coding:implement` under rules naming only explore, email and
+            // plan -- and the default tier is what an operator means by
+            // "everything else". On a ladder whose default is its top tier an
+            // `other` turn escalates, so name `other` in a rule to keep it cheap.
             let reason = if skipped {
                 RouteReason::ClassifierSkipped
             } else {
@@ -3552,28 +3551,52 @@ rules:
         }
     }
 
-    /// Skipped and matched nothing: its own reason, distinct from
-    /// `default_tier` and `classifier_timeout`, and it holds like any other
-    /// turn that found no rule.
+    /// A header label that no rule names takes the default tier like any
+    /// other label, whether the classifier was skipped or there is none: what
+    /// was skipped is a question no rule asked, and the label the turn did
+    /// carry is the one the organization wrote no rule for. Both are recorded
+    /// as `no_rule`, and both escalate here, from t1 to the default t3.
     #[test]
-    fn a_skipped_turn_matching_no_rule_says_so_and_holds() {
+    fn a_header_label_no_rule_names_takes_the_default_tier_whether_or_not_the_classifier_was_skipped(
+    ) {
         let routing = by_repo();
-        let route = routing.resolve(
+        for classification in [Classification::Skipped, Classification::NotAttempted] {
+            let route = routing.resolve(
+                Basis::Decides {
+                    classification: classification.clone(),
+                    headers: sent_repo("acme/api"),
+                    incumbent: warm("bedrock-claude-haiku-4-5", 100_000),
+                },
+                &priced,
+                &nothing(),
+            );
+            assert_eq!(route.tier, "t3", "{classification:?}");
+            assert_eq!(route.reason, RouteReason::NoRule, "{classification:?}");
+        }
+    }
+
+    /// Skipped with nothing at all to match on: its own reason, distinct from
+    /// `default_tier` and `classifier_timeout`, and it holds like any other
+    /// turn that carried no label.
+    #[test]
+    fn a_skipped_turn_with_no_label_says_so_and_holds() {
+        let routing = by_repo();
+        let held = routing.resolve(
             Basis::Decides {
                 classification: Classification::Skipped,
-                headers: sent_repo("acme/api"),
+                headers: Labels::new(),
                 incumbent: warm("bedrock-claude-haiku-4-5", 100_000),
             },
             &priced,
             &nothing(),
         );
-        assert_eq!(route.reason, RouteReason::ClassifierSkipped);
+        assert_eq!(held.reason, RouteReason::ClassifierSkipped);
         assert_eq!(
-            route.model, "bedrock-claude-haiku-4-5",
+            held.model, "bedrock-claude-haiku-4-5",
             "held, not escalated"
         );
 
-        let unheadered = routing.resolve(
+        let fresh = routing.resolve(
             Basis::Decides {
                 classification: Classification::Skipped,
                 headers: Labels::new(),
@@ -3582,8 +3605,8 @@ rules:
             &priced,
             &nothing(),
         );
-        assert_eq!(unheadered.reason, RouteReason::ClassifierSkipped);
-        assert_eq!(unheadered.tier, "t3");
+        assert_eq!(fresh.reason, RouteReason::ClassifierSkipped);
+        assert_eq!(fresh.tier, "t3");
     }
 
     /// Headers and the classifier's answer are one set of labels to the rules.
@@ -3775,38 +3798,25 @@ tiers:
         );
     }
 
-    /// **A label with no rule must not move a conversation**, and before this
-    /// was fixed it moved every one of them the same way: the no-match fallback
-    /// is `default_tier`, which sits at the *top* of the ladder, so an
-    /// unmatched label read as an escalation and pulled a cheap lineage up to
-    /// Opus. §8's rule everywhere else is that unknown defaults to hold, and
-    /// this is that branch obeying it.
+    /// **A label with no rule goes to the default tier**, as an escalation
+    /// like any other: an organization that wrote rules for explore, email
+    /// and plan means "everything else" by its default tier.
     #[test]
-    fn a_label_with_no_rule_holds_the_lineage_where_it_is() {
+    fn a_label_with_no_rule_takes_the_default_tier() {
         let routing = routing(TIERS);
         // `coding:debug` is in no rule in TIERS, and the lineage is on t1 --
-        // two rungs below the default tier, so a router that applied the
-        // fallback would visibly escalate.
+        // two rungs below the default tier, so this is an escalation.
         let route = routing.resolve(
             asked("coding:debug", warm("bedrock-claude-haiku-4-5", 100_000)),
             &priced,
             &nothing(),
         );
-        assert_eq!(
-            route.model, "bedrock-claude-haiku-4-5",
-            "an unmatched label escalated the lineage to the default tier"
-        );
-        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "bedrock-claude-opus-5");
         assert_eq!(route.reason, RouteReason::NoRule);
-        assert_eq!(
-            route.predicted.as_deref(),
-            Some("bedrock-claude-opus-5"),
-            "the counterfactual still says where the rules came out"
-        );
 
-        // The same holds with no label at all -- a gateway with no classifier
-        // should not drag a running conversation to the top of the ladder
-        // either.
+        // With no label at all it still holds -- unknown defaults to hold, so
+        // a gateway with no classifier does not drag a running conversation
+        // to the default tier.
         let unlabelled = routing.resolve(
             decides(
                 Classification::NotAttempted,
@@ -3819,10 +3829,40 @@ tiers:
         assert_eq!(unlabelled.reason, RouteReason::DefaultTier);
     }
 
+    /// The other half: on a ladder whose default is not its top tier, a label
+    /// with no rule is a **downgrade** for a lineage above the default, and it
+    /// takes one only where the arithmetic does. Same pair of models, same
+    /// prefix, and only the horizon changes, as for a matched rule.
+    #[test]
+    fn a_label_with_no_rule_downgrades_to_the_default_tier_only_where_the_ev_says_so() {
+        let middle = TIERS.replace("default_tier: t3", "default_tier: t2");
+        // `coding:debug` is in no rule, and the lineage is on t3, a rung above
+        // the default tier.
+        let on_opus = || asked("coding:debug", warm("bedrock-claude-opus-5", 100_000));
+
+        let short = routing(&format!("{middle}\nhorizon_calls: 1"));
+        let held = short.resolve(on_opus(), &priced, &nothing());
+        assert_eq!(
+            held.model, "bedrock-claude-opus-5",
+            "one call does not pay back a 100k rebuild"
+        );
+        assert_eq!(held.reason, RouteReason::Inherited);
+        assert_eq!(
+            held.predicted.as_deref(),
+            Some("bedrock-claude-sonnet-5"),
+            "the counterfactual still says where the rules came out"
+        );
+
+        let long = routing(&format!("{middle}\nhorizon_calls: 20"));
+        let moved = long.resolve(on_opus(), &priced, &nothing());
+        assert_eq!(moved.model, "bedrock-claude-sonnet-5", "twenty calls do");
+        assert_eq!(moved.reason, RouteReason::NoRule);
+    }
+
     /// `writing:*` is every writing label there is and every one there will be.
     /// The alternative is a list that has to be edited whenever the
     /// classifier's enum grows, where the failure of not editing it is silent:
-    /// an unlisted label matches no rule and, from now on, holds.
+    /// an unlisted label matches no rule and lands on the default tier.
     #[test]
     fn a_glob_covers_a_whole_family_of_labels() {
         let routing = routing(

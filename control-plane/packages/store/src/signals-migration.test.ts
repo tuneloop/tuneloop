@@ -108,7 +108,8 @@ describe('migration 008', () => {
     }
 
     const applied = await migrate(db)
-    expect(applied.applied).toEqual(['008_signals.sql'])
+    // 008 first; whatever later migrations exist follow it.
+    expect(applied.applied[0]).toEqual('008_signals.sql')
   }, 60_000)
 
   afterAll(async () => {

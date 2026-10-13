@@ -110,7 +110,6 @@ pub fn router(state: AppState) -> Router {
         // Codex speaks this one. Its `base_url` already ends in `/v1`, so it
         // arrives here exactly as written.
         .route("/v1/responses", post(responses))
-        .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         .route("/v1/route", get(route))
         // The control plane's calls. Not part of the data plane: they
@@ -752,6 +751,7 @@ async fn bedrock_count_tokens(
         resolved.wire,
         &resolved.capabilities,
     );
+    drop_refused_betas(&mut headers, &resolved);
     if let Some(response) = sign_bedrock(&mut headers, &resolved, &uri, &path, &body) {
         return response;
     }
@@ -958,26 +958,6 @@ async fn responses(
     .await
 }
 
-async fn chat_completions(
-    State(state): State<AppState>,
-    key: ApiKey,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    proxy(
-        state,
-        key,
-        Method::POST,
-        &uri,
-        headers,
-        body,
-        Wire::OpenaiChatCompletions,
-        Timings::start(),
-    )
-    .await
-}
-
 /// Anything we did not name explicitly.
 ///
 /// Refused, and recorded. Forwarding used to be the answer -- a gateway that
@@ -1027,10 +1007,6 @@ async fn proxy(
     // makes it cost more.
     timings: Timings,
 ) -> Response {
-    let protocol = match wire {
-        Wire::AnthropicMessages => Wire::AnthropicMessages,
-        Wire::OpenaiResponses | Wire::OpenaiChatCompletions => Wire::OpenaiResponses,
-    };
     let mut in_flight = InFlight::begin(
         &key.org_id,
         &key.prefix,
@@ -1097,7 +1073,6 @@ async fn proxy(
                 &mut in_flight,
                 &mut timings,
                 wire,
-                protocol,
                 &headers,
                 &body,
             )
@@ -1124,7 +1099,7 @@ async fn proxy(
         let models = RegistryModels::new(
             &key.org.registry,
             &key.org_id,
-            protocol,
+            wire,
             state.health.as_ref(),
             caller,
         );
@@ -1135,7 +1110,7 @@ async fn proxy(
         (None, Some(pick)) => pick.as_str(),
         (None, None) => model.as_str(),
     };
-    let mut resolution = key.org.registry.resolve(serving, protocol);
+    let mut resolution = key.org.registry.resolve(serving, wire);
 
     // A **tier** model that does not resolve is impossible: `check_models`
     // proves every one of them against this registry before the process
@@ -1162,7 +1137,7 @@ async fn proxy(
                 let models = RegistryModels::new(
                     &key.org.registry,
                     &key.org_id,
-                    protocol,
+                    wire,
                     state.health.as_ref(),
                     caller,
                 );
@@ -1178,7 +1153,7 @@ async fn proxy(
                         &Demands::default(),
                     )
                 };
-                resolution = key.org.registry.resolve(&held.model, protocol);
+                resolution = key.org.registry.resolve(&held.model, wire);
             }
         }
     }
@@ -1231,7 +1206,7 @@ async fn proxy(
             &state,
             &key,
             caller,
-            protocol,
+            wire,
             &method,
             uri,
             &headers,
@@ -1301,7 +1276,7 @@ async fn proxy(
     let models = RegistryModels::new(
         &key.org.registry,
         &key.org_id,
-        protocol,
+        wire,
         state.health.as_ref(),
         caller,
     );
@@ -1313,7 +1288,7 @@ async fn proxy(
         return refused_upstream(state.capture.as_ref(), refused);
     }
 
-    let resolved = match key.org.registry.resolve(&next.model, protocol) {
+    let resolved = match key.org.registry.resolve(&next.model, wire) {
         Ok(resolved) => resolved,
         Err(error) => {
             // `check_models` proves every tier option against this registry
@@ -1553,7 +1528,6 @@ async fn route_auto(
     in_flight: &mut InFlight,
     timings: &mut Timings,
     wire: Wire,
-    protocol: Wire,
     headers: &HeaderMap,
     body: &Bytes,
 ) -> (Route, Demands) {
@@ -1605,7 +1579,7 @@ async fn route_auto(
 
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
-    let models = RegistryModels::new(&org.registry, tenant, protocol, health, caller);
+    let models = RegistryModels::new(&org.registry, tenant, wire, health, caller);
 
     if turn.inherits() {
         let (pin, sized) = read_pin(pins, in_flight).await;
@@ -1655,11 +1629,10 @@ async fn route_auto(
             prefixes,
             &org.registry,
             tenant,
-            protocol,
+            wire,
             &lineage,
             now_ms,
             parsed.as_ref(),
-            wire,
             routing.candidates(),
         ),
     );
@@ -2029,11 +2002,10 @@ async fn incumbent_of<'a>(
     // partitioned by it -- see `CacheScope`, which is explicit that a shared
     // scope would make one tenant's warmth an oracle for another's traffic.
     tenant: &str,
-    protocol: Wire,
+    wire: Wire,
     lineage: &tuneloop_core::lineage::Lineage,
     now_ms: u64,
     parsed: Option<&serde_json::Value>,
-    wire: Wire,
     candidates: impl Iterator<Item = &'a str>,
 ) -> Incumbency {
     let key = PinKey::new(tenant, lineage);
@@ -2063,7 +2035,7 @@ async fn incumbent_of<'a>(
     // is the provider's own identity for it. A pinned model the registry no
     // longer serves has nothing to probe and nothing to hold: `arbitrate`
     // reaches the same place through §3's orphan rule.
-    let Ok(resolved) = registry.resolve(model, protocol) else {
+    let Ok(resolved) = registry.resolve(model, wire) else {
         return Incumbency::inherited(pin.clone(), sized);
     };
     let scope = CacheScope::new(tenant, &resolved.provider_id, &resolved.upstream_model);
@@ -2089,7 +2061,7 @@ async fn incumbent_of<'a>(
         }
         // A candidate the registry does not serve is `target_unresolvable` and
         // never becomes a target. No entry, and `Models::warmth` reads it cold.
-        let Ok(resolved) = registry.resolve(candidate, protocol) else {
+        let Ok(resolved) = registry.resolve(candidate, wire) else {
             continue;
         };
         scopes.insert(
@@ -2345,11 +2317,10 @@ impl Refusal {
 /// The client's inbound path, with the provider's configured prefix removed
 /// if it is there.
 ///
-/// Only the same-wire relay branch of `outbound_for` calls this: translation
-/// and Bedrock already build their own upstream path from the model rather
-/// than reusing the client's, so they have no `/v1` to strip in the first
-/// place. See `Provider::strip_path_prefix` for why a plain relay can need
-/// this at all.
+/// Applied to the client's path on a same-wire relay and to the path
+/// translation builds, both of which are `/v1/...`. Not to InvokeModel, whose
+/// path is Bedrock's own. See `Provider::strip_path_prefix` for why a provider
+/// can need this at all.
 fn strip_configured_prefix(resolved: &Resolved, path_and_query: &str) -> String {
     match &resolved.strip_path_prefix {
         Some(prefix) if path_and_query.starts_with(prefix.as_str()) => {
@@ -2438,6 +2409,27 @@ fn outbound_for(
     // and carries it in the URL, and a same-wire relay forwards the client's
     // bytes and so has to rewrite the one field. Missing it in the third is why
     // a renamed model reached the provider under the gateway's own id.
+    // A conversation that passed through a non-Anthropic model carries thinking
+    // blocks Anthropic never signed, and an Anthropic-format upstream verifies
+    // every signature it is sent. Removed before the body goes anywhere that
+    // checks; the captured request stays the client's own bytes. Not for a host
+    // the catalog says does not check (OpenCode Go), whose models would lose
+    // their own reasoning for nothing.
+    let stripped;
+    let client_body = if resolved.translate.is_none()
+        && resolved.wire == Wire::AnthropicMessages
+        && resolved.capabilities.verifies_thinking_signatures != Some(false)
+    {
+        match peek::strip_unverifiable_thinking(client_body) {
+            Some(rewritten) => {
+                stripped = Bytes::from(rewritten);
+                &stripped
+            }
+            None => client_body,
+        }
+    } else {
+        client_body
+    };
     let (path_and_query, body, wants_stream) = if let Some(conversion) = resolved.translate {
         match translate::request(client_body, conversion, &resolved.upstream_model) {
             Ok(translated) => {
@@ -2514,8 +2506,13 @@ fn outbound_for(
                         }
                     }
                 } else {
+                    // The provider's prefix applies to a path we built as much
+                    // as to one the client sent: Gemini's OpenAI endpoint is
+                    // `/v1beta/openai/chat/completions`, so a Claude Code turn
+                    // translated to `/v1/chat/completions` reaches it only with
+                    // the `/v1` taken off.
                     (
-                        translate::upstream_path(conversion.to).to_string(),
+                        strip_configured_prefix(resolved, translate::upstream_path(conversion.to)),
                         converted,
                         translated.stream,
                     )
@@ -2568,12 +2565,6 @@ fn outbound_for(
             peek::Rewrite::Rewritten(rewritten) => (upstream_path, Bytes::from(rewritten), false),
         }
     };
-    let path_and_query = if bedrock && !invoke {
-        bedrock_req::openai_path(&path_and_query)
-    } else {
-        path_and_query
-    };
-
     let uri = match Outbound::uri_for(&resolved.base_url, &path_and_query) {
         Ok(uri) => uri,
         Err(error) => {
@@ -2602,6 +2593,7 @@ fn outbound_for(
 
     let mut headers =
         upstream_headers(inbound.headers, plan, resolved.wire, &resolved.capabilities);
+    drop_refused_betas(&mut headers, resolved);
     if bedrock {
         if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, uri.path(), &body) {
             return Err(Refusal::new(response, "bedrock_signing"));
@@ -3055,6 +3047,16 @@ fn stored_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, Str
             .iter()
             .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
     )
+}
+
+/// Take the betas this provider refuses whole requests for out of the header.
+/// The record keeps what the client sent; see `upstream_headers`.
+fn drop_refused_betas(headers: &mut HeaderMap, resolved: &Resolved) {
+    if !resolved.refused_betas.is_empty() {
+        crate::headers::drop_betas(headers, |beta| {
+            resolved.refused_betas.iter().any(|refused| refused == beta)
+        });
+    }
 }
 
 /// Attach the SigV4 headers.
@@ -3589,6 +3591,7 @@ mod tests {
             credential_absent: false,
             allow_client_credential,
             strip_path_prefix: None,
+            refused_betas: Vec::new(),
             upstream_model: "claude-opus-5".to_string(),
             translate: None,
         }
@@ -3713,11 +3716,18 @@ mod tests {
         upstream_model: &str,
         translate: Option<translate::Translation>,
     ) -> Resolved {
+        // What the registry hands back: an OpenAI-format model on
+        // `bedrock-runtime` is at `/openai`.
+        let runtime = "https://bedrock-runtime.us-east-1.amazonaws.com";
         Resolved {
             provider_id: "bedrock".to_string(),
             wire,
             transport: Transport::Bedrock,
-            base_url: "https://bedrock-runtime.us-east-1.amazonaws.com".to_string(),
+            base_url: if wire == Wire::AnthropicMessages {
+                runtime.to_string()
+            } else {
+                bedrock_req::openai_base_url(runtime)
+            },
             upstream_model: upstream_model.to_string(),
             translate,
             ..provider(false, Credential::BedrockBearer("br-token".to_string()))
@@ -3835,6 +3845,94 @@ mod tests {
         assert!(body.get("anthropic_version").is_none());
         assert!(!in_flight.event_stream);
         assert_eq!(in_flight.response_wire, Some(Wire::OpenaiResponses));
+    }
+
+    /// A GLM turn left an unsigned thinking block in the history; Claude would
+    /// 400 on it. The upstream gets the history without it, and the capture
+    /// keeps what the client sent.
+    #[test]
+    fn an_unsigned_thinking_block_never_reaches_an_anthropic_upstream() {
+        let resolved = provider(false, Credential::ApiKey("sk".to_string()));
+        let body = r#"{"model":"claude-opus-5","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"glm","signature":""},{"type":"text","text":"hello"}]},{"role":"user","content":"again"}]}"#;
+        let (out, in_flight) = outbound(&resolved, "/v1/messages", body);
+        let sent = json(&out.body);
+        assert_eq!(sent["messages"][1]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(sent["messages"][1]["content"][0]["type"], "text");
+        assert_eq!(in_flight.request_body, Bytes::from(body.to_string()));
+
+        // And through InvokeModel, whose transform runs on the stripped body.
+        let resolved = bedrock(Wire::AnthropicMessages, "us.anthropic.claude-opus-5", None);
+        let (out, _) = outbound(&resolved, "/v1/messages", body);
+        assert!(!String::from_utf8_lossy(&out.body).contains("\"thinking\":\"glm\""));
+    }
+
+    /// A host that does not verify signatures -- OpenCode Go, serving Kimi or
+    /// Qwen over Anthropic's wire -- gets a model's own unsigned reasoning back
+    /// rather than losing it on every turn. The strip is for upstreams that
+    /// would 400 on it, and only those.
+    #[test]
+    fn a_host_that_does_not_verify_signatures_keeps_the_thinking() {
+        let mut resolved = provider(false, Credential::ApiKey("sk".to_string()));
+        resolved.capabilities.verifies_thinking_signatures = Some(false);
+        let body = r#"{"model":"kimi-k3","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"kimi","signature":""},{"type":"text","text":"hello"}]},{"role":"user","content":"again"}]}"#;
+        let (out, _) = outbound(&resolved, "/v1/messages", body);
+        let sent = json(&out.body);
+        assert_eq!(sent["messages"][1]["content"][0]["type"], "thinking");
+        assert_eq!(sent["messages"][1]["content"][0]["thinking"], "kimi");
+    }
+
+    /// Gemini's OpenAI endpoint is `/v1beta/openai/chat/completions`: the
+    /// provider strips `/v1`, and that must hold for the path translation
+    /// builds, not only for one a client sent.
+    #[test]
+    fn a_translated_path_takes_the_providers_prefix_off_too() {
+        let resolved = Resolved {
+            wire: Wire::OpenaiChatCompletions,
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+            strip_path_prefix: Some("/v1".to_string()),
+            refused_betas: Vec::new(),
+            upstream_model: "gemini-3.8-flash".to_string(),
+            translate: Some(translate::Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiChatCompletions,
+            )),
+            ..provider(false, Credential::ApiKey("g".to_string()))
+        };
+        let (out, _) = outbound(
+            &resolved,
+            "/v1/messages",
+            r#"{"model":"gemini","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(out.uri.path(), "/v1beta/openai/chat/completions");
+        assert_eq!(out.headers[http::header::AUTHORIZATION], "Bearer g");
+    }
+
+    /// MiniMax has no Responses on Bedrock, so a Claude Code turn to it is
+    /// translated to chat completions, on the same `bedrock-runtime` host and
+    /// `/openai` segment as GPT.
+    #[test]
+    fn a_chat_model_on_bedrock_is_reached_under_runtimes_openai_path() {
+        let resolved = bedrock(
+            Wire::OpenaiChatCompletions,
+            "minimax.minimax-m2.5",
+            Some(translate::Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiChatCompletions,
+            )),
+        );
+        let (out, in_flight) = outbound(
+            &resolved,
+            "/v1/messages",
+            r#"{"model":"minimax-m2.5","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(
+            out.uri.host(),
+            Some("bedrock-runtime.us-east-1.amazonaws.com")
+        );
+        assert_eq!(out.uri.path(), "/openai/v1/chat/completions");
+        assert_eq!(json(&out.body)["model"], "minimax.minimax-m2.5");
+        assert!(!in_flight.event_stream);
+        assert_eq!(out.headers[http::header::AUTHORIZATION], "Bearer br-token");
     }
 
     #[test]
@@ -4192,7 +4290,6 @@ providers:
             &mut flight,
             &mut timings,
             Wire::AnthropicMessages,
-            Wire::AnthropicMessages,
             headers,
             &Bytes::from(body.to_string()),
         )
@@ -4246,7 +4343,6 @@ providers:
             None,
             &mut flight,
             &mut timings,
-            Wire::AnthropicMessages,
             Wire::AnthropicMessages,
             headers,
             &Bytes::from(body.to_string()),
@@ -4591,6 +4687,57 @@ providers:
             Some("upstream_stream_truncated")
         );
         server.abort();
+    }
+
+    /// Chat completions is an upstream format only. No client this gateway
+    /// onboards sends it, and none could be served beyond a chat-completions
+    /// model, since nothing reads a chat body into another format. So a chat
+    /// client is refused by the catch-all even when the model it names speaks
+    /// chat itself, and the upstream is never asked.
+    #[tokio::test]
+    async fn a_chat_completions_client_is_refused_even_for_a_chat_model() {
+        use tower::ServiceExt;
+
+        // Unroutable on purpose: a request that got this far would come back
+        // as a 502 rather than the refusal.
+        let config = tuneloop_core::config::Config::from_yaml(
+            "providers:\n  - id: together\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:1\n    models: [{id: m, upstream_id: m}]\naliases: []\n",
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"together/m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("`POST /v1/chat/completions` is not a route this gateway serves"),
+            "{body}"
+        );
     }
 
     /// The incident as Fireworks actually sent it, over the Responses wire:
@@ -5386,11 +5533,13 @@ providers:
             credential_absent: false,
             allow_client_credential: false,
             strip_path_prefix: None,
+            refused_betas: Vec::new(),
             upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
             translate: None,
         };
         crate::classifier::Classifier::new(
             crate::client::build(),
+            tuneloop_core::classify::ClassifierKind::Llm,
             "bedrock-claude-haiku-4-5",
             &resolved,
             deadline,
@@ -5816,7 +5965,6 @@ providers:
             &flight.lineage,
             now_ms,
             Some(&value),
-            Wire::AnthropicMessages,
             routing.candidates(),
         )
         .await;

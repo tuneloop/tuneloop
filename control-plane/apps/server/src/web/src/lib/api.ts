@@ -188,8 +188,18 @@ export interface ProviderType {
   billing: string
   /** Forwards the caller's own credential, so one of its own is optional. */
   allow_client_credential: boolean
+  /** Set on a type reached at the customer's own resource (Azure AI Foundry):
+   * the form asks for its address, and this is what one looks like. */
+  endpoint_example: string | null
+  /** Each enabled model may carry this account's own name for it -- an Azure
+   * deployment name. */
+  custom_upstream_ids: boolean
   /** Catalog model ids, in catalog order: the form's checkboxes. */
   models: string[]
+  /** The ones a `decision` classifier can name: they have a decision API. */
+  decision_models: string[]
+  /** The ones that serve no traffic: offered only as a decision classifier. */
+  decision_only_models: string[]
 }
 
 export type BareAliasFallback = 'none' | 'same_billing' | 'any'
@@ -211,6 +221,8 @@ export type CredentialBody =
 export interface ModelRow {
   id: string
   modelId: string
+  /** This account's name for the model, where the type lets it name one. */
+  upstreamId: string | null
   position: number
 }
 
@@ -219,6 +231,7 @@ export interface ProviderRow {
   providerKey: string
   providerType: string
   region: string | null
+  endpoint: string | null
   /**
    * **There is no `credential` field, and that is the contract.** No API path
    * returns one -- not the plaintext, not the ciphertext. What the surface can
@@ -290,6 +303,9 @@ export interface RoutingRow {
   outputTokensPerCall: number
   switchThresholdUsd: number
   healthCooldownMs: number
+  /** `llm`: any model, asked for a structured answer. `decision`: a model
+   * with a decision API (OpenAI's gpt-6-luna, TypeSafe's Jev). */
+  classifierKind: 'llm' | 'decision'
   classifierModel: string | null
   classifierTimeoutMs: number
   /** Null is the gateway's default template. */

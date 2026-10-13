@@ -33,6 +33,9 @@ export type { SealedCredential }
 export interface ModelRow {
   id: string
   modelId: string
+  /** What this account calls the model, on a type whose catalog lets the
+   * customer name it (an Azure deployment). Null is the catalog's own id. */
+  upstreamId: string | null
   position: number
 }
 
@@ -44,6 +47,9 @@ export interface ProviderRow {
   providerType: string
   /** Bedrock only, where it is required. */
   region: string | null
+  /** The customer's own resource, on a type reached at one (Azure AI
+   * Foundry), where it is required. */
+  endpoint: string | null
   /**
    * The sealed material, as the compiled document carries it.
    *
@@ -84,6 +90,9 @@ export interface TierRow {
   position: number
   options: TierOptionRow[]
 }
+
+/** Whether the classifier is asked as an LLM or as a decision model. */
+export type ClassifierKind = 'llm' | 'decision'
 
 /** `llm`: one field of the classifier's tool call. `header`: read from
  * `x-tuneloop-<name>` on the request. `docs/signals.md` §2. */
@@ -135,6 +144,8 @@ export interface RoutingRow {
   outputTokensPerCall: number
   switchThresholdUsd: number
   healthCooldownMs: number
+  /** `llm` or `decision`. See migration 010. */
+  classifierKind: ClassifierKind
   classifierModel: string | null
   classifierTimeoutMs: number
   /** Null is the gateway's default template. See migration 008. */

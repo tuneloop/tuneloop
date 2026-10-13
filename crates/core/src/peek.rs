@@ -189,6 +189,89 @@ pub fn rewrite_model(body: &[u8], upstream_model: &str, limit: usize) -> Rewrite
     }
 }
 
+/// The prefix on a `thinking` block's `signature` that this gateway wrote
+/// rather than Anthropic: a non-Anthropic model's reasoning carried through an
+/// Anthropic-shaped conversation so it can be handed back to that model.
+pub const GATEWAY_SIGNATURE_PREFIX: &str = "tuneloop:";
+
+/// Remove the `thinking` blocks an Anthropic upstream would refuse to verify.
+///
+/// A turn served by a non-Anthropic model reaches an Anthropic client as
+/// thinking blocks whose signature is empty, or carries
+/// [`GATEWAY_SIGNATURE_PREFIX`]: Anthropic never issued it. That is harmless
+/// while the conversation stays on that model, and a 400 the moment routing,
+/// a fallback or the person moves it to Claude, because Anthropic verifies
+/// every signature it is sent. Dropping them loses only reasoning Claude could
+/// never have read.
+///
+/// The hot path stays a byte relay: the body is parsed only when a scan finds a
+/// `"signature"` whose value is empty or ours, which an ordinary Claude
+/// conversation never contains. `None` means send the original bytes.
+pub fn strip_unverifiable_thinking(body: &[u8]) -> Option<Vec<u8>> {
+    if !has_unverifiable_signature(body) {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let messages = value.get_mut("messages")?.as_array_mut()?;
+    let mut removed = false;
+    for message in messages.iter_mut() {
+        let Some(blocks) = message.get_mut("content").and_then(|c| c.as_array_mut()) else {
+            continue;
+        };
+        let before = blocks.len();
+        blocks.retain(|block| !is_unverifiable_thinking(block));
+        removed |= blocks.len() != before;
+        // An assistant turn that was nothing but reasoning would otherwise be
+        // an empty content array, which Anthropic refuses as well.
+        if blocks.is_empty() && before > 0 {
+            blocks.push(serde_json::json!({"type": "text", "text": "(no content)"}));
+        }
+    }
+    if !removed {
+        return None;
+    }
+    serde_json::to_vec(&value).ok()
+}
+
+fn is_unverifiable_thinking(block: &serde_json::Value) -> bool {
+    block.get("type").and_then(|t| t.as_str()) == Some("thinking")
+        && block
+            .get("signature")
+            .and_then(|s| s.as_str())
+            .is_none_or(|s| s.is_empty() || s.starts_with(GATEWAY_SIGNATURE_PREFIX))
+}
+
+/// Whether any `"signature"` key holds `""` or a gateway-written value. Only
+/// the bytes after each key are examined, so this is a scan, not a parse.
+fn has_unverifiable_signature(body: &[u8]) -> bool {
+    const KEY: &[u8] = b"\"signature\"";
+    let mut from = 0;
+    while let Some(at) = find(&body[from..], KEY) {
+        let mut i = from + at + KEY.len();
+        while body.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if body.get(i) == Some(&b':') {
+            i += 1;
+            while body.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            let rest = &body[i.min(body.len())..];
+            if rest.starts_with(b"\"\"")
+                || rest[1.min(rest.len())..].starts_with(GATEWAY_SIGNATURE_PREFIX.as_bytes())
+            {
+                return true;
+            }
+        }
+        from = i.min(body.len());
+    }
+    false
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 struct Scanner<'a> {
     b: &'a [u8],
     i: usize,
@@ -525,5 +608,50 @@ mod rename_tests {
         };
         let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(parsed["model"], "new");
+    }
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use super::*;
+
+    /// What Claude Code sends back after a GLM turn: the chat-completions
+    /// adapter emitted reasoning as a thinking block with no signature.
+    #[test]
+    fn an_unsigned_thinking_block_is_removed_and_the_rest_kept() {
+        let body = br#"{"model":"claude-opus-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"from glm","signature":""},{"type":"tool_use","id":"t1","name":"ls","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
+        let out = strip_unverifiable_thinking(body).expect("rewritten");
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let blocks = value["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "tool_use");
+        assert_eq!(value["messages"][2]["content"][0]["tool_use_id"], "t1");
+    }
+
+    #[test]
+    fn a_gateway_signature_is_removed_and_an_anthropic_one_kept() {
+        let body = br#"{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"a","signature": "tuneloop:gemini:abc"},{"type":"thinking","thinking":"b","signature":"EqQBCgIYAhIM"},{"type":"text","text":"done"}]}]}"#;
+        let out = strip_unverifiable_thinking(body).expect("rewritten");
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let blocks = value["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["signature"], "EqQBCgIYAhIM");
+    }
+
+    /// The hot path: a conversation Claude produced is never parsed.
+    #[test]
+    fn a_body_with_only_anthropic_signatures_is_left_as_bytes() {
+        let body = br#"{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"a","signature":"EqQBCgIYAhIM"}]}],"system":"say \"signature\": things"}"#;
+        assert!(!has_unverifiable_signature(body));
+        assert_eq!(strip_unverifiable_thinking(body), None);
+        assert_eq!(strip_unverifiable_thinking(br#"{"model":"m"}"#), None);
+    }
+
+    #[test]
+    fn a_turn_that_was_only_reasoning_keeps_a_placeholder() {
+        let body = br#"{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"a","signature":""}]}]}"#;
+        let out = strip_unverifiable_thinking(body).expect("rewritten");
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["messages"][0]["content"][0]["type"], "text");
     }
 }

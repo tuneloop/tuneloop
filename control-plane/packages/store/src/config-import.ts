@@ -43,8 +43,11 @@ export interface ImportedProviderRow {
   /** The type forwards the caller's credential, so holding none is ordinary. */
   forwardsClientCredential: boolean
   region: string | null
+  endpoint: string | null
   /** Catalog ids, in the order enabled. */
   models: string[]
+  /** Catalog id -> this account's name for it, where the document gave one. */
+  upstreamIds: Record<string, string>
 }
 
 export interface ImportedAliasRows {
@@ -60,6 +63,7 @@ export interface ImportedRoutingRows {
   outputTokensPerCall: number
   switchThresholdUsd: number
   healthCooldownMs: number
+  classifierKind: 'llm' | 'decision'
   classifierModel: string | null
   classifierTimeoutMs: number
   classifierSystemPrompt: string | null
@@ -131,11 +135,17 @@ function kindFits(kind: string, transport: string): boolean {
     : kind === 'api_key'
 }
 
-async function insertModels(db: DB, providerId: string, models: string[]): Promise<void> {
+async function insertModels(
+  db: DB,
+  providerId: string,
+  models: string[],
+  upstreamIds: Record<string, string>,
+): Promise<void> {
   for (const [position, modelId] of models.entries()) {
     await db.run(
-      `INSERT INTO org_provider_models (id, provider_id, model_id, position) VALUES ($1,$2,$3,$4)`,
-      [newConfigId('mdl'), providerId, modelId, position],
+      `INSERT INTO org_provider_models (id, provider_id, model_id, upstream_id, position)
+       VALUES ($1,$2,$3,$4,$5)`,
+      [newConfigId('mdl'), providerId, modelId, upstreamIds[modelId] ?? null, position],
     )
   }
 }
@@ -186,7 +196,7 @@ export async function replaceProviders(
 
   for (const [position, provider] of providers.entries()) {
     const held = byKey.get(provider.providerKey)
-    const columns = [provider.providerType, provider.region, position]
+    const columns = [provider.providerType, provider.region, provider.endpoint, position]
 
     let providerId: string
     if (held) {
@@ -195,7 +205,7 @@ export async function replaceProviders(
       // whole of "a re-import keeps your credentials".
       await db.run(
         `UPDATE org_providers
-            SET provider_type = $3, region = $4, position = $5
+            SET provider_type = $3, region = $4, endpoint = $5, position = $6
           WHERE org_id = $1 AND id = $2`,
         [orgId, providerId, ...columns],
       )
@@ -205,8 +215,8 @@ export async function replaceProviders(
     } else {
       providerId = newConfigId('prv')
       await db.run(
-        `INSERT INTO org_providers (id, org_id, provider_key, provider_type, region, position)
-         VALUES ($1,$2,$3,$4,$5,$6)`,
+        `INSERT INTO org_providers (id, org_id, provider_key, provider_type, region, endpoint, position)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
         [providerId, orgId, provider.providerKey, ...columns],
       )
       outcome.created.push(provider.providerKey)
@@ -215,7 +225,7 @@ export async function replaceProviders(
     if (!held?.credentialSet && !provider.forwardsClientCredential) {
       outcome.credentialsMissing.push(provider.providerKey)
     }
-    await insertModels(db, providerId, provider.models)
+    await insertModels(db, providerId, provider.models, provider.upstreamIds)
   }
 
   return outcome
@@ -270,8 +280,8 @@ export async function replaceRouting(
     `INSERT INTO org_routing
        (org_id, model_id, default_tier, horizon_calls, output_tokens_per_call,
         switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms,
-        classifier_system_prompt, classifier_user_template)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        classifier_system_prompt, classifier_user_template, classifier_kind)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
      ON CONFLICT (org_id) DO UPDATE SET
        model_id = EXCLUDED.model_id,
        default_tier = EXCLUDED.default_tier,
@@ -282,7 +292,8 @@ export async function replaceRouting(
        classifier_model = EXCLUDED.classifier_model,
        classifier_timeout_ms = EXCLUDED.classifier_timeout_ms,
        classifier_system_prompt = EXCLUDED.classifier_system_prompt,
-       classifier_user_template = EXCLUDED.classifier_user_template`,
+       classifier_user_template = EXCLUDED.classifier_user_template,
+       classifier_kind = EXCLUDED.classifier_kind`,
     [
       orgId,
       routing.modelId,
@@ -295,6 +306,7 @@ export async function replaceRouting(
       routing.classifierTimeoutMs,
       routing.classifierSystemPrompt,
       routing.classifierUserTemplate,
+      routing.classifierKind,
     ],
   )
 
