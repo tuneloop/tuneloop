@@ -46,6 +46,28 @@ impl Translation {
     }
 }
 
+/// Who a translated request goes to: the configured provider and the model
+/// name it is sent as.
+///
+/// Also who may be shown a reasoning item again. A Responses upstream's
+/// reasoning is ciphertext bound to the credential that produced it, and
+/// nothing says another model of the same host reads it, so it goes back to
+/// this exact pair or not at all. See [`AnthropicEncoder`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstream {
+    pub provider: String,
+    pub model: String,
+}
+
+impl Upstream {
+    pub fn new(provider: &str, model: &str) -> Self {
+        Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+        }
+    }
+}
+
 /// Whether this build can convert `from` into `to`.
 ///
 /// Deliberately a function rather than configuration. A provider should not
@@ -71,20 +93,18 @@ pub fn adapter_exists(from: Wire, to: Wire) -> bool {
 pub fn request(
     body: &[u8],
     conversion: Translation,
-    upstream_model: &str,
+    upstream: &Upstream,
 ) -> Result<Translated, TranslateError> {
     match (conversion.from, conversion.to) {
         (Wire::OpenaiResponses, Wire::AnthropicMessages) => {
-            responses_to_anthropic(body, upstream_model)
+            responses_to_anthropic(body, &upstream.model)
         }
-        (Wire::AnthropicMessages, Wire::OpenaiResponses) => {
-            anthropic_to_responses(body, upstream_model)
-        }
+        (Wire::AnthropicMessages, Wire::OpenaiResponses) => anthropic_to_responses(body, upstream),
         (Wire::AnthropicMessages, Wire::OpenaiChatCompletions) => {
-            anthropic_to_chat_completions(body, upstream_model)
+            anthropic_to_chat_completions(body, &upstream.model)
         }
         (Wire::OpenaiResponses, Wire::OpenaiChatCompletions) => {
-            responses_to_chat_completions(body, upstream_model)
+            responses_to_chat_completions(body, &upstream.model)
         }
         (from, to) => Err(TranslateError::Unsupported { from, to }),
     }
@@ -1083,12 +1103,16 @@ impl Encoder {
     /// to read, so neither alone is enough once a third wire exists. `None`
     /// means no adapter covers this pair, which is a routing question rather
     /// than a failure to encode.
+    ///
+    /// `model` is the name the client is told answered; `upstream` is who
+    /// actually did, which is what a carried reasoning item is tagged with.
     pub fn for_conversion(
         conversion: Translation,
         model: &str,
         id: String,
         created_at: u64,
         custom_tools: &[String],
+        upstream: &Upstream,
     ) -> Option<Self> {
         match (conversion.from, conversion.to) {
             // A Responses client reading an Anthropic upstream.
@@ -1101,9 +1125,13 @@ impl Encoder {
                 ))))
             }
             // An Anthropic client reading a Responses upstream.
-            (Wire::AnthropicMessages, Wire::OpenaiResponses) => Some(Encoder::ToAnthropic(
-                Box::new(AnthropicEncoder::new(model, format!("msg_{id}"))),
-            )),
+            (Wire::AnthropicMessages, Wire::OpenaiResponses) => {
+                Some(Encoder::ToAnthropic(Box::new(AnthropicEncoder::new(
+                    model,
+                    format!("msg_{id}"),
+                    upstream.clone(),
+                ))))
+            }
             // An Anthropic client reading a chat-completions upstream.
             (Wire::AnthropicMessages, Wire::OpenaiChatCompletions) => Some(
                 Encoder::ChatToAnthropic(Box::new(ChatEncoder::new(model, format!("msg_{id}")))),
@@ -2368,6 +2396,11 @@ impl ResponsesEncoder {
 mod tests {
     use super::*;
 
+    /// A Responses upstream as the tests name one.
+    fn openai(model: &str) -> Upstream {
+        Upstream::new("openai-platform", model)
+    }
+
     fn translate(body: &str) -> Translated {
         responses_to_anthropic(body.as_bytes(), "claude-haiku-4-5").unwrap()
     }
@@ -2561,7 +2594,7 @@ mod tests {
     // ---- Anthropic in, Responses out ----
 
     fn to_responses(body: &str) -> Value {
-        let t = anthropic_to_responses(body.as_bytes(), "gpt-5.6-sol").unwrap();
+        let t = anthropic_to_responses(body.as_bytes(), &openai("gpt-5.6-sol")).unwrap();
         serde_json::from_slice(&t.body).unwrap()
     }
 
@@ -2699,7 +2732,7 @@ mod tests {
             br#"{"messages":[{"role":"assistant","content":[
                 {"type":"thinking","thinking":"hmm","signature":"EqQBCg"},
                 {"type":"text","text":"done"}]}]}"#,
-            "gpt-5.6-sol",
+            &openai("gpt-5.6-sol"),
         )
         .unwrap();
         let out: Value = serde_json::from_slice(&t.body).unwrap();
@@ -2716,7 +2749,7 @@ mod tests {
     fn a_thinking_budget_becomes_the_nearest_effort_level() {
         let t = anthropic_to_responses(
             br#"{"messages":[],"thinking":{"type":"enabled","budget_tokens":10000}}"#,
-            "gpt-5.6-sol",
+            &openai("gpt-5.6-sol"),
         )
         .unwrap();
         let out: Value = serde_json::from_slice(&t.body).unwrap();
@@ -2812,7 +2845,12 @@ mod tests {
     }
 
     fn encode_anthropic(events: &[&str]) -> String {
-        let mut enc = AnthropicEncoder::new("gpt-5.6-sol", "msg_test".into());
+        encode_anthropic_from(openai("gpt-5.6-sol"), events)
+    }
+
+    fn encode_anthropic_from(upstream: Upstream, events: &[&str]) -> String {
+        let model = upstream.model.clone();
+        let mut enc = AnthropicEncoder::new(&model, "msg_test".into(), upstream);
         let mut out = Vec::new();
         for raw in events {
             out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
@@ -2894,9 +2932,10 @@ mod tests {
 
     #[test]
     fn reasoning_items_leave_no_gap_in_the_block_indices() {
-        // OpenAI ciphertext cannot become an Anthropic thinking block, so the
-        // item is skipped -- and skipping must not consume an index, or the
-        // client sees content_block_start at 0 then 2.
+        // An item that is done with no ciphertext -- a host that returns none,
+        // or only on `added` -- has nothing to carry, so it is skipped, and
+        // skipping must not consume an index, or the client sees
+        // content_block_start at 0 then 2.
         let sse = encode_anthropic(&[
             r#"{"type":"response.created","response":{"id":"r","model":"m"}}"#,
             r#"{"type":"response.output_item.added","output_index":0,
@@ -2919,6 +2958,232 @@ mod tests {
         assert_eq!(indices, vec![0], "the skipped item consumed no index");
     }
 
+    // ---- reasoning, carried through the client and back ----
+
+    /// Muse Wonder's item as Meta sent it on 2026-10-13, ciphertext shortened.
+    /// Its id holds a colon, which is why the carrier is JSON and not a list.
+    const MUSE_REASONING: &str = r#"{"encrypted_content":"Q-PaDgFpK9EUTAWBuey5","id":"rs_6ace93c5ed25f5308b784c8a:rs_01a136f13adc7383b818dc8cf1e6d19a","status":"completed","summary":[],"type":"reasoning"}"#;
+
+    fn muse_wonder() -> Upstream {
+        Upstream::new("meta", "muse-wonder-1.0")
+    }
+
+    /// A Muse turn as Claude Code keeps it: what the encoder streamed, folded
+    /// into the one message Claude Code sends back as history.
+    fn muse_turn(events: &[String]) -> Value {
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(muse_wonder(), &events);
+        crate::fold::anthropic_message(sse.as_bytes()).expect("a whole message")["content"].clone()
+    }
+
+    fn reasoning_events(index: u32, item: &str) -> Vec<String> {
+        vec![
+            format!(
+                r#"{{"type":"response.output_item.added","output_index":{index},
+                    "item":{{"type":"reasoning","id":"rs_x","summary":[]}}}}"#
+            ),
+            format!(
+                r#"{{"type":"response.output_item.done","output_index":{index},"item":{item}}}"#
+            ),
+        ]
+    }
+
+    fn call_events(index: u32, call_id: &str) -> Vec<String> {
+        vec![
+            format!(
+                r#"{{"type":"response.output_item.added","output_index":{index},
+                    "item":{{"type":"function_call","call_id":"{call_id}","name":"Bash"}}}}"#
+            ),
+            r#"{"type":"response.function_call_arguments.delta","delta":"{\"command\":\"ls\"}"}"#
+                .to_string(),
+            format!(
+                r#"{{"type":"response.output_item.done","output_index":{index},
+                    "item":{{"type":"function_call"}}}}"#
+            ),
+        ]
+    }
+
+    fn text_events(index: u32, text: &str) -> Vec<String> {
+        vec![
+            format!(
+                r#"{{"type":"response.output_item.added","output_index":{index},
+                    "item":{{"type":"message"}}}}"#
+            ),
+            format!(r#"{{"type":"response.output_text.delta","delta":"{text}"}}"#),
+            format!(
+                r#"{{"type":"response.output_item.done","output_index":{index},
+                    "item":{{"type":"message"}}}}"#
+            ),
+        ]
+    }
+
+    fn stream(parts: Vec<Vec<String>>) -> Vec<String> {
+        let mut events =
+            vec![r#"{"type":"response.created","response":{"id":"r","model":"m"}}"#.to_string()];
+        events.extend(parts.into_iter().flatten());
+        events.push(r#"{"type":"response.completed","response":{"status":"completed"}}"#.into());
+        events
+    }
+
+    /// The request Claude Code sends next: the turn, then the tool's result.
+    fn next_request(turn: Value) -> String {
+        json!({"messages": [
+            {"role": "user", "content": "look"},
+            {"role": "assistant", "content": turn},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_1", "content": "a"}]},
+        ]})
+        .to_string()
+    }
+
+    /// Meta and OpenAI return each reasoning item's ciphertext unasked, and
+    /// read it back on a later call. Dropped, the model starts every call
+    /// without its own earlier reasoning: Muse Wonder ran one grep 130 times in
+    /// a row on 2026-10-13. The client keeps a thinking block's signature and
+    /// returns it untouched, so the item travels there.
+    #[test]
+    fn a_reasoning_item_reaches_the_client_as_a_thinking_block() {
+        let events = stream(vec![
+            reasoning_events(0, MUSE_REASONING),
+            call_events(1, "call_1"),
+        ]);
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(muse_wonder(), &events);
+
+        let starts: Vec<Value> = payloads(&sse)
+            .into_iter()
+            .filter(|v| v["type"] == "content_block_start")
+            .collect();
+        assert_eq!(starts.len(), 2, "{sse}");
+        assert_eq!(starts[0]["index"], 0);
+        assert_eq!(starts[0]["content_block"]["type"], "thinking");
+        assert_eq!(starts[1]["index"], 1);
+        assert_eq!(starts[1]["content_block"]["type"], "tool_use");
+
+        let turn = crate::fold::anthropic_message(sse.as_bytes()).unwrap();
+        let signature = turn["content"][0]["signature"].as_str().unwrap();
+        let carried: Value =
+            serde_json::from_str(signature.strip_prefix("tuneloop:responses:").unwrap()).unwrap();
+        assert_eq!(carried["provider"], "meta");
+        assert_eq!(carried["model"], "muse-wonder-1.0");
+        assert_eq!(
+            carried["item"],
+            serde_json::from_str::<Value>(MUSE_REASONING).unwrap(),
+            "the item exactly as the upstream returned it"
+        );
+        assert_eq!(turn["content"][0]["thinking"], "");
+        assert_eq!(turn["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn carried_reasoning_goes_back_to_the_model_that_issued_it() {
+        let turn = muse_turn(&stream(vec![
+            reasoning_events(0, MUSE_REASONING),
+            call_events(1, "call_1"),
+        ]));
+        let t = anthropic_to_responses(next_request(turn).as_bytes(), &muse_wonder()).unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        let items = out["input"].as_array().unwrap();
+        assert_eq!(items.len(), 4, "{items:?}");
+        assert_eq!(
+            items[1],
+            serde_json::from_str::<Value>(MUSE_REASONING).unwrap()
+        );
+        assert_eq!(items[2]["type"], "function_call");
+        assert_eq!(items[3]["type"], "function_call_output");
+        assert!(
+            !t.dropped.iter().any(|d| d == "thinking_blocks"),
+            "{:?}",
+            t.dropped
+        );
+    }
+
+    /// Ciphertext is bound to the credential that produced it, and nothing
+    /// says a sibling model reads it, so anywhere else it is left out -- as
+    /// all reasoning was before -- rather than risk a refused request.
+    #[test]
+    fn carried_reasoning_is_shown_to_no_other_model_or_provider() {
+        let turn = muse_turn(&stream(vec![
+            reasoning_events(0, MUSE_REASONING),
+            call_events(1, "call_1"),
+        ]));
+        let body = next_request(turn);
+        for other in [
+            Upstream::new("meta", "muse-spark-1.3"),
+            Upstream::new("openai-platform", "muse-wonder-1.0"),
+        ] {
+            let t = anthropic_to_responses(body.as_bytes(), &other).unwrap();
+            let text = String::from_utf8(t.body.clone()).unwrap();
+            assert!(!text.contains("Q-PaDg"), "{other:?}: {text}");
+            assert!(
+                t.dropped.iter().any(|d| d == "thinking_blocks"),
+                "{other:?}"
+            );
+        }
+    }
+
+    /// A reasoning item precedes what it led to, and a host may check that.
+    /// The turn's text still goes first among its calls, as a preamble.
+    #[test]
+    fn carried_reasoning_keeps_its_place_in_the_turn() {
+        let second = MUSE_REASONING.replace("rs_01a136f13adc", "rs_02b247f24bed");
+        let turn = muse_turn(&stream(vec![
+            reasoning_events(0, MUSE_REASONING),
+            text_events(1, "Checking the config:"),
+            reasoning_events(2, &second),
+            call_events(3, "call_1"),
+        ]));
+        let t = anthropic_to_responses(next_request(turn).as_bytes(), &muse_wonder()).unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        let shape: Vec<String> = out["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                i["type"]
+                    .as_str()
+                    .or(i["role"].as_str())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "user",
+                "reasoning",
+                "assistant",
+                "reasoning",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+        assert_eq!(out["input"][2]["phase"], "commentary");
+        assert_eq!(
+            out["input"][3],
+            serde_json::from_str::<Value>(&second).unwrap()
+        );
+    }
+
+    /// Anthropic verifies every signature it is sent and refuses ours, and a
+    /// chat-completions host has no reasoning items at all. The block is
+    /// stripped before the one and ignored by the other.
+    #[test]
+    fn carried_reasoning_reaches_no_other_wire() {
+        let turn = muse_turn(&stream(vec![
+            reasoning_events(0, MUSE_REASONING),
+            call_events(1, "call_1"),
+        ]));
+        let body = next_request(turn);
+
+        let stripped = crate::peek::strip_unverifiable_thinking(body.as_bytes())
+            .expect("an Anthropic upstream is not sent the block");
+        assert!(!String::from_utf8(stripped).unwrap().contains("Q-PaDg"));
+
+        let chat = anthropic_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap();
+        assert!(!String::from_utf8(chat.body).unwrap().contains("Q-PaDg"));
+    }
+
     #[test]
     fn hitting_the_ceiling_maps_to_the_anthropic_stop_reason() {
         let sse = encode_anthropic(&[
@@ -2936,7 +3201,7 @@ mod tests {
 
     #[test]
     fn the_anthropic_stream_cannot_finish_twice() {
-        let mut enc = AnthropicEncoder::new("m", "msg_x".into());
+        let mut enc = AnthropicEncoder::new("m", "msg_x".into(), openai("m"));
         let done: Value = serde_json::from_str(
             r#"{"type":"response.completed","response":{"status":"completed"}}"#,
         )
@@ -2948,7 +3213,8 @@ mod tests {
     // ---- a Responses stream that fails is not a turn that ended ----
 
     fn anthropic_encoder(events: &[&str]) -> (String, AnthropicEncoder) {
-        let mut enc = AnthropicEncoder::new("qwen3.8-max", "msg_test".into());
+        let mut enc =
+            AnthropicEncoder::new("qwen3.8-max", "msg_test".into(), openai("qwen3.8-max"));
         let mut out = Vec::new();
         for raw in events {
             out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
@@ -3170,6 +3436,7 @@ mod tests {
             "x".into(),
             0,
             &[],
+            &openai("m"),
         )
         .unwrap();
         enc.push(
@@ -3194,7 +3461,7 @@ mod tests {
         let result = request(
             body,
             Translation::new(Wire::OpenaiChatCompletions, Wire::AnthropicMessages),
-            "m",
+            &openai("m"),
         );
         assert!(
             matches!(result, Err(TranslateError::Unsupported { .. })),
@@ -3206,8 +3473,16 @@ mod tests {
     /// about the pair, and inferring it from the target is the same latent bug.
     #[test]
     fn the_encoder_is_chosen_by_the_pair_not_the_target() {
-        let enc =
-            |from, to| Encoder::for_conversion(Translation::new(from, to), "m", "x".into(), 0, &[]);
+        let enc = |from, to| {
+            Encoder::for_conversion(
+                Translation::new(from, to),
+                "m",
+                "x".into(),
+                0,
+                &[],
+                &openai("m"),
+            )
+        };
 
         assert!(matches!(
             enc(Wire::OpenaiResponses, Wire::AnthropicMessages),
@@ -3383,7 +3658,8 @@ mod tests {
             assert_eq!(sent["stream_options"]["include_usage"], true, "{body}");
             assert!(!chat.stream, "the client did not ask to stream: {body}");
 
-            let responses = anthropic_to_responses(body.as_bytes(), "gpt-5.6-sol").unwrap();
+            let responses =
+                anthropic_to_responses(body.as_bytes(), &openai("gpt-5.6-sol")).unwrap();
             let sent: Value = serde_json::from_slice(&responses.body).unwrap();
             assert_eq!(sent["stream"], true, "{body}");
             assert!(
@@ -3720,7 +3996,7 @@ mod tests {
         let out = anthropic_to_responses(
             br#"{"model":"m","max_tokens":8,"thinking":{"type":"adaptive"},
                  "output_config":{"effort":"high"},"messages":[]}"#,
-            "gpt-5.6-luna",
+            &openai("gpt-5.6-luna"),
         )
         .unwrap();
         let value: Value = serde_json::from_slice(&out.body).unwrap();
@@ -3789,7 +4065,7 @@ mod tests {
     fn tool_choice_reaches_a_responses_upstream() {
         let out = anthropic_to_responses(
             br#"{"messages":[],"tool_choice":{"type":"tool","name":"Bash"}}"#,
-            "gpt-5.6-luna",
+            &openai("gpt-5.6-luna"),
         )
         .unwrap();
         let value: Value = serde_json::from_slice(&out.body).unwrap();
@@ -4452,16 +4728,18 @@ mod tests {
 ///
 /// What does not survive:
 ///
-/// * **Thinking blocks.** Anthropic's carry a signature only Anthropic
-///   verifies, and there is nowhere in the Responses shape to put one. Dropped
-///   rather than mangled.
+/// * **Thinking blocks**, other than the ones [`AnthropicEncoder`] wrote to
+///   carry this upstream's own reasoning, which go back as the items they
+///   were. Anthropic's carry a signature only Anthropic verifies, and another
+///   model's or provider's ciphertext is unreadable here. Dropped rather than
+///   mangled.
 /// * **The thinking budget.** `thinking.budget_tokens` is a token count;
 ///   `reasoning.effort` is a named level. Deriving one from the other would be a
 ///   guess, and the models this reaches reason by default anyway, so the request
 ///   is sent without it and the field is named in `dropped`.
 pub fn anthropic_to_responses(
     body: &[u8],
-    upstream_model: &str,
+    upstream: &Upstream,
 ) -> Result<Translated, TranslateError> {
     let value: Value = serde_json::from_slice(body).map_err(|_| TranslateError::NotAnObject)?;
     let Some(request) = value.as_object() else {
@@ -4496,9 +4774,11 @@ pub fn anthropic_to_responses(
         let assistant = role == "assistant";
 
         // Content that stays in a message, versus items that must be lifted
-        // out of it. Anthropic puts both in one array.
+        // out of it. Anthropic puts both in one array. Reasoning that came
+        // before anything else in a turn leads it.
         let mut content: Vec<Value> = Vec::new();
         let mut lifted: Vec<Value> = Vec::new();
+        let mut leading: Vec<Value> = Vec::new();
 
         match message.get("content") {
             Some(Value::String(text)) => content.push(json!({
@@ -4535,6 +4815,13 @@ pub fn anthropic_to_responses(
                                 .unwrap_or(""),
                             "output": tool_result_text(block.get("content")),
                         })),
+                        Some("thinking") if assistant => match carried_reasoning(block, upstream) {
+                            Some(item) if content.is_empty() && lifted.is_empty() => {
+                                leading.push(item)
+                            }
+                            Some(item) => lifted.push(item),
+                            None => note_once("thinking_blocks", &mut dropped),
+                        },
                         Some("thinking") | Some("redacted_thinking") => {
                             note_once("thinking_blocks", &mut dropped)
                         }
@@ -4555,9 +4842,11 @@ pub fn anthropic_to_responses(
             // the shape here; without it the text reads as a final answer, and
             // the model learns to end a turn on a preamble. An answer is left
             // unmarked, which is what an answer is.
-            if let (Some(message), false) = (message.as_mut(), lifted.is_empty()) {
+            let calls = lifted.iter().any(|item| item["type"] == "function_call");
+            if let (Some(message), true) = (message.as_mut(), calls) {
                 message["phase"] = json!("commentary");
             }
+            input.extend(leading);
             input.extend(message);
             input.extend(lifted);
         } else {
@@ -4567,7 +4856,7 @@ pub fn anthropic_to_responses(
     }
 
     let mut out = Map::new();
-    out.insert("model".into(), json!(upstream_model));
+    out.insert("model".into(), json!(upstream.model));
     if !instructions.is_empty() {
         out.insert("instructions".into(), json!(instructions));
     }
@@ -4646,7 +4935,24 @@ pub fn anthropic_to_responses(
     })
 }
 
-/// An Anthropic image block as a Responses one. Both carry base64; only the
+/// The reasoning item a thinking block carries, when `upstream` issued it.
+///
+/// Anything else -- Anthropic's own thinking, another model's or provider's
+/// item, a signature that does not parse -- is `None`, and left out.
+fn carried_reasoning(block: &Value, upstream: &Upstream) -> Option<Value> {
+    let carried = block
+        .get("signature")?
+        .as_str()?
+        .strip_prefix(REASONING_SIGNATURE_PREFIX)?;
+    let carried: Value = serde_json::from_str(carried).ok()?;
+    if carried["provider"] != upstream.provider.as_str()
+        || carried["model"] != upstream.model.as_str()
+    {
+        return None;
+    }
+    carried.get("item").cloned()
+}
+
 /// Convert an Anthropic Messages request into a chat-completions one.
 ///
 /// The two shapes disagree about *where* things live rather than what they
@@ -4947,6 +5253,7 @@ fn chat_image(block: &Value) -> Option<Value> {
     }))
 }
 
+/// An Anthropic image block as a Responses one. Both carry base64; only the
 /// spelling differs.
 fn responses_image(block: &Value) -> Option<Value> {
     let source = block.get("source")?;
@@ -5027,13 +5334,23 @@ fn tool_result_text(content: Option<&Value>) -> String {
     }
 }
 
+/// The marker on a thinking block that carries a Responses upstream's
+/// reasoning item rather than reasoning. See [`AnthropicEncoder`] and
+/// [`crate::peek::GATEWAY_SIGNATURE_PREFIX`], which it extends.
+const REASONING_SIGNATURE_PREFIX: &str = "tuneloop:responses:";
+
 /// Rebuilds an Anthropic event stream from a Responses one.
 ///
-/// The mirror of [`ResponsesEncoder`], and easier in one respect: OpenAI's
-/// reasoning items are ciphertext bound to the issuing organization, and
-/// Anthropic has nowhere legitimate to put them — a `thinking` block needs a
-/// signature Anthropic would verify and reject. So they are dropped, and the
-/// client simply sees no thinking. Degraded, not broken, and no wrapper needed.
+/// The mirror of [`ResponsesEncoder`]. **Reasoning is carried, not shown.** A
+/// Responses upstream's reasoning item is ciphertext only it can read -- Meta
+/// and OpenAI return one unasked under `store: false` -- and it is the model's
+/// own record of why it made the call that follows. Dropped, every call starts
+/// without it: Muse Wonder ran one grep 130 times in a row on 2026-10-13. So a
+/// finished item becomes a thinking block with no text, whose signature holds
+/// the item as returned, tagged with the provider and model that issued it.
+/// Claude Code keeps a signature and sends it back untouched, and
+/// [`anthropic_to_responses`] restores the item for that same pair only. The
+/// prefix keeps it from Anthropic, which verifies every signature it is sent.
 ///
 /// The same rule as [`ChatEncoder`] for how it ends: **only `response.completed`
 /// or `response.incomplete` finishes a turn.** `response.failed`, an `error`
@@ -5045,6 +5362,8 @@ fn tool_result_text(content: Option<&Value>) -> String {
 pub struct AnthropicEncoder {
     model: String,
     message_id: String,
+    /// Who answered, which is who a reasoning item is carried back to.
+    upstream: Upstream,
     /// Anthropic numbers content blocks; the Responses shape numbers output
     /// items, and skipped reasoning items would leave gaps in the sequence.
     index: u32,
@@ -5104,10 +5423,11 @@ struct Usage {
 }
 
 impl AnthropicEncoder {
-    pub fn new(model: &str, message_id: String) -> Self {
+    pub fn new(model: &str, message_id: String, upstream: Upstream) -> Self {
         Self {
             model: model.to_string(),
             message_id,
+            upstream,
             index: 0,
             open: None,
             usage: Usage::default(),
@@ -5144,7 +5464,7 @@ impl AnthropicEncoder {
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 self.tool_delta(event)
             }
-            "response.output_item.done" => self.close_block(),
+            "response.output_item.done" => self.close_block(event),
             "response.completed" | "response.incomplete" => {
                 if let Some(usage) = event.pointer("/response/usage") {
                     self.absorb_usage(usage);
@@ -5269,9 +5589,9 @@ impl AnthropicEncoder {
         )
     }
 
-    fn close_block(&mut self) -> Vec<u8> {
+    fn close_block(&mut self, event: &Value) -> Vec<u8> {
         match self.open.take() {
-            Some(AnthropicBlock::Ignored) | None => Vec::new(),
+            Some(AnthropicBlock::Ignored) | None => self.carry_reasoning(event.get("item")),
             Some(_) => {
                 let out = Self::frame(
                     "content_block_stop",
@@ -5281,6 +5601,45 @@ impl AnthropicEncoder {
                 out
             }
         }
+    }
+
+    /// A finished reasoning item, as the thinking block that carries it.
+    ///
+    /// Read at `done` rather than `added`, which is where the ciphertext is
+    /// whole. An item with none -- Fireworks sends its reasoning as readable
+    /// summary text instead -- has nothing to carry and opens no block.
+    fn carry_reasoning(&mut self, item: Option<&Value>) -> Vec<u8> {
+        let Some(item) = item.filter(|item| {
+            item.get("type").and_then(Value::as_str) == Some("reasoning")
+                && item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| !c.is_empty())
+        }) else {
+            return Vec::new();
+        };
+        let carried = json!({
+            "provider": self.upstream.provider,
+            "model": self.upstream.model,
+            "item": item,
+        });
+        let mut out = Self::frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": self.index,
+                   "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        );
+        out.extend(Self::frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": self.index,
+                   "delta": {"type": "signature_delta",
+                             "signature": format!("{REASONING_SIGNATURE_PREFIX}{carried}")}}),
+        ));
+        out.extend(Self::frame(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": self.index}),
+        ));
+        self.index += 1;
+        out
     }
 
     /// Emit the terminal events. Idempotent.
