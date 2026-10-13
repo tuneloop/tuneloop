@@ -671,7 +671,9 @@ the offline processor is the only external check either label has, and a prompt
 that has drifted quietly gives that up. One forced tool call answers both
 fields, both `required`, so the fields are `Some` together or the response is a
 `parse` failure — a turn labelled on half the answer would route on a pair the
-model never gave.
+model never gave. (The per-signal split, classifier-models.md §3, rearranged
+this text by signal; its agreement with the deployed prompt was measured by
+replay, §4 there.)
 
 **The precedence definition above no longer holds, and this is what replaces
 it.** R5 could define "most specific match wins" as first-match-in-file-order
@@ -763,6 +765,7 @@ bill rather than an error.
 | *(none — a rule matched)* | serve the tier it named | `rule_matched` |
 | classifier exceeds deadline | inherit; `default_tier` if no pin | `classifier_timeout` |
 | classifier errors — `NoToolCall`, `OffEnum`, upstream | inherit; `default_tier` if no pin | `classifier_error` |
+| classifier skipped (no rule reads an `llm` signal) and no header label | inherit; `default_tier` if no pin | `classifier_skipped` |
 | Redis unreachable on pin read | `default_tier` | `pin_unavailable` |
 | Redis unreachable on probe | **treat as warm and hold** | `warmth_unavailable` |
 | pin absent | `default_tier` | `pin_missed` |
@@ -1572,8 +1575,10 @@ change what R5 does rather than how it says it.
   labels means "everything else" by its default tier, so an unruled
   `coding:implement` after a cheap explore turn escalates to it, and a
   downgrade to it happens only where the EV says so. A turn with no label at
-  all -- a classifier timeout, error or skip -- holds instead, by §8's rule that
-  unknown defaults to hold. An own-lineage harness call reads no pin, so it has
+  all -- a classifier timeout or error, or a skipped classifier on a turn with
+  no header label -- holds instead, by §8's rule that unknown defaults to hold.
+  A header label on a skipped turn is a label like any other: unmatched, it
+  targets the default tier, as it does with no classifier configured. An own-lineage harness call reads no pin, so it has
   nothing to hold and takes the default tier: it does not share the
   developer's cache, and §7 wants a compaction turn on the safe tier.
 - **`other` escalates unless a rule names it.** The classifier answers `other`

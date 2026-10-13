@@ -34,12 +34,6 @@
     },
     "gpt-6.1-sol": {
       "context_1m": true
-    },
-    "devstral-2": {
-      "supports_mid_conversation_system": false
-    },
-    "mistral-large-3": {
-      "supports_mid_conversation_system": false
     }
   },
   "types": {
@@ -231,43 +225,56 @@
       "optional": true,
       "models": [
         {
-          "id": "deepseek-v4.1-flash"
+          "id": "deepseek-v4.1-flash",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "deepseek-v4-pro"
+          "id": "deepseek-v4-pro",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "deepseek-v4-flash"
+          "id": "deepseek-v4-flash",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "deepseek-v4-flash-vision-exp"
+          "id": "deepseek-v4-flash-vision-exp",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "kimi-k3"
+          "id": "kimi-k3",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "minimax-m3"
+          "id": "minimax-m3",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "minimax-m2.7"
+          "id": "minimax-m2.7",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "minimax-m2.5"
+          "id": "minimax-m2.5",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "qwen3.8-max"
+          "id": "qwen3.8-max",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "qwen3.8-flash"
+          "id": "qwen3.8-flash",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "qwen3.7-max"
+          "id": "qwen3.7-max",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "qwen3.7-plus"
+          "id": "qwen3.7-plus",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "qwen3.6-plus"
+          "id": "qwen3.6-plus",
+          "verifies_thinking_signatures": false
         },
         {
           "id": "gpt-5.6-luna",
@@ -448,148 +455,19 @@
           }
         },
         {
-          "id": "qwen3-coder-480b",
-          "upstream_id": "qwen.qwen3-coder-480b-a35b-instruct",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "max_input_tokens": 128000,
-          "price": {
-            "list": "aws-bedrock",
-            "key": "qwen3-coder-480b"
-          }
-        },
-        {
-          "id": "qwen3-coder-next",
-          "upstream_id": "qwen.qwen3-coder-next",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "max_input_tokens": 256000,
-          "price": {
-            "list": "aws-bedrock",
-            "key": "qwen3-coder-next"
-          }
-        },
-        {
-          "id": "qwen3-235b",
-          "upstream_id": "qwen.qwen3-235b-a22b-2507",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "price": {
-            "list": "aws-bedrock",
-            "key": "qwen3-235b"
-          }
-        },
-        {
-          "id": "glm-5",
-          "upstream_id": "zai.glm-5",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "max_input_tokens": 200000,
-          "price": {
-            "list": "aws-bedrock",
-            "key": "glm-5"
-          }
-        },
-        {
-          "id": "glm-4.7",
-          "upstream_id": "zai.glm-4.7",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "price": {
-            "list": "aws-bedrock",
-            "key": "glm-4.7"
-          }
-        },
-        {
-          "id": "kimi-k2.5",
-          "upstream_id": "moonshotai.kimi-k2.5",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "max_input_tokens": 256000,
-          "price": {
-            "list": "aws-bedrock",
-            "key": "kimi-k2.5"
-          }
-        },
-        {
-          "id": "kimi-k2-thinking",
-          "upstream_id": "moonshotai.kimi-k2-thinking",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "price": {
-            "list": "aws-bedrock",
-            "key": "kimi-k2-thinking"
-          }
-        },
-        {
-          "id": "deepseek-v3.2",
-          "upstream_id": "deepseek.v3.2",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "max_input_tokens": 164000,
-          "price": {
-            "list": "aws-bedrock",
-            "key": "deepseek-v3.2"
-          }
-        },
-        {
-          "id": "minimax-m2.5",
-          "upstream_id": "minimax.minimax-m2.5",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "max_input_tokens": 196000,
-          "supports_mid_conversation_system": false,
-          "price": {
-            "list": "aws-bedrock",
-            "key": "minimax-m2.5"
-          }
-        },
-        {
-          "id": "devstral-2",
-          "upstream_id": "mistral.devstral-2-123b",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "price": {
-            "list": "aws-bedrock",
-            "key": "devstral-2"
-          }
-        },
-        {
-          "id": "mistral-large-3",
-          "upstream_id": "mistral.mistral-large-3-675b-instruct",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "price": {
-            "list": "aws-bedrock",
-            "key": "mistral-large-3"
-          }
-        },
-        {
-          "id": "gpt-oss-120b",
-          "upstream_id": "openai.gpt-oss-120b",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws",
-          "supports_native_structured_output": false,
-          "price": {
-            "list": "aws-bedrock",
-            "key": "gpt-oss-120b"
-          }
-        },
-        {
-          "id": "grok-4.3",
-          "upstream_id": "xai.grok-4.3",
-          "wire": "openai_chat_completions",
-          "base_url": "https://bedrock-mantle.{region}.api.aws/openai",
+          "id": "glm-5.3",
+          "upstream_id": "global.zai.glm-5.3",
+          "wire": "openai_responses",
           "context_1m": true,
           "price": {
             "list": "aws-bedrock",
-            "key": "grok-4.3"
+            "key": "glm-5.3"
           }
         },
         {
           "id": "kimi-k3",
           "upstream_id": "global.moonshotai.kimi-k3",
-          "wire": "openai_chat_completions",
+          "wire": "openai_responses",
           "context_1m": true,
           "price": {
             "list": "aws-bedrock",
@@ -599,7 +477,7 @@
         {
           "id": "grok-4.6",
           "upstream_id": "global.xai.grok-4.6",
-          "wire": "openai_chat_completions",
+          "wire": "openai_responses",
           "price": {
             "list": "aws-bedrock",
             "key": "grok-4.6"
@@ -608,11 +486,22 @@
         {
           "id": "grok-4.7",
           "upstream_id": "global.xai.grok-4.7",
-          "wire": "openai_chat_completions",
+          "wire": "openai_responses",
           "max_input_tokens": 500000,
           "price": {
             "list": "aws-bedrock",
             "key": "grok-4.7"
+          }
+        },
+        {
+          "id": "minimax-m2.5",
+          "upstream_id": "minimax.minimax-m2.5",
+          "wire": "openai_chat_completions",
+          "max_input_tokens": 196000,
+          "supports_mid_conversation_system": false,
+          "price": {
+            "list": "aws-bedrock",
+            "key": "minimax-m2.5"
           }
         }
       ]
@@ -1028,13 +917,6 @@
           }
         },
         {
-          "id": "grok-4.3",
-          "upstream_id": "grok-4.3",
-          "price": {
-            "key": "grok-4.3"
-          }
-        },
-        {
           "id": "deepseek-v4-pro",
           "upstream_id": "DeepSeek-V4-Pro",
           "price": {
@@ -1046,55 +928,6 @@
           "upstream_id": "DeepSeek-V4-Flash",
           "price": {
             "key": "deepseek-v4-flash"
-          }
-        },
-        {
-          "id": "deepseek-v3.2",
-          "upstream_id": "DeepSeek-V3.2",
-          "price": {
-            "key": "deepseek-v3.2"
-          }
-        },
-        {
-          "id": "kimi-k2.7-code",
-          "upstream_id": "Kimi-K2.7-Code",
-          "price": {
-            "key": "kimi-k2.7-code"
-          }
-        },
-        {
-          "id": "kimi-k2.6",
-          "upstream_id": "Kimi-K2.6",
-          "price": {
-            "key": "kimi-k2.6"
-          }
-        },
-        {
-          "id": "kimi-k2.5",
-          "upstream_id": "Kimi-K2.5",
-          "price": {
-            "key": "kimi-k2.5"
-          }
-        },
-        {
-          "id": "mistral-large-3",
-          "upstream_id": "Mistral-Large-3",
-          "price": {
-            "key": "mistral-large-3"
-          }
-        },
-        {
-          "id": "llama-4-maverick",
-          "upstream_id": "Llama-4-Maverick-17B-128E-Instruct-FP8",
-          "price": {
-            "key": "llama-4-maverick"
-          }
-        },
-        {
-          "id": "gpt-oss-120b",
-          "upstream_id": "gpt-oss-120b",
-          "price": {
-            "key": "gpt-oss-120b"
           }
         }
       ]
@@ -1108,23 +941,6 @@
         {
           "id": "jev-1.13",
           "upstream_id": "jev-1.13.0",
-          "decisions": "typesafe",
-          "serves_traffic": false,
-          "price": {
-            "key": "jev-1.13"
-          }
-        }
-      ]
-    },
-    "openrouter": {
-      "wire": "openai_chat_completions",
-      "base_url": "https://openrouter.ai/api",
-      "billing": "metered",
-      "price_list": "decisions",
-      "models": [
-        {
-          "id": "jev-1.13",
-          "upstream_id": "typesafe/jev-1.13",
           "decisions": "typesafe",
           "serves_traffic": false,
           "price": {

@@ -11,56 +11,59 @@ DECISION PROCEDURE — apply to every turn, in order:
    — follow-up questions ("wdym?", "didn't understand, explain"),
    refinements ("also handle the empty case"), corrections ("no — use the
    other field"), pasted terminal/tool output, progress steps ("now do step
-   3") — it keeps the in-flight task's type AND complexity. Decide this
-   BEFORE reading the turn's surface form: a question inside an
-   implementation is coding:implement, not coding:explore.
-2. Only when the turn starts something new, classify by the DELIVERABLE the
-   user wants:
-   - an answer about how things currently work → coding:explore
-   - a decision about how to build something ("how should we…", weighing
-     options or trade-offs) → coding:plan. A decision is a deliverable:
-     plan applies even though no change is requested yet.
-   - new code or changed behavior → coding:implement
-   - something broken BEFORE this task started, made to work again →
-     coding:debug. Diagnosing a reported problem is coding:debug even while
-     every turn is a question — the deliverable is the thing working again.
-   - analyzing data from production / elsewhere -> typically coding:debug
-   - judgment on written code or a diff → coding:review (judgment on an
-     approach not yet built is coding:plan)
-   - tests or a verification pass as the ask in itself → coding:testing
-   - documents, messages to humans, summaries → writing:*
+   3") — it keeps every label of the in-flight task. Decide this BEFORE
+   reading the turn's surface form: a question asked inside a task belongs
+   to that task.
+2. Only when the turn starts something new, classify it by what the user
+   wants from it, as each signal below defines.
 
-Task boundaries:
-- A new task starts when the user's goal changes: a new topic, feature, or
-  ticket ("now, unrelated —", "next let's…"), or a PHASE change on the same
-  subject — deciding (plan), building (implement), and standalone testing
-  are DIFFERENT tasks even on the same feature. "How should we structure
-  this?" → plan; "ok, implement it" → a new implement task starts there.
-- But execution keeps its satellites: while building, fixing what was just
-  built (its test fails, review findings on its fresh code), clarifying the
-  plan being executed, and tests that ride along with the build ("implement
-  X with tests") all stay coding:implement.
-- Watching a feature's output to understand its behaviour is coding:explore,
-  not testing or debug.
+Task boundaries: a new task starts when the user's goal changes — a new
+topic, feature, or ticket ("now, unrelated —", "next let's…") — or when the
+work moves to a different phase on the same subject, as a signal below
+defines its phases.
+
+Reading the transcript:
 - A skill/slash-command invocation (/…) is a real request — classify by what
   the expanded skill asks for.
-- Harness machinery with NO work in flight is 'other'. The
-  same content while a task is in flight belongs to that task (step 1).
+- Harness machinery while a task is in flight belongs to that task (step 1).
 
 - task_type: the USER'S GOAL, not the agent's activity (an implement task
-  where the agent reads code all turn is still coding:implement).
+  where the agent reads code all turn is still coding:implement). A question
+  inside an implementation is coding:implement, not coding:explore. For a turn
+  that starts a new task, the DELIVERABLE the user wants.
+  Its phases are DIFFERENT tasks even on the same subject: understanding how
+  something works (explore), deciding how to change it (plan), building it
+  (implement), and testing it as an ask of its own (testing). "How does this
+  work?" → explore; "how should we structure this?" → plan; "ok, implement it"
+  → a new implement task starts there.
+  But execution keeps its satellites: while building, fixing what was just built
+  (its test fails, review findings on its fresh code), clarifying the plan being
+  executed, and tests that ride along with the build ("implement X with tests")
+  all stay coding:implement.
+  Watching a feature's output to understand its behaviour is coding:explore, not
+  testing or debug.
   Values: coding:plan, coding:implement, coding:debug, coding:review, coding:explore, coding:testing, writing:doc, writing:email, writing:summary, other
+  - coding:plan: a decision about how to build something ("how should we…", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan.
+  - coding:implement: new code or changed behavior
+  - coding:debug: something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug.
+  - coding:review: judgment on written code or a diff
+  - coding:explore: an answer about how things currently work: the code, the repository, what has changed in it
+  - coding:testing: tests or a verification pass as the ask in itself
+  - writing:doc: a document
+  - writing:email: a message to humans
+  - writing:summary: a summary
+  - other: harness machinery with NO work in flight. The same content while a task is in flight belongs to that task.
 
-- predicted_complexity: how big the TASK this turn advances looked WHEN IT
+- complexity: how big the TASK this turn advances looked WHEN IT
   WAS ASKED — no hindsight. Complexity belongs to the task, so every turn
   inside it inherits it: "do phase 5 now" inside a multi-phase build is
   substantial, because the task is the build, not the phase.
+  Unsure between two levels? Pick the LOWER one.
   Values: trivial, routine, substantial, open-ended
   - trivial: one-liner; no thought required (typo, rename, bump a constant)
   - routine: clear scope, known shape, one or two files
   - substantial: multi-file, design decisions needed, but bounded
   - open-ended: ambiguous scope, exploratory, will iterate
-  Unsure between two levels? Pick the LOWER one.
 
 Rules:
 1. "yes", "ok", "continue", "looks good" are continuations, not new work: classify them as the work they continue.

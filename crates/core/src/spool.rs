@@ -295,7 +295,6 @@ pub(crate) mod tests {
             classifier_input_tokens: None,
             classifier_output_tokens: None,
             classifier_cost_usd: None,
-            classifier_new_task: None,
             duration_ms: 2110,
             request_bytes: 9,
             response_bytes: 11,

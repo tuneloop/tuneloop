@@ -1424,18 +1424,26 @@ function SignalFields({
       </Field>
       {value.method === 'llm' && (
         <>
-          <Field label="Description">
-            <Textarea
-              rows={2}
-              value={value.description}
-              disabled={disabled}
-              onChange={(e) => onChange({ ...value, description: e.target.value })}
-            />
-          </Field>
+          {/* Full width and sized to its text: this is where the signal's own
+              instructions live -- task_type's phases and satellites run to a
+              dozen lines -- not a one-line caption. */}
+          <div className="sm:col-span-3">
+            <Field
+              label="Description"
+              hint="What this signal is and how to tell its values apart: where one task ends, how to break a tie. The classifier reads it in this signal's block."
+            >
+              <Textarea
+                rows={Math.min(16, Math.max(2, value.description.split('\n').length))}
+                value={value.description}
+                disabled={disabled}
+                onChange={(e) => onChange({ ...value, description: e.target.value })}
+              />
+            </Field>
+          </div>
           <div className="sm:col-span-3">
             <Field
               label="Values"
-              hint="One per line: `value` or `value | description`. These are the classifier schema's enum."
+              hint="One per line: `value` or `value | description`. The values are what the classifier may answer; each description is the definition it reads for that value."
             >
               <Textarea
                 rows={Math.min(12, Math.max(3, value.values.split('\n').length))}
@@ -1656,7 +1664,7 @@ function Classifier({
             hint={
               offered.length === 0
                 ? kind === 'decision'
-                  ? 'No decision model is enabled. Add an OpenAI provider with gpt-6-luna, or a TypeSafe or OpenRouter provider with Jev, on Providers.'
+                  ? 'No decision model is enabled. Add an OpenAI provider with gpt-6-luna, or a TypeSafe provider with Jev, on Providers.'
                   : 'No model is enabled. Add a provider on Providers.'
                 : 'None publishes no classifier and leaves turns unlabelled.'
             }
@@ -1682,9 +1690,21 @@ function Classifier({
         {defaults && model.trim() && (
           <>
             <p className="text-[13px] text-muted-fg">
-              <span className="font-mono">{'{{signals}}'}</span> renders each llm signal's description
-              and values; <span className="font-mono">{'{{conversation}}'}</span> is the turns,
-              exactly once.
+              {kind === 'decision' ? (
+                <>
+                  A decision model is asked once per llm signal, and this prompt is that question's
+                  instructions: <span className="font-mono">{'{{signals}}'}</span> renders only that
+                  signal's description, and its values and their descriptions become the choices.
+                </>
+              ) : (
+                <>
+                  <span className="font-mono">{'{{signals}}'}</span> renders every llm signal: its
+                  description, its values and their descriptions.
+                </>
+              )}{' '}
+              <span className="font-mono">{'{{conversation}}'}</span> is the turns, exactly once.
+              Write here only what holds for every signal; a signal's own instructions belong to it,
+              under Signals.
             </p>
             {[
               {

@@ -23,22 +23,19 @@ mint a key. What differs per type:
 
 ## 2. Per-model endpoints
 
-A provider had one `base_url`. Two of the new cases are one account answering
-different models at different addresses:
-
-- **Bedrock** serves Claude (InvokeModel) and GPT (`/openai/v1/responses`) from
-  `bedrock-runtime`, and its open-weight models only from a second host,
-  `bedrock-mantle.{region}.api.aws`, at `/v1/chat/completions` with no `/openai`.
-- **Azure AI Foundry** serves Claude under `{resource}/anthropic` and
-  everything else under `{resource}/openai`.
+A provider had one `base_url`. Azure AI Foundry is one account answering
+different models at different addresses: Claude under `{resource}/anthropic`
+and everything else under `{resource}/openai`.
 
 So a model may carry its own `base_url`. The catalog writes it as a template
-over `{region}` and `{endpoint}`; the compiler fills it in at publish, and the
+over `{endpoint}`, the one instance field publish checks against the type's
+hosts (§3), and over nothing else; the compiler fills it in at publish, and the
 snapshot carries the concrete URL (`ModelSpec::Mapped::base_url`). The
 registry answers "what URL is this model at" in one place
 (`registry::model_base_url`), which also absorbed the relay's special case for
-GPT on `bedrock-runtime`: a snapshot published before this, with no per-model
-URL, still resolves to `/openai` exactly as it did.
+Bedrock: a model there that is not Claude is on `bedrock-runtime` under
+`/openai`, so none needs a URL of its own, and a snapshot published before
+models could carry one resolves exactly as it did.
 
 ## 3. A resource of the customer's own
 
@@ -75,22 +72,45 @@ priced by unwrapping it to the vendor and model, whatever its prefix.
 
 ### What each Bedrock model is reached through
 
-Bedrock has three OpenAI-compatible routes and each model works on some of
-them only (probed 2026-10-08). The catalog pins each model to the one that
-works, as its `base_url`:
+Every Bedrock model is on `bedrock-runtime`: Claude over InvokeModel, and
+everything else under `/openai/v1`. AWS calls that host the one for new
+applications; its second, `bedrock-mantle`, is for compatibility and is not
+used. The open-weight models are exactly these five, per their AWS model cards
+(2026-10-09):
 
-| Route | Models | Notes |
+| Model | Upstream id | Wire |
 |---|---|---|
-| `bedrock-runtime` InvokeModel | Claude | unchanged |
-| `bedrock-runtime …/openai/v1` | GPT; **Kimi K3, Grok 4.6, Grok 4.7** | the newest open models exist only here, as `global.` profiles -- invocable from any region and 10% under `us.` |
-| `bedrock-mantle …/v1` | Qwen3-Coder 480B/Next, Qwen3 235B, GLM 5 / 4.7, Kimi K2.5 / K2-Thinking, DeepSeek V3.2, MiniMax M2.5, Devstral 2, Mistral Large 3, gpt-oss-120b | in-region only; no cached-read price |
-| `bedrock-mantle …/openai/v1` | Grok 4.3 | `/v1/responses` on Mantle hangs for it rather than erroring |
+| GLM 5.3, Kimi K3, Grok 4.6, Grok 4.7 | `global.` profiles | Responses |
+| MiniMax M2.5 | `minimax.minimax-m2.5` | chat completions |
 
-Mantle is a separate IAM service: an access key signs for `bedrock-mantle`
-(`bedrock::signing_service`), a bearer key needs no signing. The open models
-are priced from their own list, `aws-bedrock`, keyed by catalog id; the
-existing `bedrock` list name unwraps `vendor.model` ids and cannot price
-`qwen.qwen3-coder-next`.
+The four on Responses take GPT's path, so a Codex turn to them is a relay, not
+a translation. A `global.` profile is invocable from any region, no region
+moves it, and it is 10% under `us.`. GLM 5.3 must be one: it has no in-region
+id and no `eu.` or `apac.` profile, so `us.` would break every provider outside
+the US. AWS opens GLM 5.3 only to accounts it approves, and the test account is
+not one (403, "not available for this account", 2026-10-12), so its entry is
+the one Bedrock model never run live.
+
+MiniMax has no Responses on Bedrock (its card lists Invoke, Converse and chat
+completions) and no profile, so it is in-region only, and not served in
+us-west-1. InvokeModel is not used for it: the gateway's InvokeModel path is
+Anthropic's alone. Its output limit is 8K tokens and no remedy caps
+`max_tokens` to a model's limit, but Bedrock takes Claude Code's 32K ask
+(`live-smoke.py`'s `max_tokens` case, 2026-10-12). Two more behaviours, from
+the same day:
+
+- **A `system` message mid-conversation is accepted and silently dropped.**
+  Told a secret word that way, the model answered that it had been told none.
+  So it keeps the `supports_mid_conversation_system: false` its Mantle entry
+  carried, now on this evidence, and the gateway sends such a message as a user
+  turn instead.
+- **Its reasoning arrives inside `content`**, as `<reasoning>…</reasoning>`
+  text, not in a separate field the adapter reads as thinking. A Claude Code
+  user sees it as part of the answer (TBD.md).
+
+The open models are priced from their own list, `aws-bedrock`, keyed by catalog
+id; the existing `bedrock` list name unwraps `vendor.model` ids and cannot
+price `minimax.minimax-m2.5`, there being no `minimax` list.
 
 ## 5. Gemini
 
@@ -137,8 +157,8 @@ One type, `azure-foundry`. The resource address is
 `https://<name>.services.ai.azure.com` (`.openai.azure.com` and
 `.cognitiveservices.azure.com` are accepted too); Claude is served from
 `{endpoint}/anthropic` on Messages, GPT from `{endpoint}/openai` on Responses,
-and DeepSeek, Kimi, Grok, Mistral Large 3, Llama 4 Maverick and gpt-oss from
-`{endpoint}/openai` on chat completions. The key authenticates as the gateway
+and Grok 4.6 and DeepSeek V4 Pro and Flash from `{endpoint}/openai` on chat
+completions. The key authenticates as the gateway
 already sends it -- `x-api-key` on Messages, `Authorization: Bearer` on the
 OpenAI formats -- so no Azure-specific auth exists.
 
@@ -164,36 +184,24 @@ V4.1 Flash, and the Qwen models Foundry offers (only small ones).
   gateway-written signature, and Anthropic verifies every signature, so a
   conversation moved to Claude by routing, a fallback or the person would 400.
   The check is a byte scan, so an ordinary Claude conversation is never parsed.
-- **`/v1/chat/completions` is its own inbound wire**, not a spelling of
-  Responses.
 - **An assistant turn that is only tool calls sends `content: ""`, not `null`.**
   Both are legal; Together's gpt-oss refuses `null` ("prompt cannot be empty").
 - **A translated request takes the provider's path prefix off**, as a relayed
   one does. Gemini's endpoint has no `/v1`, and neither does the ChatGPT backend
   `openai-subscription` points at.
-- **An effort rung the model lacks is moved to one it has**, on a named model
-  whose wire differs from the client's as well as on routed traffic: that body
-  is rewritten by the adapter anyway, so there is no verbatim guarantee to keep.
-  It moves *up* to the next rung the model declares, and down only past its top
-  -- Claude Code's default `high` becomes `xhigh` on Together's Qwen 3.8 Max
-  (low/medium/xhigh), and `max` becomes `high` on Gemini.
-- **A tool-call id that only numbers calls within a response is replaced.**
-  Grok on Bedrock Mantle starts every response at `call_0`, which would leave a
-  conversation with several `tool_use` blocks sharing an id. An id that is only
-  `call_<n>` is shown to the client as one minted from the response; any other
-  (Kimi's `functions.Read:0`, which its model reads back) is kept.
 
 ## 8. Not here, and why
 
 - **OpenRouter as a traffic provider.** Left for later: pass-through only, and
-  the cache question (its backends hold separate caches) is unresolved. The
-  `openrouter` type exists, serving only Jev to the classifier
+  the cache question (its backends hold separate caches) is unresolved. Jev,
+  the one model an `openrouter` type briefly carried, is TypeSafe's
   ([classifier-models.md](classifier-models.md)).
 - **Vertex.** Needs a transport of its own (OAuth from a service account,
   `:streamRawPredict`).
 - **402 as a reason to fall back.** A payment failure is a misconfiguration in
   the same family as a 401, which `health::worth_avoiding` refuses to route
-  around silently; the only host here that sends one is OpenRouter.
+  around silently; the one host known to send one is OpenRouter, which is not
+  in the catalog.
 
 ## 9. Verifying
 
@@ -207,6 +215,7 @@ TUNELOOP_TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/tuneloop_check \
     python3 scripts/live-smoke.py            # or --provider gemini --model gemini-3.8-flash
 ```
 
-Per model: one streaming turn from each client wire (Messages, Responses,
-chat), a two-turn tool call over Messages, and every captured record checked
-for a priced cost. A few cents per full run.
+Per model: one streaming turn from each client wire (Messages and Responses),
+one more over Messages at Claude Code's `max_tokens`, a two-turn tool call over
+Messages, and every captured record checked for a priced cost. A few cents per
+full run.

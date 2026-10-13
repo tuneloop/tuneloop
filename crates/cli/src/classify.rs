@@ -235,18 +235,7 @@ impl<B: BlobStore> Worker<B> {
             Ok(answer) => answer,
             Err(error) => return Outcome::Parse(error.to_string()),
         };
-        let labels = match answer.starts_new_task {
-            // A continuation is labelled as the task it continues, which is
-            // what the request path routes it on. Without this a decision
-            // model -- which labels each message by its own ask -- would file
-            // "ok, go on" as `other`, and the `task_type` breakdown would read
-            // differently under it than under an LLM classifier.
-            Some(p) if p < 0.5 => self
-                .continued_labels(&claimed.id)
-                .await
-                .unwrap_or(answer.labels),
-            _ => answer.labels,
-        };
+        let labels = answer.labels;
 
         let usage = answer.usage;
         // Priced through the same table as served traffic, keyed on the
@@ -276,28 +265,6 @@ impl<B: BlobStore> Worker<B> {
             cost_usd: cost.usd,
             took,
         }
-    }
-
-    /// The previous labelled turn's value for every signal this question
-    /// asks, or `None` -- and the turn's own labels stand -- when there is no
-    /// such turn, it lacks one of them, or the lookup fails. A header signal
-    /// the earlier row carried is not copied: those are read off each
-    /// request, and the merge in `RECORD_CLASSIFICATION` keeps this row's own.
-    async fn continued_labels(&self, request_id: &str) -> Option<Labels> {
-        let prior = match self.store.previous_labels(&self.org_id, request_id).await {
-            Ok(prior) => prior?,
-            Err(error) => {
-                eprintln!("  {request_id}: reading the previous turn's labels: {error}");
-                return None;
-            }
-        };
-        self.question
-            .signal_names()
-            .map(|name| {
-                let value = prior.get(name)?.as_str()?;
-                Some((name.to_string(), value.to_string()))
-            })
-            .collect()
     }
 
     /// Write the outcome back, but only if nothing else got there first.

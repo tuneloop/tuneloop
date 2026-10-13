@@ -55,13 +55,11 @@ pub enum ProviderType {
     AzureFoundry,
     #[serde(rename = "typesafe")]
     Typesafe,
-    #[serde(rename = "openrouter")]
-    Openrouter,
 }
 
 impl ProviderType {
     /// Every type, for the control plane's type picker.
-    pub const ALL: [ProviderType; 12] = [
+    pub const ALL: [ProviderType; 11] = [
         ProviderType::AnthropicSubscription,
         ProviderType::AnthropicPlatform,
         ProviderType::OpenaiSubscription,
@@ -73,7 +71,6 @@ impl ProviderType {
         ProviderType::Gemini,
         ProviderType::AzureFoundry,
         ProviderType::Typesafe,
-        ProviderType::Openrouter,
     ];
 
     /// The spelling in a document, and this type's key in `providers.json`.
@@ -92,7 +89,6 @@ impl ProviderType {
             ProviderType::Gemini => "gemini",
             ProviderType::AzureFoundry => "azure-foundry",
             ProviderType::Typesafe => "typesafe",
-            ProviderType::Openrouter => "openrouter",
         }
     }
 
@@ -200,7 +196,7 @@ struct TypeModel {
     #[serde(default)]
     wire: Option<Wire>,
     /// Where this model is served when not at the type's `base_url`, as a
-    /// template over `{region}` and `{endpoint}`.
+    /// template over `{endpoint}`.
     #[serde(default)]
     base_url: Option<String>,
     #[serde(default)]
@@ -220,7 +216,7 @@ pub struct CatalogModel {
     pub upstream_id: String,
     /// `Some` only when it differs from the type's default wire.
     pub wire: Option<Wire>,
-    /// A template over `{region}` and `{endpoint}`; `None` is the type's.
+    /// A template over `{endpoint}`; `None` is the type's.
     pub base_url: Option<String>,
     pub context_1m: bool,
     pub capabilities: Capabilities,
@@ -378,7 +374,7 @@ mod tests {
     /// deserializes, so the list cannot go stale in the permissive direction.
     #[test]
     fn every_key_in_the_catalog_is_one_something_reads() {
-        const CAPABILITY_KEYS: [(&str, &str); 8] = [
+        const CAPABILITY_KEYS: [(&str, &str); 9] = [
             ("supports_adaptive_thinking", "false"),
             ("supports_effort", "false"),
             ("supports_native_structured_output", "false"),
@@ -387,6 +383,7 @@ mod tests {
             ("max_input_tokens", "1"),
             ("decisions", "\"openai\""),
             ("serves_traffic", "false"),
+            ("verifies_thinking_signatures", "false"),
         ];
         for (key, value) in CAPABILITY_KEYS {
             let parsed: Capabilities =
@@ -441,6 +438,67 @@ mod tests {
                     .any(|ty| ty.spec().model(id).is_some()),
                 "models.{id} is declared and served by no type"
             );
+        }
+    }
+
+    /// OpenCode Go does not verify thinking-block signatures (its doc: replayed
+    /// history is safe there), so each model it serves over Anthropic's wire
+    /// says so, and keeps its own reasoning. No Claude model anywhere says so:
+    /// Anthropic verifies every signature, and the strip is what keeps a
+    /// conversation that passed through another model from 400ing on Claude.
+    #[test]
+    fn only_a_host_measured_not_to_verify_signatures_declares_it() {
+        let go = ProviderType::OpenCodeGo.spec();
+        for model in go
+            .models
+            .iter()
+            .filter(|m| m.wire.unwrap_or(go.wire) == Wire::AnthropicMessages)
+        {
+            let declared = go
+                .model(&model.id)
+                .unwrap()
+                .capabilities
+                .verifies_thinking_signatures;
+            assert_eq!(declared, Some(false), "opencode-go/{}", model.id);
+        }
+        for ty in ProviderType::ALL {
+            for id in ty.spec().model_ids().filter(|id| id.starts_with("claude-")) {
+                let declared = ty
+                    .spec()
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .verifies_thinking_signatures;
+                assert_ne!(declared, Some(false), "{ty}/{id}");
+            }
+        }
+    }
+
+    /// A model's own URL is filled in from `{endpoint}` and nothing else, and
+    /// only on a type whose instances give one, where publish has checked it
+    /// against the type's hosts. A placeholder the compiler does not fill
+    /// would reach the snapshot as written; one filled from an unchecked field
+    /// would let a tenant choose where the sealed credential goes.
+    #[test]
+    fn a_models_url_is_a_template_over_a_checked_endpoint_alone() {
+        for ty in ProviderType::ALL {
+            let spec = ty.spec();
+            for model in &spec.models {
+                let Some(url) = &model.base_url else {
+                    continue;
+                };
+                let rest = url.strip_prefix("{endpoint}").unwrap_or(url);
+                assert!(
+                    !rest.contains('{'),
+                    "{ty}: {}'s base_url `{url}` has a placeholder only `{{endpoint}}` may be",
+                    model.id
+                );
+                assert!(
+                    !url.starts_with("{endpoint}") || spec.endpoint.is_some(),
+                    "{ty}: {}'s base_url names an endpoint the type does not take",
+                    model.id
+                );
+            }
         }
     }
 

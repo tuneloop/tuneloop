@@ -1205,21 +1205,6 @@ fn sign_gemini_turn(messages: &mut [Value]) {
     }
 }
 
-/// Whether a chat-completions tool-call id only numbers the calls within one
-/// response: `call_0`, `call_1`, or a bare index.
-///
-/// Grok on Bedrock Mantle starts again at `call_0` on every response, so a
-/// conversation relayed with those ids holds several `tool_use` blocks with
-/// the same id, and Claude Code pairs results to the wrong call and abandons
-/// them as interrupted. Such an id is still what matches a call's deltas
-/// to each other, but the client is shown one minted from this response's own
-/// id; anything else -- Kimi's `functions.Read:0`, which its
-/// model is trained to read back -- is kept as sent.
-fn numbered_per_response(id: &str) -> bool {
-    let index = id.strip_prefix("call_").unwrap_or(id);
-    !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
-}
-
 /// Which of an encoder's tool slots a chat tool-call delta belongs to.
 ///
 /// By `index` when the host sends one, which is the spec and nearly everyone.
@@ -1745,7 +1730,7 @@ impl ChatEncoder {
         }
 
         let name = entry.name.clone();
-        let id = if entry.id.is_empty() || numbered_per_response(&entry.id) {
+        let id = if entry.id.is_empty() {
             format!("toolu_{}_{slot}", self.message_id)
         } else {
             entry.id.clone()
@@ -2154,7 +2139,7 @@ impl ResponsesEncoder {
             return Vec::new();
         }
         let name = entry.name.clone();
-        let id = if entry.id.is_empty() || numbered_per_response(&entry.id) {
+        let id = if entry.id.is_empty() {
             format!("call_{}_{slot}", self.response_id)
         } else {
             entry.id.clone()
@@ -3759,7 +3744,7 @@ mod tests {
     #[test]
     fn tool_calls_are_keyed_by_index_and_arguments_accumulate() {
         let sse = chat_stream(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_Xk29q","function":{"name":"Bash","arguments":"{\"com"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Bash","arguments":"{\"com"}}]}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"mand\":\"ls\"}"}}]}}]}"#,
             r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
         ]);
@@ -3768,7 +3753,7 @@ mod tests {
             1,
             "one block, not one per delta: {sse}"
         );
-        assert!(sse.contains(r#""id":"call_Xk29q""#), "{sse}");
+        assert!(sse.contains(r#""id":"call_1""#), "{sse}");
         assert!(sse.contains(r#""name":"Bash""#), "{sse}");
         assert!(sse.contains(r#"{\"com"#), "{sse}");
         assert!(sse.contains(r#"mand\":\"ls\"}"#), "{sse}");
@@ -3801,25 +3786,6 @@ mod tests {
             .find(r#""signature":"tuneloop:gemini:CiQBsig""#)
             .expect(&sse);
         assert!(signature_at < sse.find(r#""id":"fc_1""#).unwrap(), "{sse}");
-    }
-
-    /// Grok on Bedrock Mantle, captured 2026-10-08: every response numbers its
-    /// calls from `call_0`. Relayed as sent, the second turn's call had the
-    /// first turn's id and Claude Code abandoned both as interrupted. A
-    /// per-response number is shown to the client as an id of this response's
-    /// own; one that is already unique is not touched.
-    #[test]
-    fn a_call_numbered_per_response_gets_an_id_of_its_own() {
-        let sse = chat_stream(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","function":{"name":"Read","arguments":"{}"}},{"index":1,"id":"call_1","function":{"name":"Bash","arguments":"{}"}}]}}]}"#,
-            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
-        ]);
-        assert!(!sse.contains(r#""id":"call_0""#), "{sse}");
-        assert!(sse.contains(r#""id":"toolu_msg_test_0""#), "{sse}");
-        assert!(sse.contains(r#""id":"toolu_msg_test_1""#), "{sse}");
-        assert!(numbered_per_response("7"));
-        assert!(!numbered_per_response("functions.Read:0"));
-        assert!(!numbered_per_response("call_Xk29q"));
     }
 
     /// The block the client kept comes back as the signature on the call it

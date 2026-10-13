@@ -110,7 +110,6 @@ pub fn router(state: AppState) -> Router {
         // Codex speaks this one. Its `base_url` already ends in `/v1`, so it
         // arrives here exactly as written.
         .route("/v1/responses", post(responses))
-        .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         .route("/v1/route", get(route))
         // The control plane's calls. Not part of the data plane: they
@@ -957,26 +956,6 @@ async fn responses(
     .await
 }
 
-async fn chat_completions(
-    State(state): State<AppState>,
-    key: ApiKey,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    proxy(
-        state,
-        key,
-        Method::POST,
-        &uri,
-        headers,
-        body,
-        Wire::OpenaiChatCompletions,
-        Timings::start(),
-    )
-    .await
-}
-
 /// Anything we did not name explicitly.
 ///
 /// Refused, and recorded. Forwarding used to be the answer -- a gateway that
@@ -1026,12 +1005,6 @@ async fn proxy(
     // makes it cost more.
     timings: Timings,
 ) -> Response {
-    // The body is in the format of the route it arrived on, and resolution must
-    // be asked in that format. Folding chat completions into Responses -- a
-    // leftover of when both were one `Protocol::Openai` -- handed a chat body
-    // to the Responses-to-chat adapter, which found no `input` and sent the
-    // upstream an empty `messages`.
-    let protocol = wire;
     let mut in_flight = InFlight::begin(
         &key.org_id,
         &key.prefix,
@@ -1098,7 +1071,6 @@ async fn proxy(
                 &mut in_flight,
                 &mut timings,
                 wire,
-                protocol,
                 &headers,
                 &body,
             )
@@ -1125,7 +1097,7 @@ async fn proxy(
         let models = RegistryModels::new(
             &key.org.registry,
             &key.org_id,
-            protocol,
+            wire,
             state.health.as_ref(),
             caller,
         );
@@ -1136,7 +1108,7 @@ async fn proxy(
         (None, Some(pick)) => pick.as_str(),
         (None, None) => model.as_str(),
     };
-    let mut resolution = key.org.registry.resolve(serving, protocol);
+    let mut resolution = key.org.registry.resolve(serving, wire);
 
     // A **tier** model that does not resolve is impossible: `check_models`
     // proves every one of them against this registry before the process
@@ -1163,7 +1135,7 @@ async fn proxy(
                 let models = RegistryModels::new(
                     &key.org.registry,
                     &key.org_id,
-                    protocol,
+                    wire,
                     state.health.as_ref(),
                     caller,
                 );
@@ -1179,7 +1151,7 @@ async fn proxy(
                         &Demands::default(),
                     )
                 };
-                resolution = key.org.registry.resolve(&held.model, protocol);
+                resolution = key.org.registry.resolve(&held.model, wire);
             }
         }
     }
@@ -1232,7 +1204,7 @@ async fn proxy(
             &state,
             &key,
             caller,
-            protocol,
+            wire,
             &method,
             uri,
             &headers,
@@ -1302,7 +1274,7 @@ async fn proxy(
     let models = RegistryModels::new(
         &key.org.registry,
         &key.org_id,
-        protocol,
+        wire,
         state.health.as_ref(),
         caller,
     );
@@ -1314,7 +1286,7 @@ async fn proxy(
         return refused_upstream(state.capture.as_ref(), refused);
     }
 
-    let resolved = match key.org.registry.resolve(&next.model, protocol) {
+    let resolved = match key.org.registry.resolve(&next.model, wire) {
         Ok(resolved) => resolved,
         Err(error) => {
             // `check_models` proves every tier option against this registry
@@ -1554,7 +1526,6 @@ async fn route_auto(
     in_flight: &mut InFlight,
     timings: &mut Timings,
     wire: Wire,
-    protocol: Wire,
     headers: &HeaderMap,
     body: &Bytes,
 ) -> (Route, Demands) {
@@ -1606,7 +1577,7 @@ async fn route_auto(
 
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
-    let models = RegistryModels::new(&org.registry, tenant, protocol, health, caller);
+    let models = RegistryModels::new(&org.registry, tenant, wire, health, caller);
 
     if turn.inherits() {
         let (pin, sized) = read_pin(pins, in_flight).await;
@@ -1656,11 +1627,10 @@ async fn route_auto(
             prefixes,
             &org.registry,
             tenant,
-            protocol,
+            wire,
             &lineage,
             now_ms,
             parsed.as_ref(),
-            wire,
             routing.candidates(),
         ),
     );
@@ -1670,7 +1640,6 @@ async fn route_auto(
         sized,
         warmth,
         declared_ttl,
-        labels: pinned_labels,
     } = standing;
     // §2 prices a downgrade against what the target already holds, and this is
     // where that answer joins the decision. Applied after the join because the
@@ -1706,20 +1675,7 @@ async fn route_auto(
             timings.classified(outcome.took);
             // Every field or none: `labels_of` reads one tool call and refuses
             // a partial answer.
-            // The classifier's two answers, combined here rather than in its
-            // prompt: a turn that continues the task in flight routes on the
-            // labels that task was decided on, and only new work on its own.
-            // Only the classifier's signals carry over -- a header signal is
-            // read off this request or not at all -- and a value the pin lacks
-            // is the turn's own. What routing used is what the record and the
-            // next pin carry, so a run of continuations keeps the task's
-            // labels rather than the classifier's per-turn answer.
-            let effective = outcome
-                .labels
-                .clone()
-                .map(|answered| effective_labels(answered, outcome.continues(), &pinned_labels));
-            in_flight.classified_labels = effective.clone();
-            let classification = match effective {
+            let classification = match outcome.labels.clone() {
                 Some(labels) => Classification::Labelled(labels),
                 None => {
                     tracing::warn!(
@@ -2044,34 +2000,25 @@ async fn incumbent_of<'a>(
     // partitioned by it -- see `CacheScope`, which is explicit that a shared
     // scope would make one tenant's warmth an oracle for another's traffic.
     tenant: &str,
-    protocol: Wire,
+    wire: Wire,
     lineage: &tuneloop_core::lineage::Lineage,
     now_ms: u64,
     parsed: Option<&serde_json::Value>,
-    wire: Wire,
     candidates: impl Iterator<Item = &'a str>,
 ) -> Incumbency {
     let key = PinKey::new(tenant, lineage);
     // The size travels beside the lookup rather than inside it: `PinLookup` is
     // the branch table's input and answers *what is this lineage running on*,
     // which a number about the conversation's size is no part of.
-    let (pin, sized, labels) = match pins.read(&key, now_ms).await {
-        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens, pin.signals),
-        Ok(None) => (
-            PinLookup::Missing,
-            None,
-            tuneloop_core::signal::Labels::new(),
-        ),
+    let (pin, sized) = match pins.read(&key, now_ms).await {
+        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
+        Ok(None) => (PinLookup::Missing, None),
         Err(error) => {
             // Degraded, not failed. §8 is explicit that this must not be read
             // as a miss on the inheriting path; on this one the two happen to
             // agree, because neither leaves anything to hold against.
             tracing::warn!(%error, "pin table unavailable on read; deciding with no incumbent");
-            (
-                PinLookup::Unavailable,
-                None,
-                tuneloop_core::signal::Labels::new(),
-            )
+            (PinLookup::Unavailable, None)
         }
     };
 
@@ -2079,15 +2026,15 @@ async fn incumbent_of<'a>(
     // before any arithmetic -- so neither needs candidate warmth either, and the
     // probes below are naturally scoped to the requests that can use them.
     let (PinLookup::Found(model), Some(value)) = (&pin, parsed) else {
-        return Incumbency::inherited(pin, sized, labels);
+        return Incumbency::inherited(pin, sized);
     };
 
     // The incumbent has to resolve before it can be probed, because the scope
     // is the provider's own identity for it. A pinned model the registry no
     // longer serves has nothing to probe and nothing to hold: `arbitrate`
     // reaches the same place through §3's orphan rule.
-    let Ok(resolved) = registry.resolve(model, protocol) else {
-        return Incumbency::inherited(pin.clone(), sized, labels);
+    let Ok(resolved) = registry.resolve(model, wire) else {
+        return Incumbency::inherited(pin.clone(), sized);
     };
     let scope = CacheScope::new(tenant, &resolved.provider_id, &resolved.upstream_model);
     let anchors: Anchors = cache::anchors_of(value, wire);
@@ -2112,7 +2059,7 @@ async fn incumbent_of<'a>(
         }
         // A candidate the registry does not serve is `target_unresolvable` and
         // never becomes a target. No entry, and `Models::warmth` reads it cold.
-        let Ok(resolved) = registry.resolve(candidate, protocol) else {
+        let Ok(resolved) = registry.resolve(candidate, wire) else {
             continue;
         };
         scopes.insert(
@@ -2157,7 +2104,6 @@ async fn incumbent_of<'a>(
 
     Incumbency {
         declared_ttl: anchors.declared_tip_ttl_ms().map(CacheTtl::from_ms),
-        labels,
         pin: pin.clone(),
         incumbent: Incumbent::Running {
             model: model.clone(),
@@ -2195,26 +2141,17 @@ struct Incumbency {
     /// The TTL on the client's last breakpoint, read off the same `Anchors`
     /// the probes used. See [`write_ttl`] for what it decides.
     declared_ttl: Option<CacheTtl>,
-    /// What the decision this lineage runs on was labelled. A turn the
-    /// classifier says continues the task in flight is routed on these rather
-    /// than on its own labels.
-    labels: tuneloop_core::signal::Labels,
 }
 
 impl Incumbency {
     /// Nothing to hold against, and therefore nothing to price.
-    fn inherited(
-        pin: PinLookup,
-        sized: Option<u64>,
-        labels: tuneloop_core::signal::Labels,
-    ) -> Self {
+    fn inherited(pin: PinLookup, sized: Option<u64>) -> Self {
         Self {
             pin,
             incumbent: Incumbent::None,
             sized,
             warmth: HashMap::new(),
             declared_ttl: None,
-            labels,
         }
     }
 }
@@ -2472,9 +2409,14 @@ fn outbound_for(
     // A conversation that passed through a non-Anthropic model carries thinking
     // blocks Anthropic never signed, and an Anthropic-format upstream verifies
     // every signature it is sent. Removed before the body goes anywhere that
-    // checks; the captured request stays the client's own bytes.
+    // checks; the captured request stays the client's own bytes. Not for a host
+    // the catalog says does not check (OpenCode Go), whose models would lose
+    // their own reasoning for nothing.
     let stripped;
-    let client_body = if resolved.translate.is_none() && resolved.wire == Wire::AnthropicMessages {
+    let client_body = if resolved.translate.is_none()
+        && resolved.wire == Wire::AnthropicMessages
+        && resolved.capabilities.verifies_thinking_signatures != Some(false)
+    {
         match peek::strip_unverifiable_thinking(client_body) {
             Some(rewritten) => {
                 stripped = Bytes::from(rewritten);
@@ -3039,28 +2981,6 @@ fn stored_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, Str
     )
 }
 
-/// The classifier's labels as a turn is routed on them. New work stands on its
-/// own answer; a continuation takes the pinned value of each signal the
-/// classifier answers, and its own where the pin has none. Only those signals:
-/// a header signal is read off the current request or not at all, so a value
-/// one turn sent is never carried into a turn that did not.
-fn effective_labels(
-    answered: tuneloop_core::signal::Labels,
-    continues: bool,
-    pinned: &tuneloop_core::signal::Labels,
-) -> tuneloop_core::signal::Labels {
-    if !continues {
-        return answered;
-    }
-    answered
-        .into_iter()
-        .map(|(signal, own)| {
-            let value = pinned.get(&signal).cloned().unwrap_or(own);
-            (signal, value)
-        })
-        .collect()
-}
-
 /// Take the betas this provider refuses whole requests for out of the header.
 /// The record keeps what the client sent; see `upstream_headers`.
 fn drop_refused_betas(headers: &mut HeaderMap, resolved: &Resolved) {
@@ -3127,7 +3047,7 @@ fn sign_bedrock(
             session_token: session_token.as_deref(),
             region,
         },
-        bedrock_req::signing_service(host),
+        bedrock_req::SERVICE,
         host,
         path,
         uri.query().unwrap_or(""),
@@ -3878,6 +3798,21 @@ mod tests {
         assert!(!String::from_utf8_lossy(&out.body).contains("\"thinking\":\"glm\""));
     }
 
+    /// A host that does not verify signatures -- OpenCode Go, serving Kimi or
+    /// Qwen over Anthropic's wire -- gets a model's own unsigned reasoning back
+    /// rather than losing it on every turn. The strip is for upstreams that
+    /// would 400 on it, and only those.
+    #[test]
+    fn a_host_that_does_not_verify_signatures_keeps_the_thinking() {
+        let mut resolved = provider(false, Credential::ApiKey("sk".to_string()));
+        resolved.capabilities.verifies_thinking_signatures = Some(false);
+        let body = r#"{"model":"kimi-k3","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"kimi","signature":""},{"type":"text","text":"hello"}]},{"role":"user","content":"again"}]}"#;
+        let (out, _) = outbound(&resolved, "/v1/messages", body);
+        let sent = json(&out.body);
+        assert_eq!(sent["messages"][1]["content"][0]["type"], "thinking");
+        assert_eq!(sent["messages"][1]["content"][0]["thinking"], "kimi");
+    }
+
     /// Gemini's OpenAI endpoint is `/v1beta/openai/chat/completions`: the
     /// provider strips `/v1`, and that must hold for the path translation
     /// builds, not only for one a client sent.
@@ -3904,34 +3839,30 @@ mod tests {
         assert_eq!(out.headers[http::header::AUTHORIZATION], "Bearer g");
     }
 
-    /// An open-weight model on Bedrock is on `bedrock-mantle`, which has no
-    /// `/openai` segment: the model's own endpoint is used as it is.
+    /// MiniMax has no Responses on Bedrock, so a Claude Code turn to it is
+    /// translated to chat completions, on the same `bedrock-runtime` host and
+    /// `/openai` segment as GPT.
     #[test]
-    fn a_mantle_model_is_reached_at_its_own_endpoint() {
-        let resolved = Resolved {
-            wire: Wire::OpenaiChatCompletions,
-            base_url: "https://bedrock-mantle.us-east-1.api.aws".to_string(),
-            translate: Some(translate::Translation::new(
+    fn a_chat_model_on_bedrock_is_reached_under_runtimes_openai_path() {
+        let resolved = bedrock(
+            Wire::OpenaiChatCompletions,
+            "minimax.minimax-m2.5",
+            Some(translate::Translation::new(
                 Wire::AnthropicMessages,
                 Wire::OpenaiChatCompletions,
             )),
-            ..bedrock(
-                Wire::OpenaiChatCompletions,
-                "qwen.qwen3-coder-480b-a35b-instruct",
-                None,
-            )
-        };
+        );
         let (out, in_flight) = outbound(
             &resolved,
             "/v1/messages",
-            r#"{"model":"qwen3-coder","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"minimax-m2.5","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
         );
-        assert_eq!(out.uri.host(), Some("bedrock-mantle.us-east-1.api.aws"));
-        assert_eq!(out.uri.path(), "/v1/chat/completions");
         assert_eq!(
-            json(&out.body)["model"],
-            "qwen.qwen3-coder-480b-a35b-instruct"
+            out.uri.host(),
+            Some("bedrock-runtime.us-east-1.amazonaws.com")
         );
+        assert_eq!(out.uri.path(), "/openai/v1/chat/completions");
+        assert_eq!(json(&out.body)["model"], "minimax.minimax-m2.5");
         assert!(!in_flight.event_stream);
         assert_eq!(out.headers[http::header::AUTHORIZATION], "Bearer br-token");
     }
@@ -4291,7 +4222,6 @@ providers:
             &mut flight,
             &mut timings,
             Wire::AnthropicMessages,
-            Wire::AnthropicMessages,
             headers,
             &Bytes::from(body.to_string()),
         )
@@ -4345,7 +4275,6 @@ providers:
             None,
             &mut flight,
             &mut timings,
-            Wire::AnthropicMessages,
             Wire::AnthropicMessages,
             headers,
             &Bytes::from(body.to_string()),
@@ -4690,6 +4619,57 @@ providers:
             Some("upstream_stream_truncated")
         );
         server.abort();
+    }
+
+    /// Chat completions is an upstream format only. No client this gateway
+    /// onboards sends it, and none could be served beyond a chat-completions
+    /// model, since nothing reads a chat body into another format. So a chat
+    /// client is refused by the catch-all even when the model it names speaks
+    /// chat itself, and the upstream is never asked.
+    #[tokio::test]
+    async fn a_chat_completions_client_is_refused_even_for_a_chat_model() {
+        use tower::ServiceExt;
+
+        // Unroutable on purpose: a request that got this far would come back
+        // as a 502 rather than the refusal.
+        let config = tuneloop_core::config::Config::from_yaml(
+            "providers:\n  - id: together\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:1\n    models: [{id: m, upstream_id: m}]\naliases: []\n",
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"together/m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("`POST /v1/chat/completions` is not a route this gateway serves"),
+            "{body}"
+        );
     }
 
     /// The incident as Fireworks actually sent it, over the Responses wire:
@@ -5179,50 +5159,6 @@ providers:
         )
     }
 
-    /// A continuation routes on the task's labels, and those are what the
-    /// record and the next pin carry -- so a run of continuations keeps them
-    /// rather than drifting to the classifier's per-turn answer. A header
-    /// signal on the pin is never carried into a turn that did not send it.
-    #[test]
-    fn a_continuation_keeps_the_tasks_labels_and_no_stale_header() {
-        let labels = |pairs: &[(&str, &str)]| -> tuneloop_core::signal::Labels {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
-        };
-        let pinned = labels(&[
-            ("task_type", "coding:implement"),
-            ("complexity", "substantial"),
-            ("repo", "acme/api"),
-        ]);
-        let answered = labels(&[("task_type", "other"), ("complexity", "trivial")]);
-
-        let continued = effective_labels(answered.clone(), true, &pinned);
-        assert_eq!(
-            continued,
-            labels(&[
-                ("task_type", "coding:implement"),
-                ("complexity", "substantial")
-            ])
-        );
-        assert_eq!(effective_labels(answered.clone(), false, &pinned), answered);
-        assert_eq!(
-            effective_labels(answered.clone(), true, &Default::default()),
-            answered,
-            "nothing pinned, nothing to continue"
-        );
-
-        let mut flight =
-            InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
-        flight.classified_labels = Some(continued);
-        assert_eq!(
-            flight.labels().unwrap()["task_type"],
-            "coding:implement",
-            "the record and the pin carry what routing used"
-        );
-    }
-
     /// A classifier pointed at an upstream that accepts the connection and then
     /// says nothing, so the deadline is the only thing that can end the call.
     ///
@@ -5684,7 +5620,6 @@ providers:
             &flight.lineage,
             now_ms,
             Some(&value),
-            Wire::AnthropicMessages,
             routing.candidates(),
         )
         .await;

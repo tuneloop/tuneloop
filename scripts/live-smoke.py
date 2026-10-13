@@ -5,8 +5,9 @@ Every other check in this directory stands a mock upstream up, and that is the
 right default: a mock can assert what the gateway *sent*. What it cannot say is
 whether the provider accepts it -- whether Gemini takes the tool schema Claude
 Code writes, whether Together's GLM answers a second turn after a tool call,
-whether Bedrock's Mantle host signs the way we think. This is the check that
-answers those, and it costs money, so it is never run by anything but a person.
+whether Bedrock takes the `max_tokens` Claude Code asks for from a model with
+an 8K output limit. This is the check that answers those, and it costs money,
+so it is never run by anything but a person.
 
 Keys come from the environment, by name, and are sealed by `router publish`
 exactly as `gateway.py` does for the mocks: nothing here reads or prints one.
@@ -19,8 +20,10 @@ exactly as `gateway.py` does for the mocks: nothing here reads or prints one.
 A provider whose variables are unset is skipped and says so. Each model gets:
 
 * a one-line streaming turn from each client wire it can be reached on --
-  Anthropic Messages (Claude Code, pi), Responses (Codex) and, for a
-  chat-completions model, chat completions itself;
+  Anthropic Messages (Claude Code, pi) and Responses (Codex);
+* the same turn over Messages at the `max_tokens` Claude Code sends, which is
+  past some models' output limit: a host that refuses it rather than capping
+  fails every Claude Code turn;
 * a two-turn tool call over Messages: the model is made to call a tool, and the
   result is sent back. Most adapter bugs only show on the second turn, where
   the first turn's tool call and reasoning have to survive the round trip;
@@ -45,6 +48,8 @@ import gateway
 
 PORT = 4351
 BASE = f"http://127.0.0.1:{PORT}"
+# What Claude Code asks for on every turn.
+CLAUDE_CODE_MAX_TOKENS = 32000
 
 
 def origin(url):
@@ -72,13 +77,13 @@ PROVIDERS = {
             "  - id: bedrock\n    type: bedrock\n    region: us-east-1\n"
             "    bearer_token_env: AWS_BEARER_TOKEN_BEDROCK\n"
         ),
-        # Claude through InvokeModel, GPT on runtime's /openai, open models on
-        # Mantle's /v1 and /openai/v1, and the newest on runtime as global
-        # profiles: one of each route.
+        # Claude through InvokeModel, and everything else on runtime's
+        # /openai: GPT and the open models as global profiles over Responses,
+        # and MiniMax, in-region only, over chat completions.
         # gpt-5.5 rather than 5.4: Bedrock's streaming Responses for gpt-5.4
         # stalls after `response.created` (TBD.md).
-        "models": ["claude-haiku-4-5", "gpt-5.5", "qwen3-coder-next", "glm-5", "deepseek-v3.2",
-                   "gpt-oss-120b", "grok-4.3", "kimi-k3"],
+        "models": ["claude-haiku-4-5", "gpt-5.5", "glm-5.3", "kimi-k3", "grok-4.6", "grok-4.7",
+                   "minimax-m2.5"],
     },
     "azure": {
         "env": ["AZURE_QWEN_KEY", "AZURE_QWEN_ENDPOINT"],
@@ -211,8 +216,8 @@ class Results:
         return [r for r in self.rows if not r[2]]
 
 
-def run_model(gateway_model, wires, key, results):
-    """`gateway_model` is `provider/model`; `wires` are the client wires to try."""
+def run_model(gateway_model, key, results):
+    """`gateway_model` is `provider/model`."""
     say = "Reply with exactly one word: pong"
 
     status, sse = post("/v1/messages", key, {
@@ -222,33 +227,24 @@ def run_model(gateway_model, wires, key, results):
     results.add(gateway_model, "messages: one turn", status == 200 and "message_stop" in sse,
                 f"{status} {text.strip()[:40]!r}" if status == 200 else f"{status} {sse[:200]}")
 
-    if "openai_responses" in wires:
-        status, sse = post("/v1/responses", key, {
-            "model": gateway_model, "stream": True, "max_output_tokens": 400,
-            "input": [{"role": "user", "content": say}]})
-        # `incomplete` is a finished stream too: a reasoning model can spend the
-        # whole budget thinking, which is the model's answer, not a failure.
-        done = any(isinstance(d, dict) and d.get("type") in ("response.completed", "response.incomplete")
-                   for _, d in events(sse))
-        results.add(gateway_model, "responses: one turn", status == 200 and done,
-                    str(status) if status == 200 else f"{status} {sse[:200]}")
+    # The reply is one word, so the size of the ask costs nothing; only a host
+    # that refuses it outright fails here.
+    status, sse = post("/v1/messages", key, {
+        "model": gateway_model, "stream": True, "max_tokens": CLAUDE_CODE_MAX_TOKENS,
+        "messages": [{"role": "user", "content": say}]})
+    results.add(gateway_model, f"messages: max_tokens {CLAUDE_CODE_MAX_TOKENS}",
+                status == 200 and "message_stop" in sse,
+                str(status) if status == 200 else f"{status} {sse[:200]}")
 
-    if "openai_chat_completions" in wires:
-        status, sse = post("/v1/chat/completions", key, {
-            "model": gateway_model, "stream": True, "max_tokens": 400,
-            "stream_options": {"include_usage": True},
-            "messages": [{"role": "user", "content": say}]})
-        if status == 404 and "nothing converts from openai_chat_completions" in sse:
-            # No adapter reads chat completions into another format, and the
-            # gateway says so rather than guessing. Not this model's failure.
-            print(f"  n/a  {gateway_model:<34} {'chat: one turn':<28} no adapter from chat to its wire")
-        else:
-            # `[DONE]` is a convention, not the protocol: Bedrock's Mantle host
-            # ends its streams without one. A finish reason is what says it ended.
-            finished = any(isinstance(d, dict) and any(c.get("finish_reason") for c in d.get("choices") or [])
-                           for _, d in events(sse))
-            results.add(gateway_model, "chat: one turn", status == 200 and finished,
-                        str(status) if status == 200 else f"{status} {sse[:200]}")
+    status, sse = post("/v1/responses", key, {
+        "model": gateway_model, "stream": True, "max_output_tokens": 400,
+        "input": [{"role": "user", "content": say}]})
+    # `incomplete` is a finished stream too: a reasoning model can spend the
+    # whole budget thinking, which is the model's answer, not a failure.
+    done = any(isinstance(d, dict) and d.get("type") in ("response.completed", "response.incomplete")
+               for _, d in events(sse))
+    results.add(gateway_model, "responses: one turn", status == 200 and done,
+                str(status) if status == 200 else f"{status} {sse[:200]}")
 
     # The second turn is the one that breaks: the first turn's tool call, and
     # any reasoning that came with it, go back upstream.
@@ -316,10 +312,7 @@ def main():
         for name in chosen:
             print(f"── {name} " + "─" * (60 - len(name)))
             for model in models_for[name]:
-                # Every model is reachable from every client wire the
-                # translation table connects; Responses and chat are only
-                # tried where they are the model's own or the cheap case.
-                run_model(f"{name}/{model}", {"openai_responses", "openai_chat_completions"}, key, results)
+                run_model(f"{name}/{model}", key, results)
 
         time.sleep(1.5)
         print("── captured ─────────────────────────────────────────────")

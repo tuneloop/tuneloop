@@ -647,8 +647,7 @@ struct Found {
 /// An OpenAI-format model on Bedrock that names none is on `bedrock-runtime`
 /// under `/openai`, which is how every snapshot published before models could
 /// carry an endpoint spells it. Deciding that here rather than in the relay
-/// keeps one answer to "what URL is this model at" for every caller, and leaves
-/// a model on Bedrock's other host, `bedrock-mantle`, free to say so.
+/// keeps one answer to "what URL is this model at" for every caller.
 fn model_base_url(provider: &ResolvedProvider, wire: Wire, own: Option<String>) -> String {
     match own {
         Some(url) => url,

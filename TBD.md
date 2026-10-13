@@ -373,12 +373,6 @@ keeps and returns for us (its reasoning items are OpenAI ciphertext), so every t
 sends to Gemini carries `skip_thought_signature_validator`. Google documents that as working at some
 cost to reasoning quality. Unmeasured; a real fix needs a reasoning item Codex echoes back.
 
-### SigV4 to `bedrock-mantle` is unverified
-An AWS access key signs for service `bedrock-mantle` on the Mantle host (`bedrock::signing_service`),
-as AWS's examples and its IAM action (`bedrock-mantle:CreateInference`) imply. Only a Bedrock API key
-(bearer, no signing) has been exercised live. A `bedrock` provider holding an access key and serving
-a Mantle model may 403 until this is checked.
-
 ### Bedrock Claude on a geographic profile is priced 10% low
 Bedrock bills a geographic (`us.`, `eu.`, `apac.`) inference profile at 10% over the `global.` one,
 and the catalog's Claude entries are geographic profiles priced at Anthropic's list rate, which is
@@ -391,6 +385,19 @@ Directly against `bedrock-runtime`, a streaming Responses request for `us.openai
 `response.created` and nothing more, while `gpt-5.5` and `gpt-6-luna` stream to completion and the
 same request non-streaming answers. Bedrock's to fix; until it does, a Codex turn to
 `bedrock/gpt-5.4` hangs until the client gives up.
+
+### GLM 5.3 on Bedrock has never been run
+AWS opens `global.zai.glm-5.3` only to accounts it approves, and ours answers 403 ("not available
+for this account", 2026-10-12). The catalog entry follows the model card and the AWS launch post
+(Responses on `bedrock-runtime …/openai/v1`, 1M context), but no request has been served.
+`live-smoke.py --provider bedrock` fails its four GLM cases until the account is approved.
+
+### MiniMax on Bedrock shows its reasoning as text
+`minimax.minimax-m2.5` on `bedrock-runtime`'s chat completions puts its reasoning in `content`,
+wrapped in `<reasoning>…</reasoning>` and split across several such spans, rather than in
+`reasoning_content`, which the chat adapter turns into a thinking block. A Claude Code turn on it
+therefore opens with the model's reasoning as visible text. Whether Bedrock has a request field
+that separates it is unchecked. The other fix is parsing the tags in the adapter for this model.
 
 ### A catalog change reaches an organization only when it republishes
 The gateway serves snapshots and never reads the catalog, so a change that lives in catalog data --
@@ -408,13 +415,16 @@ reads cold. Which side is wrong is unverified.
 Correct by design, but it leaves no way to pin a label when testing rules apart from the classifier.
 
 ### Classifier
-- **`classifier_new_task` is in the spool record only**, not a `requests` column, so the usage
-  screen cannot show how often a turn was routed on its lineage's pinned labels.
-- **Accuracy on real traffic is unmeasured.** The comparison in docs/classifier-models.md §5 is eight
-  synthetic turns. Replay captured Claude Code turns through each classifier before choosing one for
-  production.
-- **Jev on OpenRouter is a preview.** OpenRouter documents `/api/alpha/decisions`; this gateway uses
-  the TypeSafe-compatible `/v1/systemone`. Either may change before it leaves preview.
+- **opencode's `[Current time: …]` prefix reaches the classifier as part of the ask.** The
+  extractor strips Claude Code's reminders and Codex's environment block, not this. Under the
+  per-signal prompt Haiku reads a follow-up like "[Current time: …] use your judgment" as harness
+  machinery and labels it `other` more often than before: four fewer of 51 production follow-ups kept
+  their task (docs/classifier-models.md §4). Strip the prefix in `classify::extract`, and re-run
+  `scripts/classifier-replay.py --prod --ids …` on the same sample to confirm.
+- **The decision models and Haiku disagree on `complexity`** on 30–60% of turns. Nothing measured
+  says which is right. Settle it before routing on complexity with a decision classifier.
+- **A pasted error with no task in flight moved from `coding:debug` to `other`** in early spool
+  replays (one turn). It's small, but on a seed ladder `other` goes to the default tier.
 
 ## Carried from the plan
 

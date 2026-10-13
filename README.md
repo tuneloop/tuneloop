@@ -6,7 +6,7 @@ Two processes over one Postgres:
 
 | | What it is | Where it lives |
 |---|---|---|
-| **gateway** (`tuneloop-gateway`) | The data plane. Proxies `/v1/messages`, `/v1/responses`, `/v1/chat/completions`, captures every request and response in full, and routes between models. Rust. | `crates/` |
+| **gateway** (`tuneloop-gateway`) | The data plane. Proxies `/v1/messages` and `/v1/responses`, captures every request and response in full, and routes between models. Rust. | `crates/` |
 | **control plane** | The web app. Organizations, people, providers, credentials, models, routing and gateway keys — all rows, so onboarding is a form rather than a redeploy. TypeScript. | `control-plane/` |
 | `router` | The CLI: read what was captured, migrate, publish a configuration from a file, mint keys, run the classifier. | `crates/cli/` |
 

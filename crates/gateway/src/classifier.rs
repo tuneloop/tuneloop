@@ -84,10 +84,6 @@ pub struct Outcome {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: Option<f64>,
-    /// The probability the turn starts a new task (a decision model's), or
-    /// 1.0 / 0.0 (an LLM's answer). `None` when the call did not say, which
-    /// reads as new: the labels then stand on their own.
-    pub starts_new_task: Option<f64>,
 }
 
 impl Outcome {
@@ -102,15 +98,7 @@ impl Outcome {
             input_tokens: 0,
             output_tokens: 0,
             cost_usd: None,
-            starts_new_task: None,
         }
-    }
-
-    /// Whether this turn continues the task in flight, by the classifier's own
-    /// answer. Below one half: the coin-flip cases go to "new", because the
-    /// expensive mistake is the escalation a continuation would hold back.
-    pub fn continues(&self) -> bool {
-        self.starts_new_task.is_some_and(|p| p < 0.5)
     }
 
     /// Whether this ran out of time, as opposed to answering badly. §8 gives
@@ -278,7 +266,6 @@ impl Classifier {
 
         Outcome {
             labels: Some(answer.labels),
-            starts_new_task: answer.starts_new_task,
             fingerprint: Some(self.question.fingerprint().to_string()),
             model: self.model_id.clone(),
             status: OK,
@@ -437,12 +424,14 @@ mod tests {
     /// classifier is built -- at publish -- not on every call.
     #[test]
     fn a_model_without_structured_output_cannot_classify_over_openais_wires() {
-        let mut gpt_oss = bedrock();
-        gpt_oss.wire = Wire::OpenaiChatCompletions;
-        gpt_oss.base_url = "https://bedrock-mantle.us-east-1.api.aws".to_string();
-        gpt_oss.capabilities.supports_native_structured_output = Some(false);
+        // Any chat-completions model that declares none; the name is not the
+        // point.
+        let mut chat = bedrock();
+        chat.wire = Wire::OpenaiChatCompletions;
+        chat.base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/openai".to_string();
+        chat.capabilities.supports_native_structured_output = Some(false);
         assert!(matches!(
-            Endpoint::resolve(ClassifierKind::Llm, "bedrock/gpt-oss-120b", &gpt_oss),
+            Endpoint::resolve(ClassifierKind::Llm, "bedrock/chat-model", &chat),
             Err(classify::EndpointError::Unsupported { .. })
         ));
 
@@ -453,8 +442,8 @@ mod tests {
         assert!(Endpoint::resolve(ClassifierKind::Llm, "bedrock-claude-haiku-4-5", &haiku).is_ok());
     }
 
-    /// AWS access keys sign the call for the host's own service, rather than
-    /// being refused as they were when only a Bedrock API key worked.
+    /// AWS access keys sign the call for Bedrock, rather than being refused as
+    /// they were when only a Bedrock API key worked.
     #[test]
     fn an_access_key_signs_the_classifier_call() {
         let mut aws = bedrock();
@@ -491,21 +480,6 @@ mod tests {
             "{authorization}"
         );
         assert!(call.headers.iter().any(|(name, _)| *name == "x-amz-date"));
-    }
-
-    /// A continuation is the classifier saying so, below one half; a coin
-    /// flip, or no answer at all, is new work, because a held-back escalation
-    /// is the expensive mistake.
-    #[test]
-    fn only_a_confident_continuation_keeps_the_pinned_labels() {
-        let with = |p: Option<f64>| Outcome {
-            starts_new_task: p,
-            ..Outcome::failed("m", OK, String::new(), Duration::ZERO)
-        };
-        assert!(with(Some(0.03)).continues());
-        assert!(!with(Some(0.5)).continues());
-        assert!(!with(Some(0.97)).continues());
-        assert!(!with(None).continues());
     }
 
     /// A body turn detection called a turn start and the extractor found no ask
