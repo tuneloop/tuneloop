@@ -100,9 +100,17 @@ and are replaced with ids minted from the response.
 | Client | How it asks | What reaches the model |
 |---|---|---|
 | Codex | `model_reasoning_effort` → `reasoning.effort` | relayed to OpenAI; converted to `output_config.effort` for Claude, or a thinking budget where effort is unsupported (Haiku) |
-| opencode (Messages) | `--variant high` → `thinking.budget_tokens` | a budget; adaptive thinking plus effort on Opus 5.5 |
-| pi (Messages) | `--thinking <level>` → `thinking.budget_tokens` (8192 at the default) | the same; on Gemini the converted effort is clamped to `high` |
+| opencode 2.x (Messages) | `--variant high` → adaptive thinking plus `effort`, read from the model id: a budget only for an id that parses as Claude 3.7 or 4.0–4.5 | as sent; a budget on Haiku 4.5 |
+| opencode 1.17 (Messages) | `--variant high` → `thinking.budget_tokens` (captured) | a budget; adaptive thinking on the models that refuse one |
+| pi (Messages), `forceAdaptiveThinking: true` | `--thinking <level>` → adaptive thinking plus `output_config.effort` | as sent; a budget on Haiku 4.5, the effort lowered to `high` on Gemini |
+| pi (Messages), without it | `--thinking <level>` → `thinking.budget_tokens` (8192 at the default) | a budget; adaptive thinking on the models that refuse one |
 | pi (Responses) | `reasoning.effort` | as Codex |
+
+pi decides between a budget and adaptive thinking by `compat.forceAdaptiveThinking`
+alone, which its built-in Claude 5 entries set and a `models.json` provider does
+not (`packages/ai/src/api/anthropic-messages.ts`, pi 1.1). opencode decides from
+the model id (`packages/core/src/variant.ts`, 2.0.29), so `tuneloop-auto`, which
+names no Claude version, gets adaptive thinking.
 
 ## 6. Verified
 

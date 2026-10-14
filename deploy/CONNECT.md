@@ -314,7 +314,7 @@ pi has no environment variable for a base URL. Add a provider to
       "baseUrl": "https://gateway-int.tuneloop.io",
       "api": "anthropic-messages",
       "apiKey": "$TUNELOOP_API_KEY",
-      "compat": { "sendSessionAffinityHeaders": true },
+      "compat": { "sendSessionAffinityHeaders": true, "forceAdaptiveThinking": true },
       "models": [
         { "id": "tuneloop-auto", "reasoning": true, "contextWindow": 200000, "maxTokens": 32000 },
         { "id": "bedrock/claude-opus-5-5", "reasoning": true, "contextWindow": 1000000, "maxTokens": 32000 }
@@ -336,9 +336,12 @@ pi -p "next prompt" -c        # continue the last session headlessly
   It makes pi send its session id as `x-session-affinity`. Without it pi names
   no session, and auto routing sends every request to the default tier, or to
   the tier an `x-tuneloop-*` header rule names. Nothing is classified.
-- `--thinking <level>` sets effort. pi sends it as a thinking budget, and the
-  gateway restates it for each model, as adaptive thinking on Opus 5.5 or as
-  an effort level Gemini accepts.
+- **`forceAdaptiveThinking: true` makes `--thinking <level>` an effort.** pi
+  then sends adaptive thinking with `output_config.effort`, the shape Claude
+  Code sends, and the gateway restates it where a model needs another (a
+  budget on Haiku 4.5, a lower level on Gemini). Without it pi takes a gateway
+  model for an older Claude and sends a thinking budget, which the Claude 5
+  models refuse; the gateway converts that to adaptive thinking.
 - pi lists only the models `models.json` names. Any id from the
   [list](#complete-list-of-supported-models) works.
 - Use `api: "openai-responses"` with `baseUrl` ending in `/v1` if you prefer the
