@@ -2989,13 +2989,19 @@ mod tests {
     }
 
     fn call_events(index: u32, call_id: &str) -> Vec<String> {
+        bash_call(index, call_id, "ls")
+    }
+
+    fn bash_call(index: u32, call_id: &str, command: &str) -> Vec<String> {
         vec![
             format!(
                 r#"{{"type":"response.output_item.added","output_index":{index},
                     "item":{{"type":"function_call","call_id":"{call_id}","name":"Bash"}}}}"#
             ),
-            r#"{"type":"response.function_call_arguments.delta","delta":"{\"command\":\"ls\"}"}"#
-                .to_string(),
+            format!(
+                r#"{{"type":"response.function_call_arguments.delta","output_index":{index},
+                    "delta":"{{\"command\":\"{command}\"}}"}}"#
+            ),
             format!(
                 r#"{{"type":"response.output_item.done","output_index":{index},
                     "item":{{"type":"function_call"}}}}"#
@@ -3009,7 +3015,9 @@ mod tests {
                 r#"{{"type":"response.output_item.added","output_index":{index},
                     "item":{{"type":"message"}}}}"#
             ),
-            format!(r#"{{"type":"response.output_text.delta","delta":"{text}"}}"#),
+            format!(
+                r#"{{"type":"response.output_text.delta","output_index":{index},"delta":"{text}"}}"#
+            ),
             format!(
                 r#"{{"type":"response.output_item.done","output_index":{index},
                     "item":{{"type":"message"}}}}"#
@@ -3288,6 +3296,152 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("tuneloop:responses:"));
+    }
+
+    // ---- output items that overlap ----
+    //
+    // A Responses stream may open an item before the one ahead of it is done.
+    // Fireworks does it on every turn with more than one item: it streams each
+    // item's content in order and sends all the `done` events at the end.
+    // Meta does it with parallel calls. Anthropic streams one block at a time,
+    // and Claude Code keeps the last block it saw at an index, so overlapping
+    // items that shared one cost GLM 5.3 every reasoning item, preamble and
+    // all but the last parallel call on 2026-10-14.
+
+    /// Anthropic's order: each block starts after the one before it stopped,
+    /// numbered from 0, and every block that starts stops.
+    fn assert_one_block_at_a_time(sse: &str) {
+        let mut open: Option<u64> = None;
+        let mut next = 0;
+        for v in payloads(sse) {
+            let index = v["index"].as_u64();
+            match v["type"].as_str().unwrap_or("") {
+                "content_block_start" => {
+                    assert_eq!(open, None, "block {index:?} started inside another\n{sse}");
+                    assert_eq!(index, Some(next), "{sse}");
+                    open = index;
+                    next += 1;
+                }
+                "content_block_delta" => assert_eq!(index, open, "{sse}"),
+                "content_block_stop" => {
+                    assert_eq!(index, open, "{sse}");
+                    open = None;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(open, None, "a block never stopped\n{sse}");
+    }
+
+    /// The events of `items`, each one's content in turn and then every
+    /// `done` together, the way Fireworks streams them.
+    fn dones_last(items: Vec<Vec<String>>) -> Vec<String> {
+        let mut dones = Vec::new();
+        let mut events = Vec::new();
+        for mut item in items {
+            dones.push(item.pop().expect("an item ends with its done"));
+            events.extend(item);
+        }
+        events.extend(dones);
+        stream(vec![events])
+    }
+
+    fn fireworks_turn(events: &[String]) -> (String, Value) {
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(fireworks_glm(), &events);
+        let turn = crate::fold::anthropic_message(sse.as_bytes()).unwrap()["content"].clone();
+        (sse, turn)
+    }
+
+    #[test]
+    fn reasoning_still_open_when_the_call_starts_is_carried() {
+        let (sse, turn) = fireworks_turn(&dones_last(vec![
+            summary_events(
+                0,
+                &[
+                    &["Committed. ", "Now summarize ", "the fixes."],
+                    &["Then stop."],
+                ],
+                GLM_REASONING,
+            ),
+            call_events(1, "call_1"),
+        ]));
+        assert_one_block_at_a_time(&sse);
+        assert_eq!(turn.as_array().unwrap().len(), 2, "{turn}");
+        assert_eq!(
+            turn[0]["thinking"],
+            "Committed. Now summarize the fixes.\n\nThen stop."
+        );
+        let signature = turn[0]["signature"].as_str().unwrap();
+        let carried: Value =
+            serde_json::from_str(signature.strip_prefix("tuneloop:responses:").unwrap()).unwrap();
+        assert_eq!(
+            carried["item"],
+            serde_json::from_str::<Value>(GLM_REASONING).unwrap()
+        );
+        assert_eq!(turn[1]["type"], "tool_use");
+        assert_eq!(turn[1]["input"], json!({"command": "ls"}));
+    }
+
+    #[test]
+    fn a_preamble_still_open_when_the_call_starts_is_kept() {
+        let (sse, turn) = fireworks_turn(&dones_last(vec![
+            text_events(0, "Checking the config:"),
+            call_events(1, "call_1"),
+        ]));
+        assert_one_block_at_a_time(&sse);
+        assert_eq!(turn.as_array().unwrap().len(), 2, "{turn}");
+        assert_eq!(turn[0]["text"], "Checking the config:");
+        assert_eq!(turn[1]["input"], json!({"command": "ls"}));
+    }
+
+    /// Meta, 2026-10-14: the second of two parallel calls opened before the
+    /// first was done. Only the second ran, and the model asked for the pair
+    /// again on the next turn.
+    #[test]
+    fn parallel_calls_opened_together_are_both_kept() {
+        let mut first = bash_call(0, "call_1", "cat a");
+        let mut second = bash_call(1, "call_2", "cat b");
+        let (first_done, second_done) = (first.pop().unwrap(), second.pop().unwrap());
+        let events = stream(vec![first, second, vec![first_done, second_done]]);
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(muse_wonder(), &events);
+        assert_one_block_at_a_time(&sse);
+
+        let turn = crate::fold::anthropic_message(sse.as_bytes()).unwrap()["content"].clone();
+        assert_eq!(turn.as_array().unwrap().len(), 2, "{turn}");
+        assert_eq!(turn[0]["id"], "call_1");
+        assert_eq!(turn[0]["input"], json!({"command": "cat a"}));
+        assert_eq!(turn[1]["id"], "call_2");
+        assert_eq!(turn[1]["input"], json!({"command": "cat b"}));
+    }
+
+    /// GLM 5.3, 2026-10-14: reasoning, a preamble and two reads, all four open
+    /// before the first was done. The client kept the second read alone.
+    #[test]
+    fn every_overlapping_item_is_kept_in_order() {
+        let (sse, turn) = fireworks_turn(&dones_last(vec![
+            summary_events(0, &[&["Read both."]], GLM_REASONING),
+            text_events(1, "Reading the two files."),
+            bash_call(2, "call_1", "cat a"),
+            bash_call(3, "call_2", "cat b"),
+        ]));
+        assert_one_block_at_a_time(&sse);
+        let kinds: Vec<&str> = turn
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["thinking", "text", "tool_use", "tool_use"]);
+        assert_eq!(turn[0]["thinking"], "Read both.");
+        assert!(turn[0]["signature"]
+            .as_str()
+            .unwrap()
+            .starts_with("tuneloop:responses:"));
+        assert_eq!(turn[1]["text"], "Reading the two files.");
+        assert_eq!(turn[2]["input"], json!({"command": "cat a"}));
+        assert_eq!(turn[3]["input"], json!({"command": "cat b"}));
     }
 
     #[test]
@@ -5458,6 +5612,10 @@ fn readable_reasoning(item: &Value) -> String {
         .join("\n\n")
 }
 
+fn is_item_done(event: &Value) -> bool {
+    event.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+}
+
 fn has_ciphertext(item: &Value) -> bool {
     item.get("encrypted_content")
         .and_then(Value::as_str)
@@ -5480,6 +5638,17 @@ fn has_ciphertext(item: &Value) -> bool {
 /// [`anthropic_to_responses`] restores the item for that same pair only. The
 /// prefix keeps it from Anthropic, which verifies every signature it is sent.
 ///
+/// **One block at a time.** Anthropic streams each content block whole
+/// before the next starts. A Responses upstream may open an item before the
+/// one ahead of it is done. Fireworks streams every item's content in turn
+/// and sends all the `done` events at the end, and Meta opens parallel calls
+/// together. So the first item streams live, an item that opens while it is
+/// live is held, and held items follow in output order once it is done. The
+/// item has to be done anyway before its reasoning can be carried, since the
+/// signature holds the whole item. Overlapping items once shared one block
+/// index, and Claude Code kept only the last, losing GLM 5.3's reasoning,
+/// preambles and all but one of a set of parallel calls.
+///
 /// The same rule as [`ChatEncoder`] for how it ends: **only `response.completed`
 /// or `response.incomplete` finishes a turn.** `response.failed`, an `error`
 /// event, or a stream that stops before any terminal event is told to the
@@ -5496,6 +5665,10 @@ pub struct AnthropicEncoder {
     /// items, and skipped reasoning items would leave gaps in the sequence.
     index: u32,
     open: Option<AnthropicBlock>,
+    /// The output item streaming to the client now, by `output_index`.
+    live: Option<u64>,
+    /// Events of items that opened while another was live, by `output_index`.
+    held: std::collections::BTreeMap<u64, Vec<Value>>,
     usage: Usage,
     saw_tool_call: bool,
     started: bool,
@@ -5565,6 +5738,8 @@ impl AnthropicEncoder {
             upstream,
             index: 0,
             open: None,
+            live: None,
+            held: std::collections::BTreeMap::new(),
             usage: Usage::default(),
             saw_tool_call: false,
             started: false,
@@ -5594,15 +5769,13 @@ impl AnthropicEncoder {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "response.created" | "response.in_progress" => self.start(event),
-            "response.output_item.added" => self.open_block(event),
-            "response.output_text.delta" => self.text_delta(event),
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                self.reasoning_delta(event)
-            }
-            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
-                self.tool_delta(event)
-            }
-            "response.output_item.done" => self.close_block(event),
+            "response.output_item.added"
+            | "response.output_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta"
+            | "response.output_item.done" => self.route(event),
             "response.completed" | "response.incomplete" => {
                 if let Some(usage) = event.pointer("/response/usage") {
                     self.absorb_usage(usage);
@@ -5612,7 +5785,9 @@ impl AnthropicEncoder {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 self.answered = true;
-                self.finish()
+                let mut out = self.drain();
+                out.extend(self.finish());
+                out
             }
             // The upstream's own word that the response failed, in
             // `response.error`. One without an error object is a failure too.
@@ -5664,6 +5839,76 @@ impl AnthropicEncoder {
                 "usage": self.anthropic_usage(),
             }}),
         )
+    }
+
+    /// An item's event, streamed if its item is live and held if another is.
+    /// An event that names no item belongs to the live one.
+    fn route(&mut self, event: &Value) -> Vec<u8> {
+        let item = event.get("output_index").and_then(Value::as_u64);
+        if let (Some(item), Some(live)) = (item, self.live) {
+            if item != live {
+                self.held.entry(item).or_default().push(event.clone());
+                return Vec::new();
+            }
+        }
+        if item.is_some() {
+            self.live = item;
+        }
+        let mut out = self.item_event(event);
+        if is_item_done(event) {
+            self.live = None;
+            out.extend(self.release());
+        }
+        out
+    }
+
+    /// Held items in output order, until one is still streaming.
+    fn release(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while self.live.is_none() {
+            let Some((item, events)) = self.held.pop_first() else {
+                break;
+            };
+            self.live = Some(item);
+            for event in events {
+                out.extend(self.item_event(&event));
+                if is_item_done(&event) {
+                    self.live = None;
+                }
+            }
+        }
+        out
+    }
+
+    /// At the end of the response, every item still open or held, each block
+    /// stopped whether or not its `done` came.
+    fn drain(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            if self.open.is_some() {
+                out.extend(self.close_block(&Value::Null));
+            }
+            self.live = None;
+            if self.held.is_empty() {
+                return out;
+            }
+            out.extend(self.release());
+        }
+    }
+
+    fn item_event(&mut self, event: &Value) -> Vec<u8> {
+        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+            "response.output_item.added" => self.open_block(event),
+            "response.output_text.delta" => self.text_delta(event),
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                self.reasoning_delta(event)
+            }
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                self.tool_delta(event)
+            }
+            "response.output_item.done" => self.close_block(event),
+            _ => Vec::new(),
+        }
     }
 
     fn open_block(&mut self, event: &Value) -> Vec<u8> {
