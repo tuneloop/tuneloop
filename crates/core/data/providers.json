@@ -1,5 +1,5 @@
 {
-  "_comment": "The provider-type catalog: docs/provider-types-and-catalog.md. `models` declares each model's capabilities once, keyed by its canonical id; a type's own entry for a model may override any of them (Bedrock's refusal of native structured output is the one case today). Model ids are canonical across types -- Bedrock's Opus is `claude-opus-5` with the host's name in `upstream_id` -- which is what lets the compiler see that two providers serve the same model. `upstream_id` defaults to `id`, `wire` to the type's, and `price` to {list: the type's price_list, key: upstream_id}. Every entry must resolve to a price in models.json; a test holds that. Adding a provider type is one variant on `catalog::ProviderType` and one entry under `types`.",
+  "_comment": "The provider-type catalog: docs/provider-types-and-catalog.md. `models` declares each model's capabilities once, keyed by its canonical id; a type's own entry for a model may override any of them (Bedrock's refusal of native structured output is the one case today). Model ids are canonical across types -- Bedrock's Opus is `claude-opus-5` with the host's name in `upstream_id` -- which is what lets the compiler see that two providers serve the same model. `upstream_id` defaults to `id`, `wire` to the type's, and `price` to {list: the type's price_list, key: upstream_id}. Every entry must resolve to a price in models.json; a test holds that. Adding a provider type is one variant on `catalog::ProviderType` and one entry under `types`. Adding a model: work through docs/adding-a-model.md first. Every capability fails open, and a host that silently drops what it does not support never shows up as an error.",
   "models": {
     "claude-fable-5-1": {
       "context_1m": true
@@ -695,6 +695,7 @@
         {
           "id": "gemini-4-argon",
           "context_1m": true,
+          "supports_mid_conversation_system": false,
           "reasoning_effort_levels": [
             "low",
             "medium",
@@ -704,6 +705,7 @@
         {
           "id": "gemini-3.1-pro-preview",
           "context_1m": true,
+          "supports_mid_conversation_system": false,
           "reasoning_effort_levels": [
             "low",
             "medium",
@@ -713,6 +715,7 @@
         {
           "id": "gemini-3.8-flash",
           "context_1m": true,
+          "supports_mid_conversation_system": false,
           "reasoning_effort_levels": [
             "none",
             "low",
@@ -723,6 +726,7 @@
         {
           "id": "gemini-3.7-flash",
           "context_1m": true,
+          "supports_mid_conversation_system": false,
           "reasoning_effort_levels": [
             "none",
             "low",
@@ -733,6 +737,7 @@
         {
           "id": "gemini-3.5-flash-lite",
           "context_1m": true,
+          "supports_mid_conversation_system": false,
           "reasoning_effort_levels": [
             "minimal",
             "low",
@@ -743,6 +748,7 @@
         {
           "id": "gemini-3.1-flash-lite",
           "context_1m": true,
+          "supports_mid_conversation_system": false,
           "reasoning_effort_levels": [
             "none",
             "minimal",
