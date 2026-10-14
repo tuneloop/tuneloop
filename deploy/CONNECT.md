@@ -297,6 +297,17 @@ print(",\n".join("        \"%s\": {\"reasoning\": true, \"limit\": {\"context\":
 opencode sends its session id on every request (`x-session-id`), so auto routing
 keeps one decision per session. A Task subagent is a session of its own.
 
+opencode rewrites its system prompt when its skills change, and Claude 5.1 and
+later refuse an earlier thinking block once the prompt above it has changed.
+opencode guards against that itself, sending `thinking.block_binding` to drop
+such a block, but only for a model id it recognises as Claude 5.1 or later
+(`bedrock/claude-opus-5-5`). `tuneloop-auto` names no Claude version, so there
+it leaves the field out, and the turn after a skills change fails on a model
+that enforces the binding (Azure's Opus 5.5 does; Bedrock's does not yet). The
+gateway passes the request on as sent. opencode 2.x can force the field per
+model with `"compatibility": { "supportsThinkingBlockBinding": true }`; that
+1.x can is not verified.
+
 `opencode debug config` prints the resolved config with `{env:…}` expanded,
 so it shows your key. Don't paste its output anywhere.
 

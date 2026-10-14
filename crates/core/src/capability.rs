@@ -77,15 +77,6 @@ pub struct Capabilities {
     /// `thinking: {"type": "adaptive"}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_adaptive_thinking: Option<bool>,
-    /// The model binds each thinking signature to the prompt above it, and
-    /// refuses a replayed block once that prefix changes: "Invalid `signature`
-    /// in `thinking` block. The block is bound to a different conversation".
-    /// `true` makes the gateway ask for such blocks to be dropped instead
-    /// (`thinking.block_binding.prefix_mismatch_behavior: drop_block`). A
-    /// client re-rendering its system prompt between turns -- opencode lists
-    /// skill paths in it -- otherwise fails the turn.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub binds_thinking: Option<bool>,
     /// The `effort` slot of `output_config`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_effort: Option<bool>,
@@ -184,7 +175,6 @@ impl Capabilities {
             supports_adaptive_thinking: over
                 .supports_adaptive_thinking
                 .or(self.supports_adaptive_thinking),
-            binds_thinking: over.binds_thinking.or(self.binds_thinking),
             supports_effort: over.supports_effort.or(self.supports_effort),
             supports_native_structured_output: over
                 .supports_native_structured_output
@@ -211,9 +201,6 @@ impl Capabilities {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Demands {
     pub adaptive_thinking: bool,
-    /// Thinking is on (`adaptive` or `enabled`) and says nothing about how a
-    /// replayed block with a changed prefix is treated.
-    pub thinking_unbound: bool,
     /// From `output_config.effort`. `None` covers both "absent" and a label we
     /// do not know, and the second is deliberate: an unrecognised rung is not
     /// evidence that the model refuses it.
@@ -259,9 +246,6 @@ pub struct Demands {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unmet {
     AdaptiveThinking,
-    /// Thinking on a model that binds its blocks, with no instruction for a
-    /// block whose prefix changed.
-    ThinkingBinding,
     /// The `effort` slot at all.
     EffortUnsupported,
     /// The slot, but not at this rung.
@@ -296,12 +280,6 @@ impl Demands {
                 .and_then(|thinking| thinking.get("type"))
                 .and_then(Value::as_str)
                 == Some("adaptive"),
-            thinking_unbound: body.get("thinking").is_some_and(|thinking| {
-                matches!(
-                    thinking.get("type").and_then(Value::as_str),
-                    Some("adaptive" | "enabled")
-                ) && thinking.get("block_binding").is_none()
-            }),
             effort: output_config
                 .and_then(|config| config.get("effort"))
                 .and_then(Value::as_str)
@@ -442,10 +420,6 @@ impl Capabilities {
             unmet.push(Unmet::AdaptiveThinking);
         }
 
-        if demands.thinking_unbound && self.binds_thinking == Some(true) {
-            unmet.push(Unmet::ThinkingBinding);
-        }
-
         if let Some(effort) = demands.effort {
             if declines(self.supports_effort) {
                 unmet.push(Unmet::EffortUnsupported);
@@ -524,8 +498,6 @@ impl Capabilities {
         let declines = |flag: Option<bool>| flag == Some(false);
         (declines(self.supports_adaptive_thinking)
             && memchr::memmem::find(body, b"\"adaptive\"").is_some())
-            || (self.binds_thinking == Some(true)
-                && memchr::memmem::find(body, b"\"thinking\"").is_some())
             || ((declines(self.supports_effort) || self.reasoning_effort_levels.is_some())
                 && memchr::memmem::find(body, b"\"effort\"").is_some())
             || (declines(self.supports_mid_conversation_system) && has_system_value(body))
@@ -609,14 +581,10 @@ impl Capabilities {
         // otherwise get two conflicting `thinking` blocks written over each
         // other, and which one survived would depend on iteration order.
         let mut restate_reasoning = false;
-        // Written after every other reasoning remedy, since those replace the
-        // `thinking` block this one adds to.
-        let mut bind_thinking = false;
 
         for gap in unmet {
             match gap {
                 Unmet::AdaptiveThinking | Unmet::EffortUnsupported => restate_reasoning = true,
-                Unmet::ThinkingBinding => bind_thinking = true,
                 Unmet::EffortLevel(wanted) => {
                     // Lower the rung rather than abandon the vocabulary. This
                     // keeps adaptive thinking *and* `output_config.format`,
@@ -651,9 +619,6 @@ impl Capabilities {
 
         if restate_reasoning {
             remedies.push(self.restated_reasoning(demands)?);
-        }
-        if bind_thinking {
-            remedies.push(Remedy::DropMismatchedThinking);
         }
         Some(Plan { remedies })
     }
@@ -715,13 +680,15 @@ pub enum Remedy {
     SystemAsUserTurn,
     /// Take hosted search tools out of `tools`, and a `tool_choice` naming one.
     DropHostedSearch,
-    /// Ask for a replayed thinking block whose prefix changed to be dropped
-    /// rather than refused. Needs the [`THINKING_BINDING_BETA`] beta, which the
-    /// gateway adds wherever this field is in the body.
-    DropMismatchedThinking,
 }
 
 /// The beta `thinking.block_binding` requires, on Anthropic's API and Bedrock.
+///
+/// The field is the client's to send -- one that rewrites its system prompt
+/// between turns asks for a stale thinking block to be dropped rather than
+/// refused -- and the gateway sends it on as written. What the gateway adds
+/// is the beta it needs: a header where the client sent none, and on Bedrock,
+/// where betas travel in the body, an allowlist entry.
 pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 
 /// The remedies one request needs before one model will serve it.
@@ -779,22 +746,6 @@ impl Plan {
                 Remedy::SystemAsUserTurn => {
                     if convert_system_turns(body) {
                         applied.push("system_as_user_turn".to_string());
-                    }
-                }
-                Remedy::DropMismatchedThinking => {
-                    let thinking = body.get_mut("thinking").and_then(Value::as_object_mut);
-                    if let Some(thinking) = thinking {
-                        let on = matches!(
-                            thinking.get("type").and_then(Value::as_str),
-                            Some("adaptive" | "enabled")
-                        );
-                        if on && !thinking.contains_key("block_binding") {
-                            thinking.insert(
-                                "block_binding".to_string(),
-                                json!({"prefix_mismatch_behavior": "drop_block"}),
-                            );
-                            applied.push("drop_mismatched_thinking".to_string());
-                        }
                     }
                 }
                 Remedy::DropHostedSearch => {
@@ -954,13 +905,7 @@ mod tests {
         // The shape 24 of 25 captured t1 successes carry. If this reads as an
         // unmet demand, every working request starts escalating a tier.
         let body = json!({"thinking": {"type": "enabled", "budget_tokens": 31999}});
-        assert_eq!(
-            Demands::of(&body),
-            Demands {
-                thinking_unbound: true,
-                ..Demands::default()
-            }
-        );
+        assert_eq!(Demands::of(&body), Demands::default());
         assert!(haiku().serves(&Demands::of(&body)));
         assert!(Capabilities::default().serves(&Demands::of(&body)));
     }
@@ -1669,43 +1614,6 @@ mod tests {
         assert!(!Capabilities::default().may_need_remedy(&serde_json::to_vec(&body).unwrap()));
         let plain = json!({"tools": [{"type": "function", "name": "f"}]});
         assert!(no_hosted_search().serves(&Demands::of(&plain)));
-    }
-
-    /// Opus 5.5 and Fable 5.1 bind each thinking signature to the prompt
-    /// above it. Captured from opencode on Azure: "Invalid `signature` in
-    /// `thinking` block. The block is bound to a different conversation."
-    fn binding() -> Capabilities {
-        Capabilities {
-            binds_thinking: Some(true),
-            ..Capabilities::default()
-        }
-    }
-
-    #[test]
-    fn thinking_on_a_binding_model_drops_a_mismatched_block() {
-        let body = json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}, "messages": []});
-        assert!(binding().may_need_remedy(&serde_json::to_vec(&body).unwrap()));
-        let plan = binding().plan(&Demands::of(&body)).expect("a plan");
-        assert_eq!(plan.remedies, vec![Remedy::DropMismatchedThinking]);
-        let mut out = body.clone();
-        assert_eq!(plan.apply(&mut out), vec!["drop_mismatched_thinking"]);
-        assert_eq!(
-            out["thinking"],
-            json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
-        );
-    }
-
-    #[test]
-    fn a_binding_the_client_chose_or_no_thinking_is_left_alone() {
-        let chosen = json!({"thinking": {"type": "adaptive",
-            "block_binding": {"prefix_mismatch_behavior": "error"}}, "messages": []});
-        assert!(binding().serves(&Demands::of(&chosen)));
-        let off = json!({"thinking": {"type": "disabled"}, "messages": []});
-        assert!(binding().serves(&Demands::of(&off)));
-        let none = json!({"messages": []});
-        assert!(binding().serves(&Demands::of(&none)));
-        let adaptive = json!({"thinking": {"type": "adaptive"}, "messages": []});
-        assert!(Capabilities::default().serves(&Demands::of(&adaptive)));
     }
 
     #[test]

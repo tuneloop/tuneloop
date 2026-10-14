@@ -375,16 +375,23 @@ mod tests {
     /// Meta's Muse models take every rung but `none`, and `max` above `xhigh`
     /// -- a vocabulary neither OpenAI's nor Anthropic's, so it is written down
     /// rather than left to either default.
-    /// A legacy thinking budget reaches every Claude model as the client sent
-    /// it, on every host. Opus 5.5 and the other Claude 5 models refuse one,
-    /// and that refusal is the client's to see: restating the budget as an
-    /// effort would be the budget-as-ask normalization R12 rejected. The one
-    /// change is `block_binding`, which a model that binds its blocks needs
-    /// whatever the thinking says.
+    /// A Claude model gets the client's thinking as the client wrote it, on
+    /// every host: nothing is restated, and the body is not even parsed for
+    /// it. A legacy budget the Claude 5 models refuse is the client's 400 to
+    /// see, since restating it as an effort is the budget-as-ask
+    /// normalization R12 rejected. A `block_binding` is the client's to send:
+    /// one that rewrites its system prompt asks for it (opencode does, by
+    /// model id), and one that does not, such as Claude Code, pays nothing for
+    /// a field it does not need. The one restatement left is Haiku 4.5's,
+    /// which refuses adaptive thinking outright.
     #[test]
-    fn a_thinking_budget_goes_to_every_claude_model_as_sent() {
-        let body = serde_json::json!({
+    fn a_claude_model_gets_the_clients_thinking_as_sent() {
+        let budget = serde_json::json!({
             "thinking": {"type": "enabled", "budget_tokens": 8192},
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let adaptive = serde_json::json!({
+            "thinking": {"type": "adaptive"},
             "messages": [{"role": "user", "content": "hi"}],
         });
         for ty in ProviderType::ALL {
@@ -395,45 +402,26 @@ mod tests {
                 }
                 let model = spec.model(&own.id).unwrap();
                 let caps = &model.capabilities;
-                let demands = crate::capability::Demands::of(&body);
-                let plan = caps.plan(&demands).expect("served");
-                let mut out = body.clone();
-                plan.apply(&mut out);
-                assert_eq!(out["thinking"]["type"], "enabled", "{ty}/{}", model.id);
-                assert_eq!(out["thinking"]["budget_tokens"], 8192, "{ty}/{}", model.id);
-                assert!(out.get("output_config").is_none(), "{ty}/{}", model.id);
+                let mut bodies = vec![&budget];
+                if caps.supports_adaptive_thinking != Some(false) {
+                    bodies.push(&adaptive);
+                }
+                for body in bodies {
+                    let bytes = serde_json::to_vec(body).unwrap();
+                    assert!(
+                        !caps.may_need_remedy(&bytes),
+                        "{ty}/{} would parse {body}",
+                        model.id
+                    );
+                    let plan = caps.plan(&crate::capability::Demands::of(body));
+                    assert!(
+                        plan.is_some_and(|plan| plan.is_empty()),
+                        "{ty}/{} would rewrite {body}",
+                        model.id
+                    );
+                }
             }
         }
-    }
-
-    /// `binds_thinking` puts `thinking.block_binding` in the body, and Bedrock
-    /// refuses that field without its beta ("Extra inputs are not
-    /// permitted"), which reaches Bedrock only through the allowlist in
-    /// `bedrock.rs`. The two lists live apart, so this holds them together: a
-    /// model declared binding without its allowlist entry would fail every
-    /// thinking request on Bedrock.
-    #[test]
-    fn every_binding_model_on_bedrock_gets_the_binding_beta() {
-        let beta = crate::capability::THINKING_BINDING_BETA;
-        let spec = ProviderType::Bedrock.spec();
-        let mut binding = 0;
-        for own in &spec.models {
-            let model = spec.model(&own.id).unwrap();
-            if model.capabilities.binds_thinking != Some(true) {
-                continue;
-            }
-            binding += 1;
-            assert_eq!(
-                crate::bedrock::betas_for([beta], &model.upstream_id),
-                vec![beta],
-                "{} binds thinking but is not on the beta allowlist",
-                model.id
-            );
-        }
-        assert!(
-            binding > 0,
-            "the catalog declares no binding model on Bedrock"
-        );
     }
 
     #[test]
@@ -470,9 +458,8 @@ mod tests {
     /// deserializes, so the list cannot go stale in the permissive direction.
     #[test]
     fn every_key_in_the_catalog_is_one_something_reads() {
-        const CAPABILITY_KEYS: [(&str, &str); 11] = [
+        const CAPABILITY_KEYS: [(&str, &str); 10] = [
             ("supports_adaptive_thinking", "false"),
-            ("binds_thinking", "true"),
             ("supports_hosted_search", "false"),
             ("supports_effort", "false"),
             ("supports_native_structured_output", "false"),

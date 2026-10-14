@@ -86,10 +86,10 @@ const SUPPORTED_BETAS: &[BedrockBeta] = &[
         name: "mid-conversation-tool-changes-2026-07-01",
         models: &["claude-opus-5"],
     },
-    // `thinking.block_binding`, asked for by a client (opencode on a Claude
-    // 5.1+ id) or added by the gateway's `drop_mismatched_thinking` remedy.
-    // Each of these refuses the field without the beta ("Extra inputs are not
-    // permitted") and serves it with, tested on Bedrock 2026-10-09.
+    // `thinking.block_binding`, which a client that rewrites its system
+    // prompt sends (opencode does on a Claude 5.1+ id). Each of these refuses
+    // the field without the beta ("Extra inputs are not permitted") and serves
+    // it with, tested on Bedrock 2026-10-09.
     BedrockBeta {
         name: crate::capability::THINKING_BINDING_BETA,
         models: &[

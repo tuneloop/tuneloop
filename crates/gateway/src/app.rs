@@ -1927,8 +1927,8 @@ fn bedrock_betas(headers: &HeaderMap, upstream_model: &str, body: &[u8]) -> Vec<
         .get_all("anthropic-beta")
         .iter()
         .filter_map(|value| value.to_str().ok());
-    // A body carrying `thinking.block_binding` needs its beta whether the
-    // client asked for it or a remedy wrote the field.
+    // A body carrying `thinking.block_binding` needs its beta, whether or not
+    // the client also sent the beta header.
     let binding = carries_block_binding(body).then_some(THINKING_BINDING_BETA);
     tuneloop_core::bedrock::betas_for(requested.chain(binding), upstream_model)
 }

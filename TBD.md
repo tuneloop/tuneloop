@@ -446,10 +446,14 @@ Correct by design, but it leaves no way to pin a label when testing rules apart 
   your request" while `global.` served. Taken for a launch-week blip and not moved: `global.` may
   serve from any region, and where a request is processed is an organization's choice (above).
   If it recurs, the fix is that choice, not a catalog default.
-- **Thinking-block binding is enforced on Azure, not on Bedrock.** Azure's Opus 5.5 refused a block
-  replayed under a changed system prompt; Bedrock's Opus 5.5, Sonnet 5.5, Haiku 5.5 and Opus 5
-  served it. `binds_thinking` is declared per model, so the `drop_block` field goes to both hosts,
-  and both accept it with the beta.
+- **Thinking-block binding is the client's to ask for.** Azure's Opus 5.5 refused a block replayed
+  under a changed system prompt; Bedrock's Opus 5.5, Sonnet 5.5, Haiku 5.5 and Opus 5 served it.
+  The gateway sends `thinking.block_binding` on as written and adds only its beta (a header, or
+  Bedrock's body allowlist). A client that never changes its prompt (Claude Code) pays nothing. One
+  that does (opencode) sends the field for an id it recognises as Claude 5.1+, which `tuneloop-auto`
+  is not, so opencode on auto still fails on Azure's Opus 5.5 after a skills change. Forcing the
+  field there (opencode 2.x's `supportsThinkingBlockBinding`) sends it to every model behind auto.
+  Unprobed: whether Haiku 4.5, which has no allowlist entry on Bedrock, refuses it.
 
 ## Carried from the plan
 
