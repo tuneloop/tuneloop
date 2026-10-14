@@ -406,6 +406,36 @@ mod tests {
         }
     }
 
+    /// `binds_thinking` puts `thinking.block_binding` in the body, and Bedrock
+    /// refuses that field without its beta ("Extra inputs are not
+    /// permitted"), which reaches Bedrock only through the allowlist in
+    /// `bedrock.rs`. The two lists live apart, so this holds them together: a
+    /// model declared binding without its allowlist entry would fail every
+    /// thinking request on Bedrock.
+    #[test]
+    fn every_binding_model_on_bedrock_gets_the_binding_beta() {
+        let beta = crate::capability::THINKING_BINDING_BETA;
+        let spec = ProviderType::Bedrock.spec();
+        let mut binding = 0;
+        for own in &spec.models {
+            let model = spec.model(&own.id).unwrap();
+            if model.capabilities.binds_thinking != Some(true) {
+                continue;
+            }
+            binding += 1;
+            assert_eq!(
+                crate::bedrock::betas_for([beta], &model.upstream_id),
+                vec![beta],
+                "{} binds thinking but is not on the beta allowlist",
+                model.id
+            );
+        }
+        assert!(
+            binding > 0,
+            "the catalog declares no binding model on Bedrock"
+        );
+    }
+
     #[test]
     fn meta_serves_muse_over_responses_on_six_rungs() {
         let meta = ProviderType::parse("meta").expect("a type");
