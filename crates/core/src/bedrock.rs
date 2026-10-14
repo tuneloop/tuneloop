@@ -89,7 +89,8 @@ const SUPPORTED_BETAS: &[BedrockBeta] = &[
     // `thinking.block_binding`, which a client that rewrites its system
     // prompt sends (opencode does on a Claude 5.1+ id). Each of these refuses
     // the field without the beta ("Extra inputs are not permitted") and serves
-    // it with, tested on Bedrock 2026-10-09.
+    // it with, tested on Bedrock 2026-10-09; Haiku 4.5 on 2026-10-14, for a
+    // client that forces the field on `tuneloop-auto` and so sends it to t1.
     BedrockBeta {
         name: crate::capability::THINKING_BINDING_BETA,
         models: &[
@@ -98,6 +99,7 @@ const SUPPORTED_BETAS: &[BedrockBeta] = &[
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
             "claude-fable-5-1",
+            "claude-haiku-4-5",
         ],
     },
 ];
@@ -408,8 +410,12 @@ mod tests {
     const OPUS: &str = "us.anthropic.claude-opus-5";
     const HAIKU: &str = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
 
-    /// Tested on Bedrock directly: Opus 5 and Fable 5.1 refuse
-    /// `thinking.block_binding` without this beta and serve it with.
+    /// Tested on Bedrock directly: Opus 5, Fable 5.1 and Haiku 4.5 refuse
+    /// `thinking.block_binding` without this beta and serve it with. Haiku 4.5
+    /// matters because a client that forces the field on `tuneloop-auto` sends
+    /// it to t1 too (2026-10-14: "thinking.enabled.block_binding: Extra inputs
+    /// are not permitted" without, 200 with). A model nobody measured is not
+    /// sent it.
     #[test]
     fn the_thinking_binding_beta_reaches_the_models_that_take_it() {
         let asked = [crate::capability::THINKING_BINDING_BETA];
@@ -418,7 +424,11 @@ mod tests {
             vec![crate::capability::THINKING_BINDING_BETA]
         );
         assert!(!betas_for(asked, "us.anthropic.claude-fable-5-1").is_empty());
-        assert!(betas_for(asked, HAIKU).is_empty());
+        assert_eq!(
+            betas_for(asked, HAIKU),
+            vec![crate::capability::THINKING_BINDING_BETA]
+        );
+        assert!(betas_for(asked, "us.anthropic.claude-opus-4-8").is_empty());
     }
 
     #[test]
