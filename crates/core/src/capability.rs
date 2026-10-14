@@ -147,6 +147,17 @@ pub struct Capabilities {
     /// named request reaches it. Absent is the ordinary model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serves_traffic: Option<bool>,
+    /// Whether the host checks the signature on a `thinking` block it is sent.
+    ///
+    /// Anthropic verifies every one, so a conversation that passed through a
+    /// non-Claude model carries blocks it would 400 on, and the gateway strips
+    /// them before an Anthropic-format upstream sees them. `false` is a host
+    /// measured not to verify -- OpenCode Go -- whose non-Claude models then
+    /// get their own earlier reasoning back rather than losing it every turn.
+    /// Absent strips, which is what every snapshot published before this field
+    /// existed does, and is safe for a Claude model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifies_thinking_signatures: Option<bool>,
 }
 
 /// Which decision API a model is reached through. Both take a context and a
@@ -158,9 +169,8 @@ pub enum DecisionApi {
     /// OpenAI's `POST /v1/decisions` (beta, 2026-10-06): `input` and a list of
     /// `predicate` / `choice` / `score` questions.
     Openai,
-    /// TypeSafe's `POST /v1/systemone` (2026-09-15), also served by OpenRouter
-    /// under the same path: `state` and a map of `noul` / `choice` / `score`
-    /// questions.
+    /// TypeSafe's `POST /v1/systemone` (2026-09-15): `state` and a map of
+    /// `noul` / `choice` / `score` questions.
     Typesafe,
 }
 
@@ -198,6 +208,9 @@ impl Capabilities {
             max_input_tokens: over.max_input_tokens.or(self.max_input_tokens),
             decisions: over.decisions.or(self.decisions),
             serves_traffic: over.serves_traffic.or(self.serves_traffic),
+            verifies_thinking_signatures: over
+                .verifies_thinking_signatures
+                .or(self.verifies_thinking_signatures),
         }
     }
 }
@@ -508,6 +521,7 @@ impl Capabilities {
         Capabilities {
             decisions: None,
             serves_traffic: None,
+            verifies_thinking_signatures: None,
             ..self.clone()
         } == Capabilities::default()
     }
@@ -547,7 +561,7 @@ impl Capabilities {
                 && memchr::memmem::find(body, b"web_search").is_some())
     }
 
-    /// Move an OpenAI-shaped effort to a rung this model declares, on a body
+    /// Lower an OpenAI-shaped effort to a rung this model declares, on a body
     /// translated into `wire`. Returns the remedy's record entry when it moved.
     ///
     /// The Anthropic remedies above read Anthropic's vocabulary, and run on the
@@ -566,7 +580,7 @@ impl Capabilities {
         if levels.contains(&wanted) {
             return None;
         }
-        let label = self.nearest_rung(wanted)?.openai_label();
+        let label = self.highest_rung_under(wanted)?.openai_label();
         *slot = Value::String(label.to_string());
         Some(format!("clamp_effort:{label}"))
     }
@@ -630,24 +644,24 @@ impl Capabilities {
                 Unmet::AdaptiveThinking | Unmet::EffortUnsupported => restate_reasoning = true,
                 Unmet::ThinkingBinding => bind_thinking = true,
                 // The reverse move: the budget said as the effort it buckets
-                // into, on the rung nearest it when the model declares a ladder.
+                // into, lowered to a declared rung when the model has a ladder.
                 // An effort the request already names wins over the budget's.
                 Unmet::ThinkingBudget(budget) => {
                     let wanted = demands
                         .effort
                         .unwrap_or_else(|| Effort::from_thinking_budget(budget));
                     let rung = match &self.reasoning_effort_levels {
-                        Some(_) => self.nearest_rung(wanted)?,
+                        Some(_) => self.highest_rung_under(wanted)?,
                         None => wanted,
                     };
                     remedies.push(Remedy::AdaptiveThinking(rung));
                 }
                 Unmet::EffortLevel(wanted) => {
-                    // Move to a rung the model has rather than abandon the
-                    // vocabulary. This keeps adaptive thinking *and*
-                    // `output_config.format`, which the fold below gives up --
-                    // so it is tried first wherever the model takes the slot.
-                    remedies.push(Remedy::ClampEffort(self.nearest_rung(wanted)?));
+                    // Lower the rung rather than abandon the vocabulary. This
+                    // keeps adaptive thinking *and* `output_config.format`,
+                    // which the fold below gives up -- so it is tried first
+                    // wherever the model takes the slot at all.
+                    remedies.push(Remedy::ClampEffort(self.highest_rung_under(wanted)?));
                 }
                 Unmet::MidConversationSystem => {
                     if demands.system_splits_a_tool_pair {
@@ -683,17 +697,14 @@ impl Capabilities {
         Some(Plan { remedies })
     }
 
-    /// The rung to send for `wanted`: the cheapest declared rung at or above
-    /// it, else the dearest below it.
-    ///
-    /// Up first, because a client asking for `high` asked for real thinking: on
-    /// Together's Qwen (low, medium, xhigh) the next rung down halves it, and
-    /// `xhigh` is that model's own default. Down only when nothing is higher --
-    /// `max` on a Gemini whose ladder stops at `high`.
-    fn nearest_rung(&self, wanted: Effort) -> Option<Effort> {
-        let levels = self.reasoning_effort_levels.as_ref()?;
-        let above = levels.iter().copied().filter(|rung| *rung >= wanted).min();
-        above.or_else(|| levels.iter().copied().filter(|rung| *rung <= wanted).max())
+    /// The dearest rung this model declares that is no dearer than `wanted`.
+    fn highest_rung_under(&self, wanted: Effort) -> Option<Effort> {
+        self.reasoning_effort_levels
+            .as_ref()?
+            .iter()
+            .copied()
+            .filter(|rung| *rung <= wanted)
+            .max()
     }
 
     /// The reasoning request restated in the vocabulary this model does speak.
@@ -740,7 +751,7 @@ pub enum Remedy {
     /// with this rung in `output_config.effort`, keeping `format` and the
     /// thinking block's `display`.
     AdaptiveThinking(Effort),
-    /// Move `output_config.effort` to a rung this model accepts, touching that
+    /// Lower `output_config.effort` to a rung this model accepts, touching that
     /// one key.
     ClampEffort(Effort),
     /// Convert each mid-conversation `system` entry to a `user` turn, in place.
@@ -1116,8 +1127,14 @@ mod tests {
         );
     }
 
+    /// An undeclared rung clamps **down**, never up: the applied effort never
+    /// exceeds what was asked. On Together's Qwen (low, medium, xhigh) Claude
+    /// Code's default `high` runs at `medium`. A client that wants more asks
+    /// for `xhigh`; a tier that wants more is R12's effort floor, not a rounding
+    /// rule here. With nothing at or below the ask there is no clamp to make,
+    /// so the model is ineligible and routing steps around it.
     #[test]
-    fn an_undeclared_rung_moves_up_to_the_next_declared_one_and_down_only_past_the_top() {
+    fn an_undeclared_rung_clamps_down_to_the_dearest_declared_one_under_it() {
         let qwen = Capabilities {
             supports_effort: Some(true),
             reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::XHigh]),
@@ -1132,17 +1149,14 @@ mod tests {
         };
         assert_eq!(
             clamp(Effort::High),
-            Some(vec![Remedy::ClampEffort(Effort::XHigh)])
+            Some(vec![Remedy::ClampEffort(Effort::Medium)])
         );
         assert_eq!(
             clamp(Effort::Max),
             Some(vec![Remedy::ClampEffort(Effort::XHigh)])
         );
-        assert_eq!(
-            clamp(Effort::Minimal),
-            Some(vec![Remedy::ClampEffort(Effort::Low)])
-        );
         assert_eq!(clamp(Effort::Medium), Some(vec![]));
+        assert_eq!(clamp(Effort::Minimal), None);
     }
 
     // --- context windows ---------------------------------------------------
@@ -1703,7 +1717,7 @@ mod tests {
     /// Gemini as `xhigh`, which it refuses: "Invalid reasoning_effort: xhigh.
     /// Valid values are: high, low, medium, minimal, none".
     #[test]
-    fn a_translated_openai_effort_moves_to_a_declared_rung() {
+    fn a_translated_openai_effort_lowers_to_a_declared_rung() {
         let mut chat = json!({"reasoning_effort": "xhigh", "messages": []});
         assert_eq!(
             gemini_flash().clamp_openai_effort(&mut chat, Wire::OpenaiChatCompletions),
@@ -1711,12 +1725,12 @@ mod tests {
         );
         assert_eq!(chat["reasoning_effort"], "high");
 
-        let mut responses = json!({"reasoning": {"effort": "minimal", "summary": "auto"}, "input": []});
+        let mut responses = json!({"reasoning": {"effort": "max", "summary": "auto"}, "input": []});
         assert_eq!(
             gemini_flash().clamp_openai_effort(&mut responses, Wire::OpenaiResponses),
-            Some("clamp_effort:low".to_string())
+            Some("clamp_effort:high".to_string())
         );
-        assert_eq!(responses["reasoning"], json!({"effort": "low", "summary": "auto"}));
+        assert_eq!(responses["reasoning"], json!({"effort": "high", "summary": "auto"}));
     }
 
     #[test]

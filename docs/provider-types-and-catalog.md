@@ -482,7 +482,7 @@ Together, Gemini, Bedrock's open-weight models and Azure AI Foundry, with what
 they add to this design -- a per-model endpoint, a resource address of the
 customer's own, per-model upstream names, and Bedrock geographies -- are in
 [providers-together-gemini-bedrock-azure.md](providers-together-gemini-bedrock-azure.md).
-The decision-model types (`typesafe`, `openrouter`) and the `decisions` /
+The decision-model type (`typesafe`) and the `decisions` /
 `serves_traffic` capabilities are in [classifier-models.md](classifier-models.md).
 
 ## Implementation notes

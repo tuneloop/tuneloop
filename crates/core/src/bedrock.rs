@@ -163,18 +163,6 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
 pub const ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
 pub const SERVICE: &str = "bedrock";
 
-/// The SigV4 service a request to `host` is signed for. Bedrock's
-/// OpenAI-compatible host for open-weight models is a service of its own --
-/// IAM action `bedrock-mantle:CreateInference` -- and a signature scoped to
-/// `bedrock` is refused there. A bearer key needs neither.
-pub fn signing_service(host: &str) -> &'static str {
-    if host.starts_with("bedrock-mantle.") {
-        "bedrock-mantle"
-    } else {
-        SERVICE
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum BedrockError {
     #[error("request body is not a JSON object")]
@@ -203,6 +191,30 @@ pub fn upstream_path(model_id: &str, stream: bool) -> String {
 /// serves both forms, with the client's `/v1/...` path joined on as it is.
 pub fn openai_base_url(runtime: &str) -> String {
     format!("{runtime}/openai")
+}
+
+/// Whether `region` is an AWS region name: lowercase letters, then hyphenated
+/// words, then a number -- `us-east-1`, `us-gov-west-1`, `ap-southeast-2`.
+///
+/// The region becomes the host the credential is sent to
+/// (`bedrock-runtime.{region}.amazonaws.com`), so this is what stops a provider
+/// field from naming another one: nothing that passes can carry a dot, a slash,
+/// an `@` or a port. A shape rather than a list of regions, so a region AWS
+/// opens tomorrow needs no release; a well-formed name that does not exist
+/// fails to resolve, with nothing sent anywhere.
+pub fn is_region(region: &str) -> bool {
+    let parts: Vec<&str> = region.split('-').collect();
+    let lower = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
+    match parts.as_slice() {
+        [area, words @ .., number] if !words.is_empty() => {
+            (2..=4).contains(&area.len())
+                && lower(area)
+                && words.iter().all(|word| lower(word))
+                && (1..=2).contains(&number.len())
+                && number.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
 }
 
 /// The geography prefix of the cross-region inference profiles invocable from

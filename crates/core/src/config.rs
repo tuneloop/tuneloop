@@ -60,6 +60,14 @@ pub enum ConfigError {
         "provider `{0}` uses the bedrock transport and needs a region (or an explicit base_url)"
     )]
     MissingRegion(String),
+    /// A region that is not an AWS region name. It becomes part of the host
+    /// the credential is sent to, so anything a URL could carry -- a dot, a
+    /// slash, an `@` -- would send the key somewhere else.
+    #[error(
+        "provider `{provider}` has region `{region}`, which is not an AWS region name like \
+         `us-east-1`"
+    )]
+    BadRegion { provider: String, region: String },
     /// The provider asked for a credential and there is none to give it.
     ///
     /// One variant for two eras: `reason` says either that a named environment
@@ -307,12 +315,10 @@ pub enum ModelSpec {
         /// Where this model is served, when it is not the provider's
         /// `base_url`.
         ///
-        /// One account can answer different models at different hosts: Bedrock
-        /// serves Claude and GPT from `bedrock-runtime` and its open-weight
-        /// models only from `bedrock-mantle`, and an Azure AI Foundry resource
-        /// serves Claude under `/anthropic` and everything else under
-        /// `/openai`. The compiler writes the concrete URL here from the
-        /// catalog; nothing on the request path derives it.
+        /// One account can answer different models at different paths: an
+        /// Azure AI Foundry resource serves Claude under `/anthropic` and
+        /// everything else under `/openai`. The compiler writes the concrete
+        /// URL here from the catalog; nothing on the request path derives it.
         #[serde(default)]
         base_url: Option<String>,
         /// Where this model's rates are, when not at the provider's price list
@@ -1119,6 +1125,17 @@ impl Config {
 }
 
 fn resolve_base_url(provider: &Provider) -> Result<String, ConfigError> {
+    // Whether or not it builds the host, a Bedrock region is where the
+    // credential is signed for; one that is not a region name is refused here,
+    // on every load, as well as at publish.
+    if let Some(region) = &provider.region {
+        if !crate::bedrock::is_region(region) {
+            return Err(ConfigError::BadRegion {
+                provider: provider.id.clone(),
+                region: region.clone(),
+            });
+        }
+    }
     let raw = match (&provider.base_url, provider.transport, &provider.region) {
         (Some(url), _, _) => url.clone(),
         (None, Transport::Bedrock, Some(region)) => bedrock_base_url(region),
@@ -1932,6 +1949,55 @@ providers:
             .resolve(&any_credential)
             .expect_err("no region");
         assert!(matches!(err, ConfigError::MissingRegion(ref id) if id == "b"));
+    }
+
+    /// The region is pasted into the host the credential is sent to, so one
+    /// that could carry a URL (`evil.com/` makes the host
+    /// `bedrock-runtime.evil.com/.amazonaws.com`) is refused before anything is
+    /// sent. Checked here, on every load, as well as at publish: a snapshot
+    /// published before the check, or a hand-written file, never went through
+    /// publish's.
+    #[test]
+    fn a_region_that_could_carry_a_url_is_refused() {
+        for region in [
+            "evil.com/",
+            "us-east-1.evil.com",
+            "us-east-1@evil",
+            "us east 1",
+            "",
+        ] {
+            let yaml = format!(
+                "providers:\n  - {{id: b, wire: anthropic_messages, transport: bedrock, region: '{region}'}}"
+            );
+            let err = Config::from_yaml(&yaml, "test")
+                .unwrap()
+                .resolve(&any_credential)
+                .expect_err(region);
+            assert!(
+                matches!(err, ConfigError::BadRegion { ref provider, .. } if provider == "b"),
+                "{region}: {err}"
+            );
+        }
+        for region in [
+            "us-east-1",
+            "us-gov-west-1",
+            "ap-southeast-2",
+            "eu-central-2",
+        ] {
+            let yaml = format!(
+                "providers:\n  - {{id: b, wire: anthropic_messages, transport: bedrock, region: {region}, \
+                 credential: {{kind: bedrock_bearer, token: {token}}}, models: [m]}}",
+                token = sealed("bedrock-token"),
+            );
+            let providers = Config::from_yaml(&yaml, "test")
+                .unwrap()
+                .resolve(&opened())
+                .unwrap_or_else(|e| panic!("{region}: {e}"));
+            assert_eq!(
+                providers[0].base_url,
+                format!("https://bedrock-runtime.{region}.amazonaws.com")
+            );
+        }
     }
 
     #[test]

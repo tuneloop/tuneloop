@@ -55,8 +55,8 @@ pub enum ProviderType {
     AzureFoundry,
     #[serde(rename = "typesafe")]
     Typesafe,
-    #[serde(rename = "openrouter")]
-    Openrouter,
+    #[serde(rename = "meta")]
+    Meta,
 }
 
 impl ProviderType {
@@ -73,7 +73,7 @@ impl ProviderType {
         ProviderType::Gemini,
         ProviderType::AzureFoundry,
         ProviderType::Typesafe,
-        ProviderType::Openrouter,
+        ProviderType::Meta,
     ];
 
     /// The spelling in a document, and this type's key in `providers.json`.
@@ -92,7 +92,7 @@ impl ProviderType {
             ProviderType::Gemini => "gemini",
             ProviderType::AzureFoundry => "azure-foundry",
             ProviderType::Typesafe => "typesafe",
-            ProviderType::Openrouter => "openrouter",
+            ProviderType::Meta => "meta",
         }
     }
 
@@ -200,7 +200,7 @@ struct TypeModel {
     #[serde(default)]
     wire: Option<Wire>,
     /// Where this model is served when not at the type's `base_url`, as a
-    /// template over `{region}` and `{endpoint}`.
+    /// template over `{endpoint}`.
     #[serde(default)]
     base_url: Option<String>,
     #[serde(default)]
@@ -220,7 +220,7 @@ pub struct CatalogModel {
     pub upstream_id: String,
     /// `Some` only when it differs from the type's default wire.
     pub wire: Option<Wire>,
-    /// A template over `{region}` and `{endpoint}`; `None` is the type's.
+    /// A template over `{endpoint}`; `None` is the type's.
     pub base_url: Option<String>,
     pub context_1m: bool,
     pub capabilities: Capabilities,
@@ -276,6 +276,7 @@ fn catalog() -> &'static Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translate::Effort;
     use serde_json::Value;
 
     #[test]
@@ -371,6 +372,36 @@ mod tests {
         assert!(crate::pricing::price_for(&list, &key).is_some());
     }
 
+    /// Meta's Muse models take every rung but `none`, and `max` above `xhigh`
+    /// -- a vocabulary neither OpenAI's nor Anthropic's, so it is written down
+    /// rather than left to either default.
+    #[test]
+    fn meta_serves_muse_over_responses_on_six_rungs() {
+        let meta = ProviderType::parse("meta").expect("a type");
+        let spec = meta.spec();
+        assert_eq!(spec.wire, Wire::OpenaiResponses);
+        assert_eq!(spec.base_url.as_deref(), Some("https://api.meta.ai"));
+        assert_eq!(spec.billing, Billing::Metered);
+        for id in ["muse-wonder-1.0", "muse-spark-1.3"] {
+            let muse = spec.model(id).unwrap();
+            assert!(muse.context_1m, "{id}");
+            assert_eq!(
+                muse.capabilities.reasoning_effort_levels.as_deref(),
+                Some(
+                    &[
+                        Effort::Minimal,
+                        Effort::Low,
+                        Effort::Medium,
+                        Effort::High,
+                        Effort::XHigh,
+                        Effort::Max
+                    ][..]
+                ),
+                "{id}"
+            );
+        }
+    }
+
     /// `Capabilities` is flattened into each entry, and a flatten cannot deny
     /// unknown fields -- so a misspelled capability here would parse, declare
     /// nothing, and fail open. This walks the raw file instead. The known keys
@@ -378,7 +409,7 @@ mod tests {
     /// deserializes, so the list cannot go stale in the permissive direction.
     #[test]
     fn every_key_in_the_catalog_is_one_something_reads() {
-        const CAPABILITY_KEYS: [(&str, &str); 11] = [
+        const CAPABILITY_KEYS: [(&str, &str); 12] = [
             ("supports_adaptive_thinking", "false"),
             ("binds_thinking", "true"),
             ("supports_hosted_search", "false"),
@@ -390,6 +421,7 @@ mod tests {
             ("max_input_tokens", "1"),
             ("decisions", "\"openai\""),
             ("serves_traffic", "false"),
+            ("verifies_thinking_signatures", "false"),
         ];
         for (key, value) in CAPABILITY_KEYS {
             let parsed: Capabilities =
@@ -444,6 +476,67 @@ mod tests {
                     .any(|ty| ty.spec().model(id).is_some()),
                 "models.{id} is declared and served by no type"
             );
+        }
+    }
+
+    /// OpenCode Go does not verify thinking-block signatures (its doc: replayed
+    /// history is safe there), so each model it serves over Anthropic's wire
+    /// says so, and keeps its own reasoning. No Claude model anywhere says so:
+    /// Anthropic verifies every signature, and the strip is what keeps a
+    /// conversation that passed through another model from 400ing on Claude.
+    #[test]
+    fn only_a_host_measured_not_to_verify_signatures_declares_it() {
+        let go = ProviderType::OpenCodeGo.spec();
+        for model in go
+            .models
+            .iter()
+            .filter(|m| m.wire.unwrap_or(go.wire) == Wire::AnthropicMessages)
+        {
+            let declared = go
+                .model(&model.id)
+                .unwrap()
+                .capabilities
+                .verifies_thinking_signatures;
+            assert_eq!(declared, Some(false), "opencode-go/{}", model.id);
+        }
+        for ty in ProviderType::ALL {
+            for id in ty.spec().model_ids().filter(|id| id.starts_with("claude-")) {
+                let declared = ty
+                    .spec()
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .verifies_thinking_signatures;
+                assert_ne!(declared, Some(false), "{ty}/{id}");
+            }
+        }
+    }
+
+    /// A model's own URL is filled in from `{endpoint}` and nothing else, and
+    /// only on a type whose instances give one, where publish has checked it
+    /// against the type's hosts. A placeholder the compiler does not fill
+    /// would reach the snapshot as written; one filled from an unchecked field
+    /// would let a tenant choose where the sealed credential goes.
+    #[test]
+    fn a_models_url_is_a_template_over_a_checked_endpoint_alone() {
+        for ty in ProviderType::ALL {
+            let spec = ty.spec();
+            for model in &spec.models {
+                let Some(url) = &model.base_url else {
+                    continue;
+                };
+                let rest = url.strip_prefix("{endpoint}").unwrap_or(url);
+                assert!(
+                    !rest.contains('{'),
+                    "{ty}: {}'s base_url `{url}` has a placeholder only `{{endpoint}}` may be",
+                    model.id
+                );
+                assert!(
+                    !url.starts_with("{endpoint}") || spec.endpoint.is_some(),
+                    "{ty}: {}'s base_url names an endpoint the type does not take",
+                    model.id
+                );
+            }
         }
     }
 

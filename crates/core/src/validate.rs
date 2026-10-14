@@ -509,6 +509,11 @@ fn from_config_error(err: config::ConfigError) -> ValidationError {
         E::DuplicateProvider(provider) => ValidationError::DuplicateProvider { provider, message },
         E::MissingBaseUrl(provider) => ValidationError::MissingBaseUrl { provider, message },
         E::MissingRegion(provider) => ValidationError::MissingRegion { provider, message },
+        E::BadRegion { provider, .. } => ValidationError::BadProviderField {
+            provider,
+            field: "region".to_string(),
+            message,
+        },
         E::CredentialUnavailable { provider, reason } => ValidationError::CredentialUnavailable {
             provider,
             reason,
@@ -1927,10 +1932,10 @@ mod tests {
     fn decision_models_answer_the_classifier_and_nothing_else() {
         let mut doc = typed();
         doc["providers"].as_array_mut().unwrap().push(json!({
-            "id": "openrouter", "type": "openrouter",
+            "id": "typesafe", "type": "typesafe",
             "credential": sealed_api_key(), "models": ["jev-1.13"],
         }));
-        doc["classifier"] = json!({ "kind": "decision", "model": "openrouter/jev-1.13" });
+        doc["classifier"] = json!({ "kind": "decision", "model": "typesafe/jev-1.13" });
         let report = validate(doc.clone());
         assert!(report.ok, "{report:?}");
         assert!(
@@ -1938,7 +1943,7 @@ mod tests {
             "a decision model gets no alias"
         );
 
-        doc["classifier"] = json!({ "kind": "llm", "model": "openrouter/jev-1.13" });
+        doc["classifier"] = json!({ "kind": "llm", "model": "typesafe/jev-1.13" });
         assert!(matches!(
             refusal(doc.clone()),
             ValidationError::ClassifierUnresolvable { .. }
@@ -1950,10 +1955,26 @@ mod tests {
             ValidationError::ClassifierUnresolvable { .. }
         ));
 
-        doc["classifier"] = json!({ "kind": "decision", "model": "openrouter/jev-1.13" });
-        doc["routing"]["tiers"][0]["options"] = json!([{ "model": "openrouter/jev-1.13" }]);
+        doc["classifier"] = json!({ "kind": "decision", "model": "typesafe/jev-1.13" });
+        doc["routing"]["tiers"][0]["options"] = json!([{ "model": "typesafe/jev-1.13" }]);
         let report = validate(doc);
         assert!(!report.ok, "a decision model in a tier: {report:?}");
+    }
+
+    /// Jev is served by TypeSafe directly, and an OpenRouter type serving only
+    /// Jev was one model behind a second key for nothing. OpenRouter comes back,
+    /// if it does, as a provider of its whole catalog.
+    #[test]
+    fn openrouter_is_not_a_provider_type() {
+        let mut doc = typed();
+        doc["providers"].as_array_mut().unwrap().push(json!({
+            "id": "openrouter", "type": "openrouter",
+            "credential": sealed_api_key(), "models": ["jev-1.13"],
+        }));
+        assert!(
+            matches!(refusal(doc), ValidationError::UnknownType { .. }),
+            "openrouter compiled"
+        );
     }
 
     /// An organization that adds values to `task_type` and routes on them

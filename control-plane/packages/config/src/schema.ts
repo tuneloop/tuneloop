@@ -47,6 +47,9 @@ export function providerTypeOf(vocabulary: Vocabulary, id: string): ProviderType
  * labels are: the list is the vocabulary's, served by the thing that will
  * judge it, and the message belongs on the checkbox rather than at publish.
  */
+/** `us-east-1`, `us-gov-west-1`, `ap-southeast-2`: letters, hyphenated words, a number. */
+const AWS_REGION = /^[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}$/
+
 export function providerSchema(vocabulary: Vocabulary) {
   const types = vocabulary.provider_type.map((t) => t.id)
   return z
@@ -71,6 +74,12 @@ export function providerSchema(vocabulary: Vocabulary) {
       const type = providerTypeOf(vocabulary, p.providerType)!
       if (type.transport === 'bedrock' && !p.region) {
         ctx.addIssue({ code: 'custom', message: 'a Bedrock provider needs a region', path: ['region'] })
+      }
+      // The gateway holds the same rule (`bedrock::is_region`) and is the
+      // authority; this is the early answer. The region becomes the host the
+      // credential is sent to, so nothing a URL could carry may pass.
+      if (p.region && !AWS_REGION.test(p.region)) {
+        ctx.addIssue({ code: 'custom', message: 'an AWS region name, like us-east-1', path: ['region'] })
       }
       if (type.transport !== 'bedrock' && p.region) {
         ctx.addIssue({ code: 'custom', message: 'only a Bedrock provider takes a region', path: ['region'] })

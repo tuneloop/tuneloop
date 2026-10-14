@@ -36,7 +36,7 @@ use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use crate::orgs::{OrgRuntime, Orgs};
 use tuneloop_core::config::{Billing, Credential, Transport};
 use tuneloop_core::record::{anthropic_limits_from, redact_headers, AnthropicLimits};
-use tuneloop_core::translate::{self, Encoder};
+use tuneloop_core::translate::{self, Encoder, Upstream};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
@@ -110,7 +110,6 @@ pub fn router(state: AppState) -> Router {
         // Codex speaks this one. Its `base_url` already ends in `/v1`, so it
         // arrives here exactly as written.
         .route("/v1/responses", post(responses))
-        .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/models", get(models))
         .route("/v1/route", get(route))
         // The control plane's calls. Not part of the data plane: they
@@ -541,7 +540,9 @@ async fn messages(
 /// When the resolved model uses Bedrock InvokeModel, this hits the separate
 /// CountTokens API (`/model/{id}/count-tokens`) — the two are different endpoints
 /// with different body and response shapes. Other models go through [`relay`],
-/// which refuses non-streaming cross-wire translation before sending upstream.
+/// which refuses it for a model served over another protocol before sending
+/// upstream: translation only converts a generation, and has no count to
+/// convert this into.
 ///
 /// It calls [`relay`] rather than going back through [`proxy`], and that is a
 /// correctness point rather than a tidiness one. `proxy` is a prologue and a
@@ -633,7 +634,7 @@ async fn count_tokens(
     in_flight.record_route(route);
 
     // InvokeModel uses Bedrock's CountTokens path. OpenAI-format models go
-    // through `relay`, which refuses this non-streaming translation with 501.
+    // through `relay`, which refuses a count it would have to translate with 501.
     if !resolved.invokes_bedrock() {
         let attempt = relay(
             &state,
@@ -959,26 +960,6 @@ async fn responses(
     .await
 }
 
-async fn chat_completions(
-    State(state): State<AppState>,
-    key: ApiKey,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    proxy(
-        state,
-        key,
-        Method::POST,
-        &uri,
-        headers,
-        body,
-        Wire::OpenaiChatCompletions,
-        Timings::start(),
-    )
-    .await
-}
-
 /// Anything we did not name explicitly.
 ///
 /// Refused, and recorded. Forwarding used to be the answer -- a gateway that
@@ -1028,12 +1009,6 @@ async fn proxy(
     // makes it cost more.
     timings: Timings,
 ) -> Response {
-    // The body is in the format of the route it arrived on, and resolution must
-    // be asked in that format. Folding chat completions into Responses -- a
-    // leftover of when both were one `Protocol::Openai` -- handed a chat body
-    // to the Responses-to-chat adapter, which found no `input` and sent the
-    // upstream an empty `messages`.
-    let protocol = wire;
     let mut in_flight = InFlight::begin(
         &key.org_id,
         &key.prefix,
@@ -1100,7 +1075,6 @@ async fn proxy(
                 &mut in_flight,
                 &mut timings,
                 wire,
-                protocol,
                 &headers,
                 &body,
             )
@@ -1127,7 +1101,7 @@ async fn proxy(
         let models = RegistryModels::new(
             &key.org.registry,
             &key.org_id,
-            protocol,
+            wire,
             state.health.as_ref(),
             caller,
         );
@@ -1138,7 +1112,7 @@ async fn proxy(
         (None, Some(pick)) => pick.as_str(),
         (None, None) => model.as_str(),
     };
-    let mut resolution = key.org.registry.resolve(serving, protocol);
+    let mut resolution = key.org.registry.resolve(serving, wire);
 
     // A **tier** model that does not resolve is impossible: `check_models`
     // proves every one of them against this registry before the process
@@ -1165,7 +1139,7 @@ async fn proxy(
                 let models = RegistryModels::new(
                     &key.org.registry,
                     &key.org_id,
-                    protocol,
+                    wire,
                     state.health.as_ref(),
                     caller,
                 );
@@ -1181,7 +1155,7 @@ async fn proxy(
                         &Demands::default(),
                     )
                 };
-                resolution = key.org.registry.resolve(&held.model, protocol);
+                resolution = key.org.registry.resolve(&held.model, wire);
             }
         }
     }
@@ -1234,7 +1208,7 @@ async fn proxy(
             &state,
             &key,
             caller,
-            protocol,
+            wire,
             &method,
             uri,
             &headers,
@@ -1304,7 +1278,7 @@ async fn proxy(
     let models = RegistryModels::new(
         &key.org.registry,
         &key.org_id,
-        protocol,
+        wire,
         state.health.as_ref(),
         caller,
     );
@@ -1316,7 +1290,7 @@ async fn proxy(
         return refused_upstream(state.capture.as_ref(), refused);
     }
 
-    let resolved = match key.org.registry.resolve(&next.model, protocol) {
+    let resolved = match key.org.registry.resolve(&next.model, wire) {
         Ok(resolved) => resolved,
         Err(error) => {
             // `check_models` proves every tier option against this registry
@@ -1556,7 +1530,6 @@ async fn route_auto(
     in_flight: &mut InFlight,
     timings: &mut Timings,
     wire: Wire,
-    protocol: Wire,
     headers: &HeaderMap,
     body: &Bytes,
 ) -> (Route, Demands) {
@@ -1608,7 +1581,7 @@ async fn route_auto(
 
     // Everything the decision needs to know about a candidate model that only
     // the registry and the price table can answer.
-    let models = RegistryModels::new(&org.registry, tenant, protocol, health, caller);
+    let models = RegistryModels::new(&org.registry, tenant, wire, health, caller);
 
     if turn.inherits() {
         let (pin, sized) = read_pin(pins, in_flight).await;
@@ -1658,11 +1631,10 @@ async fn route_auto(
             prefixes,
             &org.registry,
             tenant,
-            protocol,
+            wire,
             &lineage,
             now_ms,
             parsed.as_ref(),
-            wire,
             routing.candidates(),
         ),
     );
@@ -1672,7 +1644,6 @@ async fn route_auto(
         sized,
         warmth,
         declared_ttl,
-        labels: pinned_labels,
     } = standing;
     // §2 prices a downgrade against what the target already holds, and this is
     // where that answer joins the decision. Applied after the join because the
@@ -1708,20 +1679,7 @@ async fn route_auto(
             timings.classified(outcome.took);
             // Every field or none: `labels_of` reads one tool call and refuses
             // a partial answer.
-            // The classifier's two answers, combined here rather than in its
-            // prompt: a turn that continues the task in flight routes on the
-            // labels that task was decided on, and only new work on its own.
-            // Only the classifier's signals carry over -- a header signal is
-            // read off this request or not at all -- and a value the pin lacks
-            // is the turn's own. What routing used is what the record and the
-            // next pin carry, so a run of continuations keeps the task's
-            // labels rather than the classifier's per-turn answer.
-            let effective = outcome
-                .labels
-                .clone()
-                .map(|answered| effective_labels(answered, outcome.continues(), &pinned_labels));
-            in_flight.classified_labels = effective.clone();
-            let classification = match effective {
+            let classification = match outcome.labels.clone() {
                 Some(labels) => Classification::Labelled(labels),
                 None => {
                     tracing::warn!(
@@ -2087,11 +2045,10 @@ async fn incumbent_of<'a>(
     // partitioned by it -- see `CacheScope`, which is explicit that a shared
     // scope would make one tenant's warmth an oracle for another's traffic.
     tenant: &str,
-    protocol: Wire,
+    wire: Wire,
     lineage: &tuneloop_core::lineage::Lineage,
     now_ms: u64,
     parsed: Option<&serde_json::Value>,
-    wire: Wire,
     candidates: impl Iterator<Item = &'a str>,
 ) -> Incumbency {
     let key = PinKey::new(tenant, lineage);
@@ -2104,23 +2061,15 @@ async fn incumbent_of<'a>(
     } else {
         pins.read(&key, now_ms).await
     };
-    let (pin, sized, labels) = match read {
-        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens, pin.signals),
-        Ok(None) => (
-            PinLookup::Missing,
-            None,
-            tuneloop_core::signal::Labels::new(),
-        ),
+    let (pin, sized) = match read {
+        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
+        Ok(None) => (PinLookup::Missing, None),
         Err(error) => {
             // Degraded, not failed. §8 is explicit that this must not be read
             // as a miss on the inheriting path; on this one the two happen to
             // agree, because neither leaves anything to hold against.
             tracing::warn!(%error, "pin table unavailable on read; deciding with no incumbent");
-            (
-                PinLookup::Unavailable,
-                None,
-                tuneloop_core::signal::Labels::new(),
-            )
+            (PinLookup::Unavailable, None)
         }
     };
 
@@ -2128,15 +2077,15 @@ async fn incumbent_of<'a>(
     // before any arithmetic -- so neither needs candidate warmth either, and the
     // probes below are naturally scoped to the requests that can use them.
     let (PinLookup::Found(model), Some(value)) = (&pin, parsed) else {
-        return Incumbency::inherited(pin, sized, labels);
+        return Incumbency::inherited(pin, sized);
     };
 
     // The incumbent has to resolve before it can be probed, because the scope
     // is the provider's own identity for it. A pinned model the registry no
     // longer serves has nothing to probe and nothing to hold: `arbitrate`
     // reaches the same place through §3's orphan rule.
-    let Ok(resolved) = registry.resolve(model, protocol) else {
-        return Incumbency::inherited(pin.clone(), sized, labels);
+    let Ok(resolved) = registry.resolve(model, wire) else {
+        return Incumbency::inherited(pin.clone(), sized);
     };
     let scope = CacheScope::new(tenant, &resolved.provider_id, &resolved.upstream_model);
     let anchors: Anchors = cache::anchors_of(value, wire);
@@ -2161,7 +2110,7 @@ async fn incumbent_of<'a>(
         }
         // A candidate the registry does not serve is `target_unresolvable` and
         // never becomes a target. No entry, and `Models::warmth` reads it cold.
-        let Ok(resolved) = registry.resolve(candidate, protocol) else {
+        let Ok(resolved) = registry.resolve(candidate, wire) else {
             continue;
         };
         scopes.insert(
@@ -2206,7 +2155,6 @@ async fn incumbent_of<'a>(
 
     Incumbency {
         declared_ttl: anchors.declared_tip_ttl_ms().map(CacheTtl::from_ms),
-        labels,
         pin: pin.clone(),
         incumbent: Incumbent::Running {
             model: model.clone(),
@@ -2244,26 +2192,17 @@ struct Incumbency {
     /// The TTL on the client's last breakpoint, read off the same `Anchors`
     /// the probes used. See [`write_ttl`] for what it decides.
     declared_ttl: Option<CacheTtl>,
-    /// What the decision this lineage runs on was labelled. A turn the
-    /// classifier says continues the task in flight is routed on these rather
-    /// than on its own labels.
-    labels: tuneloop_core::signal::Labels,
 }
 
 impl Incumbency {
     /// Nothing to hold against, and therefore nothing to price.
-    fn inherited(
-        pin: PinLookup,
-        sized: Option<u64>,
-        labels: tuneloop_core::signal::Labels,
-    ) -> Self {
+    fn inherited(pin: PinLookup, sized: Option<u64>) -> Self {
         Self {
             pin,
             incumbent: Incumbent::None,
             sized,
             warmth: HashMap::new(),
             declared_ttl: None,
-            labels,
         }
     }
 }
@@ -2446,6 +2385,12 @@ fn strip_configured_prefix(resolved: &Resolved, path_and_query: &str) -> String 
     }
 }
 
+/// Who a translated request goes to, and so who its reasoning may go back to:
+/// the provider the attempt resolved to and the name the model is sent as.
+fn upstream_of(resolved: &Resolved) -> Upstream {
+    Upstream::new(&resolved.provider_id, &resolved.upstream_model)
+}
+
 /// Everything between a resolved model and a request on the wire: the body
 /// rewrite, the URI, the credential plan, the headers, and Bedrock's signature.
 ///
@@ -2518,6 +2463,7 @@ fn outbound_for(
     in_flight.response_wire = None;
     in_flight.client_tools = Default::default();
     in_flight.credential_mode = "provider";
+    in_flight.fold_stream = false;
 
     // Whatever this request becomes, it must name the *upstream's* model rather
     // than ours whenever `upstream_id` renamed it. Each branch below discharges
@@ -2529,9 +2475,14 @@ fn outbound_for(
     // A conversation that passed through a non-Anthropic model carries thinking
     // blocks Anthropic never signed, and an Anthropic-format upstream verifies
     // every signature it is sent. Removed before the body goes anywhere that
-    // checks; the captured request stays the client's own bytes.
+    // checks; the captured request stays the client's own bytes. Not for a host
+    // the catalog says does not check (OpenCode Go), whose models would lose
+    // their own reasoning for nothing.
     let stripped;
-    let client_body = if resolved.translate.is_none() && resolved.wire == Wire::AnthropicMessages {
+    let client_body = if resolved.translate.is_none()
+        && resolved.wire == Wire::AnthropicMessages
+        && resolved.capabilities.verifies_thinking_signatures != Some(false)
+    {
         match peek::strip_unverifiable_thinking(client_body) {
             Some(rewritten) => {
                 stripped = Bytes::from(rewritten);
@@ -2543,7 +2494,7 @@ fn outbound_for(
         client_body
     };
     let (path_and_query, body, wants_stream) = if let Some(conversion) = resolved.translate {
-        match translate::request(client_body, conversion, &resolved.upstream_model) {
+        match translate::request(client_body, conversion, &upstream_of(resolved)) {
             Ok(translated) => {
                 if !translated.dropped.is_empty() {
                     // A capability the upstream is not being told about. Visible
@@ -2553,17 +2504,39 @@ fn outbound_for(
                         "fields with no equivalent in the target protocol"
                     );
                 }
-                // Only the streaming shape is converted on the way back.
-                // Codex always streams, so refusing plainly beats handing a
-                // client an Anthropic JSON body it cannot read.
-                if !translated.stream {
+                // Translation sends the converted body to its own path, never
+                // the client's, so it only ever turns one generation into
+                // another. Anything else reaching here -- `count_tokens`, which
+                // calls `relay` directly -- would go out as a full, billed
+                // generation, and the client would be handed a message where it
+                // reads a count. There is no equivalent to convert it into.
+                if inbound.uri.path() != translate::upstream_path(conversion.from) {
                     return Err(Refusal::new(
-                        not_implemented(
-                            "this gateway can only translate streaming requests between \
-                             protocols; send `stream: true`",
-                        ),
-                        "translation_needs_stream",
+                        not_implemented(&format!(
+                            "`{}` has no equivalent for this model, which is served over {}",
+                            inbound.uri.path(),
+                            conversion.to,
+                        )),
+                        "translation_needs_generation",
                     ));
+                }
+                // Only a stream is read back. An Anthropic client that asked
+                // for one JSON body -- Claude Code's fallback after a stream
+                // fails -- gets the stream folded into a message, which is why
+                // the converter asks the upstream to stream regardless. Codex
+                // always streams and there is no fold into a Responses body, so
+                // refusing it plainly beats handing it an Anthropic one.
+                if !translated.stream {
+                    if conversion.from != Wire::AnthropicMessages {
+                        return Err(Refusal::new(
+                            not_implemented(
+                                "this gateway can only translate streaming requests between \
+                                 protocols; send `stream: true`",
+                            ),
+                            "translation_needs_stream",
+                        ));
+                    }
+                    in_flight.fold_stream = true;
                 }
                 in_flight.response_wire = Some(conversion.to);
                 in_flight.client_tools = translated.client_tools;
@@ -2982,13 +2955,14 @@ async fn relay(
             // not the id that asked. A passthrough relay already reports the
             // real thing, having never rewritten the response at all, so this
             // is what keeps the two paths saying the same kind of name.
-            let encoder = resolved.translate.and_then(|c| {
+            let mut encoder = resolved.translate.and_then(|c| {
                 Encoder::for_conversion(
                     c,
                     &in_flight.gateway_model(),
                     in_flight.id.clone(),
                     in_flight.received_at_ms / 1000,
                     &in_flight.client_tools,
+                    &upstream_of(resolved),
                 )
             });
             // Routing and encoding decide what is convertible in two separate
@@ -3015,6 +2989,49 @@ async fn relay(
                     ),
                     &timings,
                 ));
+            }
+
+            // A client that asked for one JSON body gets one: the stream is read
+            // to its end and folded before anything is sent. Nothing being sent
+            // yet is also what lets a failure be a real status here rather than
+            // an `error` event after a 200. No keepalive either -- a ping is
+            // not JSON -- so a silent upstream meets the ingress's idle limit,
+            // the same ten minutes Anthropic gives a non-streaming request.
+            //
+            // `fold_stream` is only set on a translated request, and one with no
+            // encoder was refused just above, so the `Some` always matches.
+            if let Some(encoder) = encoder.take_if(|_| in_flight.fold_stream) {
+                let folded = crate::translate::TranslatedBody::new(
+                    body,
+                    encoder,
+                    if event_stream {
+                        Some(tuneloop_core::eventstream::EventStreamDecoder::new())
+                    } else {
+                        None
+                    },
+                    state.capture.clone(),
+                    in_flight,
+                    status.as_u16(),
+                    request_id(&headers),
+                    stored_headers(&headers),
+                    timings,
+                )
+                .into_message()
+                .await;
+                let mut response = build_response(
+                    folded.status,
+                    &headers,
+                    axum::body::Body::from(folded.body),
+                    &served,
+                );
+                // What the upstream said about its stream does not describe
+                // this body.
+                response.headers_mut().insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                response.headers_mut().remove(http::header::CONTENT_LENGTH);
+                return Attempt::Done(response);
             }
 
             // Keep the client and the ingress alive while any Anthropic SSE
@@ -3106,28 +3123,6 @@ fn stored_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, Str
     )
 }
 
-/// The classifier's labels as a turn is routed on them. New work stands on its
-/// own answer; a continuation takes the pinned value of each signal the
-/// classifier answers, and its own where the pin has none. Only those signals:
-/// a header signal is read off the current request or not at all, so a value
-/// one turn sent is never carried into a turn that did not.
-fn effective_labels(
-    answered: tuneloop_core::signal::Labels,
-    continues: bool,
-    pinned: &tuneloop_core::signal::Labels,
-) -> tuneloop_core::signal::Labels {
-    if !continues {
-        return answered;
-    }
-    answered
-        .into_iter()
-        .map(|(signal, own)| {
-            let value = pinned.get(&signal).cloned().unwrap_or(own);
-            (signal, value)
-        })
-        .collect()
-}
-
 /// Take the betas this provider refuses whole requests for out of the header.
 /// The record keeps what the client sent; see `upstream_headers`.
 fn drop_refused_betas(headers: &mut HeaderMap, resolved: &Resolved) {
@@ -3194,7 +3189,7 @@ fn sign_bedrock(
             session_token: session_token.as_deref(),
             region,
         },
-        bedrock_req::signing_service(host),
+        bedrock_req::SERVICE,
         host,
         path,
         uri.query().unwrap_or(""),
@@ -3945,6 +3940,21 @@ mod tests {
         assert!(!String::from_utf8_lossy(&out.body).contains("\"thinking\":\"glm\""));
     }
 
+    /// A host that does not verify signatures -- OpenCode Go, serving Kimi or
+    /// Qwen over Anthropic's wire -- gets a model's own unsigned reasoning back
+    /// rather than losing it on every turn. The strip is for upstreams that
+    /// would 400 on it, and only those.
+    #[test]
+    fn a_host_that_does_not_verify_signatures_keeps_the_thinking() {
+        let mut resolved = provider(false, Credential::ApiKey("sk".to_string()));
+        resolved.capabilities.verifies_thinking_signatures = Some(false);
+        let body = r#"{"model":"kimi-k3","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"kimi","signature":""},{"type":"text","text":"hello"}]},{"role":"user","content":"again"}]}"#;
+        let (out, _) = outbound(&resolved, "/v1/messages", body);
+        let sent = json(&out.body);
+        assert_eq!(sent["messages"][1]["content"][0]["type"], "thinking");
+        assert_eq!(sent["messages"][1]["content"][0]["thinking"], "kimi");
+    }
+
     /// Gemini's OpenAI endpoint is `/v1beta/openai/chat/completions`: the
     /// provider strips `/v1`, and that must hold for the path translation
     /// builds, not only for one a client sent.
@@ -3971,34 +3981,30 @@ mod tests {
         assert_eq!(out.headers[http::header::AUTHORIZATION], "Bearer g");
     }
 
-    /// An open-weight model on Bedrock is on `bedrock-mantle`, which has no
-    /// `/openai` segment: the model's own endpoint is used as it is.
+    /// MiniMax has no Responses on Bedrock, so a Claude Code turn to it is
+    /// translated to chat completions, on the same `bedrock-runtime` host and
+    /// `/openai` segment as GPT.
     #[test]
-    fn a_mantle_model_is_reached_at_its_own_endpoint() {
-        let resolved = Resolved {
-            wire: Wire::OpenaiChatCompletions,
-            base_url: "https://bedrock-mantle.us-east-1.api.aws".to_string(),
-            translate: Some(translate::Translation::new(
+    fn a_chat_model_on_bedrock_is_reached_under_runtimes_openai_path() {
+        let resolved = bedrock(
+            Wire::OpenaiChatCompletions,
+            "minimax.minimax-m2.5",
+            Some(translate::Translation::new(
                 Wire::AnthropicMessages,
                 Wire::OpenaiChatCompletions,
             )),
-            ..bedrock(
-                Wire::OpenaiChatCompletions,
-                "qwen.qwen3-coder-480b-a35b-instruct",
-                None,
-            )
-        };
+        );
         let (out, in_flight) = outbound(
             &resolved,
             "/v1/messages",
-            r#"{"model":"qwen3-coder","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"minimax-m2.5","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
         );
-        assert_eq!(out.uri.host(), Some("bedrock-mantle.us-east-1.api.aws"));
-        assert_eq!(out.uri.path(), "/v1/chat/completions");
         assert_eq!(
-            json(&out.body)["model"],
-            "qwen.qwen3-coder-480b-a35b-instruct"
+            out.uri.host(),
+            Some("bedrock-runtime.us-east-1.amazonaws.com")
         );
+        assert_eq!(out.uri.path(), "/openai/v1/chat/completions");
+        assert_eq!(json(&out.body)["model"], "minimax.minimax-m2.5");
         assert!(!in_flight.event_stream);
         assert_eq!(out.headers[http::header::AUTHORIZATION], "Bearer br-token");
     }
@@ -4487,7 +4493,6 @@ providers:
             &mut flight,
             &mut timings,
             Wire::AnthropicMessages,
-            Wire::AnthropicMessages,
             headers,
             &Bytes::from(body.to_string()),
         )
@@ -4541,7 +4546,6 @@ providers:
             None,
             &mut flight,
             &mut timings,
-            Wire::AnthropicMessages,
             Wire::AnthropicMessages,
             headers,
             &Bytes::from(body.to_string()),
@@ -4888,6 +4892,57 @@ providers:
         server.abort();
     }
 
+    /// Chat completions is an upstream format only. No client this gateway
+    /// onboards sends it, and none could be served beyond a chat-completions
+    /// model, since nothing reads a chat body into another format. So a chat
+    /// client is refused by the catch-all even when the model it names speaks
+    /// chat itself, and the upstream is never asked.
+    #[tokio::test]
+    async fn a_chat_completions_client_is_refused_even_for_a_chat_model() {
+        use tower::ServiceExt;
+
+        // Unroutable on purpose: a request that got this far would come back
+        // as a 502 rather than the refusal.
+        let config = tuneloop_core::config::Config::from_yaml(
+            "providers:\n  - id: together\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:1\n    models: [{id: m, upstream_id: m}]\naliases: []\n",
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"together/m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("`POST /v1/chat/completions` is not a route this gateway serves"),
+            "{body}"
+        );
+    }
+
     /// The incident as Fireworks actually sent it, over the Responses wire:
     /// `response.failed` inside the 200, and — the other shape on prod — a
     /// stream that simply stops. Both must reach an Anthropic client as an
@@ -4989,6 +5044,283 @@ providers:
             .unwrap();
         server.abort();
         (String::from_utf8_lossy(&body).into_owned(), recorded)
+    }
+
+    // ---- Non-streaming requests to a translated model ----------------------
+
+    /// What one `stream: false` call through a translated upstream came to.
+    struct Unstreamed {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: serde_json::Value,
+        /// The body the upstream was sent.
+        sent: serde_json::Value,
+        recorded: crate::capture::Captured,
+    }
+
+    /// One `/v1/messages` call that did not ask to stream, through an upstream
+    /// on `wire` that answers `upstream` at `path` -- Claude Code's fallback
+    /// after a stream fails, which is the same request with `stream: false`.
+    async fn unstreamed_through(
+        wire: &str,
+        path: &'static str,
+        upstream: &'static str,
+    ) -> Unstreamed {
+        use tower::ServiceExt;
+
+        let sent: Arc<std::sync::Mutex<Option<serde_json::Value>>> = Arc::default();
+        let seen = sent.clone();
+        let stub = Router::new().route(
+            path,
+            post(move |body: Bytes| async move {
+                *seen.lock().unwrap() = serde_json::from_slice(&body).ok();
+                (
+                    [(http::header::CONTENT_TYPE, "text/event-stream")],
+                    upstream,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: up\n    wire: {wire}\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"up/m","max_tokens":16,"stream":false,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&body).unwrap_or_else(|_| {
+            panic!(
+                "a non-streaming client is owed one JSON body, got {}",
+                String::from_utf8_lossy(&body)
+            )
+        });
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        let sent = sent.lock().unwrap().take();
+        Unstreamed {
+            status,
+            headers,
+            body,
+            sent: sent.unwrap_or_default(),
+            recorded,
+        }
+    }
+
+    /// The fallback Claude Code sends after a failed stream used to be a 501
+    /// on every model served over another protocol. It is one JSON message,
+    /// folded from a stream the upstream was asked for regardless.
+    #[tokio::test]
+    async fn a_non_streaming_request_to_a_responses_model_gets_one_message() {
+        let got = unstreamed_through(
+            "openai_responses",
+            "/v1/responses",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n\
+             data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n\
+             data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n\
+             data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo.\"}\n\n\
+             data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":3}}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+        assert_eq!(
+            got.headers.get(http::header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(got.headers.get(ROUTE_MODEL_HEADER).unwrap(), "up/m");
+        assert_eq!(got.body["type"], "message");
+        assert_eq!(got.body["role"], "assistant");
+        assert_eq!(got.body["model"], "up/m");
+        assert_eq!(
+            got.body["content"],
+            serde_json::json!([{"type": "text", "text": "Hello."}])
+        );
+        assert_eq!(got.body["stop_reason"], "end_turn");
+        assert_eq!(got.body["usage"]["input_tokens"], 20);
+        assert_eq!(got.body["usage"]["output_tokens"], 3);
+
+        assert_eq!(
+            got.sent["stream"], true,
+            "the upstream is always asked to stream"
+        );
+        // The provider's own bytes, as on every translated path.
+        assert!(String::from_utf8_lossy(&got.recorded.response_body).contains("response.completed"));
+        assert_eq!(got.recorded.status, 200);
+        assert_eq!(got.recorded.error_kind, None);
+        assert!(!got.recorded.client_aborted);
+    }
+
+    /// The same over chat completions, where a tool call's arguments arrive
+    /// in fragments and a non-streaming client reads them as one object.
+    #[tokio::test]
+    async fn a_non_streaming_request_to_a_chat_model_gets_its_tool_call_whole() {
+        let got = unstreamed_through(
+            "openai_chat_completions",
+            "/v1/chat/completions",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+        assert_eq!(
+            got.body["content"],
+            serde_json::json!([{"type": "tool_use", "id": "call_1", "name": "Bash",
+                                "input": {"command": "ls"}}])
+        );
+        assert_eq!(got.body["stop_reason"], "tool_use");
+        assert_eq!(got.body["usage"]["output_tokens"], 5);
+        assert_eq!(got.sent["stream"], true);
+        assert_eq!(got.sent["stream_options"]["include_usage"], true);
+    }
+
+    /// Nothing has reached the client when the stream fails, so the failure
+    /// can be what a non-streaming client is owed: a real status and an
+    /// Anthropic error body -- the status the encoder judged it by, which is
+    /// what decides whether the client retries.
+    #[tokio::test]
+    async fn a_failed_upstream_stream_is_a_non_streaming_error_status() {
+        let failed = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n\
+            data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"code\":\"server_error\",\"message\":\"Connection reset by peer\"}}}\n\n\
+            data: [DONE]\n\n";
+        let cut_off =
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\",\"status\":\"in_progress\"}}\n\n";
+        for (upstream, status, says, error_kind) in [
+            (
+                failed,
+                500,
+                "Connection reset by peer",
+                "upstream_stream_error",
+            ),
+            (cut_off, 502, "connection lost", "upstream_stream_truncated"),
+        ] {
+            let got = unstreamed_through("openai_responses", "/v1/responses", upstream).await;
+            assert_eq!(got.status.as_u16(), status, "{}", got.body);
+            assert_eq!(
+                got.headers.get(http::header::CONTENT_TYPE).unwrap(),
+                "application/json"
+            );
+            assert_eq!(got.body["type"], "error");
+            assert_eq!(got.body["error"]["type"], "overloaded_error");
+            assert!(
+                got.body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(says),
+                "{}",
+                got.body
+            );
+            assert_eq!(
+                got.recorded.status, status,
+                "the record keeps what the client got"
+            );
+            assert_eq!(got.recorded.error_kind.as_deref(), Some(error_kind));
+            assert_eq!(got.recorded.stream_failure_status, Some(status));
+        }
+    }
+
+    /// `count_tokens` reaches `relay` like any request, and translation builds
+    /// its own upstream path -- so a count against a model served over another
+    /// protocol would go out as a full, billed generation, and the client would
+    /// get a message where it reads `{input_tokens}`. Refused instead, before
+    /// anything is sent.
+    #[tokio::test]
+    async fn count_tokens_never_becomes_a_generation_on_a_translated_model() {
+        use tower::ServiceExt;
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        let stub = Router::new().fallback(move || async move {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ([(http::header::CONTENT_TYPE, "text/event-stream")], "")
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        for wire in ["openai_responses", "openai_chat_completions"] {
+            let config = tuneloop_core::config::Config::from_yaml(
+                &format!(
+                    "providers:\n  - id: up\n    wire: {wire}\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+                ),
+                "test",
+            )
+            .unwrap();
+            let providers = config
+                .clone()
+                .resolve(&|_| Ok("test-credential".to_string()))
+                .unwrap();
+            let app = router(AppState {
+                orgs: one_org(config.registry(providers).unwrap(), None),
+                pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+                prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+                client: crate::client::build(),
+                keys: KeySet::for_tests(TEST_KEY, TENANT),
+                capture: None,
+                health: Arc::new(LocalHealth::new()),
+                validator_token: TEST_VALIDATOR_TOKEN.into(),
+            });
+            let request = http::Request::builder()
+                .method("POST")
+                .uri("/v1/messages/count_tokens")
+                .header(GATEWAY_KEY_HEADER, TEST_KEY)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"model":"up/m","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{wire}");
+        }
+
+        server.abort();
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a count must never reach a translated upstream"
+        );
     }
 
     // ---- Bare-alias fallback (docs/provider-types-and-catalog.md §4) -------
@@ -5373,50 +5705,6 @@ providers:
                         {{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"bash","input":{{}}}}]}},
                         {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"{result}"}}]}}]}}"#
         )
-    }
-
-    /// A continuation routes on the task's labels, and those are what the
-    /// record and the next pin carry -- so a run of continuations keeps them
-    /// rather than drifting to the classifier's per-turn answer. A header
-    /// signal on the pin is never carried into a turn that did not send it.
-    #[test]
-    fn a_continuation_keeps_the_tasks_labels_and_no_stale_header() {
-        let labels = |pairs: &[(&str, &str)]| -> tuneloop_core::signal::Labels {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
-        };
-        let pinned = labels(&[
-            ("task_type", "coding:implement"),
-            ("complexity", "substantial"),
-            ("repo", "acme/api"),
-        ]);
-        let answered = labels(&[("task_type", "other"), ("complexity", "trivial")]);
-
-        let continued = effective_labels(answered.clone(), true, &pinned);
-        assert_eq!(
-            continued,
-            labels(&[
-                ("task_type", "coding:implement"),
-                ("complexity", "substantial")
-            ])
-        );
-        assert_eq!(effective_labels(answered.clone(), false, &pinned), answered);
-        assert_eq!(
-            effective_labels(answered.clone(), true, &Default::default()),
-            answered,
-            "nothing pinned, nothing to continue"
-        );
-
-        let mut flight =
-            InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
-        flight.classified_labels = Some(continued);
-        assert_eq!(
-            flight.labels().unwrap()["task_type"],
-            "coding:implement",
-            "the record and the pin carry what routing used"
-        );
     }
 
     /// A classifier pointed at an upstream that accepts the connection and then
@@ -5880,7 +6168,6 @@ providers:
             &flight.lineage,
             now_ms,
             Some(&value),
-            Wire::AnthropicMessages,
             routing.candidates(),
         )
         .await;

@@ -10,9 +10,13 @@ The interesting asymmetries this covers:
 
 * Anthropic nests tool calls inside a message; the Responses shape lifts them
   out as top-level items, so this direction expands where the other collapsed.
-* Anthropic thinking blocks carry a signature only Anthropic verifies, and
-  OpenAI reasoning comes back as ciphertext bound to the issuing org. Neither
-  can cross, so both are dropped — and the ciphertext must not reach the client.
+* Anthropic thinking blocks carry a signature only Anthropic verifies, so they
+  are dropped. OpenAI reasoning comes back as a summary to show and ciphertext
+  only the issuing provider reads, and it is the model's record of why it made
+  its next call, so it is carried: the client gets a thinking block showing the
+  summary, whose signature holds the item, sends it back as history, and the
+  next request to that same provider and model has the item in place again. An
+  Anthropic upstream never sees it.
 * Usage runs the other way: Responses reports `input_tokens` inclusive, and an
   Anthropic client expects the three counts disjoint.
 """
@@ -43,11 +47,26 @@ RESPONSES_EVENTS = [
                           "response": {"id": "resp_x1", "model": "gpt-5.6-sol",
                                        "status": "in_progress"}}),
     ("response.output_item.added", {"type": "response.output_item.added", "output_index": 0,
-                                    "item": {"id": "rs_1", "type": "reasoning",
-                                             "encrypted_content": "gAAAAABopaque", "summary": []}}),
+                                    "item": {"id": "rs_1", "type": "reasoning", "summary": []}}),
+    ("response.reasoning_summary_part.added",
+     {"type": "response.reasoning_summary_part.added", "item_id": "rs_1", "output_index": 0,
+      "summary_index": 0, "part": {"type": "summary_text", "text": ""}}),
+    ("response.reasoning_summary_text.delta",
+     {"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "output_index": 0,
+      "summary_index": 0, "delta": "Look at the "}),
+    ("response.reasoning_summary_text.delta",
+     {"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "output_index": 0,
+      "summary_index": 0, "delta": "repo first."}),
+    ("response.reasoning_summary_part.done",
+     {"type": "response.reasoning_summary_part.done", "item_id": "rs_1", "output_index": 0,
+      "summary_index": 0}),
+    # Both kinds at once, as OpenAI sends when a summary is asked for: text to
+    # show, and ciphertext only OpenAI reads.
     ("response.output_item.done", {"type": "response.output_item.done", "output_index": 0,
                                    "item": {"id": "rs_1", "type": "reasoning",
-                                            "encrypted_content": "gAAAAABopaque"}}),
+                                            "encrypted_content": "gAAAAABopaque",
+                                            "summary": [{"type": "summary_text",
+                                                         "text": "Look at the repo first."}]}}),
     ("response.output_item.added", {"type": "response.output_item.added", "output_index": 1,
                                     "item": {"id": "msg_1", "type": "message",
                                              "role": "assistant", "content": []}}),
@@ -102,6 +121,33 @@ class MockOpenAI(BaseHTTPRequestHandler):
         time.sleep(0.05)
         self.wfile.write(blob[cut:])
         self.wfile.flush()
+
+
+# The reasoning item as the upstream finished it, which is what is carried.
+REASONING_ITEM = next(p["item"] for name, p in RESPONSES_EVENTS
+                      if name == "response.output_item.done" and p["item"]["type"] == "reasoning")
+
+
+def carried(signature):
+    """The carrier a thinking block's signature holds, or None."""
+    prefix = "tuneloop:responses:"
+    if not signature.startswith(prefix):
+        return None
+    return json.loads(signature[len(prefix):])
+
+
+def post(key, body):
+    """Send one Claude Code request and read the whole response."""
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{PORT}/v1/messages",
+        data=json.dumps(body).encode(), method="POST")
+    request.add_header("content-type", "application/json")
+    request.add_header("x-api-key", key)
+    request.add_header("anthropic-version", "2023-06-01")
+    request.add_header("x-claude-code-session-id", "sess-reverse")
+    request.add_header("user-agent", "claude-cli/2.1.263 (external, cli)")
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.read()
 
 
 def check(name, ok, detail=""):
@@ -239,19 +285,30 @@ def main():
                                kinds[0] == "message_start", kinds[0] if kinds else "none")]
         failures += [not check("ends with message_delta then message_stop",
                                kinds[-2:] == ["message_delta", "message_stop"], str(kinds[-2:]))]
-        failures += [not check("openai ciphertext never reached the client",
-                               "gAAAAAB" not in sse)]
-
         payloads = [json.loads(l[len("data: "):]) for l in sse.splitlines()
                     if l.startswith("data: ") and l[len("data: "):].strip() != "[DONE]"]
         starts = [p for p in payloads if p["type"] == "content_block_start"]
-        failures += [not check("skipped reasoning left no gap in block indices",
-                               [s["index"] for s in starts] == [0, 1],
+        failures += [not check("block indices are contiguous",
+                               [s["index"] for s in starts] == [0, 1, 2],
                                str([s["index"] for s in starts]))]
-        failures += [not check("text block then tool_use block",
-                               [s["content_block"]["type"] for s in starts] == ["text", "tool_use"],
+        failures += [not check("thinking, then text, then tool_use",
+                               [s["content_block"]["type"] for s in starts]
+                               == ["thinking", "text", "tool_use"],
                                str([s["content_block"]["type"] for s in starts]))]
-        tool_start = starts[1]
+        signature = "".join(p["delta"]["signature"] for p in payloads
+                            if p["type"] == "content_block_delta"
+                            and p["delta"]["type"] == "signature_delta")
+        thought = "".join(p["delta"]["thinking"] for p in payloads
+                          if p["type"] == "content_block_delta"
+                          and p["delta"]["type"] == "thinking_delta")
+        failures += [not check("the readable summary is shown as thinking",
+                               thought == "Look at the repo first.", repr(thought))]
+        failures += [not check("the reasoning item rides in the signature",
+                               carried(signature) == {"provider": "openai",
+                                                      "model": "gpt-5.6-sol",
+                                                      "item": REASONING_ITEM},
+                               signature[:60])]
+        tool_start = starts[2]
         failures += [not check("tool_use keeps id and name",
                                tool_start["content_block"]["id"] == "call_77"
                                and tool_start["content_block"]["name"] == "list_dir")]
@@ -311,6 +368,86 @@ def main():
         failures += [not check("session correlated",
                                record.get("session_id") == "sess-reverse",
                                str(record.get("session_id")))]
+
+        # Claude Code's fallback when a stream fails: the same request, not
+        # streamed. The upstream is asked to stream anyway, and the client gets
+        # the stream folded into one message.
+        print("── the same turn, not streamed ────────────────────")
+        unstreamed = dict(CLAUDE_REQUEST, stream=False)
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/v1/messages",
+            data=json.dumps(unstreamed).encode(), method="POST")
+        request.add_header("content-type", "application/json")
+        request.add_header("x-api-key", key)
+        request.add_header("anthropic-version", "2023-06-01")
+        request.add_header("x-claude-code-session-id", "sess-reverse")
+        request.add_header("user-agent", "claude-cli/2.1.263 (external, cli)")
+        with urllib.request.urlopen(request, timeout=30) as response:
+            content_type = response.headers.get("content-type", "")
+            raw = response.read().decode()
+        failures += [not check("the upstream was still asked to stream",
+                               received["body"].get("stream") is True,
+                               str(received["body"].get("stream")))]
+        failures += [not check("answered as JSON, not SSE",
+                               content_type.startswith("application/json"), content_type)]
+        message = json.loads(raw)
+        failures += [not check("one message", message.get("type") == "message",
+                               str(message.get("type")))]
+        content = message.get("content", [])
+        failures += [not check("reasoning, text, then the tool call with its input parsed",
+                               content[1:] == [
+                                   {"type": "text", "text": "Checking the directory."},
+                                   {"type": "tool_use", "id": "call_77", "name": "list_dir",
+                                    "input": {"path": "/repo"}}]
+                               and content[0].get("type") == "thinking"
+                               and content[0].get("thinking") == "Look at the repo first."
+                               and carried(content[0].get("signature", ""))["item"]
+                               == REASONING_ITEM,
+                               json.dumps(content)[:120])]
+        failures += [not check("stop reason carried", message.get("stop_reason") == "tool_use",
+                               str(message.get("stop_reason")))]
+        usage = message.get("usage", {})
+        failures += [not check("usage disjoint, as when streamed",
+                               usage.get("input_tokens") == 500
+                               and usage.get("cache_read_input_tokens") == 4200
+                               and usage.get("cache_creation_input_tokens") == 300
+                               and usage.get("output_tokens") == 88, json.dumps(usage))]
+        time.sleep(1.0)
+        out = subprocess.run([os.path.join(BIN, "router"), "--spool", spool,
+                              "tail", "-n", "1", "--json"],
+                             capture_output=True, text=True, check=True)
+        record = json.loads(out.stdout.strip().splitlines()[-1])
+        u = record["usage"]
+        failures += [not check("recorded from the provider's stream",
+                               record["status"] == 200 and u["output_tokens"] == 88
+                               and u["cache_read_tokens"] == 4200,
+                               f"status {record['status']} out {u['output_tokens']}")]
+
+        # The turn as Claude Code keeps it, sent back as history.
+        print("── the next turn, carrying the reasoning back ─────")
+        follow_up = dict(CLAUDE_REQUEST, messages=CLAUDE_REQUEST["messages"] + [
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_77", "content": "README.md"}]},
+        ])
+        post(key, follow_up)
+        items = received["body"].get("input", [])
+        kinds = [i.get("type", "message:" + i.get("role", "?")) for i in items]
+        failures += [not check("the item goes back exactly as it came",
+                               REASONING_ITEM in items, str(kinds))]
+        at = items.index(REASONING_ITEM) if REASONING_ITEM in items else -1
+        failures += [not check("ahead of the turn it led to",
+                               kinds[at + 1:at + 3] == ["message:assistant", "function_call"]
+                               and items[at + 2].get("call_id") == "call_77",
+                               str(kinds[at:at + 3]))]
+        failures += [not check("Anthropic's signed thinking still did not travel",
+                               "EqQBCgIYAhIM" not in json.dumps(received["body"]))]
+
+        post(key, dict(follow_up, model="claude-sonnet-5"))
+        failures += [not check("an Anthropic upstream is not shown the item",
+                               "gAAAAABopaque" not in json.dumps(received["body"])
+                               and "tuneloop:" not in json.dumps(received["body"]),
+                               received["path"])]
 
     finally:
         proc.terminate()

@@ -552,40 +552,30 @@ fn truncate(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// The system prompt's default: `classify-turns.ts::buildSystem` at processor
-/// version 11, with the fields we do not ask for removed and the signal block
-/// replaced by `{{signals}}`.
+/// The system prompt's default: what holds for **any** signal. Each signal's
+/// own instructions -- what its values mean, its phases, its tie-breaks -- are
+/// on the signal and its values, and `{{signals}}` renders them in.
 ///
-/// Version 8 was a field list. Version 11 is a policy — a core rule, an ordered
-/// decision procedure, and task boundaries — and the change is not cosmetic. It
-/// targets the two errors the shadow corpus actually shows:
+/// It descends from `classify-turns.ts::buildSystem` at processor version 11,
+/// which made the prompt a policy -- a core rule, an ordered decision
+/// procedure, task boundaries -- aimed at the two errors the shadow corpus
+/// shows: `coding:explore` absorbing anything interrogative (our largest coding
+/// bucket, 76% of it the harness's own activity caption, PLAN.md §1a), and
+/// agent-to-agent reports and continuation summaries read as work. Both fixes
+/// survive, split by whom they are about. "A question asked inside a task
+/// belongs to that task" and "machinery while a task is in flight belongs to
+/// that task" are here; `task_type`'s deliverables, its phases (explore now
+/// among them), its satellites and its definition of `other` are on
+/// `task_type` in [`crate::signal::Signals::seed`], and complexity's "pick the
+/// LOWER one" is on `complexity`. Before the split, step 2 defined every
+/// `task_type` value here while the seed's values had empty descriptions, so a
+/// decision model's `choices` carried bare names and an organization that
+/// renamed a value still got a prompt about `coding:explore`.
 ///
-/// *"a question inside an implementation is coding:implement, not
-/// coding:explore"*, and *"task_type: the USER'S GOAL, not the agent's
-/// activity"*, both aimed at `coding:explore` absorbing anything
-/// interrogative. It was our largest coding bucket, and PLAN.md §1a records
-/// that 76% of it was the harness's own activity caption.
-///
-/// *"Machinery with NO work in flight — a lone greeting, pasted output between
-/// tasks, a session-continuation summary opening a session — is 'other'"*,
-/// which is the class 30% of our classified asks fall into: agent-to-agent
-/// reports and continuation summaries that read as exploration.
-///
-/// What is left out, and only what is not asked for: the `steering` and
-/// `confidence` bullets, and the processor's rule 2, which is about steering
-/// alone.
-///
-/// Rule 3 keeps our wording rather than the processor's — "classify based on the
-/// task it was given" describes the prompt a subagent actually receives here,
-/// since subagents share the main turn shape rather than getting
-/// `buildSubagentPrompt`.
-///
-/// **One deliberate difference from the pre-signals prompt:** the complexity
-/// bullet reads `- complexity:` where it read `- predicted_complexity:`,
-/// because the bullet is rendered from the signal's name and signals.md §14
-/// names the signal `complexity` everywhere, schema property included.
-/// Everything else renders byte-for-byte; `tests::the_default_prompt_is_the_one_it_replaced`
-/// holds that to the frozen original.
+/// One rendering for an LLM, the whole prompt as its system message; another
+/// for a decision model, which has no system slot: each question's
+/// `instructions` is this preamble with only that signal's block (see
+/// [`Question::decision_instructions`]).
 pub const DEFAULT_SYSTEM_TEMPLATE: &str = r#"You classify user turns in coding agent sessions.
 
 THE CORE RULE — classify the TASK, not the message. A task is one thing the
@@ -599,44 +589,23 @@ DECISION PROCEDURE — apply to every turn, in order:
    — follow-up questions ("wdym?", "didn't understand, explain"),
    refinements ("also handle the empty case"), corrections ("no — use the
    other field"), pasted terminal/tool output, progress steps ("now do step
-   3") — it keeps the in-flight task's type AND complexity. Decide this
-   BEFORE reading the turn's surface form: a question inside an
-   implementation is coding:implement, not coding:explore.
-2. Only when the turn starts something new, classify by the DELIVERABLE the
-   user wants:
-   - an answer about how things currently work → coding:explore
-   - a decision about how to build something ("how should we…", weighing
-     options or trade-offs) → coding:plan. A decision is a deliverable:
-     plan applies even though no change is requested yet.
-   - new code or changed behavior → coding:implement
-   - something broken BEFORE this task started, made to work again →
-     coding:debug. Diagnosing a reported problem is coding:debug even while
-     every turn is a question — the deliverable is the thing working again.
-   - analyzing data from production / elsewhere -> typically coding:debug
-   - judgment on written code or a diff → coding:review (judgment on an
-     approach not yet built is coding:plan)
-   - tests or a verification pass as the ask in itself → coding:testing
-   - documents, messages to humans, summaries → writing:*
+   3") — it keeps every label of the in-flight task. Decide this BEFORE
+   reading the turn's surface form: a question asked inside a task belongs
+   to that task.
+2. Only when the turn starts something new, classify it by what the user
+   wants from it, as each signal below defines.
 
-Task boundaries:
-- A new task starts when the user's goal changes: a new topic, feature, or
-  ticket ("now, unrelated —", "next let's…"), or a PHASE change on the same
-  subject — deciding (plan), building (implement), and standalone testing
-  are DIFFERENT tasks even on the same feature. "How should we structure
-  this?" → plan; "ok, implement it" → a new implement task starts there.
-- But execution keeps its satellites: while building, fixing what was just
-  built (its test fails, review findings on its fresh code), clarifying the
-  plan being executed, and tests that ride along with the build ("implement
-  X with tests") all stay coding:implement.
-- Watching a feature's output to understand its behaviour is coding:explore,
-  not testing or debug.
+Task boundaries: a new task starts when the user's goal changes — a new
+topic, feature, or ticket ("now, unrelated —", "next let's…") — or when the
+work moves to a different phase on the same subject, as a signal below
+defines its phases.
+
+Reading the transcript:
 - A skill/slash-command invocation (/…) is a real request — classify by what
   the expanded skill asks for.
-- Harness machinery with NO work in flight is 'other'. The
-  same content while a task is in flight belongs to that task (step 1).
+- Harness machinery while a task is in flight belongs to that task (step 1).
 
 {{signals}}
-  Unsure between two levels? Pick the LOWER one.
 
 Rules:
 1. "yes", "ok", "continue", "looks good" are continuations, not new work: classify them as the work they continue.
@@ -719,6 +688,9 @@ fn placeholders(text: &str) -> Vec<&str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     signals: Vec<Signal>,
+    /// The system template as written, kept so each decision question can be
+    /// rendered with its own signal alone.
+    template: String,
     system: String,
     /// The user template either side of `{{conversation}}`.
     before: String,
@@ -774,6 +746,7 @@ impl Question {
         let system = system_template.replace(SIGNALS, &render_signals(&llm));
         let mut question = Question {
             signals: llm,
+            template: system_template.to_string(),
             system,
             before: before.to_string(),
             after: after.to_string(),
@@ -871,7 +844,7 @@ impl Question {
     }
 
     fn input_schema(&self) -> Value {
-        let mut properties: serde_json::Map<String, Value> = self
+        let properties: serde_json::Map<String, Value> = self
             .signals
             .iter()
             .map(|s| {
@@ -881,17 +854,6 @@ impl Question {
                 )
             })
             .collect();
-        // Asked beside the labels rather than folded into them. One answer
-        // carrying both "is this new work" and "what kind" is sticky: a task
-        // change mid-session tends to come back as the previous turn's type.
-        // Asked apart, the gateway combines them -- a continuation keeps the
-        // pinned labels -- and each half can be measured on its own.
-        properties.insert(
-            STARTS_NEW_TASK.to_string(),
-            json!({ "type": "boolean", "description": NEW_TASK_INSTRUCTIONS }),
-        );
-        let mut required: Vec<&str> = self.signal_names().collect();
-        required.push(STARTS_NEW_TASK);
         json!({
             "type": "object",
             "properties": properties,
@@ -900,7 +862,7 @@ impl Question {
             // whole reason this is read as one set of labels is that a
             // half-answered call is not a thing the row should be able to
             // represent.
-            "required": required,
+            "required": self.signal_names().collect::<Vec<_>>(),
             // Without this the enum above is advice. The processor added it
             // after seeing models return `writing:review` and `coding:edit` in
             // production. We refuse an off-enum label rather than coercing it
@@ -982,36 +944,20 @@ impl Question {
             })
             .and_then(|block| block.get("input"))
             .ok_or(ClassifyError::NoToolCall)?;
-        Ok(self.read_object(input)?.0)
+        self.read_object(input)
     }
 
-    /// Every label, and the new-task answer, out of the object an LLM returned
-    /// -- a tool call's input, or a `json_schema` answer's text.
-    ///
-    /// All or nothing for the labels, deliberately. A response missing any
-    /// field is [`ClassifyError::NoToolCall`] rather than a partial answer: a
-    /// turn labelled on half the answer would route on a combination the
-    /// model never gave. `starts_new_task` is required by the schema (strict
-    /// `json_schema` requires every property) but read leniently: an answer
-    /// without it still labels, and the labels then stand on their own.
-    pub(crate) fn read_object(
-        &self,
-        input: &Value,
-    ) -> Result<(Labels, Option<f64>), ClassifyError> {
-        let labels = self.read_decisions(|name| input.get(name).and_then(Value::as_str), None)?;
-        let new_task = input
-            .get(STARTS_NEW_TASK)
-            .and_then(Value::as_bool)
-            .map(|new| if new { 1.0 } else { 0.0 });
-        Ok((labels.0, new_task))
+    /// Every label out of the object an LLM returned -- a tool call's input,
+    /// or a `json_schema` answer's text. All or nothing, as above.
+    pub(crate) fn read_object(&self, input: &Value) -> Result<Labels, ClassifyError> {
+        self.read_decisions(|name| input.get(name).and_then(Value::as_str))
     }
 
     /// Every label from a lookup by signal name, refusing an off-enum value.
     pub(crate) fn read_decisions<'v>(
         &self,
         value_of: impl Fn(&str) -> Option<&'v str>,
-        starts_new_task: Option<f64>,
-    ) -> Result<(Labels, Option<f64>), ClassifyError> {
+    ) -> Result<Labels, ClassifyError> {
         let mut labels = Labels::new();
         for signal in &self.signals {
             let value = value_of(&signal.name).ok_or(ClassifyError::NoToolCall)?;
@@ -1023,7 +969,7 @@ impl Question {
             }
             labels.insert(signal.name.clone(), value.to_string());
         }
-        Ok((labels, starts_new_task))
+        Ok(labels)
     }
 
     /// The request body for `endpoint`'s protocol.
@@ -1077,14 +1023,14 @@ impl Question {
                 body
             }
             Protocol::OpenaiDecisions => {
-                let mut questions: Vec<Value> = self
+                let questions: Vec<Value> = self
                     .signals
                     .iter()
                     .map(|signal| {
                         json!({
                             "type": "choice",
                             "name": signal.name,
-                            "instructions": decision_instructions(signal),
+                            "instructions": self.decision_instructions(signal),
                             "choices": signal.values.iter().map(|v| json!({
                                 "value": v.name,
                                 "description": if v.description.is_empty() { v.name.as_str() } else { v.description.as_str() },
@@ -1092,14 +1038,9 @@ impl Question {
                         })
                     })
                     .collect();
-                questions.push(json!({
-                    "type": "predicate",
-                    "name": STARTS_NEW_TASK,
-                    "instructions": NEW_TASK_INSTRUCTIONS,
-                }));
                 json!({
                     "model": model,
-                    "input": self.decision_input(context),
+                    "input": self.user_prompt(context),
                     "questions": questions,
                 })
             }
@@ -1122,30 +1063,34 @@ impl Question {
                         signal.name.clone(),
                         json!({
                             "type": "choice",
-                            "instructions": decision_instructions(signal),
+                            "instructions": self.decision_instructions(signal),
                             "criteria": criteria,
                         }),
                     );
                 }
-                questions.insert(
-                    STARTS_NEW_TASK.to_string(),
-                    json!({"type": "noul", "instructions": NEW_TASK_INSTRUCTIONS}),
-                );
                 json!({
                     "model": model,
-                    "state": self.decision_input(context),
+                    "state": self.user_prompt(context),
                     "questions": questions,
                 })
             }
         }
     }
 
-    /// What a decision model reads: the conversation as the LLM prompt lays
-    /// it out, with the organization's system prompt in front -- it carries
-    /// the procedure and the task boundaries, which a decision model reads
-    /// as instructions the same way.
-    fn decision_input(&self, context: &TurnContext) -> String {
-        format!("{}\n\n{}", self.system, self.user_prompt(context))
+    /// One signal's question to a decision model: the system template with
+    /// that signal's block alone, then what to answer.
+    ///
+    /// A question's `instructions` is the only directive slot either decision
+    /// API has; `input` / `state` is the material judged, so it carries the
+    /// conversation and nothing else. The block leaves out the value lines,
+    /// which the question's `choices` carry instead.
+    pub fn decision_instructions(&self, signal: &Signal) -> String {
+        let block = render_block(signal, false);
+        format!(
+            "{}\n\nAnswer for the LAST turn of the conversation: the {} of the task it advances.",
+            self.template.replace(SIGNALS, &block),
+            signal.name
+        )
     }
 }
 
@@ -1163,20 +1108,29 @@ impl Question {
 fn render_signals(signals: &[Signal]) -> String {
     signals
         .iter()
-        .map(|signal| {
-            let mut block = format!(
-                "- {}: {}\n  Values: {}",
-                signal.name,
-                signal.description.replace('\n', "\n  "),
-                signal.value_names().collect::<Vec<_>>().join(", ")
-            );
-            for value in signal.values.iter().filter(|v| !v.description.is_empty()) {
-                block.push_str(&format!("\n  - {}: {}", value.name, value.description));
-            }
-            block
-        })
+        .map(|signal| render_block(signal, true))
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// One signal's block. Without its value lines for a decision model, whose
+/// `choices` carry each value's definition.
+fn render_block(signal: &Signal, with_values: bool) -> String {
+    let mut block = format!(
+        "- {}: {}",
+        signal.name,
+        signal.description.replace('\n', "\n  ")
+    );
+    if with_values {
+        block.push_str(&format!(
+            "\n  Values: {}",
+            signal.value_names().collect::<Vec<_>>().join(", ")
+        ));
+        for value in signal.values.iter().filter(|v| !v.description.is_empty()) {
+            block.push_str(&format!("\n  - {}: {}", value.name, value.description));
+        }
+    }
+    block
 }
 
 /// One chunk per turn, following `buildTurnChunks`.
@@ -1259,31 +1213,6 @@ pub fn turn_chunks(context: &TurnContext) -> Vec<String> {
 
 const TOOL_NAME: &str = "classify_turn";
 
-/// The question beside the labels: does the last turn start new work? See
-/// [`Question::input_schema`] for why it is asked apart.
-pub const STARTS_NEW_TASK: &str = "starts_new_task";
-
-const NEW_TASK_INSTRUCTIONS: &str = "Does the LAST turn start a new task, rather than continue \
-the one already in flight? A new task is a new goal, topic or ticket, or a change of phase on \
-the same subject: deciding how to build something, building it, and testing it as an ask of its \
-own are different tasks. Follow-up questions, refinements, corrections, \"yes\" / \"ok\" / \
-\"continue\", pasted output and progress steps continue the task in flight. The first turn of a \
-conversation always starts a new task.";
-
-/// One signal's question to a decision model: its own description, and that
-/// the answer is about the last turn judged by what it asks for.
-fn decision_instructions(signal: &Signal) -> String {
-    let what = if signal.description.trim().is_empty() {
-        signal.name.as_str()
-    } else {
-        signal.description.trim()
-    };
-    format!(
-        "{what}\n\nAnswer for the LAST turn of the conversation, by what that turn itself asks \
-         for."
-    )
-}
-
 /// `classifier.kind`: whether the classifier is a generative model asked for a
 /// structured answer, or a decision model asked typed questions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -1296,8 +1225,8 @@ pub enum ClassifierKind {
     Llm,
     /// A model with a decision API ([`DecisionApi`]): OpenAI's
     /// `/v1/decisions`, TypeSafe's `/v1/systemone`. One `choice` question per
-    /// signal and a yes/no question for [`STARTS_NEW_TASK`], answered with
-    /// probabilities, at a fraction of the price and latency of an LLM.
+    /// signal, answered with a probability, at a fraction of the price and
+    /// latency of an LLM.
     Decision,
 }
 
@@ -1325,7 +1254,7 @@ pub enum Protocol {
     Chat,
     /// OpenAI's `POST /v1/decisions`.
     OpenaiDecisions,
-    /// TypeSafe's `POST /v1/systemone`, also at OpenRouter.
+    /// TypeSafe's `POST /v1/systemone`.
     TypesafeDecisions,
 }
 
@@ -1335,13 +1264,12 @@ enum Auth {
     Bearer(String),
     /// Anthropic's own header.
     XApiKey(String),
-    /// SigV4, scoped to `service`.
+    /// SigV4, for Bedrock.
     Aws {
         access_key: String,
         secret_key: String,
         session_token: Option<String>,
         region: String,
-        service: &'static str,
     },
 }
 
@@ -1486,20 +1414,12 @@ impl Endpoint {
                     region,
                 },
                 Transport::Bedrock,
-            ) => {
-                let host = url
-                    .split("://")
-                    .nth(1)
-                    .and_then(|rest| rest.split('/').next())
-                    .ok_or_else(|| unsupported("its URL has no host"))?;
-                Auth::Aws {
-                    access_key: access_key.clone(),
-                    secret_key: secret_key.clone(),
-                    session_token: session_token.clone(),
-                    region: region.clone(),
-                    service: crate::bedrock::signing_service(host),
-                }
-            }
+            ) => Auth::Aws {
+                access_key: access_key.clone(),
+                secret_key: secret_key.clone(),
+                session_token: session_token.clone(),
+                region: region.clone(),
+            },
             (Credential::ApiKey(key), _) if protocol == Protocol::Messages => {
                 Auth::XApiKey(key.clone())
             }
@@ -1556,7 +1476,6 @@ impl Endpoint {
                 secret_key,
                 session_token,
                 region,
-                service,
             } => {
                 let after_scheme = self.url.split("://").nth(1).unwrap_or("");
                 let (host, path) = after_scheme
@@ -1569,7 +1488,7 @@ impl Endpoint {
                         session_token: session_token.as_deref(),
                         region,
                     },
-                    service,
+                    crate::bedrock::SERVICE,
                     host,
                     path,
                     "",
@@ -1592,9 +1511,9 @@ impl Endpoint {
         }
     }
 
-    /// Every label, and whether the turn starts a new task, out of a response.
+    /// Every label out of a response.
     pub fn answer(&self, question: &Question, response: &Value) -> Result<Answer, ClassifyError> {
-        let (labels, starts_new_task) = match self.protocol {
+        let labels = match self.protocol {
             Protocol::BedrockInvoke | Protocol::Messages => {
                 let input = response
                     .get("content")
@@ -1639,34 +1558,23 @@ impl Endpoint {
                         .iter()
                         .find(|a| a.get("name").and_then(Value::as_str) == Some(name))
                 };
-                question.read_decisions(
-                    |name| {
-                        named(name)
-                            .and_then(|a| a.get("choice"))
-                            .and_then(Value::as_str)
-                    },
-                    named(STARTS_NEW_TASK)
-                        .and_then(|a| a.get("probability"))
-                        .and_then(Value::as_f64),
-                )?
+                question.read_decisions(|name| {
+                    named(name)
+                        .and_then(|a| a.get("choice"))
+                        .and_then(Value::as_str)
+                })?
             }
             Protocol::TypesafeDecisions => {
                 let answers = response.get("answers").ok_or(ClassifyError::NoToolCall)?;
-                question.read_decisions(
-                    |name| {
-                        answers
-                            .pointer(&format!("/{name}/choice"))
-                            .and_then(Value::as_str)
-                    },
+                question.read_decisions(|name| {
                     answers
-                        .pointer(&format!("/{STARTS_NEW_TASK}/noul"))
-                        .and_then(Value::as_f64),
-                )?
+                        .pointer(&format!("/{name}/choice"))
+                        .and_then(Value::as_str)
+                })?
             }
         };
         Ok(Answer {
             labels,
-            starts_new_task,
             usage: usage_of(response),
         })
     }
@@ -1706,11 +1614,6 @@ pub struct Call {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
     pub labels: Labels,
-    /// The probability that the turn starts a new task rather than continuing
-    /// the one in flight (a decision model's), or 1.0 / 0.0 (an LLM's
-    /// boolean). `None` only from a response that did not say, which a
-    /// caller reads as "new" -- the label then stands on its own.
-    pub starts_new_task: Option<f64>,
     pub usage: ClassifierUsage,
 }
 
@@ -2351,7 +2254,7 @@ mod tests {
     #[test]
     fn the_prompt_names_every_enum_value() {
         let system = system_prompt();
-        for task in crate::signal::SEED_TASK_TYPES {
+        for (task, _) in crate::signal::SEED_TASK_TYPES {
             assert!(system.contains(task), "missing {task}");
         }
     }
@@ -2367,52 +2270,51 @@ mod tests {
         }
     }
 
-    /// OpenAI's Decisions API: one `choice` per signal with its values, a
-    /// `predicate` for the new-task question, and both read back by name.
+    /// OpenAI's Decisions API: one `choice` per signal with its values, and
+    /// nothing else, read back by name.
     #[test]
     fn an_openai_decision_asks_a_choice_per_signal_and_reads_the_answers_back() {
         let question = Question::seed();
         let endpoint = endpoint(Protocol::OpenaiDecisions);
         let body = question.body_for(&endpoint, &asked(None, &["plan the cache"]));
         let questions = body["questions"].as_array().unwrap();
-        assert_eq!(questions.len(), 3, "{body}");
-        assert_eq!(questions[0]["name"], "task_type");
-        assert_eq!(questions[0]["type"], "choice");
+        let names: Vec<&str> = questions
+            .iter()
+            .map(|q| q["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["task_type", "complexity"], "{body}");
+        assert!(questions.iter().all(|q| q["type"] == "choice"), "{body}");
         assert!(questions[0]["choices"].as_array().unwrap().len() >= 10);
-        assert_eq!(questions[2]["type"], "predicate");
         assert!(body["input"].as_str().unwrap().contains("plan the cache"));
 
         let response = json!({"answers": [
             {"type": "choice", "name": "task_type", "choice": "coding:plan", "confidence": 1.0},
             {"type": "choice", "name": "complexity", "choice": "routine"},
-            {"type": "predicate", "name": "starts_new_task", "probability": 0.85},
         ], "usage": {"input_tokens": 176, "output_tokens": 0}});
         let answer = endpoint.answer(&question, &response).unwrap();
         assert_eq!(answer.labels["task_type"], "coding:plan");
-        assert_eq!(answer.starts_new_task, Some(0.85));
         assert_eq!(answer.usage.input_tokens, 176);
     }
 
-    /// TypeSafe's (and OpenRouter's) spelling of the same: a map of questions,
-    /// `criteria` for the values, `noul` for yes/no.
+    /// TypeSafe's spelling of the same: a map of questions, and `criteria`
+    /// for the values.
     #[test]
     fn a_typesafe_decision_is_the_same_questions_spelled_its_way() {
         let question = Question::seed();
         let endpoint = endpoint(Protocol::TypesafeDecisions);
         let body = question.body_for(&endpoint, &asked(None, &["write an email"]));
+        let names: Vec<&String> = body["questions"].as_object().unwrap().keys().collect();
+        assert_eq!(names, ["complexity", "task_type"], "{body}");
         assert_eq!(body["questions"]["task_type"]["type"], "choice");
         assert!(body["questions"]["task_type"]["criteria"]["writing:email"].is_string());
-        assert_eq!(body["questions"]["starts_new_task"]["type"], "noul");
         assert!(body["state"].as_str().unwrap().contains("write an email"));
 
         let response = json!({"answers": {
             "task_type": {"type": "choice", "choice": "writing:email"},
             "complexity": {"type": "choice", "choice": "trivial"},
-            "starts_new_task": {"type": "noul", "noul": 0.2},
         }, "usage": {"input_tokens": 411, "output_tokens": 83}});
         let answer = endpoint.answer(&question, &response).unwrap();
         assert_eq!(answer.labels["task_type"], "writing:email");
-        assert_eq!(answer.starts_new_task, Some(0.2));
 
         let off = json!({"answers": {
             "task_type": {"choice": "knitting"}, "complexity": {"choice": "trivial"}
@@ -2423,24 +2325,175 @@ mod tests {
         ));
     }
 
+    /// A seed with one more signal after `complexity`, so a test can tell
+    /// which signal's block a line landed in.
+    fn with_domain() -> Signals {
+        let mut signals = Signals::seed();
+        signals.0.push(Signal {
+            name: "domain".into(),
+            method: crate::signal::Method::Llm,
+            description: "which product area".into(),
+            values: ["billing", "search"]
+                .map(|v| crate::signal::SignalValue {
+                    name: v.into(),
+                    description: String::new(),
+                })
+                .to_vec(),
+        });
+        signals
+    }
+
+    /// Neither decision API has a system-prompt slot: a question's
+    /// `instructions` is the only directive one, and `input` / `state` is the
+    /// material judged. So each question carries the shared procedure and its
+    /// own signal's block, and nothing of the other signals, and the material
+    /// is the conversation alone. With the procedure in the material instead,
+    /// a decision model labelled each message by its own ask.
+    #[test]
+    fn a_decision_question_carries_the_procedure_and_only_its_own_signal() {
+        let question = Question::new(&with_domain(), None, None).unwrap();
+        let context = asked(None, &["how does the cache work?", "ok, go on"]);
+        let core_rule = "classify the TASK, not the message";
+        let described = |name: &str| {
+            with_domain()
+                .get(name)
+                .unwrap()
+                .description
+                .lines()
+                .next()
+                .unwrap()
+                .to_string()
+        };
+
+        let openai = question.body_for(&endpoint(Protocol::OpenaiDecisions), &context);
+        assert_eq!(openai["input"], question.user_prompt(&context));
+        let typesafe = question.body_for(&endpoint(Protocol::TypesafeDecisions), &context);
+        assert_eq!(typesafe["state"], question.user_prompt(&context));
+
+        for (index, name) in ["task_type", "complexity", "domain"].iter().enumerate() {
+            let asked = openai["questions"][index]["instructions"].as_str().unwrap();
+            assert_eq!(
+                typesafe["questions"][*name]["instructions"]
+                    .as_str()
+                    .unwrap(),
+                asked,
+                "{name}: one rendering for both APIs"
+            );
+            assert!(asked.contains(core_rule), "{name}: {asked}");
+            assert!(asked.contains(&described(name)), "{name}: {asked}");
+            for other in ["task_type", "complexity", "domain"]
+                .iter()
+                .filter(|o| *o != name)
+            {
+                assert!(
+                    !asked.contains(&described(other)),
+                    "{name} carries {other}'s block: {asked}"
+                );
+            }
+            assert!(
+                asked.ends_with(&format!("{name} of the task it advances.")),
+                "{name}: {asked}"
+            );
+        }
+    }
+
+    /// The deliverable each `task_type` value names lives on the value, so a
+    /// decision model's `choices` carry it and an LLM's block lists it.
+    #[test]
+    fn every_task_type_value_is_defined() {
+        let seed = Signals::seed();
+        let task_type = seed.get("task_type").unwrap();
+        for value in &task_type.values {
+            assert!(!value.description.is_empty(), "{} is undefined", value.name);
+        }
+        let body =
+            Question::seed().body_for(&endpoint(Protocol::OpenaiDecisions), &asked(None, &["x"]));
+        for choice in body["questions"][0]["choices"].as_array().unwrap() {
+            assert_ne!(choice["description"], choice["value"], "{choice}");
+        }
+    }
+
+    /// Understanding how something works and deciding how to change it are
+    /// different tasks, so "how should we restructure this?" after "how does
+    /// this work?" is a new plan task rather than a continuation of explore.
+    #[test]
+    fn explore_is_a_phase_of_its_own() {
+        let task_type = Signals::seed()
+            .get("task_type")
+            .unwrap()
+            .description
+            .clone();
+        let task_type = task_type.split_whitespace().collect::<Vec<_>>().join(" ");
+        let phases = [
+            "understanding how something works (explore)",
+            "deciding how to change it (plan)",
+            "building it (implement)",
+            "testing it as an ask of its own (testing)",
+        ];
+        for phase in phases {
+            assert!(task_type.contains(phase), "{phase}: {task_type}");
+        }
+    }
+
+    /// The shared preamble is about any signal: it names none of the seed's
+    /// values, so an organization that renames them inherits no stale text.
+    #[test]
+    fn the_shared_preamble_names_no_signal_value() {
+        let words: std::collections::HashSet<&str> = DEFAULT_SYSTEM_TEMPLATE
+            .split(|c: char| !(c.is_alphanumeric() || c == ':' || c == '-'))
+            .collect();
+        for signal in Signals::seed().iter() {
+            for value in signal.value_names() {
+                // An English word too ("use the other field"); as a label the
+                // prompt would quote it.
+                let named = if value == "other" {
+                    DEFAULT_SYSTEM_TEMPLATE.contains("'other'")
+                } else {
+                    words.contains(value)
+                };
+                assert!(!named, "the preamble names {}'s `{value}`", signal.name);
+            }
+        }
+    }
+
+    /// A tie-break belongs to the signal it breaks ties for, and renders inside
+    /// that signal's block whatever follows it.
+    #[test]
+    fn a_tie_break_stays_with_its_signal() {
+        let system = Question::new(&with_domain(), None, None)
+            .unwrap()
+            .system_prompt()
+            .to_string();
+        let complexity = system.find("- complexity:").unwrap();
+        let domain = system.find("- domain:").unwrap();
+        let tie_break = system.find("Pick the LOWER one").unwrap();
+        assert!(complexity < tie_break && tie_break < domain, "{system}");
+    }
+
     /// The two OpenAI wires answer in text, under a strict schema; a fenced
     /// answer from a host that honours it loosely still reads.
     #[test]
     fn a_json_schema_answer_reads_from_either_openai_wire() {
         let question = Question::seed();
-        let object =
-            r#"{"task_type":"coding:explore","complexity":"routine","starts_new_task":false}"#;
+        let object = r#"{"task_type":"coding:explore","complexity":"routine"}"#;
 
         let chat = endpoint(Protocol::Chat);
         let body = question.body_for(&chat, &asked(None, &["how does X work"]));
         assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+        let schema = &body["response_format"]["json_schema"]["schema"];
+        let properties: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(
+            properties,
+            ["complexity", "task_type"],
+            "the signals, and nothing else"
+        );
+        assert_eq!(schema["required"], json!(["task_type", "complexity"]));
         let response = json!({
             "choices": [{"message": {"content": format!("```json\n{object}\n```")}}],
             "usage": {"prompt_tokens": 900, "completion_tokens": 12, "total_tokens": 950},
         });
         let answer = chat.answer(&question, &response).unwrap();
         assert_eq!(answer.labels["task_type"], "coding:explore");
-        assert_eq!(answer.starts_new_task, Some(0.0));
         assert_eq!(
             answer.usage.output_tokens, 50,
             "thinking counted from the total"
@@ -2577,6 +2630,9 @@ mod tests {
         //
         // Phrases short enough to survive a rewrap, which is what asking for a
         // second field did to the paragraph this used to quote a full line of.
+        //
+        // The first is shared; the other two are `task_type`'s, so they live on
+        // it and on its `other` value, and render in its block.
         let system = system_prompt();
         assert!(system.contains("classify the TASK, not the message"));
         assert!(system.contains("implementation is coding:implement"));
@@ -2609,8 +2665,9 @@ mod tests {
         // Carried forward with the type, not re-judged per turn: a follow-up
         // inside an open-ended task is not suddenly trivial because it is
         // short. This is the clause that keeps the two fields consistent
-        // across a lineage, which is what a pin then holds.
-        assert!(system.contains("type AND complexity"));
+        // across a lineage, which is what a pin then holds -- stated once for
+        // every signal now, rather than for the two the prompt used to name.
+        assert!(system.contains("keeps every label of the in-flight task"));
     }
 
     #[test]
@@ -2629,7 +2686,7 @@ mod tests {
         let properties = &body["tools"][0]["input_schema"]["properties"];
         assert_eq!(
             properties["task_type"]["enum"],
-            json!(crate::signal::SEED_TASK_TYPES)
+            json!(crate::signal::SEED_TASK_TYPES.map(|(t, _)| t))
         );
         assert_eq!(
             properties["complexity"]["enum"],
@@ -2639,7 +2696,7 @@ mod tests {
         // than a label routed on a combination the model never gave.
         assert_eq!(
             body["tools"][0]["input_schema"]["required"],
-            json!(["task_type", "complexity", STARTS_NEW_TASK])
+            json!(["task_type", "complexity"])
         );
     }
 
@@ -2746,20 +2803,34 @@ mod tests {
     // --- the prompt as data (signals.md §3, §4) ----------------------------
 
     /// §4's first safeguard, as an assertion rather than an intention: the
-    /// shipped default renders the prompt it replaced, frozen in
-    /// `data/classifier-system-prompt.txt` from the last build that wrote it by
-    /// hand.
+    /// shipped default renders exactly `data/classifier-system-prompt.txt`.
     ///
-    /// **One difference, and it is §14's decision rather than drift:** the
-    /// complexity bullet is rendered from the signal's name, and the signal is
-    /// named `complexity` everywhere now -- schema property included -- so the
-    /// bullet reads `- complexity:` where it read `- predicted_complexity:`.
+    /// A change to it is a change to every label from then on -- the
+    /// fingerprint moves, and nothing in this suite says whether the labels
+    /// moved with it. So it is made by editing the frozen copy on purpose,
+    /// beside a before/after replay on captured traffic
+    /// (`scripts/classifier-replay.py`), never as a side effect of tidying a
+    /// sentence. The prompt before the per-signal split is the replay's
+    /// `before` arm, `examples/classifier-replay/before-system-template.txt`.
     #[test]
-    fn the_default_prompt_is_the_one_it_replaced() {
-        let frozen = include_str!("../data/classifier-system-prompt.txt");
-        let expected = frozen.replacen("\n- predicted_complexity: ", "\n- complexity: ", 1);
-        assert_ne!(frozen, expected, "the one rename should have applied");
-        assert_eq!(system_prompt(), expected);
+    fn the_default_prompt_is_the_frozen_one() {
+        assert_eq!(
+            system_prompt(),
+            include_str!("../data/classifier-system-prompt.txt")
+        );
+    }
+
+    #[test]
+    #[ignore = "writes the frozen prompt; run by hand"]
+    fn write_the_frozen_prompt() {
+        std::fs::write(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/data/classifier-system-prompt.txt"
+            ),
+            system_prompt(),
+        )
+        .unwrap();
     }
 
     /// The user half keeps its layout too, including where the instruction
@@ -2805,7 +2876,7 @@ mod tests {
         );
         assert_eq!(
             schema["required"],
-            json!(["task_type", "complexity", "domain", STARTS_NEW_TASK])
+            json!(["task_type", "complexity", "domain"])
         );
         assert!(
             schema["properties"].get("repo").is_none(),

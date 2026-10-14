@@ -126,54 +126,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -325,54 +325,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -486,47 +486,47 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               },
               {
                 "name": "strategy",
@@ -541,7 +541,7 @@
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -845,7 +845,7 @@
     {
       "name": "bedrock_outside_the_us",
       "expect": "ok",
-      "note": "A US inference profile is not invocable from Europe; the compiler moves each into the region's geography.",
+      "note": "A US inference profile is not invocable from Europe; the compiler moves each into the region's geography, and passes an in-region id through.",
       "compiled": {
         "providers": [
           {
@@ -862,7 +862,7 @@
             },
             "models": [
               "claude-opus-5",
-              "qwen3-coder-next"
+              "minimax-m2.5"
             ]
           }
         ]
@@ -874,7 +874,7 @@
             "type": "bedrock",
             "models": [
               "claude-opus-5",
-              "qwen3-coder-next"
+              "minimax-m2.5"
             ],
             "upstream_ids": {}
           }
@@ -1202,54 +1202,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -1506,54 +1506,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -1634,54 +1634,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -1774,54 +1774,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -1906,54 +1906,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -2046,54 +2046,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -2181,54 +2181,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -2313,54 +2313,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -2454,54 +2454,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -2595,54 +2595,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -2736,54 +2736,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -2868,54 +2868,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -3010,54 +3010,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -3151,54 +3151,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -3288,54 +3288,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -3432,54 +3432,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",
@@ -3589,54 +3589,54 @@
           {
             "name": "task_type",
             "method": "llm",
-            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement).",
+            "description": "the USER'S GOAL, not the agent's activity (an implement task\nwhere the agent reads code all turn is still coding:implement). A question\ninside an implementation is coding:implement, not coding:explore. For a turn\nthat starts a new task, the DELIVERABLE the user wants.\nIts phases are DIFFERENT tasks even on the same subject: understanding how\nsomething works (explore), deciding how to change it (plan), building it\n(implement), and testing it as an ask of its own (testing). \"How does this\nwork?\" → explore; \"how should we structure this?\" → plan; \"ok, implement it\"\n→ a new implement task starts there.\nBut execution keeps its satellites: while building, fixing what was just built\n(its test fails, review findings on its fresh code), clarifying the plan being\nexecuted, and tests that ride along with the build (\"implement X with tests\")\nall stay coding:implement.\nWatching a feature's output to understand its behaviour is coding:explore, not\ntesting or debug.",
             "values": [
               {
                 "name": "coding:plan",
-                "description": ""
+                "description": "a decision about how to build something (\"how should we…\", weighing options or trade-offs). A decision is a deliverable: plan applies even though no change is requested yet. Judgment on an approach not yet built is plan."
               },
               {
                 "name": "coding:implement",
-                "description": ""
+                "description": "new code or changed behavior"
               },
               {
                 "name": "coding:debug",
-                "description": ""
+                "description": "something broken BEFORE this task started, made to work again. Diagnosing a reported problem is debug even while every turn is a question — the deliverable is the thing working again. Analyzing data from production or elsewhere is typically debug."
               },
               {
                 "name": "coding:review",
-                "description": ""
+                "description": "judgment on written code or a diff"
               },
               {
                 "name": "coding:explore",
-                "description": ""
+                "description": "an answer about how things currently work: the code, the repository, what has changed in it"
               },
               {
                 "name": "coding:testing",
-                "description": ""
+                "description": "tests or a verification pass as the ask in itself"
               },
               {
                 "name": "writing:doc",
-                "description": ""
+                "description": "a document"
               },
               {
                 "name": "writing:email",
-                "description": ""
+                "description": "a message to humans"
               },
               {
                 "name": "writing:summary",
-                "description": ""
+                "description": "a summary"
               },
               {
                 "name": "other",
-                "description": ""
+                "description": "harness machinery with NO work in flight. The same content while a task is in flight belongs to that task."
               }
             ]
           },
           {
             "name": "complexity",
             "method": "llm",
-            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.",
+            "description": "how big the TASK this turn advances looked WHEN IT\nWAS ASKED — no hindsight. Complexity belongs to the task, so every turn\ninside it inherits it: \"do phase 5 now\" inside a multi-phase build is\nsubstantial, because the task is the build, not the phase.\nUnsure between two levels? Pick the LOWER one.",
             "values": [
               {
                 "name": "trivial",

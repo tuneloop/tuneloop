@@ -112,18 +112,18 @@ function signal(
 
 /**
  * The seed, as every organization that routes has it: read from the `$seed$`
- * block of the control plane's migration 008, which a Rust test holds equal to
- * `Signals::seed()`. Not a copy typed out here -- a fixture that disagreed with
+ * block of the control plane's migration 011 (the latest to write it; 008 wrote
+ * the first), which a Rust test holds equal to `Signals::seed()`. Not a copy typed out here -- a fixture that disagreed with
  * the seed would be modelling an organization that cannot exist, and one with
  * no classifier and edited signals is refused (`docs/signals.md` §10).
  */
 function seedSignals(): SignalRow[] {
   const sql = readFileSync(
-    fileURLToPath(new URL('../../store/migrations/008_signals.sql', import.meta.url)),
+    fileURLToPath(new URL('../../store/migrations/011_signal_definitions.sql', import.meta.url)),
     'utf8',
   )
   const json = sql.split('$seed$')[1]
-  if (!json) throw new Error('migration 008 has no $seed$ block')
+  if (!json) throw new Error('migration 011 has no $seed$ block')
   const seed = JSON.parse(json) as Array<{
     name: string
     method: SignalRow['method']
@@ -354,10 +354,10 @@ export function snapshotCases(): SnapshotCase[] {
     [
       'bedrock_outside_the_us',
       'ok',
-      'A US inference profile is not invocable from Europe; the compiler moves each into the region\'s geography.',
+      'A US inference profile is not invocable from Europe; the compiler moves each into the region\'s geography, and passes an in-region id through.',
       rows({
         providers: [
-          provider('bedrock', 'bedrock', ['claude-opus-5', 'qwen3-coder-next'], {
+          provider('bedrock', 'bedrock', ['claude-opus-5', 'minimax-m2.5'], {
             region: 'eu-west-1',
             credential: { kind: 'bedrock_bearer', token: SEALED },
           }),

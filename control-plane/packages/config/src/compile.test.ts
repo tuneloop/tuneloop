@@ -303,9 +303,9 @@ describe('routing', () => {
 
   it('writes `kind` only for a decision classifier, its one non-default', () => {
     const decision = compile(
-      rows({ routing: { ...routing, classifierKind: 'decision', classifierModel: 'openrouter/jev-1.13' } }),
+      rows({ routing: { ...routing, classifierKind: 'decision', classifierModel: 'typesafe/jev-1.13' } }),
     ) as any
-    expect(decision.classifier).toMatchObject({ kind: 'decision', model: 'openrouter/jev-1.13' })
+    expect(decision.classifier).toMatchObject({ kind: 'decision', model: 'typesafe/jev-1.13' })
 
     const llm = compile(rows({ routing: { ...routing, classifierModel: 'bedrock/claude-haiku-4-5' } })) as any
     expect(llm.classifier).not.toHaveProperty('kind')

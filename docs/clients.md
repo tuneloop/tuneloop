@@ -90,8 +90,8 @@ translated model never sees `spawn_agent`, and without the third Codex refuses
 the call (`unsupported call: spawn_agent`).
 
 A chat model's tool-call ids are kept unless they only number calls within one
-response (`call_0`, or Kimi K3's `Read_0`), which repeat across turns and are
-replaced with ids minted from the response.
+response by tool name (Kimi K3's `Read_0` on Together), which repeat across turns
+and are replaced with ids minted from the response.
 
 ## 5. Effort
 

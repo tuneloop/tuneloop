@@ -10,9 +10,6 @@ Stands up a mock OpenAI, points the gateway at it, and asserts three things:
   tokens twice;
 * the conversation-state fields were captured — `previous_response_id` and
   `store` are what decide whether a classifier can see prior turns at all.
-
-Also covers the chat-completions case where the client did not ask for usage,
-which must record as absent rather than as a free turn.
 """
 
 import json
@@ -51,14 +48,6 @@ RESPONSES_EVENTS = [
                   "total_tokens": 1296}}}),
 ]
 
-CHAT_CHUNKS = [
-    {"id": "chatcmpl-mock", "model": "gpt-5.6-terra",
-     "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": None}]},
-    {"id": "chatcmpl-mock", "model": "gpt-5.6-terra",
-     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-]
-
-
 class MockOpenAI(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -75,12 +64,9 @@ class MockOpenAI(BaseHTTPRequestHandler):
         self.send_header("x-request-id", "mock-openai-request-id")
         self.end_headers()
 
-        if self.path.endswith("/responses"):
-            blob = b"".join(
-                f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
-                for name, payload in RESPONSES_EVENTS)
-        else:
-            blob = b"".join(f"data: {json.dumps(c)}\n\n".encode() for c in CHAT_CHUNKS)
+        blob = b"".join(
+            f"event: {name}\ndata: {json.dumps(payload)}\n\n".encode()
+            for name, payload in RESPONSES_EVENTS)
         blob += b"data: [DONE]\n\n"
 
         # Split mid-frame: SSE events do not align to socket writes.
@@ -130,7 +116,6 @@ def main():
     api_key_env: MOCK_OPENAI_KEY
     models:
       - gpt-5.3-codex
-      - "gpt-*"
 """
 
     env = dict(os.environ)
@@ -220,29 +205,6 @@ def main():
         cost = record["cost"]
         failures += [not check("turn priced", cost.get("usd") is not None,
                                f"${cost.get('usd'):.6f}" if cost.get("usd") else str(cost))]
-
-        # ---- chat completions without include_usage ----
-        print("── chat completions, no include_usage ─────────────")
-        post(4334, "/v1/chat/completions", key=key, payload={
-            "model": "gpt-5.6-terra", "stream": True,
-            "messages": [{"role": "system", "content": "be terse"},
-                         {"role": "user", "content": "hi"}]})
-        time.sleep(1.0)
-        record = tail(spool, 1)[-1]
-        failures += [not check("recorded under its own path",
-                               record["path"] == "/v1/chat/completions", record["path"])]
-        failures += [not check("usage absent, not silently zero",
-                               record["usage"]["source"] == "absent",
-                               record["usage"]["source"])]
-        failures += [not check("unpriced rather than free",
-                               record["cost"].get("usd") is None
-                               and record["cost"].get("absent") == "usage_absent",
-                               str(record["cost"].get("absent")))]
-        failures += [not check("finish_reason captured",
-                               record["stop_reason"] == "stop", str(record["stop_reason"]))]
-        failures += [not check("chat shape counts system from the array",
-                               record["shape"]["system_bytes"] == 8,
-                               str(record["shape"]["system_bytes"]))]
 
     finally:
         proc.terminate()

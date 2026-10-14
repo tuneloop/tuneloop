@@ -147,10 +147,12 @@ describe('providers', () => {
     expect(provider.models).toEqual(['claude-sonnet-5', 'claude-haiku-4-5'])
   })
 
-  it('refuses, naming the field: a model the type does not serve, a missing or misplaced region', async () => {
+  it('refuses, naming the field: a model the type does not serve, a missing, misplaced or malformed region', async () => {
     for (const [payload, path] of [
       [{ providerType: 'bedrock', region: 'us-east-1', models: ['claude-sonnet-5'] }, 'models.0'],
       [{ providerType: 'bedrock', models: ['claude-opus-5'] }, 'region'],
+      // The region becomes the host the credential is sent to.
+      [{ providerType: 'bedrock', region: 'evil.com/', models: ['claude-opus-5'] }, 'region'],
       [{ providerType: 'anthropic-platform', region: 'us-east-1' }, 'region'],
       [{ providerType: 'anthropic-platform', models: ['claude-opus-5', 'claude-opus-5'] }, 'models.1'],
     ] as const) {

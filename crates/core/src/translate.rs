@@ -46,6 +46,28 @@ impl Translation {
     }
 }
 
+/// Who a translated request goes to: the configured provider and the model
+/// name it is sent as.
+///
+/// Also who may be shown a reasoning item again. A Responses upstream's
+/// reasoning item can be ciphertext bound to the credential that produced
+/// it, and nothing says another model of the same host reads one, so it goes
+/// back to this exact pair or not at all. See [`AnthropicEncoder`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstream {
+    pub provider: String,
+    pub model: String,
+}
+
+impl Upstream {
+    pub fn new(provider: &str, model: &str) -> Self {
+        Self {
+            provider: provider.to_string(),
+            model: model.to_string(),
+        }
+    }
+}
+
 /// Whether this build can convert `from` into `to`.
 ///
 /// Deliberately a function rather than configuration. A provider should not
@@ -71,20 +93,18 @@ pub fn adapter_exists(from: Wire, to: Wire) -> bool {
 pub fn request(
     body: &[u8],
     conversion: Translation,
-    upstream_model: &str,
+    upstream: &Upstream,
 ) -> Result<Translated, TranslateError> {
     match (conversion.from, conversion.to) {
         (Wire::OpenaiResponses, Wire::AnthropicMessages) => {
-            responses_to_anthropic(body, upstream_model)
+            responses_to_anthropic(body, &upstream.model)
         }
-        (Wire::AnthropicMessages, Wire::OpenaiResponses) => {
-            anthropic_to_responses(body, upstream_model)
-        }
+        (Wire::AnthropicMessages, Wire::OpenaiResponses) => anthropic_to_responses(body, upstream),
         (Wire::AnthropicMessages, Wire::OpenaiChatCompletions) => {
-            anthropic_to_chat_completions(body, upstream_model)
+            anthropic_to_chat_completions(body, &upstream.model)
         }
         (Wire::OpenaiResponses, Wire::OpenaiChatCompletions) => {
-            responses_to_chat_completions(body, upstream_model)
+            responses_to_chat_completions(body, &upstream.model)
         }
         (from, to) => Err(TranslateError::Unsupported { from, to }),
     }
@@ -1221,12 +1241,16 @@ impl Encoder {
     /// to read, so neither alone is enough once a third wire exists. `None`
     /// means no adapter covers this pair, which is a routing question rather
     /// than a failure to encode.
+    ///
+    /// `model` is the name the client is told answered; `upstream` is who
+    /// actually did, which is what a carried reasoning item is tagged with.
     pub fn for_conversion(
         conversion: Translation,
         model: &str,
         id: String,
         created_at: u64,
         client_tools: &ClientTools,
+        upstream: &Upstream,
     ) -> Option<Self> {
         match (conversion.from, conversion.to) {
             // A Responses client reading an Anthropic upstream.
@@ -1239,9 +1263,13 @@ impl Encoder {
                 ))))
             }
             // An Anthropic client reading a Responses upstream.
-            (Wire::AnthropicMessages, Wire::OpenaiResponses) => Some(Encoder::ToAnthropic(
-                Box::new(AnthropicEncoder::new(model, format!("msg_{id}"))),
-            )),
+            (Wire::AnthropicMessages, Wire::OpenaiResponses) => {
+                Some(Encoder::ToAnthropic(Box::new(AnthropicEncoder::new(
+                    model,
+                    format!("msg_{id}"),
+                    upstream.clone(),
+                ))))
+            }
             // An Anthropic client reading a chat-completions upstream.
             (Wire::AnthropicMessages, Wire::OpenaiChatCompletions) => Some(
                 Encoder::ChatToAnthropic(Box::new(ChatEncoder::new(model, format!("msg_{id}")))),
@@ -1344,26 +1372,19 @@ fn sign_gemini_turn(messages: &mut [Value]) {
 }
 
 /// Whether a chat-completions tool-call id only numbers the calls within one
-/// response: `call_0`, `call_1`, or a bare index.
+/// response, by the call's own tool name: `Read_0`, `Read_1`, `Edit_2`.
 ///
-/// Grok on Bedrock Mantle starts again at `call_0` on every response, so a
-/// conversation relayed with those ids holds several `tool_use` blocks with
-/// the same id, and Claude Code pairs results to the wrong call and abandons
-/// them as interrupted. Such an id is still what matches a call's deltas
-/// to each other, but the client is shown one minted from this response's own
-/// id; anything else -- Kimi's `functions.Read:0`, which its
-/// model is trained to read back -- is kept as sent.
-///
-/// Kimi K3 numbers them by tool instead -- `Read_0`, `Read_1`, `Edit_2` -- and
-/// starts again on the next response, so `<name>_<n>` for the call's own name
-/// is the same per-response numbering.
+/// Kimi K3 on Together starts again on every response, so a conversation
+/// relayed with those ids holds several calls with the same id, and the client
+/// pairs results to the wrong call. Such an id is still what matches a call's
+/// deltas to each other, but the client is shown one minted from this
+/// response's own id. Anything else is kept as sent -- Kimi's
+/// `functions.Read:0`, which its model is trained to read back, and `call_<n>`,
+/// whose only known per-response numberer was Grok on Bedrock Mantle.
 fn numbered_per_response(id: &str, name: &str) -> bool {
-    let digits = |index: &str| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit());
-    digits(id.strip_prefix("call_").unwrap_or(id))
-        || id
-            .strip_prefix(name)
-            .and_then(|rest| rest.strip_prefix('_'))
-            .is_some_and(digits)
+    id.strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('_'))
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A Responses `function_call` item, carrying the namespace its tool was
@@ -2580,6 +2601,11 @@ impl ResponsesEncoder {
 mod tests {
     use super::*;
 
+    /// A Responses upstream as the tests name one.
+    fn openai(model: &str) -> Upstream {
+        Upstream::new("openai-platform", model)
+    }
+
     fn translate(body: &str) -> Translated {
         responses_to_anthropic(body.as_bytes(), "claude-haiku-4-5").unwrap()
     }
@@ -2861,7 +2887,7 @@ mod tests {
     // ---- Anthropic in, Responses out ----
 
     fn to_responses(body: &str) -> Value {
-        let t = anthropic_to_responses(body.as_bytes(), "gpt-5.6-sol").unwrap();
+        let t = anthropic_to_responses(body.as_bytes(), &openai("gpt-5.6-sol")).unwrap();
         serde_json::from_slice(&t.body).unwrap()
     }
 
@@ -2912,6 +2938,74 @@ mod tests {
         assert_eq!(items[2]["output"], "a.txt");
     }
 
+    /// Results answer the previous assistant turn, so they come before any text
+    /// the same user message carries -- the order the chat-completions side
+    /// already used, and Anthropic's own rule for a user turn. Meta 400s when
+    /// the text sits between *parallel* calls and their outputs; a single call
+    /// it lets through, which is how the old order went unnoticed.
+    #[test]
+    fn tool_results_precede_the_text_that_follows_them() {
+        let out = to_responses(
+            r#"{"messages":[
+                {"role":"assistant","content":[
+                    {"type":"text","text":"checking both"},
+                    {"type":"tool_use","id":"toolu_1","name":"ls","input":{}},
+                    {"type":"tool_use","id":"toolu_2","name":"ls","input":{}}]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"toolu_1","content":"a"},
+                    {"type":"tool_result","tool_use_id":"toolu_2","content":"b"},
+                    {"type":"text","text":"now summarise"}]}]}"#,
+        );
+        let shape: Vec<&str> = out["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["type"].as_str().or(item["role"].as_str()).unwrap())
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "assistant",
+                "function_call",
+                "function_call",
+                "function_call_output",
+                "function_call_output",
+                "user"
+            ]
+        );
+    }
+
+    /// Text an assistant wrote before calling a tool is a preamble, and the
+    /// Responses shape says so with `phase: "commentary"`. Sent back without
+    /// it, the text reads as a final answer: Meta's Muse then writes its next
+    /// preamble as one and ends the turn there, about one Claude Code turn in
+    /// fifty on 2026-10-13. A message with no `phase` is a final answer, so an
+    /// answer gets none rather than a value some upstream might refuse.
+    #[test]
+    fn a_preamble_goes_back_as_commentary_and_an_answer_as_itself() {
+        let out = to_responses(
+            r#"{"messages":[
+                {"role":"user","content":"look"},
+                {"role":"assistant","content":[
+                    {"type":"text","text":"Checking the config:"},
+                    {"type":"tool_use","id":"toolu_1","name":"ls","input":{}}]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"toolu_1","content":"a"}]},
+                {"role":"assistant","content":[{"type":"text","text":"It holds a."}]}]}"#,
+        );
+        let items = out["input"].as_array().unwrap();
+        assert_eq!(items[1]["role"], "assistant");
+        assert_eq!(items[1]["phase"], "commentary");
+        assert_eq!(items[2]["type"], "function_call");
+        let answer = items.last().unwrap();
+        assert_eq!(answer["content"][0]["text"], "It holds a.");
+        assert!(answer.get("phase").is_none(), "{answer}");
+        assert!(
+            items[0].get("phase").is_none(),
+            "phase is not used on user messages"
+        );
+    }
+
     #[test]
     fn a_tool_only_assistant_turn_emits_no_empty_message() {
         let out = to_responses(
@@ -2931,7 +3025,7 @@ mod tests {
             br#"{"messages":[{"role":"assistant","content":[
                 {"type":"thinking","thinking":"hmm","signature":"EqQBCg"},
                 {"type":"text","text":"done"}]}]}"#,
-            "gpt-5.6-sol",
+            &openai("gpt-5.6-sol"),
         )
         .unwrap();
         let out: Value = serde_json::from_slice(&t.body).unwrap();
@@ -2948,7 +3042,7 @@ mod tests {
     fn a_thinking_budget_becomes_the_nearest_effort_level() {
         let t = anthropic_to_responses(
             br#"{"messages":[],"thinking":{"type":"enabled","budget_tokens":10000}}"#,
-            "gpt-5.6-sol",
+            &openai("gpt-5.6-sol"),
         )
         .unwrap();
         let out: Value = serde_json::from_slice(&t.body).unwrap();
@@ -2968,6 +3062,57 @@ mod tests {
             out["tools"][0]["parameters"]["properties"]["path"]["type"],
             "string"
         );
+    }
+
+    /// Claude Code's Artifact tool, as it sends it. Meta answers the whole
+    /// request with `"^[^\\0]*$" is not a "regex"`.
+    const NUL_PATTERN_TOOL: &str = r#"{"messages":[],"tools":[{"name":"Artifact",
+        "input_schema":{"type":"object","properties":{"file_paths":{"type":"array",
+            "items":{"type":"string","minLength":1,"pattern":"^[^\\0]*$"}}}}}]}"#;
+
+    #[test]
+    fn a_nul_escape_reaches_a_responses_upstream_spelled_out() {
+        let out = to_responses(NUL_PATTERN_TOOL);
+        assert_eq!(
+            out["tools"][0]["parameters"]["properties"]["file_paths"]["items"]["pattern"],
+            r"^[^\x00]*$"
+        );
+    }
+
+    #[test]
+    fn only_a_nul_escape_is_respelled() {
+        let respelled = |regex: &str| {
+            portable_patterns(json!({"pattern": regex}))["pattern"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(respelled(r"^[^\0]*$"), r"^[^\x00]*$");
+        assert_eq!(respelled(r"a\0"), r"a\x00", "at the very end");
+        assert_eq!(respelled(r"\\0"), r"\\0", "an escaped backslash, then a 0");
+        assert_eq!(
+            respelled(r"\\\0"),
+            r"\\\x00",
+            "an escaped backslash, then NUL"
+        );
+        assert_eq!(respelled(r"\012"), r"\012", "legacy octal is not NUL");
+        assert_eq!(respelled(r"^\d+$"), r"^\d+$");
+    }
+
+    #[test]
+    fn every_regex_in_a_schema_is_respelled_and_nothing_else() {
+        let out = portable_patterns(json!({
+            "type": "object",
+            // Grep's own argument is *named* pattern; its value is a schema.
+            "properties": {"pattern": {"type": "string", "description": r"like \0"}},
+            "patternProperties": {r"^[^\0]+$": {"type": "string", "pattern": r"\0"}},
+            "anyOf": [{"pattern": r"x\0"}],
+        }));
+        assert_eq!(out["properties"]["pattern"]["description"], r"like \0");
+        let props = out["patternProperties"].as_object().unwrap();
+        assert_eq!(props.keys().collect::<Vec<_>>(), [r"^[^\x00]+$"]);
+        assert_eq!(props[r"^[^\x00]+$"]["pattern"], r"\x00");
+        assert_eq!(out["anyOf"][0]["pattern"], r"x\x00");
     }
 
     #[test]
@@ -2993,7 +3138,12 @@ mod tests {
     }
 
     fn encode_anthropic(events: &[&str]) -> String {
-        let mut enc = AnthropicEncoder::new("gpt-5.6-sol", "msg_test".into());
+        encode_anthropic_from(openai("gpt-5.6-sol"), events)
+    }
+
+    fn encode_anthropic_from(upstream: Upstream, events: &[&str]) -> String {
+        let model = upstream.model.clone();
+        let mut enc = AnthropicEncoder::new(&model, "msg_test".into(), upstream);
         let mut out = Vec::new();
         for raw in events {
             out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
@@ -3075,9 +3225,10 @@ mod tests {
 
     #[test]
     fn reasoning_items_leave_no_gap_in_the_block_indices() {
-        // OpenAI ciphertext cannot become an Anthropic thinking block, so the
-        // item is skipped -- and skipping must not consume an index, or the
-        // client sees content_block_start at 0 then 2.
+        // An item that is done with no ciphertext -- a host that returns none,
+        // or only on `added` -- has nothing to carry, so it is skipped, and
+        // skipping must not consume an index, or the client sees
+        // content_block_start at 0 then 2.
         let sse = encode_anthropic(&[
             r#"{"type":"response.created","response":{"id":"r","model":"m"}}"#,
             r#"{"type":"response.output_item.added","output_index":0,
@@ -3100,6 +3251,492 @@ mod tests {
         assert_eq!(indices, vec![0], "the skipped item consumed no index");
     }
 
+    // ---- reasoning, carried through the client and back ----
+
+    /// Muse Wonder's item as Meta sent it on 2026-10-13, ciphertext shortened.
+    /// Its id holds a colon, which is why the carrier is JSON and not a list.
+    const MUSE_REASONING: &str = r#"{"encrypted_content":"Q-PaDgFpK9EUTAWBuey5","id":"rs_6ace93c5ed25f5308b784c8a:rs_01a136f13adc7383b818dc8cf1e6d19a","status":"completed","summary":[],"type":"reasoning"}"#;
+
+    fn muse_wonder() -> Upstream {
+        Upstream::new("meta", "muse-wonder-1.0")
+    }
+
+    /// A Muse turn as Claude Code keeps it: what the encoder streamed, folded
+    /// into the one message Claude Code sends back as history.
+    fn muse_turn(events: &[String]) -> Value {
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(muse_wonder(), &events);
+        crate::fold::anthropic_message(sse.as_bytes()).expect("a whole message")["content"].clone()
+    }
+
+    fn reasoning_events(index: u32, item: &str) -> Vec<String> {
+        vec![
+            format!(
+                r#"{{"type":"response.output_item.added","output_index":{index},
+                    "item":{{"type":"reasoning","id":"rs_x","summary":[]}}}}"#
+            ),
+            format!(
+                r#"{{"type":"response.output_item.done","output_index":{index},"item":{item}}}"#
+            ),
+        ]
+    }
+
+    fn call_events(index: u32, call_id: &str) -> Vec<String> {
+        bash_call(index, call_id, "ls")
+    }
+
+    fn bash_call(index: u32, call_id: &str, command: &str) -> Vec<String> {
+        vec![
+            format!(
+                r#"{{"type":"response.output_item.added","output_index":{index},
+                    "item":{{"type":"function_call","call_id":"{call_id}","name":"Bash"}}}}"#
+            ),
+            format!(
+                r#"{{"type":"response.function_call_arguments.delta","output_index":{index},
+                    "delta":"{{\"command\":\"{command}\"}}"}}"#
+            ),
+            format!(
+                r#"{{"type":"response.output_item.done","output_index":{index},
+                    "item":{{"type":"function_call"}}}}"#
+            ),
+        ]
+    }
+
+    fn text_events(index: u32, text: &str) -> Vec<String> {
+        vec![
+            format!(
+                r#"{{"type":"response.output_item.added","output_index":{index},
+                    "item":{{"type":"message"}}}}"#
+            ),
+            format!(
+                r#"{{"type":"response.output_text.delta","output_index":{index},"delta":"{text}"}}"#
+            ),
+            format!(
+                r#"{{"type":"response.output_item.done","output_index":{index},
+                    "item":{{"type":"message"}}}}"#
+            ),
+        ]
+    }
+
+    fn stream(parts: Vec<Vec<String>>) -> Vec<String> {
+        let mut events =
+            vec![r#"{"type":"response.created","response":{"id":"r","model":"m"}}"#.to_string()];
+        events.extend(parts.into_iter().flatten());
+        events.push(r#"{"type":"response.completed","response":{"status":"completed"}}"#.into());
+        events
+    }
+
+    /// The request Claude Code sends next: the turn, then the tool's result.
+    fn next_request(turn: Value) -> String {
+        json!({"messages": [
+            {"role": "user", "content": "look"},
+            {"role": "assistant", "content": turn},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_1", "content": "a"}]},
+        ]})
+        .to_string()
+    }
+
+    /// Meta and OpenAI return each reasoning item's ciphertext unasked, and
+    /// read it back on a later call. Dropped, the model starts every call
+    /// without its own earlier reasoning: Muse Wonder ran one grep 130 times in
+    /// a row on 2026-10-13. The client keeps a thinking block's signature and
+    /// returns it untouched, so the item travels there.
+    #[test]
+    fn a_reasoning_item_reaches_the_client_as_a_thinking_block() {
+        let events = stream(vec![
+            reasoning_events(0, MUSE_REASONING),
+            call_events(1, "call_1"),
+        ]);
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(muse_wonder(), &events);
+
+        let starts: Vec<Value> = payloads(&sse)
+            .into_iter()
+            .filter(|v| v["type"] == "content_block_start")
+            .collect();
+        assert_eq!(starts.len(), 2, "{sse}");
+        assert_eq!(starts[0]["index"], 0);
+        assert_eq!(starts[0]["content_block"]["type"], "thinking");
+        assert_eq!(starts[1]["index"], 1);
+        assert_eq!(starts[1]["content_block"]["type"], "tool_use");
+
+        let turn = crate::fold::anthropic_message(sse.as_bytes()).unwrap();
+        let signature = turn["content"][0]["signature"].as_str().unwrap();
+        let carried: Value =
+            serde_json::from_str(signature.strip_prefix("tuneloop:responses:").unwrap()).unwrap();
+        assert_eq!(carried["provider"], "meta");
+        assert_eq!(carried["model"], "muse-wonder-1.0");
+        assert_eq!(
+            carried["item"],
+            serde_json::from_str::<Value>(MUSE_REASONING).unwrap(),
+            "the item exactly as the upstream returned it"
+        );
+        assert_eq!(turn["content"][0]["thinking"], "");
+        assert_eq!(turn["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn carried_reasoning_goes_back_to_the_model_that_issued_it() {
+        let turn = muse_turn(&stream(vec![
+            reasoning_events(0, MUSE_REASONING),
+            call_events(1, "call_1"),
+        ]));
+        let t = anthropic_to_responses(next_request(turn).as_bytes(), &muse_wonder()).unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        let items = out["input"].as_array().unwrap();
+        assert_eq!(items.len(), 4, "{items:?}");
+        assert_eq!(
+            items[1],
+            serde_json::from_str::<Value>(MUSE_REASONING).unwrap()
+        );
+        assert_eq!(items[2]["type"], "function_call");
+        assert_eq!(items[3]["type"], "function_call_output");
+        assert!(
+            !t.dropped.iter().any(|d| d == "thinking_blocks"),
+            "{:?}",
+            t.dropped
+        );
+    }
+
+    /// Ciphertext is bound to the credential that produced it, and nothing
+    /// says a sibling model reads it, so anywhere else it is left out -- as
+    /// all reasoning was before -- rather than risk a refused request.
+    #[test]
+    fn carried_reasoning_is_shown_to_no_other_model_or_provider() {
+        let turn = muse_turn(&stream(vec![
+            reasoning_events(0, MUSE_REASONING),
+            call_events(1, "call_1"),
+        ]));
+        let body = next_request(turn);
+        for other in [
+            Upstream::new("meta", "muse-spark-1.3"),
+            Upstream::new("openai-platform", "muse-wonder-1.0"),
+        ] {
+            let t = anthropic_to_responses(body.as_bytes(), &other).unwrap();
+            let text = String::from_utf8(t.body.clone()).unwrap();
+            assert!(!text.contains("Q-PaDg"), "{other:?}: {text}");
+            assert!(
+                t.dropped.iter().any(|d| d == "thinking_blocks"),
+                "{other:?}"
+            );
+        }
+    }
+
+    /// A reasoning item precedes what it led to, and a host may check that.
+    /// The turn's text still goes first among its calls, as a preamble.
+    #[test]
+    fn carried_reasoning_keeps_its_place_in_the_turn() {
+        let second = MUSE_REASONING.replace("rs_01a136f13adc", "rs_02b247f24bed");
+        let turn = muse_turn(&stream(vec![
+            reasoning_events(0, MUSE_REASONING),
+            text_events(1, "Checking the config:"),
+            reasoning_events(2, &second),
+            call_events(3, "call_1"),
+        ]));
+        let t = anthropic_to_responses(next_request(turn).as_bytes(), &muse_wonder()).unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        let shape: Vec<String> = out["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                i["type"]
+                    .as_str()
+                    .or(i["role"].as_str())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "user",
+                "reasoning",
+                "assistant",
+                "reasoning",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+        assert_eq!(out["input"][2]["phase"], "commentary");
+        assert_eq!(
+            out["input"][3],
+            serde_json::from_str::<Value>(&second).unwrap()
+        );
+    }
+
+    /// Anthropic verifies every signature it is sent and refuses ours, and a
+    /// chat-completions host has no reasoning items at all. The block is
+    /// stripped before the one and ignored by the other.
+    #[test]
+    fn carried_reasoning_reaches_no_other_wire() {
+        let turn = muse_turn(&stream(vec![
+            reasoning_events(0, MUSE_REASONING),
+            call_events(1, "call_1"),
+        ]));
+        let body = next_request(turn);
+
+        let stripped = crate::peek::strip_unverifiable_thinking(body.as_bytes())
+            .expect("an Anthropic upstream is not sent the block");
+        assert!(!String::from_utf8(stripped).unwrap().contains("Q-PaDg"));
+
+        let chat = anthropic_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap();
+        assert!(!String::from_utf8(chat.body).unwrap().contains("Q-PaDg"));
+    }
+
+    fn fireworks_glm() -> Upstream {
+        Upstream::new("fireworks", "accounts/fireworks/models/glm-5p3")
+    }
+
+    /// A reasoning item streamed the way Fireworks streams one: readable
+    /// summary parts, delta by delta, and no ciphertext anywhere.
+    fn summary_events(index: u32, parts: &[&[&str]], done_item: &str) -> Vec<String> {
+        let mut events = vec![format!(
+            r#"{{"type":"response.output_item.added","output_index":{index},
+                "item":{{"type":"reasoning","id":"rs_062a","status":"in_progress","summary":[]}}}}"#
+        )];
+        for (part, deltas) in parts.iter().enumerate() {
+            events.push(format!(
+                r#"{{"type":"response.reasoning_summary_part.added","item_id":"rs_062a",
+                    "output_index":{index},"summary_index":{part},
+                    "part":{{"type":"summary_text","text":""}}}}"#
+            ));
+            for delta in *deltas {
+                events.push(format!(
+                    r#"{{"type":"response.reasoning_summary_text.delta","item_id":"rs_062a",
+                        "output_index":{index},"summary_index":{part},"delta":"{delta}"}}"#
+                ));
+            }
+            events.push(format!(
+                r#"{{"type":"response.reasoning_summary_part.done","item_id":"rs_062a",
+                    "output_index":{index},"summary_index":{part}}}"#
+            ));
+        }
+        events.push(format!(
+            r#"{{"type":"response.output_item.done","output_index":{index},"item":{done_item}}}"#
+        ));
+        events
+    }
+
+    /// GLM 5.3 on Fireworks, 2026-10-12, with a second part added: its whole
+    /// chain of thought, as summary text.
+    const GLM_REASONING: &str = r#"{"type":"reasoning","id":"rs_062a","status":"completed","summary":[{"type":"summary_text","text":"Committed. Now summarize the fixes."},{"type":"summary_text","text":"Then stop."}]}"#;
+
+    /// Readable reasoning is the model's to show, as the chat path already
+    /// shows `reasoning_content`, and it goes back like ciphertext does: the
+    /// item as returned, to the model that wrote it. Fireworks' GLM and
+    /// DeepSeek sessions never had their reasoning back before.
+    #[test]
+    fn readable_reasoning_is_shown_and_carried() {
+        let events = stream(vec![
+            summary_events(
+                0,
+                &[
+                    &["Committed. ", "Now summarize ", "the fixes."],
+                    &["Then stop."],
+                ],
+                GLM_REASONING,
+            ),
+            call_events(1, "call_1"),
+        ]);
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(fireworks_glm(), &events);
+
+        let shown: String = payloads(&sse)
+            .iter()
+            .filter(|v| {
+                v["type"] == "content_block_delta" && v["delta"]["type"] == "thinking_delta"
+            })
+            .map(|v| v["delta"]["thinking"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(shown, "Committed. Now summarize the fixes.\n\nThen stop.");
+
+        let turn = crate::fold::anthropic_message(sse.as_bytes()).unwrap()["content"].clone();
+        assert_eq!(turn[0]["type"], "thinking");
+        assert_eq!(turn[0]["thinking"], shown.as_str());
+        assert_eq!(turn[1]["type"], "tool_use");
+
+        let t = anthropic_to_responses(next_request(turn).as_bytes(), &fireworks_glm()).unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        assert_eq!(
+            out["input"][1],
+            serde_json::from_str::<Value>(GLM_REASONING).unwrap(),
+            "the item exactly as Fireworks returned it"
+        );
+        assert_eq!(out["input"][2]["type"], "function_call");
+    }
+
+    /// A host that sends no summary deltas still finishes the item with its
+    /// text, and that is shown rather than lost.
+    #[test]
+    fn readable_reasoning_sent_only_whole_is_still_shown() {
+        let events = stream(vec![
+            vec![format!(
+                r#"{{"type":"response.output_item.done","output_index":0,"item":{GLM_REASONING}}}"#
+            )],
+            call_events(1, "call_1"),
+        ]);
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(fireworks_glm(), &events);
+        let turn = crate::fold::anthropic_message(sse.as_bytes()).unwrap()["content"].clone();
+        assert_eq!(turn[0]["type"], "thinking");
+        assert_eq!(
+            turn[0]["thinking"],
+            "Committed. Now summarize the fixes.\n\nThen stop."
+        );
+        assert!(turn[0]["signature"]
+            .as_str()
+            .unwrap()
+            .starts_with("tuneloop:responses:"));
+    }
+
+    // ---- output items that overlap ----
+    //
+    // A Responses stream may open an item before the one ahead of it is done.
+    // Fireworks does it on every turn with more than one item: it streams each
+    // item's content in order and sends all the `done` events at the end.
+    // Meta does it with parallel calls. Anthropic streams one block at a time,
+    // and Claude Code keeps the last block it saw at an index, so overlapping
+    // items that shared one cost GLM 5.3 every reasoning item, preamble and
+    // all but the last parallel call on 2026-10-14.
+
+    /// Anthropic's order: each block starts after the one before it stopped,
+    /// numbered from 0, and every block that starts stops.
+    fn assert_one_block_at_a_time(sse: &str) {
+        let mut open: Option<u64> = None;
+        let mut next = 0;
+        for v in payloads(sse) {
+            let index = v["index"].as_u64();
+            match v["type"].as_str().unwrap_or("") {
+                "content_block_start" => {
+                    assert_eq!(open, None, "block {index:?} started inside another\n{sse}");
+                    assert_eq!(index, Some(next), "{sse}");
+                    open = index;
+                    next += 1;
+                }
+                "content_block_delta" => assert_eq!(index, open, "{sse}"),
+                "content_block_stop" => {
+                    assert_eq!(index, open, "{sse}");
+                    open = None;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(open, None, "a block never stopped\n{sse}");
+    }
+
+    /// The events of `items`, each one's content in turn and then every
+    /// `done` together, the way Fireworks streams them.
+    fn dones_last(items: Vec<Vec<String>>) -> Vec<String> {
+        let mut dones = Vec::new();
+        let mut events = Vec::new();
+        for mut item in items {
+            dones.push(item.pop().expect("an item ends with its done"));
+            events.extend(item);
+        }
+        events.extend(dones);
+        stream(vec![events])
+    }
+
+    fn fireworks_turn(events: &[String]) -> (String, Value) {
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(fireworks_glm(), &events);
+        let turn = crate::fold::anthropic_message(sse.as_bytes()).unwrap()["content"].clone();
+        (sse, turn)
+    }
+
+    #[test]
+    fn reasoning_still_open_when_the_call_starts_is_carried() {
+        let (sse, turn) = fireworks_turn(&dones_last(vec![
+            summary_events(
+                0,
+                &[
+                    &["Committed. ", "Now summarize ", "the fixes."],
+                    &["Then stop."],
+                ],
+                GLM_REASONING,
+            ),
+            call_events(1, "call_1"),
+        ]));
+        assert_one_block_at_a_time(&sse);
+        assert_eq!(turn.as_array().unwrap().len(), 2, "{turn}");
+        assert_eq!(
+            turn[0]["thinking"],
+            "Committed. Now summarize the fixes.\n\nThen stop."
+        );
+        let signature = turn[0]["signature"].as_str().unwrap();
+        let carried: Value =
+            serde_json::from_str(signature.strip_prefix("tuneloop:responses:").unwrap()).unwrap();
+        assert_eq!(
+            carried["item"],
+            serde_json::from_str::<Value>(GLM_REASONING).unwrap()
+        );
+        assert_eq!(turn[1]["type"], "tool_use");
+        assert_eq!(turn[1]["input"], json!({"command": "ls"}));
+    }
+
+    #[test]
+    fn a_preamble_still_open_when_the_call_starts_is_kept() {
+        let (sse, turn) = fireworks_turn(&dones_last(vec![
+            text_events(0, "Checking the config:"),
+            call_events(1, "call_1"),
+        ]));
+        assert_one_block_at_a_time(&sse);
+        assert_eq!(turn.as_array().unwrap().len(), 2, "{turn}");
+        assert_eq!(turn[0]["text"], "Checking the config:");
+        assert_eq!(turn[1]["input"], json!({"command": "ls"}));
+    }
+
+    /// Meta, 2026-10-14: the second of two parallel calls opened before the
+    /// first was done. Only the second ran, and the model asked for the pair
+    /// again on the next turn.
+    #[test]
+    fn parallel_calls_opened_together_are_both_kept() {
+        let mut first = bash_call(0, "call_1", "cat a");
+        let mut second = bash_call(1, "call_2", "cat b");
+        let (first_done, second_done) = (first.pop().unwrap(), second.pop().unwrap());
+        let events = stream(vec![first, second, vec![first_done, second_done]]);
+        let events: Vec<&str> = events.iter().map(String::as_str).collect();
+        let sse = encode_anthropic_from(muse_wonder(), &events);
+        assert_one_block_at_a_time(&sse);
+
+        let turn = crate::fold::anthropic_message(sse.as_bytes()).unwrap()["content"].clone();
+        assert_eq!(turn.as_array().unwrap().len(), 2, "{turn}");
+        assert_eq!(turn[0]["id"], "call_1");
+        assert_eq!(turn[0]["input"], json!({"command": "cat a"}));
+        assert_eq!(turn[1]["id"], "call_2");
+        assert_eq!(turn[1]["input"], json!({"command": "cat b"}));
+    }
+
+    /// GLM 5.3, 2026-10-14: reasoning, a preamble and two reads, all four open
+    /// before the first was done. The client kept the second read alone.
+    #[test]
+    fn every_overlapping_item_is_kept_in_order() {
+        let (sse, turn) = fireworks_turn(&dones_last(vec![
+            summary_events(0, &[&["Read both."]], GLM_REASONING),
+            text_events(1, "Reading the two files."),
+            bash_call(2, "call_1", "cat a"),
+            bash_call(3, "call_2", "cat b"),
+        ]));
+        assert_one_block_at_a_time(&sse);
+        let kinds: Vec<&str> = turn
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["thinking", "text", "tool_use", "tool_use"]);
+        assert_eq!(turn[0]["thinking"], "Read both.");
+        assert!(turn[0]["signature"]
+            .as_str()
+            .unwrap()
+            .starts_with("tuneloop:responses:"));
+        assert_eq!(turn[1]["text"], "Reading the two files.");
+        assert_eq!(turn[2]["input"], json!({"command": "cat a"}));
+        assert_eq!(turn[3]["input"], json!({"command": "cat b"}));
+    }
+
     #[test]
     fn hitting_the_ceiling_maps_to_the_anthropic_stop_reason() {
         let sse = encode_anthropic(&[
@@ -3117,7 +3754,7 @@ mod tests {
 
     #[test]
     fn the_anthropic_stream_cannot_finish_twice() {
-        let mut enc = AnthropicEncoder::new("m", "msg_x".into());
+        let mut enc = AnthropicEncoder::new("m", "msg_x".into(), openai("m"));
         let done: Value = serde_json::from_str(
             r#"{"type":"response.completed","response":{"status":"completed"}}"#,
         )
@@ -3129,7 +3766,8 @@ mod tests {
     // ---- a Responses stream that fails is not a turn that ended ----
 
     fn anthropic_encoder(events: &[&str]) -> (String, AnthropicEncoder) {
-        let mut enc = AnthropicEncoder::new("qwen3.8-max", "msg_test".into());
+        let mut enc =
+            AnthropicEncoder::new("qwen3.8-max", "msg_test".into(), openai("qwen3.8-max"));
         let mut out = Vec::new();
         for raw in events {
             out.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
@@ -3351,6 +3989,7 @@ mod tests {
             "x".into(),
             0,
             &ClientTools::default(),
+            &openai("m"),
         )
         .unwrap();
         enc.push(
@@ -3375,7 +4014,7 @@ mod tests {
         let result = request(
             body,
             Translation::new(Wire::OpenaiChatCompletions, Wire::AnthropicMessages),
-            "m",
+            &openai("m"),
         );
         assert!(
             matches!(result, Err(TranslateError::Unsupported { .. })),
@@ -3387,8 +4026,16 @@ mod tests {
     /// about the pair, and inferring it from the target is the same latent bug.
     #[test]
     fn the_encoder_is_chosen_by_the_pair_not_the_target() {
-        let enc =
-            |from, to| Encoder::for_conversion(Translation::new(from, to), "m", "x".into(), 0, &ClientTools::default());
+        let enc = |from, to| {
+            Encoder::for_conversion(
+                Translation::new(from, to),
+                "m",
+                "x".into(),
+                0,
+                &ClientTools::default(),
+                &openai("m"),
+            )
+        };
 
         assert!(matches!(
             enc(Wire::OpenaiResponses, Wire::AnthropicMessages),
@@ -3486,6 +4133,16 @@ mod tests {
         assert_eq!(assistant["content"], "Running it.");
     }
 
+    #[test]
+    fn a_nul_escape_reaches_a_chat_upstream_spelled_out() {
+        let (out, _) = to_chat(NUL_PATTERN_TOOL);
+        assert_eq!(
+            out["tools"][0]["function"]["parameters"]["properties"]["file_paths"]["items"]
+                ["pattern"],
+            r"^[^\x00]*$"
+        );
+    }
+
     /// Anthropic puts tool results in a *user* message; chat-completions wants
     /// them as their own `role: "tool"` messages, following the assistant turn
     /// that called them.
@@ -3535,6 +4192,34 @@ mod tests {
         assert_eq!(out["stream"], true);
         assert_eq!(out["stream_options"]["include_usage"], true);
         assert_eq!(out["max_tokens"], 100);
+    }
+
+    /// Claude Code's fallback when a stream fails is the same request with
+    /// `stream: false`. The upstream streams anyway -- only a stream is read
+    /// back, and the gateway folds it into the one body the client asked for --
+    /// but `stream` on the result still says what the client asked.
+    #[test]
+    fn a_request_that_will_not_stream_still_streams_upstream() {
+        for body in [
+            r#"{"model":"m","max_tokens":100,"stream":false,
+                "messages":[{"role":"user","content":"hi"}]}"#,
+            r#"{"model":"m","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}"#,
+        ] {
+            let chat = anthropic_to_chat_completions(body.as_bytes(), "glm-5.3").unwrap();
+            let sent: Value = serde_json::from_slice(&chat.body).unwrap();
+            assert_eq!(sent["stream"], true, "{body}");
+            assert_eq!(sent["stream_options"]["include_usage"], true, "{body}");
+            assert!(!chat.stream, "the client did not ask to stream: {body}");
+
+            let responses =
+                anthropic_to_responses(body.as_bytes(), &openai("gpt-5.6-sol")).unwrap();
+            let sent: Value = serde_json::from_slice(&responses.body).unwrap();
+            assert_eq!(sent["stream"], true, "{body}");
+            assert!(
+                !responses.stream,
+                "the client did not ask to stream: {body}"
+            );
+        }
     }
 
     #[test]
@@ -3868,7 +4553,7 @@ mod tests {
         let out = anthropic_to_responses(
             br#"{"model":"m","max_tokens":8,"thinking":{"type":"adaptive"},
                  "output_config":{"effort":"high"},"messages":[]}"#,
-            "gpt-5.6-luna",
+            &openai("gpt-5.6-luna"),
         )
         .unwrap();
         let value: Value = serde_json::from_slice(&out.body).unwrap();
@@ -3937,7 +4622,7 @@ mod tests {
     fn tool_choice_reaches_a_responses_upstream() {
         let out = anthropic_to_responses(
             br#"{"messages":[],"tool_choice":{"type":"tool","name":"Bash"}}"#,
-            "gpt-5.6-luna",
+            &openai("gpt-5.6-luna"),
         )
         .unwrap();
         let value: Value = serde_json::from_slice(&out.body).unwrap();
@@ -4048,7 +4733,7 @@ mod tests {
     #[test]
     fn tool_calls_are_keyed_by_index_and_arguments_accumulate() {
         let sse = chat_stream(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_Xk29q","function":{"name":"Bash","arguments":"{\"com"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Bash","arguments":"{\"com"}}]}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"mand\":\"ls\"}"}}]}}]}"#,
             r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
         ]);
@@ -4057,7 +4742,7 @@ mod tests {
             1,
             "one block, not one per delta: {sse}"
         );
-        assert!(sse.contains(r#""id":"call_Xk29q""#), "{sse}");
+        assert!(sse.contains(r#""id":"call_1""#), "{sse}");
         assert!(sse.contains(r#""name":"Bash""#), "{sse}");
         assert!(sse.contains(r#"{\"com"#), "{sse}");
         assert!(sse.contains(r#"mand\":\"ls\"}"#), "{sse}");
@@ -4092,28 +4777,26 @@ mod tests {
         assert!(signature_at < sse.find(r#""id":"fc_1""#).unwrap(), "{sse}");
     }
 
-    /// Grok on Bedrock Mantle, captured 2026-10-08: every response numbers its
-    /// calls from `call_0`. Relayed as sent, the second turn's call had the
-    /// first turn's id and Claude Code abandoned both as interrupted. A
-    /// per-response number is shown to the client as an id of this response's
-    /// own; one that is already unique is not touched.
+    /// Kimi K3 on Together, captured: every response numbers its calls by tool
+    /// from `<name>_0`. Relayed as sent, a later turn's call has an earlier
+    /// turn's id. Such an id is shown to the client as one of this response's
+    /// own; anything else -- `call_<n>` included, since D5 -- is kept as sent.
     #[test]
-    fn a_call_numbered_per_response_gets_an_id_of_its_own() {
+    fn a_call_numbered_per_response_by_tool_gets_an_id_of_its_own() {
         let sse = chat_stream(&[
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","function":{"name":"Read","arguments":"{}"}},{"index":1,"id":"call_1","function":{"name":"Bash","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"Read_0","function":{"name":"Read","arguments":"{}"}},{"index":1,"id":"Bash_1","function":{"name":"Bash","arguments":"{}"}}]}}]}"#,
             r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
         ]);
-        assert!(!sse.contains(r#""id":"call_0""#), "{sse}");
+        assert!(!sse.contains(r#""id":"Read_0""#), "{sse}");
         assert!(sse.contains(r#""id":"toolu_msg_test_0""#), "{sse}");
         assert!(sse.contains(r#""id":"toolu_msg_test_1""#), "{sse}");
-        assert!(numbered_per_response("7", "Read"));
-        assert!(!numbered_per_response("functions.Read:0", "Read"));
-        assert!(!numbered_per_response("call_Xk29q", "Read"));
-        // Kimi K3's own numbering, captured on Together and Bedrock.
-        assert!(numbered_per_response("Read_0", "Read"));
         assert!(numbered_per_response("spawn_agent_12", "spawn_agent"));
         assert!(!numbered_per_response("Read_0", "Edit"));
         assert!(!numbered_per_response("Read_x1", "Read"));
+        assert!(!numbered_per_response("Read_", "Read"));
+        assert!(!numbered_per_response("functions.Read:0", "Read"));
+        assert!(!numbered_per_response("call_0", "Read"));
+        assert!(!numbered_per_response("7", "Read"));
     }
 
     /// The block the client kept comes back as the signature on the call it
@@ -4690,16 +5373,18 @@ mod tests {
 ///
 /// What does not survive:
 ///
-/// * **Thinking blocks.** Anthropic's carry a signature only Anthropic
-///   verifies, and there is nowhere in the Responses shape to put one. Dropped
-///   rather than mangled.
+/// * **Thinking blocks**, other than the ones [`AnthropicEncoder`] wrote to
+///   carry this upstream's own reasoning, which go back as the items they
+///   were. Anthropic's carry a signature only Anthropic verifies, and another
+///   model's or provider's ciphertext is unreadable here. Dropped rather than
+///   mangled.
 /// * **The thinking budget.** `thinking.budget_tokens` is a token count;
 ///   `reasoning.effort` is a named level. Deriving one from the other would be a
 ///   guess, and the models this reaches reason by default anyway, so the request
 ///   is sent without it and the field is named in `dropped`.
 pub fn anthropic_to_responses(
     body: &[u8],
-    upstream_model: &str,
+    upstream: &Upstream,
 ) -> Result<Translated, TranslateError> {
     let value: Value = serde_json::from_slice(body).map_err(|_| TranslateError::NotAnObject)?;
     let Some(request) = value.as_object() else {
@@ -4734,9 +5419,11 @@ pub fn anthropic_to_responses(
         let assistant = role == "assistant";
 
         // Content that stays in a message, versus items that must be lifted
-        // out of it. Anthropic puts both in one array.
+        // out of it. Anthropic puts both in one array. Reasoning that came
+        // before anything else in a turn leads it.
         let mut content: Vec<Value> = Vec::new();
         let mut lifted: Vec<Value> = Vec::new();
+        let mut leading: Vec<Value> = Vec::new();
 
         match message.get("content") {
             Some(Value::String(text)) => content.push(json!({
@@ -4773,6 +5460,13 @@ pub fn anthropic_to_responses(
                                 .unwrap_or(""),
                             "output": tool_result_text(block.get("content")),
                         })),
+                        Some("thinking") if assistant => match carried_reasoning(block, upstream) {
+                            Some(item) if content.is_empty() && lifted.is_empty() => {
+                                leading.push(item)
+                            }
+                            Some(item) => lifted.push(item),
+                            None => note_once("thinking_blocks", &mut dropped),
+                        },
                         Some("thinking") | Some("redacted_thinking") => {
                             note_once("thinking_blocks", &mut dropped)
                         }
@@ -4783,14 +5477,31 @@ pub fn anthropic_to_responses(
             _ => {}
         }
 
-        if !content.is_empty() {
-            input.push(json!({"role": role, "content": content}));
+        // An assistant's text leads into its calls, and the calls stay together.
+        // A user's results answer those calls, so they come before its text:
+        // a message between parallel calls and their outputs is refused.
+        let mut message = (!content.is_empty()).then(|| json!({"role": role, "content": content}));
+        if assistant {
+            // Text before a call is a preamble. Anthropic blocks cannot carry
+            // the `phase` the upstream stamped on it, so it is restated from
+            // the shape here; without it the text reads as a final answer, and
+            // the model learns to end a turn on a preamble. An answer is left
+            // unmarked, which is what an answer is.
+            let calls = lifted.iter().any(|item| item["type"] == "function_call");
+            if let (Some(message), true) = (message.as_mut(), calls) {
+                message["phase"] = json!("commentary");
+            }
+            input.extend(leading);
+            input.extend(message);
+            input.extend(lifted);
+        } else {
+            input.extend(lifted);
+            input.extend(message);
         }
-        input.extend(lifted);
     }
 
     let mut out = Map::new();
-    out.insert("model".into(), json!(upstream_model));
+    out.insert("model".into(), json!(upstream.model));
     if !instructions.is_empty() {
         out.insert("instructions".into(), json!(instructions));
     }
@@ -4808,6 +5519,7 @@ pub fn anthropic_to_responses(
                     "parameters": tool
                         .get("input_schema")
                         .cloned()
+                        .map(portable_patterns)
                         .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
                 }))
             })
@@ -4824,11 +5536,14 @@ pub fn anthropic_to_responses(
         out.insert("temperature".into(), temp.clone());
     }
 
+    // What the client asked for, which is not what the upstream is asked for:
+    // only a stream is read back, and one the client did not want is folded
+    // into a single body on the way out (`crate::fold`).
     let stream = request
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    out.insert("stream".into(), json!(stream));
+    out.insert("stream".into(), json!(true));
     // Nothing here should be persisted at the provider: the gateway is the only
     // thing that needs to see a conversation whole, and it already does.
     out.insert("store".into(), json!(false));
@@ -4865,7 +5580,24 @@ pub fn anthropic_to_responses(
     })
 }
 
-/// An Anthropic image block as a Responses one. Both carry base64; only the
+/// The reasoning item a thinking block carries, when `upstream` issued it.
+///
+/// Anything else -- Anthropic's own thinking, another model's or provider's
+/// item, a signature that does not parse -- is `None`, and left out.
+fn carried_reasoning(block: &Value, upstream: &Upstream) -> Option<Value> {
+    let carried = block
+        .get("signature")?
+        .as_str()?
+        .strip_prefix(REASONING_SIGNATURE_PREFIX)?;
+    let carried: Value = serde_json::from_str(carried).ok()?;
+    if carried["provider"] != upstream.provider.as_str()
+        || carried["model"] != upstream.model.as_str()
+    {
+        return None;
+    }
+    carried.get("item").cloned()
+}
+
 /// Convert an Anthropic Messages request into a chat-completions one.
 ///
 /// The two shapes disagree about *where* things live rather than what they
@@ -5085,6 +5817,7 @@ pub fn anthropic_to_chat_completions(
                         "parameters": tool
                             .get("input_schema")
                             .cloned()
+                            .map(portable_patterns)
                             .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
                     }
                 }))
@@ -5107,16 +5840,17 @@ pub fn anthropic_to_chat_completions(
         out.insert("stop".into(), stop.clone());
     }
 
+    // What the client asked for, which is not what the upstream is asked for:
+    // only a stream is read back, and one the client did not want is folded
+    // into a single body on the way out (`crate::fold`).
     let stream = request
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    out.insert("stream".into(), json!(stream));
-    if stream {
-        // Without this an OpenAI-compatible stream carries no usage at all, and
-        // every turn on this path would price as `UsageAbsent`.
-        out.insert("stream_options".into(), json!({"include_usage": true}));
-    }
+    out.insert("stream".into(), json!(true));
+    // Without this an OpenAI-compatible stream carries no usage at all, and
+    // every turn on this path would price as `UsageAbsent`.
+    out.insert("stream_options".into(), json!({"include_usage": true}));
 
     if let Some(effort) = effort_from_anthropic(request) {
         out.insert("reasoning_effort".into(), json!(effort.openai_label()));
@@ -5164,6 +5898,7 @@ fn chat_image(block: &Value) -> Option<Value> {
     }))
 }
 
+/// An Anthropic image block as a Responses one. Both carry base64; only the
 /// spelling differs.
 fn responses_image(block: &Value) -> Option<Value> {
     let source = block.get("source")?;
@@ -5173,6 +5908,61 @@ fn responses_image(block: &Value) -> Option<Value> {
         "type": "input_image",
         "image_url": format!("data:{media};base64,{data}"),
     }))
+}
+
+/// A tool schema with every `\0` in its regexes spelled `\x00`.
+///
+/// JSON Schema patterns are ECMA-262, where `\0` is the NUL character. An
+/// engine with no octal escapes reads a backslash-digit as a backreference
+/// instead and refuses the pattern -- Rust's `regex` does, and Meta refuses the
+/// whole request over Claude Code's Artifact tool, whose paths match
+/// `^[^\0]*$`. `\x00` is the same character in every dialect, so this changes
+/// no pattern's meaning, only its spelling.
+fn portable_patterns(schema: Value) -> Value {
+    match schema {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| {
+                    let value = match (key.as_str(), value) {
+                        ("pattern", Value::String(regex)) => Value::String(nul_spelled_out(&regex)),
+                        // Here the *keys* are the regexes.
+                        ("patternProperties", Value::Object(properties)) => Value::Object(
+                            properties
+                                .into_iter()
+                                .map(|(regex, schema)| {
+                                    (nul_spelled_out(&regex), portable_patterns(schema))
+                                })
+                                .collect(),
+                        ),
+                        (_, value) => portable_patterns(value),
+                    };
+                    (key, value)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(portable_patterns).collect()),
+        other => other,
+    }
+}
+
+/// `regex` with each `\0` escape written `\x00`. Escapes are walked in pairs,
+/// so `\\0` -- a backslash, then a 0 -- is left alone, and so is `\0` before
+/// another digit, which is legacy octal rather than NUL.
+fn nul_spelled_out(regex: &str) -> String {
+    let mut out = String::with_capacity(regex.len());
+    let mut chars = regex.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '\\' {
+            continue;
+        }
+        match chars.next() {
+            Some('0') if !chars.peek().is_some_and(char::is_ascii_digit) => out.push_str("x00"),
+            Some(escaped) => out.push(escaped),
+            None => {}
+        }
+    }
+    out
 }
 
 /// A tool result's content, which Anthropic allows as a string or blocks.
@@ -5189,13 +5979,60 @@ fn tool_result_text(content: Option<&Value>) -> String {
     }
 }
 
+/// The marker on a thinking block that carries a Responses upstream's
+/// reasoning item rather than reasoning. See [`AnthropicEncoder`] and
+/// [`crate::peek::GATEWAY_SIGNATURE_PREFIX`], which it extends.
+const REASONING_SIGNATURE_PREFIX: &str = "tuneloop:responses:";
+
+/// A reasoning item's readable text: its summary parts, then any raw
+/// reasoning text, a paragraph each. What the streamed deltas add up to.
+fn readable_reasoning(item: &Value) -> String {
+    ["summary", "content"]
+        .iter()
+        .filter_map(|key| item.get(key).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn is_item_done(event: &Value) -> bool {
+    event.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+}
+
+fn has_ciphertext(item: &Value) -> bool {
+    item.get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|c| !c.is_empty())
+}
+
 /// Rebuilds an Anthropic event stream from a Responses one.
 ///
-/// The mirror of [`ResponsesEncoder`], and easier in one respect: OpenAI's
-/// reasoning items are ciphertext bound to the issuing organization, and
-/// Anthropic has nowhere legitimate to put them — a `thinking` block needs a
-/// signature Anthropic would verify and reject. So they are dropped, and the
-/// client simply sees no thinking. Degraded, not broken, and no wrapper needed.
+/// The mirror of [`ResponsesEncoder`]. **Reasoning is carried back.** A
+/// Responses upstream's reasoning item is the model's own record of why it
+/// made the call that follows. Dropped, every call starts without it: Muse
+/// Wonder ran one grep 130 times in a row on 2026-10-13. So a finished item
+/// becomes a thinking block whose signature holds the item as returned,
+/// tagged with the provider and model that issued it. What the item holds
+/// decides only what is shown: readable text -- Fireworks' summary, an
+/// open-weight host's reasoning text -- is the block's text, streamed as it
+/// arrives; ciphertext, which Meta and OpenAI return unasked under
+/// `store: false`, shows nothing.
+/// Claude Code keeps a signature and sends it back untouched, and
+/// [`anthropic_to_responses`] restores the item for that same pair only. The
+/// prefix keeps it from Anthropic, which verifies every signature it is sent.
+///
+/// **One block at a time.** Anthropic streams each content block whole
+/// before the next starts. A Responses upstream may open an item before the
+/// one ahead of it is done. Fireworks streams every item's content in turn
+/// and sends all the `done` events at the end, and Meta opens parallel calls
+/// together. So the first item streams live, an item that opens while it is
+/// live is held, and held items follow in output order once it is done. The
+/// item has to be done anyway before its reasoning can be carried, since the
+/// signature holds the whole item. Overlapping items once shared one block
+/// index, and Claude Code kept only the last, losing GLM 5.3's reasoning,
+/// preambles and all but one of a set of parallel calls.
 ///
 /// The same rule as [`ChatEncoder`] for how it ends: **only `response.completed`
 /// or `response.incomplete` finishes a turn.** `response.failed`, an `error`
@@ -5207,10 +6044,16 @@ fn tool_result_text(content: Option<&Value>) -> String {
 pub struct AnthropicEncoder {
     model: String,
     message_id: String,
+    /// Who answered, which is who a reasoning item is carried back to.
+    upstream: Upstream,
     /// Anthropic numbers content blocks; the Responses shape numbers output
     /// items, and skipped reasoning items would leave gaps in the sequence.
     index: u32,
     open: Option<AnthropicBlock>,
+    /// The output item streaming to the client now, by `output_index`.
+    live: Option<u64>,
+    /// Events of items that opened while another was live, by `output_index`.
+    held: std::collections::BTreeMap<u64, Vec<Value>>,
     usage: Usage,
     saw_tool_call: bool,
     started: bool,
@@ -5227,7 +6070,14 @@ pub struct AnthropicEncoder {
 enum AnthropicBlock {
     Text,
     Tool,
-    /// A reasoning item, or anything else we do not carry.
+    /// A reasoning item. Its thinking block opens with the first readable
+    /// text, or at `done` when there is only ciphertext to carry; `part` is
+    /// the text part last shown, so the next one starts a paragraph.
+    Reasoning {
+        opened: bool,
+        part: Option<String>,
+    },
+    /// Anything added to the shape later.
     Ignored,
 }
 
@@ -5266,12 +6116,15 @@ struct Usage {
 }
 
 impl AnthropicEncoder {
-    pub fn new(model: &str, message_id: String) -> Self {
+    pub fn new(model: &str, message_id: String, upstream: Upstream) -> Self {
         Self {
             model: model.to_string(),
             message_id,
+            upstream,
             index: 0,
             open: None,
+            live: None,
+            held: std::collections::BTreeMap::new(),
             usage: Usage::default(),
             saw_tool_call: false,
             started: false,
@@ -5301,12 +6154,13 @@ impl AnthropicEncoder {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "response.created" | "response.in_progress" => self.start(event),
-            "response.output_item.added" => self.open_block(event),
-            "response.output_text.delta" => self.text_delta(event),
-            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
-                self.tool_delta(event)
-            }
-            "response.output_item.done" => self.close_block(),
+            "response.output_item.added"
+            | "response.output_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta"
+            | "response.output_item.done" => self.route(event),
             "response.completed" | "response.incomplete" => {
                 if let Some(usage) = event.pointer("/response/usage") {
                     self.absorb_usage(usage);
@@ -5316,7 +6170,9 @@ impl AnthropicEncoder {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 self.answered = true;
-                self.finish()
+                let mut out = self.drain();
+                out.extend(self.finish());
+                out
             }
             // The upstream's own word that the response failed, in
             // `response.error`. One without an error object is a failure too.
@@ -5370,6 +6226,76 @@ impl AnthropicEncoder {
         )
     }
 
+    /// An item's event, streamed if its item is live and held if another is.
+    /// An event that names no item belongs to the live one.
+    fn route(&mut self, event: &Value) -> Vec<u8> {
+        let item = event.get("output_index").and_then(Value::as_u64);
+        if let (Some(item), Some(live)) = (item, self.live) {
+            if item != live {
+                self.held.entry(item).or_default().push(event.clone());
+                return Vec::new();
+            }
+        }
+        if item.is_some() {
+            self.live = item;
+        }
+        let mut out = self.item_event(event);
+        if is_item_done(event) {
+            self.live = None;
+            out.extend(self.release());
+        }
+        out
+    }
+
+    /// Held items in output order, until one is still streaming.
+    fn release(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while self.live.is_none() {
+            let Some((item, events)) = self.held.pop_first() else {
+                break;
+            };
+            self.live = Some(item);
+            for event in events {
+                out.extend(self.item_event(&event));
+                if is_item_done(&event) {
+                    self.live = None;
+                }
+            }
+        }
+        out
+    }
+
+    /// At the end of the response, every item still open or held, each block
+    /// stopped whether or not its `done` came.
+    fn drain(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            if self.open.is_some() {
+                out.extend(self.close_block(&Value::Null));
+            }
+            self.live = None;
+            if self.held.is_empty() {
+                return out;
+            }
+            out.extend(self.release());
+        }
+    }
+
+    fn item_event(&mut self, event: &Value) -> Vec<u8> {
+        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+            "response.output_item.added" => self.open_block(event),
+            "response.output_text.delta" => self.text_delta(event),
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                self.reasoning_delta(event)
+            }
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                self.tool_delta(event)
+            }
+            "response.output_item.done" => self.close_block(event),
+            _ => Vec::new(),
+        }
+    }
+
     fn open_block(&mut self, event: &Value) -> Vec<u8> {
         let item = event.get("item").cloned().unwrap_or_default();
         match item.get("type").and_then(Value::as_str) {
@@ -5394,8 +6320,16 @@ impl AnthropicEncoder {
                                "input": {}}}),
                 )
             }
-            // Reasoning, and anything added to the shape later. Opening no
-            // block is what keeps Anthropic's indices contiguous.
+            // Nothing is opened until there is something to show or carry.
+            Some("reasoning") => {
+                self.open = Some(AnthropicBlock::Reasoning {
+                    opened: false,
+                    part: None,
+                });
+                Vec::new()
+            }
+            // Anything added to the shape later. Opening no block is what
+            // keeps Anthropic's indices contiguous.
             _ => {
                 self.open = Some(AnthropicBlock::Ignored);
                 Vec::new()
@@ -5417,6 +6351,49 @@ impl AnthropicEncoder {
         )
     }
 
+    /// Readable reasoning -- a summary, or the raw text an open-weight host
+    /// sends -- shown as it arrives. A new part starts a new paragraph.
+    fn reasoning_delta(&mut self, event: &Value) -> Vec<u8> {
+        let Some(AnthropicBlock::Reasoning { opened, part }) = self.open.as_mut() else {
+            return Vec::new();
+        };
+        let Some(text) = event
+            .get("delta")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        else {
+            return Vec::new();
+        };
+        let this_part = format!(
+            "{}:{}",
+            event.get("type").and_then(Value::as_str).unwrap_or(""),
+            event
+                .get("summary_index")
+                .or_else(|| event.get("content_index"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        let mut out = Vec::new();
+        let mut text = text.to_string();
+        if !*opened {
+            *opened = true;
+            out.extend(Self::frame(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": self.index,
+                       "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            ));
+        } else if part.as_deref() != Some(this_part.as_str()) {
+            text.insert_str(0, "\n\n");
+        }
+        *part = Some(this_part);
+        out.extend(Self::frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": self.index,
+                   "delta": {"type": "thinking_delta", "thinking": text}}),
+        ));
+        out
+    }
+
     fn tool_delta(&mut self, event: &Value) -> Vec<u8> {
         if !matches!(self.open, Some(AnthropicBlock::Tool)) {
             return Vec::new();
@@ -5431,9 +6408,14 @@ impl AnthropicEncoder {
         )
     }
 
-    fn close_block(&mut self) -> Vec<u8> {
+    fn close_block(&mut self, event: &Value) -> Vec<u8> {
         match self.open.take() {
-            Some(AnthropicBlock::Ignored) | None => Vec::new(),
+            Some(AnthropicBlock::Reasoning { opened, .. }) => {
+                self.close_reasoning(event.get("item"), opened)
+            }
+            // A `done` with no `added` before it is read for what it is.
+            None => self.close_reasoning(event.get("item"), false),
+            Some(AnthropicBlock::Ignored) => Vec::new(),
             Some(_) => {
                 let out = Self::frame(
                     "content_block_stop",
@@ -5443,6 +6425,60 @@ impl AnthropicEncoder {
                 out
             }
         }
+    }
+
+    /// A finished reasoning item: the thinking block that shows its text, if
+    /// any, and carries the item back.
+    ///
+    /// Carried at `done`, where the item is whole, ciphertext included, and as
+    /// returned whatever it holds: Meta and OpenAI send ciphertext, Fireworks
+    /// readable summary text. Text is taken from the item when none streamed.
+    /// An item with neither has nothing to show or carry and opens no block.
+    fn close_reasoning(&mut self, item: Option<&Value>, opened: bool) -> Vec<u8> {
+        let item =
+            item.filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"));
+        let text = item.map(readable_reasoning).unwrap_or_default();
+        let carried = item
+            .filter(|item| !text.is_empty() || has_ciphertext(item))
+            .map(|item| {
+                json!({
+                    "provider": self.upstream.provider,
+                    "model": self.upstream.model,
+                    "item": item,
+                })
+            });
+        let mut out = Vec::new();
+        if !opened {
+            if carried.is_none() {
+                return out;
+            }
+            out.extend(Self::frame(
+                "content_block_start",
+                json!({"type": "content_block_start", "index": self.index,
+                       "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            ));
+            if !text.is_empty() {
+                out.extend(Self::frame(
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": self.index,
+                           "delta": {"type": "thinking_delta", "thinking": text}}),
+                ));
+            }
+        }
+        if let Some(carried) = carried {
+            out.extend(Self::frame(
+                "content_block_delta",
+                json!({"type": "content_block_delta", "index": self.index,
+                       "delta": {"type": "signature_delta",
+                                 "signature": format!("{REASONING_SIGNATURE_PREFIX}{carried}")}}),
+            ));
+        }
+        out.extend(Self::frame(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": self.index}),
+        ));
+        self.index += 1;
+        out
     }
 
     /// Emit the terminal events. Idempotent.

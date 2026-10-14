@@ -185,10 +185,6 @@ pub struct InFlight {
     /// said, because a header value is a client's *claim* and a rule may route
     /// on it -- the row is where that claim stays auditable.
     pub header_labels: tuneloop_core::signal::Labels,
-    /// The classifier's labels as routing used them: its own answer, or for a
-    /// turn it says continues the task in flight, the lineage's pinned values.
-    /// What the record and the next pin carry. `None` when nothing answered.
-    pub classified_labels: Option<tuneloop_core::signal::Labels>,
     pub upstream_url: String,
     pub stream: bool,
     /// Which wire shape arrived. Decides how the request body is measured and
@@ -210,6 +206,11 @@ pub struct InFlight {
     /// The response arrived as AWS event-stream frames rather than SSE, so
     /// usage is read by decoding rather than by parsing SSE.
     pub event_stream: bool,
+    /// The client asked for one JSON body and the upstream was asked to stream
+    /// regardless, so the stream is folded into a message before anything is
+    /// sent (`tuneloop_core::fold`). Only an Anthropic client reading a
+    /// translated upstream sets it; settled when the request is built.
+    pub fold_stream: bool,
     pub harness: Option<String>,
     pub harness_version: Option<String>,
     /// Which conversation and which thread of it — the key a routing decision
@@ -228,12 +229,12 @@ pub struct InFlight {
 }
 
 impl InFlight {
-    /// Every label this turn carries: the headers it sent, and the
-    /// classifier's labels as routing used them. `None` when there is
-    /// neither, so an unlabelled row stays null rather than becoming `{}`.
+    /// Every label this turn carries: the headers it sent, and what the
+    /// classifier answered. `None` when there is neither, so an unlabelled row
+    /// stays null rather than becoming `{}`.
     pub fn labels(&self) -> Option<tuneloop_core::signal::Labels> {
         let mut labels = self.header_labels.clone();
-        if let Some(answered) = &self.classified_labels {
+        if let Some(answered) = self.classified.as_ref().and_then(|o| o.labels.as_ref()) {
             labels.extend(answered.clone());
         }
         (!labels.is_empty()).then_some(labels)
@@ -356,12 +357,12 @@ impl InFlight {
             warmth_probe: None,
             classified: None,
             header_labels: Default::default(),
-            classified_labels: None,
             upstream_url: String::new(),
             stream: false,
             wire: Wire::AnthropicMessages,
             response_wire: None,
             event_stream: false,
+            fold_stream: false,
             harness,
             harness_version,
             // One derivation for both wires, because the pin key depends on
@@ -554,7 +555,9 @@ pub struct Captured {
     /// For a translated stream that failed after its 200: the status the
     /// failure would have had before the stream started (see
     /// `StreamFailure::status`). Health judges the request by it; `status`
-    /// stays the 200 the client actually got. `None` everywhere else.
+    /// stays what the client actually got -- the 200 on a stream, and this
+    /// same status on one folded for a client that did not ask to stream,
+    /// which was sent nothing until the end. `None` everywhere else.
     pub stream_failure_status: Option<u16>,
     pub upstream_request_id: Option<String>,
     pub response_body: Bytes,
@@ -866,7 +869,6 @@ fn build_record(captured: &Captured) -> CaptureRecord {
         record.classifier_input_tokens = Some(outcome.input_tokens);
         record.classifier_output_tokens = Some(outcome.output_tokens);
         record.classifier_cost_usd = outcome.cost_usd;
-        record.classifier_new_task = outcome.starts_new_task;
     }
     record
 }
@@ -966,7 +968,6 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         classifier_input_tokens: None,
         classifier_output_tokens: None,
         classifier_cost_usd: None,
-        classifier_new_task: None,
         turn_kind: None,
         harness_prompt_kind: None,
         turn_id: None,
@@ -1208,7 +1209,6 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         classifier_input_tokens: None,
         classifier_output_tokens: None,
         classifier_cost_usd: None,
-        classifier_new_task: None,
         turn_kind: None,
         harness_prompt_kind: None,
         turn_id: None,

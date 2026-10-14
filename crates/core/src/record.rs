@@ -869,12 +869,6 @@ pub struct CaptureRecord {
     /// to be netted off any savings figure before that figure is quoted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_cost_usd: Option<f64>,
-    /// The classifier's answer to "does this turn start a new task": a
-    /// decision model's probability, or 1.0 / 0.0 from an LLM. Below one half
-    /// the turn was routed on the lineage's pinned labels rather than its own.
-    /// In the spool record only; not yet a `requests` column.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub classifier_new_task: Option<f64>,
 }
 
 impl CaptureRecord {

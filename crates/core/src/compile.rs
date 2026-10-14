@@ -444,7 +444,14 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
     let spec = provider_type.spec();
     let region = match provider.get("region") {
         None | Some(Value::Null) => None,
-        Some(Value::String(region)) => Some(region.clone()),
+        Some(Value::String(region)) if crate::bedrock::is_region(region) => Some(region.clone()),
+        Some(Value::String(_)) => {
+            return Err(bad(
+                "region",
+                "must be an AWS region name, like `us-east-1`: it becomes the host the \
+                 credential is sent to",
+            ))
+        }
         Some(_) => return Err(bad("region", "must be a string")),
     };
     match (spec.transport, &region) {
@@ -561,17 +568,11 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
                 }
             };
         }
-        let template = |text: &str| {
-            let mut url = text.to_string();
-            if let Some(region) = &region {
-                url = url.replace("{region}", region);
-            }
-            if let Some(endpoint) = &endpoint {
-                url = url.replace("{endpoint}", endpoint);
-            }
-            url
-        };
-        found.base_url = found.base_url.as_deref().map(template);
+        if let Some(endpoint) = &endpoint {
+            found.base_url = found
+                .base_url
+                .map(|url| url.replace("{endpoint}", endpoint));
+        }
         models.push(found);
     }
 
@@ -800,8 +801,9 @@ fn check_endpoint(raw: &str, spec: &EndpointSpec) -> Result<String, String> {
 /// The catalog spells Bedrock's cross-region inference profiles for the US
 /// (`us.anthropic.claude-opus-5`), and a profile is only invocable from a
 /// region in its own geography: the same request from `eu-west-1` must name
-/// `eu.anthropic.claude-opus-5`. An id with no such prefix -- an open-weight
-/// model on `bedrock-mantle` -- is the same everywhere and passes through.
+/// `eu.anthropic.claude-opus-5`. An id with no such prefix -- a `global.`
+/// profile, or MiniMax's in-region id -- is the same everywhere and passes
+/// through.
 /// `None` when the id needs a geography this region has none for.
 pub(crate) fn in_geography(upstream: &str, region: &str) -> Option<String> {
     let Some(rest) = upstream.strip_prefix("us.") else {
@@ -1228,6 +1230,22 @@ mod tests {
         }
     }
 
+    /// Publish refuses a region that is not an AWS region name, whichever
+    /// models the provider serves: a provider of only `global.` models never
+    /// reaches the geography check, and its region still becomes the host.
+    #[test]
+    fn a_region_is_refused_unless_it_is_an_aws_region_name() {
+        for region in ["evil.com/", "us-east-1.evil.com", "us-east-1#", "US-EAST-1"] {
+            let error = refused(&format!(
+                "providers:\n  - type: bedrock\n    region: '{region}'\n    credential: {BEARER}\n    models: [kimi-k3]\n"
+            ));
+            assert!(
+                matches!(error, CompileError::BadField { ref field, .. } if field == "region"),
+                "{region}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn a_region_with_no_geography_is_refused_for_a_profile_model() {
         let error = refused(&format!(
@@ -1278,42 +1296,44 @@ mod tests {
         ));
     }
 
-    /// Bedrock's open-weight models are on a second host, and the newest ones
-    /// on the first host's `/openai` as global profiles that no region moves.
+    /// Every Bedrock model that is not Claude is on `bedrock-runtime` under
+    /// `/openai`, in the provider's own region, whatever its name: the open
+    /// models on Responses as `global.` profiles that no region moves, and
+    /// MiniMax, which has no Responses and no profile, on chat completions
+    /// under its in-region id.
     #[test]
     fn a_bedrock_model_is_at_the_host_and_name_that_serve_it() {
         let out = compiled(&format!(
-            "providers:\n  - type: bedrock\n    region: eu-west-1\n    credential: {BEARER}\n    models: [qwen3-coder-next, grok-4.3, kimi-k3]\n"
+            "providers:\n  - type: bedrock\n    region: eu-west-1\n    credential: {BEARER}\n    models: [glm-5.3, kimi-k3, grok-4.7, minimax-m2.5]\n"
         ));
         let r = registry(&out);
-        let qwen = r
-            .resolve("bedrock/qwen3-coder-next", Wire::AnthropicMessages)
-            .unwrap();
-        assert_eq!(qwen.base_url, "https://bedrock-mantle.eu-west-1.api.aws");
-        assert_eq!(qwen.upstream_model, "qwen.qwen3-coder-next");
-        let grok = r
-            .resolve("bedrock/grok-4.3", Wire::AnthropicMessages)
-            .unwrap();
-        assert_eq!(
-            grok.base_url,
-            "https://bedrock-mantle.eu-west-1.api.aws/openai"
-        );
-        let kimi = r
-            .resolve("bedrock/kimi-k3", Wire::AnthropicMessages)
-            .unwrap();
-        assert_eq!(
-            kimi.base_url,
-            "https://bedrock-runtime.eu-west-1.amazonaws.com/openai"
-        );
-        assert_eq!(kimi.upstream_model, "global.moonshotai.kimi-k3");
-        assert_eq!(
-            crate::bedrock::signing_service("bedrock-mantle.eu-west-1.api.aws"),
-            "bedrock-mantle"
-        );
-        assert_eq!(
-            crate::bedrock::signing_service("bedrock-runtime.eu-west-1.amazonaws.com"),
-            "bedrock"
-        );
+        let runtime = "https://bedrock-runtime.eu-west-1.amazonaws.com/openai";
+        for (model, upstream, wire) in [
+            ("glm-5.3", "global.zai.glm-5.3", Wire::OpenaiResponses),
+            (
+                "kimi-k3",
+                "global.moonshotai.kimi-k3",
+                Wire::OpenaiResponses,
+            ),
+            ("grok-4.7", "global.xai.grok-4.7", Wire::OpenaiResponses),
+            (
+                "minimax-m2.5",
+                "minimax.minimax-m2.5",
+                Wire::OpenaiChatCompletions,
+            ),
+        ] {
+            let resolved = r
+                .resolve(&format!("bedrock/{model}"), Wire::AnthropicMessages)
+                .unwrap();
+            assert_eq!(resolved.base_url, runtime, "{model}");
+            assert_eq!(resolved.upstream_model, upstream, "{model}");
+            assert_eq!(resolved.wire, wire, "{model}");
+            let (list, key) = resolved.price_key();
+            assert!(
+                crate::pricing::price_for(list, key).is_some(),
+                "{model}: {list}/{key}"
+            );
+        }
     }
 
     /// Only a type reached at the customer's own resource takes an address,
