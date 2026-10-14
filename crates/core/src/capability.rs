@@ -565,6 +565,8 @@ impl Capabilities {
     /// only once translated -- pi's thinking budget becomes `reasoning_effort:
     /// xhigh`, which Gemini refuses with "Valid values are: high, low, medium,
     /// minimal, none" -- so the ladder is applied here, to the bytes that go.
+    /// That list is the API's, not the model's: Flash takes no `minimal` and
+    /// Pro no `none`, which is why each declares its own ladder.
     pub fn clamp_openai_effort(&self, body: &mut Value, wire: Wire) -> Option<String> {
         let levels = self.reasoning_effort_levels.as_ref()?;
         let slot = match wire {
@@ -1712,7 +1714,8 @@ mod tests {
 
     /// pi's default budget (8192) translated onto chat completions arrives at
     /// Gemini as `xhigh`, which it refuses: "Invalid reasoning_effort: xhigh.
-    /// Valid values are: high, low, medium, minimal, none".
+    /// Valid values are: high, low, medium, minimal, none" -- the API's list;
+    /// Flash's own ladder, below, has no `minimal`.
     #[test]
     fn a_translated_openai_effort_lowers_to_a_declared_rung() {
         let mut chat = json!({"reasoning_effort": "xhigh", "messages": []});
