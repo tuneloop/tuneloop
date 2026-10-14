@@ -181,7 +181,6 @@ A declared restriction is acted on by remedies, which rewrite the body for the m
 | Declaration | What the gateway does |
 |---|---|
 | `supports_adaptive_thinking: false` | adaptive thinking becomes a thinking budget (Haiku) |
-| `supports_thinking_budget: false` | a thinking budget becomes adaptive thinking plus `output_config.effort` (Opus 5.5, Sonnet 5.5, Haiku 5.5, Opus 5, Sonnet 5, Fable 5.1 and Opus 4.8 refuse `thinking.type.enabled`; pi and opencode send budgets) |
 | `binds_thinking: true` | thinking gets `block_binding: {prefix_mismatch_behavior: drop_block}`, plus the `thinking-binding-controls-2026-08-01` beta (a header on Anthropic's API and Azure, Bedrock's body allowlist). Claude 5.1 and later (Opus, Sonnet and Haiku 5.5, Fable 5.1) bind each thinking signature to the prompt above it and otherwise refuse a replayed block once a client changes its system prompt |
 | `supports_effort: false` | `output_config.effort` becomes a thinking budget, including one translated from a Responses `reasoning.effort` |
 | `reasoning_effort_levels` | an effort moves to the nearest declared rung, on Anthropic's `output_config.effort` and on a translated `reasoning_effort` / `reasoning.effort` (Gemini stops at `high`) |

@@ -1587,8 +1587,7 @@ async fn route_auto(
     // from, so every call of it but a harness's is routed by its header rules
     // alone and none is classified: see `Basis::Anonymous`. An unreadable body
     // keeps `indeterminate`, the one column that counts them.
-    if in_flight.lineage.is_anonymous() && !matches!(turn, Turn::Harness(_) | Turn::Indeterminate)
-    {
+    if in_flight.lineage.is_anonymous() && !matches!(turn, Turn::Harness(_) | Turn::Indeterminate) {
         let headers = tuneloop_core::signal::read_headers(&routing.signals, header);
         in_flight.header_labels = headers.clone();
         return (
@@ -6085,8 +6084,12 @@ providers:
     #[tokio::test]
     async fn a_classifier_fall_through_with_no_pin_takes_the_default_and_still_says_why() {
         let classifier = silent_classifier(Duration::from_millis(250)).await;
-        let (route, pin, _) =
-            routed_with(Some(classifier), &ask("add a retry"), &session_header("sess-b")).await;
+        let (route, pin, _) = routed_with(
+            Some(classifier),
+            &ask("add a retry"),
+            &session_header("sess-b"),
+        )
+        .await;
         assert_eq!(route.model, "claude-opus-5");
         assert_eq!(route.reason, RouteReason::ClassifierTimeout);
         assert_eq!(pin, Some(PinLookup::Missing));

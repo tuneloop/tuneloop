@@ -101,9 +101,15 @@ and are replaced with ids minted from the response.
 |---|---|---|
 | Codex | `model_reasoning_effort` → `reasoning.effort` | relayed to OpenAI; converted to `output_config.effort` for Claude, or a thinking budget where effort is unsupported (Haiku) |
 | opencode 2.x (Messages) | `--variant high` → adaptive thinking plus `effort`, read from the model id: a budget only for an id that parses as Claude 3.7 or 4.0–4.5 | as sent; a budget on Haiku 4.5 |
-| opencode 1.17 (Messages) | `--variant high` → `thinking.budget_tokens` (captured) | a budget; adaptive thinking on the models that refuse one |
+| opencode 1.17 (Messages) | `--variant high` → `thinking.budget_tokens` (captured) | the budget as sent, which the Claude 5 models refuse |
 | pi (Messages), `forceAdaptiveThinking: true` | `--thinking <level>` → adaptive thinking plus `output_config.effort` | as sent; a budget on Haiku 4.5, the effort lowered to `high` on Gemini |
-| pi (Messages), without it | `--thinking <level>` → `thinking.budget_tokens` (8192 at the default) | a budget; adaptive thinking on the models that refuse one |
+| pi (Messages), without it | `--thinking <level>` → `thinking.budget_tokens` (8192 at the default) | the budget as sent, which the Claude 5 models refuse |
+
+A thinking budget is not converted for a model that refuses one. Opus 5.5,
+Sonnet 5.5, Haiku 5.5, Opus 5, Sonnet 5, Fable 5.1 and Opus 4.8 take only
+adaptive thinking, and a client that sends them a budget gets their 400:
+"`thinking.type.enabled` is not supported for this model". The fix is the
+client's setting, above.
 | pi (Responses) | `reasoning.effort` | as Codex |
 
 pi decides between a budget and adaptive thinking by `compat.forceAdaptiveThinking`
@@ -128,3 +134,7 @@ explore → plan → "ok go ahead" → email, resumed headlessly. Tiers: explore
 
 Named models on each upstream path (Bedrock Claude, Bedrock GPT, Together,
 Azure chat, Gemini) served from all three.
+
+The "budget → adaptive" cells were served by a conversion that has since been
+removed (§5). Run again, that plan turn fails on Opus 5.5 for opencode 1.17,
+and for pi unless it sets `forceAdaptiveThinking`.

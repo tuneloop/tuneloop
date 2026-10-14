@@ -375,6 +375,37 @@ mod tests {
     /// Meta's Muse models take every rung but `none`, and `max` above `xhigh`
     /// -- a vocabulary neither OpenAI's nor Anthropic's, so it is written down
     /// rather than left to either default.
+    /// A legacy thinking budget reaches every Claude model as the client sent
+    /// it, on every host. Opus 5.5 and the other Claude 5 models refuse one,
+    /// and that refusal is the client's to see: restating the budget as an
+    /// effort would be the budget-as-ask normalization R12 rejected. The one
+    /// change is `block_binding`, which a model that binds its blocks needs
+    /// whatever the thinking says.
+    #[test]
+    fn a_thinking_budget_goes_to_every_claude_model_as_sent() {
+        let body = serde_json::json!({
+            "thinking": {"type": "enabled", "budget_tokens": 8192},
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        for ty in ProviderType::ALL {
+            let spec = ty.spec();
+            for own in &spec.models {
+                if !own.id.starts_with("claude-") {
+                    continue;
+                }
+                let model = spec.model(&own.id).unwrap();
+                let caps = &model.capabilities;
+                let demands = crate::capability::Demands::of(&body);
+                let plan = caps.plan(&demands).expect("served");
+                let mut out = body.clone();
+                plan.apply(&mut out);
+                assert_eq!(out["thinking"]["type"], "enabled", "{ty}/{}", model.id);
+                assert_eq!(out["thinking"]["budget_tokens"], 8192, "{ty}/{}", model.id);
+                assert!(out.get("output_config").is_none(), "{ty}/{}", model.id);
+            }
+        }
+    }
+
     #[test]
     fn meta_serves_muse_over_responses_on_six_rungs() {
         let meta = ProviderType::parse("meta").expect("a type");
@@ -409,11 +440,10 @@ mod tests {
     /// deserializes, so the list cannot go stale in the permissive direction.
     #[test]
     fn every_key_in_the_catalog_is_one_something_reads() {
-        const CAPABILITY_KEYS: [(&str, &str); 12] = [
+        const CAPABILITY_KEYS: [(&str, &str); 11] = [
             ("supports_adaptive_thinking", "false"),
             ("binds_thinking", "true"),
             ("supports_hosted_search", "false"),
-            ("supports_thinking_budget", "false"),
             ("supports_effort", "false"),
             ("supports_native_structured_output", "false"),
             ("supports_mid_conversation_system", "false"),

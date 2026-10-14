@@ -77,11 +77,6 @@ pub struct Capabilities {
     /// `thinking: {"type": "adaptive"}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_adaptive_thinking: Option<bool>,
-    /// `thinking: {"type": "enabled", "budget_tokens": N}`, the legacy way to
-    /// ask for reasoning. Opus 5.5 takes only adaptive thinking and refuses a
-    /// budget: "`thinking.type.enabled` is not supported for this model".
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supports_thinking_budget: Option<bool>,
     /// The model binds each thinking signature to the prompt above it, and
     /// refuses a replayed block once that prefix changes: "Invalid `signature`
     /// in `thinking` block. The block is bound to a different conversation".
@@ -189,9 +184,6 @@ impl Capabilities {
             supports_adaptive_thinking: over
                 .supports_adaptive_thinking
                 .or(self.supports_adaptive_thinking),
-            supports_thinking_budget: over
-                .supports_thinking_budget
-                .or(self.supports_thinking_budget),
             binds_thinking: over.binds_thinking.or(self.binds_thinking),
             supports_effort: over.supports_effort.or(self.supports_effort),
             supports_native_structured_output: over
@@ -219,9 +211,6 @@ impl Capabilities {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Demands {
     pub adaptive_thinking: bool,
-    /// `thinking: {"type": "enabled", "budget_tokens": N}`: the budget asked
-    /// for, which is how pi and opencode ask every model for reasoning.
-    pub thinking_budget: Option<u64>,
     /// Thinking is on (`adaptive` or `enabled`) and says nothing about how a
     /// replayed block with a changed prefix is treated.
     pub thinking_unbound: bool,
@@ -270,8 +259,6 @@ pub struct Demands {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unmet {
     AdaptiveThinking,
-    /// A legacy thinking budget, on a model that takes only adaptive thinking.
-    ThinkingBudget(u64),
     /// Thinking on a model that binds its blocks, with no instruction for a
     /// block whose prefix changed.
     ThinkingBinding,
@@ -315,11 +302,6 @@ impl Demands {
                     Some("adaptive" | "enabled")
                 ) && thinking.get("block_binding").is_none()
             }),
-            thinking_budget: body
-                .get("thinking")
-                .filter(|thinking| thinking.get("type").and_then(Value::as_str) == Some("enabled"))
-                .and_then(|thinking| thinking.get("budget_tokens"))
-                .and_then(Value::as_u64),
             effort: output_config
                 .and_then(|config| config.get("effort"))
                 .and_then(Value::as_str)
@@ -460,12 +442,6 @@ impl Capabilities {
             unmet.push(Unmet::AdaptiveThinking);
         }
 
-        if let Some(budget) = demands.thinking_budget {
-            if declines(self.supports_thinking_budget) {
-                unmet.push(Unmet::ThinkingBudget(budget));
-            }
-        }
-
         if demands.thinking_unbound && self.binds_thinking == Some(true) {
             unmet.push(Unmet::ThinkingBinding);
         }
@@ -548,8 +524,6 @@ impl Capabilities {
         let declines = |flag: Option<bool>| flag == Some(false);
         (declines(self.supports_adaptive_thinking)
             && memchr::memmem::find(body, b"\"adaptive\"").is_some())
-            || (declines(self.supports_thinking_budget)
-                && memchr::memmem::find(body, b"\"budget_tokens\"").is_some())
             || (self.binds_thinking == Some(true)
                 && memchr::memmem::find(body, b"\"thinking\"").is_some())
             || ((declines(self.supports_effort) || self.reasoning_effort_levels.is_some())
@@ -643,19 +617,6 @@ impl Capabilities {
             match gap {
                 Unmet::AdaptiveThinking | Unmet::EffortUnsupported => restate_reasoning = true,
                 Unmet::ThinkingBinding => bind_thinking = true,
-                // The reverse move: the budget said as the effort it buckets
-                // into, lowered to a declared rung when the model has a ladder.
-                // An effort the request already names wins over the budget's.
-                Unmet::ThinkingBudget(budget) => {
-                    let wanted = demands
-                        .effort
-                        .unwrap_or_else(|| Effort::from_thinking_budget(budget));
-                    let rung = match &self.reasoning_effort_levels {
-                        Some(_) => self.highest_rung_under(wanted)?,
-                        None => wanted,
-                    };
-                    remedies.push(Remedy::AdaptiveThinking(rung));
-                }
                 Unmet::EffortLevel(wanted) => {
                     // Lower the rung rather than abandon the vocabulary. This
                     // keeps adaptive thinking *and* `output_config.format`,
@@ -747,10 +708,6 @@ pub enum Remedy {
     LegacyThinking(u64),
     /// The same move for `effort: none`, which legacy says as a type.
     DisableThinking,
-    /// The reverse: restate a legacy budget as `thinking: {type: adaptive}`
-    /// with this rung in `output_config.effort`, keeping `format` and the
-    /// thinking block's `display`.
-    AdaptiveThinking(Effort),
     /// Lower `output_config.effort` to a rung this model accepts, touching that
     /// one key.
     ClampEffort(Effort),
@@ -808,16 +765,6 @@ impl Plan {
                     set(body, "thinking", json!({"type": "disabled"}));
                     take_effort(body);
                     applied.push("disable_thinking".to_string());
-                }
-                Remedy::AdaptiveThinking(rung) => {
-                    let mut thinking = json!({"type": "adaptive"});
-                    if let Some(display) = body.get("thinking").and_then(|t| t.get("display")) {
-                        thinking["display"] = display.clone();
-                    }
-                    set(body, "thinking", thinking);
-                    let label = rung.anthropic_label().unwrap_or("low");
-                    set_effort(body, label);
-                    applied.push(format!("adaptive_thinking:{label}"));
                 }
                 Remedy::ClampEffort(rung) => {
                     if let Some(label) = rung.anthropic_label() {
@@ -890,18 +837,6 @@ fn drop_hosted_search(body: &mut Value) -> bool {
         removed = true;
     }
     removed
-}
-
-/// Write `output_config.effort`, creating the container if the body has none
-/// and leaving `format` beside it untouched.
-fn set_effort(body: &mut Value, label: &str) {
-    let Some(object) = body.as_object_mut() else {
-        return;
-    };
-    let config = object.entry("output_config").or_insert_with(|| json!({}));
-    if let Some(config) = config.as_object_mut() {
-        config.insert("effort".to_string(), json!(label));
-    }
 }
 
 fn set(body: &mut Value, key: &str, value: Value) {
@@ -1017,13 +952,11 @@ mod tests {
     #[test]
     fn legacy_thinking_alone_demands_nothing() {
         // The shape 24 of 25 captured t1 successes carry. If this reads as an
-        // unmet demand, every working request starts escalating a tier. The
-        // budget is recorded, and only an adaptive-only model declines it.
+        // unmet demand, every working request starts escalating a tier.
         let body = json!({"thinking": {"type": "enabled", "budget_tokens": 31999}});
         assert_eq!(
             Demands::of(&body),
             Demands {
-                thinking_budget: Some(31999),
                 thinking_unbound: true,
                 ..Demands::default()
             }
@@ -1629,78 +1562,11 @@ mod tests {
         );
     }
 
-    /// Opus 5.5 takes only adaptive thinking. pi and opencode ask for a
-    /// budget, captured as `{"type":"enabled","budget_tokens":N,"display":
-    /// "summarized"}`, which Azure refused with "`thinking.type.enabled` is not
-    /// supported for this model. Use `thinking.type.adaptive` and
-    /// `output_config.effort`".
-    fn adaptive_only() -> Capabilities {
-        Capabilities {
-            supports_thinking_budget: Some(false),
-            ..Capabilities::default()
-        }
-    }
-
-    #[test]
-    fn a_budget_on_an_adaptive_only_model_becomes_the_effort_it_buckets_into() {
-        let body = json!({
-            "thinking": {"type": "enabled", "budget_tokens": 8192, "display": "summarized"},
-            "output_config": {"format": {"type": "json_schema"}},
-            "messages": [{"role": "user", "content": []}],
-        });
-        let plan = adaptive_only().plan(&Demands::of(&body)).expect("a plan");
-        assert_eq!(plan.remedies, vec![Remedy::AdaptiveThinking(Effort::XHigh)]);
-
-        let mut out = body.clone();
-        assert_eq!(plan.apply(&mut out), vec!["adaptive_thinking:xhigh"]);
-        assert_eq!(
-            out["thinking"],
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(out["output_config"]["effort"], "xhigh");
-        assert_eq!(
-            out["output_config"]["format"],
-            body["output_config"]["format"]
-        );
-    }
-
-    #[test]
-    fn an_effort_the_request_names_wins_over_its_budget() {
-        let body = json!({
-            "thinking": {"type": "enabled", "budget_tokens": 16000},
-            "output_config": {"effort": "low"},
-            "messages": [],
-        });
-        let plan = adaptive_only().plan(&Demands::of(&body)).expect("a plan");
-        assert_eq!(plan.remedies, vec![Remedy::AdaptiveThinking(Effort::Low)]);
-    }
-
-    #[test]
-    fn a_budget_restated_as_effort_lands_on_a_declared_rung() {
-        let laddered = Capabilities {
-            supports_thinking_budget: Some(false),
-            reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
-            ..Capabilities::default()
-        };
-        let body = json!({"thinking": {"type": "enabled", "budget_tokens": 20000}, "messages": []});
-        let plan = laddered.plan(&Demands::of(&body)).expect("a plan");
-        assert_eq!(plan.remedies, vec![Remedy::AdaptiveThinking(Effort::High)]);
-    }
-
     #[test]
     fn a_budget_is_left_alone_where_the_model_takes_one() {
         let body = json!({"thinking": {"type": "enabled", "budget_tokens": 4096}, "messages": []});
         assert!(Capabilities::default().serves(&Demands::of(&body)));
         assert!(haiku().serves(&Demands::of(&body)));
-        let disabled = json!({"thinking": {"type": "disabled"}, "messages": []});
-        assert!(adaptive_only().serves(&Demands::of(&disabled)));
-    }
-
-    #[test]
-    fn the_scan_hits_a_budget_on_an_adaptive_only_model() {
-        let body = br#"{"thinking":{"type":"enabled","budget_tokens":4096},"messages":[]}"#;
-        assert!(adaptive_only().may_need_remedy(body));
-        assert!(!Capabilities::default().may_need_remedy(body));
     }
 
     fn gemini_flash() -> Capabilities {
@@ -1810,7 +1676,6 @@ mod tests {
     /// `thinking` block. The block is bound to a different conversation."
     fn binding() -> Capabilities {
         Capabilities {
-            supports_thinking_budget: Some(false),
             binds_thinking: Some(true),
             ..Capabilities::default()
         }
@@ -1827,28 +1692,6 @@ mod tests {
         assert_eq!(
             out["thinking"],
             json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
-        );
-    }
-
-    /// pi's budget on Opus 5.5: restated as adaptive first, then bound, so the
-    /// binding is on the block that is actually sent.
-    #[test]
-    fn a_restated_budget_is_bound_after_it_is_restated() {
-        let body = json!({"thinking": {"type": "enabled", "budget_tokens": 8192}, "messages": []});
-        let plan = binding().plan(&Demands::of(&body)).expect("a plan");
-        assert_eq!(
-            plan.remedies,
-            vec![
-                Remedy::AdaptiveThinking(Effort::XHigh),
-                Remedy::DropMismatchedThinking
-            ]
-        );
-        let mut out = body.clone();
-        plan.apply(&mut out);
-        assert_eq!(out["thinking"]["type"], "adaptive");
-        assert_eq!(
-            out["thinking"]["block_binding"]["prefix_mismatch_behavior"],
-            "drop_block"
         );
     }
 

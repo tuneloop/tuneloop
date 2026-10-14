@@ -339,9 +339,10 @@ pi -p "next prompt" -c        # continue the last session headlessly
 - **`forceAdaptiveThinking: true` makes `--thinking <level>` an effort.** pi
   then sends adaptive thinking with `output_config.effort`, the shape Claude
   Code sends, and the gateway restates it where a model needs another (a
-  budget on Haiku 4.5, a lower level on Gemini). Without it pi takes a gateway
-  model for an older Claude and sends a thinking budget, which the Claude 5
-  models refuse; the gateway converts that to adaptive thinking.
+  budget on Haiku 4.5, a lower level on Gemini). **It is required for the
+  Claude 5 models.** Without it pi takes a gateway model for an older Claude
+  and sends a thinking budget, which Opus 5.5 and the other Claude 5 models
+  refuse with a 400, and the gateway passes that refusal on.
 - pi lists only the models `models.json` names. Any id from the
   [list](#complete-list-of-supported-models) works.
 - Use `api: "openai-responses"` with `baseUrl` ending in `/v1` if you prefer the
