@@ -57,7 +57,9 @@ has to name its session. `lineage.rs` reads:
 Each id is stable across the client's resume and distinct per session. A request
 that names no session has no pin at all ([auto-routing.md](auto-routing.md),
 the lineage table), so it can neither inherit nor overwrite another session's
-decision. `prompt_cache_key` is not read as a session: some clients hash their
+decision. It is routed by its `header` rules alone, on every call, and takes
+`default_tier` (`no_session`) when none matches; the classifier is not asked.
+`prompt_cache_key` is not read as a session: some clients hash their
 instructions and tools into it, which is the same value for every session.
 
 ## 3. Calls the client makes for itself

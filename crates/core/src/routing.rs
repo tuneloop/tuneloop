@@ -561,6 +561,11 @@ pub enum RouteReason {
     /// unparseable body and the whole `openai_chat_completions` wire, where
     /// turn detection has never had a captured shape to read.
     Indeterminate,
+    /// The request named no session and no `header` rule matched it, so it
+    /// takes the default tier ([`Basis::Anonymous`]). Not `pin_missed`: there
+    /// was no pin to miss, and counting these as misses would charge the
+    /// router for a client that never said which conversation it was.
+    NoSession,
     /// This request inherits, a decision was in hand, and it named a model this
     /// gateway can no longer serve. The pin is the one model id in the system
     /// that startup validation cannot cover: tier models are checked against
@@ -682,6 +687,7 @@ impl RouteReason {
             RouteReason::DefaultTier
                 | RouteReason::RuleMatched
                 | RouteReason::NoRule
+                | RouteReason::NoSession
                 | RouteReason::ClassifierSkipped
                 | RouteReason::Inherited
         )
@@ -696,6 +702,7 @@ impl RouteReason {
             RouteReason::PinMissed => "pin_missed",
             RouteReason::PinUnavailable => "pin_unavailable",
             RouteReason::Indeterminate => "indeterminate",
+            RouteReason::NoSession => "no_session",
             RouteReason::TargetUnresolvable => "target_unresolvable",
             RouteReason::ClassifierTimeout => "classifier_timeout",
             RouteReason::ClassifierSkipped => "classifier_skipped",
@@ -709,7 +716,7 @@ impl RouteReason {
 
     /// Every reason, so that "are they all distinct" is a test rather than a
     /// hope and a report can enumerate the column.
-    pub const ALL: [RouteReason; 15] = [
+    pub const ALL: [RouteReason; 16] = [
         RouteReason::DefaultTier,
         RouteReason::RuleMatched,
         RouteReason::NoRule,
@@ -717,6 +724,7 @@ impl RouteReason {
         RouteReason::PinMissed,
         RouteReason::PinUnavailable,
         RouteReason::Indeterminate,
+        RouteReason::NoSession,
         RouteReason::TargetUnresolvable,
         RouteReason::TargetUnavailable,
         RouteReason::ClassifierTimeout,
@@ -791,6 +799,18 @@ pub enum Basis {
         /// cost. §2's `current` and `warmth` in one value, because a warmth
         /// with no incumbent is not a state this design has.
         incumbent: Incumbent,
+    },
+    /// Any call but a harness's from a request that names no session.
+    ///
+    /// There is no lineage to hold a decision under, so nothing is inherited
+    /// and nothing is classified: a classified tier would govern one call,
+    /// and every call after it would land somewhere else. What does give the
+    /// whole session one answer is a rule on its `header` signals, which the
+    /// client sends on every call alike -- so those rules route it, and the
+    /// default tier takes what they leave.
+    Anonymous {
+        /// The `header` signals the request carried.
+        headers: Labels,
     },
 }
 
@@ -1423,6 +1443,15 @@ impl Routing {
                 headers,
                 incumbent,
             } => self.decide(classification, headers, incumbent, models, demands),
+            // No lineage, so no incumbent, no classifier and no arithmetic:
+            // a rule on the request's own headers, or the default tier.
+            Basis::Anonymous { headers } => {
+                let labels = (!headers.is_empty()).then_some(headers);
+                match self.by_rules(labels.as_ref(), None, models, demands) {
+                    (target, true) => self.applied(target, models, None, demands),
+                    (_, false) => self.default_route(RouteReason::NoSession, models, demands),
+                }
+            }
             Basis::Inherited(pin) => self.inherit(pin, models, demands),
             Basis::Indeterminate(pin) => {
                 // Two of §8's rows apply at once here — "body unparseable" and,
@@ -3607,6 +3636,45 @@ rules:
         );
         assert_eq!(fresh.reason, RouteReason::ClassifierSkipped);
         assert_eq!(fresh.tier, "t3");
+    }
+
+    /// A request that names no session is routed by its header rules alone.
+    /// The client sends them on every call, so each call of the session gets
+    /// the same answer, where a classified tier would have governed one.
+    #[test]
+    fn a_request_naming_no_session_routes_on_its_header_rules() {
+        let route = by_repo().resolve(
+            Basis::Anonymous {
+                headers: sent_repo("acme/docs-site"),
+            },
+            &priced,
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+    }
+
+    /// With no header rule to match -- a header no rule names, none sent, or
+    /// rules that read only the classifier's labels -- it takes the default
+    /// tier, and the row says why.
+    #[test]
+    fn a_request_naming_no_session_that_no_header_rule_matches_takes_the_default_tier() {
+        for (routing, headers) in [
+            (by_repo(), sent_repo("acme/api")),
+            (by_repo(), Labels::new()),
+            (routing(TIERS), Labels::new()),
+        ] {
+            let route = routing.resolve(
+                Basis::Anonymous {
+                    headers: headers.clone(),
+                },
+                &priced,
+                &nothing(),
+            );
+            assert_eq!(route.tier, routing.default_tier, "{headers:?}");
+            assert_eq!(route.reason, RouteReason::NoSession, "{headers:?}");
+        }
+        assert_eq!(RouteReason::NoSession.as_str(), "no_session");
     }
 
     /// Headers and the classifier's answer are one set of labels to the rules.

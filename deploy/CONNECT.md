@@ -334,8 +334,8 @@ pi -p "next prompt" -c        # continue the last session headlessly
   out of the file.
 - **`sendSessionAffinityHeaders: true` is what gives auto routing a session.**
   It makes pi send its session id as `x-session-affinity`. Without it pi names
-  no session, and auto routing decides every turn afresh with nothing held
-  between them.
+  no session, and auto routing sends every request to the default tier, or to
+  the tier an `x-tuneloop-*` header rule names. Nothing is classified.
 - `--thinking <level>` sets effort. pi sends it as a thinking budget, and the
   gateway restates it for each model, as adaptive thinking on Opus 5.5 or as
   an effort level Gemini accepts.

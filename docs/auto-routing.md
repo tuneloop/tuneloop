@@ -212,9 +212,24 @@ opencode sends `x-session-id` and `x-session-affinity`; pi sends
 organization, shared by every client that states no session, and reading it
 hands one conversation another's decision: captured, a continuation served on
 the model a different client's session had pinned. So such a request neither
-reads nor writes a pin. A user turn is still classified and routed; a
-continuation takes `default_tier`. pi's compaction calls are the main case in
-practice, and they are harness prompts that route by rule anyway.
+reads nor writes a pin.
+
+**And it is routed by its header rules alone, every call of it alike.** With no
+pin, a classified user turn would govern one call: the continuations after it
+have nothing to inherit and would land on `default_tier`, a model switch on
+every turn. A rule on `header` signals gives the whole session one answer,
+because the client sends the same headers on every call. So a request naming no
+session -- user turn, continuation or subagent -- is matched against the rules
+on its headers only, with no classifier call and no pin lookup (`pin_read`
+stays null). A matching rule is `rule_matched`; nothing matching is
+`default_tier` as `no_session`. A rule that also reads an `llm` signal cannot
+match, since there is no classification to read. Two things a pin would have
+held now move per call: the option within a tier (a cooldown or the window can
+pick another), and a header the client changes, which applies on its next call
+rather than its next turn. Harness calls still route by rule on their kind --
+pi's compaction calls, the main sessionless traffic, are those -- and an
+unreadable body is still `indeterminate`. Set pi's `sendSessionAffinityHeaders`
+to get classified routing.
 
 One function, one test per harness — `lineage.rs`. Today's `agent_id`
 (`capture.rs:160`, `record.rs:578`) is the raw Claude Code header and is **null
@@ -782,6 +797,7 @@ bill rather than an error.
 | Redis unreachable on pin read | `default_tier` | `pin_unavailable` |
 | Redis unreachable on probe | **treat as warm and hold** | `warmth_unavailable` |
 | pin absent | `default_tier` | `pin_missed` |
+| no session named, and no `header` rule matches | `default_tier`, no classifier, no pin read | `no_session` |
 | no rule matches | target `default_tier`, arbitrated like a matched rule | `no_rule` |
 | target model will not resolve | hold on incumbent | `target_unresolvable` |
 | target provider missing credential | hold on incumbent | `target_unavailable` |

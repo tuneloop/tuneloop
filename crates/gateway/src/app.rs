@@ -1583,6 +1583,20 @@ async fn route_auto(
     // the registry and the price table can answer.
     let models = RegistryModels::new(&org.registry, tenant, wire, health, caller);
 
+    // A request naming no session has no lineage to decide for or inherit
+    // from, so every call of it but a harness's is routed by its header rules
+    // alone and none is classified: see `Basis::Anonymous`. An unreadable body
+    // keeps `indeterminate`, the one column that counts them.
+    if in_flight.lineage.is_anonymous() && !matches!(turn, Turn::Harness(_) | Turn::Indeterminate)
+    {
+        let headers = tuneloop_core::signal::read_headers(&routing.signals, header);
+        in_flight.header_labels = headers.clone();
+        return (
+            routing.resolve(Basis::Anonymous { headers }, &models, &demands),
+            demands,
+        );
+    }
+
     if turn.inherits() {
         let (pin, sized) = read_pin(pins, in_flight).await;
         if let Some(tokens) = sized {
@@ -2222,13 +2236,14 @@ impl Incumbency {
 /// and how big the conversation is decides nothing there -- it is a demand,
 /// and it reaches the decision the way every other demand does.
 async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, Option<u64>) {
+    // No session, so no pin: see `Lineage::is_anonymous`. Nothing was looked
+    // up, so nothing is recorded either -- `pin_hit` counts lookups, and a
+    // request that could not have had a pin is not a miss.
+    if in_flight.lineage.is_anonymous() {
+        return (PinLookup::Missing, None);
+    }
     let key = PinKey::new(&in_flight.org_id, &in_flight.lineage);
-    let read = if in_flight.lineage.is_anonymous() {
-        // No session, so no pin: see `Lineage::is_anonymous`.
-        Ok(None)
-    } else {
-        pins.read(&key, in_flight.received_at_ms).await
-    };
+    let read = pins.read(&key, in_flight.received_at_ms).await;
     let (lookup, sized) = match read {
         Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
         Ok(None) => (PinLookup::Missing, None),
@@ -5880,7 +5895,7 @@ providers:
         let (route, pin) = routed(
             r#"{"model":"tuneloop-auto","messages":[
                  {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#,
-            &HeaderMap::new(),
+            &session_header("sess-b"),
         )
         .await;
         assert_eq!(route.model, "claude-opus-5");
@@ -5939,7 +5954,7 @@ providers:
             Some(classifier),
             branch_tiers(),
             &ask("add a retry"),
-            &HeaderMap::new(),
+            &session_header("sess-b"),
         )
         .await;
         assert!(started.elapsed() < Duration::from_secs(5), "it waited");
@@ -5969,7 +5984,7 @@ providers:
             tier: "t1".to_string(),
         });
         tiers.check().expect("valid");
-        let mut headers = HeaderMap::new();
+        let mut headers = session_header("sess-b");
         headers.insert("x-tuneloop-repo", "acme/docs-site".parse().unwrap());
         let classifier = silent_classifier(Duration::from_secs(30)).await;
         let (route, _, flight) =
@@ -5983,6 +5998,86 @@ providers:
         );
     }
 
+    /// A ladder with a `repo` header rule to t1, and inside it a narrower one
+    /// that also reads an `llm` signal -- so that a request taking the decide
+    /// path would ask the classifier.
+    fn repo_and_task_tiers() -> Routing {
+        let mut tiers = branch_tiers();
+        tiers.signals.0.push(tuneloop_core::signal::Signal {
+            name: "repo".into(),
+            method: tuneloop_core::signal::Method::Header,
+            description: String::new(),
+            values: Vec::new(),
+        });
+        tiers.rules.push(tuneloop_core::routing::Rule {
+            matches: tuneloop_core::routing::Match {
+                signals: [("repo".to_string(), vec!["acme/docs-*".to_string()])].into(),
+                ..Default::default()
+            },
+            tier: "t1".to_string(),
+        });
+        tiers.rules.push(tuneloop_core::routing::Rule {
+            matches: tuneloop_core::routing::Match {
+                signals: [
+                    ("repo".to_string(), vec!["acme/docs-*".to_string()]),
+                    ("task_type".to_string(), vec!["writing:email".to_string()]),
+                ]
+                .into(),
+                ..Default::default()
+            },
+            tier: "t3".to_string(),
+        });
+        tiers.check().expect("valid");
+        assert!(tiers.reads_llm_signal());
+        tiers
+    }
+
+    /// A request naming no session has no pin to hold a decision under, so a
+    /// classified tier would govern its first call and every call after would
+    /// land elsewhere. Its header rules give the whole session one answer:
+    /// the developer's ask and the tool loop after it route alike, and neither
+    /// waits on the classifier or reads the pin table.
+    #[tokio::test]
+    async fn a_request_naming_no_session_is_routed_by_its_header_rules_on_every_call() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tuneloop-repo", "acme/docs-site".parse().unwrap());
+        let tool_result = r#"{"model":"tuneloop-auto","messages":[
+             {"role":"user","content":[{"type":"text","text":"fix the typo"}]},
+             {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"bash","input":{}}]},
+             {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
+
+        for body in [ask("fix the typo").as_str(), tool_result] {
+            let classifier = silent_classifier(Duration::from_secs(30)).await;
+            let started = Instant::now();
+            let (route, pin, flight) =
+                routed_on(Some(classifier), repo_and_task_tiers(), body, &headers).await;
+            assert!(started.elapsed() < Duration::from_secs(5), "it waited");
+            assert_eq!(route.tier, "t1", "{body}");
+            assert_eq!(route.reason, RouteReason::RuleMatched, "{body}");
+            assert_eq!(flight.classified, None, "nothing was asked: {body}");
+            assert_eq!(pin, None, "no lookup, so no pin_hit to count: {body}");
+        }
+    }
+
+    /// With no header rule to match it, a request naming no session takes the
+    /// default tier as `no_session` -- not `pin_missed`, which it could never
+    /// have avoided, and without asking the classifier.
+    #[tokio::test]
+    async fn a_request_naming_no_session_that_no_header_rule_matches_takes_the_default_tier() {
+        let classifier = silent_classifier(Duration::from_secs(30)).await;
+        let (route, pin, flight) = routed_on(
+            Some(classifier),
+            repo_and_task_tiers(),
+            &ask("write the release email"),
+            &HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(route.tier, "t3");
+        assert_eq!(route.reason, RouteReason::NoSession);
+        assert_eq!(flight.classified, None);
+        assert_eq!(pin, None);
+    }
+
     /// The same failure on a lineage with nothing to hold. It lands on the
     /// default tier — and keeps the classifier's reason rather than
     /// `pin_missed`, because that the classifier timed out has no other column
@@ -5991,7 +6086,7 @@ providers:
     async fn a_classifier_fall_through_with_no_pin_takes_the_default_and_still_says_why() {
         let classifier = silent_classifier(Duration::from_millis(250)).await;
         let (route, pin, _) =
-            routed_with(Some(classifier), &ask("add a retry"), &HeaderMap::new()).await;
+            routed_with(Some(classifier), &ask("add a retry"), &session_header("sess-b")).await;
         assert_eq!(route.model, "claude-opus-5");
         assert_eq!(route.reason, RouteReason::ClassifierTimeout);
         assert_eq!(pin, Some(PinLookup::Missing));

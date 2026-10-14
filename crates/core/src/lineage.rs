@@ -182,8 +182,9 @@ impl Lineage {
     ///
     /// Such a lineage has no pin: the key it would produce is one slot per
     /// organization, shared by every client that names no session, and reading
-    /// it would hand one conversation another's decision. So it routes each
-    /// turn on its own and holds nothing between them.
+    /// it would hand one conversation another's decision. So it holds nothing
+    /// between calls, and every call but a harness's is routed by its header
+    /// rules alone (`routing::Basis::Anonymous`).
     pub fn is_anonymous(&self) -> bool {
         self.session_id.is_none()
     }
