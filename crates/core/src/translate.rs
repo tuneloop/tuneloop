@@ -505,13 +505,23 @@ pub fn responses_to_chat_completions(
     // definitions: a model can only call what the request declares, and
     // Codex defers its subagent tools behind the search.
     let mut tools: Vec<Value> = Vec::new();
-    collect_chat_tools(request.get("tools"), &mut tools, &mut dropped, &mut client_tools);
+    collect_chat_tools(
+        request.get("tools"),
+        &mut tools,
+        &mut dropped,
+        &mut client_tools,
+    );
     for item in &items {
         if matches!(
             item.get("type").and_then(Value::as_str),
             Some("additional_tools" | "tool_search_output")
         ) {
-            collect_chat_tools(item.get("tools"), &mut tools, &mut dropped, &mut client_tools);
+            collect_chat_tools(
+                item.get("tools"),
+                &mut tools,
+                &mut dropped,
+                &mut client_tools,
+            );
         }
     }
     if !tools.is_empty() {
@@ -580,7 +590,9 @@ fn found_tools_summary(tools: Option<&Value>) -> String {
     for group in tools.and_then(Value::as_array).into_iter().flatten() {
         match group.get("tools").and_then(Value::as_array) {
             Some(nested) => names.extend(
-                nested.iter().filter_map(|t| t.get("name").and_then(Value::as_str)),
+                nested
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(Value::as_str)),
             ),
             None => names.extend(group.get("name").and_then(Value::as_str)),
         }
@@ -636,7 +648,9 @@ fn collect_chat_tools(
                 continue;
             }
             if let Some(namespace) = &namespace {
-                client.namespaces.insert(name.to_string(), namespace.clone());
+                client
+                    .namespaces
+                    .insert(name.to_string(), namespace.clone());
             }
             let description = tool
                 .get("description")
@@ -676,7 +690,12 @@ fn collect_chat_tools(
 /// The namespace a tool group declares, when it is one.
 fn namespace_of(group: &Value) -> Option<String> {
     (group.get("type").and_then(Value::as_str) == Some("namespace"))
-        .then(|| group.get("name").and_then(Value::as_str).map(str::to_string))
+        .then(|| {
+            group
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .flatten()
 }
 
@@ -926,7 +945,9 @@ pub fn responses_to_anthropic(
                     .or_else(|| item.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                pending.push(json!({"type": "tool_use", "id": id, "name": TOOL_SEARCH, "input": input}));
+                pending.push(
+                    json!({"type": "tool_use", "id": id, "name": TOOL_SEARCH, "input": input}),
+                );
             }
             "tool_search_output" => {
                 flush(&mut messages, &mut pending, &mut pending_role, "user");
@@ -937,7 +958,12 @@ pub fn responses_to_anthropic(
                     .unwrap_or("");
                 pending.push(json!({"type": "tool_result", "tool_use_id": id,
                     "content": found_tools_summary(item.get("tools"))}));
-                collect_tools(item.get("tools"), &mut tools, &mut dropped, &mut client_tools);
+                collect_tools(
+                    item.get("tools"),
+                    &mut tools,
+                    &mut dropped,
+                    &mut client_tools,
+                );
             }
             // Reasoning we did not write. See the module docs.
             "reasoning" => {
@@ -1175,7 +1201,10 @@ fn collect_tools(
             let name = converted["name"].as_str().unwrap_or_default().to_string();
             // One definition per name: a tool declared up front and loaded
             // again by a search is the same tool, and Anthropic refuses two.
-            if out.iter().any(|seen| seen["name"].as_str() == Some(name.as_str())) {
+            if out
+                .iter()
+                .any(|seen| seen["name"].as_str() == Some(name.as_str()))
+            {
                 continue;
             }
             if let Some(namespace) = &namespace {
@@ -1186,7 +1215,11 @@ fn collect_tools(
     }
 }
 
-fn convert_tool(tool: &Value, dropped: &mut Vec<String>, client: &mut ClientTools) -> Option<Value> {
+fn convert_tool(
+    tool: &Value,
+    dropped: &mut Vec<String>,
+    client: &mut ClientTools,
+) -> Option<Value> {
     let name = tool_name(tool, client)?;
     let name = name.as_str();
     let description = tool
@@ -2220,7 +2253,14 @@ impl ResponsesEncoder {
                 json!({"id": item_id, "type": "custom_tool_call", "status": "in_progress",
                            "call_id": call_id, "name": name, "input": ""})
             } else {
-                function_call_item(&item_id, "in_progress", &call_id, &name, "", namespace.as_deref())
+                function_call_item(
+                    &item_id,
+                    "in_progress",
+                    &call_id,
+                    &name,
+                    "",
+                    namespace.as_deref(),
+                )
             };
             self.frame(
                 "response.output_item.added",
@@ -2754,11 +2794,20 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["exec_command", "tool_search", "spawn_agent", "wait_agent"]);
-        assert_eq!(out["tools"][1]["input_schema"]["required"], json!(["query"]));
+        assert_eq!(
+            names,
+            ["exec_command", "tool_search", "spawn_agent", "wait_agent"]
+        );
+        assert_eq!(
+            out["tools"][1]["input_schema"]["required"],
+            json!(["query"])
+        );
 
         assert!(t.client_tools.tool_search);
-        assert_eq!(t.client_tools.namespace("spawn_agent"), Some("multi_agent_v1"));
+        assert_eq!(
+            t.client_tools.namespace("spawn_agent"),
+            Some("multi_agent_v1")
+        );
         assert_eq!(t.client_tools.namespace("exec_command"), None);
 
         // The search round trip, as an ordinary tool call and its result.
@@ -2769,7 +2818,10 @@ mod tests {
         assert_eq!(search["input"], json!({"query": "spawn_agent", "limit": 5}));
         let found = &messages[2]["content"][0];
         assert_eq!(found["tool_use_id"], "call_s1");
-        assert_eq!(found["content"], "Tools now available: spawn_agent, wait_agent");
+        assert_eq!(
+            found["content"],
+            "Tools now available: spawn_agent, wait_agent"
+        );
     }
 
     #[test]
@@ -2782,10 +2834,16 @@ mod tests {
             .iter()
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["exec_command", "tool_search", "spawn_agent", "wait_agent"]);
+        assert_eq!(
+            names,
+            ["exec_command", "tool_search", "spawn_agent", "wait_agent"]
+        );
         assert!(out["tools"][0].get("__freeform").is_none());
         assert!(t.client_tools.tool_search);
-        assert_eq!(t.client_tools.namespace("wait_agent"), Some("multi_agent_v1"));
+        assert_eq!(
+            t.client_tools.namespace("wait_agent"),
+            Some("multi_agent_v1")
+        );
 
         let messages = out["messages"].as_array().unwrap();
         let call = &messages[1]["tool_calls"][0];

@@ -1773,7 +1773,9 @@ fn reshape_translated(
         return reshape(capabilities, Bytes::from(body));
     }
     if capabilities.reasoning_effort_levels.is_none()
-        || !body.windows(b"effort".len()).any(|window| window == b"effort")
+        || !body
+            .windows(b"effort".len())
+            .any(|window| window == b"effort")
     {
         return (Bytes::from(body), Vec::new());
     }
@@ -4175,9 +4177,16 @@ mod tests {
         let (out, _) = outbound(&azure, "/v1/messages", unbound);
         assert!(!out.headers.contains_key("anthropic-beta"));
 
-        let fable = bedrock(Wire::AnthropicMessages, "us.anthropic.claude-fable-5-1", None);
+        let fable = bedrock(
+            Wire::AnthropicMessages,
+            "us.anthropic.claude-fable-5-1",
+            None,
+        );
         let (out, _) = outbound(&fable, "/v1/messages", bound);
-        assert_eq!(json(&out.body)["anthropic_beta"], serde_json::json!([THINKING_BINDING_BETA]));
+        assert_eq!(
+            json(&out.body)["anthropic_beta"],
+            serde_json::json!([THINKING_BINDING_BETA])
+        );
     }
 
     // --- §5's branch table, on the request path -----------------------------

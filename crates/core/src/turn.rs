@@ -714,7 +714,9 @@ fn system_blocks(value: &serde_json::Value) -> impl Iterator<Item = &str> {
 /// The system prompt of a Responses body: `instructions`, and the text of any
 /// leading `system` or `developer` item (pi sends the latter).
 fn responses_instructions(value: &serde_json::Value) -> impl Iterator<Item = &str> {
-    let instructions = value.get("instructions").and_then(serde_json::Value::as_str);
+    let instructions = value
+        .get("instructions")
+        .and_then(serde_json::Value::as_str);
     let leading = value
         .get("input")
         .and_then(serde_json::Value::as_array)
@@ -1532,7 +1534,8 @@ mod tests {
     /// it. Read as a turn start it was classified afresh mid-turn.
     #[test]
     fn a_codex_subagent_notification_continues_the_turn() {
-        let metadata = r#"{"turn_id":"01a12267-c2bf","thread_source":"user","request_kind":"turn"}"#;
+        let metadata =
+            r#"{"turn_id":"01a12267-c2bf","thread_source":"user","request_kind":"turn"}"#;
         let got = read(
             Wire::OpenaiResponses,
             |name| (name == "x-codex-turn-metadata").then_some(metadata),
@@ -1563,7 +1566,10 @@ mod tests {
         );
         assert_eq!(got.turn, Turn::Harness(HarnessPrompt::ConversationSummary));
         assert!(!got.turn.pins());
-        assert!(!got.turn.inherits(), "its own prefix, not the conversation's");
+        assert!(
+            !got.turn.inherits(),
+            "its own prefix, not the conversation's"
+        );
 
         let got = responses(
             r##"{"input":[

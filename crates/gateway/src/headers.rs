@@ -392,7 +392,10 @@ mod tests {
         ensure_beta(&mut out, "thinking-binding-controls-2026-08-01");
         assert_eq!(
             betas(&out),
-            ["interleaved-thinking-2025-05-14", "thinking-binding-controls-2026-08-01"]
+            [
+                "interleaved-thinking-2025-05-14",
+                "thinking-binding-controls-2026-08-01"
+            ]
         );
         let mut empty = headers(&[]);
         ensure_beta(&mut empty, "thinking-binding-controls-2026-08-01");

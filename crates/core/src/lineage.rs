@@ -205,7 +205,12 @@ fn generic_session<'a>(header: &impl Fn(&str) -> Option<&'a str>) -> Option<Stri
 
 const CLAUDE_CODE_SESSION: &str = "x-claude-code-session-id";
 const CLAUDE_CODE_AGENT: &str = "x-claude-code-agent-id";
-const GENERIC_SESSION: [&str; 4] = ["session-id", "x-session-affinity", "x-session-id", "session_id"];
+const GENERIC_SESSION: [&str; 4] = [
+    "session-id",
+    "x-session-affinity",
+    "x-session-id",
+    "session_id",
+];
 const CODEX_TURN_METADATA: &str = "x-codex-turn-metadata";
 
 #[cfg(test)]
@@ -340,11 +345,17 @@ mod tests {
     #[test]
     fn opencode_states_its_session_in_its_affinity_headers() {
         let got = lineage(&[
-            ("user-agent", "opencode/1.17.15 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14"),
+            (
+                "user-agent",
+                "opencode/1.17.15 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14",
+            ),
             ("x-session-id", "ses_edd98fa32ffeAJqiu7nb7uvOoi"),
             ("x-session-affinity", "ses_edd98fa32ffeAJqiu7nb7uvOoi"),
         ]);
-        assert_eq!(got.session_id.as_deref(), Some("ses_edd98fa32ffeAJqiu7nb7uvOoi"));
+        assert_eq!(
+            got.session_id.as_deref(),
+            Some("ses_edd98fa32ffeAJqiu7nb7uvOoi")
+        );
         assert!(got.is_main_thread());
         assert_eq!(
             lineage(&[("x-session-id", "ses_b")]).session_id.as_deref(),
@@ -358,7 +369,10 @@ mod tests {
     #[test]
     fn pi_states_its_session_on_either_wire() {
         let id = "01a1226e-8acf-734f-89bd-b20ce7259a72";
-        let messages = lineage(&[("user-agent", "pi (darwin 24.6.0; arm64)"), ("x-session-affinity", id)]);
+        let messages = lineage(&[
+            ("user-agent", "pi (darwin 24.6.0; arm64)"),
+            ("x-session-affinity", id),
+        ]);
         let responses = lineage(&[("session_id", id), ("x-client-request-id", id)]);
         assert_eq!(messages.session_id.as_deref(), Some(id));
         assert_eq!(responses, messages);
@@ -367,11 +381,15 @@ mod tests {
     #[test]
     fn the_plain_session_header_wins_and_a_blank_one_falls_through() {
         assert_eq!(
-            lineage(&[("session-id", "a"), ("x-session-affinity", "b")]).session_id.as_deref(),
+            lineage(&[("session-id", "a"), ("x-session-affinity", "b")])
+                .session_id
+                .as_deref(),
             Some("a")
         );
         assert_eq!(
-            lineage(&[("session-id", ""), ("x-session-affinity", "b")]).session_id.as_deref(),
+            lineage(&[("session-id", ""), ("x-session-affinity", "b")])
+                .session_id
+                .as_deref(),
             Some("b")
         );
         assert_eq!(lineage(&[("x-session-affinity", "")]), Lineage::default());

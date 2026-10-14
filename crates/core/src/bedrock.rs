@@ -413,7 +413,10 @@ mod tests {
     #[test]
     fn the_thinking_binding_beta_reaches_the_models_that_take_it() {
         let asked = [crate::capability::THINKING_BINDING_BETA];
-        assert_eq!(betas_for(asked, OPUS), vec![crate::capability::THINKING_BINDING_BETA]);
+        assert_eq!(
+            betas_for(asked, OPUS),
+            vec![crate::capability::THINKING_BINDING_BETA]
+        );
         assert!(!betas_for(asked, "us.anthropic.claude-fable-5-1").is_empty());
         assert!(betas_for(asked, HAIKU).is_empty());
     }

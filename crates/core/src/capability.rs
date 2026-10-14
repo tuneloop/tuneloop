@@ -198,9 +198,7 @@ impl Capabilities {
             supports_mid_conversation_system: over
                 .supports_mid_conversation_system
                 .or(self.supports_mid_conversation_system),
-            supports_hosted_search: over
-                .supports_hosted_search
-                .or(self.supports_hosted_search),
+            supports_hosted_search: over.supports_hosted_search.or(self.supports_hosted_search),
             reasoning_effort_levels: over
                 .reasoning_effort_levels
                 .clone()
@@ -317,9 +315,7 @@ impl Demands {
             }),
             thinking_budget: body
                 .get("thinking")
-                .filter(|thinking| {
-                    thinking.get("type").and_then(Value::as_str) == Some("enabled")
-                })
+                .filter(|thinking| thinking.get("type").and_then(Value::as_str) == Some("enabled"))
                 .and_then(|thinking| thinking.get("budget_tokens"))
                 .and_then(Value::as_u64),
             effort: output_config
@@ -897,9 +893,7 @@ fn set_effort(body: &mut Value, label: &str) {
     let Some(object) = body.as_object_mut() else {
         return;
     };
-    let config = object
-        .entry("output_config")
-        .or_insert_with(|| json!({}));
+    let config = object.entry("output_config").or_insert_with(|| json!({}));
     if let Some(config) = config.as_object_mut() {
         config.insert("effort".to_string(), json!(label));
     }
@@ -1659,7 +1653,10 @@ mod tests {
             json!({"type": "adaptive", "display": "summarized"})
         );
         assert_eq!(out["output_config"]["effort"], "xhigh");
-        assert_eq!(out["output_config"]["format"], body["output_config"]["format"]);
+        assert_eq!(
+            out["output_config"]["format"],
+            body["output_config"]["format"]
+        );
     }
 
     #[test]
@@ -1730,13 +1727,19 @@ mod tests {
             gemini_flash().clamp_openai_effort(&mut responses, Wire::OpenaiResponses),
             Some("clamp_effort:high".to_string())
         );
-        assert_eq!(responses["reasoning"], json!({"effort": "high", "summary": "auto"}));
+        assert_eq!(
+            responses["reasoning"],
+            json!({"effort": "high", "summary": "auto"})
+        );
     }
 
     #[test]
     fn a_declared_or_undeclared_openai_effort_is_left_alone() {
         let mut chat = json!({"reasoning_effort": "high", "messages": []});
-        assert_eq!(gemini_flash().clamp_openai_effort(&mut chat, Wire::OpenaiChatCompletions), None);
+        assert_eq!(
+            gemini_flash().clamp_openai_effort(&mut chat, Wire::OpenaiChatCompletions),
+            None
+        );
         let mut chat = json!({"reasoning_effort": "xhigh", "messages": []});
         assert_eq!(
             Capabilities::default().clamp_openai_effort(&mut chat, Wire::OpenaiChatCompletions),
@@ -1764,16 +1767,27 @@ mod tests {
             "input": [],
         });
         assert!(no_hosted_search().may_need_remedy(&serde_json::to_vec(&body).unwrap()));
-        let plan = no_hosted_search().plan(&Demands::of(&body)).expect("a plan");
+        let plan = no_hosted_search()
+            .plan(&Demands::of(&body))
+            .expect("a plan");
         assert_eq!(plan.remedies, vec![Remedy::DropHostedSearch]);
         let mut out = body.clone();
         assert_eq!(plan.apply(&mut out), vec!["drop_hosted_search"]);
-        assert_eq!(out["tools"], json!([{"type": "function", "name": "exec_command", "parameters": {}}]));
+        assert_eq!(
+            out["tools"],
+            json!([{"type": "function", "name": "exec_command", "parameters": {}}])
+        );
 
         let alone = json!({"tools": [{"type": "web_search_preview"}], "tool_choice": {"type": "web_search_preview"}});
         let mut out = alone.clone();
-        no_hosted_search().plan(&Demands::of(&alone)).unwrap().apply(&mut out);
-        assert!(out.get("tools").is_none() && out.get("tool_choice").is_none(), "{out}");
+        no_hosted_search()
+            .plan(&Demands::of(&alone))
+            .unwrap()
+            .apply(&mut out);
+        assert!(
+            out.get("tools").is_none() && out.get("tool_choice").is_none(),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1818,12 +1832,18 @@ mod tests {
         let plan = binding().plan(&Demands::of(&body)).expect("a plan");
         assert_eq!(
             plan.remedies,
-            vec![Remedy::AdaptiveThinking(Effort::XHigh), Remedy::DropMismatchedThinking]
+            vec![
+                Remedy::AdaptiveThinking(Effort::XHigh),
+                Remedy::DropMismatchedThinking
+            ]
         );
         let mut out = body.clone();
         plan.apply(&mut out);
         assert_eq!(out["thinking"]["type"], "adaptive");
-        assert_eq!(out["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+        assert_eq!(
+            out["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
     }
 
     #[test]

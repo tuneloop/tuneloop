@@ -743,7 +743,9 @@ mod tests {
         assert!(opening.lineage.is_anonymous());
         let key = PinKey::new(TENANT, &opening.lineage);
         let start = opening.received_at_ms;
-        shadow.decide(&exchange(opening, 200, 500), &usage(0, 0)).await;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 0))
+            .await;
         assert!(pins.read(&key, start + 1).await.unwrap().is_none());
 
         let mut next = in_flight_from(&tool_result(), &anonymous);
