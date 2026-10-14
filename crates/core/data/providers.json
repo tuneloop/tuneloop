@@ -384,7 +384,7 @@
         },
         {
           "id": "claude-opus-5-5",
-          "upstream_id": "global.anthropic.claude-opus-5-5",
+          "upstream_id": "us.anthropic.claude-opus-5-5",
           "supports_native_structured_output": false
         },
         {

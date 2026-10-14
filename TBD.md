@@ -441,10 +441,11 @@ Correct by design, but it leaves no way to pin a label when testing rules apart 
   errors inside the response and the model answers without it, so nothing is declared there.
 - **pi's compaction calls name no session** (it drops `x-session-affinity` when cache retention is
   `none`), so they route on their own by rule with no pin. Recognised as `conversation_summary`.
-- **Bedrock's Opus 5.5 is reached through its `global.` profile.** The `us.anthropic.claude-opus-5-5`
-  profile answered every request "Bedrock is unable to process your request" (2026-10-09) while
-  `global.` served, so the catalog names `global.`, which may serve from any region. Move back to
-  `us.` when it serves, if requests have to stay in US regions.
+- **Bedrock's Opus 5.5 is on its `us.` profile, like every other Bedrock Claude model.** On
+  2026-10-09 `us.anthropic.claude-opus-5-5` answered every request "Bedrock is unable to process
+  your request" while `global.` served. Taken for a launch-week blip and not moved: `global.` may
+  serve from any region, and where a request is processed is an organization's choice (above).
+  If it recurs, the fix is that choice, not a catalog default.
 - **Thinking-block binding is enforced on Azure, not on Bedrock.** Azure's Opus 5.5 refused a block
   replayed under a changed system prompt; Bedrock's Opus 5.5, Sonnet 5.5, Haiku 5.5 and Opus 5
   served it. `binds_thinking` is declared per model, so the `drop_block` field goes to both hosts,
