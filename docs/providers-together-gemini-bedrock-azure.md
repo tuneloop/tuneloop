@@ -117,7 +117,8 @@ price `minimax.minimax-m2.5`, there being no `minimax` list.
 Reached through Google's OpenAI-compatible endpoint
 (`https://generativelanguage.googleapis.com/v1beta/openai`), so on the
 chat-completions wire and its existing adapter. Four Gemini behaviours the
-adapter handles, each a test in `translate.rs`:
+adapter handles, each a test in `translate.rs`, and a fifth the catalog
+declares:
 
 1. **Parallel tool calls carry no `index`.** Each arrives whole, in a chunk of
    its own, so a delta with an id the stream has not seen is a new call
@@ -144,10 +145,22 @@ adapter handles, each a test in `translate.rs`:
    a Gemini model is ever sent the field. Claude Code keeps the block and
    resends it, `--resume` included. From Codex there is nowhere to keep one, so
    a Codex turn on Gemini always takes the stand-in.
+5. **Only the last `system` message survives.** The endpoint takes the final
+   `system` message, wherever it sits, as the system instruction and drops
+   every other one without an error: `[sysA, sysB, user]` and
+   `[sysA, user, sysB]` count exactly the prompt tokens of `[sysB, user]`, on
+   all six models (2026-10-14). Claude Code's harness appends a
+   `<total_tokens>` note as a mid-conversation `system` every turn, so before
+   this was declared the model saw that note in place of Claude Code's own
+   prompt. Because the system instruction heads the prompt, every change in
+   the count also missed the whole implicit cache: `gemini-4-argon` sessions
+   cached about 30%. Every model of the type declares
+   `supports_mid_conversation_system: false`, so the gateway sends such a
+   message as a `<system-reminder>` user turn and the top-level `system`
+   stays the only one.
 
 Gemini accepted everything else Claude Code sends: tool schemas with `$schema`
-and `additionalProperties`, a mid-conversation `system`, `json_schema`
-output. Its reasoning-effort ladders differ per model (Pro has no `none`,
+and `additionalProperties`, `json_schema` output. Its reasoning-effort ladders differ per model (Pro has no `none`,
 Flash-Lite has `minimal`, none has `xhigh`), declared as
 `reasoning_effort_levels` so routing steps around them.
 
