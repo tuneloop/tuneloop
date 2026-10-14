@@ -102,10 +102,12 @@ pub struct Capabilities {
     /// A `role: "system"` message after the conversation has started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_mid_conversation_system: Option<bool>,
-    /// A hosted search tool on a Responses request (`type: web_search`), which
-    /// the provider runs itself. Codex declares one on every request; Bedrock's
-    /// GPT models refuse the request outright: "web search is not supported
-    /// for this request".
+    /// A search tool the provider runs itself: Responses' `type: web_search`,
+    /// or Anthropic's server tool `type: web_search_<date>`. Codex declares
+    /// the first on every request; Bedrock's GPT models refuse the request
+    /// outright: "web search is not supported for this request". Claude Code
+    /// sends the second for its WebSearch tool, and translated onto Responses
+    /// it would reach the model as an empty function named `web_search`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_hosted_search: Option<bool>,
     /// Which rungs the `effort` slot accepts, when it accepts any.
@@ -231,7 +233,7 @@ pub struct Demands {
     pub structured_output: bool,
     /// A `system` message after the leading run.
     pub mid_conversation_system: bool,
-    /// A hosted search tool among a Responses request's `tools`.
+    /// A provider-run search tool among `tools`, on either wire.
     pub hosted_search: bool,
     /// One of those sits between an assistant `tool_use` and the `tool_result`
     /// answering it, where converting it to a user turn would separate the two.
@@ -859,8 +861,9 @@ impl Plan {
     }
 }
 
-/// A Responses hosted search tool: `web_search`, and its dated and preview
-/// spellings.
+/// A provider-run search tool: Responses' `web_search` and its dated and
+/// preview spellings, and Anthropic's `web_search_<date>` server tool. The
+/// prefix covers both on purpose -- see `supports_hosted_search`.
 fn is_hosted_search(tool: &Value) -> bool {
     tool.get("type")
         .and_then(Value::as_str)
