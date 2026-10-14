@@ -326,6 +326,31 @@ mod tests {
         }
     }
 
+    /// Gemini's OpenAI-compatible endpoint keeps only the *last* `system`
+    /// message, wherever it sits, and drops every other one without an error:
+    /// `[sysA, sysB, user]` and `[sysA, user, sysB]` count exactly the prompt
+    /// tokens of `[sysB, user]`. Measured on all six models, 2026-10-14. Claude
+    /// Code's harness appends a `<total_tokens>` note as a mid-conversation
+    /// `system` every turn, so that note became the system instruction in place
+    /// of Claude Code's own prompt -- and since the system instruction heads
+    /// the prompt, every change in the count missed the whole cache. The
+    /// endpoint's behaviour rather than one model's, so every model the type
+    /// serves declines it, and a model added later fails here until measured.
+    #[test]
+    fn gemini_declines_a_mid_conversation_system_on_every_model() {
+        let gemini = ProviderType::Gemini.spec();
+        let ids: Vec<&str> = gemini.model_ids().collect();
+        assert!(!ids.is_empty());
+        for id in ids {
+            let model = gemini.model(id).unwrap();
+            assert_eq!(
+                model.capabilities.supports_mid_conversation_system,
+                Some(false),
+                "{id}"
+            );
+        }
+    }
+
     /// The per-type override is field by field: Bedrock's refusal of native
     /// structured output on Opus adds a restriction without erasing the shared
     /// `context_1m`.

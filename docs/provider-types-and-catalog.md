@@ -188,6 +188,8 @@ A declared restriction is acted on by remedies, which rewrite the body for the m
 
 Per-type capability differences (rare, e.g., Bedrock's structural restriction on structured output) are declared on that type's catalog entry for the model, and override the shared declaration.
 
+What to measure for each flag when a model is added, including the silent drops no error reveals, is in [adding-a-model.md](adding-a-model.md).
+
 ### 6. Pricing Integration
 
 The price table (`crates/core/data/models.json`) is unchanged: `{price_list → upstream_id → rates}`.
