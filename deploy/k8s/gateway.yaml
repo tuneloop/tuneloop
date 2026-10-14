@@ -225,6 +225,12 @@ metadata:
     # It is also the whole budget for a non-streaming request to a translated
     # model: its stream is folded into one JSON body, and JSON cannot carry a
     # ping, so the client hears nothing until the upstream finishes.
+    #
+    # Leave `routing.http.drop_invalid_header_fields.enabled` off (its default)
+    # even though Security Hub's ELB.4 asks for it. The ALB counts a header name
+    # with an underscore as invalid, and pi on the Responses API sends its
+    # session as `session_id`: dropping it would make every pi session
+    # anonymous, which nothing reports.
     alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=600
 spec:
   ingressClassName: alb

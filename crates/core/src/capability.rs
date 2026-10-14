@@ -38,6 +38,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::config::Wire;
 use crate::translate::Effort;
 
 /// The beta that asks an Anthropic model for its 1M-token context window.
@@ -87,6 +88,14 @@ pub struct Capabilities {
     /// A `role: "system"` message after the conversation has started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_mid_conversation_system: Option<bool>,
+    /// A search tool the provider runs itself: Responses' `type: web_search`,
+    /// or Anthropic's server tool `type: web_search_<date>`. Codex declares
+    /// the first on every request; Bedrock's GPT models refuse the request
+    /// outright: "web search is not supported for this request". Claude Code
+    /// sends the second for its WebSearch tool, and translated onto Responses
+    /// it would reach the model as an empty function named `web_search`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_hosted_search: Option<bool>,
     /// Which rungs the `effort` slot accepts, when it accepts any.
     ///
     /// A set rather than the five booleans LiteLLM spells this with, because
@@ -173,6 +182,7 @@ impl Capabilities {
             supports_mid_conversation_system: over
                 .supports_mid_conversation_system
                 .or(self.supports_mid_conversation_system),
+            supports_hosted_search: over.supports_hosted_search.or(self.supports_hosted_search),
             reasoning_effort_levels: over
                 .reasoning_effort_levels
                 .clone()
@@ -199,6 +209,8 @@ pub struct Demands {
     pub structured_output: bool,
     /// A `system` message after the leading run.
     pub mid_conversation_system: bool,
+    /// A provider-run search tool among `tools`, on either wire.
+    pub hosted_search: bool,
     /// One of those sits between an assistant `tool_use` and the `tool_result`
     /// answering it, where converting it to a user turn would separate the two.
     ///
@@ -240,6 +252,7 @@ pub enum Unmet {
     EffortLevel(Effort),
     StructuredOutput,
     MidConversationSystem,
+    HostedSearch,
     /// The conversation does not fit, with the answer reserved for.
     ///
     /// Carries both numbers because this is the one gap whose severity is a
@@ -275,6 +288,10 @@ impl Demands {
                 .and_then(|config| config.get("format"))
                 .is_some(),
             mid_conversation_system: mid_conversation_system(body),
+            hosted_search: body
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| tools.iter().any(is_hosted_search)),
             system_splits_a_tool_pair: system_splits_a_tool_pair(body),
             max_tokens: body.get("max_tokens").and_then(Value::as_u64),
             // Not in the body. See the field.
@@ -423,6 +440,10 @@ impl Capabilities {
             unmet.push(Unmet::MidConversationSystem);
         }
 
+        if demands.hosted_search && declines(self.supports_hosted_search) {
+            unmet.push(Unmet::HostedSearch);
+        }
+
         // The window, with the answer reserved out of it. `max_input_tokens` is
         // LiteLLM's name for the number and deliberately not their comparison:
         // theirs is `input_tokens > max_input_tokens`, which lets a request
@@ -480,6 +501,34 @@ impl Capabilities {
             || ((declines(self.supports_effort) || self.reasoning_effort_levels.is_some())
                 && memchr::memmem::find(body, b"\"effort\"").is_some())
             || (declines(self.supports_mid_conversation_system) && has_system_value(body))
+            || (declines(self.supports_hosted_search)
+                && memchr::memmem::find(body, b"web_search").is_some())
+    }
+
+    /// Lower an OpenAI-shaped effort to a rung this model declares, on a body
+    /// translated into `wire`. Returns the remedy's record entry when it moved.
+    ///
+    /// The Anthropic remedies above read Anthropic's vocabulary, and run on the
+    /// client's bytes. A body translated onto an OpenAI wire states its effort
+    /// only once translated -- pi's thinking budget becomes `reasoning_effort:
+    /// xhigh`, which Gemini refuses with "Valid values are: high, low, medium,
+    /// minimal, none" -- so the ladder is applied here, to the bytes that go.
+    /// That list is the API's, not the model's: Flash takes no `minimal` and
+    /// Pro no `none`, which is why each declares its own ladder.
+    pub fn clamp_openai_effort(&self, body: &mut Value, wire: Wire) -> Option<String> {
+        let levels = self.reasoning_effort_levels.as_ref()?;
+        let slot = match wire {
+            Wire::OpenaiChatCompletions => body.get_mut("reasoning_effort")?,
+            Wire::OpenaiResponses => body.get_mut("reasoning")?.get_mut("effort")?,
+            Wire::AnthropicMessages => return None,
+        };
+        let wanted = Effort::from_label(slot.as_str()?)?;
+        if levels.contains(&wanted) {
+            return None;
+        }
+        let label = self.highest_rung_under(wanted)?.openai_label();
+        *slot = Value::String(label.to_string());
+        Some(format!("clamp_effort:{label}"))
     }
 
     /// Whether [`LONG_CONTEXT_BETA`] must come off before this model sees it.
@@ -549,6 +598,10 @@ impl Capabilities {
                     }
                     remedies.push(Remedy::SystemAsUserTurn);
                 }
+                // The provider runs the tool, so a host without one cannot be
+                // handed it; the model answers without searching, as it does on
+                // every translated model, where the tool has no equivalent.
+                Unmet::HostedSearch => remedies.push(Remedy::DropHostedSearch),
                 // The schema is the request. There is no smaller version of it
                 // to send, and inlining it into the prompt as LiteLLM does on
                 // Bedrock Invoke is unenforced -- a caller that asked for a
@@ -625,7 +678,18 @@ pub enum Remedy {
     ClampEffort(Effort),
     /// Convert each mid-conversation `system` entry to a `user` turn, in place.
     SystemAsUserTurn,
+    /// Take hosted search tools out of `tools`, and a `tool_choice` naming one.
+    DropHostedSearch,
 }
+
+/// The beta `thinking.block_binding` requires, on Anthropic's API and Bedrock.
+///
+/// The field is the client's to send -- one that rewrites its system prompt
+/// between turns asks for a stale thinking block to be dropped rather than
+/// refused -- and the gateway sends it on as written. What the gateway adds
+/// is the beta it needs: a header where the client sent none, and on Bedrock,
+/// where betas travel in the body, an allowlist entry.
+pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 
 /// The remedies one request needs before one model will serve it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -684,10 +748,46 @@ impl Plan {
                         applied.push("system_as_user_turn".to_string());
                     }
                 }
+                Remedy::DropHostedSearch => {
+                    if drop_hosted_search(body) {
+                        applied.push("drop_hosted_search".to_string());
+                    }
+                }
             }
         }
         applied
     }
+}
+
+/// A provider-run search tool: Responses' `web_search` and its dated and
+/// preview spellings, and Anthropic's `web_search_<date>` server tool. The
+/// prefix covers both on purpose -- see `supports_hosted_search`.
+fn is_hosted_search(tool: &Value) -> bool {
+    tool.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.starts_with("web_search"))
+}
+
+/// Remove hosted search from `tools` (the key with it, when nothing is left)
+/// and a `tool_choice` that names it. True when anything was removed.
+fn drop_hosted_search(body: &mut Value) -> bool {
+    let Some(object) = body.as_object_mut() else {
+        return false;
+    };
+    let mut removed = false;
+    if let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+        let before = tools.len();
+        tools.retain(|tool| !is_hosted_search(tool));
+        removed = tools.len() != before;
+        if tools.is_empty() {
+            object.remove("tools");
+        }
+    }
+    if object.get("tool_choice").is_some_and(is_hosted_search) {
+        object.remove("tool_choice");
+        removed = true;
+    }
+    removed
 }
 
 fn set(body: &mut Value, key: &str, value: Value) {
@@ -802,11 +902,12 @@ mod tests {
 
     #[test]
     fn legacy_thinking_alone_demands_nothing() {
-        // The shape 24 of 25 captured t1 successes carry. If this reads as a
-        // demand, every working request starts escalating a tier.
+        // The shape 24 of 25 captured t1 successes carry. If this reads as an
+        // unmet demand, every working request starts escalating a tier.
         let body = json!({"thinking": {"type": "enabled", "budget_tokens": 31999}});
         assert_eq!(Demands::of(&body), Demands::default());
         assert!(haiku().serves(&Demands::of(&body)));
+        assert!(Capabilities::default().serves(&Demands::of(&body)));
     }
 
     #[test]
@@ -1404,6 +1505,115 @@ mod tests {
             json!({"type": "adaptive"}),
             "still adaptive"
         );
+    }
+
+    #[test]
+    fn a_budget_is_left_alone_where_the_model_takes_one() {
+        let body = json!({"thinking": {"type": "enabled", "budget_tokens": 4096}, "messages": []});
+        assert!(Capabilities::default().serves(&Demands::of(&body)));
+        assert!(haiku().serves(&Demands::of(&body)));
+    }
+
+    fn gemini_flash() -> Capabilities {
+        Capabilities {
+            reasoning_effort_levels: Some(vec![
+                Effort::None,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+            ]),
+            ..Capabilities::default()
+        }
+    }
+
+    /// pi's default budget (8192) translated onto chat completions arrives at
+    /// Gemini as `xhigh`, which it refuses: "Invalid reasoning_effort: xhigh.
+    /// Valid values are: high, low, medium, minimal, none" -- the API's list;
+    /// Flash's own ladder, below, has no `minimal`.
+    #[test]
+    fn a_translated_openai_effort_lowers_to_a_declared_rung() {
+        let mut chat = json!({"reasoning_effort": "xhigh", "messages": []});
+        assert_eq!(
+            gemini_flash().clamp_openai_effort(&mut chat, Wire::OpenaiChatCompletions),
+            Some("clamp_effort:high".to_string())
+        );
+        assert_eq!(chat["reasoning_effort"], "high");
+
+        let mut responses = json!({"reasoning": {"effort": "max", "summary": "auto"}, "input": []});
+        assert_eq!(
+            gemini_flash().clamp_openai_effort(&mut responses, Wire::OpenaiResponses),
+            Some("clamp_effort:high".to_string())
+        );
+        assert_eq!(
+            responses["reasoning"],
+            json!({"effort": "high", "summary": "auto"})
+        );
+    }
+
+    #[test]
+    fn a_declared_or_undeclared_openai_effort_is_left_alone() {
+        let mut chat = json!({"reasoning_effort": "high", "messages": []});
+        assert_eq!(
+            gemini_flash().clamp_openai_effort(&mut chat, Wire::OpenaiChatCompletions),
+            None
+        );
+        let mut chat = json!({"reasoning_effort": "xhigh", "messages": []});
+        assert_eq!(
+            Capabilities::default().clamp_openai_effort(&mut chat, Wire::OpenaiChatCompletions),
+            None
+        );
+        assert_eq!(chat["reasoning_effort"], "xhigh");
+    }
+
+    fn no_hosted_search() -> Capabilities {
+        Capabilities {
+            supports_hosted_search: Some(false),
+            ..Capabilities::default()
+        }
+    }
+
+    /// Codex's tools as captured, toward Bedrock's GPT, which refuses the
+    /// request: "web search is not supported for this request".
+    #[test]
+    fn hosted_search_is_taken_out_for_a_model_without_it() {
+        let body = json!({
+            "tools": [
+                {"type": "function", "name": "exec_command", "parameters": {}},
+                {"type": "web_search", "external_web_access": false, "search_content_types": ["text"]}
+            ],
+            "input": [],
+        });
+        assert!(no_hosted_search().may_need_remedy(&serde_json::to_vec(&body).unwrap()));
+        let plan = no_hosted_search()
+            .plan(&Demands::of(&body))
+            .expect("a plan");
+        assert_eq!(plan.remedies, vec![Remedy::DropHostedSearch]);
+        let mut out = body.clone();
+        assert_eq!(plan.apply(&mut out), vec!["drop_hosted_search"]);
+        assert_eq!(
+            out["tools"],
+            json!([{"type": "function", "name": "exec_command", "parameters": {}}])
+        );
+
+        let alone = json!({"tools": [{"type": "web_search_preview"}], "tool_choice": {"type": "web_search_preview"}});
+        let mut out = alone.clone();
+        no_hosted_search()
+            .plan(&Demands::of(&alone))
+            .unwrap()
+            .apply(&mut out);
+        assert!(
+            out.get("tools").is_none() && out.get("tool_choice").is_none(),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn hosted_search_is_left_where_the_model_serves_it() {
+        let body = json!({"tools": [{"type": "web_search"}], "input": []});
+        assert!(Capabilities::default().serves(&Demands::of(&body)));
+        assert!(!Capabilities::default().may_need_remedy(&serde_json::to_vec(&body).unwrap()));
+        let plain = json!({"tools": [{"type": "function", "name": "f"}]});
+        assert!(no_hosted_search().serves(&Demands::of(&plain)));
     }
 
     #[test]

@@ -202,7 +202,34 @@ harness states one differently:
 |---|---|---|
 | Claude Code | `x-claude-code-session-id` | `x-claude-code-agent-id` |
 | Codex | `session_id` from `x-codex-turn-metadata` | `thread_id` from the same |
-| anything else | `session-id` | none — the main thread |
+| opencode, pi, anything else | the first of `session-id`, `x-session-affinity`, `x-session-id`, `session_id` | none — the main thread |
+
+opencode sends `x-session-id` and `x-session-affinity`; pi sends
+`x-session-affinity` on Anthropic's wire (with `sendSessionAffinityHeaders`) and
+`session_id` on OpenAI's. A subagent in either is a session of its own.
+
+**A request that names no session has no pin.** Its key would be one slot per
+organization, shared by every client that states no session, and reading it
+hands one conversation another's decision: captured, a continuation served on
+the model a different client's session had pinned. So such a request neither
+reads nor writes a pin.
+
+**And it is routed by its header rules alone, every call of it alike.** With no
+pin, a classified user turn would govern one call: the continuations after it
+have nothing to inherit and would land on `default_tier`, a model switch on
+every turn. A rule on `header` signals gives the whole session one answer,
+because the client sends the same headers on every call. So a request naming no
+session -- user turn, continuation or subagent -- is matched against the rules
+on its headers only, with no classifier call and no pin lookup (`pin_read`
+stays null). A matching rule is `rule_matched`; nothing matching is
+`default_tier` as `no_session`. A rule that also reads an `llm` signal cannot
+match, since there is no classification to read. Two things a pin would have
+held now move per call: the option within a tier (a cooldown or the window can
+pick another), and a header the client changes, which applies on its next call
+rather than its next turn. Harness calls still route by rule on their kind --
+pi's compaction calls, the main sessionless traffic, are those -- and an
+unreadable body is still `indeterminate`. Set pi's `sendSessionAffinityHeaders`
+to get classified routing.
 
 One function, one test per harness — `lineage.rs`. Today's `agent_id`
 (`capture.rs:160`, `record.rs:578`) is the raw Claude Code header and is **null
@@ -590,7 +617,7 @@ an operator a second place to look. §10 already has `predicted_complexity`,
 `domain` and `repo` queued to join `Match`, so this is that shape arriving
 early rather than a new concept.
 
-**The four own-lineage kinds do not want the same answer, which is why this is
+**The own-lineage kinds do not want the same answer, which is why this is
 config rather than a default in code:**
 
 | kind | what is known | tier |
@@ -599,8 +626,9 @@ config rather than a default in code:**
 | `conversation_title` | naming a conversation for the session list | cheapest |
 | `quota_probe` | one token, exists only to read rate-limit headers | **unsettled** — see below |
 | `harness_thread` | Codex's own turn; *"what it is for — compaction, review, something else — is deliberately not recorded"* | **no rule** |
+| `conversation_summary` | pi's compaction: the conversation as one user message under pi's summarizer system prompt | **no rule** |
 
-`harness_thread` is left to fall through on purpose, and that is not an
+`harness_thread` and `conversation_summary` are left to fall through on purpose, and that is not an
 omission: §8 makes `default_tier` the *safe* tier for "we could not tell", and
 a compaction turn is exactly where guessing cheap is expensive — it writes the
 summary the rest of the session runs on. Hardcoding "harness → cheapest" in
@@ -769,6 +797,7 @@ bill rather than an error.
 | Redis unreachable on pin read | `default_tier` | `pin_unavailable` |
 | Redis unreachable on probe | **treat as warm and hold** | `warmth_unavailable` |
 | pin absent | `default_tier` | `pin_missed` |
+| no session named, and no `header` rule matches | `default_tier`, no classifier, no pin read | `no_session` |
 | no rule matches | target `default_tier`, arbitrated like a matched rule | `no_rule` |
 | target model will not resolve | hold on incumbent | `target_unresolvable` |
 | target provider missing credential | hold on incumbent | `target_unavailable` |
@@ -846,6 +875,11 @@ check, and `Turn::Subagent` was unreachable from traffic rather than merely
 rare. §11's R3 entry has the replay figures; the shape to know is that the same
 `agent_message` carries the subagent's **answer back to its parent**, where it
 is mid-turn and must stay a continuation.
+
+The answer has a second shape: when the parent waits on its subagent, the
+result comes back as a `role: "user"` item opening `<subagent_notification>`,
+under the parent's unchanged `turn_id`. `starts_a_turn` reads that item as a
+continuation too, so the parent's turn is not classified afresh halfway through.
 
 So the same situation already gets opposite answers by harness, and not by
 design: a Claude Code subagent's opening message is a user-role message with no

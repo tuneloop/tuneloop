@@ -69,7 +69,7 @@ struct BedrockBeta {
     models: &'static [&'static str],
 }
 
-/// The allowlist. One entry, on purpose.
+/// The allowlist.
 ///
 /// This grows the way `UNSUPPORTED_FIELDS` below does: from a documented fact
 /// or a real request, never from someone else's list. A beta enabled on
@@ -85,6 +85,22 @@ const SUPPORTED_BETAS: &[BedrockBeta] = &[
     BedrockBeta {
         name: "mid-conversation-tool-changes-2026-07-01",
         models: &["claude-opus-5"],
+    },
+    // `thinking.block_binding`, which a client that rewrites its system
+    // prompt sends (opencode does on a Claude 5.1+ id). Each of these refuses
+    // the field without the beta ("Extra inputs are not permitted") and serves
+    // it with, tested on Bedrock 2026-10-09; Haiku 4.5 on 2026-10-14, for a
+    // client that forces the field on `tuneloop-auto` and so sends it to t1.
+    BedrockBeta {
+        name: crate::capability::THINKING_BINDING_BETA,
+        models: &[
+            "claude-opus-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-1",
+            "claude-haiku-4-5",
+        ],
     },
 ];
 
@@ -393,6 +409,27 @@ mod tests {
 
     const OPUS: &str = "us.anthropic.claude-opus-5";
     const HAIKU: &str = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
+
+    /// Tested on Bedrock directly: Opus 5, Fable 5.1 and Haiku 4.5 refuse
+    /// `thinking.block_binding` without this beta and serve it with. Haiku 4.5
+    /// matters because a client that forces the field on `tuneloop-auto` sends
+    /// it to t1 too (2026-10-14: "thinking.enabled.block_binding: Extra inputs
+    /// are not permitted" without, 200 with). A model nobody measured is not
+    /// sent it.
+    #[test]
+    fn the_thinking_binding_beta_reaches_the_models_that_take_it() {
+        let asked = [crate::capability::THINKING_BINDING_BETA];
+        assert_eq!(
+            betas_for(asked, OPUS),
+            vec![crate::capability::THINKING_BINDING_BETA]
+        );
+        assert!(!betas_for(asked, "us.anthropic.claude-fable-5-1").is_empty());
+        assert_eq!(
+            betas_for(asked, HAIKU),
+            vec![crate::capability::THINKING_BINDING_BETA]
+        );
+        assert!(betas_for(asked, "us.anthropic.claude-opus-4-8").is_empty());
+    }
 
     #[test]
     fn the_one_documented_beta_is_taken_and_the_other_fourteen_are_not() {

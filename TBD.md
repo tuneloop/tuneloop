@@ -426,6 +426,35 @@ Correct by design, but it leaves no way to pin a label when testing rules apart 
 - **A pasted error with no task in flight moved from `coding:debug` to `other`** in early spool
   replays (one turn). It's small, but on a seed ladder `other` goes to the default tier.
 
+### Clients (docs/clients.md)
+- **Chat completions from clients is not supported.** Turns on that wire are never read
+  (`turn.rs`), so auto routing classifies nothing, and nothing converts it to Anthropic- or
+  Responses-served models. opencode's `@ai-sdk/openai-compatible` and pi's `openai-completions`
+  are the clients that would send it.
+- **Hermes sends no session id to a custom endpoint.** It sends one only to the providers it has
+  profiles for (OpenRouter's body `session_id`, Codex's backend, xAI, Nous). Its `llm_request`
+  middleware can add a `session-id` header; neither that plugin nor a Hermes section in CONNECT.md
+  exists yet.
+- **Hosted `web_search` on Azure Foundry's and OpenCode Go's Responses models is unverified**, and
+  they get it relayed. Bedrock's GPT models refuse it and declare `supports_hosted_search: false`.
+  Fireworks takes it and runs a `web_search_call`; on an account without web search enabled the call
+  errors inside the response and the model answers without it, so nothing is declared there.
+- **pi's compaction calls name no session** (it drops `x-session-affinity` when cache retention is
+  `none`), so they route on their own by rule with no pin. Recognised as `conversation_summary`.
+- **Bedrock's Opus 5.5 is on its `us.` profile, like every other Bedrock Claude model.** On
+  2026-10-09 `us.anthropic.claude-opus-5-5` answered every request "Bedrock is unable to process
+  your request" while `global.` served. Taken for a launch-week blip and not moved: `global.` may
+  serve from any region, and where a request is processed is an organization's choice (above).
+  If it recurs, the fix is that choice, not a catalog default.
+- **Thinking-block binding is the client's to ask for.** Azure's Opus 5.5 refused a block replayed
+  under a changed system prompt; Bedrock's Opus 5.5, Sonnet 5.5, Haiku 5.5 and Opus 5 served it.
+  The gateway sends `thinking.block_binding` on as written and adds only its beta (a header, or
+  Bedrock's body allowlist). A client that never changes its prompt (Claude Code) pays nothing. One
+  that does (opencode) sends the field for an id it recognises as Claude 5.1+, which `tuneloop-auto`
+  is not, so opencode on auto still fails on Azure's Opus 5.5 after a skills change. Forcing the
+  field there (opencode 2.x's `supportsThinkingBlockBinding`) sends it to every model behind auto.
+  Unprobed: whether Haiku 4.5, which has no allowlist entry on Bedrock, refuses it.
+
 ## Carried from the plan
 
 These are `docs/control-plane.md`'s own "Track in `TBD.md` from day one" list, restated here so one

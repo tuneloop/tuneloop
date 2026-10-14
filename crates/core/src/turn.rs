@@ -217,6 +217,12 @@ pub enum HarnessPrompt {
     /// else -- is deliberately not recorded, because the header does not say
     /// and the body of these calls is three items long.
     HarnessThread,
+    /// pi's context compaction: the conversation so far, sent back as one
+    /// user message under a system prompt of pi's own, asking for a checkpoint
+    /// summary to continue from. A turn start by structure, and pi drops its
+    /// session header on it -- so read as a developer ask it was classified,
+    /// and labelled `coding:plan`.
+    ConversationSummary,
 }
 
 impl HarnessPrompt {
@@ -227,7 +233,7 @@ impl HarnessPrompt {
     /// reason: `routing.rules` match on these names, and a rule that says
     /// `security_moniter` would otherwise parse, match nothing, route nothing
     /// and look configured — the `NormalizationNotes` failure exactly.
-    pub const ALL: [HarnessPrompt; 7] = [
+    pub const ALL: [HarnessPrompt; 8] = [
         HarnessPrompt::SecurityMonitor,
         HarnessPrompt::NextPromptSuggestion,
         HarnessPrompt::ConversationTitle,
@@ -235,6 +241,7 @@ impl HarnessPrompt {
         HarnessPrompt::ActivitySummary,
         HarnessPrompt::QuotaProbe,
         HarnessPrompt::HarnessThread,
+        HarnessPrompt::ConversationSummary,
     ];
 
     /// A name from config or a capture, back to the kind.
@@ -270,6 +277,9 @@ impl HarnessPrompt {
             // Measured, not assumed: 16 captured calls carry 11 distinct
             // `prompt_cache_key` values and never the main thread's.
             HarnessPrompt::HarnessThread => true,
+            // Its own system prompt over a transcript in one user message: it
+            // reads nothing of the conversation's cached prefix.
+            HarnessPrompt::ConversationSummary => true,
             HarnessPrompt::NextPromptSuggestion => false,
             HarnessPrompt::SlashCommandEcho => false,
             // Sent on the main thread's conversation, so it reads the
@@ -289,6 +299,7 @@ impl HarnessPrompt {
             HarnessPrompt::ActivitySummary => "activity_summary",
             HarnessPrompt::QuotaProbe => "quota_probe",
             HarnessPrompt::HarnessThread => "harness_thread",
+            HarnessPrompt::ConversationSummary => "conversation_summary",
         }
     }
 }
@@ -562,6 +573,9 @@ fn harness_prompt(value: &serde_json::Value, ask: &str) -> Option<HarnessPrompt>
     if system_blocks(value).any(|text| text.trim_start().starts_with(SECURITY_MONITOR_OPENING)) {
         return Some(HarnessPrompt::SecurityMonitor);
     }
+    if system_blocks(value).any(|text| text.trim_start().starts_with(SUMMARIZER_OPENING)) {
+        return Some(HarnessPrompt::ConversationSummary);
+    }
 
     // Matched against the trailing message's *blocks* rather than against
     // `ask`, which is their join.
@@ -697,6 +711,34 @@ fn system_blocks(value: &serde_json::Value) -> impl Iterator<Item = &str> {
     blocks.into_iter()
 }
 
+/// The system prompt of a Responses body: `instructions`, and the text of any
+/// leading `system` or `developer` item (pi sends the latter).
+fn responses_instructions(value: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let instructions = value
+        .get("instructions")
+        .and_then(serde_json::Value::as_str);
+    let leading = value
+        .get("input")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .take_while(|item| {
+            matches!(
+                item.get("role").and_then(serde_json::Value::as_str),
+                Some("system" | "developer")
+            )
+        })
+        .flat_map(|item| match item.get("content") {
+            Some(serde_json::Value::String(text)) => vec![text.as_str()],
+            Some(serde_json::Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
+                .collect(),
+            _ => Vec::new(),
+        });
+    instructions.into_iter().chain(leading)
+}
+
 /// Codex's `openai_responses` body, plus its turn metadata when it sent any.
 ///
 /// The structural half mirrors the Anthropic path exactly: a trailing tool
@@ -741,6 +783,12 @@ fn read_responses<'a>(
     if responses_requests_a_title(value) {
         return TurnRead {
             turn: Turn::Harness(HarnessPrompt::ConversationTitle),
+            turn_id,
+        };
+    }
+    if responses_instructions(value).any(|text| text.trim_start().starts_with(SUMMARIZER_OPENING)) {
+        return TurnRead {
+            turn: Turn::Harness(HarnessPrompt::ConversationSummary),
             turn_id,
         };
     }
@@ -846,10 +894,33 @@ fn starts_a_turn(value: &serde_json::Value, spawned: bool) -> bool {
         return false;
     };
     if last.get("role").and_then(serde_json::Value::as_str) == Some("user") {
-        return true;
+        // A subagent's result, delivered back to the parent as a user item
+        // inside the turn that spawned it -- same `turn_id`. The parent was
+        // waiting on it, so this continues that turn rather than starting one.
+        return !is_subagent_notification(last);
     }
     spawned && last.get("type").and_then(serde_json::Value::as_str) == Some(AGENT_MESSAGE)
 }
+
+/// Codex's notice that a subagent finished, as captured from codex 0.162:
+/// `{"role":"user","content":[{"type":"input_text","text":
+/// "<subagent_notification>\n{\"agent_path\":…}"}]}`.
+fn is_subagent_notification(item: &serde_json::Value) -> bool {
+    let texts: Vec<&str> = match item.get("content") {
+        Some(serde_json::Value::String(text)) => vec![text.as_str()],
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
+            .collect(),
+        _ => Vec::new(),
+    };
+    !texts.is_empty()
+        && texts
+            .iter()
+            .all(|text| text.trim_start().starts_with(SUBAGENT_NOTIFICATION_OPENING))
+}
+
+const SUBAGENT_NOTIFICATION_OPENING: &str = "<subagent_notification>";
 
 /// The inter-agent mailbox item: one agent handing another a task or an answer.
 const AGENT_MESSAGE: &str = "agent_message";
@@ -875,6 +946,10 @@ const ACTIVITY_SUMMARY_OPENING: &str = "Describe your most recent action";
 /// as a developer ask -- the expensive direction, since a monitor call carries
 /// the whole 125KB prefix. The prompt's own first line separates all 432.
 const SECURITY_MONITOR_OPENING: &str = "You are a security monitor for autonomous AI coding agents";
+
+/// pi's compaction system prompt, on both its history summary and its
+/// split-turn summary (pi 1.1, captured).
+const SUMMARIZER_OPENING: &str = "You are a context summarization assistant.";
 
 pub(crate) const CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
 
@@ -1170,7 +1245,8 @@ mod tests {
                 | HarnessPrompt::SlashCommandEcho
                 | HarnessPrompt::ActivitySummary
                 | HarnessPrompt::QuotaProbe
-                | HarnessPrompt::HarnessThread => {}
+                | HarnessPrompt::HarnessThread
+                | HarnessPrompt::ConversationSummary => {}
             }
             assert_eq!(HarnessPrompt::parse(prompt.as_str()), Some(prompt));
         }
@@ -1451,6 +1527,56 @@ mod tests {
             br#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"summarise"}]}]}"#,
         );
         assert_eq!(got.turn, Turn::Harness(HarnessPrompt::HarnessThread));
+    }
+
+    /// Codex 0.162, captured: a subagent's result comes back to the waiting
+    /// parent as a user item, under the same `turn_id` as the turn that spawned
+    /// it. Read as a turn start it was classified afresh mid-turn.
+    #[test]
+    fn a_codex_subagent_notification_continues_the_turn() {
+        let metadata =
+            r#"{"turn_id":"01a12267-c2bf","thread_source":"user","request_kind":"turn"}"#;
+        let got = read(
+            Wire::OpenaiResponses,
+            |name| (name == "x-codex-turn-metadata").then_some(metadata),
+            br#"{"input":[
+                {"type":"function_call","name":"wait_agent","namespace":"multi_agent_v1","arguments":"{}","call_id":"c1"},
+                {"type":"function_call_output","call_id":"c1","output":"{}"},
+                {"type":"message","role":"user","content":[{"type":"input_text",
+                  "text":"<subagent_notification>\n{\"agent_path\":\"01a12267-d89c\",\"status\":{\"completed\":\"3 files\"}}"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Continuation);
+        assert_eq!(got.turn_id.as_deref(), Some("01a12267-c2bf"));
+
+        // A developer typing after it is still their own turn.
+        let got = responses(
+            r#"{"input":[{"type":"message","role":"user","content":[
+                {"type":"input_text","text":"now write the email"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::User);
+    }
+
+    /// pi 1.1's compaction, captured on both wires: its own system prompt over
+    /// the transcript as one user message.
+    #[test]
+    fn pi_compaction_is_the_harness_summarising_itself() {
+        let got = anthropic(
+            r#"{"system":[{"type":"text","text":"You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified."}],
+                "messages":[{"role":"user","content":[{"type":"text","text":"<conversation>\n[User]: Plan how to fix the bug\n</conversation>\n\nThe messages above are a conversation to summarize."}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::ConversationSummary));
+        assert!(!got.turn.pins());
+        assert!(
+            !got.turn.inherits(),
+            "its own prefix, not the conversation's"
+        );
+
+        let got = responses(
+            r##"{"input":[
+                {"role":"developer","content":"You are a context summarization assistant. Do NOT continue the conversation."},
+                {"role":"user","content":[{"type":"input_text","text":"# Conversation\n[User]: ok go ahead\n\n# Instructions\nCreate a concise checkpoint."}]}]}"##,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::ConversationSummary));
     }
 
     /// OpenCode speaks this wire and sends no Codex headers — 58 of 199

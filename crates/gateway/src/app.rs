@@ -12,7 +12,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable, Warmth};
-use tuneloop_core::capability::{tokens_from_bytes, Capabilities, Demands};
+use tuneloop_core::capability::{tokens_from_bytes, Capabilities, Demands, THINKING_BINDING_BETA};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::health::{
@@ -692,7 +692,9 @@ async fn bedrock_count_tokens(
 ) -> Response {
     in_flight.transport = resolved.transport.to_string();
     in_flight.provider_id = resolved.provider_id.clone();
-    in_flight.upstream_wire = resolved.price_list.clone();
+    // The format this model is served in, per model: Bedrock serves Claude on
+    // Anthropic's and GPT on Responses, under one provider and one price list.
+    in_flight.upstream_wire = resolved.wire.to_string();
     in_flight.price = Some(price_of(&resolved));
     in_flight.served_model = Some(resolved.gateway_model.clone());
     in_flight.subscription = resolved.billing == Billing::Subscription;
@@ -700,7 +702,7 @@ async fn bedrock_count_tokens(
 
     // Transform the body: strip model/stream, inject anthropic_version, wrap
     // in the CountTokens envelope.
-    let betas = bedrock_betas(&inbound_headers, &resolved.upstream_model);
+    let betas = bedrock_betas(&inbound_headers, &resolved.upstream_model, &body);
     let transformed = match bedrock_req::transform_count_tokens_request(&body, &betas) {
         Ok(t) => {
             if !t.dropped.is_empty() {
@@ -1581,6 +1583,19 @@ async fn route_auto(
     // the registry and the price table can answer.
     let models = RegistryModels::new(&org.registry, tenant, wire, health, caller);
 
+    // A request naming no session has no lineage to decide for or inherit
+    // from, so every call of it but a harness's is routed by its header rules
+    // alone and none is classified: see `Basis::Anonymous`. An unreadable body
+    // keeps `indeterminate`, the one column that counts them.
+    if in_flight.lineage.is_anonymous() && !matches!(turn, Turn::Harness(_) | Turn::Indeterminate) {
+        let headers = tuneloop_core::signal::read_headers(&routing.signals, header);
+        in_flight.header_labels = headers.clone();
+        return (
+            routing.resolve(Basis::Anonymous { headers }, &models, &demands),
+            demands,
+        );
+    }
+
     if turn.inherits() {
         let (pin, sized) = read_pin(pins, in_flight).await;
         if let Some(tokens) = sized {
@@ -1754,6 +1769,41 @@ fn reshape(capabilities: &Capabilities, body: Bytes) -> (Bytes, Vec<String>) {
     }
 }
 
+/// [`reshape`], on a body translated into `wire` rather than the client's own.
+///
+/// The remedies run on the client's bytes, which on a translated request are
+/// in the wrong vocabulary to say what the upstream will refuse: Codex's
+/// `reasoning.effort` only becomes the `output_config.effort` Haiku refuses
+/// once translated, and pi's thinking budget only becomes the `xhigh` Gemini
+/// refuses. So the translated body is checked too -- by the same remedies onto
+/// Anthropic's wire, and by the effort ladder onto OpenAI's.
+fn reshape_translated(
+    capabilities: &Capabilities,
+    wire: Wire,
+    body: Vec<u8>,
+) -> (Bytes, Vec<String>) {
+    if wire == Wire::AnthropicMessages {
+        return reshape(capabilities, Bytes::from(body));
+    }
+    if capabilities.reasoning_effort_levels.is_none()
+        || !body
+            .windows(b"effort".len())
+            .any(|window| window == b"effort")
+    {
+        return (Bytes::from(body), Vec::new());
+    }
+    let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return (Bytes::from(body), Vec::new());
+    };
+    match capabilities.clamp_openai_effort(&mut parsed, wire) {
+        Some(applied) => match serde_json::to_vec(&parsed) {
+            Ok(rewritten) => (Bytes::from(rewritten), vec![applied]),
+            Err(_) => (Bytes::from(body), Vec::new()),
+        },
+        None => (Bytes::from(body), Vec::new()),
+    }
+}
+
 /// The registry, answering the two questions routing asks about a candidate.
 ///
 /// A struct rather than the closure this used to be, because [`Models`] now has
@@ -1872,14 +1922,22 @@ impl Models for RegistryModels<'_> {
 /// them Bedrock takes on *this* model. The header itself is still forwarded,
 /// like every other header, and Bedrock still ignores it; the body is what
 /// decides.
-fn bedrock_betas(headers: &HeaderMap, upstream_model: &str) -> Vec<String> {
-    tuneloop_core::bedrock::betas_for(
-        headers
-            .get_all("anthropic-beta")
-            .iter()
-            .filter_map(|value| value.to_str().ok()),
-        upstream_model,
-    )
+fn bedrock_betas(headers: &HeaderMap, upstream_model: &str, body: &[u8]) -> Vec<String> {
+    let requested = headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|value| value.to_str().ok());
+    // A body carrying `thinking.block_binding` needs its beta, whether or not
+    // the client also sent the beta header.
+    let binding = carries_block_binding(body).then_some(THINKING_BINDING_BETA);
+    tuneloop_core::bedrock::betas_for(requested.chain(binding), upstream_model)
+}
+
+/// Whether a body asks how a replayed thinking block is treated, which only
+/// parses with [`THINKING_BINDING_BETA`].
+fn carries_block_binding(body: &[u8]) -> bool {
+    body.windows(b"\"block_binding\"".len())
+        .any(|window| window == b"\"block_binding\"")
 }
 
 /// Whose quota a refusal of *this* model would be about.
@@ -2012,7 +2070,13 @@ async fn incumbent_of<'a>(
     // The size travels beside the lookup rather than inside it: `PinLookup` is
     // the branch table's input and answers *what is this lineage running on*,
     // which a number about the conversation's size is no part of.
-    let (pin, sized) = match pins.read(&key, now_ms).await {
+    let read = if lineage.is_anonymous() {
+        // No session, so no pin: see `Lineage::is_anonymous`.
+        Ok(None)
+    } else {
+        pins.read(&key, now_ms).await
+    };
+    let (pin, sized) = match read {
         Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
         Ok(None) => (PinLookup::Missing, None),
         Err(error) => {
@@ -2171,8 +2235,15 @@ impl Incumbency {
 /// and how big the conversation is decides nothing there -- it is a demand,
 /// and it reaches the decision the way every other demand does.
 async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, Option<u64>) {
+    // No session, so no pin: see `Lineage::is_anonymous`. Nothing was looked
+    // up, so nothing is recorded either -- `pin_hit` counts lookups, and a
+    // request that could not have had a pin is not a miss.
+    if in_flight.lineage.is_anonymous() {
+        return (PinLookup::Missing, None);
+    }
     let key = PinKey::new(&in_flight.org_id, &in_flight.lineage);
-    let (lookup, sized) = match pins.read(&key, in_flight.received_at_ms).await {
+    let read = pins.read(&key, in_flight.received_at_ms).await;
+    let (lookup, sized) = match read {
         Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
         Ok(None) => (PinLookup::Missing, None),
         Err(error) => {
@@ -2345,7 +2416,7 @@ fn upstream_of(resolved: &Resolved) -> Upstream {
 /// nothing here survives a change of model. §3.9: `sign_bedrock` signs a
 /// SHA-256 of the exact body against a path that embeds the model, so a reused
 /// signature 403s; `upstream_headers` attaches the credential in the shape the
-/// *wire* wants; and `response_wire`/`custom_tools` are set from the
+/// *wire* wants; and `response_wire`/`client_tools` are set from the
 /// translation and must be reset — including back to `None` when the fallback
 /// is same-wire and the first attempt was not.
 ///
@@ -2382,7 +2453,9 @@ fn outbound_for(
     let invoke = resolved.invokes_bedrock();
 
     in_flight.provider_id = resolved.provider_id.clone();
-    in_flight.upstream_wire = resolved.price_list.clone();
+    // The format this model is served in, per model: Bedrock serves Claude on
+    // Anthropic's and GPT on Responses, under one provider and one price list.
+    in_flight.upstream_wire = resolved.wire.to_string();
     in_flight.price = Some(price_of(resolved));
     in_flight.served_model = Some(resolved.gateway_model.clone());
     in_flight.subscription = resolved.billing == Billing::Subscription;
@@ -2404,7 +2477,7 @@ fn outbound_for(
     // translated first attempt must go back to `None`, or the response path
     // encodes a conversion that is not happening.
     in_flight.response_wire = None;
-    in_flight.custom_tools = Vec::new();
+    in_flight.client_tools = Default::default();
     in_flight.credential_mode = "provider";
     in_flight.fold_stream = false;
 
@@ -2482,8 +2555,10 @@ fn outbound_for(
                     in_flight.fold_stream = true;
                 }
                 in_flight.response_wire = Some(conversion.to);
-                in_flight.custom_tools = translated.custom_tools;
-                let converted = Bytes::from(translated.body);
+                in_flight.client_tools = translated.client_tools;
+                let (converted, remedied) =
+                    reshape_translated(&resolved.capabilities, conversion.to, translated.body);
+                in_flight.remedies_applied.extend(remedied);
                 // Translation and Bedrock are not alternatives. A Bedrock
                 // provider reached by translation needs both: the body rebuilt
                 // in the format it speaks, and then Bedrock's envelope around
@@ -2494,7 +2569,7 @@ fn outbound_for(
                 if invoke {
                     match bedrock_req::transform_request(
                         &converted,
-                        &bedrock_betas(inbound.headers, &resolved.upstream_model),
+                        &bedrock_betas(inbound.headers, &resolved.upstream_model, &converted),
                     ) {
                         Ok(transformed) => (
                             bedrock_req::upstream_path(
@@ -2534,7 +2609,7 @@ fn outbound_for(
     } else if invoke {
         match bedrock_req::transform_request(
             client_body,
-            &bedrock_betas(inbound.headers, &resolved.upstream_model),
+            &bedrock_betas(inbound.headers, &resolved.upstream_model, client_body),
         ) {
             Ok(transformed) => {
                 if !transformed.dropped.is_empty() {
@@ -2600,6 +2675,14 @@ fn outbound_for(
     let mut headers =
         upstream_headers(inbound.headers, plan, resolved.wire, &resolved.capabilities);
     drop_refused_betas(&mut headers, resolved);
+    if resolved.translate.is_some() && resolved.wire == Wire::AnthropicMessages {
+        crate::headers::ensure_anthropic_version(&mut headers);
+    }
+    // Bedrock takes its betas in the body, from the allowlist; this is the
+    // header for an HTTP Anthropic upstream (Anthropic's API, Azure).
+    if !bedrock && resolved.wire == Wire::AnthropicMessages && carries_block_binding(&body) {
+        crate::headers::ensure_beta(&mut headers, THINKING_BINDING_BETA);
+    }
     if bedrock {
         if let Some(response) = sign_bedrock(&mut headers, resolved, &uri, uri.path(), &body) {
             return Err(Refusal::new(response, "bedrock_signing"));
@@ -2894,7 +2977,7 @@ async fn relay(
                     &in_flight.gateway_model(),
                     in_flight.id.clone(),
                     in_flight.received_at_ms / 1000,
-                    &in_flight.custom_tools,
+                    &in_flight.client_tools,
                     &upstream_of(resolved),
                 )
             });
@@ -3982,6 +4065,142 @@ mod tests {
         assert_eq!(body["anthropic_version"], "bedrock-2023-05-31");
         assert!(in_flight.event_stream);
         assert_eq!(in_flight.response_wire, Some(Wire::AnthropicMessages));
+    }
+
+    /// Codex onto a Claude model on Azure's `/anthropic`: the Responses client
+    /// sends no `anthropic-version`, and Azure refuses the request without one.
+    /// A client already speaking Anthropic is relayed with its headers as sent.
+    #[test]
+    fn a_request_translated_onto_anthropic_over_http_carries_a_version() {
+        let azure = |translate| Resolved {
+            provider_id: "azure".to_string(),
+            wire: Wire::AnthropicMessages,
+            base_url: "https://example.services.ai.azure.com/anthropic".to_string(),
+            upstream_model: "claude-opus-5-5".to_string(),
+            translate,
+            ..provider(false, Credential::ApiKey("az-key".to_string()))
+        };
+        let translated = azure(Some(translate::Translation::new(
+            Wire::OpenaiResponses,
+            Wire::AnthropicMessages,
+        )));
+        let (out, _) = outbound(
+            &translated,
+            "/v1/responses",
+            r#"{"model":"claude-opus-5-5","input":"Say hi","stream":true}"#,
+        );
+        assert_eq!(out.headers["anthropic-version"], "2023-06-01");
+
+        let (out, _) = outbound(
+            &azure(None),
+            "/v1/messages",
+            r#"{"model":"claude-opus-5-5","stream":true,"max_tokens":16,"messages":[]}"#,
+        );
+        assert!(!out.headers.contains_key("anthropic-version"));
+    }
+
+    /// pi's default budget, translated onto Gemini's chat completions, states
+    /// `reasoning_effort: xhigh` only once translated -- and Gemini's ladder
+    /// stops at `high`.
+    #[test]
+    fn an_effort_translated_onto_chat_is_clamped_to_the_models_ladder() {
+        use tuneloop_core::translate::Effort;
+        let resolved = Resolved {
+            provider_id: "gemini".to_string(),
+            wire: Wire::OpenaiChatCompletions,
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+            upstream_model: "gemini-3.8-flash".to_string(),
+            translate: Some(translate::Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiChatCompletions,
+            )),
+            capabilities: Capabilities {
+                reasoning_effort_levels: Some(vec![
+                    Effort::None,
+                    Effort::Low,
+                    Effort::Medium,
+                    Effort::High,
+                ]),
+                ..Capabilities::default()
+            },
+            ..provider(false, Credential::ApiKey("g-key".to_string()))
+        };
+        let (out, in_flight) = outbound(
+            &resolved,
+            "/v1/messages",
+            r#"{"model":"gemini-3.8-flash","stream":true,"max_tokens":16000,
+                "thinking":{"type":"enabled","budget_tokens":8192,"display":"summarized"},
+                "messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(json(&out.body)["reasoning_effort"], "high");
+        assert_eq!(in_flight.remedies_applied, vec!["clamp_effort:high"]);
+    }
+
+    /// Codex's `reasoning.effort` becomes `output_config.effort` on the way to
+    /// Anthropic, which Haiku refuses: "This model does not support the effort
+    /// parameter". The remedies run on the translated body and restate it.
+    #[test]
+    fn an_effort_translated_onto_anthropic_is_remedied_for_the_model() {
+        let resolved = Resolved {
+            provider_id: "azure".to_string(),
+            wire: Wire::AnthropicMessages,
+            base_url: "https://example.services.ai.azure.com/anthropic".to_string(),
+            upstream_model: "claude-haiku-4-5".to_string(),
+            translate: Some(translate::Translation::new(
+                Wire::OpenaiResponses,
+                Wire::AnthropicMessages,
+            )),
+            capabilities: Capabilities {
+                supports_effort: Some(false),
+                supports_adaptive_thinking: Some(false),
+                ..Capabilities::default()
+            },
+            ..provider(false, Credential::ApiKey("az-key".to_string()))
+        };
+        let (out, in_flight) = outbound(
+            &resolved,
+            "/v1/responses",
+            r#"{"model":"claude-haiku-4-5","input":"Say hi","stream":true,
+                "max_output_tokens":16000,"reasoning":{"effort":"high","summary":"auto"}}"#,
+        );
+        let body = json(&out.body);
+        assert!(body.get("output_config").is_none(), "{body}");
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(in_flight.remedies_applied, vec!["legacy_thinking:4096"]);
+    }
+
+    /// `thinking.block_binding` only parses with its beta. On an HTTP
+    /// Anthropic upstream that is the header; on Bedrock it goes in the body.
+    #[test]
+    fn a_body_with_block_binding_carries_its_beta() {
+        let bound = r#"{"model":"m","stream":true,"max_tokens":2048,
+            "thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}},
+            "messages":[{"role":"user","content":"hi"}]}"#;
+
+        let azure = Resolved {
+            provider_id: "azure".to_string(),
+            wire: Wire::AnthropicMessages,
+            base_url: "https://example.services.ai.azure.com/anthropic".to_string(),
+            upstream_model: "claude-opus-5-5".to_string(),
+            ..provider(false, Credential::ApiKey("az-key".to_string()))
+        };
+        let (out, _) = outbound(&azure, "/v1/messages", bound);
+        assert_eq!(out.headers["anthropic-beta"], THINKING_BINDING_BETA);
+
+        let unbound = r#"{"model":"m","stream":true,"max_tokens":16,"messages":[]}"#;
+        let (out, _) = outbound(&azure, "/v1/messages", unbound);
+        assert!(!out.headers.contains_key("anthropic-beta"));
+
+        let fable = bedrock(
+            Wire::AnthropicMessages,
+            "us.anthropic.claude-fable-5-1",
+            None,
+        );
+        let (out, _) = outbound(&fable, "/v1/messages", bound);
+        assert_eq!(
+            json(&out.body)["anthropic_beta"],
+            serde_json::json!([THINKING_BINDING_BETA])
+        );
     }
 
     // --- §5's branch table, on the request path -----------------------------
@@ -5675,7 +5894,7 @@ providers:
         let (route, pin) = routed(
             r#"{"model":"tuneloop-auto","messages":[
                  {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#,
-            &HeaderMap::new(),
+            &session_header("sess-b"),
         )
         .await;
         assert_eq!(route.model, "claude-opus-5");
@@ -5734,7 +5953,7 @@ providers:
             Some(classifier),
             branch_tiers(),
             &ask("add a retry"),
-            &HeaderMap::new(),
+            &session_header("sess-b"),
         )
         .await;
         assert!(started.elapsed() < Duration::from_secs(5), "it waited");
@@ -5764,7 +5983,7 @@ providers:
             tier: "t1".to_string(),
         });
         tiers.check().expect("valid");
-        let mut headers = HeaderMap::new();
+        let mut headers = session_header("sess-b");
         headers.insert("x-tuneloop-repo", "acme/docs-site".parse().unwrap());
         let classifier = silent_classifier(Duration::from_secs(30)).await;
         let (route, _, flight) =
@@ -5778,6 +5997,86 @@ providers:
         );
     }
 
+    /// A ladder with a `repo` header rule to t1, and inside it a narrower one
+    /// that also reads an `llm` signal -- so that a request taking the decide
+    /// path would ask the classifier.
+    fn repo_and_task_tiers() -> Routing {
+        let mut tiers = branch_tiers();
+        tiers.signals.0.push(tuneloop_core::signal::Signal {
+            name: "repo".into(),
+            method: tuneloop_core::signal::Method::Header,
+            description: String::new(),
+            values: Vec::new(),
+        });
+        tiers.rules.push(tuneloop_core::routing::Rule {
+            matches: tuneloop_core::routing::Match {
+                signals: [("repo".to_string(), vec!["acme/docs-*".to_string()])].into(),
+                ..Default::default()
+            },
+            tier: "t1".to_string(),
+        });
+        tiers.rules.push(tuneloop_core::routing::Rule {
+            matches: tuneloop_core::routing::Match {
+                signals: [
+                    ("repo".to_string(), vec!["acme/docs-*".to_string()]),
+                    ("task_type".to_string(), vec!["writing:email".to_string()]),
+                ]
+                .into(),
+                ..Default::default()
+            },
+            tier: "t3".to_string(),
+        });
+        tiers.check().expect("valid");
+        assert!(tiers.reads_llm_signal());
+        tiers
+    }
+
+    /// A request naming no session has no pin to hold a decision under, so a
+    /// classified tier would govern its first call and every call after would
+    /// land elsewhere. Its header rules give the whole session one answer:
+    /// the developer's ask and the tool loop after it route alike, and neither
+    /// waits on the classifier or reads the pin table.
+    #[tokio::test]
+    async fn a_request_naming_no_session_is_routed_by_its_header_rules_on_every_call() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tuneloop-repo", "acme/docs-site".parse().unwrap());
+        let tool_result = r#"{"model":"tuneloop-auto","messages":[
+             {"role":"user","content":[{"type":"text","text":"fix the typo"}]},
+             {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"bash","input":{}}]},
+             {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
+
+        for body in [ask("fix the typo").as_str(), tool_result] {
+            let classifier = silent_classifier(Duration::from_secs(30)).await;
+            let started = Instant::now();
+            let (route, pin, flight) =
+                routed_on(Some(classifier), repo_and_task_tiers(), body, &headers).await;
+            assert!(started.elapsed() < Duration::from_secs(5), "it waited");
+            assert_eq!(route.tier, "t1", "{body}");
+            assert_eq!(route.reason, RouteReason::RuleMatched, "{body}");
+            assert_eq!(flight.classified, None, "nothing was asked: {body}");
+            assert_eq!(pin, None, "no lookup, so no pin_hit to count: {body}");
+        }
+    }
+
+    /// With no header rule to match it, a request naming no session takes the
+    /// default tier as `no_session` -- not `pin_missed`, which it could never
+    /// have avoided, and without asking the classifier.
+    #[tokio::test]
+    async fn a_request_naming_no_session_that_no_header_rule_matches_takes_the_default_tier() {
+        let classifier = silent_classifier(Duration::from_secs(30)).await;
+        let (route, pin, flight) = routed_on(
+            Some(classifier),
+            repo_and_task_tiers(),
+            &ask("write the release email"),
+            &HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(route.tier, "t3");
+        assert_eq!(route.reason, RouteReason::NoSession);
+        assert_eq!(flight.classified, None);
+        assert_eq!(pin, None);
+    }
+
     /// The same failure on a lineage with nothing to hold. It lands on the
     /// default tier — and keeps the classifier's reason rather than
     /// `pin_missed`, because that the classifier timed out has no other column
@@ -5785,8 +6084,12 @@ providers:
     #[tokio::test]
     async fn a_classifier_fall_through_with_no_pin_takes_the_default_and_still_says_why() {
         let classifier = silent_classifier(Duration::from_millis(250)).await;
-        let (route, pin, _) =
-            routed_with(Some(classifier), &ask("add a retry"), &HeaderMap::new()).await;
+        let (route, pin, _) = routed_with(
+            Some(classifier),
+            &ask("add a retry"),
+            &session_header("sess-b"),
+        )
+        .await;
         assert_eq!(route.model, "claude-opus-5");
         assert_eq!(route.reason, RouteReason::ClassifierTimeout);
         assert_eq!(pin, Some(PinLookup::Missing));
@@ -6271,7 +6574,7 @@ providers:
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["harness_prompt"].as_array().expect("a list").len(), 7);
+        assert_eq!(body["harness_prompt"].as_array().expect("a list").len(), 8);
         assert_eq!(body["method"], serde_json::json!(["llm", "header"]));
         // An organization's signals are its own rows now, not a closed set
         // this binary serves (signals.md §11).

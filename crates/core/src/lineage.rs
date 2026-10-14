@@ -14,7 +14,14 @@
 //! |---|---|---|
 //! | Claude Code | `x-claude-code-session-id` | `x-claude-code-agent-id` |
 //! | Codex | `session_id` from `x-codex-turn-metadata` | `thread_id` from the same |
-//! | anything else | `session-id` | none — the main thread |
+//! | anything else | the first of `session-id`, `x-session-affinity`, `x-session-id`, `session_id` | none — the main thread |
+//!
+//! The last row is one rule over four spellings of "this id is my session":
+//! opencode sends `x-session-id` and `x-session-affinity` (both its `ses_…`
+//! id), pi sends `x-session-affinity` on Anthropic's wire when
+//! `sendSessionAffinityHeaders` is set and `session_id` on OpenAI's. Each id is
+//! stable across a resume and distinct per session, and a subagent in either is
+//! a session of its own, so the agent half stays empty.
 //!
 //! **`agent_id` is null on the main thread, on every harness.** That is a
 //! convention worth stating because it is load-bearing for queries: a lineage
@@ -171,22 +178,40 @@ impl Lineage {
         )
     }
 
+    /// Whether the request stated no session at all.
+    ///
+    /// Such a lineage has no pin: the key it would produce is one slot per
+    /// organization, shared by every client that names no session, and reading
+    /// it would hand one conversation another's decision. So it holds nothing
+    /// between calls, and every call but a harness's is routed by its header
+    /// rules alone (`routing::Basis::Anonymous`).
+    pub fn is_anonymous(&self) -> bool {
+        self.session_id.is_none()
+    }
+
     /// Whether this is the developer's own thread rather than an agent's.
     pub fn is_main_thread(&self) -> bool {
         self.agent_id.is_none()
     }
 }
 
-/// The session header every harness but Claude Code sends, when it sends one.
+/// The session header every harness but Claude Code and Codex sends, when it
+/// sends one: the first of [`GENERIC_SESSION`] that is stated.
 fn generic_session<'a>(header: &impl Fn(&str) -> Option<&'a str>) -> Option<String> {
-    header(GENERIC_SESSION)
-        .filter(|value| !value.is_empty())
+    GENERIC_SESSION
+        .iter()
+        .find_map(|name| header(name).filter(|value| !value.is_empty()))
         .map(str::to_string)
 }
 
 const CLAUDE_CODE_SESSION: &str = "x-claude-code-session-id";
 const CLAUDE_CODE_AGENT: &str = "x-claude-code-agent-id";
-const GENERIC_SESSION: &str = "session-id";
+const GENERIC_SESSION: [&str; 4] = [
+    "session-id",
+    "x-session-affinity",
+    "x-session-id",
+    "session_id",
+];
 const CODEX_TURN_METADATA: &str = "x-codex-turn-metadata";
 
 #[cfg(test)]
@@ -313,6 +338,62 @@ mod tests {
         let got = lineage(&[("session-id", "01a08239-be14")]);
         assert_eq!(got.session_id.as_deref(), Some("01a08239-be14"));
         assert_eq!(got.agent_id, None);
+    }
+
+    /// opencode 1.17, captured: both headers carry its `ses_…` id, on every
+    /// npm package, stable across `-s` resume. A Task subagent is a child
+    /// session with an id of its own.
+    #[test]
+    fn opencode_states_its_session_in_its_affinity_headers() {
+        let got = lineage(&[
+            (
+                "user-agent",
+                "opencode/1.17.15 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14",
+            ),
+            ("x-session-id", "ses_edd98fa32ffeAJqiu7nb7uvOoi"),
+            ("x-session-affinity", "ses_edd98fa32ffeAJqiu7nb7uvOoi"),
+        ]);
+        assert_eq!(
+            got.session_id.as_deref(),
+            Some("ses_edd98fa32ffeAJqiu7nb7uvOoi")
+        );
+        assert!(got.is_main_thread());
+        assert_eq!(
+            lineage(&[("x-session-id", "ses_b")]).session_id.as_deref(),
+            Some("ses_b")
+        );
+    }
+
+    /// pi 1.1, captured: `x-session-affinity` on Anthropic's wire with
+    /// `sendSessionAffinityHeaders`, `session_id` on OpenAI's -- the same
+    /// UUIDv7, its session file's.
+    #[test]
+    fn pi_states_its_session_on_either_wire() {
+        let id = "01a1226e-8acf-734f-89bd-b20ce7259a72";
+        let messages = lineage(&[
+            ("user-agent", "pi (darwin 24.6.0; arm64)"),
+            ("x-session-affinity", id),
+        ]);
+        let responses = lineage(&[("session_id", id), ("x-client-request-id", id)]);
+        assert_eq!(messages.session_id.as_deref(), Some(id));
+        assert_eq!(responses, messages);
+    }
+
+    #[test]
+    fn the_plain_session_header_wins_and_a_blank_one_falls_through() {
+        assert_eq!(
+            lineage(&[("session-id", "a"), ("x-session-affinity", "b")])
+                .session_id
+                .as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            lineage(&[("session-id", ""), ("x-session-affinity", "b")])
+                .session_id
+                .as_deref(),
+            Some("b")
+        );
+        assert_eq!(lineage(&[("x-session-affinity", "")]), Lineage::default());
     }
 
     #[test]

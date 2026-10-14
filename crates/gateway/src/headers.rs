@@ -57,6 +57,10 @@ const NEVER_FORWARD: &[&str] = &[
     "x-tuneloop-key",
 ];
 
+const ANTHROPIC_VERSION: &str = "anthropic-version";
+/// The only version Anthropic has published, and what its SDKs send.
+const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+
 /// Prefixes a client can never set: these are computed by the SigV4 signer.
 const NEVER_FORWARD_PREFIXES: &[&str] = &["x-amz-"];
 
@@ -120,6 +124,48 @@ pub fn upstream_headers(
         apply_credential(&mut out, credential, wire);
     }
     out
+}
+
+/// Give a request translated onto Anthropic's wire the version header its
+/// client never sent.
+///
+/// Anthropic's API and Azure's `/anthropic` refuse a request without
+/// `anthropic-version`, and a Responses client (Codex) has none to send. Only
+/// translated requests: a client speaking Anthropic sends its own, and its
+/// headers are relayed as they came. Bedrock reads the version from the body,
+/// so the header is inert there.
+pub fn ensure_anthropic_version(out: &mut HeaderMap) {
+    if !out.contains_key(ANTHROPIC_VERSION) {
+        out.insert(
+            HeaderName::from_static(ANTHROPIC_VERSION),
+            HeaderValue::from_static(DEFAULT_ANTHROPIC_VERSION),
+        );
+    }
+}
+
+/// Add `beta` to `anthropic-beta` unless it is already there, keeping every
+/// other beta the client sent.
+///
+/// For a field the gateway itself writes into the body that only parses with
+/// a beta: `thinking.block_binding` needs `thinking-binding-controls-2026-08-01`.
+pub fn ensure_beta(out: &mut HeaderMap, beta: &str) {
+    let name = HeaderName::from_static("anthropic-beta");
+    let present: Vec<String> = out
+        .get_all(&name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if present.iter().any(|seen| seen == beta) {
+        return;
+    }
+    let mut all = present;
+    all.push(beta.to_string());
+    if let Ok(value) = HeaderValue::from_str(&all.join(",")) {
+        out.insert(name, value);
+    }
 }
 
 /// Remove the betas `refused` names from `anthropic-beta`, leaving every other.
@@ -323,6 +369,37 @@ mod tests {
         ] {
             assert!(out.contains_key(name), "dropped {name}: {:?}", names(&out));
         }
+    }
+
+    /// A Responses client (Codex) translated onto Azure's `/anthropic` sends
+    /// no version of its own, and Azure refuses the request without one.
+    #[test]
+    fn a_translated_anthropic_request_gets_a_version_and_keeps_its_own() {
+        let mut out = headers(&[("content-type", "application/json")]);
+        ensure_anthropic_version(&mut out);
+        assert_eq!(out["anthropic-version"], "2023-06-01");
+
+        let mut own = headers(&[("anthropic-version", "2024-01-01")]);
+        ensure_anthropic_version(&mut own);
+        assert_eq!(own.get_all("anthropic-version").iter().count(), 1);
+        assert_eq!(own["anthropic-version"], "2024-01-01");
+    }
+
+    #[test]
+    fn a_beta_is_added_once_beside_the_clients_own() {
+        let mut out = headers(&[("anthropic-beta", "interleaved-thinking-2025-05-14")]);
+        ensure_beta(&mut out, "thinking-binding-controls-2026-08-01");
+        ensure_beta(&mut out, "thinking-binding-controls-2026-08-01");
+        assert_eq!(
+            betas(&out),
+            [
+                "interleaved-thinking-2025-05-14",
+                "thinking-binding-controls-2026-08-01"
+            ]
+        );
+        let mut empty = headers(&[]);
+        ensure_beta(&mut empty, "thinking-binding-controls-2026-08-01");
+        assert_eq!(betas(&empty), ["thinking-binding-controls-2026-08-01"]);
     }
 
     #[test]

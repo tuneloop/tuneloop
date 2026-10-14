@@ -76,15 +76,15 @@ pub struct InFlight {
     pub path: String,
     pub unmatched_route: bool,
     pub provider_id: String,
-    /// Tools the client declared freeform, carried from the request conversion
-    /// to the response one. An Anthropic `tool_use` does not say which kind it
-    /// answers and the two are different item types going back.
-    pub custom_tools: Vec<String>,
+    /// How the client declared its tools (freeform, namespaced, a search),
+    /// carried from the request conversion to the response one. An upstream's
+    /// tool call says none of it, and each is a different item going back.
+    pub client_tools: tuneloop_core::translate::ClientTools,
     pub upstream_wire: String,
     /// The price list and key this turn is priced at, from
     /// `Resolved::price_key` at dispatch -- the same lookup publish checked
-    /// every model against. `None` only on rows built before a resolution
-    /// existed, which fall back to [`InFlight::price_key`]'s older rule.
+    /// every model against. `None` only on a request refused before dispatch,
+    /// which reached no upstream and is not priced.
     pub price: Option<(String, String)>,
     /// The provider charges a flat subscription, so a priced turn is plan
     /// consumption rather than money owed. See `config::Billing`.
@@ -287,24 +287,6 @@ impl InFlight {
         }
     }
 
-    /// The price list and the key in it this turn bills against.
-    ///
-    /// What the resolution carried, when there was one. The fallback is the
-    /// rule `Resolved::price_key` applies to a model with no explicit
-    /// reference: `bedrock` is its own list because the price table unwraps an
-    /// inference profile id back to the vendor model before looking it up.
-    pub fn price_key(&self) -> (String, String) {
-        if let Some(price) = &self.price {
-            return price.clone();
-        }
-        let list = if self.transport == "bedrock" {
-            "bedrock".to_string()
-        } else {
-            self.upstream_wire.clone()
-        };
-        (list, self.model_upstream.clone())
-    }
-
     /// The shape to read the response back in.
     pub fn response_shape(&self) -> Wire {
         self.response_wire.unwrap_or(self.wire)
@@ -338,7 +320,7 @@ impl InFlight {
             path: path.to_string(),
             unmatched_route: false,
             provider_id: String::new(),
-            custom_tools: Vec::new(),
+            client_tools: Default::default(),
             upstream_wire: String::new(),
             price: None,
             subscription: false,
@@ -777,7 +759,14 @@ fn cost_and_limits(
     tuneloop_core::pricing::Cost,
     Option<tuneloop_core::record::AnthropicLimits>,
 ) {
-    let (price_list, price_model) = in_flight.price_key();
+    // The reference the resolution carried, set at dispatch. Absent only on a
+    // request that never reached an upstream, which has no usage to price.
+    let Some((price_list, price_model)) = in_flight.price.clone() else {
+        return (
+            tuneloop_core::pricing::Cost::default(),
+            anthropic_limits_from(response_headers),
+        );
+    };
     let cost = cost_of(
         &price_list,
         &price_model,

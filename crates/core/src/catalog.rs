@@ -400,6 +400,55 @@ mod tests {
     /// Meta's Muse models take every rung but `none`, and `max` above `xhigh`
     /// -- a vocabulary neither OpenAI's nor Anthropic's, so it is written down
     /// rather than left to either default.
+    /// A Claude model gets the client's thinking as the client wrote it, on
+    /// every host: nothing is restated, and the body is not even parsed for
+    /// it. A legacy budget the Claude 5 models refuse is the client's 400 to
+    /// see, since restating it as an effort is the budget-as-ask
+    /// normalization R12 rejected. A `block_binding` is the client's to send:
+    /// one that rewrites its system prompt asks for it (opencode does, by
+    /// model id), and one that does not, such as Claude Code, pays nothing for
+    /// a field it does not need. The one restatement left is Haiku 4.5's,
+    /// which refuses adaptive thinking outright.
+    #[test]
+    fn a_claude_model_gets_the_clients_thinking_as_sent() {
+        let budget = serde_json::json!({
+            "thinking": {"type": "enabled", "budget_tokens": 8192},
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let adaptive = serde_json::json!({
+            "thinking": {"type": "adaptive"},
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        for ty in ProviderType::ALL {
+            let spec = ty.spec();
+            for own in &spec.models {
+                if !own.id.starts_with("claude-") {
+                    continue;
+                }
+                let model = spec.model(&own.id).unwrap();
+                let caps = &model.capabilities;
+                let mut bodies = vec![&budget];
+                if caps.supports_adaptive_thinking != Some(false) {
+                    bodies.push(&adaptive);
+                }
+                for body in bodies {
+                    let bytes = serde_json::to_vec(body).unwrap();
+                    assert!(
+                        !caps.may_need_remedy(&bytes),
+                        "{ty}/{} would parse {body}",
+                        model.id
+                    );
+                    let plan = caps.plan(&crate::capability::Demands::of(body));
+                    assert!(
+                        plan.is_some_and(|plan| plan.is_empty()),
+                        "{ty}/{} would rewrite {body}",
+                        model.id
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn meta_serves_muse_over_responses_on_six_rungs() {
         let meta = ProviderType::parse("meta").expect("a type");
@@ -434,8 +483,9 @@ mod tests {
     /// deserializes, so the list cannot go stale in the permissive direction.
     #[test]
     fn every_key_in_the_catalog_is_one_something_reads() {
-        const CAPABILITY_KEYS: [(&str, &str); 9] = [
+        const CAPABILITY_KEYS: [(&str, &str); 10] = [
             ("supports_adaptive_thinking", "false"),
+            ("supports_hosted_search", "false"),
             ("supports_effort", "false"),
             ("supports_native_structured_output", "false"),
             ("supports_mid_conversation_system", "false"),
