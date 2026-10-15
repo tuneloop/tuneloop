@@ -476,6 +476,50 @@ mod tests {
         }
     }
 
+    /// Muse Spark Open is Meta's open-weights release (816B-A42B). It keeps
+    /// its own id rather than serving as `muse-spark-1.3` on a second host:
+    /// nothing published says they are the same weights, and a shared id
+    /// would let a fallback swap one for the other unannounced.
+    ///
+    /// Its card lists `low` to `xhigh` and says any other rung errors, but
+    /// Fireworks measured otherwise (2026-10-15, one `pong` per rung on
+    /// Responses): `minimal` and `max` answer 200, and only `none` is refused
+    /// -- "Muse Spark is a reasoning model; disabling thinking
+    /// (reasoning_effort='none') is not supported." That is the host's
+    /// answer, not the card's, so it is declared on Fireworks' entry.
+    #[test]
+    fn fireworks_serves_muse_spark_open_on_every_rung_but_none() {
+        let fireworks = ProviderType::Fireworks.spec();
+        let muse = fireworks.model("muse-spark-open").unwrap();
+        assert_eq!(
+            muse.upstream_id,
+            "accounts/fireworks/models/muse-spark-open"
+        );
+        assert_eq!(muse.wire, None);
+        assert!(muse.context_1m);
+        assert_eq!(
+            muse.capabilities.reasoning_effort_levels.as_deref(),
+            Some(
+                &[
+                    Effort::Minimal,
+                    Effort::Low,
+                    Effort::Medium,
+                    Effort::High,
+                    Effort::XHigh,
+                    Effort::Max
+                ][..]
+            )
+        );
+        assert!(!crate::catalog::catalog()
+            .models
+            .contains_key("muse-spark-open"));
+        let price = crate::pricing::price_for("fireworks", "muse-spark-open").unwrap();
+        assert_eq!(
+            (price.input, price.cache_read, price.output),
+            (1.25, 0.15, 4.25)
+        );
+    }
+
     /// `Capabilities` is flattened into each entry, and a flatten cannot deny
     /// unknown fields -- so a misspelled capability here would parse, declare
     /// nothing, and fail open. This walks the raw file instead. The known keys

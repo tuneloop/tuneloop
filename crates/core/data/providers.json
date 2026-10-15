@@ -581,6 +581,22 @@
           "price": {
             "key": "kimi-k3"
           }
+        },
+        {
+          "id": "muse-spark-open",
+          "upstream_id": "accounts/fireworks/models/muse-spark-open",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "price": {
+            "key": "muse-spark-open"
+          }
         }
       ]
     },
