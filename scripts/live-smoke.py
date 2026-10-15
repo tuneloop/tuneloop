@@ -66,6 +66,11 @@ PROVIDERS = {
         "yaml": lambda: "  - id: together\n    type: together\n    api_key_env: TOGETHER_AI_KEY\n",
         "models": ["glm-5.3-flash", "kimi-k3", "deepseek-v4-flash", "qwen3.8-flash", "minimax-m3", "gpt-oss-120b"],
     },
+    "fireworks": {
+        "env": ["FIREWORKS_API_KEY"],
+        "yaml": lambda: "  - id: fireworks\n    type: fireworks\n    api_key_env: FIREWORKS_API_KEY\n",
+        "models": ["glm-5.3-flash", "deepseek-v4.1-flash", "qwen3.8-max", "kimi-k3", "muse-spark-open"],
+    },
     "gemini": {
         "env": ["GEMINI_API_KEY"],
         "yaml": lambda: "  - id: gemini\n    type: gemini\n    api_key_env: GEMINI_API_KEY\n",
