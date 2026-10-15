@@ -3,9 +3,10 @@
 //! `router show <id> --request | cargo run -p tuneloop-core --example translate`
 //!
 //! `--to chat` runs the Anthropic -> chat-completions conversion instead of the
-//! default Responses -> Anthropic one, and `--emit` prints the converted body
-//! on stdout rather than the summary, so a real captured request can be piped
-//! straight at a provider to see whether it is accepted.
+//! default Responses -> Anthropic one, and `--to-responses` the Anthropic ->
+//! Responses one. `--emit` prints the converted body on stdout rather than the
+//! summary, so a real captured request can be piped straight at a provider to
+//! see whether it is accepted.
 //!
 //! Exists because the interesting failures in a conversion only appear against
 //! real client bodies — a hand-written fixture has whatever shape the author
@@ -14,11 +15,14 @@
 
 use std::io::Read;
 
-use tuneloop_core::translate::{anthropic_to_chat_completions, responses_to_anthropic};
+use tuneloop_core::translate::{
+    anthropic_to_chat_completions, anthropic_to_responses, responses_to_anthropic, Upstream,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let to_chat = args.iter().any(|a| a == "--to-chat" || a == "chat");
+    let to_responses = args.iter().any(|a| a == "--to-responses");
     let emit = args.iter().any(|a| a == "--emit");
     let model = args
         .iter()
@@ -34,6 +38,15 @@ fn main() {
 
     let result = if to_chat {
         anthropic_to_chat_completions(&body, model.as_deref().unwrap_or("glm-5.3"))
+    } else if to_responses {
+        // Reasoning is carried back only to the provider that issued it.
+        let provider = args
+            .iter()
+            .position(|a| a == "--provider")
+            .and_then(|i| args.get(i + 1))
+            .map_or("example", String::as_str);
+        let model = model.as_deref().unwrap_or("gpt-6-astra");
+        anthropic_to_responses(&body, &Upstream::new(provider, model))
     } else {
         responses_to_anthropic(&body, model.as_deref().unwrap_or("claude-haiku-4-5"))
     };
@@ -72,6 +85,29 @@ fn main() {
         body.len(),
         translated.body.len()
     );
+    if to_responses {
+        let empty = Vec::new();
+        let kinds = |key: &str| -> Vec<String> {
+            value
+                .get(key)
+                .and_then(|v| v.as_array())
+                .unwrap_or(&empty)
+                .iter()
+                .map(|item| {
+                    item["type"]
+                        .as_str()
+                        .or(item["role"].as_str())
+                        .unwrap_or("?")
+                        .to_string()
+                })
+                .collect()
+        };
+        println!("  model       {}", value["model"]);
+        println!("  input       {:?}", kinds("input"));
+        println!("  tools       {:?}", kinds("tools"));
+        println!("  dropped     {:?}", translated.dropped);
+        return;
+    }
     println!("  model       {}", value["model"]);
     println!("  max_tokens  {}", value["max_tokens"]);
     println!("  stream      {}", translated.stream);
