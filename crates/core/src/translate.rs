@@ -162,6 +162,10 @@ pub struct ClientTools {
     /// `tool_search` was declared. A call to it is returned as a
     /// `tool_search_call`, which Codex answers with the tools it found.
     pub tool_search: bool,
+    /// An Anthropic client's own search tool, declared upstream as a
+    /// client-executed `tool_search`: the name its `tool_search_call` is
+    /// returned under.
+    pub search_tool: Option<String>,
 }
 
 impl ClientTools {
@@ -181,6 +185,11 @@ impl ClientTools {
 /// The name a client-executed `tool_search` is declared under once flattened.
 /// Codex declares it with `type: tool_search` and no name at all.
 const TOOL_SEARCH: &str = "tool_search";
+
+/// The tool Claude Code loads its deferred tools with. Anthropic marks no tool
+/// as a client's search: it is whichever tool answers with `tool_reference`
+/// blocks, and a first turn has no answers yet. So it is known by name.
+const CLAUDE_CODE_TOOL_SEARCH: &str = "ToolSearch";
 
 /// The reasoning intent a request carries, normalised across vocabularies.
 ///
@@ -586,6 +595,16 @@ pub fn responses_to_chat_completions(
 /// place a model reads a callable tool from; the result tells the model which
 /// of them its search just made available.
 fn found_tools_summary(tools: Option<&Value>) -> String {
+    let names = found_tool_names(tools);
+    if names.is_empty() {
+        "No tools matched.".to_string()
+    } else {
+        format!("Tools now available: {}", names.join(", "))
+    }
+}
+
+/// The tools a `tool_search_output` loaded, by their flat names.
+fn found_tool_names(tools: Option<&Value>) -> Vec<&str> {
     let mut names = Vec::new();
     for group in tools.and_then(Value::as_array).into_iter().flatten() {
         match group.get("tools").and_then(Value::as_array) {
@@ -597,11 +616,7 @@ fn found_tools_summary(tools: Option<&Value>) -> String {
             None => names.extend(group.get("name").and_then(Value::as_str)),
         }
     }
-    if names.is_empty() {
-        "No tools matched.".to_string()
-    } else {
-        format!("Tools now available: {}", names.join(", "))
-    }
+    names
 }
 
 /// The single field a freeform tool's text is carried in once it has been
@@ -928,9 +943,10 @@ pub fn responses_to_anthropic(
                 );
             }
             // Codex's deferred tools: the model searches, Codex answers with
-            // the definitions it found. The call and its result go across as
-            // an ordinary tool round trip, and the definitions join the tool
-            // list, since that is the only place a model reads one from.
+            // the definitions it found. Anthropic has the same search for a
+            // client to run: the call is an ordinary tool call, the answer a
+            // result of `tool_reference` blocks, and each tool it names is
+            // declared deferred, which Anthropic expands where it is named.
             "tool_search_call" => {
                 flush(&mut messages, &mut pending, &mut pending_role, "assistant");
                 let input = match item.get("arguments") {
@@ -956,14 +972,24 @@ pub fn responses_to_anthropic(
                     .or_else(|| item.get("id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                pending.push(json!({"type": "tool_result", "tool_use_id": id,
-                    "content": found_tools_summary(item.get("tools"))}));
                 collect_tools(
                     item.get("tools"),
                     &mut tools,
                     &mut dropped,
                     &mut client_tools,
                 );
+                // Only what was declared: a reference to anything else is a 400.
+                let references: Vec<Value> = found_tool_names(item.get("tools"))
+                    .into_iter()
+                    .filter(|name| tools.iter().any(|tool| tool["name"] == *name))
+                    .map(|name| json!({"type": "tool_reference", "tool_name": name}))
+                    .collect();
+                let content = if references.is_empty() {
+                    json!(found_tools_summary(item.get("tools")))
+                } else {
+                    Value::Array(references)
+                };
+                pending.push(json!({"type": "tool_result", "tool_use_id": id, "content": content}));
             }
             // Reasoning we did not write. See the module docs.
             "reasoning" => {
@@ -1249,11 +1275,17 @@ fn convert_tool(
             .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
     };
 
-    Some(json!({
+    let mut converted = json!({
         "name": name,
         "description": description,
         "input_schema": schema,
-    }))
+    });
+    // Anthropic defers a tool the same way, and keeps it out of the prompt's
+    // prefix until a `tool_reference` names it.
+    if tool.get("defer_loading").and_then(Value::as_bool) == Some(true) {
+        converted["defer_loading"] = json!(true);
+    }
+    Some(converted)
 }
 
 /// Whichever response encoder a conversion needs.
@@ -1297,11 +1329,10 @@ impl Encoder {
             }
             // An Anthropic client reading a Responses upstream.
             (Wire::AnthropicMessages, Wire::OpenaiResponses) => {
-                Some(Encoder::ToAnthropic(Box::new(AnthropicEncoder::new(
-                    model,
-                    format!("msg_{id}"),
-                    upstream.clone(),
-                ))))
+                Some(Encoder::ToAnthropic(Box::new(
+                    AnthropicEncoder::new(model, format!("msg_{id}"), upstream.clone())
+                        .with_search_tool(client_tools.search_tool.clone()),
+                )))
             }
             // An Anthropic client reading a chat-completions upstream.
             (Wire::AnthropicMessages, Wire::OpenaiChatCompletions) => Some(
@@ -2810,7 +2841,16 @@ mod tests {
         );
         assert_eq!(t.client_tools.namespace("exec_command"), None);
 
-        // The search round trip, as an ordinary tool call and its result.
+        // What a search loads stays deferred, as Codex declared it: Anthropic
+        // keeps a deferred tool out of the prompt's prefix, so loading one
+        // mid-conversation does not rewrite the whole cache.
+        assert!(out["tools"][0].get("defer_loading").is_none());
+        assert!(out["tools"][1].get("defer_loading").is_none());
+        assert_eq!(out["tools"][2]["defer_loading"], true);
+        assert_eq!(out["tools"][3]["defer_loading"], true);
+
+        // The search round trip, as a call to the search tool and a result
+        // that references what it found, which Anthropic expands in place.
         let messages = out["messages"].as_array().unwrap();
         let search = &messages[1]["content"][0];
         assert_eq!(search["type"], "tool_use");
@@ -2820,7 +2860,23 @@ mod tests {
         assert_eq!(found["tool_use_id"], "call_s1");
         assert_eq!(
             found["content"],
-            "Tools now available: spawn_agent, wait_agent"
+            json!([{"type": "tool_reference", "tool_name": "spawn_agent"},
+                   {"type": "tool_reference", "tool_name": "wait_agent"}])
+        );
+    }
+
+    /// A search that found nothing has nothing to reference, and says so.
+    #[test]
+    fn a_codex_search_that_found_nothing_says_so() {
+        let out = parse(&translate(
+            r#"{"tools":[{"type":"tool_search","execution":"client"}],
+                "input":[
+                  {"type":"tool_search_call","call_id":"s","execution":"client","arguments":{"query":"x"}},
+                  {"type":"tool_search_output","call_id":"s","execution":"client","tools":[]}]}"#,
+        ));
+        assert_eq!(
+            out["messages"][1]["content"][0]["content"],
+            "No tools matched."
         );
     }
 
@@ -3073,6 +3129,184 @@ mod tests {
         let items = out["input"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["type"], "function_call");
+    }
+
+    /// Claude Code with tool search on, trimmed from a capture of 2026-10-15:
+    /// Bash declared outright; NotebookEdit loaded by an earlier search, so
+    /// declared deferred; the placeholder Claude Code keeps deferred loading
+    /// on with; and the search tool itself. The search answered with a
+    /// reference to each tool it matched, and nothing else.
+    const CC_TOOL_SEARCH: &str = r#"{
+        "tools":[
+          {"name":"Bash","description":"Run a command",
+           "input_schema":{"type":"object","properties":{"command":{"type":"string"}}}},
+          {"name":"NotebookEdit","description":"Edit a notebook cell","defer_loading":true,
+           "input_schema":{"type":"object","properties":{"cell":{"type":"number"}}}},
+          {"name":"ToolSearch","description":"Fetches full schema definitions for deferred tools.",
+           "input_schema":{"type":"object","properties":{"query":{"type":"string"},
+             "max_results":{"type":"number"}},"required":["query","max_results"]}},
+          {"name":"DeferredToolPlaceholder","description":"Never call this tool.","defer_loading":true,
+           "input_schema":{"type":"object","properties":{}}}],
+        "messages":[
+          {"role":"user","content":"Set cell 0 to print(1)."},
+          {"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_s1","name":"ToolSearch",
+             "input":{"query":"select:NotebookEdit,Bash","max_results":5}}]},
+          {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_s1","content":[
+              {"type":"tool_reference","tool_name":"NotebookEdit"},
+              {"type":"tool_reference","tool_name":"Bash"}]},
+            {"type":"text","text":"Tool loaded."}]}]}"#;
+
+    fn fireworks_muse() -> Upstream {
+        Upstream::new("fireworks", "accounts/fireworks/models/muse-spark-open")
+    }
+
+    /// Claude Code's search tool is the client-executed `tool_search` the
+    /// Responses API defines, and a deferred tool stays deferred: the upstream
+    /// is told what to load and how, rather than handed everything up front
+    /// with a prompt insisting some of it is not there.
+    #[test]
+    fn claude_codes_tool_search_is_declared_as_a_client_tool_search() {
+        let t = anthropic_to_responses(CC_TOOL_SEARCH.as_bytes(), &fireworks_muse()).unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        let tools = out["tools"].as_array().unwrap();
+
+        let search = tools
+            .iter()
+            .find(|tool| tool["type"] == "tool_search")
+            .expect("a tool_search");
+        assert_eq!(search["execution"], "client");
+        assert_eq!(
+            search["description"],
+            "Fetches full schema definitions for deferred tools."
+        );
+        assert_eq!(
+            search["parameters"]["required"],
+            json!(["query", "max_results"])
+        );
+        assert!(!tools.iter().any(|tool| tool["name"] == "ToolSearch"));
+
+        let named = |name: &str| tools.iter().find(|tool| tool["name"] == name).unwrap();
+        assert!(named("Bash").get("defer_loading").is_none());
+        assert_eq!(named("NotebookEdit")["defer_loading"], true);
+        assert_eq!(named("DeferredToolPlaceholder")["defer_loading"], true);
+        assert_eq!(t.client_tools.search_tool.as_deref(), Some("ToolSearch"));
+    }
+
+    /// A search Claude Code ran goes back as the call and output the Responses
+    /// API defines, the output carrying the definitions its references name.
+    /// Read as text, the references were nothing: Muse Spark Open got an empty
+    /// result each time, and searched 146 times in a row for tools it had.
+    #[test]
+    fn a_tool_search_goes_back_as_a_search_call_and_the_tools_it_loaded() {
+        let t = anthropic_to_responses(CC_TOOL_SEARCH.as_bytes(), &fireworks_muse()).unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        let items = out["input"].as_array().unwrap();
+        let shape: Vec<&str> = items
+            .iter()
+            .map(|item| item["type"].as_str().or(item["role"].as_str()).unwrap())
+            .collect();
+        assert_eq!(
+            shape,
+            ["user", "tool_search_call", "tool_search_output", "user"]
+        );
+
+        assert_eq!(
+            items[1],
+            json!({"type": "tool_search_call", "call_id": "toolu_s1", "execution": "client",
+                   "status": "completed",
+                   "arguments": {"query": "select:NotebookEdit,Bash", "max_results": 5}})
+        );
+        let output = &items[2];
+        assert_eq!(output["call_id"], "toolu_s1");
+        assert_eq!(output["execution"], "client");
+        assert_eq!(output["status"], "completed");
+        // Each loaded tool exactly as the request declares it.
+        let declared = |name: &str| {
+            out["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            output["tools"],
+            json!([declared("NotebookEdit"), declared("Bash")])
+        );
+        assert_eq!(items[3]["content"][0]["text"], "Tool loaded.");
+    }
+
+    /// Claude Code answers a search that matched nothing in text, which a
+    /// `tool_search_output` has no field for. Loading nothing is that answer.
+    #[test]
+    fn a_tool_search_that_found_nothing_loads_nothing() {
+        let body = CC_TOOL_SEARCH.replace(
+            r#"[
+              {"type":"tool_reference","tool_name":"NotebookEdit"},
+              {"type":"tool_reference","tool_name":"Bash"}]"#,
+            r#""No matching deferred tools found""#,
+        );
+        assert_ne!(body, CC_TOOL_SEARCH);
+        let t = anthropic_to_responses(body.as_bytes(), &fireworks_muse()).unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        let output = out["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "tool_search_output")
+            .expect("the search is still answered");
+        assert_eq!(output["tools"], json!([]));
+    }
+
+    /// A model's search comes back as a call to Claude Code's search tool.
+    /// Fireworks adds the call with empty arguments and fills them in at
+    /// `done`; Meta has them whole at both. Neither streams a delta. Both
+    /// streams are as the hosts sent them on 2026-10-15, less the reasoning.
+    #[test]
+    fn a_client_tool_search_call_comes_back_as_a_call_to_the_search_tool() {
+        let fireworks = [
+            r#"{"type":"response.created","response":{"id":"r","model":"m"}}"#,
+            r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"tool_search_call",
+                "id":"tsc_80eb","status":"in_progress","call_id":"chatcmpl-tool-903a",
+                "arguments":{},"execution":"client"}}"#,
+            r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"tool_search_call",
+                "id":"tsc_80eb","status":"completed","call_id":"chatcmpl-tool-903a",
+                "arguments":{"query":"select:Read","max_results":5},"execution":"client"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed",
+                "usage":{"input_tokens":2176,"output_tokens":203}}}"#,
+        ];
+        let meta = [
+            r#"{"type":"response.created","response":{"id":"r","model":"m"}}"#,
+            r#"{"type":"response.output_item.added","output_index":2,"item":{
+                "arguments":{"max_results":5.0,"query":"select:Read"},"call_id":"chatcmpl-tool-903a",
+                "execution":"client","id":"tsc_call_01a1","status":"completed","type":"tool_search_call"}}"#,
+            r#"{"type":"response.output_item.done","output_index":2,"item":{
+                "arguments":{"max_results":5.0,"query":"select:Read"},"call_id":"chatcmpl-tool-903a",
+                "execution":"client","id":"tsc_call_01a1","status":"completed","type":"tool_search_call"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed",
+                "usage":{"input_tokens":3071,"output_tokens":138}}}"#,
+        ];
+        for events in [&fireworks, &meta] {
+            let mut enc = AnthropicEncoder::new("m", "msg_test".into(), fireworks_muse())
+                .with_search_tool(Some("ToolSearch".into()));
+            let mut sse = Vec::new();
+            for raw in events {
+                sse.extend(enc.push(&serde_json::from_str::<Value>(raw).unwrap()));
+            }
+            sse.extend(enc.finish());
+            let message = crate::fold::anthropic_message(&sse).expect("an answered stream");
+            assert_eq!(message["stop_reason"], "tool_use");
+            assert_eq!(message["content"].as_array().unwrap().len(), 1, "{message}");
+            let call = &message["content"][0];
+            assert_eq!(call["type"], "tool_use");
+            assert_eq!(call["id"], "chatcmpl-tool-903a");
+            assert_eq!(call["name"], "ToolSearch");
+            assert_eq!(call["input"]["query"], "select:Read");
+            assert_eq!(call["input"]["max_results"].as_f64(), Some(5.0));
+        }
     }
 
     #[test]
@@ -4198,6 +4432,40 @@ mod tests {
             out["tools"][0]["function"]["parameters"]["properties"]["file_paths"]["items"]
                 ["pattern"],
             r"^[^\x00]*$"
+        );
+    }
+
+    /// Chat completions has no tool search, so a search's references reach the
+    /// model as the text Claude Code's search tool promises it: each named
+    /// tool's definition, in a `<functions>` block. Read as text, a reference
+    /// was nothing at all, and the result arrived empty.
+    #[test]
+    fn a_tool_search_reaches_a_chat_upstream_as_the_definitions_it_loaded() {
+        let (out, _) = to_chat(CC_TOOL_SEARCH);
+        let result = out["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("the search's result");
+        let declared = |name: &str| {
+            let tool = &out["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["function"]["name"] == name)
+                .unwrap()["function"];
+            serde_json::to_string(&json!({"description": tool["description"],
+                "name": name, "parameters": tool["parameters"]}))
+            .unwrap()
+        };
+        assert_eq!(
+            result["content"],
+            format!(
+                "<functions>\n<function>{}</function>\n<function>{}</function>\n</functions>",
+                declared("NotebookEdit"),
+                declared("Bash")
+            )
         );
     }
 
@@ -5464,6 +5732,14 @@ pub fn anthropic_to_responses(
         _ => String::new(),
     };
 
+    // Claude Code's search is the Responses API's own client-executed
+    // `tool_search`: declared as one, each call to it a `tool_search_call`,
+    // and each answer a `tool_search_output` carrying the tools it loaded.
+    let tools = request.get("tools");
+    let search_tool =
+        declared_tool(tools, CLAUDE_CODE_TOOL_SEARCH).map(|_| CLAUDE_CODE_TOOL_SEARCH);
+    let mut searches: Vec<&str> = Vec::new();
+
     for message in request
         .get("messages")
         .and_then(Value::as_array)
@@ -5500,6 +5776,21 @@ pub fn anthropic_to_responses(
                                 content.push(image);
                             }
                         }
+                        Some("tool_use")
+                            if search_tool.is_some()
+                                && block.get("name").and_then(Value::as_str) == search_tool =>
+                        {
+                            let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                            searches.push(id);
+                            lifted.push(json!({
+                                "type": "tool_search_call",
+                                "call_id": id,
+                                "execution": "client",
+                                "status": "completed",
+                                // An object here, unlike a function call's.
+                                "arguments": block.get("input").cloned().unwrap_or_else(|| json!({})),
+                            }));
+                        }
                         Some("tool_use") => lifted.push(json!({
                             "type": "function_call",
                             "call_id": block.get("id").and_then(Value::as_str).unwrap_or(""),
@@ -5510,13 +5801,27 @@ pub fn anthropic_to_responses(
                                 .map(|v| v.to_string())
                                 .unwrap_or_else(|| "{}".into()),
                         })),
+                        Some("tool_result")
+                            if block
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| searches.contains(&id)) =>
+                        {
+                            lifted.push(json!({
+                                "type": "tool_search_output",
+                                "call_id": block.get("tool_use_id"),
+                                "execution": "client",
+                                "status": "completed",
+                                "tools": loaded_tools(block.get("content"), tools, &mut dropped),
+                            }))
+                        }
                         Some("tool_result") => lifted.push(json!({
                             "type": "function_call_output",
                             "call_id": block
                                 .get("tool_use_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or(""),
-                            "output": tool_result_text(block.get("content")),
+                            "output": tool_result_text(block.get("content"), tools),
                         })),
                         Some("thinking") if assistant => match carried_reasoning(block, upstream) {
                             Some(item) if content.is_empty() && lifted.is_empty() => {
@@ -5565,21 +5870,20 @@ pub fn anthropic_to_responses(
     }
     out.insert("input".into(), Value::Array(input));
 
-    if let Some(tools) = request.get("tools").and_then(Value::as_array) {
+    if let Some(tools) = tools.and_then(Value::as_array) {
         let converted: Vec<Value> = tools
             .iter()
             .filter_map(|tool| {
-                let name = tool.get("name").and_then(Value::as_str)?;
-                Some(json!({
-                    "type": "function",
-                    "name": name,
-                    "description": tool.get("description").and_then(Value::as_str).unwrap_or(""),
-                    "parameters": tool
-                        .get("input_schema")
-                        .cloned()
-                        .map(portable_patterns)
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
-                }))
+                let (name, description, parameters) = function_parts(tool)?;
+                if Some(name) == search_tool {
+                    return Some(json!({
+                        "type": "tool_search",
+                        "execution": "client",
+                        "description": description,
+                        "parameters": parameters,
+                    }));
+                }
+                Some(responses_function(tool, name, description, parameters))
             })
             .collect();
         if !converted.is_empty() {
@@ -5633,9 +5937,82 @@ pub fn anthropic_to_responses(
         body: serde_json::to_vec(&Value::Object(out)).unwrap_or_default(),
         stream,
         dropped,
-        // Neither of these shapes has a freeform-tool concept.
-        client_tools: ClientTools::default(),
+        // Neither of these shapes has a freeform-tool concept, but a search
+        // comes back as a call to the tool the client searches with.
+        client_tools: ClientTools {
+            search_tool: search_tool.map(str::to_string),
+            ..ClientTools::default()
+        },
     })
+}
+
+/// An Anthropic tool's name, description and parameter schema: what both
+/// OpenAI shapes declare a function with.
+fn function_parts(tool: &Value) -> Option<(&str, &str, Value)> {
+    let name = tool.get("name").and_then(Value::as_str)?;
+    let description = tool
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let parameters = tool
+        .get("input_schema")
+        .cloned()
+        .map(portable_patterns)
+        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+    Some((name, description, parameters))
+}
+
+/// An Anthropic tool as a Responses function. A deferred tool stays deferred:
+/// the Responses API has the same `defer_loading`, and loads the tool when a
+/// `tool_search_output` names it.
+fn responses_function(tool: &Value, name: &str, description: &str, parameters: Value) -> Value {
+    let mut function = json!({
+        "type": "function",
+        "name": name,
+        "description": description,
+        "parameters": parameters,
+    });
+    if tool.get("defer_loading").and_then(Value::as_bool) == Some(true) {
+        function["defer_loading"] = json!(true);
+    }
+    function
+}
+
+/// The tool a request declares under `name`.
+fn declared_tool<'a>(tools: Option<&'a Value>, name: &str) -> Option<&'a Value> {
+    tools
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+}
+
+/// The tools a search's `tool_reference` blocks name, as the request declares
+/// them. A search that matched nothing says so in text, and loads nothing.
+fn loaded_tools(
+    content: Option<&Value>,
+    tools: Option<&Value>,
+    dropped: &mut Vec<String>,
+) -> Value {
+    let mut loaded = Vec::new();
+    for reference in content
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_reference"))
+    {
+        let name = reference
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        // A tool the request does not declare has no definition to load.
+        match declared_tool(tools, name).and_then(|tool| Some((tool, function_parts(tool)?))) {
+            Some((tool, (name, description, parameters))) => {
+                loaded.push(responses_function(tool, name, description, parameters))
+            }
+            None => note_once("tool_reference", dropped),
+        }
+    }
+    Value::Array(loaded)
 }
 
 /// The reasoning item a thinking block carries, when `upstream` issued it.
@@ -5791,7 +6168,7 @@ pub fn anthropic_to_chat_completions(
                                     .get("tool_use_id")
                                     .and_then(Value::as_str)
                                     .unwrap_or(""),
-                                "content": tool_result_text(block.get("content")),
+                                "content": tool_result_text(block.get("content"), request.get("tools")),
                             }));
                             // `role: "tool"` content is text only, so an image
                             // inside a result would vanish. It rides along in
@@ -5866,17 +6243,13 @@ pub fn anthropic_to_chat_completions(
         let converted: Vec<Value> = tools
             .iter()
             .filter_map(|tool| {
-                let name = tool.get("name").and_then(Value::as_str)?;
+                let (name, description, parameters) = function_parts(tool)?;
                 Some(json!({
                     "type": "function",
                     "function": {
                         "name": name,
-                        "description": tool.get("description").and_then(Value::as_str).unwrap_or(""),
-                        "parameters": tool
-                            .get("input_schema")
-                            .cloned()
-                            .map(portable_patterns)
-                            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                        "description": description,
+                        "parameters": parameters,
                     }
                 }))
             })
@@ -6024,17 +6397,63 @@ fn nul_spelled_out(regex: &str) -> String {
 }
 
 /// A tool result's content, which Anthropic allows as a string or blocks.
-fn tool_result_text(content: Option<&Value>) -> String {
+///
+/// A search's `tool_reference` blocks become the text Claude Code's search
+/// tool tells the model to expect: each named tool's definition on a
+/// `<function>` line, in a `<functions>` block. Anthropic expands a reference
+/// into the definition itself; a wire with no tool search of its own gets the
+/// text, and the tool is callable because the request declares it.
+fn tool_result_text(content: Option<&Value>, tools: Option<&Value>) -> String {
     match content {
         Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(blocks)) => blocks
-            .iter()
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Some(Value::Array(blocks)) => {
+            let mut parts: Vec<String> = Vec::new();
+            let mut references: Vec<String> = Vec::new();
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("tool_reference") {
+                    references.push(referenced_function(block, tools));
+                    continue;
+                }
+                if !references.is_empty() {
+                    parts.push(functions_block(&mut references));
+                }
+                parts.extend(
+                    block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                );
+            }
+            if !references.is_empty() {
+                parts.push(functions_block(&mut references));
+            }
+            parts.join("\n")
+        }
         Some(other) => other.to_string(),
         None => String::new(),
     }
+}
+
+/// The definition a `tool_reference` names, as one `<function>` line.
+fn referenced_function(reference: &Value, tools: Option<&Value>) -> String {
+    let name = reference
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let definition = match declared_tool(tools, name).and_then(function_parts) {
+        Some((name, description, parameters)) => {
+            json!({"description": description, "name": name, "parameters": parameters})
+        }
+        None => json!({"name": name}),
+    };
+    format!("<function>{definition}</function>")
+}
+
+fn functions_block(lines: &mut Vec<String>) -> String {
+    format!(
+        "<functions>\n{}\n</functions>",
+        std::mem::take(lines).join("\n")
+    )
 }
 
 /// The marker on a thinking block that carries a Responses upstream's
@@ -6123,11 +6542,17 @@ pub struct AnthropicEncoder {
     /// Set by `response.failed` or an `error` event, or — at `finish` — when
     /// the stream stopped before answering.
     failure: Option<StreamFailure>,
+    /// The client's search tool, which a `tool_search_call` is a call to.
+    search_tool: Option<String>,
 }
 
 enum AnthropicBlock {
     Text,
     Tool,
+    /// A client tool search, as a call to the client's search tool. Its
+    /// arguments are an object, whole at `done`: Fireworks adds the item with
+    /// them empty, and neither it nor Meta streams a delta.
+    Search,
     /// A reasoning item. Its thinking block opens with the first readable
     /// text, or at `done` when there is only ciphertext to carry; `part` is
     /// the text part last shown, so the next one starts a paragraph.
@@ -6190,7 +6615,16 @@ impl AnthropicEncoder {
             incomplete_reason: None,
             answered: false,
             failure: None,
+            search_tool: None,
         }
+    }
+
+    /// Returns a client `tool_search_call` as a call to `name`, the client's
+    /// own search tool. Without one, a search call is not something the
+    /// client asked for, and it is skipped like any other unknown item.
+    pub fn with_search_tool(mut self, name: Option<String>) -> Self {
+        self.search_tool = name;
+        self
     }
 
     fn frame(kind: &str, body: Value) -> Vec<u8> {
@@ -6378,6 +6812,19 @@ impl AnthropicEncoder {
                                "input": {}}}),
                 )
             }
+            Some("tool_search_call") if self.search_tool.is_some() => {
+                self.open = Some(AnthropicBlock::Search);
+                self.saw_tool_call = true;
+                Self::frame(
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": self.index,
+                           "content_block": {
+                               "type": "tool_use",
+                               "id": item.get("call_id").and_then(Value::as_str).unwrap_or(""),
+                               "name": self.search_tool,
+                               "input": {}}}),
+                )
+            }
             // Nothing is opened until there is something to show or carry.
             Some("reasoning") => {
                 self.open = Some(AnthropicBlock::Reasoning {
@@ -6474,6 +6921,27 @@ impl AnthropicEncoder {
             // A `done` with no `added` before it is read for what it is.
             None => self.close_reasoning(event.get("item"), false),
             Some(AnthropicBlock::Ignored) => Vec::new(),
+            Some(AnthropicBlock::Search) => {
+                let arguments = match event.pointer("/item/arguments") {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(object @ Value::Object(_)) => object.to_string(),
+                    _ => String::new(),
+                };
+                let mut out = Vec::new();
+                if !arguments.is_empty() {
+                    out.extend(Self::frame(
+                        "content_block_delta",
+                        json!({"type": "content_block_delta", "index": self.index,
+                               "delta": {"type": "input_json_delta", "partial_json": arguments}}),
+                    ));
+                }
+                out.extend(Self::frame(
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": self.index}),
+                ));
+                self.index += 1;
+                out
+            }
             Some(_) => {
                 let out = Self::frame(
                     "content_block_stop",
