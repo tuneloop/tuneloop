@@ -308,6 +308,9 @@ export interface RoutingRow {
   classifierKind: 'llm' | 'decision'
   classifierModel: string | null
   classifierTimeoutMs: number
+  /** Null is not chosen: on exactly when a provider forwards callers' own
+   * subscriptions. */
+  useSubscriptionModelsFirst: boolean | null
   /** Null is the gateway's default template. */
   classifierSystemPrompt: string | null
   classifierUserTemplate: string | null

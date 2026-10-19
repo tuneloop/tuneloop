@@ -125,6 +125,21 @@ pub struct Routing {
     /// operator can read.
     #[serde(default = "default_health_cooldown_ms")]
     pub health_cooldown_ms: u64,
+    /// Serve a caller from their own subscription before anything metered.
+    ///
+    /// Within a tier, an option on the caller's subscription comes ahead of
+    /// list order. A tier with none climbs to the nearest tier above that has
+    /// one, because going up never lowers quality and the subscription costs
+    /// the organization nothing. Once the subscription is out, the tiers are
+    /// open to their other options again. See
+    /// [`ModelFacts::callers_subscription`], which says per request whose
+    /// subscription an option is.
+    ///
+    /// **Absent is off**, so a snapshot published before this existed routes
+    /// as it did. The compiler writes it, on by default for a configuration
+    /// with a subscription provider, at the next publish.
+    #[serde(default)]
+    pub use_subscription_models_first: bool,
     /// Ordered, cheapest first. The order *is* the rank: `rules` name a tier by
     /// id, and escalation is a comparison of positions in this list.
     pub tiers: Vec<Tier>,
@@ -670,6 +685,11 @@ pub enum RouteReason {
     /// ([`RouteReason::yields_to_fallback`]), never the ones that say what went
     /// wrong with the router.
     FellBackInTier,
+    /// The tier the rules chose had no option on the caller's own
+    /// subscription, so the turn climbed to the nearest tier above that does
+    /// ([`Routing::use_subscription_models_first`]). `predicted_model` is what
+    /// the rules' tier would have served.
+    SubscriptionFirst,
 }
 
 impl RouteReason {
@@ -690,6 +710,7 @@ impl RouteReason {
                 | RouteReason::NoSession
                 | RouteReason::ClassifierSkipped
                 | RouteReason::Inherited
+                | RouteReason::SubscriptionFirst
         )
     }
 
@@ -711,12 +732,13 @@ impl RouteReason {
             RouteReason::TargetUnavailable => "target_unavailable",
             RouteReason::TierIncapable => "tier_incapable",
             RouteReason::FellBackInTier => "fell_back_in_tier",
+            RouteReason::SubscriptionFirst => "subscription_first",
         }
     }
 
     /// Every reason, so that "are they all distinct" is a test rather than a
     /// hope and a report can enumerate the column.
-    pub const ALL: [RouteReason; 16] = [
+    pub const ALL: [RouteReason; 17] = [
         RouteReason::DefaultTier,
         RouteReason::RuleMatched,
         RouteReason::NoRule,
@@ -733,6 +755,7 @@ impl RouteReason {
         RouteReason::WarmthUnavailable,
         RouteReason::TierIncapable,
         RouteReason::FellBackInTier,
+        RouteReason::SubscriptionFirst,
     ];
 }
 
@@ -1664,6 +1687,17 @@ impl Routing {
         let Incumbent::Running { model, warmth } = incumbent else {
             return self.applied(target, models, None, demands);
         };
+        // The flag parks sessions on climbed tiers. Once the caller's
+        // subscription is out, the warm cache this would hold is on a model
+        // that cannot serve, so there is nothing to hold and the target
+        // applies, as it would against a cold one. Holding would divert the
+        // session to the climbed tier's metered head: a dearer tier, in money.
+        if self.use_subscription_models_first
+            && on_subscription(models, &model)
+            && !is_servable(models, &model)
+        {
+            return self.applied(target, models, None, demands);
+        }
         // §3's orphan rule, one level up from `inherit`: a pinned model with no
         // place in the ladder has no rank, and rank is what every comparison
         // below is made of. Nothing to hold against, so the target applies.
@@ -1714,12 +1748,7 @@ impl Routing {
             // the pin followed, so without this it pays per call for the rest
             // of its life once the window resets. The rebuild lands on the
             // subscription; staying is what costs money.
-            let on_subscription = |id: &str| {
-                models
-                    .look_up(id)
-                    .is_some_and(|facts| facts.callers_subscription)
-            };
-            if on_subscription(&target.model) && !on_subscription(&model) {
+            if on_subscription(models, &target.model) && !on_subscription(models, &model) {
                 return self.applied(target, models, Some(hold), demands);
             }
             return hold;
@@ -1998,10 +2027,11 @@ impl Routing {
                     predicted: None,
                     target_prefix_tokens: None,
                 };
-                match stepped_over {
+                let route = match stepped_over {
                     Some(head) => fell_back(route, head),
                     None => route,
-                }
+                };
+                self.climbed(route, models, demands)
             }
             None => Route {
                 tier: self.default_tier.clone(),
@@ -2069,7 +2099,12 @@ impl Routing {
     /// that the tier is empty, which `check` refuses at load.
     fn pick(&self, tier: &Tier, models: &dyn Models, demands: &Demands) -> Option<Pick> {
         let options: Vec<&str> = tier.options.iter().map(|o| o.model.as_str()).collect();
-        pick_among(&options, models, demands)
+        pick_among(
+            &options,
+            models,
+            demands,
+            self.use_subscription_models_first,
+        )
     }
 
     /// Move a decided route off a model that cannot serve it, to one that can.
@@ -2117,6 +2152,15 @@ impl Routing {
         let capable = models.capabilities(&route.model).plan(demands).is_some();
         if capable && self.is_servable(models, &route.model) {
             return route;
+        }
+        // A climb was taken for the caller's subscription alone. When that is
+        // what cannot serve, the rules' own tier serves -- not the climbed
+        // tier's metered head, which would be a dearer tier paid in money.
+        if route.reason == RouteReason::SubscriptionFirst {
+            if let Some(tier) = route.predicted.as_deref().and_then(|m| self.tier_of(m)) {
+                let back = self.route_in(tier, RouteReason::RuleMatched, models, demands);
+                return fell_back(back, route.model);
+            }
         }
         let Some(tier) = self.tier(&route.tier) else {
             return route;
@@ -2167,10 +2211,58 @@ impl Routing {
         }
     }
 
+    /// The rules' tier, climbed for the caller's subscription where the flag
+    /// asks for it. See [`Routing::route_in`] for the tier alone.
+    fn route_to(
+        &self,
+        tier: &Tier,
+        reason: RouteReason,
+        models: &dyn Models,
+        demands: &Demands,
+    ) -> Route {
+        let route = self.route_in(tier, reason, models, demands);
+        // `TierIncapable` came from `default_route`, which climbs itself.
+        if route.reason == RouteReason::TierIncapable {
+            return route;
+        }
+        self.climbed(route, models, demands)
+    }
+
+    /// [`Routing::use_subscription_models_first`]'s climb: a route that is not
+    /// on the caller's own subscription moves to the nearest tier above whose
+    /// pick is. Unchanged when the flag is off, when the route is already on
+    /// the subscription, or when nothing above has a usable subscription
+    /// option -- the caller has none, or it is out.
+    fn climbed(&self, route: Route, models: &dyn Models, demands: &Demands) -> Route {
+        if !self.use_subscription_models_first || on_subscription(models, &route.model) {
+            return route;
+        }
+        let Some(rank) = self.rank(&route.tier) else {
+            return route;
+        };
+        for tier in self.tiers.iter().skip(rank + 1) {
+            let Some(pick) = self.pick(tier, models, demands) else {
+                continue;
+            };
+            if on_subscription(models, &pick.model) && is_servable(models, &pick.model) {
+                return Route {
+                    tier: tier.id.clone(),
+                    model: pick.model,
+                    reason: RouteReason::SubscriptionFirst,
+                    // What the rules' own tier would have served, which is
+                    // also where a refused climb goes back to (`divert`).
+                    predicted: Some(route.model),
+                    target_prefix_tokens: None,
+                };
+            }
+        }
+        route
+    }
+
     /// R2 takes the first option and so does R5. Choosing among several — by
     /// price, by availability, by family affinity — is still open; declining the
     /// ones that cannot serve the request is not choosing, and is done here.
-    fn route_to(
+    fn route_in(
         &self,
         tier: &Tier,
         reason: RouteReason,
@@ -2217,6 +2309,13 @@ fn is_servable(models: &dyn Models, model: &str) -> bool {
         .is_some_and(|facts| !facts.unavailable && !facts.down)
 }
 
+/// Whether this model is on the caller's own subscription, for this request.
+fn on_subscription(models: &dyn Models, model: &str) -> bool {
+    models
+        .look_up(model)
+        .is_some_and(|facts| facts.callers_subscription)
+}
+
 /// The option in an ordered list that serves this request, and what it
 /// stepped over to get there -- a tier's options, or a bare alias's
 /// (`docs/provider-types-and-catalog.md` §4, whose walk is this one).
@@ -2227,31 +2326,38 @@ fn is_servable(models: &dyn Models, model: &str) -> bool {
 /// choose. One survivor needs no choice; several keep the existing "take the
 /// first", so a list whose options all serve behaves exactly as it did.
 ///
-/// Two axes, in this order of preference: **servable** beats capable,
-/// because a model that declines part of a request still answers and one
-/// that is rate-limited answers nothing; and *serves as sent* beats *serves
-/// remedied*, because the cheapest remedy is the one not applied.
+/// **Eligible** means serves the request as sent or after the remedies we are
+/// willing to apply. The two are not ranked against each other: a remedy is
+/// by construction a difference we know how to close, and list order is the
+/// operator's preference. Otherwise a model is passed over for a difference we
+/// can reconcile -- a dearer tier for it, or a sibling the operator ranked
+/// below it.
 ///
-/// The last two passes drop the servability requirement entirely, and that
-/// is deliberate: the memo is a guess, and a guess that every option is down
+/// Among the eligible options that are up, `prefer_subscription` takes one on
+/// the caller's own subscription first
+/// ([`Routing::use_subscription_models_first`]); then list order decides.
+///
+/// The last pass drops the servability requirement entirely, and that is
+/// deliberate: the memo is a guess, and a guess that every option is down
 /// must not be able to refuse to serve. When nothing is believed up, this
 /// answers exactly what it answered before health existed, and the retry
 /// deals with what actually happens.
-pub fn pick_among(options: &[&str], models: &dyn Models, demands: &Demands) -> Option<Pick> {
-    let as_sent = |option: &&&str| models.capabilities(option).serves(demands);
-    // Eligible means *serves after the remedies we are willing to apply*,
-    // not *natively compatible* -- otherwise a model is passed over for a
-    // difference we know how to reconcile, and the request pays a tier for
-    // it.
-    let remedied = |option: &&&str| models.capabilities(option).plan(demands).is_some();
+pub fn pick_among(
+    options: &[&str],
+    models: &dyn Models,
+    demands: &Demands,
+    prefer_subscription: bool,
+) -> Option<Pick> {
+    let eligible = |option: &&&str| models.capabilities(option).plan(demands).is_some();
     let up = |option: &&&str| is_servable(models, option);
 
     let chosen = options
         .iter()
-        .find(|option| up(option) && as_sent(option))
-        .or_else(|| options.iter().find(|option| up(option) && remedied(option)))
-        .or_else(|| options.iter().find(&as_sent))
-        .or_else(|| options.iter().find(&remedied))?;
+        .find(|option| {
+            prefer_subscription && on_subscription(models, option) && up(option) && eligible(option)
+        })
+        .or_else(|| options.iter().find(|option| up(option) && eligible(option)))
+        .or_else(|| options.iter().find(&eligible))?;
 
     // What the list would have answered with had everything been up. Only a
     // step-over for *servability* is reported: one taken for capability is a
@@ -2418,10 +2524,11 @@ mod tests {
     }
 
     #[test]
-    fn a_later_option_serves_when_the_first_refuses() {
-        // Filtering removes; it does not reorder. The second option is reached
-        // only because the first is gone, so a tier whose options all serve
-        // still takes the first.
+    fn a_later_option_serves_only_when_the_first_cannot_be_remedied() {
+        // Filtering removes; it does not reorder. A remedy keeps the first
+        // option eligible, so it keeps its place even beside one that would
+        // serve the request as sent: list order is the operator's preference,
+        // and a remedy is by construction a difference we know how to close.
         const TWO: &str = r#"
 model_id: tuneloop-auto
 default_tier: t3
@@ -2434,14 +2541,27 @@ rules:
   - match: {task_type: [other]}
     tier: t1
 "#;
-        let route = routing(TWO).resolve(
+        let remediable = routing(TWO).resolve(
             asked("other", Incumbent::None),
             &refuses_system("picky"),
             &carries_system(),
         );
-        assert_eq!(route.tier, "t1");
-        assert_eq!(route.model, "obliging");
-        assert_eq!(route.reason, RouteReason::RuleMatched);
+        assert_eq!(remediable.tier, "t1");
+        assert_eq!(remediable.model, "picky");
+
+        // A system turn between a tool call and its result has no remedy, so
+        // the first option is gone and the second is reached.
+        let unremediable = routing(TWO).resolve(
+            asked("other", Incumbent::None),
+            &refuses_system("picky"),
+            &Demands {
+                system_splits_a_tool_pair: true,
+                ..carries_system()
+            },
+        );
+        assert_eq!(unremediable.tier, "t1");
+        assert_eq!(unremediable.model, "obliging");
+        assert_eq!(unremediable.reason, RouteReason::RuleMatched);
     }
 
     #[test]
@@ -2512,10 +2632,11 @@ rules:
         }
     }
 
-    /// A [`Models`] where one model is on the caller's own subscription, the
-    /// named ones are in cooldown, and every other id is metered and up.
+    /// A [`Models`] where the `subscribed` models are on the caller's own
+    /// subscription, the `down` ones are in cooldown, and every other id is
+    /// metered and up.
     struct Subscribed {
-        subscription: &'static str,
+        subscribed: &'static [&'static str],
         down: &'static [&'static str],
     }
 
@@ -2526,7 +2647,7 @@ rules:
                 unavailable: false,
                 down: self.down.contains(&gateway_model),
                 write_ttl: CacheTtl::FiveMinutes,
-                callers_subscription: gateway_model == self.subscription,
+                callers_subscription: self.subscribed.contains(&gateway_model),
             })
         }
     }
@@ -2540,7 +2661,7 @@ rules:
         let route = routing(PAIRS).resolve(
             asked("coding:explore", warm("t1-second", 50_000)),
             &Subscribed {
-                subscription: "t1-first",
+                subscribed: &["t1-first"],
                 down: &[],
             },
             &nothing(),
@@ -2554,23 +2675,210 @@ rules:
     #[test]
     fn an_equal_rank_otherwise_still_holds() {
         let table = [
-            ("none", &[][..], "metered beside metered"),
-            ("t1-first", &["t1-first"][..], "the window has not reset"),
+            (&[][..], &[][..], "metered beside metered"),
             (
-                "t1-second",
+                &["t1-first"][..],
+                &["t1-first"][..],
+                "the window has not reset",
+            ),
+            (
+                &["t1-second"][..],
                 &[][..],
                 "already on the subscription, beside a metered head",
             ),
         ];
-        for (subscription, down, why) in table {
+        for (subscribed, down, why) in table {
             let route = routing(PAIRS).resolve(
                 asked("coding:explore", warm("t1-second", 50_000)),
-                &Subscribed { subscription, down },
+                &Subscribed { subscribed, down },
                 &nothing(),
             );
             assert_eq!(route.model, "t1-second", "{why}");
             assert_eq!(route.reason, RouteReason::Inherited, "{why}");
         }
+    }
+
+    // --- use_subscription_models_first --------------------------------------
+
+    /// A subscription option in the upper two tiers and none in the cheapest,
+    /// each after a metered head.
+    const SUBSCRIBED: &str = r#"
+model_id: tuneloop-auto
+default_tier: t3
+use_subscription_models_first: true
+tiers:
+  - id: t1
+    options: [{model: cheap}]
+  - id: t2
+    options: [{model: mid}, {model: mid-sub}]
+  - id: t3
+    options: [{model: top}, {model: top-sub}]
+rules:
+  - match: {task_type: [coding:explore]}
+    tier: t1
+  - match: {task_type: [coding:implement]}
+    tier: t2
+  - match: {task_type: [coding:plan]}
+    tier: t3
+"#;
+
+    /// Both subscription options up.
+    const BOTH_UP: Subscribed = Subscribed {
+        subscribed: &["mid-sub", "top-sub"],
+        down: &[],
+    };
+
+    fn fresh(task: &str, models: &dyn Models) -> Route {
+        routing(SUBSCRIBED).resolve(asked(task, Incumbent::None), models, &nothing())
+    }
+
+    #[test]
+    fn a_tiers_subscription_option_is_taken_ahead_of_its_head() {
+        let route = fresh("coding:implement", &BOTH_UP);
+        assert_eq!(route.tier, "t2");
+        assert_eq!(route.model, "mid-sub");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+
+        // The default tier too: a turn no rule names lands there.
+        let route = fresh("coding:review", &BOTH_UP);
+        assert_eq!(route.model, "top-sub");
+    }
+
+    #[test]
+    fn without_the_flag_list_order_decides() {
+        let unflagged = SUBSCRIBED.replace("use_subscription_models_first: true\n", "");
+        let route = routing(&unflagged).resolve(
+            asked("coding:implement", Incumbent::None),
+            &BOTH_UP,
+            &nothing(),
+        );
+        assert_eq!(route.model, "mid");
+        let route = routing(&unflagged).resolve(
+            asked("coding:explore", Incumbent::None),
+            &BOTH_UP,
+            &nothing(),
+        );
+        assert_eq!(route.model, "cheap", "and nothing climbs");
+    }
+
+    /// Going up never lowers quality, and the subscription costs the
+    /// organization nothing, so a tier with no subscription option climbs to
+    /// the nearest one above that has one.
+    #[test]
+    fn a_tier_without_a_subscription_option_climbs_to_the_nearest_that_has_one() {
+        let route = fresh("coding:explore", &BOTH_UP);
+        assert_eq!(route.tier, "t2");
+        assert_eq!(route.model, "mid-sub");
+        assert_eq!(route.reason, RouteReason::SubscriptionFirst);
+        assert_eq!(
+            route.predicted.as_deref(),
+            Some("cheap"),
+            "what the rules' own tier would have served"
+        );
+    }
+
+    #[test]
+    fn a_caller_without_a_subscription_routes_as_the_rules_say() {
+        let none = Subscribed {
+            subscribed: &[],
+            down: &[],
+        };
+        assert_eq!(fresh("coding:explore", &none).model, "cheap");
+        assert_eq!(fresh("coding:implement", &none).model, "mid");
+    }
+
+    /// Once the subscription is out, the tiers are open to their other
+    /// options again.
+    #[test]
+    fn an_exhausted_subscription_opens_the_tiers_again() {
+        let out = Subscribed {
+            subscribed: &["mid-sub", "top-sub"],
+            down: &["mid-sub", "top-sub"],
+        };
+        let route = fresh("coding:explore", &out);
+        assert_eq!(route.model, "cheap");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+        assert_eq!(fresh("coding:implement", &out).model, "mid");
+    }
+
+    /// The gateway's retry after a refusal. A climb was taken for the
+    /// subscription alone, so when the subscription refuses, what serves is
+    /// the rules' own tier -- not the climbed tier's metered head, which would
+    /// be a dearer tier paid for in money.
+    #[test]
+    fn a_refused_climb_falls_back_to_the_rules_tier() {
+        let route = fresh("coding:explore", &BOTH_UP);
+        assert_eq!(route.model, "mid-sub");
+
+        let refused = Subscribed {
+            subscribed: &["mid-sub", "top-sub"],
+            down: &["mid-sub"],
+        };
+        let next = routing(SUBSCRIBED).divert(route, &refused, &nothing());
+        assert_eq!(next.tier, "t1");
+        assert_eq!(next.model, "cheap");
+        assert_eq!(next.reason, RouteReason::FellBackInTier);
+        assert_eq!(next.predicted.as_deref(), Some("mid-sub"));
+    }
+
+    /// A session parked on a climbed tier when its subscription runs out. Its
+    /// warm cache is on a model that can no longer serve, so there is nothing
+    /// to hold: the rules' target applies, rather than the hold the arithmetic
+    /// would otherwise reach and the climbed tier's metered head it would then
+    /// be diverted to.
+    #[test]
+    fn an_exhausted_subscription_incumbent_holds_nothing() {
+        let out = Subscribed {
+            subscribed: &["mid-sub", "top-sub"],
+            down: &["mid-sub", "top-sub"],
+        };
+        let route = routing(SUBSCRIBED).resolve(
+            asked("coding:explore", warm("top-sub", 80_000)),
+            &out,
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "cheap");
+    }
+
+    /// A subscription option is still subject to what the request needs: one
+    /// that cannot be remedied is passed over like any other. Its tier then
+    /// has no usable subscription option for this request, so the turn climbs
+    /// to one that can serve it, and stays metered where none can.
+    #[test]
+    fn a_subscription_option_that_cannot_serve_the_request_is_passed_over() {
+        struct Unfit(&'static [&'static str]);
+        impl Models for Unfit {
+            fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
+                BOTH_UP.look_up(gateway_model)
+            }
+            fn capabilities(&self, gateway_model: &str) -> Capabilities {
+                if self.0.contains(&gateway_model) {
+                    Capabilities {
+                        supports_native_structured_output: Some(false),
+                        ..Capabilities::default()
+                    }
+                } else {
+                    Capabilities::default()
+                }
+            }
+        }
+        let schema = Demands {
+            structured_output: true,
+            ..Demands::default()
+        };
+        let resolve = |models: &dyn Models| {
+            routing(SUBSCRIBED).resolve(asked("coding:implement", Incumbent::None), models, &schema)
+        };
+
+        let route = resolve(&Unfit(&["mid-sub"]));
+        assert_eq!(route.model, "top-sub");
+        assert_eq!(route.reason, RouteReason::SubscriptionFirst);
+        assert_eq!(route.predicted.as_deref(), Some("mid"));
+
+        let route = resolve(&Unfit(&["mid-sub", "top-sub"]));
+        assert_eq!(route.model, "mid");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
     }
 
     /// §7's table: (first healthy / first down / both down), with no incumbent.
@@ -2924,10 +3232,14 @@ rules:
     /// saying `tier_incapable`'s story and does not claim a fallback happened.
     #[test]
     fn a_capability_step_over_is_not_reported_as_a_fallback() {
+        // A gap with no remedy: a remediable one would keep `t1-first`.
         let route = routing(PAIRS).resolve(
             asked("coding:explore", Incumbent::None),
             &refuses_system("t1-first"),
-            &carries_system(),
+            &Demands {
+                system_splits_a_tool_pair: true,
+                ..carries_system()
+            },
         );
         assert_eq!(route.model, "t1-second");
         assert_eq!(route.reason, RouteReason::RuleMatched);

@@ -151,6 +151,9 @@ export interface RoutingRow {
   /** Null is the gateway's default template. See migration 008. */
   classifierSystemPrompt: string | null
   classifierUserTemplate: string | null
+  /** Null is not chosen: on exactly when a provider forwards the caller's own
+   * subscription, decided by the gateway's compiler. See migration 012. */
+  useSubscriptionModelsFirst: boolean | null
 }
 
 /** Everything one organization's snapshot is compiled from. */

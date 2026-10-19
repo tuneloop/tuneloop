@@ -237,7 +237,20 @@ describe('routing', () => {
       switchThresholdUsd: 0,
       healthCooldownMs: 60_000,
       classifierModel: null,
+      useSubscriptionModelsFirst: null,
     })
+  })
+
+  it('reads `use_subscription_models_first` where the document says it', () => {
+    const { routing } = plan({
+      routing: {
+        model_id: 'auto',
+        default_tier: 't1',
+        use_subscription_models_first: false,
+        tiers: [{ id: 't1', options: [{ model: 'm' }] }],
+      },
+    })
+    expect(routing!.useSubscriptionModelsFirst).toBe(false)
   })
 
   /**

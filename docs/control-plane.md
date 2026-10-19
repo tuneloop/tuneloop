@@ -79,7 +79,8 @@ org_provider_models(id, provider_id, model_id, upstream_id, context_1m,
                     reasoning_effort_levels, max_input_tokens, position)
 
 org_routing(org_id, model_id, default_tier, horizon_calls, output_tokens_per_call,
-            switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms)
+            switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms,
+            use_subscription_models_first)   -- null: the gateway's compiler decides
 org_tiers(id, org_id, tier_id, position)
 org_tier_options(id, tier_id, model, position)
 org_routing_rules(id, org_id, tier_id, match_task_type[], match_harness_prompt[],

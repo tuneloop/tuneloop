@@ -789,6 +789,19 @@ function ClassifierView({ routing, reach, actions }: { routing: RoutingRow; reac
   )
 }
 
+/** The three states of `useSubscriptionModelsFirst`, as the form holds them. */
+type SubscriptionChoice = 'default' | 'on' | 'off'
+
+function subscriptionChoice(value: boolean | null): SubscriptionChoice {
+  return value === null ? 'default' : value ? 'on' : 'off'
+}
+
+const SUBSCRIPTION_CHOICES: Record<SubscriptionChoice, string> = {
+  default: "Default: on when a provider uses callers' own subscriptions",
+  on: 'On',
+  off: 'Off',
+}
+
 function SettingsView({ routing, actions }: { routing: RoutingRow; actions: ReactNode }) {
   return (
     <Section title="Settings" description="What routing answers to, and when it switches." actions={actions}>
@@ -796,6 +809,10 @@ function SettingsView({ routing, actions }: { routing: RoutingRow; actions: Reac
         rows={[
           ['Routed model id', <Value>{routing.modelId}</Value>],
           ['Default tier', <TierTag tier={routing.defaultTier} />],
+          [
+            'Subscriptions first',
+            SUBSCRIPTION_CHOICES[subscriptionChoice(routing.useSubscriptionModelsFirst)],
+          ],
           ['Health cooldown', seconds(routing.healthCooldownMs)],
           [
             'Horizon · threshold',
@@ -825,6 +842,7 @@ function fullRouting(routing: RoutingRow, changes: Partial<RoutingRow>) {
     classifierKind: routing.classifierKind,
     classifierModel: routing.classifierModel,
     classifierTimeoutMs: routing.classifierTimeoutMs,
+    useSubscriptionModelsFirst: routing.useSubscriptionModelsFirst,
     ...changes,
   }
 }
@@ -838,6 +856,7 @@ function settingsValue(routing: RoutingRow): Record<string, string> {
     outputTokensPerCall: String(routing.outputTokensPerCall),
     switchThresholdUsd: String(routing.switchThresholdUsd),
     healthCooldownMs: String(routing.healthCooldownMs),
+    useSubscriptionModelsFirst: subscriptionChoice(routing.useSubscriptionModelsFirst),
   }
 }
 
@@ -891,6 +910,9 @@ function RoutingSettings({
                 outputTokensPerCall: num('outputTokensPerCall', 350),
                 switchThresholdUsd: num('switchThresholdUsd', 0),
                 healthCooldownMs: num('healthCooldownMs', 60000),
+                useSubscriptionModelsFirst: (
+                  { default: null, on: true, off: false } as const
+                )[String(f.get('useSubscriptionModelsFirst')) as SubscriptionChoice],
               }),
             )
           }}
@@ -905,6 +927,22 @@ function RoutingSettings({
             <Select name="defaultTier" defaultValue={routing.defaultTier} disabled={!canEdit}>
               {tierNames.map((t) => (
                 <option key={t}>{t}</option>
+              ))}
+            </Select>
+          </Field>
+          <Field
+            label="Subscriptions first"
+            hint="Serve a caller from their own subscription before anything metered: a tier's subscription option goes first, and a tier with none climbs to the nearest one above that has one. Once the subscription is out, the other options serve."
+          >
+            <Select
+              name="useSubscriptionModelsFirst"
+              defaultValue={subscriptionChoice(routing.useSubscriptionModelsFirst)}
+              disabled={!canEdit}
+            >
+              {(Object.keys(SUBSCRIPTION_CHOICES) as SubscriptionChoice[]).map((choice) => (
+                <option key={choice} value={choice}>
+                  {SUBSCRIPTION_CHOICES[choice]}
+                </option>
               ))}
             </Select>
           </Field>

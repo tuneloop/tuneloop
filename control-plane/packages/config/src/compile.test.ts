@@ -174,6 +174,7 @@ describe('routing', () => {
     classifierTimeoutMs: 1200,
     classifierSystemPrompt: null,
     classifierUserTemplate: null,
+    useSubscriptionModelsFirst: null,
   }
 
   it('is absent when the organization has not enabled it', () => {
@@ -299,6 +300,18 @@ describe('routing', () => {
 
     const without = compile(rows({ routing })) as any
     expect(without).not.toHaveProperty('classifier')
+  })
+
+  // Null leaves it to the gateway's compiler, which turns it on for a
+  // configuration with a subscription provider -- so a setting nobody chose
+  // follows the providers rather than whatever was true when routing was enabled.
+  it('writes `use_subscription_models_first` only where the organization chose', () => {
+    const unset = compile(rows({ routing })) as any
+    expect(unset.routing).not.toHaveProperty('use_subscription_models_first')
+    for (const chosen of [true, false]) {
+      const compiled = compile(rows({ routing: { ...routing, useSubscriptionModelsFirst: chosen } })) as any
+      expect(compiled.routing.use_subscription_models_first).toBe(chosen)
+    }
   })
 
   it('writes `kind` only for a decision classifier, its one non-default', () => {

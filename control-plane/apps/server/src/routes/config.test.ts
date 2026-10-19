@@ -416,6 +416,31 @@ describe('routing and the platform template', () => {
     state = await draft(ladderOrg)
     expect(state.rows.routing.classifierSystemPrompt).toBeNull()
   })
+
+  // Null is "not chosen", which the gateway's compiler resolves at publish.
+  it('stores subscriptions-first, and null leaves it to the compiler', async () => {
+    const saved = (await draft(ladderOrg)).rows.routing
+    expect(saved.useSubscriptionModelsFirst).toBeNull()
+    expect((await draft(ladderOrg)).compiled.routing).not.toHaveProperty('use_subscription_models_first')
+
+    const off = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/routing',
+      payload: { ...saved, useSubscriptionModelsFirst: false },
+    })
+    expect(off.statusCode).toBe(200)
+    let state = await draft(ladderOrg)
+    expect(state.rows.routing.useSubscriptionModelsFirst).toBe(false)
+    expect(state.compiled.routing.use_subscription_models_first).toBe(false)
+
+    await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/routing',
+      payload: { ...saved, useSubscriptionModelsFirst: null },
+    })
+    state = await draft(ladderOrg)
+    expect(state.rows.routing.useSubscriptionModelsFirst).toBeNull()
+  })
 })
 
 describe('publishing', () => {

@@ -301,6 +301,9 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
         }
     }
     warnings.extend(subscription_only_tiers(&root, &expanded));
+    if subscription_first(&mut root, &expanded) {
+        warnings.extend(tiers_without_a_subscription(&root, &expanded));
+    }
 
     root.insert(
         "providers".to_string(),
@@ -315,6 +318,94 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
         aliases: report,
         warnings,
     })
+}
+
+/// `routing.use_subscription_models_first`, resolved and written into the
+/// snapshot either way, so a compiled document says what it routes by: absent
+/// is only ever a snapshot from before the flag, which routes with it off.
+///
+/// Unset, it is on exactly when a provider forwards the caller's own
+/// subscription. A flat plan the organization holds itself is not that: one
+/// shared OpenCode Go plan preferred first for every caller would be drained
+/// by the whole organization at once. Returns the resolved value.
+fn subscription_first(root: &mut Map<String, Value>, expanded: &[Expanded]) -> bool {
+    let Some(Value::Object(routing)) = root.get_mut("routing") else {
+        return false;
+    };
+    let key = "use_subscription_models_first";
+    let resolved = match routing.get(key) {
+        Some(Value::Bool(set)) => *set,
+        // Anything else is the parser's to refuse, with a path, below.
+        Some(_) => return false,
+        None => expanded.iter().any(|p| p.spec.allow_client_credential),
+    };
+    routing.insert(key.to_string(), json!(resolved));
+    resolved
+}
+
+/// Under the flag, tiers with no option of a subscription type that some
+/// other tier has: that type's callers climb from there to the next tier that
+/// has one, which is a dearer model, or are served metered if none does. A
+/// type in no tier at all is left alone: nothing climbs for it, and its
+/// callers route as they would without the flag.
+fn tiers_without_a_subscription(root: &Map<String, Value>, expanded: &[Expanded]) -> Vec<String> {
+    let tiers: Vec<(&str, Vec<&str>)> = root
+        .get("routing")
+        .and_then(|routing| routing.get("tiers"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tier| {
+            let id = tier.get("id").and_then(Value::as_str)?;
+            let models = tier
+                .get("options")
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(|option| option.get("model").and_then(Value::as_str))
+                .collect();
+            Some((id, models))
+        })
+        .collect();
+    let type_of = |model: &str| {
+        let provider_id = model.split('/').next().unwrap_or_default();
+        expanded
+            .iter()
+            .find(|p| p.id == provider_id)
+            .map(|p| p.provider_type)
+    };
+
+    let mut types: Vec<ProviderType> = expanded
+        .iter()
+        .filter(|p| p.spec.allow_client_credential)
+        .map(|p| p.provider_type)
+        .collect();
+    types.sort();
+    types.dedup();
+
+    let mut warnings = Vec::new();
+    for ty in types {
+        let has = |models: &[&str]| models.iter().any(|m| type_of(m) == Some(ty));
+        if !tiers.iter().any(|(_, models)| has(models)) {
+            continue;
+        }
+        for (index, (id, models)) in tiers.iter().enumerate() {
+            if has(models) {
+                continue;
+            }
+            let landing = match tiers[index + 1..].iter().find(|(_, above)| has(above)) {
+                Some((above, _)) => format!("climb to `{above}`"),
+                None => {
+                    "are served from its other options, since no tier above has one".to_string()
+                }
+            };
+            warnings.push(format!(
+                "tier `{id}` has no `{}` option: with `use_subscription_models_first`, those \
+                 callers' turns there {landing}.",
+                ty.as_str()
+            ));
+        }
+    }
+    warnings
 }
 
 /// Tiers that only a caller's own subscription can serve.
@@ -417,6 +508,7 @@ fn take_fallback(root: &mut Map<String, Value>) -> Result<Option<BareAliasFallba
 /// One provider, expanded, with what alias generation needs beside it.
 struct Expanded {
     id: String,
+    provider_type: ProviderType,
     spec: &'static TypeSpec,
     /// Catalog ids, in the order enabled.
     models: Vec<CatalogModel>,
@@ -682,6 +774,7 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
 
     Ok(Expanded {
         id,
+        provider_type,
         spec,
         models,
         credential_missing,
@@ -1263,6 +1356,77 @@ mod tests {
         assert_eq!(
             config.providers[0].provider_type,
             Some(ProviderType::OpenaiSubscription)
+        );
+    }
+
+    /// A ladder over one subscription and one metered account, with the
+    /// subscription in the upper tier only.
+    fn subscription_ladder(flag: &str) -> String {
+        format!(
+            "providers:\n  - type: anthropic-subscription\n    models: [claude-opus-5-5]\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [claude-haiku-4-5, claude-opus-5-5]\nrouting:\n  model_id: tuneloop-auto\n  default_tier: t2\n{flag}  tiers:\n    - id: t1\n      options: [{{model: anthropic-platform/claude-haiku-4-5}}]\n    - id: t2\n      options: [{{model: anthropic-platform/claude-opus-5-5}}, {{model: anthropic-subscription/claude-opus-5-5}}]\n"
+        )
+    }
+
+    /// Written either way, so a snapshot says what it routes by: absent is
+    /// only ever a snapshot from before the flag. Unset, it is on exactly
+    /// when a provider forwards the caller's own subscription.
+    #[test]
+    fn subscription_first_defaults_on_with_a_subscription_provider() {
+        let flag =
+            |out: &Compiled| out.document["routing"]["use_subscription_models_first"].clone();
+
+        assert_eq!(flag(&compiled(&subscription_ladder(""))), true);
+        assert_eq!(
+            flag(&compiled(&subscription_ladder(
+                "  use_subscription_models_first: false\n"
+            ))),
+            false,
+            "an explicit choice stands"
+        );
+
+        let metered_only = compiled(&format!(
+            "providers:\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [claude-haiku-4-5]\nrouting:\n  model_id: tuneloop-auto\n  default_tier: t1\n  tiers:\n    - id: t1\n      options: [{{model: anthropic-platform/claude-haiku-4-5}}]\n"
+        ));
+        assert_eq!(flag(&metered_only), false);
+
+        let config = Config::from_json(compiled(&subscription_ladder("")).document)
+            .expect("the output parses");
+        assert!(config.routing.unwrap().use_subscription_models_first);
+    }
+
+    /// With the flag on, a tier with no option on a subscription type climbs
+    /// that type's callers to the next tier that has one -- which the operator
+    /// should know, because it is a dearer model.
+    #[test]
+    fn a_tier_without_a_subscription_option_is_warned_about_under_the_flag() {
+        let out = compiled(&subscription_ladder(""));
+        let climbs: Vec<_> = out
+            .warnings
+            .iter()
+            .filter(|w| w.contains("use_subscription_models_first"))
+            .collect();
+        assert_eq!(climbs.len(), 1, "{:?}", out.warnings);
+        assert!(climbs[0].contains("`t1`"), "{}", climbs[0]);
+        assert!(
+            climbs[0].contains("`anthropic-subscription`"),
+            "{}",
+            climbs[0]
+        );
+        assert!(
+            climbs[0].contains("`t2`"),
+            "names where they climb to: {}",
+            climbs[0]
+        );
+
+        let off = compiled(&subscription_ladder(
+            "  use_subscription_models_first: false\n",
+        ));
+        assert!(
+            !off.warnings
+                .iter()
+                .any(|w| w.contains("use_subscription_models_first")),
+            "{:?}",
+            off.warnings
         );
     }
 

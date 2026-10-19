@@ -72,7 +72,7 @@ export function compile(rows: ConfigRows): CompiledConfig {
     // the rank -- escalation compares positions in the tier list -- so a
     // compiler that emitted them in whatever order the query returned would
     // reorder an organization's ladder on a re-publish.
-    compiled.routing = {
+    const ladder: Record<string, unknown> = {
       model_id: routing.modelId,
       default_tier: routing.defaultTier,
       horizon_calls: routing.horizonCalls,
@@ -94,6 +94,12 @@ export function compile(rows: ConfigRows): CompiledConfig {
           tier: rule.tierId,
         })),
     }
+    // Omitted when null: the gateway's compiler then writes it, on exactly
+    // when a provider forwards the caller's own subscription.
+    if (routing.useSubscriptionModelsFirst !== null) {
+      ladder.use_subscription_models_first = routing.useSubscriptionModelsFirst
+    }
+    compiled.routing = ladder
 
     // A sibling section rather than part of `routing:`, matching the Rust
     // document. It lives on the same row because an organization has at most

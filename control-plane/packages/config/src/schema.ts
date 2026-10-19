@@ -261,6 +261,8 @@ export const routingSchema = z.object({
   classifierKind: z.enum(['llm', 'decision']).default('llm'),
   classifierModel: z.string().trim().max(200).nullable().default(null),
   classifierTimeoutMs: z.number().int().min(100).max(60_000).default(1_200),
+  /** Null leaves it to the gateway's compiler. See migration 012. */
+  useSubscriptionModelsFirst: z.boolean().nullable().default(null),
 })
 
 /**

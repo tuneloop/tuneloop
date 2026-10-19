@@ -154,6 +154,7 @@ const ROUTING: RoutingRow = {
   classifierTimeoutMs: 1200,
   classifierSystemPrompt: null,
   classifierUserTemplate: null,
+  useSubscriptionModelsFirst: null,
 }
 
 /** A forwarded subscription serving the three models the ladder names. */
