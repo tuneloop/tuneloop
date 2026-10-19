@@ -341,6 +341,10 @@ pub enum AnthropicLimits {
         seven_day_reset: Option<u64>,
         /// Which window is currently binding — the one about to bite.
         binding_window: Option<String>,
+        /// That window's reset, epoch seconds, whatever its name:
+        /// `anthropic-ratelimit-unified-reset`. Claude Code reads it on a
+        /// refusal, and it is present on captured traffic.
+        binding_reset: Option<u64>,
         status: Option<String>,
         overage_status: Option<String>,
     },
@@ -365,15 +369,18 @@ impl AnthropicLimits {
     /// keeps an RFC-3339 parser, and the dependency it needs, out of a crate
     /// that has no other use for one.
     ///
-    /// `binding_window` is trusted rather than second-guessed against the two
-    /// `*_status` fields: it is the upstream naming which window is about to
-    /// bite, and reading two statuses to re-derive it would be inventing a rule
-    /// for a disagreement we have never seen. A value we do not recognise
-    /// yields `None` and so falls back to the configured cooldown — absent is
-    /// permissive here, same as everywhere else in this codebase.
+    /// The binding window's own reset, `binding_reset`, is read first: it
+    /// answers for any window, including the model-scoped weekly ones
+    /// (`seven_day_opus`, `seven_day_sonnet`) that Claude Code knows and the
+    /// two named fields below do not. Without it, `binding_window` picks one of
+    /// those two, trusted rather than second-guessed against the `*_status`
+    /// fields. A window we do not recognise yields `None` and so falls back to
+    /// the configured cooldown — absent is permissive here, same as everywhere
+    /// else in this codebase.
     pub fn recovers_at_ms(&self) -> Option<u64> {
         let Self::Subscription {
             binding_window,
+            binding_reset,
             five_hour_reset,
             seven_day_reset,
             ..
@@ -384,14 +391,79 @@ impl AnthropicLimits {
         // `five_hour` is observed, from the live capture in the tests below.
         // `seven_day` is inferred from the symmetry of every other field in
         // this variant, and has not been seen: if it is spelled otherwise
-        // upstream, this returns `None` and behaves exactly as it did before.
-        match binding_window.as_deref()? {
-            "five_hour" => *five_hour_reset,
-            "seven_day" => *seven_day_reset,
-            _ => None,
-        }
-        .map(|seconds| seconds.saturating_mul(1_000))
+        // upstream, the binding reset still answers.
+        binding_reset
+            .or_else(|| match binding_window.as_deref()? {
+                "five_hour" => *five_hour_reset,
+                "seven_day" => *seven_day_reset,
+                _ => None,
+            })
+            .map(|seconds| seconds.saturating_mul(1_000))
     }
+}
+
+/// When the upstream that just refused said it serves again, in epoch
+/// milliseconds, or `None` if it said nothing this gateway understands.
+///
+/// Read after a refusal only, by the health memo, to length its cooldown --
+/// see [`AnthropicLimits::recovers_at_ms`] for why a successful response's
+/// windows must not be read this way. Each vendor's vocabulary is its own, so
+/// the two cannot be mistaken for each other.
+pub fn recovers_at_ms(headers: &BTreeMap<String, String>, body: &[u8]) -> Option<u64> {
+    anthropic_limits_from(headers)
+        .as_ref()
+        .and_then(AnthropicLimits::recovers_at_ms)
+        .or_else(|| chatgpt_recovers_at_ms(headers, body))
+}
+
+/// The ChatGPT backend's reset for a spent plan, read as Codex reads it
+/// (openai/codex `codex-api/src/api_bridge.rs` and `rate_limits.rs`).
+///
+/// A `usage_limit_reached` refusal carries `error.resets_at`, epoch seconds,
+/// in its body. Failing that, the `x-<limit>-{primary,secondary}-*` windows:
+/// `x-codex-active-limit` names which family refused (`codex_other` is
+/// `x-codex-other-*`, and `codex` the default), and a window at 100% used
+/// resets at its own `-reset-at`. With both spent, the later reset, since
+/// nothing serves before it.
+fn chatgpt_recovers_at_ms(headers: &BTreeMap<String, String>, body: &[u8]) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: RefusalBody,
+    }
+    #[derive(Deserialize)]
+    struct RefusalBody {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        resets_at: Option<i64>,
+    }
+    let stated = serde_json::from_slice::<Refusal>(body)
+        .ok()
+        .filter(|refusal| refusal.error.kind.as_deref() == Some("usage_limit_reached"))
+        .and_then(|refusal| refusal.error.resets_at)
+        .and_then(|seconds| u64::try_from(seconds).ok());
+
+    let family = headers
+        .get("x-codex-active-limit")
+        .map(|id| id.trim().to_ascii_lowercase().replace('_', "-"))
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| "codex".to_string());
+    let spent_window = || {
+        ["primary", "secondary"]
+            .iter()
+            .filter_map(|window| {
+                let header = |field: &str| headers.get(&format!("x-{family}-{window}-{field}"));
+                let used: f64 = header("used-percent")?.trim().parse().ok()?;
+                if used < 100.0 {
+                    return None;
+                }
+                header("reset-at")?.trim().parse::<u64>().ok()
+            })
+            .max()
+    };
+
+    stated
+        .or_else(spent_window)
+        .map(|seconds| seconds.saturating_mul(1_000))
 }
 
 /// Read Anthropic's rate-limit headers, whichever shape arrived.
@@ -417,6 +489,7 @@ pub fn anthropic_limits_from(headers: &BTreeMap<String, String>) -> Option<Anthr
             seven_day_status: text("anthropic-ratelimit-unified-7d-status"),
             seven_day_reset: num("anthropic-ratelimit-unified-7d-reset"),
             binding_window: text("anthropic-ratelimit-unified-representative-claim"),
+            binding_reset: num("anthropic-ratelimit-unified-reset"),
             status: text("anthropic-ratelimit-unified-status"),
             overage_status: text("anthropic-ratelimit-unified-overage-status"),
         });
@@ -1233,6 +1306,97 @@ mod tests {
         assert!(
             anthropic_limits_from(&headers_of(&[("content-type", "application/json")])).is_none()
         );
+    }
+
+    /// A refusal under a window this code has no name for -- Claude Code
+    /// knows `seven_day_opus` and `seven_day_sonnet` -- still says when it
+    /// lifts, in the generic reset of whichever window is binding.
+    #[test]
+    fn a_subscription_refusal_recovers_at_the_unified_reset_whatever_the_window() {
+        let refused = headers_of(&[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "seven_day_opus",
+            ),
+            ("anthropic-ratelimit-unified-reset", "1790007600"),
+        ]);
+        assert_eq!(recovers_at_ms(&refused, b""), Some(1_790_007_600_000));
+    }
+
+    /// Codex's own fixture for this refusal, verbatim (openai/codex
+    /// `core/tests/suite/client.rs`, `usage_limit_error_emits_rate_limit_event`).
+    /// Codex reads the reset from the body (`codex-api/src/api_bridge.rs`).
+    #[test]
+    fn a_chatgpt_usage_limit_recovers_at_the_reset_in_its_body() {
+        let headers = headers_of(&[
+            ("x-codex-primary-used-percent", "100.0"),
+            ("x-codex-secondary-used-percent", "87.5"),
+            ("x-codex-primary-over-secondary-limit-percent", "95.0"),
+            ("x-codex-primary-window-minutes", "15"),
+            ("x-codex-secondary-window-minutes", "60"),
+            ("x-codex-credits-has-credits", "true"),
+            ("x-codex-credits-unlimited", "false"),
+            ("x-codex-credits-balance", ""),
+            (
+                "x-codex-rate-limit-reached-type",
+                "workspace_member_usage_limit_reached",
+            ),
+        ]);
+        let body = br#"{"error":{"type":"usage_limit_reached","message":"limit reached","resets_at":1704067242,"plan_type":"pro"}}"#;
+        assert_eq!(recovers_at_ms(&headers, body), Some(1_704_067_242_000));
+    }
+
+    /// Without a reset in the body, the spent window's own: the one at 100%,
+    /// not the one with room left. With both spent, the later, since nothing
+    /// serves before it.
+    #[test]
+    fn a_chatgpt_refusal_without_one_reads_the_spent_windows() {
+        let window = |primary: &str, secondary: &str| {
+            headers_of(&[
+                ("x-codex-primary-used-percent", primary),
+                ("x-codex-primary-reset-at", "1790000000"),
+                ("x-codex-secondary-used-percent", secondary),
+                ("x-codex-secondary-reset-at", "1790500000"),
+            ])
+        };
+        assert_eq!(
+            recovers_at_ms(&window("100.0", "87.5"), b"{}"),
+            Some(1_790_000_000_000)
+        );
+        assert_eq!(
+            recovers_at_ms(&window("100.0", "100.0"), b"{}"),
+            Some(1_790_500_000_000)
+        );
+    }
+
+    /// `x-codex-active-limit` names which family of windows refused, the way
+    /// Codex reads it: `codex_other` is `x-codex-other-*`.
+    #[test]
+    fn a_chatgpt_refusal_reads_the_family_its_active_limit_names() {
+        let headers = headers_of(&[
+            ("x-codex-active-limit", "codex_other"),
+            ("x-codex-other-primary-used-percent", "100"),
+            ("x-codex-other-primary-reset-at", "1790200000"),
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-reset-at", "1790900000"),
+        ]);
+        assert_eq!(recovers_at_ms(&headers, b""), Some(1_790_200_000_000));
+    }
+
+    /// Nothing stated, nothing invented: the configured cooldown applies.
+    #[test]
+    fn a_refusal_that_states_no_reset_recovers_at_nothing() {
+        assert_eq!(
+            recovers_at_ms(&headers_of(&[]), br#"{"error":{"type":"server_error"}}"#),
+            None
+        );
+        // A window with room left is no reason to wait for its reset.
+        let roomy = headers_of(&[
+            ("x-codex-primary-used-percent", "40"),
+            ("x-codex-primary-reset-at", "1790000000"),
+        ]);
+        assert_eq!(recovers_at_ms(&roomy, b""), None);
     }
 
     /// The reset epochs are seconds; everything that compares against

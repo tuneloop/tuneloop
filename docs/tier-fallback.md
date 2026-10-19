@@ -315,7 +315,13 @@ Each independently shippable and observable, smallest first.
   branch. This is the half that removes the client's `retry-after` wait.
 - **R10 — let the refusal set its own cooldown.** Added after R9 shipped; see
   §9. `AnthropicLimits::recovers_at_ms` and `health::cooldown_ms` turn the
-  configured value into a floor rather than an answer, capped at a day. Also
+  configured value into a floor rather than an answer, capped at a day.
+  (2026-10-19: `record::recovers_at_ms` now reads Anthropic's generic
+  `-unified-reset`, which covers model-scoped windows like `seven_day_opus`,
+  and the ChatGPT backend's reset, which arrives as `error.resets_at` in a
+  `usage_limit_reached` body or, failing that, as the spent window's
+  `x-codex-*-reset-at`. Before that, a ChatGPT 429 got the flat configured
+  cooldown.) Also
   puts the memo on `/healthz`, which `LocalHealth::down`'s doc had claimed since
   R8 without it being true.
 - **R11 — key the memo on the credential, not just the model.** Added after R10
