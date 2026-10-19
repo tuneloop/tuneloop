@@ -292,6 +292,15 @@ impl RoutingShadow {
                     // measurement we have would drop the lineage back to its
                     // byte floor mid-conversation.
                     context_tokens: context_tokens(usage).or(pin.context_tokens),
+                    // The rung follows the model, gated the same way: a routed
+                    // continuation that moved to a sibling was served at the
+                    // sibling's floor, and the next one has to send what this
+                    // one did. A named request applied nothing and keeps the
+                    // pin's. The asked rung stays -- only a decision moves it.
+                    effort_applied: match in_flight.route_model {
+                        Some(_) => in_flight.effort_applied.or(pin.effort_applied),
+                        None => pin.effort_applied,
+                    },
                     ..pin.clone()
                 };
                 if let Err(error) = self
@@ -879,6 +888,49 @@ mod tests {
         assert_eq!(
             (refreshed.effort_asked, refreshed.effort_applied),
             (Some(Effort::XHigh), Some(Effort::High))
+        );
+    }
+
+    /// A routed continuation that moved to a sibling was served at the
+    /// sibling's rung, and the refresh moves the pin's rung with its model --
+    /// otherwise the next continuation, now inheriting the sibling, would be
+    /// sent the old model's rung and rebuild the cache this one just wrote.
+    /// The asked rung stays: it is the decision's, and only a decision moves it.
+    #[tokio::test]
+    async fn a_continuation_that_moved_models_pins_the_rung_it_was_served_at() {
+        use tuneloop_core::translate::Effort;
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let mut opening = in_flight_from(&ask("plan the migration"), &session);
+        opening.effort_requested = Some(Effort::Low);
+        opening.effort_applied = Some(Effort::Low);
+        let key = PinKey::new(TENANT, &opening.lineage);
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+
+        let mut moved = in_flight_from(&tool_result(), &session);
+        moved.received_at_ms = start + 5_000;
+        moved.model_requested = Some("tuneloop-auto".to_string());
+        moved.route_model = Some("claude-opus-5-backup".to_string());
+        moved.route_reason = Some("fell_back_in_tier");
+        moved.effort_applied = Some(Effort::High);
+        shadow
+            .decide(&exchange(moved, 200, 500), &usage(0, 41_928))
+            .await;
+
+        let refreshed = pins
+            .read(&key, start + 6_000)
+            .await
+            .unwrap()
+            .expect("a decision");
+        assert_eq!(refreshed.model, "claude-opus-5-backup");
+        assert_eq!(
+            (refreshed.effort_asked, refreshed.effort_applied),
+            (Some(Effort::Low), Some(Effort::High))
         );
     }
 

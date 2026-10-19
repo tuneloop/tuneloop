@@ -1648,7 +1648,7 @@ async fn route_auto(
         // first one did, and reads the cache it wrote. It reaches routing as
         // the request's demand, so the model's capabilities are asked about
         // the rung that will actually be sent.
-        let applied = pinned.and_then(|pin| pin.effort_applied);
+        let applied = pinned.as_ref().and_then(|pin| pin.effort_applied);
         if let Some(applied) = applied {
             demands.effort = Some(applied);
         }
@@ -1657,9 +1657,13 @@ async fn route_auto(
             _ => Basis::Inherited(pin),
         };
         let mut route = routing.resolve(basis, &models, &demands);
-        // Exactly that rung, not re-floored: `divert` would raise it to a floor
-        // published since the decision, changing the bytes mid-turn.
-        if applied.is_some() {
+        // Exactly that rung while the route stays on the pinned model: `divert`
+        // would raise it to a floor published since the decision, changing the
+        // bytes mid-turn. A route that moved -- a sibling in cooldown's place,
+        // a model the conversation outgrew -- rebuilds its cache anyway, and
+        // keeps the floor of the option it moved to.
+        let held = pinned.as_ref().is_some_and(|pin| pin.model == route.model);
+        if held && applied.is_some() {
             route.effort = applied;
         }
         return (route, demands);
@@ -5984,6 +5988,8 @@ providers:
       - floored
       - {{id: capped, reasoning_effort_levels: [low, medium, high]}}
       - {{id: haiku, supports_effort: false, supports_adaptive_thinking: false}}
+      - {{id: schemaless, supports_native_structured_output: false}}
+      - schematic
   - id: r
     wire: openai_responses
     base_url: http://127.0.0.1:{port}/r
@@ -6000,6 +6006,8 @@ routing:
       options: [{{model: haiku, effort: medium}}]
     - id: codex
       options: [{{model: codexy, effort: high}}]
+    - id: siblings
+      options: [{{model: schemaless, effort: low}}, {{model: schematic, effort: high}}]
 "#
             ),
             "test",
@@ -6232,6 +6240,47 @@ routing:
             served_at(&app, "/v1/messages", &body, &seen, &mut records).await;
         assert_eq!(upstream["output_config"]["effort"], "low");
         assert_eq!(recorded.in_flight.effort_applied, Some(Effort::Low));
+        server.abort();
+    }
+
+    /// The pinned rung holds only while the pinned model does. A continuation
+    /// that leaves it -- here because `schemaless` refuses the schema the turn
+    /// now carries -- rebuilds its cache on the sibling anyway, so it is served
+    /// at the sibling's floor rather than at a rung decided for another model.
+    #[tokio::test]
+    async fn a_continuation_moved_to_a_sibling_takes_the_sibling_s_floor() {
+        use tuneloop_core::translate::Effort;
+        let pins = Arc::new(tuneloop_core::pin::LocalPins::new());
+        let flight = InFlight::begin(
+            TENANT,
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &session_header("sess-effort"),
+        );
+        pins.write(
+            &PinKey::new(TENANT, &flight.lineage),
+            &tuneloop_core::pin::Pin {
+                model: "schemaless".to_string(),
+                effort_asked: Some(Effort::Low),
+                effort_applied: Some(Effort::Low),
+                ..Default::default()
+            },
+            5 * 60 * 1000,
+            flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+        let (app, seen, mut records, server) = effort_app("floor", pins).await;
+        let body = continuation("ok").replace(
+            r#""max_tokens":1024,"#,
+            r#""max_tokens":1024,"output_config":{"effort":"low","format":{"type":"json_schema"}},"#,
+        );
+        let (upstream, _, recorded) =
+            served_at(&app, "/v1/messages", &body, &seen, &mut records).await;
+        assert_eq!(recorded.in_flight.route_model.as_deref(), Some("schematic"));
+        assert_eq!(upstream["output_config"]["effort"], "high");
+        assert_eq!(recorded.in_flight.effort_applied, Some(Effort::High));
         server.abort();
     }
 
