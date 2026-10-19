@@ -282,12 +282,14 @@ pub const MAX_VALUE_LEN: usize = 64;
 ///
 /// Checked on the name rather than at request time: a signal that cannot be
 /// read is a configuration error, not a runtime miss (§7).
-pub const RESERVED: [&str; 3] = [
+pub const RESERVED: [&str; 4] = [
     // `x-tuneloop-key` is the gateway credential. A signal reading it would
     // put a secret on the row and into a routing rule.
     "key",
     // `x-tuneloop-route-model` is a response header: what served the request.
     "route_model",
+    // `x-tuneloop-route-effort` too: the rung it was served at.
+    "route_effort",
     // Already a key in `match:`, derived by the gateway rather than defined.
     "harness_prompt",
 ];
@@ -536,11 +538,14 @@ mod tests {
     #[test]
     fn each_refusal_fires() {
         type Expect = fn(&SignalError) -> bool;
-        let cases: [(&str, Expect); 8] = [
+        let cases: [(&str, Expect); 9] = [
             ("- {name: Repo, method: header}", |e| {
                 matches!(e, SignalError::BadName(_))
             }),
             ("- {name: key, method: header}", |e| {
+                matches!(e, SignalError::Reserved(_))
+            }),
+            ("- {name: route_effort, method: header}", |e| {
                 matches!(e, SignalError::Reserved(_))
             }),
             ("- {name: harness_prompt, method: header}", |e| {

@@ -213,6 +213,12 @@ impl RoutingShadow {
                 // How much conversation the provider just read, for the next
                 // turn to be measured against before its own body is parsed.
                 context_tokens: context_tokens(usage),
+                // The rung this turn asked for and the one it was served at
+                // (effort-routing.md §8): the next decision's baseline for a
+                // rise, and every continuation's instruction. Both `None` on
+                // named traffic, which applies nothing.
+                effort_asked: in_flight.effort_requested,
+                effort_applied: in_flight.effort_applied,
             };
             if let Err(error) = self
                 .pins
@@ -825,6 +831,54 @@ mod tests {
         assert_eq!(
             pin.model, "claude-opus-5",
             "and the model it refreshes is still the one that served"
+        );
+    }
+
+    /// The rungs ride the pin beside the model (effort-routing.md §8): what the
+    /// deciding turn asked, for the next decision to tell a rise from a
+    /// session default, and what it was served at, for every continuation to
+    /// send again. A continuation's refresh keeps both -- it decided nothing,
+    /// and its own ask is not the turn's.
+    #[tokio::test]
+    async fn a_decision_pins_the_rung_it_asked_and_the_rung_it_was_served_at() {
+        use tuneloop_core::translate::Effort;
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+
+        let mut opening = in_flight_from(&ask("plan the migration"), &session);
+        opening.effort_requested = Some(Effort::XHigh);
+        opening.effort_applied = Some(Effort::High);
+        let key = PinKey::new(TENANT, &opening.lineage);
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 41_928))
+            .await;
+        let pinned = pins
+            .read(&key, start + 1)
+            .await
+            .unwrap()
+            .expect("a decision");
+        assert_eq!(
+            (pinned.effort_asked, pinned.effort_applied),
+            (Some(Effort::XHigh), Some(Effort::High))
+        );
+
+        let mut next = in_flight_from(&tool_result(), &session);
+        next.received_at_ms = start + 5_000;
+        next.effort_requested = Some(Effort::Low);
+        next.effort_applied = Some(Effort::Low);
+        shadow
+            .decide(&exchange(next, 200, 500), &usage(41_928, 0))
+            .await;
+        let refreshed = pins
+            .read(&key, start + 6_000)
+            .await
+            .unwrap()
+            .expect("a decision");
+        assert_eq!(
+            (refreshed.effort_asked, refreshed.effort_applied),
+            (Some(Effort::XHigh), Some(Effort::High))
         );
     }
 

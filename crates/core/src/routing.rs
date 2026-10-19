@@ -38,15 +38,22 @@
 //! model it resolved *to*; see [`Routing::routes`] and the two hooks in
 //! `app::proxy` and [`crate::Registry::advertised_models`].
 //!
-//! ## Why `effort:` is an error rather than a field
+//! ## `effort:` is a floor
 //!
 //! The brief's tiers separate one model at `high` from the same model at `max`,
-//! so a tier list that cannot say so collapses them — and the design document
-//! punts that deliberately (§10: effort is part of the cache key, so applying it
-//! at a seam and not on continuations misses cache on every continuation,
-//! silently, at 5-10x). The failure to avoid is the one PLAN.md names against
-//! the Go router's `NormalizationNotes`: a field that parses and does nothing.
-//! So it is refused at load, by name, with the reason.
+//! and an option says so with `effort:` (effort-routing.md). It is a *floor*:
+//! the lineage is served at `max(floor, the client's ask)`, so a client's own
+//! escalation is never swallowed below it, and where no floor is named the ask
+//! goes as sent. See [`Routing::effective_effort`].
+//!
+//! The design document punted this once, because effort is part of the cache
+//! key and applying it at a seam and not on continuations misses cache on every
+//! one of them. The answer is the pin: the rung a decision applied rides it
+//! beside the model, and a continuation is served at that rung rather than
+//! re-deciding one. Until that existed the field was refused at load by name,
+//! because a field that parses and does nothing is the failure PLAN.md names
+//! against the Go router's `NormalizationNotes`. It is now refused only where
+//! the model cannot serve the rung it names.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,6 +65,7 @@ use crate::config::Wire;
 use crate::pricing::{CacheTtl, ModelPrice, Rates};
 use crate::registry::Registry;
 use crate::signal::{Labels, Signal, Signals};
+use crate::translate::Effort;
 use crate::turn::HarnessPrompt;
 
 /// How a `tuneloop-auto` request is routed.
@@ -210,9 +218,11 @@ pub struct TierOption {
     /// else, so credential, region, transport and price list are decided in one
     /// place.
     pub model: String,
-    /// Parsed only so it can be refused by name. See the module doc.
+    /// The rung this option serves at, at least: the lineage gets
+    /// `max(effort, the client's ask)`. Absent serves the ask as sent. Refused
+    /// at load where the model cannot serve it -- see the module doc.
     #[serde(default)]
-    pub effort: Option<String>,
+    pub effort: Option<Effort>,
 }
 
 /// A rule: when the turn looks like this, use that tier.
@@ -1034,6 +1044,17 @@ pub struct Route {
     /// incumbent's, and recording the raw one would leave the clamp — the thing
     /// standing between the formula and a manufactured saving — invisible.
     pub target_prefix_tokens: Option<u64>,
+    /// The rung to serve `model` at, before the model's own clamp: the option's
+    /// floor or the request's ask, whichever is dearer
+    /// ([`Routing::effective_effort`]). `None` is nothing to apply -- the body's
+    /// own reasoning goes as sent.
+    ///
+    /// Set last, by [`Routing::divert`], once the model is settled: a floor
+    /// belongs to an option, so a route that moves to a sibling takes the
+    /// sibling's. A continuation's ask has been stood in for by its pin's
+    /// applied rung before routing sees it, which is how it is served at the
+    /// rung its decision was taken at rather than re-deciding one.
+    pub effort: Option<Effort>,
 }
 
 // No `PartialEq`: it carries a `ResolveError`, which wraps the registry's own
@@ -1046,13 +1067,6 @@ pub enum RoutingError {
     DuplicateTier(String),
     #[error("routing: tier `{0}` has no options; a tier with no model cannot serve anything")]
     EmptyTier(String),
-    #[error(
-        "routing: tier `{tier}` sets `effort: {effort}`, which this gateway does not implement. \
-         Effort is part of the cache key, so applying it at a turn seam and not on the \
-         continuations that follow misses cache on every one of them -- silently, at 5-10x. \
-         Remove it; the client's own effort passes through as sent."
-    )]
-    EffortUnsupported { tier: String, effort: String },
     #[error("routing: default_tier `{0}` is not one of the configured tiers")]
     UnknownDefaultTier(String),
     #[error("routing: rule {index} names tier `{tier}`, which is not configured")]
@@ -1149,6 +1163,17 @@ pub enum RoutingError {
     )]
     DuplicateTierOption { tier: String, model: String },
     #[error(
+        "routing: tier `{tier}` serves `{model}` at `effort: {effort}`, which that model cannot \
+         serve: its declared `reasoning_effort_levels` do not include it, or it takes no effort \
+         and the rung cannot be restated as a thinking budget. Every request this option \
+         governs would be clamped below the floor it names. Name a rung the model declares"
+    )]
+    EffortUnservable {
+        tier: String,
+        model: String,
+        effort: Effort,
+    },
+    #[error(
         "routing: tier `{tier}` names model `{model}`, which this gateway cannot serve to a \
          {wire} client: {source}"
     )]
@@ -1190,12 +1215,6 @@ impl Routing {
                 return Err(RoutingError::EmptyTier(tier.id.clone()));
             }
             for option in &tier.options {
-                if let Some(effort) = &option.effort {
-                    return Err(RoutingError::EffortUnsupported {
-                        tier: tier.id.clone(),
-                        effort: effort.clone(),
-                    });
-                }
                 match listed.insert(option.model.as_str(), tier.id.as_str()) {
                     None => {}
                     Some(first) if first == tier.id => {
@@ -1374,7 +1393,7 @@ impl Routing {
                     });
                 }
                 for wire in [Wire::AnthropicMessages, Wire::OpenaiResponses] {
-                    registry.resolve(&option.model, wire).map_err(|source| {
+                    let resolved = registry.resolve(&option.model, wire).map_err(|source| {
                         RoutingError::UnservableTierModel {
                             tier: tier.id.clone(),
                             model: option.model.clone(),
@@ -1382,6 +1401,19 @@ impl Routing {
                             source: Box::new(source),
                         }
                     })?;
+                    // effort-routing.md §5: a floor is a promise about every
+                    // request the option governs, so it is checked against the
+                    // model now. No `max_tokens` is known here, which is the
+                    // permissive answer for a restated budget.
+                    if let Some(effort) = option.effort {
+                        if !resolved.capabilities.serves_rung(effort, None) {
+                            return Err(RoutingError::EffortUnservable {
+                                tier: tier.id.clone(),
+                                model: option.model.clone(),
+                                effort,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1674,6 +1706,7 @@ impl Routing {
             // Filled in below, on the one branch that reaches the arithmetic.
             // Every earlier return is a hold that was never priced.
             target_prefix_tokens: None,
+            effort: None,
         };
         let Some(target_rank) = self.rank(&target.tier) else {
             return hold;
@@ -1892,6 +1925,7 @@ impl Routing {
                     // here -- so there is no prediction to record.
                     predicted: None,
                     target_prefix_tokens: None,
+                    effort: None,
                 },
                 // §3's orphan rule again: no rank, so nothing to hold.
                 None => self.default_route(reason, models, demands),
@@ -1943,6 +1977,7 @@ impl Routing {
                 reason: RouteReason::Inherited,
                 predicted: None,
                 target_prefix_tokens: None,
+                effort: None,
             },
             None => self.default_route(RouteReason::PinMissed, models, demands),
         }
@@ -1975,6 +2010,7 @@ impl Routing {
                     reason,
                     predicted: None,
                     target_prefix_tokens: None,
+                    effort: None,
                 };
                 match stepped_over {
                     Some(head) => fell_back(route, head),
@@ -1987,6 +2023,7 @@ impl Routing {
                 reason,
                 predicted: None,
                 target_prefix_tokens: None,
+                effort: None,
             },
         }
     }
@@ -2006,6 +2043,29 @@ impl Routing {
             .iter()
             .flat_map(|tier| &tier.options)
             .map(|option| option.model.as_str())
+    }
+
+    /// The rung `model` is served at for a request asking `ask`
+    /// (effort-routing.md §1): `max(floor, ask)` where its option names a
+    /// floor, and the ask as sent where it does not.
+    ///
+    /// **The client's ask is never swallowed below the floor.** `/effort xhigh`
+    /// is the client's own escalation gesture, and a floor that won would make
+    /// it do nothing; a floor that lost to an *absent* ask would leave every
+    /// cheap tier at the model's ambient default, which is what the floor is
+    /// for overriding. An explicit `none` is a rung like any other, so a floor
+    /// re-enables thinking -- the requested and applied columns show it.
+    pub fn effective_effort(&self, model: &str, ask: Option<Effort>) -> Option<Effort> {
+        let floor = self
+            .tiers
+            .iter()
+            .flat_map(|tier| &tier.options)
+            .find(|option| option.model == model)
+            .and_then(|option| option.effort);
+        match (floor, ask) {
+            (Some(floor), Some(ask)) => Some(floor.max(ask)),
+            (floor, ask) => floor.or(ask),
+        }
     }
 
     /// The tier a gateway model id belongs to, if any.
@@ -2091,7 +2151,20 @@ impl Routing {
     /// the window order: a tier above may hold another 200K model, and §8 makes
     /// the default tier the *safe* one. [`Routing::default_route`] is the
     /// terminus and does not recurse, so a turn nothing can serve is still sent.
+    ///
+    /// # And the rung
+    ///
+    /// Last, because this is the last thing both callers do to a route before
+    /// it is served, and the rung belongs to whichever option ends up serving:
+    /// [`Route::effort`] is set here from the model this settles on.
     pub fn divert(&self, route: Route, models: &dyn Models, demands: &Demands) -> Route {
+        let mut route = self.serviceable(route, models, demands);
+        route.effort = self.effective_effort(&route.model, demands.effort);
+        route
+    }
+
+    /// [`Routing::divert`]'s choice of model.
+    fn serviceable(&self, route: Route, models: &dyn Models, demands: &Demands) -> Route {
         let capable = models.capabilities(&route.model).plan(demands).is_some();
         if capable && self.is_servable(models, &route.model) {
             return route;
@@ -2118,6 +2191,7 @@ impl Routing {
                     // would read as the option we stepped over, which it is not.
                     predicted: None,
                     target_prefix_tokens: None,
+                    effort: None,
                 };
                 fell_back(serving, model)
             }
@@ -2165,6 +2239,7 @@ impl Routing {
             tier: tier.id.clone(),
             predicted: Some(pick.model.clone()),
             target_prefix_tokens: None,
+            effort: None,
             model: pick.model,
             reason,
         };
@@ -3094,29 +3169,144 @@ rules:
         assert_eq!(stated.switch_threshold_usd, 0.02);
     }
 
-    /// The `NormalizationNotes` failure, refused. A tier that says `high` and
-    /// gets whatever the client sent is not the tier that was configured, and
-    /// nothing about the traffic would say so.
+    // --- effort floors (effort-routing.md) -----------------------------------
+
+    /// What the field used to be refused for -- a field that parses and does
+    /// nothing -- is what it no longer is: it is the option's floor.
     #[test]
-    fn effort_is_refused_at_load_rather_than_ignored() {
-        let with_effort: Routing = serde_yaml::from_str(
+    fn a_tier_option_names_the_rung_it_serves_at_least() {
+        let routing = routing(
             r#"
 model_id: tuneloop-auto
 default_tier: t1
 tiers:
   - id: t1
-    options: [{model: bedrock-claude-opus-5, effort: high}]
+    options: [{model: claude-haiku-4-5, effort: medium}, {model: bedrock-claude-haiku-4-5}]
 "#,
-        )
-        .expect("parses");
-        let error = with_effort
-            .check()
-            .expect_err("a field that parses and does nothing is the failure to avoid");
+        );
+        assert_eq!(routing.tiers[0].options[0].effort, Some(Effort::Medium));
+        assert_eq!(routing.tiers[0].options[1].effort, None);
+    }
+
+    #[test]
+    fn a_rung_the_ladder_does_not_know_does_not_parse() {
+        let parsed = serde_yaml::from_str::<Routing>(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: claude-opus-5, effort: colossal}]
+"#,
+        );
+        assert!(parsed.is_err(), "{parsed:?}");
+    }
+
+    /// §1's table, and the two edges §2 settles: the client's escalation is
+    /// never swallowed below a floor, and an explicit `none` is a rung like any
+    /// other -- a floor re-enables thinking.
+    #[test]
+    fn the_rung_served_is_the_floor_or_the_ask_whichever_is_dearer() {
+        let routing = routing(
+            r#"
+model_id: tuneloop-auto
+default_tier: t2
+tiers:
+  - id: t1
+    options: [{model: floored, effort: medium}]
+  - id: t2
+    options: [{model: open}]
+"#,
+        );
+        for (model, ask, served) in [
+            ("floored", None, Some(Effort::Medium)),
+            ("floored", Some(Effort::Low), Some(Effort::Medium)),
+            ("floored", Some(Effort::None), Some(Effort::Medium)),
+            ("floored", Some(Effort::Medium), Some(Effort::Medium)),
+            ("floored", Some(Effort::XHigh), Some(Effort::XHigh)),
+            ("open", Some(Effort::Low), Some(Effort::Low)),
+            ("open", Some(Effort::None), Some(Effort::None)),
+            ("open", None, None),
+            // A model in no tier has no floor either: the ask as sent.
+            ("elsewhere", Some(Effort::High), Some(Effort::High)),
+        ] {
+            assert_eq!(
+                routing.effective_effort(model, ask),
+                served,
+                "{model} asked {ask:?}"
+            );
+        }
+    }
+
+    /// The rung rides the route, for whichever model the decision landed on.
+    #[test]
+    fn a_route_carries_the_rung_its_model_serves_at() {
+        let routing = routing(
+            r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: floored, effort: medium}]
+"#,
+        );
+        let asked = |effort| Demands {
+            effort,
+            ..Demands::default()
+        };
+        let decided = |demands: &Demands| {
+            routing.resolve(
+                decides(Classification::NotAttempted, Incumbent::None),
+                &unpriced,
+                demands,
+            )
+        };
+        assert_eq!(decided(&asked(None)).effort, Some(Effort::Medium));
+        assert_eq!(decided(&asked(Some(Effort::Max))).effort, Some(Effort::Max));
+        let inherited = routing.resolve(found("floored"), &unpriced, &asked(Some(Effort::High)));
+        assert_eq!(inherited.effort, Some(Effort::High));
+    }
+
+    /// §5. The refusal the field used to get is spent on capability: a floor
+    /// the model cannot serve is a config that would clamp every request it
+    /// governs below the rung it says, on both wires.
+    #[test]
+    fn a_floor_the_model_cannot_serve_is_refused_at_load() {
+        let registry = registry(
+            r#"
+providers:
+  - id: anthropic
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models:
+      - id: capped
+        reasoning_effort_levels: [low, medium, high]
+      - id: claude-haiku-4-5
+        supports_effort: false
+"#,
+        );
+        let ladder = |option: &str| {
+            routing(&format!(
+                "model_id: tuneloop-auto\ndefault_tier: t1\ntiers:\n  - id: t1\n    options: [{option}]\n"
+            ))
+        };
+        let error = ladder("{model: capped, effort: xhigh}")
+            .check_servable(&registry)
+            .expect_err("capped tops out at high");
         assert!(
-            matches!(error, RoutingError::EffortUnsupported { ref effort, .. } if effort == "high"),
+            matches!(error, RoutingError::EffortUnservable { ref tier, ref model, effort }
+                if tier == "t1" && model == "capped" && effort == Effort::XHigh),
             "{error:?}"
         );
-        assert!(error.to_string().contains("cache key"), "{error}");
+        assert!(error.to_string().contains("xhigh"), "{error}");
+
+        ladder("{model: capped, effort: high}")
+            .check_servable(&registry)
+            .expect("a declared rung");
+        // Restated, which is the remedy layer doing its job.
+        ladder("{model: claude-haiku-4-5, effort: medium}")
+            .check_servable(&registry)
+            .expect("haiku restates every rung");
     }
 
     fn check_error(yaml: &str) -> RoutingError {

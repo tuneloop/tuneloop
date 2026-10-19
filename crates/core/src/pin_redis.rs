@@ -150,6 +150,8 @@ mod redis_backed {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .into(),
             context_tokens: Some(184_320),
+            effort_asked: Some(crate::translate::Effort::XHigh),
+            effort_applied: Some(crate::translate::Effort::High),
         }
     }
 

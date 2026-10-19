@@ -325,6 +325,7 @@ pub(crate) mod tests {
             predicted_model: None,
             target_prefix_tokens: None,
             route_effort_requested: None,
+            route_effort_applied: None,
         }
     }
 

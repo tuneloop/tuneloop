@@ -9,7 +9,9 @@ implementation departed from the design below. The design text is left as it
 was written, so the reasoning can still be read against the result. It depends
 on auto-routing's R0–R5, which are done, and on nothing in tier-fallback.
 **S4 — `predicted_complexity` joined the line** once auto-routing R6 gave the
-pin a second label; see the note at the end of §5.
+pin a second label; see the note at the end of §5. **S5 — the reasoning rung
+joined it** with effort-aware routing (`docs/effort-routing.md` §9): the rung
+the lineage is served at sits beside the tier, read from `effort.applied`.
 
 ## 1. What this is
 
@@ -17,10 +19,12 @@ A Claude Code statusline that names the model auto-routing chose, the task type
 it was classified as, and the tier that pair sits in:
 
 ```
-◆ auto → bedrock-claude-opus-5 · t3 · coding:plan/substantial
+◆ auto → bedrock-claude-opus-5 · t3 · high · coding:plan/substantial
 ```
 
-with the tier coloured by rank, so relative spend is legible without reading it.
+with the tier coloured by rank, so relative spend is legible without reading it,
+and the reasoning rung beside it: the tier's floor or the developer's own
+`/effort`, whichever is dearer, after the model's ceiling.
 
 The data already exists. `Pin { model, task_type }` (`pin.rs:75-85`) is exactly
 the pair, stored per lineage, written on every routed request. What is missing is
@@ -340,12 +344,15 @@ differently too.
   "task_type": "coding:plan",
   "predicted_complexity": "substantial",
   "tier": { "id": "t3", "rank": 2, "of": 3 },
+  "effort": { "requested": "xhigh", "applied": "high" },
   "state": "pinned"
 }
 ```
 
 `state` is one of `pinned`, `no_decision`, `unavailable`. `tier` is `null` for a
-model in no tier (§3.3). `rank` and `of` travel together so the script colours by
+model in no tier (§3.3). `effort` is the rung the deciding turn asked for and the
+one the lineage is served at; each half is `null` where nothing was asked or
+applied, and the whole of it is `null` on the two states with no pin. `rank` and `of` travel together so the script colours by
 position rather than by a tier id it would otherwise have to know the meaning of.
 
 ### 4.3 The script
@@ -370,7 +377,8 @@ Each rung is a shorter true statement, and the bottom rung is still not blank:
 
 | Condition | Line |
 |---|---|
-| Pin read | `◆ auto → bedrock-claude-opus-5 · t3 · coding:plan/substantial` |
+| Pin read | `◆ auto → bedrock-claude-opus-5 · t3 · high · coding:plan/substantial` |
+| No rung applied | `◆ auto → bedrock-claude-opus-5 · t3 · coding:plan/substantial` |
 | Model in no tier | `◆ auto → gpt-6-astra · coding:plan/substantial` |
 | No classifier label yet | `◆ auto → claude-haiku-4-5 · t1` |
 | `no_decision` (§3.4) | `◆ auto · no decision held` |

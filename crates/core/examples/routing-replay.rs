@@ -230,6 +230,10 @@ fn main() {
                     // number that looks answered. Recording it would mean
                     // adding the column to the extract first.
                     context_tokens: None,
+                    // The extract carries no reasoning rungs, and nothing here
+                    // scores them.
+                    effort_asked: None,
+                    effort_applied: None,
                 },
                 pin_ttl_ms(&anchors),
                 // `message_start`, the clock R0 moved observations to, so the

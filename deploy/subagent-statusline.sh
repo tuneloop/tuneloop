@@ -222,10 +222,10 @@ write_line() {
 # joined to the task's own label by the caller instead, so a task with no
 # label still reads correctly on its own.
 render_suffix() {
-  local response="$1" state model task complexity tier_id fields
+  local response="$1" state model task complexity tier_id effort fields
 
   fields=$(printf '%s' "$response" \
-    | json_fields state model task_type predicted_complexity tier.id)
+    | json_fields state model task_type predicted_complexity tier.id effort.applied)
   if [ -z "$fields" ]; then
     printf '%s' "$LINE_UNAVAILABLE"
     return 0
@@ -237,6 +237,7 @@ render_suffix() {
     IFS= read -r task
     IFS= read -r complexity
     IFS= read -r tier_id
+    IFS= read -r effort
   } <<EOF
 $fields
 EOF
@@ -255,6 +256,10 @@ EOF
   local line="$MARK → $model"
   if [ -n "$tier_id" ]; then
     line="$line · $tier_id"
+  fi
+  # The rung served, as statusline.sh renders it.
+  if [ -n "$effort" ]; then
+    line="$line · $effort"
   fi
   if [ -n "$task" ]; then
     if [ -n "$complexity" ]; then

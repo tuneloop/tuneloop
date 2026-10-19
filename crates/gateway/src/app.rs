@@ -12,7 +12,9 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable, Warmth};
-use tuneloop_core::capability::{tokens_from_bytes, Capabilities, Demands, THINKING_BINDING_BETA};
+use tuneloop_core::capability::{
+    ask_effort, tokens_from_bytes, Capabilities, Demands, THINKING_BINDING_BETA,
+};
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
 use tuneloop_core::health::{
@@ -36,7 +38,7 @@ use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use crate::orgs::{OrgRuntime, Orgs};
 use tuneloop_core::config::{Billing, Credential, Transport};
 use tuneloop_core::record::{anthropic_limits_from, redact_headers, AnthropicLimits};
-use tuneloop_core::translate::{self, Encoder, Upstream};
+use tuneloop_core::translate::{self, Effort, Encoder, Upstream};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
 #[derive(Clone)]
@@ -496,6 +498,14 @@ async fn route(
         // (`tier_of` says so), and the renderer must show a line with no tier
         // rather than invent a rank for it.
         "tier": tier,
+        // effort-routing.md §9: the rung the next call is served at, and the
+        // one the deciding turn asked for. Nested rather than two top-level
+        // fields because the statusline reads dotted paths; each half is null
+        // where nothing was asked or applied.
+        "effort": {
+            "requested": pin.effort_asked.map(Effort::as_str),
+            "applied": pin.effort_applied.map(Effort::as_str),
+        },
         "state": "pinned",
     }))
     .into_response()
@@ -510,6 +520,7 @@ fn route_state(state: &str) -> Response {
         "predicted_complexity": serde_json::Value::Null,
         "signals": serde_json::Value::Null,
         "tier": serde_json::Value::Null,
+        "effort": serde_json::Value::Null,
         "state": state,
     }))
     .into_response()
@@ -598,7 +609,7 @@ async fn count_tokens(
 
     let route = match key.org.routing_for(&model) {
         Some(routing) => {
-            let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
+            let (pin, pinned) = read_pin(&*state.pins, &mut in_flight).await;
             let models = RegistryModels::new(
                 &key.org.registry,
                 &key.org_id,
@@ -618,7 +629,7 @@ async fn count_tokens(
             // Code sends several of per turn.
             let mut demands = Demands::default();
             demands.sized_at_least(tokens_from_bytes(body.len()));
-            if let Some(tokens) = sized {
+            if let Some(tokens) = pinned.and_then(|pin| pin.context_tokens) {
                 demands.sized_at_least(tokens);
             }
             Some(routing.resolve(Basis::Inherited(pin), &models, &demands))
@@ -1152,7 +1163,13 @@ async fn proxy(
                             incumbent: Incumbent::None,
                         },
                         &models,
-                        &Demands::default(),
+                        // The rung only: nothing else here asks what the body
+                        // needs, and without it the default tier's floor would
+                        // be written over the client's own ask.
+                        &Demands {
+                            effort: demands.effort,
+                            ..Demands::default()
+                        },
                     )
                 };
                 resolution = key.org.registry.resolve(&held.model, wire);
@@ -1179,8 +1196,20 @@ async fn proxy(
     // remedied for a stranger. `Bytes` is refcounted, so keeping it is a clone
     // of a pointer.
     let client_body = body.clone();
-    let (body, remedies) = reshape(&resolved.capabilities, wire, body);
-    in_flight.remedies_applied = remedies;
+    let reshaped = reshape(
+        &resolved.capabilities,
+        wire,
+        body,
+        route.as_ref().and_then(|route| route.effort),
+        in_flight.effort_requested,
+    );
+    let body = reshaped.body;
+    in_flight.remedies_applied = reshaped.remedies;
+    // Routed traffic only: a named request is served at whatever it asked,
+    // and §9 keeps the column null there.
+    if route.is_some() {
+        in_flight.effort_applied = reshaped.effort;
+    }
 
     in_flight.record_route(route.clone());
 
@@ -1318,9 +1347,17 @@ async fn proxy(
     in_flight.record_route(Some(next.clone()));
     // Reshaped afresh for the sibling, from the client's bytes, and recorded
     // over whatever the refused attempt needed: the row describes the attempt
-    // that served.
-    let (body, remedies) = reshape(&resolved.capabilities, wire, client_body);
-    in_flight.remedies_applied = remedies;
+    // that served. At the sibling's rung, which `divert` set from its option.
+    let reshaped = reshape(
+        &resolved.capabilities,
+        wire,
+        client_body,
+        next.effort,
+        in_flight.effort_requested,
+    );
+    let body = reshaped.body;
+    in_flight.remedies_applied = reshaped.remedies;
+    in_flight.effort_applied = reshaped.effort;
 
     // One hop, not a walk (§4.4). A second refusal is recorded and returned: if
     // two options in a tier are both refusing, the memo now has both of them and
@@ -1458,8 +1495,10 @@ async fn alias_failover(
     let mut timings = refused.timings;
     timings.redispatched();
     in_flight.failover_status = Some(refused.status);
-    let (body, remedies) = reshape(&resolved.capabilities, protocol, client_body);
-    in_flight.remedies_applied = remedies;
+    // A bare alias is not routed, so there is no rung to serve at.
+    let reshaped = reshape(&resolved.capabilities, protocol, client_body, None, None);
+    let body = reshaped.body;
+    in_flight.remedies_applied = reshaped.remedies;
 
     match relay(
         state,
@@ -1600,9 +1639,17 @@ async fn route_auto(
     }
 
     if turn.inherits() {
-        let (pin, sized) = read_pin(pins, in_flight).await;
-        if let Some(tokens) = sized {
+        let (pin, pinned) = read_pin(pins, in_flight).await;
+        if let Some(tokens) = pinned.as_ref().and_then(|pin| pin.context_tokens) {
             demands.sized_at_least(tokens);
+        }
+        // §6: a continuation is served at the rung its decision applied, not
+        // at its own ask -- every call in the turn then sends the bytes the
+        // first one did, and reads the cache it wrote. It reaches routing as
+        // the request's demand, so the option's floor and the model's
+        // capabilities are asked about the rung that will actually be sent.
+        if let Some(applied) = pinned.and_then(|pin| pin.effort_applied) {
+            demands.effort = Some(applied);
         }
         let basis = match turn {
             Turn::Indeterminate => Basis::Indeterminate(pin),
@@ -1750,30 +1797,74 @@ async fn route_auto(
 /// vocabulary, and a body that will be translated is checked again in the
 /// upstream's by [`reshape_translated`].
 ///
+/// `effort` is the rung routing decided to serve at ([`Route::effort`]), and
+/// `asked` the one the body already carries. Where they differ, the route's is
+/// written into the body first -- an option's floor, or a continuation's
+/// pinned rung -- and the remedies then run on that.
+///
 /// Returns the original bytes unless a remedy actually fired.
-fn reshape(capabilities: &Capabilities, wire: Wire, body: Bytes) -> (Bytes, Vec<String>) {
-    if !capabilities.may_need_remedy(&body) {
-        return (body, Vec::new());
+fn reshape(
+    capabilities: &Capabilities,
+    wire: Wire,
+    body: Bytes,
+    effort: Option<Effort>,
+    asked: Option<Effort>,
+) -> Reshaped {
+    // The rung goes into the body only where the client's own ask is not
+    // already it. That keeps the parse off the common case: Claude Code sends
+    // its rung on every call, and it is usually at or above any floor.
+    let write = effort.filter(|rung| Some(*rung) != asked);
+    let untouched = |body| Reshaped {
+        body,
+        remedies: Vec::new(),
+        effort: asked,
+    };
+    if write.is_none() && !capabilities.may_need_remedy(&body) {
+        return untouched(body);
     }
     let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return (body, Vec::new());
+        return untouched(body);
     };
-    let Some(plan) = capabilities.plan(&Demands::of(&parsed)) else {
+    // Before the plan, so the remedies translate the rung being served rather
+    // than the client's raw ask (effort-routing.md §4).
+    let written = write.and_then(|rung| ask_effort(&mut parsed, wire, rung));
+    let demands = Demands::of(&parsed);
+    let Some(plan) = capabilities.plan(&demands) else {
         // A gap with no remedy. Routing declines such a model, so on routed
         // traffic this is a disagreement between the two; on named traffic it
         // is a request for something this model does not do. Either way the
         // upstream is the authority, and gets what the client sent -- the same
         // answer every other unreadable-body path gives.
-        return (body, Vec::new());
+        return untouched(body);
     };
-    if plan.is_empty() {
-        return (body, Vec::new());
+    let remedies = plan.apply(&mut parsed, wire);
+    let served = plan.served_effort(written.or(demands.effort), wire);
+    if written.is_none() && remedies.is_empty() {
+        return Reshaped {
+            body,
+            remedies,
+            effort: served,
+        };
     }
-    let applied = plan.apply(&mut parsed, wire);
     match serde_json::to_vec(&parsed) {
-        Ok(rewritten) if !applied.is_empty() => (Bytes::from(rewritten), applied),
-        _ => (body, Vec::new()),
+        Ok(rewritten) => Reshaped {
+            body: Bytes::from(rewritten),
+            remedies,
+            effort: served,
+        },
+        Err(_) => untouched(body),
     }
+}
+
+/// What [`reshape`] made of a body.
+struct Reshaped {
+    body: Bytes,
+    /// Each remedy's record entry -- see `Plan::apply`.
+    remedies: Vec<String>,
+    /// The rung the body asks for as it leaves: the route's, as the wire
+    /// spells it and after the model's clamp. What a routed row records as
+    /// `route_effort_applied`, and what the pin carries to every continuation.
+    effort: Option<Effort>,
 }
 
 /// [`reshape`], on a body translated into `wire` rather than the client's own.
@@ -1790,7 +1881,8 @@ fn reshape_translated(
     body: Vec<u8>,
 ) -> (Bytes, Vec<String>) {
     if wire == Wire::AnthropicMessages {
-        return reshape(capabilities, wire, Bytes::from(body));
+        let reshaped = reshape(capabilities, wire, Bytes::from(body), None, None);
+        return (reshaped.body, reshaped.remedies);
     }
     if capabilities.reasoning_effort_levels.is_none()
         || !body
@@ -2237,11 +2329,15 @@ impl Incumbency {
 /// what the capture task finds later, asking about the same instant from the
 /// other side of a queue. See [`InFlight::pin_read`].
 ///
-/// The size comes back beside the lookup rather than in it, for the reason
+/// The pin comes back beside the lookup rather than in it, for the reason
 /// [`incumbent_of`] gives: [`PinLookup`] is what the branch table decides on,
-/// and how big the conversation is decides nothing there -- it is a demand,
-/// and it reaches the decision the way every other demand does.
-async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, Option<u64>) {
+/// and what else the pin carries -- how big the conversation is, the rung it
+/// was served at -- decides nothing there. Each is a demand, and reaches the
+/// decision the way every other demand does.
+async fn read_pin(
+    pins: &dyn PinTable,
+    in_flight: &mut InFlight,
+) -> (PinLookup, Option<tuneloop_core::pin::Pin>) {
     // No session, so no pin: see `Lineage::is_anonymous`. Nothing was looked
     // up, so nothing is recorded either -- `pin_hit` counts lookups, and a
     // request that could not have had a pin is not a miss.
@@ -2250,8 +2346,8 @@ async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, 
     }
     let key = PinKey::new(&in_flight.org_id, &in_flight.lineage);
     let read = pins.read(&key, in_flight.received_at_ms).await;
-    let (lookup, sized) = match read {
-        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
+    let (lookup, pin) = match read {
+        Ok(Some(pin)) => (PinLookup::Found(pin.model.clone()), Some(pin)),
         Ok(None) => (PinLookup::Missing, None),
         Err(error) => {
             // Degraded, not failed. A Redis blip must not take a developer's
@@ -2263,7 +2359,7 @@ async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, 
         }
     };
     in_flight.pin_read = Some(lookup.clone());
-    (lookup, sized)
+    (lookup, pin)
 }
 
 /// Decide how the upstream request gets its credential, or refuse to send it.
@@ -3263,6 +3359,9 @@ fn request_id(headers: &HeaderMap) -> Option<String> {
 pub const ROUTE_MODEL_HEADER: &str = "x-tuneloop-route-model";
 /// What the request-path classifier called the ask, on the response itself.
 pub const TASK_TYPE_HEADER: &str = "x-tuneloop-task-type";
+/// The reasoning rung the request was served at, after the tier's floor and
+/// the model's clamp (effort-routing.md §9). Absent where none was applied.
+pub const ROUTE_EFFORT_HEADER: &str = "x-tuneloop-route-effort";
 
 /// What served this request, for the two headers above.
 ///
@@ -3283,6 +3382,9 @@ struct ServedBy {
     /// `None` on named traffic, on a continuation, and on any turn whose
     /// classifier did not answer. Absent rather than guessed.
     task_type: Option<String>,
+    /// The rung a routed request was served at. `None` on named traffic and
+    /// wherever none was applied.
+    effort: Option<Effort>,
 }
 
 impl ServedBy {
@@ -3295,6 +3397,7 @@ impl ServedBy {
                 .classified
                 .as_ref()
                 .and_then(|outcome| outcome.labels.as_ref()?.get("task_type").cloned()),
+            effort: in_flight.effort_applied,
         }
     }
 
@@ -3312,6 +3415,9 @@ impl ServedBy {
         set(ROUTE_MODEL_HEADER, &self.model);
         if let Some(task_type) = &self.task_type {
             set(TASK_TYPE_HEADER, task_type);
+        }
+        if let Some(effort) = self.effort {
+            set(ROUTE_EFFORT_HEADER, effort.as_str());
         }
     }
 }
@@ -3575,6 +3681,7 @@ mod tests {
             reason: RouteReason::DefaultTier,
             predicted: Some("claude-opus-5".to_string()),
             target_prefix_tokens: None,
+            effort: None,
         }));
         flight
     }
@@ -4191,9 +4298,9 @@ mod tests {
         let body = Bytes::from_static(
             br#"{"model":"h","input":"Say hi","stream":true,"reasoning":{"effort":"high"}}"#,
         );
-        let (out, remedies) = reshape(&haiku, Wire::OpenaiResponses, body.clone());
-        assert_eq!(out, body);
-        assert!(remedies.is_empty(), "{remedies:?}");
+        let reshaped = reshape(&haiku, Wire::OpenaiResponses, body.clone(), None, None);
+        assert_eq!(reshaped.body, body);
+        assert!(reshaped.remedies.is_empty(), "{:?}", reshaped.remedies);
     }
 
     /// `thinking.block_binding` only parses with its beta. On an HTTP
@@ -4477,6 +4584,7 @@ providers:
                 model: "claude-haiku-4-5".to_string(),
                 signals: Default::default(),
                 context_tokens,
+                ..Default::default()
             },
             5 * 60 * 1000,
             flight.received_at_ms,
@@ -5765,6 +5873,287 @@ providers:
         server.abort();
     }
 
+    // --- effort floors, end to end (effort-routing.md) -----------------------
+
+    /// A routed gateway whose upstream records every body it is handed, over a
+    /// ladder whose tiers each exercise one way a rung is served: `floored`
+    /// takes it as written, `capped` clamps above `high`, `haiku` restates it
+    /// as a budget, and `codexy` is reached by a Codex client on its own wire.
+    ///
+    /// No classifier, so every decision lands on `default_tier` -- which is
+    /// the parameter, and is how each test picks the option it is about.
+    async fn effort_app(
+        default_tier: &str,
+        pins: Arc<tuneloop_core::pin::LocalPins>,
+    ) -> (
+        Router,
+        Arc<std::sync::Mutex<Vec<Bytes>>>,
+        tokio::sync::mpsc::Receiver<crate::capture::Captured>,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+    ) {
+        let seen: Arc<std::sync::Mutex<Vec<Bytes>>> = Arc::default();
+        let (on_messages, on_responses) = (seen.clone(), seen.clone());
+        let stub = Router::new()
+            .route(
+                "/a/v1/messages",
+                post(move |body: Bytes| async move {
+                    on_messages.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({
+                        "id": "msg", "type": "message", "role": "assistant",
+                        "content": [], "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    }))
+                }),
+            )
+            .route(
+                "/r/v1/responses",
+                post(move |body: Bytes| async move {
+                    on_responses.lock().unwrap().push(body);
+                    (
+                        [(http::header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                r#"
+providers:
+  - id: a
+    wire: anthropic_messages
+    base_url: http://127.0.0.1:{port}/a
+    models:
+      - floored
+      - {{id: capped, reasoning_effort_levels: [low, medium, high]}}
+      - {{id: haiku, supports_effort: false, supports_adaptive_thinking: false}}
+  - id: r
+    wire: openai_responses
+    base_url: http://127.0.0.1:{port}/r
+    models: [codexy]
+routing:
+  model_id: tuneloop-auto
+  default_tier: {default_tier}
+  tiers:
+    - id: floor
+      options: [{{model: floored, effort: medium}}]
+    - id: clamp
+      options: [{{model: capped}}]
+    - id: restate
+      options: [{{model: haiku, effort: medium}}]
+    - id: codex
+      options: [{{model: codexy, effort: high}}]
+"#
+            ),
+            "test",
+        )
+        .expect("parses");
+        let routing = config.routing.clone().expect("a ladder");
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .expect("resolves");
+        let (capture, records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).expect("builds"), Some(routing)),
+            pins,
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        (app, seen, records, server)
+    }
+
+    /// Send a routed body, and return what the upstream was handed, the
+    /// response's headers, and what the capture recorded.
+    async fn served_at(
+        app: &Router,
+        path: &str,
+        body: &str,
+        seen: &std::sync::Mutex<Vec<Bytes>>,
+        records: &mut tokio::sync::mpsc::Receiver<crate::capture::Captured>,
+    ) -> (serde_json::Value, HeaderMap, crate::capture::Captured) {
+        use tower::ServiceExt;
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .header("x-claude-code-session-id", "sess-effort")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let raw = seen.lock().unwrap().pop().expect("the upstream was asked");
+        let upstream = serde_json::from_slice(&raw).expect("JSON upstream");
+        (upstream, headers, recorded)
+    }
+
+    /// A developer's ask, asking `effort` (or nothing).
+    fn effort_ask(effort: Option<&str>) -> String {
+        let config = effort
+            .map(|e| format!(r#""output_config":{{"effort":"{e}"}},"#))
+            .unwrap_or_default();
+        format!(
+            r#"{{"model":"tuneloop-auto","max_tokens":16000,"stream":false,{config}
+            "messages":[{{"role":"user","content":[{{"type":"text","text":"go"}}]}}]}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn a_floor_is_served_to_a_request_that_asked_for_nothing() {
+        use tuneloop_core::translate::Effort;
+        let (app, seen, mut records, server) = effort_app("floor", Arc::default()).await;
+        let (upstream, headers, recorded) =
+            served_at(&app, "/v1/messages", &effort_ask(None), &seen, &mut records).await;
+        assert_eq!(
+            upstream["output_config"],
+            serde_json::json!({"effort": "medium"})
+        );
+        assert_eq!(headers.get(ROUTE_EFFORT_HEADER).unwrap(), "medium");
+        assert_eq!(recorded.in_flight.effort_requested, None);
+        assert_eq!(recorded.in_flight.effort_applied, Some(Effort::Medium));
+        server.abort();
+    }
+
+    /// The client's own escalation is never swallowed below the floor -- and
+    /// an ask the floor does not change keeps the client's bytes.
+    #[tokio::test]
+    async fn an_ask_above_the_floor_goes_as_sent() {
+        use tuneloop_core::translate::Effort;
+        let (app, seen, mut records, server) = effort_app("floor", Arc::default()).await;
+        let (upstream, headers, recorded) = served_at(
+            &app,
+            "/v1/messages",
+            &effort_ask(Some("xhigh")),
+            &seen,
+            &mut records,
+        )
+        .await;
+        assert_eq!(upstream["output_config"]["effort"], "xhigh");
+        assert_eq!(headers.get(ROUTE_EFFORT_HEADER).unwrap(), "xhigh");
+        assert_eq!(recorded.in_flight.effort_requested, Some(Effort::XHigh));
+        assert_eq!(recorded.in_flight.effort_applied, Some(Effort::XHigh));
+        server.abort();
+    }
+
+    /// §6's continuation rule, and the answer to the cache-key objection: the
+    /// turn's calls are served at the rung its decision applied, whatever the
+    /// continuation's own ask says.
+    #[tokio::test]
+    async fn a_continuation_is_served_at_the_rung_its_pin_recorded() {
+        use tuneloop_core::translate::Effort;
+        let pins = Arc::new(tuneloop_core::pin::LocalPins::new());
+        let flight = InFlight::begin(
+            TENANT,
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &session_header("sess-effort"),
+        );
+        pins.write(
+            &PinKey::new(TENANT, &flight.lineage),
+            &tuneloop_core::pin::Pin {
+                // A model with no ladder, so nothing but the pin can lower the
+                // ask: `capped` would clamp it to `high` on its own.
+                model: "floored".to_string(),
+                effort_asked: Some(Effort::XHigh),
+                effort_applied: Some(Effort::High),
+                ..Default::default()
+            },
+            5 * 60 * 1000,
+            flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+        let (app, seen, mut records, server) = effort_app("floor", pins).await;
+        let body = continuation("ok").replace(
+            r#""max_tokens":1024,"#,
+            r#""max_tokens":1024,"output_config":{"effort":"xhigh"},"#,
+        );
+        let (upstream, _, recorded) =
+            served_at(&app, "/v1/messages", &body, &seen, &mut records).await;
+        assert_eq!(recorded.in_flight.route_model.as_deref(), Some("floored"));
+        assert_eq!(upstream["output_config"]["effort"], "high");
+        assert_eq!(recorded.in_flight.effort_requested, Some(Effort::XHigh));
+        assert_eq!(recorded.in_flight.effort_applied, Some(Effort::High));
+        server.abort();
+    }
+
+    /// A ceiling below the ask clamps down to it, and the row says so:
+    /// requested and applied differ.
+    #[tokio::test]
+    async fn an_ask_above_the_ceiling_is_served_at_the_ceiling() {
+        use tuneloop_core::translate::Effort;
+        let (app, seen, mut records, server) = effort_app("clamp", Arc::default()).await;
+        let (upstream, headers, recorded) = served_at(
+            &app,
+            "/v1/messages",
+            &effort_ask(Some("max")),
+            &seen,
+            &mut records,
+        )
+        .await;
+        assert_eq!(upstream["output_config"]["effort"], "high");
+        assert_eq!(headers.get(ROUTE_EFFORT_HEADER).unwrap(), "high");
+        assert_eq!(recorded.in_flight.effort_requested, Some(Effort::Max));
+        assert_eq!(recorded.in_flight.effort_applied, Some(Effort::High));
+        server.abort();
+    }
+
+    /// Haiku takes no `effort`, so its floor arrives as the budget that rung
+    /// means -- §4's `to_thinking_budget(effective)`.
+    #[tokio::test]
+    async fn a_floor_on_a_model_that_restates_arrives_as_its_budget() {
+        use tuneloop_core::translate::Effort;
+        let (app, seen, mut records, server) = effort_app("restate", Arc::default()).await;
+        let (upstream, _, recorded) =
+            served_at(&app, "/v1/messages", &effort_ask(None), &seen, &mut records).await;
+        assert_eq!(
+            upstream["thinking"],
+            serde_json::json!({"type": "enabled", "budget_tokens": 2048})
+        );
+        assert!(upstream.get("output_config").is_none(), "{upstream}");
+        assert_eq!(
+            recorded.in_flight.remedies_applied,
+            ["legacy_thinking:2048"]
+        );
+        assert_eq!(recorded.in_flight.effort_applied, Some(Effort::Medium));
+        server.abort();
+    }
+
+    /// The floor in Codex's own spelling, on Codex's own wire.
+    #[tokio::test]
+    async fn a_floor_reaches_a_codex_body_as_reasoning_effort() {
+        use tuneloop_core::translate::Effort;
+        let (app, seen, mut records, server) = effort_app("codex", Arc::default()).await;
+        let body = r#"{"model":"tuneloop-auto","stream":true,"reasoning":{"summary":"auto"},
+            "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}]}"#;
+        let (upstream, headers, recorded) =
+            served_at(&app, "/v1/responses", body, &seen, &mut records).await;
+        assert_eq!(
+            upstream["reasoning"],
+            serde_json::json!({"summary": "auto", "effort": "high"})
+        );
+        assert_eq!(headers.get(ROUTE_EFFORT_HEADER).unwrap(), "high");
+        assert_eq!(recorded.in_flight.effort_applied, Some(Effort::High));
+        server.abort();
+    }
+
     /// A tool result coming back, which is what makes this a continuation
     /// rather than a developer ask -- so it inherits the pin instead of
     /// deciding, and takes the branch these tests are about.
@@ -6800,6 +7189,7 @@ providers:
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .into(),
                 context_tokens: None,
+                ..Default::default()
             },
             5 * 60 * 1000,
             main_flight.received_at_ms,
@@ -6821,6 +7211,7 @@ providers:
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .into(),
                 context_tokens: None,
+                ..Default::default()
             },
             5 * 60 * 1000,
             sub_flight.received_at_ms,
@@ -6883,6 +7274,7 @@ providers:
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .into(),
                 context_tokens: Some(41_928),
+                ..Default::default()
             },
             5 * 60 * 1000,
             flight.received_at_ms,
@@ -6912,6 +7304,56 @@ providers:
         assert_eq!(body["state"], "no_decision");
         assert!(body["model"].is_null(), "{body}");
         assert!(body["tier"].is_null());
+        assert!(body.get("effort").is_some_and(|e| e.is_null()), "{body}");
+    }
+
+    /// §9: the rung the lineage is served at, beside the tier -- and the rung
+    /// it asked for, so a clamp or a raised floor is visible as the pair. A
+    /// pin that applied nothing says so with both halves null.
+    #[tokio::test]
+    async fn a_pinned_session_names_the_rung_it_is_served_at() {
+        use tuneloop_core::translate::Effort;
+        let pins = tuneloop_core::pin::LocalPins::new();
+        let at = |session: &str| {
+            InFlight::begin(
+                TENANT,
+                "tl_ab",
+                "POST",
+                "/v1/messages",
+                &session_header(session),
+            )
+        };
+        for (session, asked, applied) in [
+            ("sess-clamped", Some(Effort::XHigh), Some(Effort::High)),
+            ("sess-plain", None, None),
+        ] {
+            let flight = at(session);
+            pins.write(
+                &PinKey::new(TENANT, &flight.lineage),
+                &tuneloop_core::pin::Pin {
+                    model: "claude-haiku-4-5".to_string(),
+                    effort_asked: asked,
+                    effort_applied: applied,
+                    ..Default::default()
+                },
+                5 * 60 * 1000,
+                flight.received_at_ms,
+            )
+            .await
+            .unwrap();
+        }
+        let app = statusline_app(Arc::new(pins), Some(branch_tiers()));
+
+        let (_, clamped) = get_route(app.clone(), "session_id=sess-clamped").await;
+        assert_eq!(
+            clamped["effort"],
+            serde_json::json!({"requested": "xhigh", "applied": "high"})
+        );
+        let (_, plain) = get_route(app, "session_id=sess-plain").await;
+        assert_eq!(
+            plain["effort"],
+            serde_json::json!({"requested": null, "applied": null})
+        );
     }
 
     /// The distinction `pin.rs:122-128` exists for, carried through to the
@@ -6973,6 +7415,7 @@ providers:
                         .map(|(k, v)| (k.to_string(), v.to_string()))
                         .into(),
                     context_tokens: None,
+                    ..Default::default()
                 },
                 5 * 60 * 1000,
                 flight.received_at_ms,
@@ -7142,6 +7585,7 @@ providers:
             model: "claude-opus-5".to_string(),
             predicted: Some("claude-opus-5".to_string()),
             target_prefix_tokens: None,
+            effort: None,
             reason: RouteReason::DefaultTier,
         }));
 
@@ -7369,6 +7813,7 @@ providers:
                 model: "claude-haiku-4-5".to_string(),
                 signals: Default::default(),
                 context_tokens: None,
+                ..Default::default()
             },
             5 * 60 * 1000,
             flight.received_at_ms,

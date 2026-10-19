@@ -182,8 +182,10 @@ routing:
       options: [{{model: claude-haiku-4-5}}]
     - id: t2
       options: [{{model: claude-sonnet-5}}]
+    # A floor, so the rung the lineage is served at differs from the ask (the
+    # routed turn below asks for none) and has a value to show.
     - id: t3
-      options: [{{model: claude-opus-5}}]
+      options: [{{model: claude-opus-5, effort: high}}]
   rules:
     # A plan ask escalates to the top of the ladder. `default_tier` is t1, so a
     # decision that landed there instead would be visibly different -- which is
@@ -384,6 +386,12 @@ def main():
             "the tier is derived at read time, with rank and ladder size",
             tier.get("id") == "t3" and tier.get("rank") == 2 and tier.get("of") == 3,
             "{}".format(tier))]
+        # The rung rode the pin too, and the pair is what shows the floor: the
+        # turn asked for nothing and is served at t3's `high`.
+        failures += [not check(
+            "the endpoint names the rung served, beside the one asked",
+            (pinned or {}).get("effort") == {"requested": None, "applied": "high"},
+            "{}".format((pinned or {}).get("effort")))]
 
         # --- S3, and the agreement between the two halves --------------------
         headers = PROXY_HEADERS[-1] if PROXY_HEADERS else {}
@@ -397,6 +405,11 @@ def main():
             and headers.get("x-tuneloop-task-type") == (pinned or {}).get("task_type"),
             "{} / {}".format(headers.get("x-tuneloop-route-model"),
                              headers.get("x-tuneloop-task-type")))]
+        failures += [not check(
+            "and on the rung, which the header names as served",
+            headers.get("x-tuneloop-route-effort") == "high"
+            == ((pinned or {}).get("effort") or {}).get("applied"),
+            "{}".format(headers.get("x-tuneloop-route-effort")))]
 
         # --- auth ------------------------------------------------------------
         status, _ = get_route(SESSION, headers={})
@@ -426,6 +439,11 @@ def main():
         failures += [not check(
             "and the complexity rides alongside the task type, not apart from it",
             "coding:plan/" + COMPLEXITY in line,
+            "{!r}".format(line))]
+        # Beside the tier, before the labels: `· t3 · high · coding:plan/...`.
+        failures += [not check(
+            "and the rung served sits beside the tier",
+            "t3\x1b[0m · high · coding:plan" in line,
             "{!r}".format(line))]
         failures += [not check(
             "and quotes no dollar figure, though stdin offered one",

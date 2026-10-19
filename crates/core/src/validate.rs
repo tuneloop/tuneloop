@@ -4,8 +4,8 @@
 //! compiles normalized rows into a snapshot and asks *this* whether it is
 //! acceptable, rather than reimplementing the rules in TypeScript — because the
 //! rules are not small (a model may appear in at most one tier; overlapping
-//! rules must be comparable; `effort:` on a tier option parses only to be
-//! refused) and because two implementations of them would eventually disagree
+//! rules must be comparable; an `effort:` floor must be a rung its model can
+//! serve) and because two implementations of them would eventually disagree
 //! about what one tenant's configuration means.
 //!
 //! **It runs exactly the sequence the gateway runs**, which is the whole point:
@@ -98,10 +98,10 @@ impl ValidationReport {
 /// Every variant carries `message`, which is the `Display` text of the error it
 /// came from. That is not redundancy with the structured fields: several of
 /// these messages are the only place the *reason* is written down —
-/// [`RoutingError::EffortUnsupported`] explains that effort is part of the cache
-/// key and applying it at a turn seam misses on every continuation, which is
-/// not recoverable from a tier id and a string. The fields are what a form
-/// binds to; the message is what a person reads.
+/// [`RoutingError::EffortUnservable`] explains that every request the option
+/// governs would be clamped below the floor it names, which is not recoverable
+/// from a tier id and a rung. The fields are what a form binds to; the message
+/// is what a person reads.
 ///
 /// The variant names and fields track the Rust enums rather than the sketch in
 /// `docs/control-plane.md`, which wrote `tiers: ["t2","t3"]` where
@@ -298,8 +298,11 @@ pub enum ValidationError {
         tier: String,
         message: String,
     },
-    EffortUnsupported {
+    /// An `effort:` floor the option's model cannot serve (effort-routing.md
+    /// §5). `effort` is the rung's label.
+    EffortUnservable {
         tier: String,
+        model: String,
         effort: String,
         message: String,
     },
@@ -623,9 +626,14 @@ fn from_routing_error(err: RoutingError) -> ValidationError {
         E::NoTiers => ValidationError::NoTiers { message },
         E::DuplicateTier(tier) => ValidationError::DuplicateTier { tier, message },
         E::EmptyTier(tier) => ValidationError::EmptyTier { tier, message },
-        E::EffortUnsupported { tier, effort } => ValidationError::EffortUnsupported {
+        E::EffortUnservable {
             tier,
+            model,
             effort,
+        } => ValidationError::EffortUnservable {
+            tier,
+            model,
+            effort: effort.as_str().to_string(),
             message,
         },
         E::UnknownDefaultTier(tier) => ValidationError::UnknownDefaultTier { tier, message },
@@ -1392,23 +1400,38 @@ mod tests {
         }
     }
 
+    /// A floor is configuration that does something now, so a document naming
+    /// one publishes -- here on Haiku, which serves every rung by restatement.
     #[test]
-    fn effort_on_a_tier_option_is_refused_and_says_why() {
+    fn an_effort_floor_on_a_tier_option_validates() {
         let document = with(|d| routing(d)["tiers"][0]["options"][0]["effort"] = json!("high"));
+        let report = validate(document);
+        assert!(report.ok, "{report:?}");
+    }
+
+    #[test]
+    fn a_floor_its_model_cannot_serve_is_refused_and_says_which() {
+        let document = with(|d| {
+            d["providers"][0]["models"][0] = json!({
+                "id": "claude-opus-5",
+                "reasoning_effort_levels": ["low", "medium", "high"],
+            });
+            routing(d)["tiers"][1]["options"][0]["effort"] = json!("xhigh");
+        });
         match refusal(document) {
-            ValidationError::EffortUnsupported {
+            ValidationError::EffortUnservable {
                 tier,
+                model,
                 effort,
                 message,
             } => {
-                assert_eq!(tier, "t1");
-                assert_eq!(effort, "high");
-                // The prose is the reason this carries `message` at all: that
-                // effort is part of the cache key is not recoverable from a
-                // tier id and the word "high".
-                assert!(message.contains("cache"), "{message}");
+                assert_eq!(tier, "t3");
+                assert_eq!(model, "claude-opus-5");
+                assert_eq!(effort, "xhigh");
+                // Why it matters is not recoverable from the fields.
+                assert!(message.contains("clamped"), "{message}");
             }
-            other => panic!("expected EffortUnsupported, got {other:?}"),
+            other => panic!("expected EffortUnservable, got {other:?}"),
         }
     }
 

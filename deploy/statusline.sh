@@ -276,10 +276,11 @@ refresh_locked() {
 
 # Turn the endpoint's JSON into the line, or into the right rung of the ladder.
 render() {
-  local response="$1" state model task complexity tier_id rank of line fields
+  local response="$1" state model task complexity tier_id rank of effort line fields
 
   fields=$(printf '%s' "$response" \
-    | json_fields state model task_type predicted_complexity tier.id tier.rank tier.of)
+    | json_fields state model task_type predicted_complexity tier.id tier.rank tier.of \
+      effort.applied)
   if [ -z "$fields" ]; then
     printf '%s' "$LINE_UNAVAILABLE"
     return 0
@@ -294,6 +295,7 @@ render() {
     IFS= read -r tier_id
     IFS= read -r rank
     IFS= read -r of
+    IFS= read -r effort
   } <<EOF
 $fields
 EOF
@@ -317,6 +319,13 @@ EOF
   # `routing:` section returns for everything.
   if [ -n "$tier_id" ] && [ -n "$rank" ] && [ -n "$of" ]; then
     line="$line · $(tier_colour "$tier_id" "$rank" "$of")"
+  fi
+  # The reasoning rung the lineage is served at -- the tier's floor or the
+  # client's own `/effort`, whichever is dearer, after the model's ceiling
+  # (effort-routing.md §9). Absent where nothing was applied, and on a gateway
+  # older than the field, which a dotted path reads as empty.
+  if [ -n "$effort" ]; then
+    line="$line · $effort"
   fi
   # Absent until the classifier has labelled a turn on this lineage. The two
   # fields come from one classifier call (`classify.rs`'s `Labels`), so they

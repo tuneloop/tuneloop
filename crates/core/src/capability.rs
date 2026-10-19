@@ -629,6 +629,32 @@ impl Capabilities {
         Some(Plan { remedies })
     }
 
+    /// Whether this model can serve `rung` at all -- the one question
+    /// effort-aware routing asks (effort-routing.md §3).
+    ///
+    /// A model that refuses the `effort` slot serves a rung only by
+    /// restatement, so it serves it where the budget fits `max_tokens`. A
+    /// declared ladder serves its own rungs and nothing else: the clamp
+    /// *lowers* an ask, which is a different thing from serving it. Anything
+    /// undeclared serves everything, the module's one polarity rule.
+    ///
+    /// Not a question about the client's wire. Restatement is Anthropic's
+    /// vocabulary, and a body reaching an Anthropic model from an OpenAI client
+    /// is restated after translation, so both wires reach it.
+    pub fn serves_rung(&self, rung: Effort, max_tokens: Option<u64>) -> bool {
+        if self.supports_effort == Some(false) {
+            let demands = Demands {
+                effort: Some(rung),
+                max_tokens,
+                ..Demands::default()
+            };
+            return self.restated_reasoning(&demands).is_some();
+        }
+        self.reasoning_effort_levels
+            .as_ref()
+            .is_none_or(|levels| levels.contains(&rung))
+    }
+
     /// The dearest rung this model declares that is no dearer than `wanted`.
     fn highest_rung_under(&self, wanted: Effort) -> Option<Effort> {
         self.reasoning_effort_levels
@@ -704,6 +730,23 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The rung a body asking for `asked` is served at once this plan is
+    /// applied on `wire`: lowered where the plan clamps it, `none` where it
+    /// disables thinking, and otherwise the rung asked -- a restatement as a
+    /// budget says the same rung in other units.
+    pub fn served_effort(&self, asked: Option<Effort>, wire: Wire) -> Option<Effort> {
+        let served = self
+            .remedies
+            .iter()
+            .find_map(|remedy| match remedy {
+                Remedy::ClampEffort(rung) => Some(*rung),
+                Remedy::DisableThinking => Some(Effort::None),
+                _ => None,
+            })
+            .or(asked)?;
+        Some(spelled(served, wire))
+    }
+
     /// Nothing to do: the body goes upstream as the client sent it.
     pub fn is_empty(&self) -> bool {
         self.remedies.is_empty()
@@ -801,6 +844,64 @@ fn drop_hosted_search(body: &mut Value) -> bool {
         removed = true;
     }
     removed
+}
+
+/// State `rung` as the effort `body` asks for, in `wire`'s own slot -- the
+/// rung routing decided to serve the request at (effort-routing.md §4), written
+/// before the remedies run so they translate *that* rung rather than the
+/// client's raw ask.
+///
+/// Returns the rung as `wire` spells it, which is what the row should say was
+/// sent: Anthropic has no `minimal` and writes `low`, OpenAI no `max` and
+/// writes `xhigh`. `none` on Anthropic is `thinking: {type: disabled}`.
+///
+/// `None`, with the body untouched, where an Anthropic body states its
+/// reasoning in the legacy `thinking` vocabulary -- a budget, or disabled. That
+/// is not an ask (§2) and gains no new behaviour: a floor written beside a
+/// budget would be restated over it on Haiku, lowering the client's own number.
+pub fn ask_effort(body: &mut Value, wire: Wire, rung: Effort) -> Option<Effort> {
+    let object = body.as_object_mut()?;
+    match wire {
+        Wire::AnthropicMessages => {
+            let kind = object
+                .get("thinking")
+                .and_then(|thinking| thinking.get("type"))
+                .and_then(Value::as_str);
+            if matches!(kind, Some("enabled" | "disabled")) {
+                return None;
+            }
+            let Some(label) = rung.anthropic_label() else {
+                object.insert("thinking".to_string(), json!({"type": "disabled"}));
+                take_effort(body);
+                return Some(Effort::None);
+            };
+            let config = object
+                .entry("output_config")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()?;
+            config.insert("effort".to_string(), json!(label));
+        }
+        Wire::OpenaiResponses => {
+            let reasoning = object
+                .entry("reasoning")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()?;
+            reasoning.insert("effort".to_string(), json!(rung.openai_label()));
+        }
+        Wire::OpenaiChatCompletions => {
+            object.insert("reasoning_effort".to_string(), json!(rung.openai_label()));
+        }
+    }
+    Some(spelled(rung, wire))
+}
+
+/// `rung` as it reads back once `wire` has spelled it: `minimal` is `low` on
+/// Anthropic and `max` is `xhigh` on OpenAI. A rung with no word on the wire is
+/// said some other way and keeps its own name.
+fn spelled(rung: Effort, wire: Wire) -> Effort {
+    effort_label(rung, wire)
+        .and_then(Effort::from_label)
+        .unwrap_or(rung)
 }
 
 /// Where `wire` states an effort: Anthropic's `output_config.effort`,
@@ -1584,6 +1685,160 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(out, body);
+    }
+
+    // --- writing the served rung (effort-routing.md §4) ----------------------
+
+    #[test]
+    fn a_rung_is_written_into_anthropic_s_slot_and_format_survives() {
+        let mut body =
+            json!({"output_config": {"format": {"type": "json_schema"}}, "messages": []});
+        assert_eq!(
+            ask_effort(&mut body, Wire::AnthropicMessages, Effort::Medium),
+            Some(Effort::Medium)
+        );
+        assert_eq!(
+            body["output_config"],
+            json!({"format": {"type": "json_schema"}, "effort": "medium"})
+        );
+
+        let mut bare = json!({"thinking": {"type": "adaptive"}, "messages": []});
+        ask_effort(&mut bare, Wire::AnthropicMessages, Effort::High);
+        assert_eq!(bare["output_config"], json!({"effort": "high"}));
+        assert_eq!(bare["thinking"], json!({"type": "adaptive"}));
+    }
+
+    #[test]
+    fn a_rung_anthropic_has_no_word_for_is_said_its_way() {
+        // `none` is `thinking: disabled`, and `minimal` is spelled `low` --
+        // which is the rung returned, so the row records what was sent.
+        let mut body = json!({"thinking": {"type": "adaptive"},
+                              "output_config": {"effort": "high"}, "messages": []});
+        assert_eq!(
+            ask_effort(&mut body, Wire::AnthropicMessages, Effort::None),
+            Some(Effort::None)
+        );
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+        assert!(body.get("output_config").is_none(), "{body}");
+
+        let mut body = json!({"messages": []});
+        assert_eq!(
+            ask_effort(&mut body, Wire::AnthropicMessages, Effort::Minimal),
+            Some(Effort::Low)
+        );
+    }
+
+    /// A legacy `thinking` block is not an ask (effort-routing.md §2) and
+    /// gains no new behaviour: a floor written beside a budget would be
+    /// restated over it on Haiku, lowering a client's own 31,999 to 2,048.
+    #[test]
+    fn a_body_stating_reasoning_the_legacy_way_is_left_alone() {
+        for thinking in [
+            json!({"type": "enabled", "budget_tokens": 31999}),
+            json!({"type": "disabled"}),
+        ] {
+            let mut body = json!({"thinking": thinking, "messages": []});
+            let before = body.clone();
+            assert_eq!(
+                ask_effort(&mut body, Wire::AnthropicMessages, Effort::Medium),
+                None
+            );
+            assert_eq!(body, before);
+        }
+    }
+
+    #[test]
+    fn a_rung_is_written_into_each_openai_spelling() {
+        let mut responses = json!({"reasoning": {"summary": "auto"}, "input": []});
+        assert_eq!(
+            ask_effort(&mut responses, Wire::OpenaiResponses, Effort::Max),
+            Some(Effort::XHigh),
+            "OpenAI has no `max`"
+        );
+        assert_eq!(
+            responses["reasoning"],
+            json!({"summary": "auto", "effort": "xhigh"})
+        );
+
+        let mut bare = json!({"input": []});
+        ask_effort(&mut bare, Wire::OpenaiResponses, Effort::Low);
+        assert_eq!(bare["reasoning"], json!({"effort": "low"}));
+
+        let mut chat = json!({"messages": []});
+        ask_effort(&mut chat, Wire::OpenaiChatCompletions, Effort::None);
+        assert_eq!(chat["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn the_rung_served_is_the_one_the_plan_leaves_standing() {
+        let plan = |remedies| Plan { remedies };
+        let served = |p: Plan, asked| p.served_effort(asked, Wire::AnthropicMessages);
+        assert_eq!(
+            served(plan(vec![]), Some(Effort::XHigh)),
+            Some(Effort::XHigh)
+        );
+        assert_eq!(
+            served(
+                plan(vec![Remedy::ClampEffort(Effort::High)]),
+                Some(Effort::XHigh)
+            ),
+            Some(Effort::High)
+        );
+        assert_eq!(
+            served(plan(vec![Remedy::DisableThinking]), Some(Effort::None)),
+            Some(Effort::None)
+        );
+        // Restated as a budget, the rung is still the one asked for.
+        assert_eq!(
+            served(plan(vec![Remedy::LegacyThinking(4096)]), Some(Effort::High)),
+            Some(Effort::High)
+        );
+        assert_eq!(served(plan(vec![]), None), None);
+    }
+
+    // --- servability of a rung (effort-routing.md §3) -----------------------
+
+    #[test]
+    fn a_model_that_restates_serves_every_rung_its_budget_fits() {
+        // Haiku takes no `effort` at all, and serves every rung anyway: the
+        // remedy restates it as a budget. Which is why the shipped Haiku
+        // never bumps a tier.
+        for rung in Effort::ALL {
+            assert!(haiku().serves_rung(rung, None), "{rung:?}");
+            assert!(haiku().serves_rung(rung, Some(32_000)), "{rung:?}");
+        }
+        // Unless the budget cannot fit: a ceiling this low carries no thinking
+        // block at all. `none` needs no budget, so it is still served.
+        assert!(!haiku().serves_rung(Effort::High, Some(1024)));
+        assert!(haiku().serves_rung(Effort::None, Some(1024)));
+    }
+
+    #[test]
+    fn a_declared_ladder_serves_only_its_own_rungs() {
+        let capped = Capabilities {
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
+            ..Capabilities::default()
+        };
+        assert!(capped.serves_rung(Effort::High, None));
+        assert!(!capped.serves_rung(Effort::XHigh, None), "the ceiling");
+        assert!(!capped.serves_rung(Effort::Minimal, None), "and the floor");
+    }
+
+    #[test]
+    fn a_model_declaring_nothing_serves_every_rung() {
+        // The module's one polarity rule: absent is permissive, whether the
+        // slot is undeclared or merely taken with no ladder named.
+        let taken = Capabilities {
+            supports_effort: Some(true),
+            ..Capabilities::default()
+        };
+        for rung in Effort::ALL {
+            assert!(
+                Capabilities::default().serves_rung(rung, Some(16)),
+                "{rung:?}"
+            );
+            assert!(taken.serves_rung(rung, Some(16)), "{rung:?}");
+        }
     }
 
     #[test]

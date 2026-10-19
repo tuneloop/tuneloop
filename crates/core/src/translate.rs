@@ -321,6 +321,13 @@ impl Effort {
     }
 }
 
+/// The serde spelling, for an error message naming a rung.
+impl std::fmt::Display for Effort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Convert a Responses request into a chat-completions one.
 ///
 /// Direct, not composed. Routing a Responses body through the Anthropic shape

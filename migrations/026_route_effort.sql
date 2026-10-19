@@ -18,3 +18,4 @@
 -- Nullable and additive: pods on the previous build keep inserting their
 -- shorter column list through the rolling deploy.
 alter table requests add column if not exists route_effort_requested text;
+alter table requests add column if not exists route_effort_applied text;

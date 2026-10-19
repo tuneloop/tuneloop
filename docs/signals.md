@@ -307,6 +307,7 @@ ordinary member of the lattice rather than a special case.
 | `x-tuneloop-key` | the gateway credential | `gateway/src/auth.rs:117` |
 | `x-tuneloop-route-model` | response: what served the request | `gateway/src/app.rs:2775` |
 | `x-tuneloop-task-type` | response: the label, from the pin | `gateway/src/app.rs:2777` |
+| `x-tuneloop-route-effort` | response: the reasoning rung served (effort-routing.md §9) | `gateway/src/app.rs`, `ROUTE_EFFORT_HEADER` |
 | `x-tuneloop-repo` | the repo, read into prompt context | `crates/core/src/classify.rs:460` |
 
 A signal named `key` would shadow authentication. So **the reserved names are a

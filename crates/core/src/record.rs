@@ -815,6 +815,14 @@ pub struct CaptureRecord {
     /// asked (effort-routing.md §9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_effort_requested: Option<String>,
+    /// The rung the request was served at: the tier option's floor or the ask,
+    /// whichever is dearer -- or, on a continuation, the rung its pin recorded
+    /// -- after the model's own clamp, as the wire spelled it. Differs from
+    /// `route_effort_requested` exactly where a floor raised the ask or a
+    /// ceiling lowered it. Null on named traffic and wherever no rung was
+    /// applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_effort_applied: Option<String>,
 
     /// What this turn was labelled, when the **request path** labelled it: a
     /// value per signal, keyed by the name the organization gave it.

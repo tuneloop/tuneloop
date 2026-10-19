@@ -147,8 +147,9 @@ routing:
       options: [{{model: claude-haiku-4-5}}]
     - id: t2
       options: [{{model: claude-sonnet-5}}]
+    # A floor, so the subagent's row has a served rung to show.
     - id: t3
-      options: [{{model: claude-opus-5}}]
+      options: [{{model: claude-opus-5, effort: high}}]
   rules:
     - match: {{task_type: [coding:plan]}}
       tier: t3
@@ -355,6 +356,10 @@ def main():
         failures += [not check(
             "and carries the tier and task type, same as the main line",
             "t3" in content and "coding:plan/" + COMPLEXITY in content,
+            "{!r}".format(content))]
+        failures += [not check(
+            "and the rung served, beside the tier as on the main line",
+            "· t3 · high · coding:plan" in content,
             "{!r}".format(content))]
         failures += [not check(
             "and leads with the task's own label",

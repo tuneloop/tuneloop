@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! key    pin:{tenant}:{len‖session_id}:{len‖agent_id}
-//! value  v4:{expires_at_ms}:{model}:{context_tokens}:{signals}
+//! value  v5:{expires_at_ms}:{model}:{context_tokens}:{effort_asked}:{effort_applied}:{signals}
 //! TTL    the cache TTL this request's prefix was written with
 //! ```
 //!
@@ -70,6 +70,7 @@
 use crate::cache::{Anchors, TableError};
 use crate::lineage::Lineage;
 use crate::signal::Labels;
+use crate::translate::Effort;
 
 /// The decision this lineage is running on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -111,6 +112,21 @@ pub struct Pin {
     /// summarised away. The one-way part of the ratchet is [`Pin::model`] —
     /// the size is free to fall.
     pub context_tokens: Option<u64>,
+    /// The reasoning rung the client asked for on the turn that took this
+    /// decision, normalized to the ladder.
+    ///
+    /// What the next decision compares its own ask against (effort-routing.md
+    /// §6): an ask strictly above this one is the deliberate gesture --
+    /// `/effort xhigh` mid-session -- that a session's ambient default is not,
+    /// and only a rise may move the lineage up a tier. `None` is a decision
+    /// whose turn asked nothing, and gives a later ask nothing to have risen
+    /// from.
+    pub effort_asked: Option<Effort>,
+    /// The rung that decision was served at, after the option's floor and the
+    /// model's clamp. A continuation is served at this rather than at its own
+    /// ask, so every call in the turn sends the bytes the first one did and
+    /// reads the cache it wrote.
+    pub effort_applied: Option<Effort>,
 }
 
 impl Pin {
@@ -196,7 +212,7 @@ pub fn pin_ttl_ms(anchors: &Anchors) -> u64 {
 /// shortest a pin can sensibly hold.
 const MIN_PIN_TTL_MS: u64 = 5 * 60 * 1000;
 
-/// `v4:{expires_at_ms}:{model_len}:{model}:{size}:{n}:{k_len}:{k}:{v_len}:{v}...`
+/// `v5:{expires_at_ms}:{model_len}:{model}:{size}:{asked_len}:{asked}:{applied_len}:{applied}:{n}:{k_len}:{k}:{v_len}:{v}...`
 ///
 /// Every variable-length field is length-prefixed, the same discipline
 /// [`crate::cache::CacheScope`] and [`Lineage::key_part`] use, and here it is not
@@ -213,6 +229,11 @@ const MIN_PIN_TTL_MS: u64 = 5 * 60 * 1000;
 /// it is not simply written as `0` — see [`Pin::context_tokens`]. `{n}` is how
 /// many signal pairs follow, in key order.
 ///
+/// The two rungs are ladder labels (`Effort::as_str`), length-prefixed although
+/// no label contains a colon: the prefix is what lets an empty one mean absent,
+/// and what makes a value whose rungs are missing -- a v4 value under a v5 tag
+/// -- unreadable rather than read with the pair count as a rung.
+///
 /// # Why the version tag
 ///
 /// v3 ended in a greedy tail — `task_type`, taken whole with no validation — so
@@ -222,22 +243,26 @@ const MIN_PIN_TTL_MS: u64 = 5 * 60 * 1000;
 /// greedy tail at all and consumes the value exactly; anything left over is
 /// unreadable.
 ///
-/// The tag is what makes an older build miss on a v4 value instead of
-/// misreading it. v3 and v2 require their own tags and do not find them; v1
-/// splits on the first colon, tries `"v4".parse::<u64>()` for the expiry, and
+/// The tag is what makes an older build miss on a newer value instead of
+/// misreading it. v4, v3 and v2 require their own tags and do not find them; v1
+/// splits on the first colon, tries `"v5".parse::<u64>()` for the expiry, and
 /// fails. A new build requires the current tag, so an older value misses here.
 /// Both directions land on `PinMissed` and re-decide, which is exactly what this
 /// module says an unreadable value must do. Any future field takes a new tag for
-/// the same reason.
+/// the same reason -- v5 is the two rungs (effort-routing.md §8).
 pub(crate) fn encode(pin: &Pin, expires_at_ms: u64) -> String {
     let size = pin
         .context_tokens
         .map(|n| n.to_string())
         .unwrap_or_default();
+    let rung = |effort: Option<Effort>| effort.map(Effort::as_str).unwrap_or_default();
+    let (asked, applied) = (rung(pin.effort_asked), rung(pin.effort_applied));
     let mut value = format!(
-        "{VERSION}:{expires_at_ms}:{}:{}:{size}:{}",
+        "{VERSION}:{expires_at_ms}:{}:{}:{size}:{}:{asked}:{}:{applied}:{}",
         pin.model.len(),
         pin.model,
+        asked.len(),
+        applied.len(),
         pin.signals.len()
     );
     for (name, label) in &pin.signals {
@@ -249,7 +274,7 @@ pub(crate) fn encode(pin: &Pin, expires_at_ms: u64) -> String {
 /// The encoding's version tag. Deliberately not parseable as a `u64`, so that a
 /// build reading this value with the v1 decoder gets a miss rather than a
 /// misreading — see [`encode`].
-const VERSION: &str = "v4";
+const VERSION: &str = "v5";
 
 /// The inverse, returning `None` for anything this cannot read.
 ///
@@ -303,7 +328,20 @@ pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
         "" => None,
         digits => Some(digits.parse::<u64>().ok()?),
     };
-    let (count, mut rest) = number(rest);
+    // The rungs, each absent when empty. A label the ladder does not know is
+    // the whole value unreadable, by the size's argument: a continuation
+    // served at a rung we guessed would not send the bytes its turn began with.
+    fn rung(rest: &str) -> Option<(Option<Effort>, &str)> {
+        let (label, rest) = take(rest)?;
+        let effort = match label {
+            "" => None,
+            label => Some(Effort::from_label(label)?),
+        };
+        Some((effort, rest))
+    }
+    let (effort_asked, rest) = rung(rest)?;
+    let (effort_applied, rest) = rung(sep(rest)?)?;
+    let (count, mut rest) = number(sep(rest)?);
     let count: usize = count.parse().ok()?;
     // The pairs follow the count's separator; with none, nothing may.
     if count == 0 && value.ends_with(':') {
@@ -336,6 +374,8 @@ pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
         model: model.to_string(),
         signals,
         context_tokens,
+        effort_asked,
+        effort_applied,
     })
 }
 
@@ -438,6 +478,7 @@ impl PinTable for LocalPins {
 mod tests {
     use super::*;
     use crate::config::Wire;
+    use crate::translate::Effort;
 
     const MINUTE: u64 = 60 * 1000;
 
@@ -466,6 +507,16 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             context_tokens: size,
+            ..Default::default()
+        }
+    }
+
+    fn at_effort(model: &str, asked: Option<Effort>, applied: Option<Effort>) -> Pin {
+        Pin {
+            model: model.to_string(),
+            effort_asked: asked,
+            effort_applied: applied,
+            ..Default::default()
         }
     }
 
@@ -700,19 +751,44 @@ mod tests {
             ))
         }
 
-        let pin = labelled(
-            "bedrock-claude-opus-5",
-            &[("task_type", "coding:plan"), ("complexity", "substantial")],
-            Some(184_320),
-        );
+        /// `(model, size)`: what v4 surfaced before its pairs, and the two
+        /// fields a v5 value would hand it in the wrong places -- the asked
+        /// rung's length read as the pair count.
+        fn decode_v4(value: &str, now_ms: u64) -> Option<(String, Option<u64>)> {
+            let rest = value.strip_prefix("v4")?.strip_prefix(':')?;
+            let (expires, rest) = rest.split_once(':')?;
+            if now_ms >= expires.parse::<u64>().ok()? {
+                return None;
+            }
+            let (model, rest) = take(rest)?;
+            let (size, rest) = rest.split_once(':').unwrap_or((rest, ""));
+            let size = match size {
+                "" => None,
+                digits => Some(digits.parse::<u64>().ok()?),
+            };
+            let (count, _pairs) = rest.split_once(':').unwrap_or((rest, ""));
+            count.parse::<usize>().ok()?;
+            Some((model.to_string(), size))
+        }
+
+        let pin = Pin {
+            effort_asked: Some(Effort::XHigh),
+            effort_applied: Some(Effort::High),
+            ..labelled(
+                "bedrock-claude-opus-5",
+                &[("task_type", "coding:plan"), ("complexity", "substantial")],
+                Some(184_320),
+            )
+        };
         let encoded = encode(&pin, 100);
         assert_eq!(
-            decode_v3(&encoded, 0),
+            decode_v4(&encoded, 0),
             None,
-            "a pod on the previous build must miss, not read the pairs as a task type"
+            "a pod on the previous build must miss, not read a rung's length as the pair count"
         );
-        assert_eq!(decode_v2(&encoded, 0), None, "and one two deploys behind");
-        assert_eq!(decode_v1(&encoded, 0), None, "and one three behind");
+        assert_eq!(decode_v3(&encoded, 0), None, "and one two deploys behind");
+        assert_eq!(decode_v2(&encoded, 0), None, "and three");
+        assert_eq!(decode_v1(&encoded, 0), None, "and four");
     }
 
     /// And the other direction of the same deploy: this build must not read a
@@ -726,6 +802,8 @@ mod tests {
             "v2:100:20:bedrock-claude-opus-5:11:substantial:coding:plan",
             // v3: two named labels and a greedy tail.
             "v3:100:20:bedrock-claude-opus-5:11:substantial:184320:coding:plan",
+            // v4: no rungs, so its pair count sits where v5's first rung is.
+            "v4:100:21:bedrock-claude-opus-5:184320:1:9:task_type:11:coding:plan",
         ] {
             assert_eq!(
                 decode(earlier, 0),
@@ -764,12 +842,12 @@ mod tests {
     #[test]
     fn a_size_we_cannot_read_makes_the_whole_value_a_miss() {
         for junk in [
-            "v4:100:5:model:notanumber:0",
-            "v4:100:5:model:-1:0",
-            "v4:100:5:model:1e5:0",
-            "v4:100:5:model: 100:0",
+            "v5:100:5:model:notanumber:0::0::0",
+            "v5:100:5:model:-1:0::0::0",
+            "v5:100:5:model:1e5:0::0::0",
+            "v5:100:5:model: 100:0::0::0",
             // Larger than a u64, which is not a number this can hold.
-            "v4:100:5:model:18446744073709551616:0",
+            "v5:100:5:model:18446744073709551616:0::0::0",
         ] {
             assert_eq!(decode(junk, 0), None, "{junk:?} became a routing decision");
         }
@@ -784,33 +862,41 @@ mod tests {
             "",
             "abc",
             "100",
-            "v4",
-            "v4:",
-            "v4:abc",
-            "v4:100",
-            "v4:100:",
-            "v4:100:0:::0",
-            "v4:notanumber:5:model::0",
+            "v5",
+            "v5:",
+            "v5:abc",
+            "v5:100",
+            "v5:100:",
+            "v5:100:0:::0::0::0",
+            "v5:notanumber:5:model::0::0::0",
             // The count missing entirely.
-            "v4:100:5:model:",
-            "v4:100:5:model:1",
+            "v5:100:5:model::0::0:",
+            "v5:100:5:model::0::0::",
+            // The rungs missing, which is a v4 value retagged.
+            "v5:100:5:model::0",
+            "v5:100:5:model::0::0",
             // A length that disagrees with the contents: nearly right is still
             // unreadable, or the model silently becomes a prefix of itself.
-            "v4:100:99:model::0",
-            "v4:100:2:model::0",
+            "v5:100:99:model::0::0::0",
+            "v5:100:2:model::0::0::0",
             // Fewer pairs than the count claims, and more.
-            "v4:100:5:model::2:1:a:1:x",
-            "v4:100:5:model::1:1:a:1:x:1:b:1:y",
-            "v4:100:5:model::0:1:a:1:x",
+            "v5:100:5:model::0::0::2:1:a:1:x",
+            "v5:100:5:model::0::0::1:1:a:1:x:1:b:1:y",
+            "v5:100:5:model::0::0::0:1:a:1:x",
             // A trailing separator is a field this build does not know.
-            "v4:100:5:model::0:",
-            "v4:100:5:model::1:1:a:1:x:",
+            "v5:100:5:model::0::0::0:",
+            "v5:100:5:model::0::0::1:1:a:1:x:",
             // The pair lengths are the same discipline.
-            "v4:100:5:model::1:9:a:1:x",
-            "v4:100:5:model::1:1:a:9:x",
+            "v5:100:5:model::0::0::1:9:a:1:x",
+            "v5:100:5:model::0::0::1:1:a:9:x",
             // A signal named twice, or not named at all.
-            "v4:100:5:model::2:1:a:1:x:1:a:1:y",
-            "v4:100:5:model::1:0::1:x",
+            "v5:100:5:model::0::0::2:1:a:1:x:1:a:1:y",
+            "v5:100:5:model::0::0::1:0::1:x",
+            // A rung this ladder has no name for, or one whose length lies.
+            "v5:100:5:model::8:colossal:0::0",
+            "v5:100:5:model::0::3:hig:0",
+            "v5:100:5:model::9:high:0::0",
+            "v5:100:5:model::4:high:4:high0",
         ] {
             assert_eq!(decode(junk, 0), None, "{junk:?} became a routing decision");
         }
@@ -833,6 +919,40 @@ mod tests {
         assert_eq!(decoded.label("task_type"), Some("coding:plan"));
     }
 
+    // --- the rungs (effort-routing.md §8) ------------------------------------
+
+    /// What the next decision compares its ask against, and what a
+    /// continuation is served at: both have to come back exactly, or a
+    /// continuation re-applies a different rung and misses the cache it shares.
+    #[test]
+    fn the_asked_and_applied_rungs_round_trip() {
+        for (asked, applied) in [
+            (Some(Effort::XHigh), Some(Effort::High)),
+            (None, Some(Effort::Medium)),
+            (Some(Effort::None), Some(Effort::None)),
+            (Some(Effort::Max), None),
+        ] {
+            let pin = Pin {
+                signals: [("task_type".to_string(), "coding:plan".to_string())].into(),
+                context_tokens: Some(41_928),
+                ..at_effort("bedrock-claude-opus-5", asked, applied)
+            };
+            assert_eq!(
+                decode(&encode(&pin, 100), 0),
+                Some(pin),
+                "{asked:?} {applied:?}"
+            );
+        }
+    }
+
+    /// Unasked is not the cheapest rung: absent leaves the next decision with
+    /// no level to compare against, which is a session opening, not a rise.
+    #[test]
+    fn an_unasked_rung_survives_the_round_trip_as_absent() {
+        let decoded = decode(&encode(&pin("bedrock-claude-opus-5"), 100), 0).expect("a pin");
+        assert_eq!((decoded.effort_asked, decoded.effort_applied), (None, None));
+    }
+
     /// And the symmetric case, so the prefix is not just papering over one of
     /// the fields.
     #[test]
@@ -846,9 +966,10 @@ mod tests {
     /// value in it.
     #[test]
     fn a_length_landing_mid_character_is_unreadable_rather_than_a_panic() {
-        assert_eq!(decode("v4:100:1:é::0", 0), None);
-        assert_eq!(decode("v4:100:2:xy::1:1:é:1:x", 0), None);
-        assert_eq!(decode("v4:100:2:xy::1:1:a:1:é", 0), None);
+        assert_eq!(decode("v5:100:1:é::0::0::0", 0), None);
+        assert_eq!(decode("v5:100:2:xy::0::0::1:1:é:1:x", 0), None);
+        assert_eq!(decode("v5:100:2:xy::0::0::1:1:a:1:é", 0), None);
+        assert_eq!(decode("v5:100:2:xy::1:é:0::0", 0), None);
     }
 
     // --- the derived TTL ---------------------------------------------------
