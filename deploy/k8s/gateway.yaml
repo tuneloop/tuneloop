@@ -131,10 +131,21 @@ metadata:
   name: classify
   namespace: tuneloop
 spec:
-  # One. The claim is safe for more (`skip locked`, and the write is
-  # conditional), but `requeue_running` on startup would steal rows a second
-  # worker had in flight -- so going past one means a claim timestamp first.
-  replicas: 1
+  # **Zero: off.** Its labels are shadow data nothing reads back -- not routing,
+  # which classifies on the request path, and not the statusline, which reads
+  # the pin -- and by October it was the only classifier spend there was:
+  # Haiku calls on named traffic, $13.62 in the week of 2026-10-12 and growing
+  # with traffic. Applied here rather than with `kubectl scale`, because
+  # deploy.sh re-applies this file on every gateway deploy and would put back
+  # whatever it says.
+  #
+  # Turning it back on means one, not more. The claim is safe for more (`skip
+  # locked`, and the write is conditional), but `requeue_running` on startup
+  # would steal rows a second worker had in flight -- so going past one means a
+  # claim timestamp first. And the queue is every unlabelled turn, so a worker
+  # that comes back starts on the backlog that piled up while this was zero,
+  # oldest first, at full price. Bound the claim or mark that backlog first.
+  replicas: 0
   selector:
     matchLabels:
       app: classify
