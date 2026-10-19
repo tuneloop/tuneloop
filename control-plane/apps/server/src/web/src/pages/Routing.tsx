@@ -203,7 +203,8 @@ export function Routing() {
           <div className="grid gap-3 px-5 pb-5 sm:grid-cols-[8rem_minmax(0,1fr)]">
             <p className="col-span-full text-[13px] text-muted-fg">
               A model's effort level is the default reasoning effort for the requests it serves. If a client
-              asks for a higher effort level, that level is honored.
+              asks for a higher effort level, that level is honored. As requested sets no default: each request
+              is served at the effort it asks for.
             </p>
             {draft.rows.tiers.map((tier, i, tiers) => (
               <TierEditor
@@ -994,8 +995,8 @@ function RoutingSettings({
 const TIER_ROW = 'col-span-full grid grid-cols-subgrid items-start gap-y-3 rounded-control border border-border px-3 py-3'
 
 /**
- * One model a tier tries, and the effort level it serves at. Blank is the
- * client's own choice. The gateway calls the level a floor (`effort:` in
+ * One model a tier tries, and the effort level it serves at. Blank is "as
+ * requested": no default, so each request keeps its own. The gateway calls the level a floor (`effort:` in
  * `docs/effort-routing.md`): a client asking for more is served what it asked.
  */
 type OptionDraft = { model: string; effort: string }
@@ -1124,7 +1125,7 @@ function OptionRows({
             disabled={disabled}
             onChange={(e) => set(i, { effort: e.target.value })}
           >
-            <option value="">Client's choice</option>
+            <option value="">As requested</option>
             {levels.map((level) => (
               <option key={level} value={level}>
                 {level}
