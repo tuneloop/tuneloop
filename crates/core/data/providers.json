@@ -551,6 +551,14 @@
           }
         },
         {
+          "id": "deepseek-v4.1-flash-1017",
+          "upstream_id": "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+          "context_1m": true,
+          "price": {
+            "key": "deepseek-v4.1-flash-1017"
+          }
+        },
+        {
           "id": "qwen3.8-max",
           "upstream_id": "accounts/fireworks/models/qwen3p8-max",
           "context_1m": true,

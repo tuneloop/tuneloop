@@ -69,7 +69,7 @@ PROVIDERS = {
     "fireworks": {
         "env": ["FIREWORKS_API_KEY"],
         "yaml": lambda: "  - id: fireworks\n    type: fireworks\n    api_key_env: FIREWORKS_API_KEY\n",
-        "models": ["glm-5.3-flash", "deepseek-v4.1-flash", "qwen3.8-max", "kimi-k3", "muse-spark-open"],
+        "models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "qwen3.8-max", "kimi-k3", "muse-spark-open"],
     },
     "gemini": {
         "env": ["GEMINI_API_KEY"],
