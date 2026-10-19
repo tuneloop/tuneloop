@@ -107,14 +107,33 @@ const aliasEntry = z
   })
   .strict()
 
-const tierEntry = z
-  .object({
-    id: identifier,
-    options: z
-      .array(z.object({ model: modelName }).strict())
-      .min(1, 'a tier with no model cannot serve anything'),
-  })
-  .strict()
+/**
+ * A tier, its options in order. An option's `effort:` is its floor
+ * (`docs/effort-routing.md`): a rung from the ladder the gateway serves, which
+ * is checked here because the list is the vocabulary's. Whether the model can
+ * serve it is the validator's question at publish.
+ */
+function tierEntry(vocabulary: Vocabulary) {
+  return z
+    .object({
+      id: identifier,
+      options: z
+        .array(
+          z
+            .object({
+              model: modelName,
+              effort: z
+                .enum(vocabulary.reasoning_effort as [string, ...string[]], {
+                  message: `not a rung this gateway knows: ${vocabulary.reasoning_effort.join(', ')}`,
+                })
+                .optional(),
+            })
+            .strict(),
+        )
+        .min(1, 'a tier with no model cannot serve anything'),
+    })
+    .strict()
+}
 
 function ruleEntry(vocabulary: Vocabulary) {
   const known = new Set(vocabulary.harness_prompt)
@@ -192,7 +211,7 @@ function routingEntry(vocabulary: Vocabulary) {
         .min(1_000)
         .max(24 * 60 * 60 * 1000)
         .optional(),
-      tiers: z.array(tierEntry).default([]),
+      tiers: z.array(tierEntry(vocabulary)).default([]),
       rules: z.array(ruleEntry(vocabulary)).default([]),
     })
     .strict()
@@ -259,7 +278,8 @@ export interface ImportedRouting {
   classifierTimeoutMs: number
   classifierSystemPrompt: string | null
   classifierUserTemplate: string | null
-  tiers: Array<{ tierId: string; options: Array<{ model: string }> }>
+  /** `effort` is null where the option names no floor. */
+  tiers: Array<{ tierId: string; options: Array<{ model: string; effort: string | null }> }>
   rules: Array<{
     tierId: string
     matchHarnessPrompt: string[]
@@ -488,7 +508,10 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
         classifierUserTemplate: doc.classifier?.user_template ?? null,
         tiers: ladder!.tiers.map((tier) => ({
           tierId: tier.id,
-          options: tier.options.map((option) => ({ model: option.model })),
+          options: tier.options.map((option) => ({
+            model: option.model,
+            effort: option.effort ?? null,
+          })),
         })),
         rules: ladder!.rules.map((rule) => {
           const { harness_prompt, ...signals } = rule.match

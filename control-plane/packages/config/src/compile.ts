@@ -83,9 +83,13 @@ export function compile(rows: ConfigRows): CompiledConfig {
         .sort((a, b) => a.position - b.position)
         .map((tier) => ({
           id: tier.tierId,
+          // A floor only where the row names one: absent is the gateway's
+          // "serve the ask as sent", and `effort: null` is not a rung.
           options: [...tier.options]
             .sort((a, b) => a.position - b.position)
-            .map((option) => ({ model: option.model })),
+            .map((option) =>
+              option.effort ? { model: option.model, effort: option.effort } : { model: option.model },
+            ),
         })),
       rules: [...rows.rules]
         .sort((a, b) => a.position - b.position)

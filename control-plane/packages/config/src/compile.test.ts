@@ -197,11 +197,11 @@ describe('routing', () => {
             tierId: 't3',
             position: 1,
             options: [
-              { model: 'fallback', position: 1 },
-              { model: 'primary', position: 0 },
+              { model: 'fallback', effort: null, position: 1 },
+              { model: 'primary', effort: null, position: 0 },
             ],
           },
-          { id: 'y', tierId: 't1', position: 0, options: [{ model: 'cheap', position: 0 }] },
+          { id: 'y', tierId: 't1', position: 0, options: [{ model: 'cheap', effort: null, position: 0 }] },
         ],
         rules: [
           {
@@ -220,11 +220,36 @@ describe('routing', () => {
     expect(compiled.routing.rules.map((r: any) => r.tier)).toEqual(['t1', 't3'])
   })
 
+  /** effort-routing.md §10: a floor where the row has one, and no key where
+   * it does not -- absent is the gateway's "serve the ask as sent". */
+  it('writes an option\'s effort floor, and nothing where it names none', () => {
+    const compiled = compile(
+      rows({
+        routing,
+        tiers: [
+          {
+            id: 'y',
+            tierId: 't1',
+            position: 0,
+            options: [
+              { model: 'floored', effort: 'medium', position: 0 },
+              { model: 'open', effort: null, position: 1 },
+            ],
+          },
+        ],
+      }),
+    ) as any
+    expect(compiled.routing.tiers[0].options).toEqual([
+      { model: 'floored', effort: 'medium' },
+      { model: 'open' },
+    ])
+  })
+
   it('omits a match dimension that states nothing', () => {
     const compiled = compile(
       rows({
         routing,
-        tiers: [{ id: 'y', tierId: 't3', position: 0, options: [{ model: 'm', position: 0 }] }],
+        tiers: [{ id: 'y', tierId: 't3', position: 0, options: [{ model: 'm', effort: null, position: 0 }] }],
         rules: [
           {
             id: 'r1',

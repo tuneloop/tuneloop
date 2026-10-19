@@ -552,7 +552,9 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
 
   app.post('/api/tiers', async (request, reply) => {
     if (!requireEdit(request, reply)) return
-    const body = parseOr400(tierSchema, request.body, reply)
+    const vocab = await withValidator(reply, vocabulary)
+    if (!vocab) return
+    const body = parseOr400(tierSchema(vocab), request.body, reply)
     if (!body) return
     const viewer = viewerOf(request)
     return reply.code(201).send({ id: await createTier(deps.db, viewer.orgId, body) })
@@ -560,7 +562,9 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
 
   app.post('/api/tiers/:id', async (request, reply) => {
     if (!requireEdit(request, reply)) return
-    const body = parseOr400(tierSchema, request.body, reply)
+    const vocab = await withValidator(reply, vocabulary)
+    if (!vocab) return
+    const body = parseOr400(tierSchema(vocab), request.body, reply)
     if (!body) return
     const viewer = viewerOf(request)
     const { id } = request.params as { id: string }

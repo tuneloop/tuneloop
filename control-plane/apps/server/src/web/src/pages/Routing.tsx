@@ -201,19 +201,25 @@ export function Routing() {
           <div className="grid gap-3 px-5 pb-5 sm:grid-cols-[8rem_minmax(0,1fr)_auto]">
             <p className="col-span-full text-[13px] text-muted-fg">
               Models are <span className="font-mono">provider/model</span> ids, comma separated, in fallback
-              order.
+              order. A model's effort floor raises a request that asks for less reasoning; one that asks for
+              more is served as it asked.
             </p>
             {draft.rows.tiers.map((tier) => (
               <TierEditor
                 key={tier.id}
                 tier={tier}
+                rungs={vocabulary?.reasoning_effort ?? []}
                 canEdit={canEdit}
                 busy={busy}
                 onSave={(body) => void run(() => config.updateTier(tier.id, body))}
                 onDelete={() => void run(() => config.deleteTier(tier.id))}
               />
             ))}
-            <NewTier busy={busy} onCreate={(body) => run(() => config.createTier(body))} />
+            <NewTier
+              rungs={vocabulary?.reasoning_effort ?? []}
+              busy={busy}
+              onCreate={(body) => run(() => config.createTier(body))}
+            />
           </div>
         ) : (
           <TiersView tiers={draft.rows.tiers} defaultTier={routing.defaultTier} reach={reach} />
@@ -620,7 +626,7 @@ function TiersView({ tiers, defaultTier, reach }: { tiers: TierRow[]; defaultTie
   return (
     <div>
       {tiers.map((tier, i) => {
-        const options = tier.options.map((o) => ({ ...splitModel(o.model), ref: o.model }))
+        const options = tier.options.map((o) => ({ ...splitModel(o.model), ref: o.model, effort: o.effort }))
         const blocked = reach ? [...new Set(options.filter((o) => !reach(o.provider)).map((o) => o.provider))] : []
         const stranded = reach !== null && options.length > 0 && options.every((o) => !reach(o.provider))
         const note =
@@ -669,6 +675,11 @@ function TiersView({ tiers, defaultTier, reach }: { tiers: TierRow[]; defaultTie
                           <span className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-muted-fg">
                             <span aria-hidden className={cn('size-[6px] rounded-full', ok ? 'bg-primary' : 'bg-warn')} />
                             {o.provider}
+                            {o.effort && (
+                              <span title="Effort floor: a request asking for less is raised to this">
+                                · effort ≥ {o.effort}
+                              </span>
+                            )}
                           </span>
                         </span>
                       </div>
@@ -971,33 +982,97 @@ const TIER_ROW =
 /** Buttons are shorter than inputs; this centres them on the input, not the label. */
 const TIER_ACTIONS = 'flex h-9 items-center gap-1'
 
-function tierBody(name: string, models: string) {
+/** The models a comma-separated field names, in order. */
+function modelList(models: string): string[] {
+  return models
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean)
+}
+
+/** Each model's effort floor, by model id. Absent is no floor. */
+type Floors = Record<string, string>
+
+function floorsOf(tier: TierRow): Floors {
+  return Object.fromEntries(tier.options.flatMap((o) => (o.effort ? [[o.model, o.effort]] : [])))
+}
+
+function tierBody(name: string, models: string, floors: Floors) {
   return {
     tierId: name.trim(),
-    options: models
-      .split(',')
-      .map((m) => m.trim())
-      .filter(Boolean)
-      .map((model) => ({ model })),
+    options: modelList(models).map((model) => ({ model, effort: floors[model] || null })),
   }
+}
+
+/**
+ * One effort select per model the field names, so a floor belongs to an option
+ * rather than to the tier (`docs/effort-routing.md` §10). Keyed by model id,
+ * so reordering the list keeps each model's floor; a model removed from the
+ * list takes its floor with it.
+ */
+function FloorPicker({
+  models,
+  floors,
+  rungs,
+  disabled,
+  onChange,
+}: {
+  models: string
+  floors: Floors
+  rungs: string[]
+  disabled?: boolean
+  onChange: (floors: Floors) => void
+}) {
+  const list = modelList(models)
+  if (list.length === 0 || rungs.length === 0) return null
+  // Its own line of the row's grid, under the models it is about, so the first
+  // line's inputs and buttons keep their alignment.
+  return (
+    <div className="flex flex-wrap gap-x-4 gap-y-1.5 sm:col-start-2 sm:col-end-[-1]">
+      {list.map((model) => (
+        <label key={model} className="flex items-center gap-1.5 text-[12.5px] text-muted-fg">
+          <span className="font-mono">{modelName(model)}</span>
+          <Select
+            aria-label={`Effort floor for ${model}`}
+            className="h-7 py-0 text-[12.5px]"
+            value={floors[model] ?? ''}
+            disabled={disabled}
+            onChange={(e) => onChange({ ...floors, [model]: e.target.value })}
+          >
+            <option value="">no effort floor</option>
+            {rungs.map((rung) => (
+              <option key={rung} value={rung}>
+                effort ≥ {rung}
+              </option>
+            ))}
+          </Select>
+        </label>
+      ))}
+    </div>
+  )
 }
 
 function TierEditor({
   tier,
+  rungs,
   canEdit,
   busy,
   onSave,
   onDelete,
 }: {
   tier: TierRow
+  rungs: string[]
   canEdit: boolean
   busy: boolean
   onSave: (body: unknown) => void
   onDelete: () => void
 }) {
+  const saved = tier.options.map((o) => o.model).join(', ')
   const [name, setName] = useState(tier.tierId)
-  const [models, setModels] = useState(tier.options.map((o) => o.model).join(', '))
-  const dirty = name !== tier.tierId || models !== tier.options.map((o) => o.model).join(', ')
+  const [models, setModels] = useState(saved)
+  const [floors, setFloors] = useState<Floors>(floorsOf(tier))
+  const dirty =
+    JSON.stringify(tierBody(name, models, floors)) !== JSON.stringify(tierBody(tier.tierId, saved, floorsOf(tier)))
 
   return (
     <div className={TIER_ROW}>
@@ -1009,7 +1084,7 @@ function TierEditor({
       </Field>
       {canEdit && (
         <div className={TIER_ACTIONS}>
-          <Button size="sm" disabled={busy || !dirty} onClick={() => onSave(tierBody(name, models))}>
+          <Button size="sm" disabled={busy || !dirty} onClick={() => onSave(tierBody(name, models, floors))}>
             Save
           </Button>
           <Button size="sm" variant="ghost" disabled={busy} onClick={onDelete}>
@@ -1017,6 +1092,7 @@ function TierEditor({
           </Button>
         </div>
       )}
+      <FloorPicker models={models} floors={floors} rungs={rungs} disabled={!canEdit} onChange={setFloors} />
     </div>
   )
 }
@@ -1025,10 +1101,19 @@ function TierEditor({
  * Closed, a button; open, a row in the list's columns. It closes only once the
  * tier is created, so a refused one keeps what was typed.
  */
-function NewTier({ busy, onCreate }: { busy: boolean; onCreate: (body: unknown) => Promise<boolean> }) {
+function NewTier({
+  rungs,
+  busy,
+  onCreate,
+}: {
+  rungs: string[]
+  busy: boolean
+  onCreate: (body: unknown) => Promise<boolean>
+}) {
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('')
   const [models, setModels] = useState('')
+  const [floors, setFloors] = useState<Floors>({})
 
   if (!open) {
     return (
@@ -1044,6 +1129,7 @@ function NewTier({ busy, onCreate }: { busy: boolean; onCreate: (body: unknown) 
     setOpen(false)
     setName('')
     setModels('')
+    setFloors({})
   }
   return (
     <div className={cn(TIER_ROW, 'border-dashed')}>
@@ -1058,7 +1144,7 @@ function NewTier({ busy, onCreate }: { busy: boolean; onCreate: (body: unknown) 
           size="sm"
           disabled={busy || !name.trim() || !models.trim()}
           onClick={() =>
-            void onCreate(tierBody(name, models)).then((created) => {
+            void onCreate(tierBody(name, models, floors)).then((created) => {
               if (created) close()
             })
           }
@@ -1069,6 +1155,7 @@ function NewTier({ busy, onCreate }: { busy: boolean; onCreate: (body: unknown) 
           Cancel
         </Button>
       </div>
+      <FloorPicker models={models} floors={floors} rungs={rungs} onChange={setFloors} />
     </div>
   )
 }

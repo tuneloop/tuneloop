@@ -23,6 +23,7 @@ import type {
   ProviderRow,
   RoutingRow,
   RuleRow,
+  TierOptionRow,
   TierRow,
 } from '@tuneloop/cp-config'
 import type { DB } from './db'
@@ -116,15 +117,15 @@ export async function readTiers(db: DB, orgId: string): Promise<TierRow[]> {
     [orgId],
   )
   if (tiers.length === 0) return []
-  const options = await db.all<{ tierId: string; model: string; position: number }>(
-    `SELECT tier_id AS "tierId", model, position FROM org_tier_options
+  const options = await db.all<{ tierId: string } & TierOptionRow>(
+    `SELECT tier_id AS "tierId", model, effort, position FROM org_tier_options
       WHERE tier_id = ANY($1::text[]) ORDER BY position, model`,
     [tiers.map((t) => t.id)],
   )
-  const byTier = new Map<string, Array<{ model: string; position: number }>>()
+  const byTier = new Map<string, TierOptionRow[]>()
   for (const option of options) {
     const list = byTier.get(option.tierId) ?? []
-    list.push({ model: option.model, position: option.position })
+    list.push({ model: option.model, effort: option.effort, position: option.position })
     byTier.set(option.tierId, list)
   }
   return tiers.map((t) => ({ ...t, options: byTier.get(t.id) ?? [] }))

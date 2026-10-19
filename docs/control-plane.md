@@ -33,7 +33,8 @@ Three properties of the existing code shape the work:
 - **Config validation is non-trivial, lives in Rust, and is a pure function.** `Routing::check` /
   `check_servable` / `check_models` / `resolve_credential` enforce ~15 invariants (a model may appear
   in at most one tier; overlapping rules must be comparable; `effort:` on a tier option parses *only
-  to be refused*) and depend on nothing but the config document. The gateway currently refuses to
+  to be refused* — since R12 it is the option's effort floor, refused only where the model cannot
+  serve the rung, `docs/effort-routing.md` §5) and depend on nothing but the config document. The gateway currently refuses to
   boot if any fail; multi-tenant, one org's bad config must not take the process down.
 
 ## Decisions taken
@@ -81,7 +82,7 @@ org_provider_models(id, provider_id, model_id, upstream_id, context_1m,
 org_routing(org_id, model_id, default_tier, horizon_calls, output_tokens_per_call,
             switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms)
 org_tiers(id, org_id, tier_id, position)
-org_tier_options(id, tier_id, model, position)
+org_tier_options(id, tier_id, model, effort, position)   -- effort: the option's floor (store 012)
 org_routing_rules(id, org_id, tier_id, match_task_type[], match_harness_prompt[],
                   match_complexity[], position)
 
@@ -465,10 +466,13 @@ Ten things landed differently from the sketch below.
   the code had predicted exactly that and then written the broken version anyway. And
   `deps.validator!` on a control plane with no gateway configured threw a `TypeError` the error
   handler masked as a 500 — turning "nobody set `TUNELOOP_GATEWAY_URL`" into "something broke here".
-- **One invariant the fixture structurally cannot cover.** `EffortUnsupported` fires on `effort:` on
-  a tier option, and there is no column for it — the control plane *cannot publish that field*. It
-  is covered by the validator's own tests against a hand-written document, which is the honest place
-  for a case this compiler cannot produce.
+- **One invariant the fixture structurally could not cover — until R12.** `EffortUnsupported` fired
+  on `effort:` on a tier option, and there was no column for it — the control plane *could not
+  publish that field*, so it was covered only by the validator's own tests against a hand-written
+  document. R12 (`docs/effort-routing.md` §10) made the field an option's effort floor and gave it a
+  column (`org_tier_options.effort`, store migration 012). The refusal became `EffortUnservable` — a
+  floor the option's model cannot serve — and the fixture now carries both sides: `effort_floors`,
+  which publishes, and `effort_unservable`, which is refused.
 
 The compiler is a **pure function of rows**, taking no database handle: the store reads the shapes
 and this turns them into a document. That seam is what lets its tests — where the hazards live —

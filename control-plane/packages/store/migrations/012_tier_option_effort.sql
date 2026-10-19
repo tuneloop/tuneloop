@@ -1,0 +1,15 @@
+-- The reasoning rung a tier option serves at, at least (docs/effort-routing.md
+-- §10).
+--
+-- The gateway serves a lineage at `max(effort, the client's ask)`, so a floor
+-- here raises a request that asked for less and never lowers one that asked
+-- for more. Null is no floor: the client's own effort goes as sent, which is
+-- every row written before this column.
+--
+-- The labels are the gateway's ladder -- none, minimal, low, medium, high,
+-- xhigh, max -- and deliberately not a check constraint: the vocabulary
+-- endpoint serves the list, the form and the importer refuse anything else,
+-- and a list copied into the schema would be one more place to edit when the
+-- ladder grows. Whether the option's model can serve the rung is the
+-- validator's question at publish (`EffortUnservable`).
+alter table org_tier_options add column if not exists effort text;

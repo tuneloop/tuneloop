@@ -268,7 +268,8 @@ export interface TierRow {
   id: string
   tierId: string
   position: number
-  options: Array<{ model: string; position: number }>
+  /** `effort` is the option's floor -- a `reasoning_effort` rung -- or null. */
+  options: Array<{ model: string; effort: string | null; position: number }>
 }
 
 export interface RuleMatchRow {

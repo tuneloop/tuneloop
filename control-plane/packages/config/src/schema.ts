@@ -244,12 +244,30 @@ export const classifierPromptSchema = z.object({
   userTemplate: z.string().max(10_000).nullable(),
 })
 
-export const tierSchema = z.object({
-  tierId: identifier,
-  options: z
-    .array(z.object({ model: modelName }))
-    .min(1, 'a tier with no model cannot serve anything'),
-})
+/**
+ * A tier and its options. An option's `effort` is its floor
+ * (`docs/effort-routing.md` §10): null is none, and a rung must be one the
+ * vocabulary offers. Whether the option's model can serve it is the
+ * validator's, refused at publish as `EffortUnservable`.
+ */
+export function tierSchema(vocabulary: Vocabulary) {
+  return z.object({
+    tierId: identifier,
+    options: z
+      .array(
+        z.object({
+          model: modelName,
+          effort: z
+            .enum(vocabulary.reasoning_effort as [string, ...string[]], {
+              message: 'not a rung this gateway knows',
+            })
+            .nullable()
+            .default(null),
+        }),
+      )
+      .min(1, 'a tier with no model cannot serve anything'),
+  })
+}
 
 export const routingSchema = z.object({
   modelId: identifier,
@@ -287,7 +305,7 @@ export type ProviderInput = z.infer<ReturnType<typeof providerSchema>>
 export type RuleInput = z.infer<ReturnType<typeof ruleSchema>>
 export type SignalInput = z.infer<typeof signalSchema>
 export type ClassifierPromptInput = z.infer<typeof classifierPromptSchema>
-export type TierInput = z.infer<typeof tierSchema>
+export type TierInput = z.infer<ReturnType<typeof tierSchema>>
 export type RoutingInput = z.infer<typeof routingSchema>
 
 /**

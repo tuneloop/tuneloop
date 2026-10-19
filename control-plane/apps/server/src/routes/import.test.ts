@@ -39,7 +39,8 @@ const FULL = {
     switch_threshold_usd: 0,
     health_cooldown_ms: 60000,
     tiers: [
-      { id: 't1', options: [{ model: 'anthropic/claude-haiku-4-5' }] },
+      // A floor on one option and not its sibling: both survive the rows.
+      { id: 't1', options: [{ model: 'anthropic/claude-haiku-4-5', effort: 'medium' }] },
       { id: 't3', options: [{ model: 'anthropic/claude-opus-5' }, { model: 'bedrock/claude-opus-5' }] },
     ],
     rules: [

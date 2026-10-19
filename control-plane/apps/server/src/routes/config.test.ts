@@ -300,6 +300,44 @@ describe('routing and the platform template', () => {
     expect(after.compiled.routing.rules.some((r: any) => r.tier === 'top')).toBe(true)
   })
 
+  /** effort-routing.md §10: a floor per option, written to the rows and
+   * compiled only where one is named. */
+  it('a tier option carries its effort floor into the compiled document', async () => {
+    const org = await signup(h.app, { email: 'owner@floor.test', orgName: 'Floor Co' })
+    await as(h.app, org, { method: 'POST', url: '/api/routing/enable', payload: {} })
+    const res = await as(h.app, org, {
+      method: 'POST',
+      url: '/api/tiers',
+      payload: { tierId: 'floored', options: [{ model: 'claude-opus-5', effort: 'high' }, { model: 'x' }] },
+    })
+    expect(res.statusCode).toBe(201)
+
+    const state = await draft(org)
+    const tier = state.compiled.routing.tiers.find((t: any) => t.id === 'floored')
+    expect(tier.options).toEqual([{ model: 'claude-opus-5', effort: 'high' }, { model: 'x' }])
+    const row = (state.rows.tiers as any[]).find((t) => t.tierId === 'floored')
+    expect(row.options.map((o: any) => o.effort)).toEqual(['high', null])
+
+    // And the floor comes off again: an edit that names none clears it.
+    const cleared = await as(h.app, org, {
+      method: 'POST',
+      url: `/api/tiers/${row.id}`,
+      payload: { tierId: 'floored', options: [{ model: 'claude-opus-5', effort: null }] },
+    })
+    expect(cleared.statusCode).toBe(200)
+    const after = (await draft(org)).compiled.routing.tiers.find((t: any) => t.id === 'floored')
+    expect(after.options).toEqual([{ model: 'claude-opus-5' }])
+  })
+
+  it('refuses a rung the gateway does not offer', async () => {
+    const res = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/tiers',
+      payload: { tierId: 'odd', options: [{ model: 'claude-opus-5', effort: 'colossal' }] },
+    })
+    expect(res.statusCode).toBe(400)
+  })
+
   it('refuses a rule that matches on nothing', async () => {
     const res = await as(h.app, ladderOrg, { method: 'POST', url: '/api/rules', payload: { tierId: 't1' } })
     expect(res.statusCode).toBe(400)

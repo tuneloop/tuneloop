@@ -24,11 +24,12 @@
  * is the authority, and the other two are conveniences that attach the message
  * to a field.
  *
- * **One invariant is deliberately absent.** `EffortUnsupported` fires on
- * `effort:` on a tier option, and there is no column for it: the control plane
- * structurally cannot publish that field. It is covered by the validator's own
- * tests against a hand-written document, which is the honest place for a case
- * this compiler cannot produce.
+ * **`effort:` on a tier option is covered from this side too.** It used to be
+ * the one invariant absent here: the validator refused the field outright
+ * (`EffortUnsupported`) and no column could publish it. It is an option's
+ * effort floor now (`docs/effort-routing.md` §10), with a column, so the
+ * fixture carries a document that publishes floors and one whose floor the
+ * model cannot serve (`EffortUnservable`).
  *
  * **Every provider here is typed**, because the rows cannot hold any other
  * kind. The document this compiles is the *authored* one; the Rust side runs
@@ -59,12 +60,16 @@ function provider(providerKey: string, providerType: string, models: string[], o
   }
 }
 
+/** A tier. A model written `id@rung` carries that effort floor. */
 function tier(tierId: string, models: string[], position: number): TierRow {
   return {
     id: `tier_${tierId}`,
     tierId,
     position,
-    options: models.map((m, i) => ({ model: m, position: i })),
+    options: models.map((m, i) => {
+      const [model, effort] = m.split('@')
+      return { model: model!, effort: effort ?? null, position: i }
+    }),
   }
 }
 
@@ -465,6 +470,31 @@ export function snapshotCases(): SnapshotCase[] {
         providers: [anthropic()],
         ...oneTier(),
         routing: { ...ROUTING, defaultTier: 't1', classifierModel: 'anthropic/gpt-nothing' },
+      }),
+    ],
+    [
+      'effort_floors',
+      'ok',
+      'Effort floors on tier options: Haiku restates its rung as a thinking budget, Opus declares nothing and serves any.',
+      rows({
+        providers: [anthropic()],
+        routing: { ...ROUTING, defaultTier: 't3' },
+        tiers: [
+          tier('t1', ['anthropic/claude-haiku-4-5@medium'], 0),
+          tier('t3', ['anthropic/claude-opus-5@high'], 1),
+        ],
+        rules: [],
+      }),
+    ],
+    [
+      'effort_unservable',
+      'EffortUnservable',
+      "A floor above the model's declared ladder would clamp every request it governs below the rung it names.",
+      rows({
+        providers: [provider('gemini', 'gemini', ['gemini-4-argon'], { credential: { kind: 'api_key', key: SEALED } })],
+        routing: { ...ROUTING, defaultTier: 't1' },
+        tiers: [tier('t1', ['gemini/gemini-4-argon@xhigh'], 0)],
+        rules: [],
       }),
     ],
     [

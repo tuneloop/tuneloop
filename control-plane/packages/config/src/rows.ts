@@ -81,6 +81,10 @@ export interface AliasRow {
 
 export interface TierOptionRow {
   model: string
+  /** The reasoning rung this option serves at, at least -- the lineage gets
+   * `max(effort, the client's ask)`. Null is no floor: the ask goes as sent.
+   * A label from the vocabulary's `reasoning_effort`. */
+  effort: string | null
   position: number
 }
 

@@ -289,18 +289,32 @@ describe('routing', () => {
     expect(() => plan({ signals: [{ name: 'repo', method: 'header' }] })).toThrow(ImportRefused)
   })
 
-  /** `effort:` parses in Rust only so the validator can refuse it by name.
-   * There is no column for it, so it is refused here for the same reason every
-   * other unknown key is: it would be stored nowhere. */
-  it('refuses `effort` on a tier option', () => {
-    expect(() =>
-      plan({
-        routing: {
-          model_id: 'auto',
-          default_tier: 't1',
-          tiers: [{ id: 't1', options: [{ model: 'm', effort: 'high' }] }],
-        },
-      }),
-    ).toThrow(ImportRefused)
+  /** An option's effort floor (effort-routing.md §10) has a column now, so it
+   * is carried rather than refused -- and absent is null, not a rung. */
+  it('carries an effort floor on a tier option', () => {
+    const { routing } = plan({
+      routing: {
+        model_id: 'auto',
+        default_tier: 't1',
+        tiers: [{ id: 't1', options: [{ model: 'm', effort: 'high' }, { model: 'n' }] }],
+      },
+    })
+    expect(routing!.tiers[0]!.options).toEqual([
+      { model: 'm', effort: 'high' },
+      { model: 'n', effort: null },
+    ])
+  })
+
+  /** The rung against the vocabulary the gateway serves. Whether the model can
+   * serve it is the validator's question at publish. */
+  it('refuses a rung the gateway does not offer, naming the field', () => {
+    const refused = refusal({
+      routing: {
+        model_id: 'auto',
+        default_tier: 't1',
+        tiers: [{ id: 't1', options: [{ model: 'm', effort: 'xhigh' }] }],
+      },
+    })
+    expect(refused.path).toBe('routing.tiers.0.options.0.effort')
   })
 })

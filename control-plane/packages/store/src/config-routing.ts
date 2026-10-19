@@ -37,7 +37,7 @@ export interface RoutingTemplate {
     output_tokens_per_call: number
     switch_threshold_usd: number
     health_cooldown_ms: number
-    tiers: Array<{ id: string; options: Array<{ model: string }> }>
+    tiers: Array<{ id: string; options: Array<{ model: string; effort?: string }> }>
     rules: Array<{ match: Record<string, string[]>; tier: string }>
     /** The seed, as `Signals::seed()` spells it. See migration 008. */
     signals?: unknown
@@ -136,8 +136,14 @@ export async function enableRouting(db: PgHandle, orgId: string): Promise<boolea
       ])
       for (const [optionIndex, option] of tier.options.entries()) {
         await tx.run(
-          `INSERT INTO org_tier_options (id, tier_id, model, position) VALUES ($1,$2,$3,$4)`,
-          [newConfigId('opt'), tierRowId, owners.get(option.model) ?? option.model, optionIndex],
+          `INSERT INTO org_tier_options (id, tier_id, model, effort, position) VALUES ($1,$2,$3,$4,$5)`,
+          [
+            newConfigId('opt'),
+            tierRowId,
+            owners.get(option.model) ?? option.model,
+            option.effort ?? null,
+            optionIndex,
+          ],
         )
       }
     }
@@ -219,9 +225,15 @@ export async function updateRouting(db: DB, orgId: string, input: RoutingInputRo
 
 // ---- tiers -------------------------------------------------------------
 
+/** One option as a form sends it. `effort` absent or null is no floor. */
+export interface TierOptionInput {
+  model: string
+  effort?: string | null
+}
+
 export interface TierInputRow {
   tierId: string
-  options: Array<{ model: string }>
+  options: TierOptionInput[]
 }
 
 /** Create a tier at the end of the ladder, with its options in order. */
@@ -244,15 +256,13 @@ export async function createTier(db: PgHandle, orgId: string, input: TierInputRo
   })
 }
 
-async function writeOptions(db: DB, tierRowId: string, options: Array<{ model: string }>): Promise<void> {
+async function writeOptions(db: DB, tierRowId: string, options: TierOptionInput[]): Promise<void> {
   await db.run(`DELETE FROM org_tier_options WHERE tier_id = $1`, [tierRowId])
   for (const [index, option] of options.entries()) {
-    await db.run(`INSERT INTO org_tier_options (id, tier_id, model, position) VALUES ($1,$2,$3,$4)`, [
-      newConfigId('opt'),
-      tierRowId,
-      option.model,
-      index,
-    ])
+    await db.run(
+      `INSERT INTO org_tier_options (id, tier_id, model, effort, position) VALUES ($1,$2,$3,$4,$5)`,
+      [newConfigId('opt'), tierRowId, option.model, option.effort ?? null, index],
+    )
   }
 }
 

@@ -68,7 +68,8 @@ export interface ImportedRoutingRows {
   classifierTimeoutMs: number
   classifierSystemPrompt: string | null
   classifierUserTemplate: string | null
-  tiers: Array<{ tierId: string; options: Array<{ model: string }> }>
+  /** `effort` is the option's floor, null for none. */
+  tiers: Array<{ tierId: string; options: Array<{ model: string; effort: string | null }> }>
   rules: Array<{
     tierId: string
     matchHarnessPrompt: string[]
@@ -330,8 +331,8 @@ export async function replaceRouting(
     )
     for (const [optionPosition, option] of tier.options.entries()) {
       await db.run(
-        `INSERT INTO org_tier_options (id, tier_id, model, position) VALUES ($1,$2,$3,$4)`,
-        [newConfigId('opt'), tierRowId, option.model, optionPosition],
+        `INSERT INTO org_tier_options (id, tier_id, model, effort, position) VALUES ($1,$2,$3,$4,$5)`,
+        [newConfigId('opt'), tierRowId, option.model, option.effort, optionPosition],
       )
     }
   }
