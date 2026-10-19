@@ -85,7 +85,8 @@ pub struct Resolved {
     /// `[1m]` removed. What a health mark and a capability lookup are keyed on.
     pub gateway_model: String,
     pub provider_id: String,
-    /// The wire this *model* is served over -- its own, or its provider's
+    /// The wire this request is served over: the caller's, when the model is
+    /// served over it, and otherwise the model's own -- or its provider's
     /// default when it names none.
     pub wire: Wire,
     pub transport: Transport,
@@ -113,6 +114,8 @@ pub struct Resolved {
     pub strip_path_prefix: Option<String>,
     /// See `Provider::refused_betas`.
     pub refused_betas: Vec<String>,
+    /// See `Provider::bearer_auth`.
+    pub bearer_auth: bool,
     /// The model name to send upstream. Equal to the requested name unless a
     /// mapping renamed it — which is how `claude-opus-5` becomes a Bedrock
     /// inference-profile id.
@@ -176,6 +179,8 @@ struct Entry {
     upstream: Option<String>,
     context_1m: bool,
     wire: Wire,
+    /// See `ModelSpec::Mapped::other_wires`.
+    other_wires: Vec<Wire>,
     capabilities: Capabilities,
     price: Option<PriceRef>,
     /// The model's own endpoint, trailing slash removed. See
@@ -303,6 +308,7 @@ impl Registry {
                         upstream,
                         context_1m: spec.context_1m(),
                         wire,
+                        other_wires: spec.other_wires().to_vec(),
                         capabilities: spec.capabilities(),
                         price: spec.price().cloned(),
                         base_url: spec
@@ -491,7 +497,8 @@ impl Registry {
     ///
     /// The caller's wire plays no part in *which* provider serves a name. It
     /// decides only what happens afterwards — relay if the model is served
-    /// over the same wire, convert if an adapter exists, refuse if neither.
+    /// over the same wire (its own, or one of its `other_wires`), convert to
+    /// its own if an adapter exists, refuse if neither.
     ///
     /// Matching used to filter on wire-nativeness first and specificity second,
     /// to keep a translation from redirecting traffic that already worked. It
@@ -542,6 +549,7 @@ impl Registry {
                 provider: entry.provider,
                 upstream: entry.upstream.clone().unwrap_or_else(|| model.to_string()),
                 wire: entry.wire,
+                other_wires: entry.other_wires.clone(),
                 capabilities: entry.capabilities.clone(),
                 price: entry.price.clone(),
                 base_url: entry.base_url.clone(),
@@ -556,6 +564,7 @@ impl Registry {
                         None => model.to_string(),
                     },
                     wire: pattern.wire,
+                    other_wires: Vec::new(),
                     capabilities: Capabilities::default(),
                     price: None,
                     base_url: None,
@@ -576,16 +585,23 @@ impl Registry {
         }
         let wire = wire.unwrap_or(found.wire);
         let provider = &self.providers[found.provider];
-        let translate = if found.wire == wire {
+        // The caller's wire picks the endpoint when the host serves the model
+        // over it, and only the endpoint: who serves the name was settled above.
+        let served = if found.other_wires.contains(&wire) {
+            wire
+        } else {
+            found.wire
+        };
+        let translate = if served == wire {
             None
-        } else if adapter_exists(wire, found.wire) {
-            Some(Translation::new(wire, found.wire))
+        } else if adapter_exists(wire, served) {
+            Some(Translation::new(wire, served))
         } else {
             return Err(ResolveError::NoAdapter {
                 model: model.to_string(),
                 provider: provider.id.clone(),
                 from: wire,
-                to: found.wire,
+                to: served,
             });
         };
 
@@ -596,9 +612,9 @@ impl Registry {
             // which is the whole point of annotating each separately.
             capabilities: found.capabilities,
             provider_id: provider.id.clone(),
-            wire: found.wire,
+            wire: served,
             transport: provider.transport,
-            base_url: model_base_url(provider, found.wire, found.base_url),
+            base_url: model_base_url(provider, served, found.base_url),
             credential: provider.credential.clone(),
             price_list: provider.price_list.clone(),
             price: found.price,
@@ -607,6 +623,7 @@ impl Registry {
             allow_client_credential: provider.allow_client_credential,
             strip_path_prefix: provider.strip_path_prefix.clone(),
             refused_betas: provider.refused_betas.clone(),
+            bearer_auth: provider.bearer_auth,
             upstream_model: found.upstream,
             translate,
         })
@@ -636,6 +653,7 @@ struct Found {
     provider: usize,
     upstream: String,
     wire: Wire,
+    other_wires: Vec<Wire>,
     capabilities: Capabilities,
     price: Option<PriceRef>,
     base_url: Option<String>,
@@ -1289,6 +1307,66 @@ providers:
             .unwrap();
         assert_eq!(deepseek.wire, Wire::AnthropicMessages);
         assert_eq!(deepseek.translate, None);
+    }
+
+    /// Fireworks and Meta answer the same model on Messages and on Responses
+    /// from one base URL, so the caller's wire picks the endpoint: Claude Code
+    /// is relayed to `/v1/messages` and Codex to `/v1/responses`, neither
+    /// translated. It picks nothing else -- the provider, its key and its
+    /// price are the model's either way.
+    #[test]
+    fn a_model_served_over_the_callers_wire_is_relayed_over_it() {
+        let r = registry(
+            r#"
+providers:
+  - id: meta
+    wire: openai_responses
+    base_url: https://api.meta.ai
+    models:
+      - id: muse-wonder-1.0
+        other_wires: [anthropic_messages]
+"#,
+        );
+        let claude_code = r
+            .resolve("muse-wonder-1.0", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(claude_code.wire, Wire::AnthropicMessages);
+        assert_eq!(claude_code.translate, None);
+        assert_eq!(claude_code.base_url, "https://api.meta.ai");
+
+        let codex = r.resolve("muse-wonder-1.0", Wire::OpenaiResponses).unwrap();
+        assert_eq!(codex.wire, Wire::OpenaiResponses);
+        assert_eq!(codex.translate, None);
+
+        // The classifier names no wire of its own, so it gets the model's.
+        let classifier = r.resolve_for_classifier("muse-wonder-1.0").unwrap();
+        assert_eq!(classifier.wire, Wire::OpenaiResponses);
+    }
+
+    /// A caller whose wire the model is not served over is translated to the
+    /// model's own wire, as before -- not to whichever other wire it lists.
+    #[test]
+    fn a_caller_on_no_served_wire_is_translated_to_the_models_own() {
+        let r = registry(
+            r#"
+providers:
+  - id: host
+    wire: openai_responses
+    base_url: https://host.test
+    models:
+      - id: m
+        other_wires: [openai_chat_completions]
+"#,
+        );
+        let resolved = r.resolve("m", Wire::AnthropicMessages).unwrap();
+        assert_eq!(resolved.wire, Wire::OpenaiResponses);
+        assert_eq!(
+            resolved.translate,
+            Some(Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiResponses
+            ))
+        );
     }
 
     // ---- Namespaced: a snapshot that carries `aliases:` --------------------

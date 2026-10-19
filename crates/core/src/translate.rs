@@ -650,6 +650,11 @@ fn collect_chat_tools(
             None => vec![group.clone()],
         };
         for tool in candidates {
+            // Chat completions has no provider-run search to carry one as.
+            if crate::capability::is_hosted_search(&tool) {
+                note_once("tools.web_search", dropped);
+                continue;
+            }
             let Some(name) = tool_name(&tool, client) else {
                 continue;
             };
@@ -991,6 +996,10 @@ pub fn responses_to_anthropic(
                 };
                 pending.push(json!({"type": "tool_result", "tool_use_id": id, "content": content}));
             }
+            // A search Anthropic would need back as the blocks it issued, with
+            // their ciphertext, which a Responses item does not carry. Left out
+            // without ending the turn it sits in.
+            "web_search_call" => note_once("web_search_history", &mut dropped),
             // Reasoning we did not write. See the module docs.
             "reasoning" => {
                 if !dropped.iter().any(|d| d == "reasoning.encrypted_content") {
@@ -1039,6 +1048,7 @@ pub fn responses_to_anthropic(
         out.insert("system".into(), Value::Array(system));
     }
     out.insert("messages".into(), Value::Array(messages));
+    let searches_web = tools.iter().any(|tool| tool["name"] == WEB_SEARCH);
     if !tools.is_empty() {
         out.insert("tools".into(), Value::Array(tools));
     }
@@ -1069,7 +1079,15 @@ pub fn responses_to_anthropic(
     }
 
     if let Some(choice) = request.get("tool_choice") {
-        if let Some(converted) = tool_choice_to_anthropic(choice) {
+        // A search is forced by its type on Responses and by its name here --
+        // when there is one to name: a cached search was not carried.
+        let converted = match choice.get("type").and_then(Value::as_str) {
+            Some(kind) if kind.starts_with(WEB_SEARCH) => {
+                searches_web.then(|| json!({"type": "tool", "name": WEB_SEARCH}))
+            }
+            _ => tool_choice_to_anthropic(choice),
+        };
+        if let Some(converted) = converted {
             out.insert("tool_choice".into(), converted);
         }
     }
@@ -1221,6 +1239,14 @@ fn collect_tools(
             None => vec![group.clone()],
         };
         for tool in candidates {
+            if crate::capability::is_hosted_search(&tool) {
+                if let Some(search) = anthropic_web_search(&tool, dropped) {
+                    if !out.iter().any(|seen| seen["name"] == WEB_SEARCH) {
+                        out.push(search);
+                    }
+                }
+                continue;
+            }
             let Some(converted) = convert_tool(&tool, dropped, client) else {
                 continue;
             };
@@ -2093,6 +2119,16 @@ enum OpenItem {
     Text {
         item_id: String,
         text: String,
+        /// The sources Anthropic cited for this block, as `url_citation`s
+        /// spanning it: Anthropic attaches a citation to a whole block.
+        annotations: Vec<Value>,
+    },
+    /// A search the upstream ran, reported to the client as one. Its input
+    /// streams as `json`, or arrives whole in the block's own `input`.
+    WebSearch {
+        item_id: String,
+        json: String,
+        input: Value,
     },
     Tool {
         item_id: String,
@@ -2223,6 +2259,27 @@ impl ResponsesEncoder {
                     .to_string();
                 self.open_tool(&call_id, &name)
             }
+            // A search the upstream runs is the client's to see, not to run.
+            // Its result block has no item of its own and is ignored below.
+            Some("server_tool_use")
+                if block.get("name").and_then(Value::as_str) == Some(WEB_SEARCH) =>
+            {
+                let index = self.output_index;
+                let item_id = format!(
+                    "ws_{}",
+                    block.get("id").and_then(Value::as_str).unwrap_or("")
+                );
+                self.open = Some(OpenItem::WebSearch {
+                    item_id: item_id.clone(),
+                    json: String::new(),
+                    input: block.get("input").cloned().unwrap_or_default(),
+                });
+                self.frame(
+                    "response.output_item.added",
+                    json!({"output_index": index, "item": {
+                        "id": item_id, "type": "web_search_call", "status": "in_progress"}}),
+                )
+            }
             _ => {
                 self.open = Some(OpenItem::Ignored);
                 Vec::new()
@@ -2238,6 +2295,7 @@ impl ResponsesEncoder {
         self.open = Some(OpenItem::Text {
             item_id: item_id.clone(),
             text: String::new(),
+            annotations: Vec::new(),
         });
         let mut out = self.frame(
             "response.output_item.added",
@@ -2378,7 +2436,10 @@ impl ResponsesEncoder {
             format!("{held}{text}")
         };
         let index = self.output_index;
-        if let Some(OpenItem::Text { item_id, text: acc }) = self.open.as_mut() {
+        if let Some(OpenItem::Text {
+            item_id, text: acc, ..
+        }) = self.open.as_mut()
+        {
             acc.push_str(&body);
             let item_id = item_id.clone();
             out.extend(self.frame(
@@ -2473,7 +2534,21 @@ impl ResponsesEncoder {
         let index = self.output_index;
         let delta = event.get("delta").cloned().unwrap_or_default();
         match self.open.as_mut() {
-            Some(OpenItem::Text { item_id, text }) => {
+            Some(OpenItem::Text {
+                item_id,
+                text,
+                annotations,
+            }) => {
+                if delta.get("type").and_then(Value::as_str) == Some("citations_delta") {
+                    if let Some(citation) = delta.get("citation") {
+                        annotations.push(json!({
+                            "type": "url_citation",
+                            "url": citation.get("url"),
+                            "title": citation.get("title"),
+                        }));
+                    }
+                    return Vec::new();
+                }
                 let Some(chunk) = delta.get("text").and_then(Value::as_str) else {
                     return Vec::new();
                 };
@@ -2494,6 +2569,12 @@ impl ResponsesEncoder {
                 }
                 Vec::new()
             }
+            Some(OpenItem::WebSearch { json: buffer, .. }) => {
+                if let Some(chunk) = delta.get("partial_json").and_then(Value::as_str) {
+                    buffer.push_str(chunk);
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -2503,28 +2584,77 @@ impl ResponsesEncoder {
         let Some(open) = self.open.take() else {
             return Vec::new();
         };
+        // A block with no item -- thinking, a search's result -- takes no index.
+        if matches!(open, OpenItem::Ignored) {
+            return Vec::new();
+        }
         self.output_index += 1;
 
         match open {
-            OpenItem::Text { item_id, text } => {
-                let mut out = self.frame(
+            OpenItem::Text {
+                item_id,
+                text,
+                annotations,
+            } => {
+                let end = text.chars().count();
+                let annotations: Vec<Value> = annotations
+                    .into_iter()
+                    .map(|mut annotation| {
+                        annotation["start_index"] = json!(0);
+                        annotation["end_index"] = json!(end);
+                        annotation
+                    })
+                    .collect();
+                let mut out = Vec::new();
+                for (at, annotation) in annotations.iter().enumerate() {
+                    out.extend(self.frame(
+                        "response.output_text.annotation.added",
+                        json!({"output_index": index, "item_id": item_id, "content_index": 0,
+                               "annotation_index": at, "annotation": annotation}),
+                    ));
+                }
+                out.extend(self.frame(
                     "response.output_text.done",
                     json!({"output_index": index, "item_id": item_id, "content_index": 0,
                            "text": text}),
-                );
+                ));
                 out.extend(self.frame(
                     "response.content_part.done",
                     json!({"output_index": index, "item_id": item_id, "content_index": 0,
-                           "part": {"type": "output_text", "text": text, "annotations": []}}),
+                           "part": {"type": "output_text", "text": text,
+                                    "annotations": annotations}}),
                 ));
                 out.extend(self.frame(
                     "response.output_item.done",
                     json!({"output_index": index, "item": {
                         "id": item_id, "type": "message", "status": "completed",
                         "role": "assistant",
-                        "content": [{"type": "output_text", "text": text, "annotations": []}]}}),
+                        "content": [{"type": "output_text", "text": text,
+                                     "annotations": annotations}]}}),
                 ));
                 out
+            }
+            OpenItem::WebSearch {
+                item_id,
+                json,
+                input,
+            } => {
+                // Anthropic streams the input; Meta states it in the block and
+                // sends no delta, so the streamed form wins only when there is one.
+                let input = serde_json::from_str::<Value>(&json)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or(input);
+                // A search can go on to open or read a page it found, which
+                // Responses calls by the same names; whatever the input states
+                // goes across as stated.
+                let action = search_action(Some(&input));
+                self.frame(
+                    "response.output_item.done",
+                    json!({"output_index": index, "item": {
+                        "id": item_id, "type": "web_search_call", "status": "completed",
+                        "action": action}}),
+                )
             }
             OpenItem::Tool {
                 item_id,
@@ -5684,6 +5814,379 @@ mod tests {
             .collect();
         assert_eq!(indices, vec![0, 1]);
     }
+
+    // ---- hosted web search, both ways ----
+
+    /// Claude Code 2.1.303's WebSearch request, captured against a mock.
+    const CLAUDE_CODE_WEB_SEARCH: &str = r#"{
+        "model": "m", "max_tokens": 64000, "stream": true,
+        "thinking": {"type": "disabled"}, "output_config": {"effort": "high"},
+        "tool_choice": {"type": "tool", "name": "web_search"},
+        "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}],
+        "messages": [{"role": "user", "content": "Perform a web search for the query: latest rust"}]}"#;
+
+    /// The search is the upstream's own tool on both wires, so it goes across
+    /// as one: not as an empty function the model can only pretend to call.
+    /// Responses has no per-request cap, so `max_uses` is named as dropped.
+    #[test]
+    fn claude_codes_web_search_reaches_a_responses_model_as_its_hosted_search() {
+        let t = anthropic_to_responses(CLAUDE_CODE_WEB_SEARCH.as_bytes(), &openai("gpt-6-luna"))
+            .unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        assert_eq!(out["tools"], json!([{"type": "web_search"}]));
+        assert_eq!(out["tool_choice"], "required", "forced, and not a function");
+        assert!(
+            out["include"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("web_search_call.action.sources")),
+            "{out}"
+        );
+        assert!(
+            t.dropped.contains(&"tools.web_search.max_uses".to_string()),
+            "{:?}",
+            t.dropped
+        );
+
+        let located = to_responses(
+            r#"{"messages":[{"role":"user","content":"coffee near me"}],
+                "tools":[{"type":"web_search_20250305","name":"web_search",
+                          "user_location":{"type":"approximate","city":"London","country":"GB"}}]}"#,
+        );
+        assert_eq!(
+            located["tools"],
+            json!([{"type": "web_search",
+                    "user_location": {"type": "approximate", "city": "London", "country": "GB"}}])
+        );
+    }
+
+    /// OpenAI's stream for one search, as gpt-6-luna sent it on 2026-10-19,
+    /// trimmed: the call opens, reports progress, and finishes with its query
+    /// and sources; the answer cites one of them.
+    const OPENAI_WEB_SEARCH: [&str; 11] = [
+        r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#,
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"id":"ws_1","type":"web_search_call","status":"in_progress"}}"#,
+        r#"{"type":"response.web_search_call.in_progress","item_id":"ws_1","output_index":0}"#,
+        r#"{"type":"response.web_search_call.searching","item_id":"ws_1","output_index":0}"#,
+        r#"{"type":"response.web_search_call.completed","item_id":"ws_1","output_index":0}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"id":"ws_1","type":"web_search_call","status":"completed",
+            "action":{"type":"search","query":"latest rust","queries":["latest rust"],
+                      "sources":[{"type":"url","url":"https://blog.rust-lang.org/"}]}}}"#,
+        r#"{"type":"response.output_item.added","output_index":1,"item":{"id":"msg_1","type":"message","status":"in_progress","content":[],"role":"assistant"}}"#,
+        r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":"Rust 1.99 is out."}"#,
+        r#"{"type":"response.output_text.annotation.added","item_id":"msg_1","output_index":1,"content_index":0,"annotation_index":0,
+            "annotation":{"type":"url_citation","start_index":0,"end_index":17,"title":"Rust Blog","url":"https://blog.rust-lang.org/"}}"#,
+        r#"{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_1","type":"message","status":"completed","role":"assistant",
+            "content":[{"type":"output_text","text":"Rust 1.99 is out.","annotations":[]}]}}"#,
+        r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":20,"output_tokens":5}}}"#,
+    ];
+
+    /// What Claude Code's WebSearch reads: a `server_tool_use` naming the
+    /// query, then a `web_search_tool_result` listing what was found. The
+    /// answer keeps its citation. A server tool is not the client's to run, so
+    /// the turn ends on `end_turn`, not `tool_use`.
+    #[test]
+    fn a_responses_web_search_comes_back_as_anthropic_server_tool_blocks() {
+        let sse = encode_anthropic_from(openai("gpt-6-luna"), &OPENAI_WEB_SEARCH);
+        let message = crate::fold::anthropic_message(sse.as_bytes()).expect("a whole message");
+        let content = message["content"].as_array().unwrap();
+        assert_eq!(
+            content[0],
+            json!({"type": "server_tool_use", "id": "ws_1", "name": "web_search",
+                   "input": {"type": "search", "query": "latest rust", "queries": ["latest rust"]}})
+        );
+        assert_eq!(content[1]["type"], "web_search_tool_result");
+        assert_eq!(content[1]["tool_use_id"], "ws_1");
+        assert_eq!(
+            content[1]["content"][0]["url"], "https://blog.rust-lang.org/",
+            "{message}"
+        );
+        assert_eq!(content[1]["content"][0]["type"], "web_search_result");
+        assert_eq!(content[2]["type"], "text");
+        assert_eq!(content[2]["text"], "Rust 1.99 is out.");
+        assert_eq!(
+            content[2]["citations"],
+            json!([{"type": "web_search_result_location", "url": "https://blog.rust-lang.org/",
+                    "title": "Rust Blog", "cited_text": "Rust 1.99 is out.", "encrypted_index": ""}])
+        );
+        assert_eq!(message["stop_reason"], "end_turn");
+    }
+
+    /// A search this upstream ran goes back to it as the call it was, ahead
+    /// of the answer it informed. One Anthropic ran has nothing on this wire
+    /// to become, and is named as dropped rather than invented.
+    #[test]
+    fn a_web_search_in_history_goes_back_as_the_call_it_was() {
+        let t = anthropic_to_responses(
+            br#"{"messages":[
+                {"role":"user","content":"latest rust?"},
+                {"role":"assistant","content":[
+                    {"type":"server_tool_use","id":"ws_1","name":"web_search","input":{"query":"latest rust"}},
+                    {"type":"web_search_tool_result","tool_use_id":"ws_1","content":[
+                        {"type":"web_search_result","url":"https://blog.rust-lang.org/","title":"x","encrypted_content":""}]},
+                    {"type":"text","text":"Rust 1.99."}]},
+                {"role":"assistant","content":[
+                    {"type":"server_tool_use","id":"srvtoolu_9","name":"web_search","input":{"query":"q"}},
+                    {"type":"web_search_tool_result","tool_use_id":"srvtoolu_9","content":[]},
+                    {"type":"text","text":"From Claude."}]},
+                {"role":"user","content":"thanks"}]}"#,
+            &openai("gpt-6-luna"),
+        )
+        .unwrap();
+        let out: Value = serde_json::from_slice(&t.body).unwrap();
+        let input = out["input"].as_array().unwrap();
+        assert_eq!(
+            input[1],
+            json!({"type": "web_search_call", "id": "ws_1", "status": "completed",
+                   "action": {"type": "search", "query": "latest rust"}})
+        );
+        assert_eq!(input[2]["role"], "assistant");
+        assert!(
+            !input.iter().any(|item| item["id"] == "srvtoolu_9"),
+            "{input:?}"
+        );
+        assert!(
+            t.dropped.contains(&"web_search_history".to_string()),
+            "{:?}",
+            t.dropped
+        );
+    }
+
+    /// Codex declares Responses' search; an Anthropic model gets its own. A
+    /// forced choice stays forced. Codex's cached-only search has no Anthropic
+    /// equivalent -- live search is not what was asked for -- so it is named
+    /// as dropped. Its earlier calls cannot be rebuilt into blocks Anthropic
+    /// accepts, and are left out without touching the turns around them.
+    #[test]
+    fn codexs_web_search_reaches_an_anthropic_model_as_its_server_tool() {
+        let out = translate(
+            r#"{"input":[
+                {"role":"user","content":[{"type":"input_text","text":"latest rust?"}]},
+                {"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"latest rust"}},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Rust 1.99."}]},
+                {"role":"user","content":[{"type":"input_text","text":"thanks"}]}],
+                "tools":[{"type":"web_search","external_web_access":true},
+                         {"type":"function","name":"exec","parameters":{"type":"object"}}],
+                "tool_choice":{"type":"web_search"}}"#,
+        );
+        let body: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(
+            body["tools"][0],
+            json!({"type": "web_search_20250305", "name": "web_search"})
+        );
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type": "tool", "name": "web_search"})
+        );
+        let roles: Vec<&str> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
+        assert!(
+            out.dropped.contains(&"web_search_history".to_string()),
+            "{:?}",
+            out.dropped
+        );
+
+        let cached = translate(
+            r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],
+                "tools":[{"type":"web_search","external_web_access":false}]}"#,
+        );
+        let body: Value = serde_json::from_slice(&cached.body).unwrap();
+        assert!(body.get("tools").is_none(), "{body}");
+        assert!(
+            cached
+                .dropped
+                .contains(&"tools.web_search.external_web_access".to_string()),
+            "{:?}",
+            cached.dropped
+        );
+    }
+
+    /// An Anthropic search, as Codex reads one: a `web_search_call` naming the
+    /// query, never a function call for Codex to run. The cited answer keeps
+    /// its source as a `url_citation`.
+    #[test]
+    fn an_anthropic_web_search_comes_back_to_codex_as_a_web_search_call() {
+        let sse = encode(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"latest rust\"}"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[
+                {"type":"web_search_result","url":"https://blog.rust-lang.org/","title":"Rust Blog","encrypted_content":"e"}]}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location",
+                "url":"https://blog.rust-lang.org/","title":"Rust Blog","cited_text":"Rust 1.99 is out","encrypted_index":"i"}}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Rust 1.99."}}"#,
+            r#"{"type":"content_block_stop","index":2}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        let events = payloads(&sse);
+        let done: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["type"] == "response.output_item.done")
+            .collect();
+        assert_eq!(
+            done[0]["item"],
+            json!({"id": "ws_srvtoolu_1", "type": "web_search_call", "status": "completed",
+                   "action": {"type": "search", "query": "latest rust"}})
+        );
+        assert_eq!(done[0]["output_index"], 0);
+        assert_eq!(done[1]["output_index"], 1, "the result opens no item");
+        assert_eq!(
+            done[1]["item"]["content"][0]["annotations"],
+            json!([{"type": "url_citation", "url": "https://blog.rust-lang.org/",
+                    "title": "Rust Blog", "start_index": 0, "end_index": 10}])
+        );
+        assert!(
+            !events.iter().any(|e| e["item"]["type"] == "function_call"),
+            "{sse}"
+        );
+    }
+
+    /// Meta's Messages endpoint, 2026-10-19: the query arrives whole in the
+    /// block's own `input`, with no delta after it, and a search can go on to
+    /// open a page it found. Each is the call Codex knows it as.
+    #[test]
+    fn a_search_stated_up_front_or_opening_a_page_reaches_codex_as_such() {
+        let sse = encode(&[
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"s1","name":"web_search",
+                "input":{"queries":["latest rust"],"query":"latest rust"}}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"s2","name":"web_search",
+                "input":{"type":"open_page","url":"https://blog.rust-lang.org/"}}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]);
+        let actions: Vec<Value> = payloads(&sse)
+            .iter()
+            .filter(|e| e["type"] == "response.output_item.done")
+            .map(|e| e["item"]["action"].clone())
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                json!({"type": "search", "query": "latest rust", "queries": ["latest rust"]}),
+                json!({"type": "open_page", "url": "https://blog.rust-lang.org/"}),
+            ]
+        );
+    }
+
+    /// Both wires restrict a search the same two ways, one at a time: Anthropic
+    /// with `allowed_domains` or `blocked_domains` on the tool, Responses with
+    /// the same lists under `filters`. Dropped, a restricted search would come
+    /// back unrestricted -- reading what the client excluded.
+    #[test]
+    fn a_restricted_search_stays_restricted_across_the_wires() {
+        for list in ["allowed_domains", "blocked_domains"] {
+            let t = anthropic_to_responses(
+                format!(
+                    r#"{{"messages":[{{"role":"user","content":"rust"}}],
+                        "tools":[{{"type":"web_search_20250305","name":"web_search","{list}":["docs.rs"]}}]}}"#
+                )
+                .as_bytes(),
+                &openai("gpt-6-luna"),
+            )
+            .unwrap();
+            let out: Value = serde_json::from_slice(&t.body).unwrap();
+            assert_eq!(
+                out["tools"],
+                json!([{"type": "web_search", "filters": {list: ["docs.rs"]}}]),
+                "{list}"
+            );
+            assert!(
+                t.dropped.iter().all(|d| !d.contains(list)),
+                "{:?}",
+                t.dropped
+            );
+
+            let back = translate(&format!(
+                r#"{{"input":[{{"role":"user","content":[{{"type":"input_text","text":"rust"}}]}}],
+                    "tools":[{{"type":"web_search","filters":{{"{list}":["docs.rs"]}}}}]}}"#
+            ));
+            let body: Value = serde_json::from_slice(&back.body).unwrap();
+            assert_eq!(
+                body["tools"][0],
+                json!({"type": "web_search_20250305", "name": "web_search", list: ["docs.rs"]}),
+                "{list}"
+            );
+            assert!(
+                back.dropped.iter().all(|d| !d.contains("filters")),
+                "{:?}",
+                back.dropped
+            );
+        }
+    }
+
+    /// A search that opened a page, or looked for a pattern in one, comes back
+    /// to the client and goes back upstream as exactly that -- not as a
+    /// search for a query it never had.
+    #[test]
+    fn a_search_action_survives_the_round_trip() {
+        let find =
+            r#"{"type":"find_in_page","url":"https://blog.rust-lang.org/","pattern":"1.99"}"#;
+        let sse = encode_anthropic_from(
+            openai("gpt-6-luna"),
+            &[
+                r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#,
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"id":"ws_7","type":"web_search_call","status":"in_progress"}}"#,
+                &format!(
+                    r#"{{"type":"response.output_item.done","output_index":0,"item":{{"id":"ws_7","type":"web_search_call","status":"completed","action":{find}}}}}"#
+                ),
+                r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed"}}"#,
+            ],
+        );
+        let message = crate::fold::anthropic_message(sse.as_bytes()).unwrap();
+        let action: Value = serde_json::from_str(find).unwrap();
+        assert_eq!(message["content"][0]["input"], action);
+
+        let history = json!({"messages": [
+            {"role": "user", "content": "find it"},
+            {"role": "assistant", "content": message["content"]},
+            {"role": "user", "content": "thanks"},
+        ]});
+        let out = to_responses(&history.to_string());
+        assert_eq!(
+            out["input"][1],
+            json!({"type": "web_search_call", "id": "ws_7", "status": "completed", "action": action})
+        );
+    }
+
+    /// Chat completions has no provider-run search, so there is nothing to
+    /// carry it as. It is named as dropped -- never sent as a function the
+    /// model would call and nothing would answer.
+    #[test]
+    fn hosted_search_has_no_chat_completions_equivalent() {
+        let (out, dropped) = to_chat(CLAUDE_CODE_WEB_SEARCH);
+        assert!(out.get("tools").is_none(), "{out}");
+        assert!(out.get("tool_choice").is_none(), "{out}");
+        assert!(
+            dropped.contains(&"tools.web_search".to_string()),
+            "{dropped:?}"
+        );
+
+        let codex = responses_to_chat_completions(
+            br#"{"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],
+                 "tools":[{"type":"web_search","external_web_access":true}]}"#,
+            "glm-5.3",
+        )
+        .unwrap();
+        let out: Value = serde_json::from_slice(&codex.body).unwrap();
+        assert!(out.get("tools").is_none(), "{out}");
+        assert!(
+            codex.dropped.contains(&"tools.web_search".to_string()),
+            "{:?}",
+            codex.dropped
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5833,6 +6336,28 @@ pub fn anthropic_to_responses(
                         Some("thinking") | Some("redacted_thinking") => {
                             note_once("thinking_blocks", &mut dropped)
                         }
+                        // A search a Responses upstream ran -- its id is that
+                        // item's -- goes back as the item, ahead of the answer
+                        // it informed. One Anthropic ran has nothing here to be.
+                        Some("server_tool_use") if assistant && is_responses_search(block) => {
+                            leading.push(json!({
+                                "type": "web_search_call",
+                                "id": block.get("id"),
+                                "status": "completed",
+                                "action": search_action(block.get("input")),
+                            }))
+                        }
+                        Some("server_tool_use") => {
+                            let name = block.get("name").and_then(Value::as_str);
+                            if name == Some(WEB_SEARCH) {
+                                note_once("web_search_history", &mut dropped)
+                            } else {
+                                note_once("server_tool_use", &mut dropped)
+                            }
+                        }
+                        // What a search found is not resent on Responses: the
+                        // upstream reads the call and the answer that cites it.
+                        Some("web_search_tool_result") => {}
                         _ => {}
                     }
                 }
@@ -5870,10 +6395,15 @@ pub fn anthropic_to_responses(
     }
     out.insert("input".into(), Value::Array(input));
 
+    let mut searches_web = false;
     if let Some(tools) = tools.and_then(Value::as_array) {
         let converted: Vec<Value> = tools
             .iter()
             .filter_map(|tool| {
+                if crate::capability::is_hosted_search(tool) {
+                    searches_web = true;
+                    return Some(responses_web_search(tool, &mut dropped));
+                }
                 let (name, description, parameters) = function_parts(tool)?;
                 if Some(name) == search_tool {
                     return Some(json!({
@@ -5889,6 +6419,11 @@ pub fn anthropic_to_responses(
         if !converted.is_empty() {
             out.insert("tools".into(), Value::Array(converted));
         }
+    }
+    // A search lists what it found only when asked to, and that list is what
+    // the client's `web_search_tool_result` is made of.
+    if searches_web {
+        out.insert("include".into(), json!(["web_search_call.action.sources"]));
     }
 
     if let Some(max) = request.get("max_tokens").and_then(Value::as_u64) {
@@ -5915,7 +6450,14 @@ pub fn anthropic_to_responses(
     }
 
     if let Some(choice) = request.get("tool_choice") {
-        if let Some(converted) = tool_choice_to_openai(choice, false) {
+        // Claude Code forces its search by name. Responses has no function of
+        // that name to force, and requires a call instead.
+        let converted = if names_hosted_search(choice, tools) {
+            Some(json!("required"))
+        } else {
+            tool_choice_to_openai(choice, false)
+        };
+        if let Some(converted) = converted {
             out.insert("tool_choice".into(), converted);
         }
         if choice
@@ -5944,6 +6486,33 @@ pub fn anthropic_to_responses(
             ..ClientTools::default()
         },
     })
+}
+
+/// A search block's input as a Responses action: the action as the upstream
+/// stated it, which [`AnthropicEncoder`] carries whole, or a search for the
+/// query an Anthropic-shaped input names.
+fn search_action(input: Option<&Value>) -> Value {
+    let mut action = input
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    action
+        .entry("type")
+        .or_insert_with(|| Value::String("search".into()));
+    if action["type"] == "search" && !action.contains_key("query") {
+        action.insert("query".into(), Value::String(String::new()));
+    }
+    Value::Object(action)
+}
+
+/// A `server_tool_use` for a search a Responses upstream ran: the item's own
+/// id, which the call kept on its way to the client.
+fn is_responses_search(block: &Value) -> bool {
+    block.get("name").and_then(Value::as_str) == Some(WEB_SEARCH)
+        && block
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.starts_with("ws_"))
 }
 
 /// An Anthropic tool's name, description and parameter schema: what both
@@ -6243,6 +6812,11 @@ pub fn anthropic_to_chat_completions(
         let converted: Vec<Value> = tools
             .iter()
             .filter_map(|tool| {
+                // Chat completions has no provider-run search to carry one as.
+                if crate::capability::is_hosted_search(tool) {
+                    note("tools.web_search", &mut dropped);
+                    return None;
+                }
                 let (name, description, parameters) = function_parts(tool)?;
                 Some(json!({
                     "type": "function",
@@ -6288,7 +6862,9 @@ pub fn anthropic_to_chat_completions(
     }
 
     if let Some(choice) = request.get("tool_choice") {
-        match tool_choice_to_openai(choice, true) {
+        match tool_choice_to_openai(choice, true)
+            .filter(|_| !names_hosted_search(choice, request.get("tools")))
+        {
             Some(converted) => {
                 out.insert("tool_choice".into(), converted);
             }
@@ -6456,6 +7032,75 @@ fn functions_block(lines: &mut Vec<String>) -> String {
     )
 }
 
+/// The name a provider-run search goes by on both wires.
+const WEB_SEARCH: &str = "web_search";
+
+/// Anthropic's basic web search server tool: the version Claude Code sends,
+/// and the one every Anthropic-format host that searches at all accepts.
+const ANTHROPIC_WEB_SEARCH: &str = "web_search_20250305";
+
+/// The domain lists both wires restrict a search with, one at a time.
+const DOMAIN_LISTS: [&str; 2] = ["allowed_domains", "blocked_domains"];
+
+/// Anthropic's web search server tool as Responses' own. The location is the
+/// same object on both wires, and the domain lists are the same lists, under
+/// `filters` there: dropped, a restricted search would come back unrestricted.
+/// The per-request cap has no Responses equivalent, and is named as dropped.
+fn responses_web_search(tool: &Value, dropped: &mut Vec<String>) -> Value {
+    let mut search = json!({"type": WEB_SEARCH});
+    if let Some(location) = tool.get("user_location") {
+        search["user_location"] = location.clone();
+    }
+    for list in DOMAIN_LISTS {
+        if let Some(domains) = tool.get(list) {
+            search["filters"][list] = domains.clone();
+        }
+    }
+    if tool.get("max_uses").is_some() {
+        note_once("tools.web_search.max_uses", dropped);
+    }
+    search
+}
+
+/// Responses' hosted search as Anthropic's server tool.
+///
+/// Codex's cached search (`external_web_access: false`) reads OpenAI's index
+/// rather than the live web, and Anthropic has nothing like it. Sending a live
+/// search in its place would undo what the client chose, so it is named as
+/// dropped instead.
+fn anthropic_web_search(tool: &Value, dropped: &mut Vec<String>) -> Option<Value> {
+    if tool.get("external_web_access").and_then(Value::as_bool) == Some(false) {
+        note_once("tools.web_search.external_web_access", dropped);
+        return None;
+    }
+    let mut search = json!({"type": ANTHROPIC_WEB_SEARCH, "name": WEB_SEARCH});
+    if let Some(location) = tool.get("user_location") {
+        search["user_location"] = location.clone();
+    }
+    for list in DOMAIN_LISTS {
+        if let Some(domains) = tool.pointer(&format!("/filters/{list}")) {
+            search[list] = domains.clone();
+        }
+    }
+    for field in ["search_context_size", "search_content_types"] {
+        if tool.get(field).is_some() {
+            note_once(&format!("tools.web_search.{field}"), dropped);
+        }
+    }
+    Some(search)
+}
+
+/// Whether `choice` forces, by name, a tool the request declares as a search
+/// the provider runs. Such a tool is no function, so it cannot be forced as one.
+fn names_hosted_search(choice: &Value, tools: Option<&Value>) -> bool {
+    choice.get("type").and_then(Value::as_str) == Some("tool")
+        && choice
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(|name| declared_tool(tools, name))
+            .is_some_and(crate::capability::is_hosted_search)
+}
+
 /// The marker on a thinking block that carries a Responses upstream's
 /// reasoning item rather than reasoning. See [`AnthropicEncoder`] and
 /// [`crate::peek::GATEWAY_SIGNATURE_PREFIX`], which it extends.
@@ -6547,8 +7192,14 @@ pub struct AnthropicEncoder {
 }
 
 enum AnthropicBlock {
-    Text,
+    /// The answer so far, which a citation's span is read out of.
+    Text {
+        text: String,
+    },
     Tool,
+    /// A search the upstream ran, whole only at `done`: Anthropic reports it as
+    /// a `server_tool_use` and the `web_search_tool_result` answering it.
+    WebSearch,
     /// A client tool search, as a call to the client's search tool. Its
     /// arguments are an object, whole at `done`: Fireworks adds the item with
     /// them empty, and neither it nor Meta streams a delta.
@@ -6652,6 +7303,7 @@ impl AnthropicEncoder {
             | "response.reasoning_text.delta"
             | "response.function_call_arguments.delta"
             | "response.custom_tool_call_input.delta"
+            | "response.output_text.annotation.added"
             | "response.output_item.done" => self.route(event),
             "response.completed" | "response.incomplete" => {
                 if let Some(usage) = event.pointer("/response/usage") {
@@ -6783,6 +7435,7 @@ impl AnthropicEncoder {
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 self.tool_delta(event)
             }
+            "response.output_text.annotation.added" => self.citation(event),
             "response.output_item.done" => self.close_block(event),
             _ => Vec::new(),
         }
@@ -6792,7 +7445,9 @@ impl AnthropicEncoder {
         let item = event.get("item").cloned().unwrap_or_default();
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
-                self.open = Some(AnthropicBlock::Text);
+                self.open = Some(AnthropicBlock::Text {
+                    text: String::new(),
+                });
                 Self::frame(
                     "content_block_start",
                     json!({"type": "content_block_start", "index": self.index,
@@ -6825,6 +7480,10 @@ impl AnthropicEncoder {
                                "input": {}}}),
                 )
             }
+            Some("web_search_call") => {
+                self.open = Some(AnthropicBlock::WebSearch);
+                Vec::new()
+            }
             // Nothing is opened until there is something to show or carry.
             Some("reasoning") => {
                 self.open = Some(AnthropicBlock::Reasoning {
@@ -6843,12 +7502,13 @@ impl AnthropicEncoder {
     }
 
     fn text_delta(&mut self, event: &Value) -> Vec<u8> {
-        if !matches!(self.open, Some(AnthropicBlock::Text)) {
+        let Some(AnthropicBlock::Text { text: answer }) = self.open.as_mut() else {
             return Vec::new();
-        }
+        };
         let Some(text) = event.get("delta").and_then(Value::as_str) else {
             return Vec::new();
         };
+        answer.push_str(text);
         Self::frame(
             "content_block_delta",
             json!({"type": "content_block_delta", "index": self.index,
@@ -6921,6 +7581,7 @@ impl AnthropicEncoder {
             // A `done` with no `added` before it is read for what it is.
             None => self.close_reasoning(event.get("item"), false),
             Some(AnthropicBlock::Ignored) => Vec::new(),
+            Some(AnthropicBlock::WebSearch) => self.close_web_search(event.get("item")),
             Some(AnthropicBlock::Search) => {
                 let arguments = match event.pointer("/item/arguments") {
                     Some(Value::String(text)) => text.clone(),
@@ -6951,6 +7612,102 @@ impl AnthropicEncoder {
                 out
             }
         }
+    }
+
+    /// A finished search, as the two blocks an Anthropic search is: the
+    /// server's call with its query, then the result listing what it found.
+    ///
+    /// The item keeps its own id, which is how the call is recognised when the
+    /// client sends it back. A source carries only its URL unless the host
+    /// says more, so the URL stands in for a title it does not give.
+    fn close_web_search(&mut self, item: Option<&Value>) -> Vec<u8> {
+        let item = item.cloned().unwrap_or_default();
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let action = item.get("action").cloned().unwrap_or_default();
+        // The action itself is the call's input, less what it found: a search
+        // keeps its `query`, which is what Claude Code reads, and a page opened
+        // or searched keeps its `url` and `pattern`, so the call goes back
+        // upstream as the one it was.
+        let mut input = action.as_object().cloned().unwrap_or_default();
+        input.remove("sources");
+        input
+            .entry("type")
+            .or_insert_with(|| Value::String("search".into()));
+        let results: Vec<Value> = action
+            .get("sources")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|source| {
+                let url = source.get("url").and_then(Value::as_str)?;
+                let title = source.get("title").and_then(Value::as_str).unwrap_or(url);
+                Some(
+                    json!({"type": "web_search_result", "url": url, "title": title,
+                            "encrypted_content": "", "page_age": null}),
+                )
+            })
+            .collect();
+        let mut out = Self::frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": self.index,
+                   "content_block": {"type": "server_tool_use", "id": id, "name": WEB_SEARCH,
+                                     "input": {}}}),
+        );
+        out.extend(Self::frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": self.index,
+                   "delta": {"type": "input_json_delta",
+                             "partial_json": Value::Object(input).to_string()}}),
+        ));
+        out.extend(Self::frame(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": self.index}),
+        ));
+        self.index += 1;
+        out.extend(Self::frame(
+            "content_block_start",
+            json!({"type": "content_block_start", "index": self.index,
+                   "content_block": {"type": "web_search_tool_result", "tool_use_id": id,
+                                     "content": results}}),
+        ));
+        out.extend(Self::frame(
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": self.index}),
+        ));
+        self.index += 1;
+        out
+    }
+
+    /// A Responses `url_citation` as the citation Anthropic attaches to the
+    /// text it backs. Anthropic's `cited_text` quotes the source; a Responses
+    /// annotation names only the span of the answer it supports, so that span
+    /// is what is quoted, within Anthropic's 150 characters.
+    fn citation(&mut self, event: &Value) -> Vec<u8> {
+        let Some(AnthropicBlock::Text { text }) = self.open.as_ref() else {
+            return Vec::new();
+        };
+        let Some(annotation) = event
+            .get("annotation")
+            .filter(|a| a.get("type").and_then(Value::as_str) == Some("url_citation"))
+        else {
+            return Vec::new();
+        };
+        let at = |key: &str| annotation.get(key).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let cited: String = text
+            .chars()
+            .skip(at("start_index"))
+            .take(at("end_index").saturating_sub(at("start_index")).min(150))
+            .collect();
+        Self::frame(
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": self.index,
+                   "delta": {"type": "citations_delta", "citation": {
+                       "type": "web_search_result_location",
+                       "url": annotation.get("url"),
+                       "title": annotation.get("title"),
+                       "cited_text": cited,
+                       "encrypted_index": ""}}}),
+        )
     }
 
     /// A finished reasoning item: the thinking block that shows its text, if

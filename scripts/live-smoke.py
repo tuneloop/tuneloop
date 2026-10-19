@@ -71,6 +71,11 @@ PROVIDERS = {
         "yaml": lambda: "  - id: fireworks\n    type: fireworks\n    api_key_env: FIREWORKS_API_KEY\n",
         "models": ["glm-5.3-flash", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017", "qwen3.8-max", "kimi-k3", "muse-spark-open"],
     },
+    "meta": {
+        "env": ["META_API_KEY"],
+        "yaml": lambda: "  - id: meta\n    type: meta\n    api_key_env: META_API_KEY\n",
+        "models": ["muse-spark-1.3", "muse-wonder-1.0"],
+    },
     "gemini": {
         "env": ["GEMINI_API_KEY"],
         "yaml": lambda: "  - id: gemini\n    type: gemini\n    api_key_env: GEMINI_API_KEY\n",
@@ -264,8 +269,11 @@ def run_model(gateway_model, key, results):
     status, sse = post("/v1/messages", key, first)
     content, stop = anthropic_message(sse) if status == 200 else ([], None)
     calls = [b for b in content if b.get("type") == "tool_use"]
+    # The block types say whether reasoning came back, and so whether the
+    # second turn hands the host its own thinking blocks.
+    kinds = ",".join(b.get("type", "?") for b in content)
     results.add(gateway_model, "tools: call", status == 200 and bool(calls),
-                f"{status} stop={stop}" if status == 200 else f"{status} {sse[:200]}")
+                f"{status} stop={stop} [{kinds}]" if status == 200 else f"{status} {sse[:200]}")
     if not calls:
         return
     second = dict(first, messages=first["messages"] + [
@@ -327,7 +335,10 @@ def main():
         for record in records:
             usage = record.get("usage", {})
             cost = record.get("cost", {})
-            line = (f"  {record['status']:<4} {record['provider_id']}/{record['model_upstream']:<44} "
+            # The client's path and the wire that served it: the two differ
+            # exactly when the gateway translated.
+            line = (f"  {record['status']:<4} {record['path']:<14} {record['wire']:<24} "
+                    f"{record['provider_id']}/{record['model_upstream']:<44} "
                     f"in={usage.get('input_tokens', 0):<6} out={usage.get('output_tokens', 0):<5} "
                     f"cache_r={usage.get('cache_read_tokens', 0):<6} usd={cost.get('usd')}")
             print(line)

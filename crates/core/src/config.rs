@@ -312,6 +312,16 @@ pub enum ModelSpec {
         /// always did.
         #[serde(default)]
         wire: Option<Wire>,
+        /// Formats the same host also serves this model over, at the same
+        /// address and on the same key.
+        ///
+        /// Fireworks and Meta answer one model on Messages and on Responses
+        /// alike, so a caller speaking one of these is relayed over it rather
+        /// than translated onto `wire`, which stays the model's for any caller
+        /// that speaks neither. Empty on every snapshot written before this
+        /// field existed, which is a model served over `wire` alone.
+        #[serde(default)]
+        other_wires: Vec<Wire>,
         /// Where this model is served, when it is not the provider's
         /// `base_url`.
         ///
@@ -366,6 +376,14 @@ impl ModelSpec {
         match self {
             ModelSpec::Bare(_) => None,
             ModelSpec::Mapped { wire, .. } => *wire,
+        }
+    }
+
+    /// The formats this model is also served over. See `ModelSpec::Mapped`.
+    pub fn other_wires(&self) -> &[Wire] {
+        match self {
+            ModelSpec::Bare(_) => &[],
+            ModelSpec::Mapped { other_wires, .. } => other_wires,
         }
     }
 
@@ -484,6 +502,16 @@ pub struct Provider {
     /// host does support; this drops only what it is known to refuse.
     #[serde(default)]
     pub refused_betas: Vec<String>,
+
+    /// Send an API key as `Authorization: Bearer` on every wire, Anthropic's
+    /// included.
+    ///
+    /// The header is otherwise the wire's -- `x-api-key` on Messages, which is
+    /// what Anthropic and z.ai take. Meta's Messages endpoint takes a bearer
+    /// token alone: "Use bearer auth. Set `ANTHROPIC_AUTH_TOKEN` (bearer), not
+    /// `ANTHROPIC_API_KEY` (`x-api-key`)."
+    #[serde(default)]
+    pub bearer_auth: bool,
 
     /// Serve the rest of this configuration without this provider's
     /// credential, rather than refusing the whole of it.
@@ -872,6 +900,8 @@ pub struct ResolvedProvider {
     pub strip_path_prefix: Option<String>,
     /// See `Provider::refused_betas`.
     pub refused_betas: Vec<String>,
+    /// See `Provider::bearer_auth`.
+    pub bearer_auth: bool,
     /// Resolved: the provider's own list if it named one, else the wire's.
     pub price_list: String,
     pub billing: Billing,
@@ -1004,6 +1034,7 @@ impl Config {
                 allow_client_credential: provider.allow_client_credential,
                 strip_path_prefix: provider.strip_path_prefix,
                 refused_betas: provider.refused_betas,
+                bearer_auth: provider.bearer_auth,
                 price_list: provider
                     .price_list
                     .unwrap_or_else(|| provider.wire.price_list().to_string()),

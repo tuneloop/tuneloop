@@ -30,6 +30,9 @@ const HOP_BY_HOP: &[&str] = &[
 pub enum CredentialPlan<'a> {
     /// Substitute the provider's credential, dropping whatever the caller sent.
     Provider(&'a Credential),
+    /// The same, with an API key sent as `Authorization: Bearer` whatever the
+    /// wire. See `Provider::bearer_auth`.
+    ProviderBearer(&'a Credential),
     /// Forward the caller's own `Authorization` untouched and attach nothing.
     ///
     /// Only `Authorization` is forwarded. `x-api-key` deliberately is not: a
@@ -120,8 +123,12 @@ pub fn upstream_headers(
         drop_betas(&mut out, |beta| beta == LONG_CONTEXT_BETA);
     }
 
-    if let CredentialPlan::Provider(credential) = plan {
-        apply_credential(&mut out, credential, wire);
+    match plan {
+        CredentialPlan::Provider(credential) => {
+            apply_credential(&mut out, credential, wire != Wire::AnthropicMessages)
+        }
+        CredentialPlan::ProviderBearer(credential) => apply_credential(&mut out, credential, true),
+        CredentialPlan::ForwardClient => {}
     }
     out
 }
@@ -244,30 +251,26 @@ fn connection_scoped_names(inbound: &HeaderMap) -> Vec<String> {
 
 /// Attach the provider's credential in the shape that provider expects.
 ///
-/// Keyed on the *wire format*, not the transport: `x-api-key` versus
-/// `Authorization: Bearer` is a property of the API being spoken, which is why
-/// a z.ai endpoint speaking `anthropic_messages` wants the Anthropic header
-/// even though z.ai is not Anthropic.
+/// `bearer` is decided by [`upstream_headers`] from the *wire format* by
+/// default, not the transport: `x-api-key` versus `Authorization: Bearer` is a
+/// property of the API being spoken, which is why a z.ai endpoint speaking
+/// `anthropic_messages` wants the Anthropic header even though z.ai is not
+/// Anthropic. A host that takes a bearer on Anthropic's wire too (Meta) says so
+/// with `Provider::bearer_auth`.
 ///
 /// AWS is deliberately absent: SigV4 derives `authorization` and the
 /// `x-amz-*` set from the finished request, so signing happens after the body
 /// is final rather than here.
-fn apply_credential(headers: &mut HeaderMap, credential: &Credential, wire: Wire) {
-    match (credential, wire) {
-        (Credential::ApiKey(key), Wire::AnthropicMessages) => {
+fn apply_credential(headers: &mut HeaderMap, credential: &Credential, bearer: bool) {
+    match credential {
+        Credential::ApiKey(key) if bearer => {
+            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
+                insert_secret(headers, "authorization", value);
+            }
+        }
+        Credential::ApiKey(key) => {
             if let Ok(value) = HeaderValue::from_str(key) {
                 insert_secret(headers, "x-api-key", value);
-            }
-        }
-        (Credential::ApiKey(key), Wire::OpenaiResponses) => {
-            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
-                insert_secret(headers, "authorization", value);
-            }
-        }
-        // Chat completions uses the same bearer header as Responses.
-        (Credential::ApiKey(key), Wire::OpenaiChatCompletions) => {
-            if let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}")) {
-                insert_secret(headers, "authorization", value);
             }
         }
         // Bedrock signs later; None has nothing to attach.
@@ -557,6 +560,20 @@ mod tests {
         );
         assert_eq!(openai.get("authorization").unwrap(), "Bearer k");
         assert!(openai.get("x-api-key").is_none());
+    }
+
+    /// Meta's Messages endpoint takes a bearer token and nothing else.
+    #[test]
+    fn a_bearer_host_gets_its_key_as_a_bearer_on_anthropics_wire_too() {
+        let credential = Credential::ApiKey("k".into());
+        let out = upstream_headers(
+            &HeaderMap::new(),
+            CredentialPlan::ProviderBearer(&credential),
+            Wire::AnthropicMessages,
+            &unrestricted(),
+        );
+        assert_eq!(out.get("authorization").unwrap(), "Bearer k");
+        assert!(out.get("x-api-key").is_none());
     }
 
     #[test]

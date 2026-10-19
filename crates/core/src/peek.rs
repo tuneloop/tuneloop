@@ -233,6 +233,82 @@ pub fn strip_unverifiable_thinking(body: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
+/// Remove the search blocks this gateway wrote from a Responses upstream's
+/// search, before a Messages host sees them.
+///
+/// `AnthropicEncoder` reports a Responses `web_search_call` as a
+/// `server_tool_use` under the item's own `ws_` id and a result carrying no
+/// ciphertext. That is the right shape for the client and for the upstream it
+/// goes back to, and no use to any other host. One that runs its own search
+/// reads the ciphertext: "If `encrypted_content` is missing or modified, the
+/// request fails with a 400." The answer's citations of that search go too:
+/// the gateway wrote them with an empty `encrypted_index`, the reference such
+/// a host reads back on later turns. The answer's text stays, and so do the
+/// host's own blocks and citations.
+///
+/// Parsed only when a scan finds `"ws_`, which no Anthropic-issued id begins
+/// with, or an empty `encrypted_index`, which no Anthropic citation has.
+/// `None` means send the original bytes.
+pub fn strip_gateway_search(body: &[u8]) -> Option<Vec<u8>> {
+    if find(body, b"\"ws_").is_none() && !has_empty_value(body, b"\"encrypted_index\"") {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let messages = value.get_mut("messages")?.as_array_mut()?;
+    let mut removed = false;
+    for message in messages.iter_mut() {
+        let Some(blocks) = message.get_mut("content").and_then(|c| c.as_array_mut()) else {
+            continue;
+        };
+        let before = blocks.len();
+        blocks.retain(|block| !is_gateway_search(block));
+        removed |= blocks.len() != before;
+        for block in blocks.iter_mut() {
+            removed |= drop_gateway_citations(block);
+        }
+        if blocks.is_empty() && before > 0 {
+            blocks.push(serde_json::json!({"type": "text", "text": "(no content)"}));
+        }
+    }
+    if !removed {
+        return None;
+    }
+    serde_json::to_vec(&value).ok()
+}
+
+/// Take the citations the gateway wrote off a text block, and the `citations`
+/// key with them when none of the host's are left. True when any went.
+fn drop_gateway_citations(block: &mut serde_json::Value) -> bool {
+    let Some(object) = block.as_object_mut() else {
+        return false;
+    };
+    let Some(citations) = object.get_mut("citations").and_then(|c| c.as_array_mut()) else {
+        return false;
+    };
+    let before = citations.len();
+    citations
+        .retain(|citation| citation.get("encrypted_index").and_then(|i| i.as_str()) != Some(""));
+    let removed = citations.len() != before;
+    if removed && citations.is_empty() {
+        object.remove("citations");
+    }
+    removed
+}
+
+fn is_gateway_search(block: &serde_json::Value) -> bool {
+    let gateway_id = |key: &str| {
+        block
+            .get(key)
+            .and_then(|id| id.as_str())
+            .is_some_and(|id| id.starts_with("ws_"))
+    };
+    match block.get("type").and_then(|t| t.as_str()) {
+        Some("server_tool_use") => gateway_id("id"),
+        Some("web_search_tool_result") => gateway_id("tool_use_id"),
+        _ => false,
+    }
+}
+
 fn is_unverifiable_thinking(block: &serde_json::Value) -> bool {
     block.get("type").and_then(|t| t.as_str()) == Some("thinking")
         && block
@@ -268,8 +344,33 @@ fn has_unverifiable_signature(body: &[u8]) -> bool {
     false
 }
 
+/// Whether any `key` in `body` holds the empty string. A scan, not a parse.
+fn has_empty_value(body: &[u8], key: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(at) = find(&body[from..], key) {
+        let mut i = from + at + key.len();
+        while body.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if body.get(i) == Some(&b':') {
+            i += 1;
+            while body.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if body[i.min(body.len())..].starts_with(b"\"\"") {
+                return true;
+            }
+        }
+        from = i.min(body.len());
+    }
+    false
+}
+
+/// Vectorised, because every native relay pays for these scans on the whole
+/// body: a window-by-window compare of a 143KB request held the verbatim relay
+/// at the 1ms line routing-check draws, and each scan added on top crossed it.
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 struct Scanner<'a> {
@@ -427,6 +528,88 @@ impl<'a> Scanner<'a> {
 
 #[cfg(test)]
 mod tests {
+    /// A search the gateway reported from a Responses upstream is meaningful
+    /// only to that upstream. An Anthropic-format host that runs its own reads
+    /// the result's ciphertext, and the gateway wrote none: "If
+    /// `encrypted_content` is missing or modified, the request fails with a 400."
+    /// So both blocks go before a Messages relay; the host's own stay.
+    #[test]
+    fn a_search_the_gateway_reported_is_stripped_before_a_messages_relay() {
+        let body = br#"{"messages":[
+            {"role":"user","content":"latest rust?"},
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","id":"ws_1","name":"web_search","input":{"query":"q"}},
+                {"type":"web_search_tool_result","tool_use_id":"ws_1","content":[]},
+                {"type":"text","text":"Rust 1.99."}]},
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","id":"srvtoolu_2","name":"web_search","input":{"query":"q"}},
+                {"type":"web_search_tool_result","tool_use_id":"srvtoolu_2","content":[]},
+                {"type":"text","text":"From Claude."}]}]}"#;
+        let out: serde_json::Value =
+            serde_json::from_slice(&strip_gateway_search(body).expect("rewritten")).unwrap();
+        let kinds = |i: usize| -> Vec<String> {
+            out["messages"][i]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["type"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(kinds(1), ["text"]);
+        assert_eq!(
+            kinds(2),
+            ["server_tool_use", "web_search_tool_result", "text"]
+        );
+        assert_eq!(
+            strip_gateway_search(br#"{"messages":[]}"#),
+            None,
+            "no ws_ id, no parse"
+        );
+    }
+
+    /// The answer to a search the gateway reported cites it with citations the
+    /// gateway wrote, which have no `encrypted_index`: the reference Anthropic
+    /// reads back on every later turn. They go with the search. The answer's
+    /// text stays, and so does any citation a host issued.
+    #[test]
+    fn a_citation_the_gateway_wrote_goes_with_its_search() {
+        use serde_json::json;
+        let body = br#"{"messages":[
+            {"role":"user","content":"latest rust?"},
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","id":"ws_1","name":"web_search","input":{"query":"q"}},
+                {"type":"web_search_tool_result","tool_use_id":"ws_1","content":[]},
+                {"type":"text","text":"Rust 1.99 is out.","citations":[
+                    {"type":"web_search_result_location","url":"https://blog.rust-lang.org/",
+                     "title":"Rust Blog","cited_text":"Rust 1.99 is out.","encrypted_index":""}]}]},
+            {"role":"assistant","content":[
+                {"type":"text","text":"Both.","citations":[
+                    {"type":"web_search_result_location","url":"https://a.test/","title":"A",
+                     "cited_text":"x","encrypted_index":""},
+                    {"type":"web_search_result_location","url":"https://b.test/","title":"B",
+                     "cited_text":"y","encrypted_index":"Eo8BCioIAhgB"}]}]}]}"#;
+        let out: serde_json::Value =
+            serde_json::from_slice(&strip_gateway_search(body).expect("rewritten")).unwrap();
+        assert_eq!(
+            out["messages"][1]["content"],
+            json!([{"type": "text", "text": "Rust 1.99 is out."}])
+        );
+        assert_eq!(out["messages"][2]["content"][0]["text"], "Both.");
+        assert_eq!(
+            out["messages"][2]["content"][0]["citations"],
+            json!([{"type": "web_search_result_location", "url": "https://b.test/", "title": "B",
+                    "cited_text": "y", "encrypted_index": "Eo8BCioIAhgB"}])
+        );
+
+        let genuine = br#"{"messages":[{"role":"assistant","content":[{"type":"text","text":"t",
+            "citations":[{"type":"web_search_result_location","encrypted_index":"Eo8B"}]}]}]}"#;
+        assert_eq!(
+            strip_gateway_search(genuine),
+            None,
+            "a host's citations are its own"
+        );
+    }
+
     use super::*;
 
     const BIG: usize = 1 << 20;

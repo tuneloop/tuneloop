@@ -141,6 +141,10 @@ struct SharedModel {
 pub struct TypeSpec {
     /// The default for a model that names no wire of its own.
     pub wire: Wire,
+    /// Formats this host also serves each of its models over, at the same
+    /// address and on the same key. See `ModelSpec::Mapped::other_wires`.
+    #[serde(default)]
+    other_wires: Vec<Wire>,
     #[serde(default)]
     pub transport: Transport,
     #[serde(default)]
@@ -151,6 +155,9 @@ pub struct TypeSpec {
     /// `Provider::refused_betas`.
     #[serde(default)]
     pub refused_betas: Vec<String>,
+    /// See `Provider::bearer_auth`.
+    #[serde(default)]
+    pub bearer_auth: bool,
     #[serde(default)]
     pub allow_client_credential: bool,
     pub billing: Billing,
@@ -199,6 +206,10 @@ struct TypeModel {
     upstream_id: Option<String>,
     #[serde(default)]
     wire: Option<Wire>,
+    /// In place of the type's `other_wires`, for a model the host does not
+    /// serve over all of them. An empty list opts out.
+    #[serde(default)]
+    other_wires: Option<Vec<Wire>>,
     /// Where this model is served when not at the type's `base_url`, as a
     /// template over `{endpoint}`.
     #[serde(default)]
@@ -220,6 +231,8 @@ pub struct CatalogModel {
     pub upstream_id: String,
     /// `Some` only when it differs from the type's default wire.
     pub wire: Option<Wire>,
+    /// The other formats it is served over, its own never among them.
+    pub other_wires: Vec<Wire>,
     /// A template over `{endpoint}`; `None` is the type's.
     pub base_url: Option<String>,
     pub context_1m: bool,
@@ -249,10 +262,19 @@ impl TypeSpec {
         let own = self.models.iter().find(|m| m.id == id)?;
         let shared = catalog().models.get(id);
         let base = shared.map(|s| s.capabilities.clone()).unwrap_or_default();
+        let wire = own.wire.unwrap_or(self.wire);
         Some(CatalogModel {
             id: own.id.clone(),
             upstream_id: own.upstream_id.clone().unwrap_or_else(|| own.id.clone()),
             wire: own.wire.filter(|wire| *wire != self.wire),
+            other_wires: own
+                .other_wires
+                .as_ref()
+                .unwrap_or(&self.other_wires)
+                .iter()
+                .copied()
+                .filter(|other| *other != wire)
+                .collect(),
             base_url: own.base_url.clone(),
             context_1m: own
                 .context_1m
@@ -385,6 +407,100 @@ mod tests {
         );
     }
 
+    /// Both hosts answer every model on Messages as well as Responses, at the
+    /// same address: their own docs point Claude Code straight at it. OpenCode
+    /// Go serves each model over one format and 500s on the others.
+    #[test]
+    fn fireworks_and_meta_serve_each_model_over_messages_too() {
+        for ty in [ProviderType::Fireworks, ProviderType::Meta] {
+            let spec = ty.spec();
+            for id in spec.model_ids() {
+                assert_eq!(
+                    spec.model(id).unwrap().other_wires,
+                    [Wire::AnthropicMessages],
+                    "{ty}/{id}"
+                );
+            }
+        }
+        let go = ProviderType::OpenCodeGo.spec();
+        for id in go.model_ids() {
+            assert!(
+                go.model(id).unwrap().other_wires.is_empty(),
+                "opencode-go/{id}"
+            );
+        }
+    }
+
+    /// A type's other wires reach each of its models, less the model's own;
+    /// a model that names a list of its own -- an empty one, to opt out --
+    /// gets that list instead.
+    #[test]
+    fn a_model_opts_out_of_its_types_other_wires_by_naming_its_own() {
+        let spec: TypeSpec = serde_json::from_value(serde_json::json!({
+            "wire": "openai_responses",
+            "other_wires": ["anthropic_messages", "openai_chat_completions"],
+            "billing": "metered",
+            "price_list": "openai",
+            "models": [
+                {"id": "everywhere"},
+                {"id": "responses-only", "other_wires": []},
+                {"id": "chat-native", "wire": "openai_chat_completions"},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            spec.model("everywhere").unwrap().other_wires,
+            [Wire::AnthropicMessages, Wire::OpenaiChatCompletions]
+        );
+        assert!(spec.model("responses-only").unwrap().other_wires.is_empty());
+        assert_eq!(
+            spec.model("chat-native").unwrap().other_wires,
+            [Wire::AnthropicMessages]
+        );
+    }
+
+    /// A model's own URL is where its own wire is answered -- Azure serves
+    /// Claude under `/anthropic` and everything else under `/openai` -- and
+    /// nothing carries an address for any other.
+    #[test]
+    fn a_model_with_its_own_url_is_served_over_its_own_wire_alone() {
+        for ty in ProviderType::ALL {
+            let spec = ty.spec();
+            for id in spec.model_ids() {
+                let model = spec.model(id).unwrap();
+                assert!(
+                    model.base_url.is_none() || model.other_wires.is_empty(),
+                    "{ty}/{id} names its own URL and other wires"
+                );
+            }
+        }
+    }
+
+    /// Bedrock runs no hosted search on any wire (2026-10-19, through the
+    /// gateway): InvokeModel refuses Claude's server tool -- "tool type
+    /// 'web_search_20250305' is not supported for this model", Haiku 4.5, and
+    /// Anthropic's docs say so of Bedrock as a whole -- and runtime's /openai
+    /// refuses Responses' for every model it serves: "Tool type 'web_search' is
+    /// not supported" from Kimi K3 and both Groks, "web search is not
+    /// supported for this request" from GPT. GLM 5.3 answers this account
+    /// only with a 403, and is declared with the siblings it shares a host
+    /// with. Declined, the tool is dropped and the model answers unsearched.
+    #[test]
+    fn bedrock_runs_no_hosted_search() {
+        let bedrock = ProviderType::Bedrock.spec();
+        for id in bedrock.model_ids() {
+            assert_eq!(
+                bedrock
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .supports_hosted_search,
+                Some(false),
+                "bedrock/{id}"
+            );
+        }
+    }
+
     #[test]
     fn bedrock_serves_openai_models_over_responses_at_openai_prices() {
         let bedrock = ProviderType::Bedrock.spec();
@@ -446,6 +562,120 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Measured on each host's Messages endpoint, 2026-10-19, with Claude
+    /// Code 2.1.303's WebSearch request (`max_uses: 8`): Meta runs the search
+    /// without the cap and 400s with it ("web_search field `max_uses` is not
+    /// supported"), on both models. Fireworks runs it as sent, Muse Spark Open
+    /// included -- the same weights family on another host is another answer.
+    #[test]
+    fn meta_takes_web_search_without_its_cap() {
+        let meta = ProviderType::Meta.spec();
+        for id in meta.model_ids() {
+            let caps = meta.model(id).unwrap().capabilities;
+            assert_eq!(caps.supports_web_search_max_uses, Some(false), "meta/{id}");
+            assert_eq!(caps.supports_hosted_search, None, "meta/{id} searches");
+        }
+        let fireworks = ProviderType::Fireworks.spec();
+        for id in fireworks.model_ids() {
+            assert_eq!(
+                fireworks
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .supports_web_search_max_uses,
+                None,
+                "fireworks/{id}"
+            );
+        }
+    }
+
+    /// A translated request now carries a search across as the target wire's
+    /// own, so a host that cannot run one answers it with a 400 where it used
+    /// to answer without searching. Two hosts on that path are not measured
+    /// yet -- no Azure credential to test with, and OpenCode Go's traffic is
+    /// kept to what a change needs -- so they decline search until they are
+    /// (2026-10-19). Azure's Claude models are left as Anthropic documents
+    /// them: Foundry on Azure runs `web_search_20250305`.
+    #[test]
+    fn hosts_not_yet_measured_for_search_decline_it() {
+        let azure = ProviderType::AzureFoundry.spec();
+        for id in azure.model_ids() {
+            let model = azure.model(id).unwrap();
+            let expected = (model.wire == Some(Wire::OpenaiResponses)).then_some(false);
+            assert_eq!(
+                model.capabilities.supports_hosted_search, expected,
+                "azure-foundry/{id}"
+            );
+        }
+        let go = ProviderType::OpenCodeGo.spec();
+        for id in go.model_ids() {
+            assert_eq!(
+                go.model(id).unwrap().capabilities.supports_hosted_search,
+                Some(false),
+                "opencode-go/{id}"
+            );
+        }
+    }
+
+    /// GLM 5.3 thinks on every request on Fireworks. Both models refuse `none`
+    /// on both wires -- "GLM-5.3 is a thinking-only model; disabling thinking
+    /// (reasoning_effort='none') is not supported." -- and take `minimal` on
+    /// Responses and `low` to `max` on Messages (2026-10-19). Declared on
+    /// Fireworks' entries, the host measured.
+    #[test]
+    fn fireworks_glm_takes_every_rung_but_none() {
+        let fireworks = ProviderType::Fireworks.spec();
+        for id in ["glm-5.3", "glm-5.3-flash"] {
+            assert_eq!(
+                fireworks
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .reasoning_effort_levels
+                    .as_deref(),
+                Some(
+                    &[
+                        Effort::Minimal,
+                        Effort::Low,
+                        Effort::Medium,
+                        Effort::High,
+                        Effort::XHigh,
+                        Effort::Max
+                    ][..]
+                ),
+                "fireworks/{id}"
+            );
+        }
+    }
+
+    /// Muse Spark Open on Fireworks' Messages endpoint ignores a
+    /// mid-conversation `system` ("reply only in Portuguese" answered in
+    /// English, 2 of 2, 2026-10-19) and follows the same words as a
+    /// `<system-reminder>` user turn, which is the remedy's shape. Every other
+    /// Fireworks and Meta model followed it as sent, Qwen 3.8 Max included,
+    /// which keeps its shared declaration: its chat template refuses the turn
+    /// elsewhere, and the remedy costs nothing here.
+    #[test]
+    fn muse_spark_open_takes_a_system_note_as_a_user_turn() {
+        let fireworks = ProviderType::Fireworks.spec();
+        let muse = fireworks.model("muse-spark-open").unwrap();
+        assert_eq!(
+            muse.capabilities.supports_mid_conversation_system,
+            Some(false)
+        );
+        for id in ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "kimi-k3"] {
+            assert_eq!(
+                fireworks
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .supports_mid_conversation_system,
+                None,
+                "fireworks/{id}"
+            );
         }
     }
 
@@ -526,10 +756,12 @@ mod tests {
     /// `deepseek-v4.1-flash`: a shared id would let a fallback swap one
     /// checkpoint for the other unannounced.
     ///
-    /// Nothing is declared. Measured on Fireworks' Responses wire on
-    /// 2026-10-19: every rung from `none` to `max` answers 200, `text.format`
-    /// comes back schema-valid, and a mid-conversation `system` is read
-    /// (prompt tokens add up, and a secret word given in one comes back).
+    /// Nothing is declared from measurement. Measured on Fireworks' Responses
+    /// wire on 2026-10-19: every rung from `none` to `max` answers 200,
+    /// `text.format` comes back schema-valid, and a mid-conversation `system`
+    /// is read (prompt tokens add up, and a secret word given in one comes
+    /// back). Served over Messages too, it keeps its own reasoning, as every
+    /// Fireworks model does.
     ///
     /// The price is checked in the raw file, not through `price_for`: without
     /// its own row the id prefix-matches `deepseek-v4.1-flash` and is priced
@@ -545,7 +777,13 @@ mod tests {
         );
         assert_eq!(flash.wire, None);
         assert!(flash.context_1m);
-        assert_eq!(flash.capabilities, Capabilities::default());
+        assert_eq!(
+            flash.capabilities,
+            Capabilities {
+                verifies_thinking_signatures: Some(false),
+                ..Capabilities::default()
+            }
+        );
         assert_eq!(
             fireworks.model("deepseek-v4.1-flash").unwrap().upstream_id,
             "accounts/fireworks/models/deepseek-v4p1-flash"
@@ -570,9 +808,10 @@ mod tests {
     /// deserializes, so the list cannot go stale in the permissive direction.
     #[test]
     fn every_key_in_the_catalog_is_one_something_reads() {
-        const CAPABILITY_KEYS: [(&str, &str); 10] = [
+        const CAPABILITY_KEYS: [(&str, &str); 11] = [
             ("supports_adaptive_thinking", "false"),
             ("supports_hosted_search", "false"),
+            ("supports_web_search_max_uses", "false"),
             ("supports_effort", "false"),
             ("supports_native_structured_output", "false"),
             ("supports_mid_conversation_system", "false"),
@@ -610,6 +849,7 @@ mod tests {
                             "id",
                             "upstream_id",
                             "wire",
+                            "other_wires",
                             "base_url",
                             "context_1m",
                             "price"
@@ -638,35 +878,27 @@ mod tests {
         }
     }
 
-    /// OpenCode Go does not verify thinking-block signatures (its doc: replayed
-    /// history is safe there), so each model it serves over Anthropic's wire
-    /// says so, and keeps its own reasoning. No Claude model anywhere says so:
-    /// Anthropic verifies every signature, and the strip is what keeps a
-    /// conversation that passed through another model from 400ing on Claude.
+    /// Anthropic verifies every thinking-block signature, and the strip is what
+    /// keeps a conversation that passed through another model from 400ing on
+    /// Claude. Every other model served over Anthropic's wire says it does
+    /// not, and keeps its own reasoning: OpenCode Go's doc says replayed
+    /// history is safe there, and every Fireworks and Meta model took a
+    /// thinking block signed empty, by the gateway and in Anthropic's shape
+    /// alike (Messages, 2026-10-19). No Claude model anywhere says so.
     #[test]
-    fn only_a_host_measured_not_to_verify_signatures_declares_it() {
-        let go = ProviderType::OpenCodeGo.spec();
-        for model in go
-            .models
-            .iter()
-            .filter(|m| m.wire.unwrap_or(go.wire) == Wire::AnthropicMessages)
-        {
-            let declared = go
-                .model(&model.id)
-                .unwrap()
-                .capabilities
-                .verifies_thinking_signatures;
-            assert_eq!(declared, Some(false), "opencode-go/{}", model.id);
-        }
+    fn every_model_but_claude_on_anthropics_wire_keeps_its_own_reasoning() {
         for ty in ProviderType::ALL {
-            for id in ty.spec().model_ids().filter(|id| id.starts_with("claude-")) {
-                let declared = ty
-                    .spec()
-                    .model(id)
-                    .unwrap()
-                    .capabilities
-                    .verifies_thinking_signatures;
-                assert_ne!(declared, Some(false), "{ty}/{id}");
+            let spec = ty.spec();
+            for id in spec.model_ids() {
+                let model = spec.model(id).unwrap();
+                let declared = model.capabilities.verifies_thinking_signatures;
+                if id.starts_with("claude-") {
+                    assert_ne!(declared, Some(false), "{ty}/{id}");
+                } else if model.wire.unwrap_or(spec.wire) == Wire::AnthropicMessages
+                    || model.other_wires.contains(&Wire::AnthropicMessages)
+                {
+                    assert_eq!(declared, Some(false), "{ty}/{id}");
+                }
             }
         }
     }

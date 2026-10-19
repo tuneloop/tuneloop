@@ -222,13 +222,14 @@ const AUTHORED_FIELDS: [&str; 6] = ["id", "type", "credential", "region", "endpo
 
 /// `Provider` fields the type fixes, named so the refusal can say so rather
 /// than calling a familiar field unknown.
-const FIXED_FIELDS: [&str; 9] = [
+const FIXED_FIELDS: [&str; 10] = [
     "wire",
     "transport",
     "base_url",
     "allow_client_credential",
     "strip_path_prefix",
     "refused_betas",
+    "bearer_auth",
     "optional",
     "billing",
     "price_list",
@@ -607,6 +608,9 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
     if !spec.refused_betas.is_empty() {
         out.insert("refused_betas".into(), json!(spec.refused_betas));
     }
+    if spec.bearer_auth {
+        out.insert("bearer_auth".into(), json!(true));
+    }
     // A typed provider always wants its credential, so one published without
     // it is an account switched off rather than a local model server that
     // needs none: `optional` is what tells `Provider::wants_credential` so,
@@ -644,6 +648,10 @@ fn model_document(model: &CatalogModel) -> Value {
     out.insert("upstream_id".into(), json!(model.upstream_id));
     if let Some(wire) = model.wire {
         out.insert("wire".into(), json!(wire.as_str()));
+    }
+    if !model.other_wires.is_empty() {
+        let wires: Vec<&str> = model.other_wires.iter().map(|wire| wire.as_str()).collect();
+        out.insert("other_wires".into(), json!(wires));
     }
     if let Some(base_url) = &model.base_url {
         out.insert("base_url".into(), json!(base_url));
@@ -952,6 +960,27 @@ mod tests {
                 .unwrap()
                 .wire,
             Wire::AnthropicMessages
+        );
+    }
+
+    #[test]
+    fn a_models_other_wires_reach_the_snapshot() {
+        let out = compiled(&format!(
+            "providers:\n  - type: meta\n    credential: {KEY}\n    models: [muse-wonder-1.0]\n"
+        ));
+        let r = registry(&out);
+        let claude_code = r
+            .resolve("meta/muse-wonder-1.0", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(claude_code.wire, Wire::AnthropicMessages);
+        assert_eq!(claude_code.translate, None);
+        let codex = r
+            .resolve("meta/muse-wonder-1.0", Wire::OpenaiResponses)
+            .unwrap();
+        assert_eq!(codex.wire, Wire::OpenaiResponses);
+        assert!(
+            claude_code.bearer_auth,
+            "Meta's Messages endpoint takes a bearer"
         );
     }
 

@@ -1420,7 +1420,9 @@ impl Endpoint {
                 session_token: session_token.clone(),
                 region: region.clone(),
             },
-            (Credential::ApiKey(key), _) if protocol == Protocol::Messages => {
+            (Credential::ApiKey(key), _)
+                if protocol == Protocol::Messages && !resolved.bearer_auth =>
+            {
                 Auth::XApiKey(key.clone())
             }
             (Credential::ApiKey(key), _) => Auth::Bearer(key.clone()),
@@ -1467,10 +1469,7 @@ impl Endpoint {
             vec![("content-type", "application/json".to_string())];
         match &self.auth {
             Auth::Bearer(token) => headers.push(("authorization", format!("Bearer {token}"))),
-            Auth::XApiKey(key) => {
-                headers.push(("x-api-key", key.clone()));
-                headers.push(("anthropic-version", "2023-06-01".to_string()));
-            }
+            Auth::XApiKey(key) => headers.push(("x-api-key", key.clone())),
             Auth::Aws {
                 access_key,
                 secret_key,
@@ -1503,6 +1502,11 @@ impl Endpoint {
                 }
                 headers.push(("authorization", signed.authorization));
             }
+        }
+        // A property of the call, not of the key: a bearer host's Messages
+        // endpoint is still Anthropic's API.
+        if self.protocol == Protocol::Messages {
+            headers.push(("anthropic-version", "2023-06-01".to_string()));
         }
         Call {
             url: self.url.clone(),

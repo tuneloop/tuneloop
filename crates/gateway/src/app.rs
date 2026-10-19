@@ -2330,6 +2330,9 @@ fn credential_plan<'a>(
         )));
     }
 
+    if resolved.bearer_auth {
+        return Ok(CredentialPlan::ProviderBearer(&resolved.credential));
+    }
     Ok(CredentialPlan::Provider(&resolved.credential))
 }
 
@@ -2495,11 +2498,16 @@ fn outbound_for(
     // the catalog says does not check (OpenCode Go), whose models would lose
     // their own reasoning for nothing.
     let stripped;
-    let client_body = if resolved.translate.is_none()
-        && resolved.wire == Wire::AnthropicMessages
-        && resolved.capabilities.verifies_thinking_signatures != Some(false)
-    {
-        match peek::strip_unverifiable_thinking(client_body) {
+    //
+    // A search this gateway reported from a Responses upstream goes the same
+    // way, and before every Messages host: its blocks mean something only to
+    // the upstream that ran it.
+    let client_body = if resolved.translate.is_none() && resolved.wire == Wire::AnthropicMessages {
+        let thinking = (resolved.capabilities.verifies_thinking_signatures != Some(false))
+            .then(|| peek::strip_unverifiable_thinking(client_body))
+            .flatten();
+        let search = peek::strip_gateway_search(thinking.as_deref().unwrap_or(client_body));
+        match search.or(thinking) {
             Some(rewritten) => {
                 stripped = Bytes::from(rewritten);
                 &stripped
@@ -3682,6 +3690,7 @@ mod tests {
             allow_client_credential,
             strip_path_prefix: None,
             refused_betas: Vec::new(),
+            bearer_auth: false,
             upstream_model: "claude-opus-5".to_string(),
             translate: None,
         }
@@ -3762,6 +3771,19 @@ mod tests {
         assert!(matches!(
             plan,
             CredentialPlan::Provider(Credential::ApiKey(_))
+        ));
+    }
+
+    #[test]
+    fn a_bearer_hosts_key_is_planned_as_a_bearer() {
+        let resolved = Resolved {
+            bearer_auth: true,
+            ..provider(false, Credential::ApiKey("meta-key".to_string()))
+        };
+        let plan = credential_plan(&resolved, false, &HeaderMap::new(), None).unwrap();
+        assert!(matches!(
+            plan,
+            CredentialPlan::ProviderBearer(Credential::ApiKey(_))
         ));
     }
 
@@ -5069,6 +5091,123 @@ providers:
         (String::from_utf8_lossy(&body).into_owned(), recorded)
     }
 
+    /// A host that serves the model over Messages too gets Claude Code's
+    /// request there as sent, in the header the host takes: no translation,
+    /// so nothing of Responses reaches it, and the row says Messages served it.
+    #[tokio::test]
+    async fn a_model_also_served_over_messages_is_relayed_there_untranslated() {
+        use tower::ServiceExt;
+
+        type Seen = Arc<std::sync::Mutex<Vec<(String, HeaderMap, serde_json::Value)>>>;
+        let seen: Seen = Arc::default();
+        let hit = |path: &'static str, seen: Seen, reply: &'static str| {
+            post(move |headers: HeaderMap, body: Bytes| async move {
+                seen.lock().unwrap().push((
+                    path.to_string(),
+                    headers,
+                    serde_json::from_slice(&body).unwrap(),
+                ));
+                ([(http::header::CONTENT_TYPE, "application/json")], reply)
+            })
+        };
+        let stub = Router::new()
+            .route(
+                "/v1/messages",
+                hit(
+                    "/v1/messages",
+                    seen.clone(),
+                    r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#,
+                ),
+            )
+            .route("/v1/responses", hit("/v1/responses", seen.clone(), "{}"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: meta\n    wire: openai_responses\n    bearer_auth: true\n    base_url: http://127.0.0.1:{port}\n    credential: {{kind: api_key, key: {{nonce: '00', ciphertext: '00'}}}}\n    models: [{{id: m, upstream_id: m, other_wires: [anthropic_messages]}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("meta-key".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let sent = serde_json::json!({
+            "model": "meta/m",
+            "max_tokens": 16,
+            "thinking": {"type": "adaptive"},
+            "messages": [
+                {"role": "user", "content": "latest rust?"},
+                {"role": "assistant", "content": [
+                    {"type": "server_tool_use", "id": "ws_1", "name": "web_search", "input": {"query": "q"}},
+                    {"type": "web_search_tool_result", "tool_use_id": "ws_1", "content": []},
+                    {"type": "text", "text": "Rust 1.99."}]},
+                {"role": "user", "content": "hi"},
+            ],
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .header("anthropic-beta", "context-management-2025-06-27")
+            .header("user-agent", "claude-cli/2.1.303 (external, cli)")
+            .header("x-app", "cli")
+            .body(axum::body::Body::from(sent.to_string()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one call upstream");
+        let (path, headers, body) = &seen[0];
+        assert_eq!(path, "/v1/messages");
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer meta-key");
+        assert!(headers.get("x-api-key").is_none());
+        assert_eq!(
+            headers.get("anthropic-beta").unwrap(),
+            "context-management-2025-06-27"
+        );
+        // Fireworks runs Anthropic's web search server tool only for a caller
+        // that looks like Claude Code, and 400s it for anyone else.
+        assert_eq!(
+            headers.get("user-agent").unwrap(),
+            "claude-cli/2.1.303 (external, cli)"
+        );
+        assert_eq!(headers.get("x-app").unwrap(), "cli");
+        // As sent, less the search a Responses upstream ran on an earlier
+        // turn: this host never issued it, and could not read it.
+        let mut expected = sent.clone();
+        expected["model"] = "m".into();
+        expected["messages"][1]["content"] =
+            serde_json::json!([{"type": "text", "text": "Rust 1.99."}]);
+        assert_eq!(body, &expected);
+        assert_eq!(recorded.in_flight.upstream_wire, "anthropic_messages");
+    }
+
     // ---- Non-streaming requests to a translated model ----------------------
 
     /// What one `stream: false` call through a translated upstream came to.
@@ -5760,6 +5899,7 @@ providers:
             allow_client_credential: false,
             strip_path_prefix: None,
             refused_betas: Vec::new(),
+            bearer_auth: false,
             upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
             translate: None,
         };

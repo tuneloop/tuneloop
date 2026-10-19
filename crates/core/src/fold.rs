@@ -115,6 +115,17 @@ impl Block {
             Some("thinking_delta") => self.append("thinking", text("thinking")),
             Some("signature_delta") => self.append("signature", text("signature")),
             Some("input_json_delta") => self.input.push_str(text("partial_json")),
+            Some("citations_delta") => {
+                if let Some(citation) = delta.get("citation") {
+                    if let Value::Array(citations) = self
+                        .block
+                        .entry("citations")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                    {
+                        citations.push(citation.clone());
+                    }
+                }
+            }
             _ => {}
         }
     }
