@@ -1188,10 +1188,10 @@ pub enum RoutingError {
     )]
     DuplicateTierOption { tier: String, model: String },
     #[error(
-        "routing: tier `{tier}` serves `{model}` at `effort: {effort}`, which that model cannot \
-         serve: its declared `reasoning_effort_levels` do not include it, or it takes no effort \
-         and the rung cannot be restated as a thinking budget. Every request this option \
-         governs would be clamped below the floor it names. Name a rung the model declares"
+        "routing: tier `{tier}` sets `{model}` to effort level `{effort}`, which that model \
+         cannot serve: its declared `reasoning_effort_levels` do not include it, or it takes no \
+         effort and the level cannot be restated as a thinking budget. Its requests would be \
+         clamped below the level the tier sets. Choose a level the model declares"
     )]
     EffortUnservable {
         tier: String,

@@ -124,7 +124,7 @@ function tierEntry(vocabulary: Vocabulary) {
               model: modelName,
               effort: z
                 .enum(vocabulary.reasoning_effort as [string, ...string[]], {
-                  message: `not a rung this gateway knows: ${vocabulary.reasoning_effort.join(', ')}`,
+                  message: `not an effort level this gateway knows: ${vocabulary.reasoning_effort.join(', ')}`,
                 })
                 .optional(),
             })

@@ -374,7 +374,7 @@ the routing decision rides back on the response itself. Every response carries:
 |---|---|
 | `x-tuneloop-route-model` | the model that served this request — never `tuneloop-auto`, which is what was *asked for* |
 | `x-tuneloop-task-type` | what the classifier called this turn, absent when nothing classified it |
-| `x-tuneloop-route-effort` | the reasoning rung this request was served at — the tier's floor or the request's own effort, whichever is dearer, after the model's ceiling; absent when none was applied |
+| `x-tuneloop-route-effort` | the reasoning effort this request was served at — the tier's effort level, or the request's own if it asked for more, within what the model supports; absent when none was applied |
 
 Unlike the statusline's endpoint these describe the request they are attached
 to, with no lag at all:

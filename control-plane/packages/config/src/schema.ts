@@ -259,7 +259,7 @@ export function tierSchema(vocabulary: Vocabulary) {
           model: modelName,
           effort: z
             .enum(vocabulary.reasoning_effort as [string, ...string[]], {
-              message: 'not a rung this gateway knows',
+              message: 'not an effort level this gateway knows',
             })
             .nullable()
             .default(null),
