@@ -415,6 +415,8 @@ export const config = {
   createTier: (body: unknown) => api.post<{ id: string }>('/api/tiers', body),
   updateTier: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/tiers/${id}`, body),
   deleteTier: (id: string) => api.post<{ ok: true }>(`/api/tiers/${id}/delete`),
+  /** Every tier's row id, in the new order. */
+  reorderTiers: (ids: string[]) => api.post<{ ok: true }>('/api/tiers/order', { ids }),
 
   createRule: (body: unknown) => api.post<{ id: string }>('/api/rules', body),
   updateRule: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/rules/${id}`, body),

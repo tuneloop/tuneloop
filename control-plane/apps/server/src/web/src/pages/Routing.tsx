@@ -205,7 +205,7 @@ export function Routing() {
               A model's effort level is the default reasoning effort for the requests it serves. If a client
               asks for a higher effort level, that level is honored.
             </p>
-            {draft.rows.tiers.map((tier) => (
+            {draft.rows.tiers.map((tier, i, tiers) => (
               <TierEditor
                 key={tier.id}
                 tier={tier}
@@ -213,6 +213,18 @@ export function Routing() {
                 levels={vocabulary?.reasoning_effort ?? []}
                 canEdit={canEdit}
                 busy={busy}
+                // The ladder moves as a whole: the endpoint takes every tier,
+                // in the new order, so a swap is two neighbours trading places.
+                onMove={(by) => {
+                  const ids = tiers.map((t) => t.id)
+                  const [here, there] = [ids[i], ids[i + by]]
+                  if (!here || !there) return
+                  ids[i] = there
+                  ids[i + by] = here
+                  void run(() => config.reorderTiers(ids))
+                }}
+                first={i === 0}
+                last={i === tiers.length - 1}
                 onSave={(body) => void run(() => config.updateTier(tier.id, body))}
                 onDelete={() => void run(() => config.deleteTier(tier.id))}
               />
@@ -1176,6 +1188,9 @@ function TierEditor({
   busy,
   onSave,
   onDelete,
+  onMove,
+  first,
+  last,
 }: {
   tier: TierRow
   models: string[]
@@ -1184,6 +1199,10 @@ function TierEditor({
   busy: boolean
   onSave: (body: unknown) => void
   onDelete: () => void
+  /** Move this tier one place up (-1) or down (+1) the ladder. */
+  onMove: (by: -1 | 1) => void
+  first: boolean
+  last: boolean
 }) {
   const [name, setName] = useState(tier.tierId)
   const [options, setOptions] = useState<OptionDraft[]>(draftsOf(tier))
@@ -1191,9 +1210,39 @@ function TierEditor({
 
   return (
     <div className={TIER_ROW}>
-      <Field label="Id">
-        <Input value={name} onChange={(e) => setName(e.target.value)} disabled={!canEdit} />
-      </Field>
+      <div className="flex flex-col gap-2">
+        <Field label="Id">
+          <Input value={name} onChange={(e) => setName(e.target.value)} disabled={!canEdit} />
+        </Field>
+        {canEdit && (
+          // Applied straight away rather than with Save: the order is the
+          // ladder's, not this tier's, and a move touches no other field.
+          <span className="flex items-center gap-1 text-[12px] text-muted-fg">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="px-2"
+              aria-label={`Move ${tier.tierId} up the ladder`}
+              title="Move up the ladder"
+              disabled={busy || first}
+              onClick={() => onMove(-1)}
+            >
+              <ChevronUp className="size-4" />
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="px-2"
+              aria-label={`Move ${tier.tierId} down the ladder`}
+              title="Move down the ladder"
+              disabled={busy || last}
+              onClick={() => onMove(1)}
+            >
+              <ChevronDown className="size-4" />
+            </Button>
+          </span>
+        )}
+      </div>
       <OptionRows
         options={options}
         models={models}

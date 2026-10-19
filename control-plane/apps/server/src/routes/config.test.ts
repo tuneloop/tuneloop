@@ -79,6 +79,7 @@ describe('who may edit', () => {
       { url: '/api/providers', payload: { providerType: 'anthropic-platform' } },
       { url: '/api/config/aliasing', payload: { bareAliasFallback: 'any' } },
       { url: '/api/routing/enable', payload: {} },
+      { url: '/api/tiers/order', payload: { ids: ['tier_x'] } },
       { url: '/api/config/publish', payload: {} },
       { url: '/api/config/rollback', payload: { version: 1 } },
     ]) {
@@ -327,6 +328,43 @@ describe('routing and the platform template', () => {
     expect(cleared.statusCode).toBe(200)
     const after = (await draft(org)).compiled.routing.tiers.find((t: any) => t.id === 'floored')
     expect(after.options).toEqual([{ model: 'claude-opus-5' }])
+  })
+
+  /** The order is the rank, so it is edited as a whole: every tier, once. */
+  it('reorders the ladder, and the compiled tiers follow', async () => {
+    const org = await signup(h.app, { email: 'owner@order.test', orgName: 'Order Co' })
+    await as(h.app, org, { method: 'POST', url: '/api/routing/enable', payload: {} })
+    const before = await draft(org)
+    const ids = (before.rows.tiers as any[]).map((t) => t.id)
+    const names = (before.rows.tiers as any[]).map((t) => t.tierId)
+    expect(ids.length).toBeGreaterThan(1)
+
+    const res = await as(h.app, org, {
+      method: 'POST',
+      url: '/api/tiers/order',
+      payload: { ids: [...ids].reverse() },
+    })
+    expect(res.statusCode).toBe(200)
+
+    const after = await draft(org)
+    expect((after.rows.tiers as any[]).map((t) => t.id)).toEqual([...ids].reverse())
+    expect(after.compiled.routing.tiers.map((t: any) => t.id)).toEqual([...names].reverse())
+    expect(after.routingSource).toBe('forked')
+  })
+
+  it('refuses an order that is not exactly this organization\'s tiers', async () => {
+    const org = await signup(h.app, { email: 'owner@partial.test', orgName: 'Partial Co' })
+    await as(h.app, org, { method: 'POST', url: '/api/routing/enable', payload: {} })
+    const ids = ((await draft(org)).rows.tiers as any[]).map((t) => t.id)
+    const foreign = ((await draft(ladderOrg)).rows.tiers as any[])[0].id
+
+    for (const order of [ids.slice(1), [...ids, ids[0]], [foreign, ...ids.slice(1)]]) {
+      const res = await as(h.app, org, { method: 'POST', url: '/api/tiers/order', payload: { ids: order } })
+      expect(res.statusCode, JSON.stringify(order)).toBe(400)
+      expect((res.json() as { error: string }).error).toMatch(/each of this organization's tiers exactly once/)
+    }
+    // Nothing moved.
+    expect(((await draft(org)).rows.tiers as any[]).map((t) => t.id)).toEqual(ids)
   })
 
   it('refuses a rung the gateway does not offer', async () => {

@@ -256,6 +256,29 @@ export async function createTier(db: PgHandle, orgId: string, input: TierInputRo
   })
 }
 
+/**
+ * Put the ladder in this order. The order is the rank -- escalation compares
+ * positions -- so it moves as a whole: `tierRowIds` must name each of the
+ * organization's tiers exactly once, and anything else changes nothing and
+ * returns false. A partial order would leave the tiers it skipped at positions
+ * that no longer say where they stand.
+ */
+export async function reorderTiers(db: PgHandle, orgId: string, tierRowIds: string[]): Promise<boolean> {
+  return db.tx(async (tx) => {
+    const tiers = await tx.all<{ id: string }>(`SELECT id FROM org_tiers WHERE org_id = $1`, [orgId])
+    const mine = new Set(tiers.map((t) => t.id))
+    const once = new Set(tierRowIds)
+    if (once.size !== tierRowIds.length || once.size !== mine.size || !tierRowIds.every((id) => mine.has(id))) {
+      return false
+    }
+    for (const [position, id] of tierRowIds.entries()) {
+      await tx.run(`UPDATE org_tiers SET position = $1 WHERE id = $2 AND org_id = $3`, [position, id, orgId])
+    }
+    await markForked(tx, orgId)
+    return true
+  })
+}
+
 async function writeOptions(db: DB, tierRowId: string, options: TierOptionInput[]): Promise<void> {
   await db.run(`DELETE FROM org_tier_options WHERE tier_id = $1`, [tierRowId])
   for (const [index, option] of options.entries()) {

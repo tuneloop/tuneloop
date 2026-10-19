@@ -50,6 +50,7 @@ import {
   sealChecked,
   SealError,
   SourceParseError,
+  tierOrderSchema,
   tierSchema,
   ValidatorUnavailable,
   type ImportPlan,
@@ -78,6 +79,7 @@ import {
   publishSnapshot,
   readConfigRows,
   readTemplate,
+  reorderTiers,
   replaceAliases,
   replaceProviders,
   replaceRouting,
@@ -558,6 +560,19 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     if (!body) return
     const viewer = viewerOf(request)
     return reply.code(201).send({ id: await createTier(deps.db, viewer.orgId, body) })
+  })
+
+  // Before `/api/tiers/:id` in the file for the reader; the router prefers the
+  // static segment whatever the order.
+  app.post('/api/tiers/order', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const body = parseOr400(tierOrderSchema, request.body, reply)
+    if (!body) return
+    const viewer = viewerOf(request)
+    if (!(await reorderTiers(deps.db, viewer.orgId, body.ids))) {
+      return reply.code(400).send({ error: "the order must name each of this organization's tiers exactly once" })
+    }
+    return reply.send({ ok: true })
   })
 
   app.post('/api/tiers/:id', async (request, reply) => {

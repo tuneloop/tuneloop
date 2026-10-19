@@ -269,6 +269,11 @@ export function tierSchema(vocabulary: Vocabulary) {
   })
 }
 
+/** The ladder's order, as every tier's row id: see `reorderTiers`. */
+export const tierOrderSchema = z.object({
+  ids: z.array(z.string().min(1)).min(1),
+})
+
 export const routingSchema = z.object({
   modelId: identifier,
   defaultTier: identifier,
