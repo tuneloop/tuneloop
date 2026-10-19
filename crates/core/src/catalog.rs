@@ -592,6 +592,34 @@ mod tests {
         }
     }
 
+    /// A translated request now carries a search across as the target wire's
+    /// own, so a host that cannot run one answers it with a 400 where it used
+    /// to answer without searching. Two hosts on that path are not measured
+    /// yet -- no Azure credential to test with, and OpenCode Go's traffic is
+    /// kept to what a change needs -- so they decline search until they are
+    /// (2026-10-19). Azure's Claude models are left as Anthropic documents
+    /// them: Foundry on Azure runs `web_search_20250305`.
+    #[test]
+    fn hosts_not_yet_measured_for_search_decline_it() {
+        let azure = ProviderType::AzureFoundry.spec();
+        for id in azure.model_ids() {
+            let model = azure.model(id).unwrap();
+            let expected = (model.wire == Some(Wire::OpenaiResponses)).then_some(false);
+            assert_eq!(
+                model.capabilities.supports_hosted_search, expected,
+                "azure-foundry/{id}"
+            );
+        }
+        let go = ProviderType::OpenCodeGo.spec();
+        for id in go.model_ids() {
+            assert_eq!(
+                go.model(id).unwrap().capabilities.supports_hosted_search,
+                Some(false),
+                "opencode-go/{id}"
+            );
+        }
+    }
+
     /// GLM 5.3 thinks on every request on Fireworks. Both models refuse `none`
     /// on both wires -- "GLM-5.3 is a thinking-only model; disabling thinking
     /// (reasoning_effort='none') is not supported." -- and take `minimal` on
