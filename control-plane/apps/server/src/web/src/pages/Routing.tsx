@@ -191,7 +191,7 @@ export function Routing() {
       <Section
         id="routing-tiers"
         title="Tiers"
-        description="Cheapest first; the order is the rank. Each tier tries its models left to right."
+        description="Tiers are ordered, from lower model capability to higher. Each tier tries its models in order."
         editing={editing === 'tiers'}
         actions={editButton('tiers')}
       >
@@ -624,7 +624,7 @@ function TiersView({ tiers, defaultTier, reach }: { tiers: TierRow[]; defaultTie
         const blocked = reach ? [...new Set(options.filter((o) => !reach(o.provider)).map((o) => o.provider))] : []
         const stranded = reach !== null && options.length > 0 && options.every((o) => !reach(o.provider))
         const note =
-          tier.tierId === defaultTier ? 'default' : i === 0 ? 'cheapest' : i === tiers.length - 1 ? 'most capable' : null
+          tier.tierId === defaultTier ? 'default' : i === 0 ? 'least capable' : i === tiers.length - 1 ? 'most capable' : null
         return (
           <div
             key={tier.id}
