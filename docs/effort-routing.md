@@ -2,9 +2,14 @@
 
 Sources: [auto-routing.md](auto-routing.md) §10's effort punt, the R5–R6 rules
 mechanism, [signals.md](signals.md)'s dimension discipline, and a design
-conversation held 2026-09-30. **Nothing here is built.** This is the design for
-the milestone that closes §10's first punt row; the punt's cache-key objection
-is answered by the pin, not by avoidance, and the mechanics are §2–§3.
+conversation held 2026-09-30. This is the design for the milestone that closes
+§10's first punt row; the punt's cache-key objection is answered by the pin, not
+by avoidance, and the mechanics are §2–§3.
+
+**Status: built (2026-10-19), R12a–R12d**, on branch `effort-routing`. Three
+places where the build departs from the text below are marked inline and
+collected in §13; each was a contradiction found while implementing, not a
+change of semantics.
 
 The milestone numbering continues [tier-fallback.md](tier-fallback.md)'s
 R7–R11.
@@ -61,10 +66,10 @@ helper, new on `Capabilities`:
 fn serves_rung(&self, rung: Effort, wire: Wire) -> bool
 ```
 
-- `supports_effort == Some(false)` → restatement is the only path, and
-  restatement is Anthropic-vocabulary only (`Remedy::LegacyThinking`): true on
-  an Anthropic client wire where the budget fits `max_tokens` (reuse
-  `restated_reasoning`'s fit logic), **false on an OpenAI client wire**.
+- `supports_effort == Some(false)` → restatement is the only path
+  (`Remedy::LegacyThinking`): true where the budget fits `max_tokens` (reuse
+  `restated_reasoning`'s fit logic). *As built, on either client wire* — see
+  §13.1; the helper is `serves_rung(rung, max_tokens)`.
 - `reasoning_effort_levels` declared → `levels.contains(rung)`.
 - Slot taken, no levels declared → true — the module's one polarity rule,
   absent-is-permissive.
@@ -129,8 +134,9 @@ refusal:
 - The field becomes `Option<Effort>` (serde via the existing lowercase rename).
 - The `EffortUnsupported` variant and its check are **deleted**, replaced by a
   validation in `check_servable` (it has the registry, therefore capabilities):
-  an option's declared effort must `serves_rung(effort, wire)` on **both**
-  wires it resolves on, else a new error variant naming tier, model and rung.
+  an option's declared effort must `serves_rung` on **both** wires it resolves
+  on, else `RoutingError::EffortUnservable { tier, model, effort }` —
+  `ValidationError::EffortUnservable` on the publish endpoint.
   The convention survives — the field now does something, so the refusal is
   about *capability*, not existence.
 
@@ -146,7 +152,8 @@ tier default: medium; ask medium  → same model at medium
 ```
 
 Mechanically, in `decide`, after `by_rules` produces the target and before
-`arbitrate`:
+`arbitrate` — *as built, after `decide` settles on a route, whichever branch
+produced it (§13.2)*:
 
 1. The ask rose: the incumbent's `effort_asked` (from the pin) is `Some(level)`
    strictly below the current ask. A first turn has no recorded level — **no
@@ -214,9 +221,9 @@ turns) carries the route's asked/applied.
 
 ## 9. Recording and visibility
 
-- **Migration 025** — `route_effort_requested`, `route_effort_applied` on
-  `requests`: normalized rung labels, null on named traffic and wherever
-  nothing applied.
+- **Migration 026** (025 went to `remedies_applied`) — `route_effort_requested`,
+  `route_effort_applied` on `requests`: normalized rung labels, null on named
+  traffic and wherever nothing applied.
 - **`/v1/route`** — a nested `"effort": {requested, applied}`; the statusline's
   `json_fields` reads dotted paths, so no top-level aliases are needed (unlike
   `task_type`, kept for scripts on developer machines — those scripts read the
@@ -229,8 +236,8 @@ turns) carries the route's asked/applied.
 
 ## 10. Control plane
 
-`org_tier_options` gains nullable `effort` (store migration 009 in
-`control-plane/packages/store/migrations/`); `TierOptionRow`, `config-routing`,
+`org_tier_options` gains nullable `effort` (store migration 012 in
+`control-plane/packages/store/migrations/`; 009 was taken); `TierOptionRow`, `config-routing`,
 `config-import` and `compile.ts` carry it (omitted when null, the compiler's
 omission discipline). The TS validator checks the rung against the vocabulary
 endpoint's `reasoning_effort` list (already served); the
@@ -272,11 +279,13 @@ them, and a stale run reads as a regression):
    without bumping; equal/lower never bumps; no tier serves → stay at
    ceiling), the `effective_effort` table including `none` under a floor, the
    pin v5 round-trip and v4-vs-v5 miss.
-2. `scripts/routing-check.py` — a mock upstream asserting the effort that
-   actually arrived, spelling by client wire (`output_config.effort` vs
-   `reasoning.effort`); steps for the worked example's three moves, the clamp
-   path, a Codex body, and the header/`/v1/route`/column assertions.
-   Red-green: each step written failing first.
+2. `scripts/effort-check.py` (a script of its own rather than a phase of
+   `routing-check.py`, whose EV arithmetic is choreographed to its ladder) — a
+   mock upstream asserting the effort that actually arrived, spelling by client
+   wire (`output_config.effort` vs `reasoning.effort`); steps for the worked
+   example's three moves, the clamp path, a Codex body, and the
+   header/`/v1/route`/column assertions. Red-green: each step written failing
+   first.
 3. `scripts/statusline-check.py` for the effort segment; `scripts/compat.py`
    asserts no behavior change on named traffic.
 4. The control plane's `pnpm` suites; the snapshot fixtures must pass the Rust
@@ -284,3 +293,39 @@ them, and a stale run reads as a regression):
 5. A real dogfood session on `tuneloop-auto` with Claude Code's `/effort` — the
    statusline showing the applied rung beside the tier is R12b's exit
    criterion.
+
+## 13. As built: where the implementation departs from the text
+
+Each of these was found while implementing, as a contradiction between this
+document and the code or between two parts of this document. None changes a
+settled semantic in §2.
+
+1. **Restatement is servable on both client wires (§3).** The text has it false
+   on an OpenAI client wire. But a Codex body bound for an Anthropic model is
+   remedied again once translated (`app::reshape_translated`), so Haiku restates
+   a Codex ask exactly as it restates Claude Code's. Taken literally, §3 would
+   have made `check_servable` refuse §1's own example config,
+   `{model: claude-haiku-4-5, effort: medium}`, on the Responses wire. The wire
+   is therefore not an input: `serves_rung(rung, max_tokens)`. What the client
+   wire does decide is where the rung is *written* — `Plan::apply` and
+   `capability::ask_effort` take it, and skip the Anthropic-only restatements
+   on an OpenAI-shaped body.
+2. **The bump lifts the decided route, not the rules' target (§6).** A decision
+   with no label to match on holds before `arbitrate` runs, which is every turn
+   of an organization with no classifier and every classifier fall-through.
+   Placed between `by_rules` and `arbitrate`, the bump could not fire on any of
+   them, so the worked example's `/effort xhigh` step would do nothing for a
+   classifier-less organization. `Routing::lift` runs on whatever route
+   `decide` settled on and walks only up from it — still never cost-gated, and
+   never a move below what the decision chose. `predicted_model` names the
+   pre-bump route's model.
+3. **A body stating legacy `thinking` is left alone by the floor (§2, §4).**
+   "Legacy `budget_tokens` is not an ask and gains no new behavior" leaves open
+   whether the floor is written beside it. It is not: on Haiku the written rung
+   would be restated over the client's own budget, lowering a 31,999 to 2,048.
+   The same goes for `thinking: {type: disabled}`. Such a request is served as
+   sent and records no applied rung.
+
+And two numbers moved: migration 026 rather than 025 (§9), store migration 012
+rather than 009 (§10).
+

@@ -750,7 +750,9 @@ value would do.
   region, transport and price list are decided in one place.
 - **`effort:` is rejected at load, not accepted and ignored.** §10 explains the
   punt; a field that parses and does nothing is the exact failure PLAN.md cites
-  against the Go router's `NormalizationNotes`.
+  against the Go router's `NormalizationNotes`. *Superseded by R12
+  (`effort-routing.md`): the field is now a floor, pinned with the model, and
+  refused only where the model cannot serve the rung.*
 - **Every tier model is resolved at startup**, failing there rather than on the
   first request. `classifier.model` sets the precedent (`cli/main.rs:891`) — and
   shows the gap to close: it is validated ad hoc rather than in
@@ -977,7 +979,7 @@ group by 1;
 
 | | why, and what it costs |
 |---|---|
-| **Effort as part of a tier** | The brief's t3/t4 are one model at `high` and `max`, so punting collapses them. Effort passes through as the client sent it, consistent with §2's "client's parameters are used as given". Its own design pass after routing lands: effort is part of the cache key, so applying it at a seam and not on continuations misses cache on every one — silent, and 5-10x. It is also not a splice — `reasoning.effort` and `thinking.budget_tokens` are usually *absent* rather than present, so inserting one means a real parse and reserialize on every `auto` request, and on Anthropic it interacts with `max_tokens`. |
+| **Effort as part of a tier** | *Closed by R12 — see `effort-routing.md`: the applied rung rides the pin, which answers the cache-key objection below.* The brief's t3/t4 are one model at `high` and `max`, so punting collapses them. Effort passes through as the client sent it, consistent with §2's "client's parameters are used as given". Its own design pass after routing lands: effort is part of the cache key, so applying it at a seam and not on continuations misses cache on every one — silent, and 5-10x. It is also not a splice — `reasoning.effort` and `thinking.budget_tokens` are usually *absent* rather than present, so inserting one means a real parse and reserialize on every `auto` request, and on Anthropic it interacts with `max_tokens`. |
 | **Reasoning-state affinity / safe switch points** | At a user seam the previous assistant turn's thinking blocks are in history carrying signatures only the issuer verifies. PLAN.md §10 calls for "a notion of a safe switch point" and none exists. Whether Opus→Sonnet within one provider preserves validity — and whether `claude-opus-5` and `bedrock-claude-opus-5` are one family or two — is checkable against captures, because we hold both sides. Do that before the algorithm's `family` concept gets a definition by default. |
 | **An L1 cache in front of Redis** | Makes the common case free and turns a Redis outage into today's per-pod behaviour instead of every in-flight conversation switching models mid-turn. Revisit once Redis latency through the gateway is measured rather than assumed. |
 | **A permanent holdout arm** | The counterfactual inverts at go-live: shadow knows what it would have done, live knows only what it did. A holdout fraction is the only way the savings figure stays measured rather than modelled. Deferred, which means the number after go-live is an estimate and should be described as one. |
