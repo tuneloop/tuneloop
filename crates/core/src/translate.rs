@@ -2646,12 +2646,9 @@ impl ResponsesEncoder {
                     .filter(Value::is_object)
                     .unwrap_or(input);
                 // A search can go on to open or read a page it found, which
-                // Responses calls by the same names.
-                let action = match input.get("type").and_then(Value::as_str) {
-                    Some("open_page" | "find_in_page") => input,
-                    _ => json!({"type": "search",
-                                "query": input.get("query").and_then(Value::as_str).unwrap_or("")}),
-                };
+                // Responses calls by the same names; whatever the input states
+                // goes across as stated.
+                let action = search_action(Some(&input));
                 self.frame(
                     "response.output_item.done",
                     json!({"output_index": index, "item": {
@@ -5896,7 +5893,7 @@ mod tests {
         assert_eq!(
             content[0],
             json!({"type": "server_tool_use", "id": "ws_1", "name": "web_search",
-                   "input": {"query": "latest rust"}})
+                   "input": {"type": "search", "query": "latest rust", "queries": ["latest rust"]}})
         );
         assert_eq!(content[1]["type"], "web_search_tool_result");
         assert_eq!(content[1]["tool_use_id"], "ws_1");
@@ -6077,9 +6074,89 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                json!({"type": "search", "query": "latest rust"}),
+                json!({"type": "search", "query": "latest rust", "queries": ["latest rust"]}),
                 json!({"type": "open_page", "url": "https://blog.rust-lang.org/"}),
             ]
+        );
+    }
+
+    /// Both wires restrict a search the same two ways, one at a time: Anthropic
+    /// with `allowed_domains` or `blocked_domains` on the tool, Responses with
+    /// the same lists under `filters`. Dropped, a restricted search would come
+    /// back unrestricted -- reading what the client excluded.
+    #[test]
+    fn a_restricted_search_stays_restricted_across_the_wires() {
+        for list in ["allowed_domains", "blocked_domains"] {
+            let t = anthropic_to_responses(
+                format!(
+                    r#"{{"messages":[{{"role":"user","content":"rust"}}],
+                        "tools":[{{"type":"web_search_20250305","name":"web_search","{list}":["docs.rs"]}}]}}"#
+                )
+                .as_bytes(),
+                &openai("gpt-6-luna"),
+            )
+            .unwrap();
+            let out: Value = serde_json::from_slice(&t.body).unwrap();
+            assert_eq!(
+                out["tools"],
+                json!([{"type": "web_search", "filters": {list: ["docs.rs"]}}]),
+                "{list}"
+            );
+            assert!(
+                t.dropped.iter().all(|d| !d.contains(list)),
+                "{:?}",
+                t.dropped
+            );
+
+            let back = translate(&format!(
+                r#"{{"input":[{{"role":"user","content":[{{"type":"input_text","text":"rust"}}]}}],
+                    "tools":[{{"type":"web_search","filters":{{"{list}":["docs.rs"]}}}}]}}"#
+            ));
+            let body: Value = serde_json::from_slice(&back.body).unwrap();
+            assert_eq!(
+                body["tools"][0],
+                json!({"type": "web_search_20250305", "name": "web_search", list: ["docs.rs"]}),
+                "{list}"
+            );
+            assert!(
+                back.dropped.iter().all(|d| !d.contains("filters")),
+                "{:?}",
+                back.dropped
+            );
+        }
+    }
+
+    /// A search that opened a page, or looked for a pattern in one, comes back
+    /// to the client and goes back upstream as exactly that -- not as a
+    /// search for a query it never had.
+    #[test]
+    fn a_search_action_survives_the_round_trip() {
+        let find =
+            r#"{"type":"find_in_page","url":"https://blog.rust-lang.org/","pattern":"1.99"}"#;
+        let sse = encode_anthropic_from(
+            openai("gpt-6-luna"),
+            &[
+                r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"#,
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"id":"ws_7","type":"web_search_call","status":"in_progress"}}"#,
+                &format!(
+                    r#"{{"type":"response.output_item.done","output_index":0,"item":{{"id":"ws_7","type":"web_search_call","status":"completed","action":{find}}}}}"#
+                ),
+                r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed"}}"#,
+            ],
+        );
+        let message = crate::fold::anthropic_message(sse.as_bytes()).unwrap();
+        let action: Value = serde_json::from_str(find).unwrap();
+        assert_eq!(message["content"][0]["input"], action);
+
+        let history = json!({"messages": [
+            {"role": "user", "content": "find it"},
+            {"role": "assistant", "content": message["content"]},
+            {"role": "user", "content": "thanks"},
+        ]});
+        let out = to_responses(&history.to_string());
+        assert_eq!(
+            out["input"][1],
+            json!({"type": "web_search_call", "id": "ws_7", "status": "completed", "action": action})
         );
     }
 
@@ -6267,10 +6344,7 @@ pub fn anthropic_to_responses(
                                 "type": "web_search_call",
                                 "id": block.get("id"),
                                 "status": "completed",
-                                "action": {
-                                    "type": "search",
-                                    "query": block.pointer("/input/query").cloned().unwrap_or_else(|| json!("")),
-                                },
+                                "action": search_action(block.get("input")),
                             }))
                         }
                         Some("server_tool_use") => {
@@ -6412,6 +6486,23 @@ pub fn anthropic_to_responses(
             ..ClientTools::default()
         },
     })
+}
+
+/// A search block's input as a Responses action: the action as the upstream
+/// stated it, which [`AnthropicEncoder`] carries whole, or a search for the
+/// query an Anthropic-shaped input names.
+fn search_action(input: Option<&Value>) -> Value {
+    let mut action = input
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    action
+        .entry("type")
+        .or_insert_with(|| Value::String("search".into()));
+    if action["type"] == "search" && !action.contains_key("query") {
+        action.insert("query".into(), Value::String(String::new()));
+    }
+    Value::Object(action)
 }
 
 /// A `server_tool_use` for a search a Responses upstream ran: the item's own
@@ -6948,18 +7039,25 @@ const WEB_SEARCH: &str = "web_search";
 /// and the one every Anthropic-format host that searches at all accepts.
 const ANTHROPIC_WEB_SEARCH: &str = "web_search_20250305";
 
+/// The domain lists both wires restrict a search with, one at a time.
+const DOMAIN_LISTS: [&str; 2] = ["allowed_domains", "blocked_domains"];
+
 /// Anthropic's web search server tool as Responses' own. The location is the
-/// same object on both wires. The cap and the domain lists have no Responses
-/// equivalent, and are named as dropped.
+/// same object on both wires, and the domain lists are the same lists, under
+/// `filters` there: dropped, a restricted search would come back unrestricted.
+/// The per-request cap has no Responses equivalent, and is named as dropped.
 fn responses_web_search(tool: &Value, dropped: &mut Vec<String>) -> Value {
     let mut search = json!({"type": WEB_SEARCH});
     if let Some(location) = tool.get("user_location") {
         search["user_location"] = location.clone();
     }
-    for field in ["max_uses", "allowed_domains", "blocked_domains"] {
-        if tool.get(field).is_some() {
-            note_once(&format!("tools.web_search.{field}"), dropped);
+    for list in DOMAIN_LISTS {
+        if let Some(domains) = tool.get(list) {
+            search["filters"][list] = domains.clone();
         }
+    }
+    if tool.get("max_uses").is_some() {
+        note_once("tools.web_search.max_uses", dropped);
     }
     search
 }
@@ -6979,7 +7077,12 @@ fn anthropic_web_search(tool: &Value, dropped: &mut Vec<String>) -> Option<Value
     if let Some(location) = tool.get("user_location") {
         search["user_location"] = location.clone();
     }
-    for field in ["filters", "search_context_size", "search_content_types"] {
+    for list in DOMAIN_LISTS {
+        if let Some(domains) = tool.pointer(&format!("/filters/{list}")) {
+            search[list] = domains.clone();
+        }
+    }
+    for field in ["search_context_size", "search_content_types"] {
         if tool.get(field).is_some() {
             note_once(&format!("tools.web_search.{field}"), dropped);
         }
@@ -7521,11 +7624,15 @@ impl AnthropicEncoder {
         let item = item.cloned().unwrap_or_default();
         let id = item.get("id").and_then(Value::as_str).unwrap_or("");
         let action = item.get("action").cloned().unwrap_or_default();
-        let query = action
-            .get("query")
-            .or_else(|| action.get("url"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        // The action itself is the call's input, less what it found: a search
+        // keeps its `query`, which is what Claude Code reads, and a page opened
+        // or searched keeps its `url` and `pattern`, so the call goes back
+        // upstream as the one it was.
+        let mut input = action.as_object().cloned().unwrap_or_default();
+        input.remove("sources");
+        input
+            .entry("type")
+            .or_insert_with(|| Value::String("search".into()));
         let results: Vec<Value> = action
             .get("sources")
             .and_then(Value::as_array)
@@ -7550,7 +7657,7 @@ impl AnthropicEncoder {
             "content_block_delta",
             json!({"type": "content_block_delta", "index": self.index,
                    "delta": {"type": "input_json_delta",
-                             "partial_json": json!({"query": query}).to_string()}}),
+                             "partial_json": Value::Object(input).to_string()}}),
         ));
         out.extend(Self::frame(
             "content_block_stop",

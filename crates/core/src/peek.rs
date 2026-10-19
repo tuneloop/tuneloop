@@ -233,6 +233,54 @@ pub fn strip_unverifiable_thinking(body: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&value).ok()
 }
 
+/// Remove the search blocks this gateway wrote from a Responses upstream's
+/// search, before a Messages host sees them.
+///
+/// `AnthropicEncoder` reports a Responses `web_search_call` as a
+/// `server_tool_use` under the item's own `ws_` id and a result carrying no
+/// ciphertext. That is the right shape for the client and for the upstream it
+/// goes back to, and no use to any other host. One that runs its own search
+/// reads the ciphertext: "If `encrypted_content` is missing or modified, the
+/// request fails with a 400." The host's own blocks stay.
+///
+/// Parsed only when a scan finds `"ws_`, which no Anthropic-issued id begins
+/// with. `None` means send the original bytes.
+pub fn strip_gateway_search(body: &[u8]) -> Option<Vec<u8>> {
+    find(body, b"\"ws_")?;
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let messages = value.get_mut("messages")?.as_array_mut()?;
+    let mut removed = false;
+    for message in messages.iter_mut() {
+        let Some(blocks) = message.get_mut("content").and_then(|c| c.as_array_mut()) else {
+            continue;
+        };
+        let before = blocks.len();
+        blocks.retain(|block| !is_gateway_search(block));
+        removed |= blocks.len() != before;
+        if blocks.is_empty() && before > 0 {
+            blocks.push(serde_json::json!({"type": "text", "text": "(no content)"}));
+        }
+    }
+    if !removed {
+        return None;
+    }
+    serde_json::to_vec(&value).ok()
+}
+
+fn is_gateway_search(block: &serde_json::Value) -> bool {
+    let gateway_id = |key: &str| {
+        block
+            .get(key)
+            .and_then(|id| id.as_str())
+            .is_some_and(|id| id.starts_with("ws_"))
+    };
+    match block.get("type").and_then(|t| t.as_str()) {
+        Some("server_tool_use") => gateway_id("id"),
+        Some("web_search_tool_result") => gateway_id("tool_use_id"),
+        _ => false,
+    }
+}
+
 fn is_unverifiable_thinking(block: &serde_json::Value) -> bool {
     block.get("type").and_then(|t| t.as_str()) == Some("thinking")
         && block
@@ -427,6 +475,45 @@ impl<'a> Scanner<'a> {
 
 #[cfg(test)]
 mod tests {
+    /// A search the gateway reported from a Responses upstream is meaningful
+    /// only to that upstream. An Anthropic-format host that runs its own reads
+    /// the result's ciphertext, and the gateway wrote none: "If
+    /// `encrypted_content` is missing or modified, the request fails with a 400."
+    /// So both blocks go before a Messages relay; the host's own stay.
+    #[test]
+    fn a_search_the_gateway_reported_is_stripped_before_a_messages_relay() {
+        let body = br#"{"messages":[
+            {"role":"user","content":"latest rust?"},
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","id":"ws_1","name":"web_search","input":{"query":"q"}},
+                {"type":"web_search_tool_result","tool_use_id":"ws_1","content":[]},
+                {"type":"text","text":"Rust 1.99."}]},
+            {"role":"assistant","content":[
+                {"type":"server_tool_use","id":"srvtoolu_2","name":"web_search","input":{"query":"q"}},
+                {"type":"web_search_tool_result","tool_use_id":"srvtoolu_2","content":[]},
+                {"type":"text","text":"From Claude."}]}]}"#;
+        let out: serde_json::Value =
+            serde_json::from_slice(&strip_gateway_search(body).expect("rewritten")).unwrap();
+        let kinds = |i: usize| -> Vec<String> {
+            out["messages"][i]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["type"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(kinds(1), ["text"]);
+        assert_eq!(
+            kinds(2),
+            ["server_tool_use", "web_search_tool_result", "text"]
+        );
+        assert_eq!(
+            strip_gateway_search(br#"{"messages":[]}"#),
+            None,
+            "no ws_ id, no parse"
+        );
+    }
+
     use super::*;
 
     const BIG: usize = 1 << 20;

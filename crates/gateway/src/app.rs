@@ -2498,11 +2498,16 @@ fn outbound_for(
     // the catalog says does not check (OpenCode Go), whose models would lose
     // their own reasoning for nothing.
     let stripped;
-    let client_body = if resolved.translate.is_none()
-        && resolved.wire == Wire::AnthropicMessages
-        && resolved.capabilities.verifies_thinking_signatures != Some(false)
-    {
-        match peek::strip_unverifiable_thinking(client_body) {
+    //
+    // A search this gateway reported from a Responses upstream goes the same
+    // way, and before every Messages host: its blocks mean something only to
+    // the upstream that ran it.
+    let client_body = if resolved.translate.is_none() && resolved.wire == Wire::AnthropicMessages {
+        let thinking = (resolved.capabilities.verifies_thinking_signatures != Some(false))
+            .then(|| peek::strip_unverifiable_thinking(client_body))
+            .flatten();
+        let search = peek::strip_gateway_search(thinking.as_deref().unwrap_or(client_body));
+        match search.or(thinking) {
             Some(rewritten) => {
                 stripped = Bytes::from(rewritten);
                 &stripped
@@ -5145,7 +5150,14 @@ providers:
             "model": "meta/m",
             "max_tokens": 16,
             "thinking": {"type": "adaptive"},
-            "messages": [{"role": "user", "content": "hi"}],
+            "messages": [
+                {"role": "user", "content": "latest rust?"},
+                {"role": "assistant", "content": [
+                    {"type": "server_tool_use", "id": "ws_1", "name": "web_search", "input": {"query": "q"}},
+                    {"type": "web_search_tool_result", "tool_use_id": "ws_1", "content": []},
+                    {"type": "text", "text": "Rust 1.99."}]},
+                {"role": "user", "content": "hi"},
+            ],
         });
         let request = http::Request::builder()
             .method("POST")
@@ -5186,8 +5198,12 @@ providers:
             "claude-cli/2.1.303 (external, cli)"
         );
         assert_eq!(headers.get("x-app").unwrap(), "cli");
+        // As sent, less the search a Responses upstream ran on an earlier
+        // turn: this host never issued it, and could not read it.
         let mut expected = sent.clone();
         expected["model"] = "m".into();
+        expected["messages"][1]["content"] =
+            serde_json::json!([{"type": "text", "text": "Rust 1.99."}]);
         assert_eq!(body, &expected);
         assert_eq!(recorded.in_flight.upstream_wire, "anthropic_messages");
     }
