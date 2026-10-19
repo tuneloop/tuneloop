@@ -92,8 +92,11 @@ pub struct Capabilities {
     /// or Anthropic's server tool `type: web_search_<date>`. Codex declares
     /// the first on every request; Bedrock's GPT models refuse the request
     /// outright: "web search is not supported for this request". Claude Code
-    /// sends the second for its WebSearch tool, and translated onto Responses
-    /// it would reach the model as an empty function named `web_search`.
+    /// sends the second for its WebSearch tool. Absent, a translated request
+    /// carries the search across as the target wire's own -- so a host on the
+    /// translated path that cannot search has to say so here, or the tool it
+    /// is sent turns a quiet answer into a 400. Chat completions has no hosted
+    /// search, and there the tool is dropped whatever this says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_hosted_search: Option<bool>,
     /// The `max_uses` cap on Anthropic's web search server tool.
@@ -627,7 +630,7 @@ impl Capabilities {
                 }
                 // The provider runs the tool, so a host without one cannot be
                 // handed it; the model answers without searching, as it does on
-                // every translated model, where the tool has no equivalent.
+                // a chat-completions model, where the tool has no equivalent.
                 Unmet::HostedSearch => remedies.push(Remedy::DropHostedSearch),
                 Unmet::WebSearchMaxUses => remedies.push(Remedy::DropWebSearchMaxUses),
                 // The schema is the request. There is no smaller version of it
@@ -797,7 +800,7 @@ impl Plan {
 /// A provider-run search tool: Responses' `web_search` and its dated and
 /// preview spellings, and Anthropic's `web_search_<date>` server tool. The
 /// prefix covers both on purpose -- see `supports_hosted_search`.
-fn is_hosted_search(tool: &Value) -> bool {
+pub(crate) fn is_hosted_search(tool: &Value) -> bool {
     tool.get("type")
         .and_then(Value::as_str)
         .is_some_and(|kind| kind.starts_with("web_search"))

@@ -206,7 +206,8 @@ A declared restriction is acted on by remedies, which rewrite the body for the m
 | `supports_effort: false` | `output_config.effort` becomes a thinking budget, including one translated from a Responses `reasoning.effort` |
 | `reasoning_effort_levels` | an effort moves to the nearest declared rung, on Anthropic's `output_config.effort` and on a translated `reasoning_effort` / `reasoning.effort` (Gemini stops at `high`) |
 | `supports_mid_conversation_system: false` | a mid-conversation system turn becomes a user turn |
-| `supports_hosted_search: false` | a provider-run search tool is taken out of the request: Responses' `web_search` (Bedrock's GPT models: "web search is not supported for this request"), and Anthropic's `web_search_<date>` server tool before translation |
+| `supports_hosted_search: false` | a provider-run search tool is taken out of the request: Responses' `web_search`, and Anthropic's `web_search_<date>` server tool before translation. Every Bedrock model declares it: no wire there searches. Absent, a translated request carries the search across as the target wire's own, and its calls and results come back in the client's shape, so a host on the translated path that cannot search must declare it |
+| `supports_web_search_max_uses: false` | the `max_uses` cap comes off Anthropic's search tool and the search stays (Meta: "web_search field `max_uses` is not supported"; Claude Code sends `max_uses: 8`) |
 
 Per-type capability differences (rare, e.g., Bedrock's structural restriction on structured output) are declared on that type's catalog entry for the model, and override the shared declaration.
 

@@ -369,40 +369,48 @@
         {
           "id": "claude-fable-5-1",
           "upstream_id": "us.anthropic.claude-fable-5-1",
-          "supports_native_structured_output": false
+          "supports_native_structured_output": false,
+          "supports_hosted_search": false
         },
         {
           "id": "claude-opus-5-5",
           "upstream_id": "us.anthropic.claude-opus-5-5",
-          "supports_native_structured_output": false
+          "supports_native_structured_output": false,
+          "supports_hosted_search": false
         },
         {
           "id": "claude-opus-5",
           "upstream_id": "us.anthropic.claude-opus-5",
-          "supports_native_structured_output": false
+          "supports_native_structured_output": false,
+          "supports_hosted_search": false
         },
         {
           "id": "claude-sonnet-5-5",
           "upstream_id": "us.anthropic.claude-sonnet-5-5",
-          "supports_native_structured_output": false
+          "supports_native_structured_output": false,
+          "supports_hosted_search": false
         },
         {
           "id": "claude-sonnet-5",
           "upstream_id": "us.anthropic.claude-sonnet-5",
-          "supports_native_structured_output": false
+          "supports_native_structured_output": false,
+          "supports_hosted_search": false
         },
         {
           "id": "claude-haiku-5-5",
           "upstream_id": "us.anthropic.claude-haiku-5-5",
-          "supports_native_structured_output": false
+          "supports_native_structured_output": false,
+          "supports_hosted_search": false
         },
         {
           "id": "claude-haiku-4-5",
-          "upstream_id": "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+          "upstream_id": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+          "supports_hosted_search": false
         },
         {
           "id": "claude-opus-4-8",
-          "upstream_id": "us.anthropic.claude-opus-4-8"
+          "upstream_id": "us.anthropic.claude-opus-4-8",
+          "supports_hosted_search": false
         },
         {
           "id": "gpt-6-astra",
@@ -492,7 +500,8 @@
           "price": {
             "list": "aws-bedrock",
             "key": "glm-5.3"
-          }
+          },
+          "supports_hosted_search": false
         },
         {
           "id": "kimi-k3",
@@ -502,7 +511,8 @@
           "price": {
             "list": "aws-bedrock",
             "key": "kimi-k3"
-          }
+          },
+          "supports_hosted_search": false
         },
         {
           "id": "grok-4.6",
@@ -511,7 +521,8 @@
           "price": {
             "list": "aws-bedrock",
             "key": "grok-4.6"
-          }
+          },
+          "supports_hosted_search": false
         },
         {
           "id": "grok-4.7",
@@ -521,7 +532,8 @@
           "price": {
             "list": "aws-bedrock",
             "key": "grok-4.7"
-          }
+          },
+          "supports_hosted_search": false
         },
         {
           "id": "minimax-m2.5",
@@ -532,7 +544,8 @@
           "price": {
             "list": "aws-bedrock",
             "key": "minimax-m2.5"
-          }
+          },
+          "supports_hosted_search": false
         }
       ]
     },

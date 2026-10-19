@@ -476,6 +476,31 @@ mod tests {
         }
     }
 
+    /// Bedrock runs no hosted search on any wire (2026-10-19, through the
+    /// gateway): InvokeModel refuses Claude's server tool -- "tool type
+    /// 'web_search_20250305' is not supported for this model", Haiku 4.5, and
+    /// Anthropic's docs say so of Bedrock as a whole -- and runtime's /openai
+    /// refuses Responses' for every model it serves: "Tool type 'web_search' is
+    /// not supported" from Kimi K3 and both Groks, "web search is not
+    /// supported for this request" from GPT. GLM 5.3 answers this account
+    /// only with a 403, and is declared with the siblings it shares a host
+    /// with. Declined, the tool is dropped and the model answers unsearched.
+    #[test]
+    fn bedrock_runs_no_hosted_search() {
+        let bedrock = ProviderType::Bedrock.spec();
+        for id in bedrock.model_ids() {
+            assert_eq!(
+                bedrock
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .supports_hosted_search,
+                Some(false),
+                "bedrock/{id}"
+            );
+        }
+    }
+
     #[test]
     fn bedrock_serves_openai_models_over_responses_at_openai_prices() {
         let bedrock = ProviderType::Bedrock.spec();
