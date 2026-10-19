@@ -680,6 +680,21 @@ pub enum RouteReason {
     /// ([`RouteReason::yields_to_fallback`]), never the ones that say what went
     /// wrong with the router.
     FellBackInTier,
+    /// The client's reasoning ask rose above the rung the lineage's last
+    /// decision was asked at, and the model this decision landed on cannot
+    /// serve it, so the lineage moved up the ladder to the first tier that can
+    /// (effort-routing.md §6). `predicted_model` names the model moved off.
+    ///
+    /// The only movement the ask causes, and only on a *rise*: Claude Code's
+    /// ask is a session default sent on every turn, so a rule on its level
+    /// would fire on ambient traffic, while a rise past what was last asked is
+    /// the deliberate `/effort` gesture. An escalation in §2's sense, so never
+    /// cost-gated.
+    ///
+    /// Not among the reasons a within-tier fallback overwrites: the escalation
+    /// is the scarcer fact on the row, and a fallback stays legible from
+    /// `predicted_model`.
+    AskEscalated,
 }
 
 impl RouteReason {
@@ -721,12 +736,13 @@ impl RouteReason {
             RouteReason::TargetUnavailable => "target_unavailable",
             RouteReason::TierIncapable => "tier_incapable",
             RouteReason::FellBackInTier => "fell_back_in_tier",
+            RouteReason::AskEscalated => "ask_escalated",
         }
     }
 
     /// Every reason, so that "are they all distinct" is a test rather than a
     /// hope and a report can enumerate the column.
-    pub const ALL: [RouteReason; 16] = [
+    pub const ALL: [RouteReason; 17] = [
         RouteReason::DefaultTier,
         RouteReason::RuleMatched,
         RouteReason::NoRule,
@@ -743,6 +759,7 @@ impl RouteReason {
         RouteReason::WarmthUnavailable,
         RouteReason::TierIncapable,
         RouteReason::FellBackInTier,
+        RouteReason::AskEscalated,
     ];
 }
 
@@ -885,6 +902,11 @@ pub enum Incumbent {
         /// What the prefix table said about that model's cache for this
         /// conversation.
         warmth: Probe,
+        /// The reasoning rung the turn that took that decision asked for, from
+        /// the pin. What a rise is measured from (effort-routing.md §6):
+        /// `None` is a decision whose turn asked nothing, from which no ask
+        /// can have risen.
+        effort_asked: Option<Effort>,
     },
 }
 
@@ -1474,7 +1496,16 @@ impl Routing {
                 classification,
                 headers,
                 incumbent,
-            } => self.decide(classification, headers, incumbent, models, demands),
+            } => {
+                // Taken before `decide` spends the incumbent: what a rise in
+                // the ask is measured from.
+                let asked_before = match &incumbent {
+                    Incumbent::Running { effort_asked, .. } => *effort_asked,
+                    Incumbent::None => None,
+                };
+                let route = self.decide(classification, headers, incumbent, models, demands);
+                self.lift(route, asked_before, models, demands)
+            }
             // No lineage, so no incumbent, no classifier and no arithmetic:
             // a rule on the request's own headers, or the default tier.
             Basis::Anonymous { headers } => {
@@ -1587,6 +1618,75 @@ impl Routing {
         self.arbitrate(target, incumbent, models, demands)
     }
 
+    /// effort-routing.md §6's bump: a decision whose ask **rose** above the one
+    /// its lineage last decided at, and landed on a model that cannot serve
+    /// it, moves up the ladder to the first tier that can.
+    ///
+    /// The last step of a decision rather than a step before the arithmetic,
+    /// and the difference is reach. A turn with no label to match on holds
+    /// before [`Routing::arbitrate`] ever runs -- which is every turn of an
+    /// organization with no classifier, and every classifier fall-through --
+    /// so a bump placed between the rules and the arithmetic could not fire
+    /// on any of them. Lifting the route the decision settled on covers the
+    /// holds too, and walks only *up* from it: never cost-gated, like every
+    /// escalation, and never a move below what the decision chose.
+    ///
+    /// Only a rise counts, because Claude Code's ask is a session default sent
+    /// on every turn. A first turn has nothing to have risen from and clamps in
+    /// place; so does an ask equal to or below the last one. Where no tier
+    /// above serves the rung either, the route stays and the remedy layer
+    /// clamps it to the ceiling, which the row shows as requested != applied.
+    fn lift(
+        &self,
+        route: Route,
+        asked_before: Option<Effort>,
+        models: &dyn Models,
+        demands: &Demands,
+    ) -> Route {
+        let (Some(before), Some(ask)) = (asked_before, demands.effort) else {
+            return route;
+        };
+        if ask <= before {
+            return route;
+        }
+        // Each option at its own rung: a floor above the ask is the rung that
+        // option would be served at, and `check_servable` proved it serves that.
+        let serves = |model: &str| {
+            let rung = self.effective_effort(model, Some(ask)).unwrap_or(ask);
+            models
+                .capabilities(model)
+                .serves_rung(rung, demands.max_tokens)
+        };
+        if serves(&route.model) {
+            return route;
+        }
+        let Some(rank) = self.rank(&route.tier) else {
+            return route;
+        };
+        for tier in &self.tiers[rank + 1..] {
+            // A tier's own pick among the options that serve the rung, so
+            // health and credentials decide among them exactly as they would
+            // on any other route into this tier.
+            let serving: Vec<&str> = tier
+                .options
+                .iter()
+                .map(|option| option.model.as_str())
+                .filter(|model| serves(model))
+                .collect();
+            if let Some(pick) = pick_among(&serving, models, demands) {
+                return Route {
+                    tier: tier.id.clone(),
+                    model: pick.model,
+                    reason: RouteReason::AskEscalated,
+                    predicted: Some(route.model),
+                    target_prefix_tokens: None,
+                    effort: None,
+                };
+            }
+        }
+        route
+    }
+
     /// The rules, narrowest match wins. See [`Routing::rules`] for what that
     /// means and why file order stopped being an answer.
     ///
@@ -1686,7 +1786,7 @@ impl Routing {
         models: &dyn Models,
         demands: &Demands,
     ) -> Route {
-        let Incumbent::Running { model, warmth } = incumbent else {
+        let Incumbent::Running { model, warmth, .. } = incumbent else {
             return self.applied(target, models, None, demands);
         };
         // §3's orphan rule, one level up from `inherit`: a pinned model with no
@@ -3085,6 +3185,7 @@ rules:
         Incumbent::Running {
             model: model.to_string(),
             warmth: Probe::Known(Warmth::Warm { tokens }),
+            effort_asked: None,
         }
     }
 
@@ -3092,6 +3193,7 @@ rules:
         Incumbent::Running {
             model: model.to_string(),
             warmth,
+            effort_asked: None,
         }
     }
 
@@ -3170,6 +3272,268 @@ rules:
     }
 
     // --- effort floors (effort-routing.md) -----------------------------------
+
+    // --- the bump (effort-routing.md §6) -------------------------------------
+
+    /// A [`Models`] where each model declares its own ladder, and some are down.
+    struct Ladder {
+        declared: Vec<(&'static str, Capabilities)>,
+        down: Vec<&'static str>,
+    }
+
+    impl Models for Ladder {
+        fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
+            let mut facts = unpriced(gateway_model)?;
+            facts.down = self.down.contains(&gateway_model);
+            Some(facts)
+        }
+
+        fn capabilities(&self, gateway_model: &str) -> Capabilities {
+            self.declared
+                .iter()
+                .find(|(model, _)| *model == gateway_model)
+                .map(|(_, declared)| declared.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    fn up_to(top: Effort) -> Capabilities {
+        Capabilities {
+            reasoning_effort_levels: Some(
+                Effort::ALL
+                    .into_iter()
+                    .filter(|rung| (Effort::Low..=top).contains(rung))
+                    .collect(),
+            ),
+            ..Capabilities::default()
+        }
+    }
+
+    /// `small` tops out at high, `middle` at xhigh, `large` declares nothing.
+    fn ceilings() -> Ladder {
+        Ladder {
+            declared: vec![
+                ("small", up_to(Effort::High)),
+                ("middle", up_to(Effort::XHigh)),
+                ("middle-backup", up_to(Effort::XHigh)),
+            ],
+            down: Vec::new(),
+        }
+    }
+
+    const BUMPS: &str = r#"
+model_id: tuneloop-auto
+default_tier: t1
+tiers:
+  - id: t1
+    options: [{model: small, effort: medium}]
+  - id: t2
+    options: [{model: middle}, {model: middle-backup}]
+  - id: t3
+    options: [{model: large}]
+"#;
+
+    /// What the lineage is running on, and the rung its decision was asked at.
+    fn on(model: &str, asked: Option<Effort>) -> Incumbent {
+        Incumbent::Running {
+            model: model.to_string(),
+            warmth: Probe::Known(Warmth::Warm { tokens: 40_000 }),
+            effort_asked: asked,
+        }
+    }
+
+    fn asking(effort: Effort) -> Demands {
+        Demands {
+            effort: Some(effort),
+            ..Demands::default()
+        }
+    }
+
+    /// A decision with no label to match on, which holds whatever is running
+    /// -- the classifier-less organization's every turn, and the path the
+    /// worked example's `/effort` steps take there.
+    fn unlabelled(incumbent: Incumbent) -> Basis {
+        decides(Classification::NotAttempted, incumbent)
+    }
+
+    /// `/effort high` on a model whose ceiling is high: same model, new rung.
+    #[test]
+    fn a_rise_the_model_serves_moves_the_rung_in_place() {
+        let route = routing(BUMPS).resolve(
+            unlabelled(on("small", Some(Effort::Medium))),
+            &ceilings(),
+            &asking(Effort::High),
+        );
+        assert_eq!(
+            (route.model.as_str(), route.effort),
+            ("small", Some(Effort::High))
+        );
+        assert_ne!(route.reason, RouteReason::AskEscalated);
+    }
+
+    /// `/effort xhigh` past the ceiling: the ask rose above the last decision's
+    /// and this model cannot serve it, so the lineage moves up a tier.
+    #[test]
+    fn a_rise_past_the_ceiling_takes_the_next_tier_that_serves_it() {
+        let route = routing(BUMPS).resolve(
+            unlabelled(on("small", Some(Effort::High))),
+            &ceilings(),
+            &asking(Effort::XHigh),
+        );
+        assert_eq!(route.tier, "t2");
+        assert_eq!(route.model, "middle");
+        assert_eq!(route.reason, RouteReason::AskEscalated);
+        assert_eq!(
+            route.predicted.as_deref(),
+            Some("small"),
+            "what it moved off"
+        );
+        assert_eq!(route.effort, Some(Effort::XHigh));
+    }
+
+    #[test]
+    fn a_bump_walks_past_a_tier_that_cannot_serve_it_either() {
+        let route = routing(BUMPS).resolve(
+            unlabelled(on("small", Some(Effort::High))),
+            &ceilings(),
+            &asking(Effort::Max),
+        );
+        assert_eq!((route.tier.as_str(), route.model.as_str()), ("t3", "large"));
+        assert_eq!(route.reason, RouteReason::AskEscalated);
+    }
+
+    /// Health and credentials hold on the way up: the walk picks the way a
+    /// tier always picks.
+    #[test]
+    fn a_bump_steps_over_an_option_that_is_down() {
+        let models = Ladder {
+            down: vec!["middle"],
+            ..ceilings()
+        };
+        let route = routing(BUMPS).resolve(
+            unlabelled(on("small", Some(Effort::High))),
+            &models,
+            &asking(Effort::XHigh),
+        );
+        assert_eq!(route.model, "middle-backup");
+        assert_eq!(route.reason, RouteReason::AskEscalated);
+    }
+
+    /// A first turn has no recorded level, so nothing rose: a session
+    /// *opening* at xhigh is a session default, not a gesture, and clamps in
+    /// place. A decision whose turn asked nothing gives a later ask nothing to
+    /// have risen from either.
+    #[test]
+    fn an_unservable_ask_with_nothing_to_rise_from_clamps_in_place() {
+        for incumbent in [Incumbent::None, on("small", None)] {
+            let route = routing(BUMPS).resolve(
+                unlabelled(incumbent.clone()),
+                &ceilings(),
+                &asking(Effort::XHigh),
+            );
+            assert_eq!(route.model, "small", "{incumbent:?}");
+            assert_ne!(route.reason, RouteReason::AskEscalated);
+            // The rung the route carries is the ask; the model's clamp is the
+            // remedy layer's, and the row shows it as requested != applied.
+            assert_eq!(route.effort, Some(Effort::XHigh));
+        }
+    }
+
+    /// Claude Code's ask is a session default, sent on every turn. Only a rise
+    /// is the deliberate gesture; equal or lower never moves anything.
+    #[test]
+    fn an_ask_that_did_not_rise_never_bumps() {
+        for was in [Effort::XHigh, Effort::Max] {
+            let route = routing(BUMPS).resolve(
+                unlabelled(on("small", Some(was))),
+                &ceilings(),
+                &asking(Effort::XHigh),
+            );
+            assert_eq!(route.model, "small", "was {was:?}");
+            assert_ne!(route.reason, RouteReason::AskEscalated);
+        }
+    }
+
+    #[test]
+    fn with_no_tier_able_to_serve_it_the_rise_stays_and_clamps() {
+        let models = Ladder {
+            declared: vec![
+                ("small", up_to(Effort::High)),
+                ("middle", up_to(Effort::High)),
+                ("middle-backup", up_to(Effort::High)),
+                ("large", up_to(Effort::High)),
+            ],
+            down: Vec::new(),
+        };
+        let route = routing(BUMPS).resolve(
+            unlabelled(on("small", Some(Effort::High))),
+            &models,
+            &asking(Effort::XHigh),
+        );
+        assert_eq!(route.model, "small");
+        assert_ne!(route.reason, RouteReason::AskEscalated);
+    }
+
+    /// The shipped Haiku takes no `effort` and serves every rung by
+    /// restatement, so no rise ever moves it -- the remedy layer doing its job.
+    #[test]
+    fn a_model_that_restates_never_bumps() {
+        let models = Ladder {
+            declared: vec![(
+                "small",
+                Capabilities {
+                    supports_effort: Some(false),
+                    ..Capabilities::default()
+                },
+            )],
+            down: Vec::new(),
+        };
+        let route = routing(BUMPS).resolve(
+            unlabelled(on("small", Some(Effort::Low))),
+            &models,
+            &asking(Effort::Max),
+        );
+        assert_eq!(route.model, "small");
+    }
+
+    /// The labelled path reaches the same question after the arithmetic: here
+    /// the rules name nothing, the default tier is the incumbent's, and the
+    /// hold is what the rise lifts.
+    #[test]
+    fn a_labelled_decision_that_holds_is_lifted_too() {
+        let route = routing(BUMPS).resolve(
+            decides(
+                Classification::Labelled(Labels::from([(
+                    "task_type".to_string(),
+                    "coding:explore".to_string(),
+                )])),
+                on("small", Some(Effort::High)),
+            ),
+            &ceilings(),
+            &asking(Effort::XHigh),
+        );
+        assert_eq!(route.model, "middle");
+        assert_eq!(route.reason, RouteReason::AskEscalated);
+    }
+
+    /// Decision turns only (§2): a continuation applies its pin, and a
+    /// continuation carrying a rung its model cannot serve was clamped there
+    /// by the decision it inherits.
+    #[test]
+    fn a_continuation_never_bumps() {
+        let route = routing(BUMPS).resolve(found("small"), &ceilings(), &asking(Effort::Max));
+        assert_eq!(route.model, "small");
+        assert_eq!(route.reason, RouteReason::Inherited);
+    }
+
+    /// The scarcer fact on the row: a within-tier fallback on the way up does
+    /// not overwrite it, and `predicted_model` already names what was left.
+    #[test]
+    fn the_bump_is_not_overwritten_by_a_fallback() {
+        assert!(!RouteReason::AskEscalated.yields_to_fallback());
+        assert_eq!(RouteReason::AskEscalated.as_str(), "ask_escalated");
+        assert!(RouteReason::ALL.contains(&RouteReason::AskEscalated));
+    }
 
     /// What the field used to be refused for -- a field that parses and does
     /// nothing -- is what it no longer is: it is the option's floor.

@@ -2175,15 +2175,19 @@ async fn incumbent_of<'a>(
     } else {
         pins.read(&key, now_ms).await
     };
-    let (pin, sized) = match read {
-        Ok(Some(pin)) => (PinLookup::Found(pin.model), pin.context_tokens),
-        Ok(None) => (PinLookup::Missing, None),
+    let (pin, sized, effort_asked) = match read {
+        Ok(Some(pin)) => (
+            PinLookup::Found(pin.model),
+            pin.context_tokens,
+            pin.effort_asked,
+        ),
+        Ok(None) => (PinLookup::Missing, None, None),
         Err(error) => {
             // Degraded, not failed. §8 is explicit that this must not be read
             // as a miss on the inheriting path; on this one the two happen to
             // agree, because neither leaves anything to hold against.
             tracing::warn!(%error, "pin table unavailable on read; deciding with no incumbent");
-            (PinLookup::Unavailable, None)
+            (PinLookup::Unavailable, None, None)
         }
     };
 
@@ -2273,6 +2277,8 @@ async fn incumbent_of<'a>(
         incumbent: Incumbent::Running {
             model: model.clone(),
             warmth,
+            // What a rise in this turn's ask is measured from (§6).
+            effort_asked,
         },
         sized,
         warmth: scopes
@@ -6091,6 +6097,53 @@ routing:
         assert_eq!(upstream["output_config"]["effort"], "high");
         assert_eq!(recorded.in_flight.effort_requested, Some(Effort::XHigh));
         assert_eq!(recorded.in_flight.effort_applied, Some(Effort::High));
+        server.abort();
+    }
+
+    /// §6 through the request path: the pin's asked rung reaches the decision,
+    /// so a developer's `/effort xhigh` after a turn asked at `high` is a rise,
+    /// and `capped` cannot serve it. The next tier up restates it.
+    #[tokio::test]
+    async fn a_rising_ask_past_the_ceiling_moves_the_lineage_up_a_tier() {
+        use tuneloop_core::translate::Effort;
+        let pins = Arc::new(tuneloop_core::pin::LocalPins::new());
+        let flight = InFlight::begin(
+            TENANT,
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &session_header("sess-effort"),
+        );
+        pins.write(
+            &PinKey::new(TENANT, &flight.lineage),
+            &tuneloop_core::pin::Pin {
+                model: "capped".to_string(),
+                effort_asked: Some(Effort::High),
+                effort_applied: Some(Effort::High),
+                ..Default::default()
+            },
+            5 * 60 * 1000,
+            flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+        let (app, seen, mut records, server) = effort_app("clamp", pins).await;
+        let (upstream, _, recorded) = served_at(
+            &app,
+            "/v1/messages",
+            &effort_ask(Some("xhigh")),
+            &seen,
+            &mut records,
+        )
+        .await;
+        assert_eq!(recorded.in_flight.route_reason, Some("ask_escalated"));
+        assert_eq!(recorded.in_flight.route_model.as_deref(), Some("haiku"));
+        assert_eq!(
+            recorded.in_flight.predicted_model.as_deref(),
+            Some("capped")
+        );
+        assert_eq!(upstream["thinking"]["budget_tokens"], 8192);
+        assert_eq!(recorded.in_flight.effort_applied, Some(Effort::XHigh));
         server.abort();
     }
 

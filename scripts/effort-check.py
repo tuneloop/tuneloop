@@ -20,6 +20,7 @@ one with an incumbent holds it. The session walks the design's worked example:
   ask medium            -> t1 at medium
   continuation          -> t1 at medium, from the pin
   /effort high          -> t1 at high, in place (the pin is rewritten)
+  /effort xhigh         -> the ask rose past t1's ceiling: t3, at xhigh
 
 and three cases beside it:
 
@@ -220,6 +221,7 @@ def main():
             ("ask medium", ask("look around", "medium"), "sess-example", MESSAGES),
             ("continuation", continuation("medium"), "sess-example", MESSAGES),
             ("/effort high", ask("now dig in", "high"), "sess-example", MESSAGES),
+            ("/effort xhigh", ask("all the way", "xhigh"), "sess-example", MESSAGES),
             ("opens at xhigh", ask("go hard", "xhigh"), "sess-opening", MESSAGES),
             ("asks nothing", ask("anything"), "sess-silent", MESSAGES),
             ("codex asks low", codex("low"), None, RESPONSES),
@@ -279,6 +281,19 @@ def main():
             pinned == {"requested": "high", "applied": "high"}
             and routes["/effort high"].get("model") == "claude-haiku-capped",
             "{} on {}".format(pinned, routes["/effort high"].get("model")))]
+
+        # The ask rose above the last decision's recorded `high`, and t1 tops
+        # out there, so the lineage moves up to the first tier that serves it.
+        failures += [not check(
+            "/effort xhigh past the ceiling: up a tier, at xhigh",
+            *served("/effort xhigh", "claude-opus-5", "xhigh", "xhigh", "xhigh",
+                    "ask_escalated"))]
+        failures += [not check(
+            "and the escalation says what it moved off",
+            row["/effort xhigh"].get("predicted_model") == "claude-haiku-capped"
+            and routes["/effort xhigh"].get("tier", {}).get("id") == "t3",
+            "{} / {}".format(row["/effort xhigh"].get("predicted_model"),
+                             routes["/effort xhigh"].get("tier")))]
 
         # --- beside it -------------------------------------------------------
         # A first turn has no level to have risen from: a session *opening* at
