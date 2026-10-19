@@ -191,14 +191,6 @@ if do_gateway; then
   run kubectl apply -f deploy/k8s/gateway.yaml
   run kubectl rollout restart deployment/gateway -n "$NAMESPACE"
   run kubectl rollout status deployment/gateway -n "$NAMESPACE" --timeout=10m
-
-  # The classifier worker runs the same image and is restarted for the same
-  # reason. Easy to leave out, and leaving it out fails quietly: the tag is
-  # `:latest`, so a pod that is never restarted keeps serving whatever it pulled
-  # first while the deploy reports success. Same class of silent staleness as an
-  # expired ECR token or a build that did not push.
-  run kubectl rollout restart deployment/classify -n "$NAMESPACE"
-  run kubectl rollout status deployment/classify -n "$NAMESPACE" --timeout=5m
 fi
 
 if do_control_plane; then

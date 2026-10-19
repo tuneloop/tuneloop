@@ -1,6 +1,6 @@
-//! The classifier worker: label the turns that carry a decision.
+//! The classifier: label turns after they were served, offline.
 //!
-//! **Why this is a worker and not part of the gateway.** The capture task is a
+//! **Why this is a command and not part of the gateway.** The capture task is a
 //! single sequential consumer of a bounded channel (`gateway/src/capture.rs`),
 //! so an `await` on a ~1s model call inside it drains that channel slower than
 //! traffic fills it, and a full channel drops traces — the one failure the
@@ -11,19 +11,22 @@
 //!
 //! What the classifier wants is what neither of those is: an independent
 //! consumer with its own concurrency and per-row retry. Postgres already is
-//! that queue. `for update skip locked` is the ordinary idiom, a restart
-//! resumes wherever it stopped, a failure marks one row, and a second replica
-//! can join without coordination.
+//! that queue. `for update skip locked` is the ordinary idiom, an interrupted
+//! run resumes wherever it stopped, and a failure marks one row.
 //!
 //! It costs a re-read of the request body from the blob store, which the
-//! capture task had in memory and threw away. At the measured rate — about
-//! 11% of requests carry a decision, some tens a day — that is not a cost
-//! worth designing around.
+//! capture task had in memory and threw away.
 //!
 //! **This is shadow mode.** Nothing here changes what was served. The columns
 //! record what a router would have been told, so that the distribution exists
-//! before a rule is written against it, and so the savings figure the product
-//! publishes is computed from real counterfactuals.
+//! before a rule is written against it.
+//!
+//! **A one-off, not a worker.** It ran as a Deployment draining the queue
+//! continuously until October 2026, when it was the only classifier spend in
+//! production — Haiku calls on named traffic, labels nothing read back. So
+//! `router classify` labels a window (the last day, by default) and exits, and
+//! the window is a bound on the claim itself: the queue is every unlabelled
+//! turn ever captured, and an unbounded run would start on the oldest.
 //!
 //! **One worker per organization.** The model that answers a classification is
 //! the one that organization published, reached on the credential it sealed, and
@@ -35,7 +38,7 @@
 //! second tenant reads as their own.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use tuneloop_core::blob::{BlobRef, BlobStore};
@@ -46,8 +49,8 @@ use tuneloop_core::registry::Resolved;
 use tuneloop_core::signal::Labels;
 use tuneloop_core::store::{ClaimedTurn, Store};
 
-/// Rows claimed per pass. Small: the queue is polled on a timer, and a smaller
-/// batch means a crash re-runs less work.
+/// Rows claimed per pass. Small, because a smaller batch means an interrupted
+/// run leaves less claimed and unfinished.
 const BATCH: i64 = 20;
 
 /// The exact call, kept so a label that looks wrong can be traced to what was
@@ -170,10 +173,9 @@ impl<B: BlobStore> Worker<B> {
     /// Hand back rows a previous run of this organization's worker claimed and
     /// did not finish.
     ///
-    /// Correct for one worker per organization, which is what runs today. With
-    /// two, this would steal rows the other is mid-flight on — at which point
-    /// the fix is a claim timestamp rather than a startup sweep, and the
-    /// conditional update in `record` already makes the duplicate harmless.
+    /// Correct for one run at a time. Two at once would steal rows the other
+    /// is mid-flight on — which the conditional update in `record` makes
+    /// harmless, but at the price of a second model call per stolen row.
     pub async fn requeue_running(&self) -> Result<u64> {
         self.store
             .requeue_classifier_running(&self.org_id)
@@ -220,7 +222,7 @@ impl<B: BlobStore> Worker<B> {
         evidence.prompt_user = Some(self.question.user_prompt(&context));
 
         let started = Instant::now();
-        let now = std::time::SystemTime::now()
+        let now = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let call = self.endpoint.call(&self.question, &context, now);
@@ -345,12 +347,12 @@ impl<B: BlobStore> Worker<B> {
         Ok(())
     }
 
-    /// Claim a batch of this organization's turns, classify them, record them.
-    /// Returns what it did.
-    pub async fn run_once(&self) -> Result<Pass> {
+    /// Claim a batch of this organization's turns received since `since`,
+    /// classify them, record them. Returns what it did.
+    pub async fn run_once(&self, since: SystemTime) -> Result<Pass> {
         let claimed = self
             .store
-            .claim_for_classification(&self.org_id, BATCH)
+            .claim_for_classification(&self.org_id, since, BATCH)
             .await
             .context("claiming a batch of rows to classify")?;
         let mut pass = Pass {
@@ -358,9 +360,9 @@ impl<B: BlobStore> Worker<B> {
             ..Default::default()
         };
 
-        // Sequential on purpose. At the measured rate the queue is tens of rows
-        // a day, so concurrency would buy nothing and a burst of parallel calls
-        // into one Bedrock account is the kind of thing that earns a throttle.
+        // Sequential on purpose. Nobody is waiting on a one-off, and a burst of
+        // parallel calls into one Bedrock account is the kind of thing that
+        // earns a throttle.
         for row in &claimed {
             let mut evidence = Evidence::default();
             let outcome = self.classify(row, &mut evidence).await;

@@ -1631,8 +1631,8 @@ async fn route_auto(
     // Header signals are known now, before any classifier is asked -- which is
     // what makes §8's skip possible: when no rule reads an `llm` signal, the
     // blocking call has nothing to contribute to this decision and is not
-    // made. The label is not lost; the row is left for the queue worker, which
-    // labels it off the path.
+    // made. The row is left on the queue, for `router classify` to label off
+    // the path when someone runs it.
     let headers = tuneloop_core::signal::read_headers(&routing.signals, header);
     in_flight.header_labels = headers.clone();
     let skipped = org.classifier.is_some() && !routing.reads_llm_signal();

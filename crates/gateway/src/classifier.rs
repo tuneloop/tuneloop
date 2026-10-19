@@ -1,12 +1,11 @@
 //! The classifier, on the request path, with a deadline.
 //!
-//! **Why this exists when a worker already does it.** The queue worker labels
-//! *named* traffic after the fact, which is where the `task_type` distribution
-//! comes from and what feeds the model-mix audit. It cannot route anything: a
-//! label that arrives a second after the response is a fact about history. To
-//! decide what a turn runs on, the label has to be in hand before the turn is
-//! dispatched — so the same `core::classify` library is called here, in-process,
-//! on the body already parsed for `turn::read_of`.
+//! **Why this exists beside `router classify`.** That command labels traffic
+//! after the fact, offline, when someone wants the `task_type` distribution.
+//! It cannot route anything: a label that arrives a second after the response
+//! is a fact about history. To decide what a turn runs on, the label has to be
+//! in hand before the turn is dispatched — so the same `core::classify` library
+//! is called here, in-process, on the body already parsed for `turn::read_of`.
 //!
 //! **It blocks, and that is the expensive choice this design makes on purpose.**
 //! Measured off the path at p50 908ms / p90 981ms, in front of an Opus turn at

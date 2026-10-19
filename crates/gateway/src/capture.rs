@@ -848,7 +848,8 @@ fn build_record(captured: &Captured) -> CaptureRecord {
     // the row over, and setting them is what stops one turn being labelled and
     // billed twice.
     // Header labels are recorded whether or not a classifier ran -- including
-    // on a turn §8 skipped, which the worker labels later and merges into.
+    // on a turn §8 skipped, which `router classify` can label later and
+    // merges into.
     record.signals = in_flight.labels();
     if let Some(outcome) = &in_flight.classified {
         record.classifier_fingerprint = outcome.fingerprint.clone();

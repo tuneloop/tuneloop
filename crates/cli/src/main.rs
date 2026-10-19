@@ -164,28 +164,26 @@ enum Command {
         #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
         blobs: PathBuf,
     },
-    /// Label the turns that carry a routing decision, and route nothing.
+    /// Label the last day's unlabelled turns, once, and route nothing.
     ///
-    /// Shadow mode: this fills `task_type` on traffic that was already served
-    /// on the model the client asked for. It exists so that the distribution
-    /// of task types is known before a routing rule is written against one,
-    /// and so the savings figure is computed from real counterfactuals.
+    /// Shadow mode: this fills the `signals` labels on traffic that was already
+    /// served, offline, for when someone wants the distribution. Every
+    /// organization that publishes a `classifier:` section is labelled on its
+    /// own model, then the command exits.
     ///
-    /// Reads the queue from Postgres rather than running inside the gateway:
-    /// the capture task is a single sequential consumer and a model call there
-    /// would drop traces under load. See `classify.rs`.
+    /// A one-off rather than a worker: run continuously, it was the only
+    /// classifier spend there was, on labels nothing read back. See
+    /// `classify.rs`.
     Classify {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
         /// Where compressed bodies live, when not using S3.
         #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
         blobs: PathBuf,
-        /// Classify one batch and stop, rather than polling.
-        #[arg(long)]
-        once: bool,
-        /// Seconds between passes when polling.
-        #[arg(long, default_value_t = 30)]
-        interval: u64,
+        /// How far back to label, in hours. Every turn inside the window costs
+        /// one classifier call.
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
     },
     /// Delete spool day-files already written durably to Postgres and blobs.
     ///
@@ -457,11 +455,10 @@ async fn main() -> Result<()> {
     if let Command::Classify {
         database_url,
         blobs,
-        once,
-        interval,
+        hours,
     } = &cli.command
     {
-        return run_classifier(database_url, blobs, *once, *interval).await;
+        return run_classifier(database_url, blobs, *hours).await;
     }
 
     if let Command::Prune { keep, apply } = &cli.command {
@@ -1122,32 +1119,28 @@ fn print_json_or_raw(bytes: &[u8]) {
     }
 }
 
-/// One classifier per organization, rebuilt whenever one publishes.
+/// Label every organization's unlabelled turns from the last `hours`, once.
 ///
-/// The worker used to read the same configuration file the gateway did. It now
-/// reads what each organization published, for the same reason the gateway
-/// does: the classifier model, the credential that reaches it and the price
-/// list it is charged against are all per-organization facts, and a file on the
-/// pod can only hold one deployment's answer.
+/// Each organization is labelled on the classifier it published, for the same
+/// reason the gateway reads published snapshots: the classifier model, the
+/// credential that reaches it and the price list it is charged against are all
+/// per-organization facts.
 ///
-/// The shape mirrors `reconcile` in the gateway, minus the states: an
-/// organization whose snapshot will not build is *skipped*, because nothing is
-/// being served and the only cost of skipping is that its turns stay
-/// unlabelled. The version it failed at is remembered anyway, since a published
-/// snapshot is immutable and retrying the same one every thirty seconds would
-/// fail identically and say so every time.
-async fn run_classifier(
-    database_url: &str,
-    blobs: &PathBuf,
-    once: bool,
-    interval: u64,
-) -> Result<()> {
+/// An organization whose snapshot will not build is *skipped* and the rest
+/// carry on, because nothing is being served and the only cost of skipping is
+/// that its turns stay unlabelled. Not being able to read the organizations at
+/// all is an error: a one-off that labels nothing should say so.
+async fn run_classifier(database_url: &str, blobs: &PathBuf, hours: u64) -> Result<()> {
     // Required, exactly as it is for the gateway: every published credential is
-    // sealed with it, so a worker without it could open nothing and would poll
-    // forever finding every organization unbuildable.
+    // sealed with it, so a run without it could open nothing and would find
+    // every organization unbuildable.
     let config_key = ConfigKey::from_env().with_context(|| {
-        format!("{CONFIG_KEY_ENV} is required: the provider credentials this worker spends are sealed with it")
+        format!("{CONFIG_KEY_ENV} is required: the provider credentials this command spends are sealed with it")
     })?;
+
+    // Fixed once, so every organization is labelled over the same window
+    // however long the ones before it took.
+    let since = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
 
     let store = Arc::new(Store::connect(database_url).await?);
     let blob_store = Arc::new(match std::env::var("BLOB_S3_BUCKET") {
@@ -1159,150 +1152,85 @@ async fn run_classifier(
     });
     let client = Arc::new(http::Client::new());
 
-    let mut held: BTreeMap<String, Held> = BTreeMap::new();
-    loop {
-        refresh(&store, &config_key, &client, &blob_store, &mut held).await;
-
-        // Sequential across organizations, for the same reason each worker is
-        // sequential within one: the whole queue is tens of rows a day, and
-        // parallel bursts into one Bedrock account earn a throttle.
-        for (org_id, entry) in held.iter() {
-            let Some(worker) = entry.worker.as_ref() else {
-                continue;
-            };
-            match worker.run_once().await {
-                Ok(pass) if pass.claimed > 0 => println!(
-                    "{org_id}  {} claimed · {} labelled · {} failed · ${:.4}",
-                    pass.claimed, pass.labelled, pass.failed, pass.cost_usd
-                ),
-                Ok(_) => {}
-                // One organization's pass failing must not stop the others and
-                // must not stop the loop: the usual cause is a database blip,
-                // and the next pass is one interval away.
-                Err(error) => eprintln!("{org_id}  pass failed: {error:#}"),
-            }
-        }
-
-        if once {
-            return Ok(());
-        }
-        // Nothing to do means nothing arrived; sleeping is the whole
-        // backpressure mechanism and it needs no more than this.
-        tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
-    }
-}
-
-/// One organization's classifier, and the version it was built from.
-struct Held {
-    /// The version last *attempted*, whether or not it produced a worker. Both
-    /// halves matter: an organization that publishes a snapshot with no
-    /// `classifier:` section must not be rebuilt every pass, and one whose
-    /// snapshot will not build must not be complained about every pass.
-    version: i64,
-    /// `None` when this organization publishes no classifier, or published one
-    /// that will not build. Its turns stay unlabelled, which is the right
-    /// answer to "nobody configured a classifier".
-    worker: Option<classify::Worker<AnyBlobStore>>,
-}
-
-/// Bring the set of workers in line with what the organizations table says.
-///
-/// Fails open, like the gateway's reconcile and for the same reason: a database
-/// blip must not stop the workers that are already running. The difference is
-/// that nothing here serves traffic, so there is no state to publish and no
-/// degraded counter to keep — a pass that learns nothing changes nothing.
-async fn refresh(
-    store: &Arc<Store>,
-    config_key: &ConfigKey,
-    client: &Arc<http::Client>,
-    blobs: &Arc<AnyBlobStore>,
-    held: &mut BTreeMap<String, Held>,
-) {
-    let pointers = match store.org_pointers().await {
-        Ok(pointers) => pointers,
-        Err(error) => {
-            eprintln!(
-                "could not read organizations; keeping the workers that are running: {error}"
-            );
-            return;
-        }
-    };
-
-    // An organization that was deleted, or that has unpublished its
-    // configuration, stops being classified. Its rows stay on the queue rather
-    // than being labelled by whatever it published last, which would record a
-    // decision nobody is pointing at any more.
-    let published: BTreeMap<&str, Option<i64>> = pointers
-        .iter()
-        .map(|p| (p.org_id.as_str(), p.active_config_version))
+    let published: Vec<(String, i64)> = store
+        .org_pointers()
+        .await
+        .context("reading organizations")?
+        .into_iter()
+        .filter_map(|p| p.active_config_version.map(|v| (p.org_id, v)))
         .collect();
-    held.retain(|org_id, _| published.get(org_id.as_str()).is_some_and(Option::is_some));
+    let snapshots = store
+        .snapshots(&published)
+        .await
+        .context("reading published configuration")?;
 
-    let fetch: Vec<(String, i64)> = pointers
-        .iter()
-        .filter_map(|p| p.active_config_version.map(|v| (p.org_id.clone(), v)))
-        .filter(|(org_id, version)| held.get(org_id).map(|h| h.version) != Some(*version))
-        .collect();
-    if fetch.is_empty() {
-        return;
-    }
-
-    let snapshots = match store.snapshots(&fetch).await {
-        Ok(snapshots) => snapshots,
-        Err(error) => {
-            eprintln!("could not read published configuration; keeping what is built: {error}");
-            return;
-        }
-    };
-
+    // Sequential across organizations, for the same reason each worker is
+    // sequential within one: parallel bursts into one Bedrock account earn a
+    // throttle, and nobody is waiting on a one-off.
+    let mut total = classify::Pass::default();
     for snapshot in &snapshots {
-        let worker = match build_worker(snapshot, config_key, store, client, blobs) {
-            Ok(Some(worker)) => {
-                println!(
-                    "{}  classifying with {} (version {})",
-                    snapshot.org_id,
-                    worker.model_id(),
-                    snapshot.version
-                );
-                match worker.requeue_running().await {
-                    Ok(n) if n > 0 => {
-                        println!("{}  requeued {n} row(s) left running", snapshot.org_id)
-                    }
-                    Ok(_) => {}
-                    Err(error) => eprintln!("{}  requeue failed: {error:#}", snapshot.org_id),
-                }
-                Some(worker)
-            }
+        let worker = match build_worker(snapshot, &config_key, &store, &client, &blob_store) {
+            Ok(Some(worker)) => worker,
             // No `classifier:` section. Not a failure: most organizations
-            // publish none, and this is the shape every deployment that has not
-            // opted in has.
-            Ok(None) => {
-                if held.contains_key(&snapshot.org_id) {
-                    println!(
-                        "{}  version {} publishes no classifier; stopping",
-                        snapshot.org_id, snapshot.version
-                    );
-                }
-                None
-            }
+            // publish none.
+            Ok(None) => continue,
             Err(error) => {
                 eprintln!(
                     "{}  version {} will not build a classifier: {error}",
                     snapshot.org_id, snapshot.version
                 );
-                // Whatever was labelling keeps labelling. Which model answered
-                // is recorded per row, so the older one stays traceable.
-                held.remove(&snapshot.org_id).and_then(|h| h.worker)
+                continue;
             }
         };
-        held.insert(
-            snapshot.org_id.clone(),
-            Held {
-                version: snapshot.version,
-                worker,
-            },
+        println!(
+            "{}  classifying the last {hours}h with {} (version {})",
+            snapshot.org_id,
+            worker.model_id(),
+            snapshot.version
         );
+        // Rows an interrupted run claimed and never finished. Back on the
+        // queue first, so the window below can reach them.
+        match worker.requeue_running().await {
+            Ok(n) if n > 0 => println!("{}  requeued {n} row(s) left running", snapshot.org_id),
+            Ok(_) => {}
+            Err(error) => eprintln!("{}  requeue failed: {error:#}", snapshot.org_id),
+        }
+
+        // Until a claim comes back empty. Every claimed row gets a status,
+        // failures included, so nothing is claimed twice and this ends.
+        let mut org = classify::Pass::default();
+        loop {
+            match worker.run_once(since).await {
+                Ok(pass) if pass.claimed == 0 => break,
+                Ok(pass) => {
+                    org.claimed += pass.claimed;
+                    org.labelled += pass.labelled;
+                    org.failed += pass.failed;
+                    org.cost_usd += pass.cost_usd;
+                }
+                // Usually the database. Stop this organization rather than
+                // spin on it; what it claimed is requeued on the next run.
+                Err(error) => {
+                    eprintln!("{}  pass failed: {error:#}", snapshot.org_id);
+                    break;
+                }
+            }
+        }
+        println!(
+            "{}  {} claimed · {} labelled · {} failed · ${:.4}",
+            snapshot.org_id, org.claimed, org.labelled, org.failed, org.cost_usd
+        );
+        total.claimed += org.claimed;
+        total.labelled += org.labelled;
+        total.failed += org.failed;
+        total.cost_usd += org.cost_usd;
     }
+
+    println!(
+        "{} labelled · {} failed · ${:.4}",
+        total.labelled, total.failed, total.cost_usd
+    );
+    Ok(())
 }
 
 /// One published snapshot into one organization's classifier.

@@ -35,7 +35,7 @@ The gateway and the control plane are separate images from one repository, and
 
 | | Image | Built from | Runs |
 |---|---|---|---|
-| data plane | `tuneloop-router` | `Dockerfile` | `tuneloop-gateway`, `router migrate`, `router classify` |
+| data plane | `tuneloop-router` | `Dockerfile` | `tuneloop-gateway`, `router migrate`, and `router classify` as a one-off Job |
 | control plane | `tuneloop-control-plane` | `control-plane/Dockerfile` | the Fastify API + the built SPA, and its own migrator |
 
 Separate because they are separate languages with independent release
@@ -136,7 +136,6 @@ kubectl apply -f deploy/k8s/secrets.yaml     # not in git; see secrets.example.y
 kubectl apply -f deploy/k8s/gateway.yaml
 kubectl rollout restart deployment/gateway -n tuneloop
 kubectl rollout status  deployment/gateway -n tuneloop
-kubectl rollout restart deployment/classify -n tuneloop
 
 kubectl apply -f deploy/k8s/control-plane.yaml
 kubectl rollout restart deployment/control-plane -n tuneloop
@@ -158,6 +157,25 @@ three files later. On a fresh cluster, rolling it first means a crashloop
 until the gateway's own init container has run. It recovers by itself and says
 why in its logs, but a deploy that has to recover is a deploy somebody has to
 interpret.
+
+### Classifying offline
+
+`router classify` labels the last day's unlabelled turns with each
+organization's published classifier, then exits. Nothing served or routed reads
+those labels; run it when you want the distribution. Every turn in the window
+is one classifier call: a day was about 800 calls, roughly $2, in October 2026.
+
+```bash
+kubectl create -f deploy/k8s/classify-job.yaml
+kubectl logs -n tuneloop -f job/<the name it printed>
+```
+
+`--hours` widens the window: edit the Job's `command` before creating it. One
+run at a time.
+
+It used to be a Deployment, `classify`, draining the queue around the clock.
+`kubectl apply` does not prune, so removing it from `gateway.yaml` left the
+object in the cluster: `kubectl delete deployment/classify -n tuneloop`, once.
 
 ### First time only: DNS and the certificate
 
