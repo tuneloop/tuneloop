@@ -1891,8 +1891,11 @@ impl Models for RegistryModels<'_> {
         // Per request, like `down`: whether this caller's credential is one
         // the provider is sent. Skipped here rather than refused at dispatch,
         // so a tier or alias reaches a sibling instead of a 403 every turn.
-        facts.unavailable |=
-            nothing_authenticates(&resolved, self.caller.map(|caller| caller.credential));
+        let credential = self.caller.map(|caller| caller.credential);
+        facts.unavailable |= nothing_authenticates(&resolved, credential);
+        // Only subscription types are sent a caller's credential, so this is
+        // also "the caller's own subscription pays".
+        facts.callers_subscription = forwards(&resolved, credential);
         facts.down = self.health.is_down(
             &HealthKey::new(
                 self.tenant,
@@ -2059,6 +2062,9 @@ fn model_facts(resolved: &Resolved) -> ModelFacts {
         // depends on the request as well as the model, and only that knows
         // what the client declared.
         write_ttl: CacheTtl::FiveMinutes,
+        // Filled in by `RegistryModels`: whose subscription depends on who is
+        // asking.
+        callers_subscription: false,
     }
 }
 
@@ -4465,6 +4471,34 @@ providers:
                 "the organization's own account serves everyone"
             );
         }
+    }
+
+    /// Which options are on the caller's own subscription is a question about
+    /// the caller: the same model is for Claude Code and is not for anyone
+    /// whose credential it is not sent.
+    #[test]
+    fn a_model_is_on_the_callers_subscription_only_where_their_credential_is_sent() {
+        let registry = both_subscriptions_registry();
+        let health = LocalHealth::new();
+        let theirs = |caller, model| {
+            RegistryModels::new(&registry, TENANT, Wire::AnthropicMessages, &health, caller)
+                .look_up(model)
+                .expect("resolves")
+                .callers_subscription
+        };
+        let codex = Some(Caller {
+            prefix: "tl_sk_codex",
+            credential: ClientCredential::Other,
+        });
+
+        assert!(theirs(claude_code("tl_sk_alpha"), "claude-opus-5"));
+        assert!(!theirs(claude_code("tl_sk_alpha"), "gpt-6-sol"));
+        assert!(theirs(codex, "gpt-6-sol"));
+        assert!(!theirs(codex, "claude-opus-5"));
+        for caller in [claude_code("tl_sk_alpha"), codex, None] {
+            assert!(!theirs(caller, "vendor-claude-opus-5"), "the org's account");
+        }
+        assert!(!theirs(None, "claude-opus-5"), "brought nothing");
     }
 
     /// A refusal on a provider this caller's credential was not sent to is

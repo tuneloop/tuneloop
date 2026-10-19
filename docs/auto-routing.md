@@ -76,9 +76,18 @@ if pin is absent          -> apply(target)   # nothing to hold against
 if warmth is Cold         -> apply(target)   # a move is free
 if warmth is Unmarked     -> apply(target)   # reads nothing, writes nothing
 if rank(target) > rank(current)  -> apply(target)      # escalate, always
-if rank(target) == rank(current) -> hold
+if rank(target) == rank(current) -> hold, unless back to the caller's subscription
 if rank(target) < rank(current)  -> apply(target) iff EV(held[target]) is positive
 ```
+
+**The equal-rank exception (2026-10-19).** A window 429 moves a session from the
+caller's own subscription to a metered sibling, and the pin follows the sibling.
+Holding at equal rank then kept the session on metered for the rest of its life
+after the window reset. So an equal-rank decision whose pick is on the caller's
+subscription (`ModelFacts::callers_subscription`, per request), while the
+incumbent is not, applies the pick. The rebuild lands on the subscription, and
+staying costs money on every call. Continuations still inherit, so the session
+moves back at its next user turn.
 
 The order matters and an earlier draft had it backwards: **the EV arithmetic
 cannot run before the classification**, because it prices staying against
