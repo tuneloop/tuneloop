@@ -27,13 +27,14 @@ use tuneloop_core::routing::{
 use tuneloop_core::turn::Turn;
 use tuneloop_core::{peek, Registry, Resolved};
 
-use crate::auth::{ApiKey, KeySet, GATEWAY_KEY_HEADER};
+use crate::auth::{ApiKey, ClientCredential, KeySet, GATEWAY_KEY_HEADER};
 use crate::capture::{now_ms, Capture, CaptureBody, Captured, InFlight, Timings};
 use crate::client::TransportClient;
 use crate::error::{bad_request, forbidden, not_found, not_implemented, upstream_unreachable};
 use crate::forward::{self, Outbound, Relay};
 use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use crate::orgs::{OrgRuntime, Orgs};
+use tuneloop_core::catalog::ProviderType;
 use tuneloop_core::config::{Billing, Credential, Transport};
 use tuneloop_core::record::{anthropic_limits_from, redact_headers, AnthropicLimits};
 use tuneloop_core::translate::{self, Encoder, Upstream};
@@ -604,7 +605,7 @@ async fn count_tokens(
                 &key.org_id,
                 Wire::AnthropicMessages,
                 state.health.as_ref(),
-                caller_of(&key, &headers),
+                caller_of(&key),
             );
             // Sized, though nothing else here reads the body. It has to be: the
             // answer this endpoint gives is what the client compacts on, so
@@ -640,7 +641,7 @@ async fn count_tokens(
             &state,
             &resolved,
             in_flight,
-            key.client_credential_available,
+            key.client_credential,
             key.org.version,
             &Method::POST,
             &uri,
@@ -734,12 +735,7 @@ async fn bedrock_count_tokens(
     in_flight.upstream_url = uri.to_string();
     in_flight.request_body = client_body;
 
-    let plan = match credential_plan(
-        &resolved,
-        key.client_credential_available,
-        &inbound_headers,
-        key.org.version,
-    ) {
+    let plan = match credential_plan(&resolved, key.client_credential, key.org.version) {
         Ok(plan) => plan,
         Err(response) => return response,
     };
@@ -1025,7 +1021,7 @@ async fn proxy(
     // Who the health memo's answers are about, for every decision below. Read
     // once here rather than per option: it is a property of the request, and
     // only the per-model half of the scope varies.
-    let caller = caller_of(&key, &headers);
+    let caller = caller_of(&key);
 
     let Some(model) = requested_model(&body) else {
         return bad_request("request body is not a JSON object with a top-level `model` string");
@@ -1188,7 +1184,7 @@ async fn proxy(
         &state,
         &resolved,
         in_flight,
-        key.client_credential_available,
+        key.client_credential,
         key.org.version,
         &method,
         uri,
@@ -1331,7 +1327,7 @@ async fn proxy(
         &state,
         &resolved,
         in_flight,
-        key.client_credential_available,
+        key.client_credential,
         key.org.version,
         &method,
         uri,
@@ -1399,7 +1395,7 @@ impl AliasWalk {
 async fn alias_failover(
     state: &AppState,
     key: &ApiKey,
-    caller: Option<&str>,
+    caller: Option<Caller<'_>>,
     protocol: Wire,
     method: &Method,
     uri: &http::Uri,
@@ -1465,7 +1461,7 @@ async fn alias_failover(
         state,
         &resolved,
         in_flight,
-        key.client_credential_available,
+        key.client_credential,
         key.org.version,
         method,
         uri,
@@ -1526,7 +1522,7 @@ async fn route_auto(
     // The caller's own credential, when they brought one -- see `caller_of`.
     // The memo's answers are scoped to it, so it has to reach every
     // `RegistryModels` the decision consults.
-    caller: Option<&str>,
+    caller: Option<Caller<'_>>,
     in_flight: &mut InFlight,
     timings: &mut Timings,
     wire: Wire,
@@ -1835,7 +1831,7 @@ struct RegistryModels<'a> {
     /// `[claude-opus-5, bedrock-claude-opus-5]`) asks the memo about the
     /// caller's subscription for the first and about the org's AWS bill for the
     /// second, and both answers are right.
-    caller: Option<&'a str>,
+    caller: Option<Caller<'a>>,
     /// What each candidate model already holds, by gateway model id.
     ///
     /// Filled from [`incumbent_of`]'s probes, and empty everywhere there was no
@@ -1856,7 +1852,7 @@ impl<'a> RegistryModels<'a> {
         tenant: &'a str,
         protocol: Wire,
         health: &'a dyn Health,
-        caller: Option<&'a str>,
+        caller: Option<Caller<'a>>,
     ) -> Self {
         Self {
             registry,
@@ -1892,6 +1888,11 @@ impl Models for RegistryModels<'_> {
             resolved.translate.is_some(),
             self.declared_ttl,
         );
+        // Per request, like `down`: whether this caller's credential is one
+        // the provider is sent. Skipped here rather than refused at dispatch,
+        // so a tier or alias reaches a sibling instead of a 403 every turn.
+        facts.unavailable |=
+            nothing_authenticates(&resolved, self.caller.map(|caller| caller.credential));
         facts.down = self.health.is_down(
             &HealthKey::new(
                 self.tenant,
@@ -1944,33 +1945,73 @@ fn carries_block_binding(body: &[u8]) -> bool {
 ///
 /// The decision-path half of the pair whose other half is
 /// `InFlight::health_scope`. It cannot read `credential_mode`, which is only set
-/// once an attempt is built, so it answers the same question from the two
-/// things it does have: whether the provider forwards a caller credential at
-/// all, and whether this caller brought one.
+/// once an attempt is built, so it asks [`forwards`] -- the predicate
+/// `credential_plan` sets that mode from.
 ///
-/// Together those are exactly `credential_plan`'s `ForwardClient` predicate, and
-/// they have to stay that way — a scope derived differently here than at the
-/// mark would file observations where nothing looks for them, and the memo would
-/// silently stop working rather than fail.
-fn health_scope_for<'a>(resolved: &Resolved, caller: Option<&'a str>) -> CredentialScope<'a> {
+/// It has to stay that one predicate: a scope derived differently here than at
+/// the mark would file observations where nothing looks for them, and the memo
+/// would silently stop working rather than fail.
+fn health_scope_for<'a>(resolved: &Resolved, caller: Option<Caller<'a>>) -> CredentialScope<'a> {
     match caller {
-        Some(prefix) if resolved.allow_client_credential => CredentialScope::Caller(prefix),
-        // Either the provider bills the gateway's own account, or the caller
-        // brought nothing and `credential_plan` will fall back to ours. Both are
-        // a credential every caller shares.
+        Some(caller) if forwards(resolved, Some(caller.credential)) => {
+            CredentialScope::Caller(caller.prefix)
+        }
+        // Either the provider bills the gateway's own account, or this caller's
+        // credential is not one it is sent and `credential_plan` falls back to
+        // ours. Both are a credential every caller shares.
         _ => CredentialScope::Shared,
     }
 }
 
+/// Whether `resolved` is sent the caller's own credential rather than ours.
+///
+/// Only by type: Claude Code's credential to an `anthropic-subscription`, any
+/// other client's to an `openai-subscription`, and nobody's to a provider that
+/// names no type. A caller brings one credential from one vendor, and sending
+/// it anywhere else hands a developer's token to a company that never issued
+/// it.
+///
+/// The one predicate behind `credential_plan`'s `ForwardClient`,
+/// [`health_scope_for`]'s scope and [`RegistryModels`]' availability.
+fn forwards(resolved: &Resolved, client_credential: Option<ClientCredential>) -> bool {
+    resolved.allow_client_credential
+        && matches!(
+            (resolved.provider_type, client_credential),
+            (
+                Some(ProviderType::AnthropicSubscription),
+                Some(ClientCredential::ClaudeCode)
+            ) | (
+                Some(ProviderType::OpenaiSubscription),
+                Some(ClientCredential::Other)
+            )
+        )
+}
+
+/// Whether nothing would authenticate a request from this caller to
+/// `resolved`: it is not sent their credential and holds none of its own.
+fn nothing_authenticates(resolved: &Resolved, client_credential: Option<ClientCredential>) -> bool {
+    resolved.allow_client_credential
+        && resolved.credential == Credential::None
+        && !forwards(resolved, client_credential)
+}
+
+/// A caller who brought a credential of their own.
+#[derive(Debug, Clone, Copy)]
+struct Caller<'a> {
+    /// The gateway key's prefix: whose quota a refusal on their credential is.
+    prefix: &'a str,
+    credential: ClientCredential,
+}
+
 /// The caller's own credential, when this request carries one we could forward.
 ///
-/// The half of `credential_plan`'s `ForwardClient` predicate that does not
-/// depend on which model is being considered: the gateway key arrived in its
-/// dedicated header, leaving `Authorization` free, and something is in it.
-/// [`health_scope_for`] supplies the per-model half.
-fn caller_of<'a>(key: &'a ApiKey, headers: &HeaderMap) -> Option<&'a str> {
-    (key.client_credential_available && headers.contains_key(http::header::AUTHORIZATION))
-        .then_some(key.prefix.as_str())
+/// The half of [`forwards`] that does not depend on which model is being
+/// considered; `ApiKey::client_credential` says when there is one.
+fn caller_of(key: &ApiKey) -> Option<Caller<'_>> {
+    key.client_credential.map(|credential| Caller {
+        prefix: &key.prefix,
+        credential,
+    })
 }
 
 /// What only the registry and the price table can say about a candidate model.
@@ -2261,24 +2302,18 @@ async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, 
 
 /// Decide how the upstream request gets its credential, or refuse to send it.
 ///
-/// Three things must all hold to forward the caller's credential: the provider
-/// allows it, the gateway key arrived in its own header (so `Authorization` is
-/// the caller's rather than ours), and the caller actually sent an
-/// `Authorization` to forward.
-///
-/// That last one is not redundant. A developer can use our header without
-/// being on a subscription, and forwarding nothing would send an
-/// unauthenticated request rather than falling back to our credential.
-/// Requiring all three is what lets one provider serve a mixed fleet with no
-/// per-developer configuration.
+/// The caller's own credential is forwarded when they brought one (see
+/// `ApiKey::client_credential`) and it is the kind this provider is sent (see
+/// [`forwards`]). Otherwise the provider's own is used, which is what lets one
+/// provider serve a mixed fleet with no per-developer configuration.
 ///
 /// A provider that opts into client credentials and holds none of its own is
-/// subscription-only, and a caller who brought nothing stops here. The
-/// alternative is an unauthenticated request upstream for a 401 the caller
-/// cannot act on, a round trip spent learning what config already knew. Note
-/// the condition is the *pair*: a provider holding no credential and not
-/// opting in is an upstream that wants no credential — a local model server —
-/// and attaching nothing is the right answer there.
+/// subscription-only, and a caller whose credential it is not sent stops here.
+/// The alternative is an unauthenticated request upstream for a 401 the caller
+/// cannot act on -- or, worse, their token sent to a vendor that never issued
+/// it. Note the condition is the *pair*: a provider holding no credential and
+/// not opting in is an upstream that wants no credential — a local model
+/// server — and attaching nothing is the right answer there.
 ///
 /// `config_version` names the snapshot this refusal was decided under. It is
 /// `None` only while the gateway still boots from a YAML file, which has no
@@ -2288,23 +2323,18 @@ async fn read_pin(pins: &dyn PinTable, in_flight: &mut InFlight) -> (PinLookup, 
 #[allow(clippy::result_large_err)]
 fn credential_plan<'a>(
     resolved: &'a Resolved,
-    client_credential_available: bool,
-    inbound_headers: &HeaderMap,
+    client_credential: Option<ClientCredential>,
     config_version: Option<i64>,
 ) -> Result<CredentialPlan<'a>, Response> {
-    if resolved.allow_client_credential
-        && client_credential_available
-        && inbound_headers.contains_key(http::header::AUTHORIZATION)
-    {
+    if forwards(resolved, client_credential) {
         return Ok(CredentialPlan::ForwardClient);
     }
 
-    if resolved.allow_client_credential && resolved.credential == Credential::None {
-        return Err(forbidden(&format!(
-            "provider `{}` serves subscription callers only: this gateway holds no \
-             credential of its own for it. Send yours in `Authorization`, with the \
-             gateway key in `{GATEWAY_KEY_HEADER}`.",
-            resolved.provider_id,
+    if nothing_authenticates(resolved, client_credential) {
+        return Err(forbidden(&subscription_refusal(
+            resolved,
+            client_credential,
+            config_version,
         )));
     }
 
@@ -2336,6 +2366,44 @@ fn credential_plan<'a>(
     Ok(CredentialPlan::Provider(&resolved.credential))
 }
 
+/// Why a subscription-only provider will not serve this caller, and what
+/// would let it.
+fn subscription_refusal(
+    resolved: &Resolved,
+    client_credential: Option<ClientCredential>,
+    config_version: Option<i64>,
+) -> String {
+    let provider = &resolved.provider_id;
+    let no_key = "This gateway holds no credential of its own for it.";
+    match (resolved.provider_type, client_credential) {
+        (Some(ProviderType::AnthropicSubscription), Some(ClientCredential::Other)) => format!(
+            "provider `{provider}` is an Anthropic subscription, which is sent only Claude \
+             Code's own credential, and this request is not Claude Code's. {no_key}"
+        ),
+        (Some(ProviderType::OpenaiSubscription), Some(ClientCredential::ClaudeCode)) => format!(
+            "provider `{provider}` is an OpenAI subscription, and Claude Code's credential is \
+             Anthropic's, so it is never sent there. {no_key}"
+        ),
+        (Some(ProviderType::AnthropicSubscription | ProviderType::OpenaiSubscription), _) => {
+            format!(
+                "provider `{provider}` serves subscription callers only. {no_key} Send yours \
+                 in `Authorization`, with the gateway key in `{GATEWAY_KEY_HEADER}`."
+            )
+        }
+        // A snapshot published before the compiler wrote the type, or a
+        // hand-written provider that does not name one.
+        _ => format!(
+            "provider `{provider}` is sent no caller's credential, because its configuration \
+             does not name its `provider_type`. {no_key} Republish the configuration to add \
+             it{}.",
+            match config_version {
+                Some(v) => format!(" (serving config version {v})"),
+                None => String::new(),
+            },
+        ),
+    }
+}
+
 /// Everything about the inbound request that building an outbound needs.
 ///
 /// A struct rather than four more parameters because [`outbound_for`] is called
@@ -2346,7 +2414,7 @@ struct Inbound<'a> {
     method: &'a Method,
     uri: &'a http::Uri,
     headers: &'a HeaderMap,
-    client_credential_available: bool,
+    client_credential: Option<ClientCredential>,
     /// Which snapshot this request is being served under, for the one refusal
     /// that has to name it: a 403 over a credential the organization has not
     /// supplied. `None` on a gateway configured from a file, where there is no
@@ -2664,12 +2732,7 @@ fn outbound_for(
         }
     };
 
-    let plan = match credential_plan(
-        resolved,
-        inbound.client_credential_available,
-        inbound.headers,
-        inbound.config_version,
-    ) {
+    let plan = match credential_plan(resolved, inbound.client_credential, inbound.config_version) {
         Ok(plan) => plan,
         Err(response) => return Err(Refusal::new(response, "credential_refused")),
     };
@@ -2808,7 +2871,7 @@ async fn relay(
     state: &AppState,
     resolved: &Resolved,
     mut in_flight: InFlight,
-    client_credential_available: bool,
+    client_credential: Option<ClientCredential>,
     // The caller's organization's snapshot version -- see `Inbound`.
     config_version: Option<i64>,
     method: &Method,
@@ -2825,7 +2888,7 @@ async fn relay(
         method,
         uri: inbound_uri,
         headers: inbound_headers,
-        client_credential_available,
+        client_credential,
         config_version,
     };
     let outbound = match outbound_for(resolved, &body, &inbound, &mut in_flight) {
@@ -2834,8 +2897,9 @@ async fn relay(
             // Not handed back for a retry, though §4.3 leaves room for it. The
             // one pre-dispatch refusal a sibling could answer is a missing
             // credential, and routing already declines that option before the
-            // request gets here: `ModelFacts::unavailable` is read from
-            // `credential_absent` at request time, not at startup. What is
+            // request gets here: `RegistryModels` reads `credential_absent`,
+            // and whether this caller's credential is one the provider is
+            // sent, at request time. What is
             // left — no adapter for the pair, no response encoder, a URI that
             // will not build — is a permanent fact about *this* model and
             // wire, and the memo's cooldown would misreport it as transient.
@@ -3536,7 +3600,7 @@ mod tests {
         let mut resolved = provider(false, Credential::None);
         resolved.credential_absent = true;
 
-        let plan = credential_plan(&resolved, false, &HeaderMap::new(), None);
+        let plan = credential_plan(&resolved, None, None);
         let response = plan
             .err()
             .expect("a provider with no credential must refuse");
@@ -3613,7 +3677,7 @@ mod tests {
                 &state,
                 &resolved,
                 routed_flight(),
-                false,
+                None,
                 None,
                 &Method::POST,
                 &"/v1/messages".parse().unwrap(),
@@ -3657,7 +3721,7 @@ mod tests {
                 &state,
                 &resolved,
                 routed_flight(),
-                false,
+                None,
                 None,
                 &Method::POST,
                 &"/v1/responses".parse().unwrap(),
@@ -3688,6 +3752,7 @@ mod tests {
             billing: Billing::Metered,
             credential_absent: false,
             allow_client_credential,
+            provider_type: None,
             strip_path_prefix: None,
             refused_betas: Vec::new(),
             bearer_auth: false,
@@ -3731,47 +3796,91 @@ mod tests {
         );
     }
 
-    fn with_authorization() -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert(http::header::AUTHORIZATION, "Bearer oauth".parse().unwrap());
-        h
+    /// A provider of a type that forwards the caller's own credential.
+    fn subscription(provider_type: ProviderType, credential: Credential) -> Resolved {
+        Resolved {
+            provider_type: Some(provider_type),
+            ..provider(true, credential)
+        }
+    }
+
+    async fn text_of(response: Response) -> String {
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("a body")
+            .to_bytes();
+        String::from_utf8_lossy(&bytes).to_string()
     }
 
     #[test]
-    fn a_subscription_caller_forwards_their_own_credential() {
-        let resolved = provider(true, Credential::None);
-        let plan = credential_plan(&resolved, true, &with_authorization(), None)
+    fn claude_codes_credential_is_sent_to_an_anthropic_subscription_and_nowhere_else() {
+        let anthropic = subscription(ProviderType::AnthropicSubscription, Credential::None);
+        let plan = credential_plan(&anthropic, Some(ClientCredential::ClaudeCode), None)
             .expect("the caller brought a credential, which is the whole point");
         assert!(matches!(plan, CredentialPlan::ForwardClient));
+
+        let openai = subscription(ProviderType::OpenaiSubscription, Credential::None);
+        let response = credential_plan(&openai, Some(ClientCredential::ClaudeCode), None)
+            .err()
+            .expect("an Anthropic token is never sent to OpenAI");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn any_other_clients_credential_is_sent_to_an_openai_subscription_and_nowhere_else() {
+        let openai = subscription(ProviderType::OpenaiSubscription, Credential::None);
+        let plan = credential_plan(&openai, Some(ClientCredential::Other), None).unwrap();
+        assert!(matches!(plan, CredentialPlan::ForwardClient));
+
+        let anthropic = subscription(ProviderType::AnthropicSubscription, Credential::None);
+        let response = credential_plan(&anthropic, Some(ClientCredential::Other), None)
+            .err()
+            .expect("only Claude Code carries an Anthropic subscription");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A hand-written provider, or a snapshot published before the compiler
+    /// wrote `provider_type`: whose credential it takes is unknown, so it is
+    /// sent nobody's, and the refusal says how to fix it.
+    #[tokio::test]
+    async fn a_provider_naming_no_type_is_sent_nobodys_credential() {
+        let untyped = provider(true, Credential::None);
+        for client in [ClientCredential::ClaudeCode, ClientCredential::Other] {
+            let response = credential_plan(&untyped, Some(client), Some(20))
+                .err()
+                .expect("no type, no forwarding");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = text_of(response).await;
+            assert!(body.contains("publish"), "names the fix: {body}");
+            assert!(body.contains("config version 20"), "{body}");
+        }
     }
 
     #[test]
     fn a_subscription_only_provider_refuses_a_caller_with_no_credential() {
-        let resolved = provider(true, Credential::None);
-
-        // Our header, but nothing in `Authorization` to forward.
-        let response = credential_plan(&resolved, true, &HeaderMap::new(), None)
+        let resolved = subscription(ProviderType::AnthropicSubscription, Credential::None);
+        let response = credential_plan(&resolved, None, None)
             .err()
             .expect("nothing to forward and nothing of ours to substitute");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-        // A credential is present, but it is the gateway key itself: it
-        // authenticated the caller and is not theirs to send upstream.
-        let response = credential_plan(&resolved, false, &with_authorization(), None)
-            .err()
-            .expect("that `Authorization` is ours, not the caller's");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]
-    fn a_provider_holding_a_key_still_serves_everyone() {
-        let resolved = provider(true, Credential::ApiKey("sk-test".to_string()));
-        let plan = credential_plan(&resolved, true, &HeaderMap::new(), None)
-            .expect("our own key is the fallback a mixed fleet runs on");
-        assert!(matches!(
-            plan,
-            CredentialPlan::Provider(Credential::ApiKey(_))
-        ));
+    fn a_provider_holding_a_key_serves_a_caller_whose_credential_it_is_not_sent() {
+        let resolved = subscription(
+            ProviderType::OpenaiSubscription,
+            Credential::ApiKey("sk-test".to_string()),
+        );
+        for client in [None, Some(ClientCredential::ClaudeCode)] {
+            let plan = credential_plan(&resolved, client, None)
+                .expect("our own key is the fallback a mixed fleet runs on");
+            assert!(matches!(
+                plan,
+                CredentialPlan::Provider(Credential::ApiKey(_))
+            ));
+        }
     }
 
     #[test]
@@ -3780,7 +3889,7 @@ mod tests {
             bearer_auth: true,
             ..provider(false, Credential::ApiKey("meta-key".to_string()))
         };
-        let plan = credential_plan(&resolved, false, &HeaderMap::new(), None).unwrap();
+        let plan = credential_plan(&resolved, None, None).unwrap();
         assert!(matches!(
             plan,
             CredentialPlan::ProviderBearer(Credential::ApiKey(_))
@@ -3853,7 +3962,7 @@ mod tests {
             method: &Method::POST,
             uri: &uri,
             headers: &headers,
-            client_credential_available: false,
+            client_credential: None,
             config_version: None,
         };
         let mut in_flight = InFlight::begin("org", "tl", "POST", path, &headers);
@@ -4278,6 +4387,107 @@ providers:
         Registry::build(providers).expect("builds")
     }
 
+    /// Claude Code, having brought its own credential.
+    fn claude_code(prefix: &str) -> Option<Caller<'_>> {
+        Some(Caller {
+            prefix,
+            credential: ClientCredential::ClaudeCode,
+        })
+    }
+
+    /// Both subscription types, neither holding a key of its own, beside a
+    /// provider on the organization's own account.
+    fn both_subscriptions_registry() -> Registry {
+        let providers = tuneloop_core::config::Config::from_yaml(
+            r#"
+providers:
+  - id: asub
+    wire: anthropic_messages
+    allow_client_credential: true
+    provider_type: anthropic-subscription
+    base_url: https://api.anthropic.com
+    models: [claude-opus-5]
+  - id: osub
+    wire: openai_responses
+    allow_client_credential: true
+    provider_type: openai-subscription
+    base_url: https://chatgpt.com/backend-api/codex
+    models: [gpt-6-sol]
+  - id: vendor
+    wire: anthropic_messages
+    base_url: https://vendor.example.com
+    models: [vendor-claude-opus-5]
+"#,
+            "test",
+        )
+        .expect("parses")
+        .resolve(&|_| Ok("test-credential".to_string()))
+        .expect("resolves");
+        Registry::build(providers).expect("builds")
+    }
+
+    /// Routing skips an option this caller's credential is not sent to, rather
+    /// than reaching it for a 403 on every turn the tier is chosen.
+    #[test]
+    fn an_option_the_callers_credential_is_not_sent_to_is_unavailable_to_them() {
+        let registry = both_subscriptions_registry();
+        let health = LocalHealth::new();
+        let unavailable = |caller, model| {
+            RegistryModels::new(&registry, TENANT, Wire::AnthropicMessages, &health, caller)
+                .look_up(model)
+                .expect("resolves")
+                .unavailable
+        };
+        let codex = Some(Caller {
+            prefix: "tl_sk_codex",
+            credential: ClientCredential::Other,
+        });
+
+        assert!(!unavailable(claude_code("tl_sk_alpha"), "claude-opus-5"));
+        assert!(
+            unavailable(claude_code("tl_sk_alpha"), "gpt-6-sol"),
+            "Claude Code's credential is Anthropic's"
+        );
+        assert!(!unavailable(codex, "gpt-6-sol"));
+        assert!(
+            unavailable(codex, "claude-opus-5"),
+            "only Claude Code carries an Anthropic subscription"
+        );
+        for model in ["claude-opus-5", "gpt-6-sol"] {
+            assert!(
+                unavailable(None, model),
+                "a caller who brought nothing has no subscription to serve them"
+            );
+        }
+        for caller in [claude_code("tl_sk_alpha"), codex, None] {
+            assert!(
+                !unavailable(caller, "vendor-claude-opus-5"),
+                "the organization's own account serves everyone"
+            );
+        }
+    }
+
+    /// A refusal on a provider this caller's credential was not sent to is
+    /// about the organization's key, so it is filed where every caller looks.
+    #[test]
+    fn a_callers_scope_is_their_own_only_where_their_credential_is_sent() {
+        let registry = both_subscriptions_registry();
+        let anthropic = registry
+            .resolve("claude-opus-5", Wire::AnthropicMessages)
+            .unwrap();
+        let openai = registry
+            .resolve("gpt-6-sol", Wire::AnthropicMessages)
+            .unwrap();
+        assert!(matches!(
+            health_scope_for(&anthropic, claude_code("tl_sk_alpha")),
+            CredentialScope::Caller("tl_sk_alpha")
+        ));
+        assert!(matches!(
+            health_scope_for(&openai, claude_code("tl_sk_alpha")),
+            CredentialScope::Shared
+        ));
+    }
+
     /// One provider that forwards the caller's own credential and one that
     /// bills the gateway's own account — the two halves `health_scope_for` has
     /// to tell apart, and §3.11's tier shape.
@@ -4288,6 +4498,7 @@ providers:
   - id: anthropic
     wire: anthropic_messages
     allow_client_credential: true
+    provider_type: anthropic-subscription
     base_url: https://api.anthropic.com
     models: [claude-opus-5]
   - id: vendor
@@ -4365,7 +4576,7 @@ providers:
         let mut resolved = provider(false, Credential::None);
         resolved.credential_absent = true;
 
-        let response = credential_plan(&resolved, false, &HeaderMap::new(), Some(7))
+        let response = credential_plan(&resolved, None, Some(7))
             .err()
             .expect("routable, and unusable");
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -4411,10 +4622,13 @@ providers:
         };
 
         assert!(
-            facts(Some("tl_sk_alpha")),
+            facts(claude_code("tl_sk_alpha")),
             "the caller who hit their ceiling"
         );
-        assert!(!facts(Some("tl_sk_beta")), "a different subscription");
+        assert!(
+            !facts(claude_code("tl_sk_beta")),
+            "a different subscription"
+        );
         assert!(!facts(None), "a caller served on the gateway's own key");
     }
 
@@ -4444,8 +4658,8 @@ providers:
         // The provider does not forward client credentials, so every caller
         // reads the shared scope however they authenticated.
         assert!(facts(None));
-        assert!(facts(Some("tl_sk_alpha")));
-        assert!(facts(Some("tl_sk_beta")));
+        assert!(facts(claude_code("tl_sk_alpha")));
+        assert!(facts(claude_code("tl_sk_beta")));
     }
 
     /// A lineage already running on the cheap tier, so anything that decides
@@ -5630,6 +5844,182 @@ providers:
         server.abort();
     }
 
+    // ---- Whose credential each subscription is sent ------------------------
+
+    /// What each upstream was sent: its name, and the credential headers.
+    type Sent = Arc<std::sync::Mutex<Vec<(&'static str, Option<String>, Option<String>)>>>;
+
+    /// One model three ways behind the bare alias `m`: an OpenAI subscription,
+    /// an Anthropic subscription, then the organization's own account. All
+    /// three speak Messages, so nothing here but the type can tell the two
+    /// subscriptions apart.
+    async fn subscription_app() -> (Router, Sent, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let sent: Sent = Arc::default();
+        let message = |provider: &'static str| {
+            let sent = sent.clone();
+            post(move |headers: HeaderMap| async move {
+                let header =
+                    |name: &str| headers.get(name).map(|v| v.to_str().unwrap().to_string());
+                sent.lock().unwrap().push((
+                    provider,
+                    header("authorization"),
+                    header("chatgpt-account-id"),
+                ));
+                axum::Json(serde_json::json!({
+                    "id": "msg", "type": "message", "role": "assistant",
+                    "content": [], "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }))
+            })
+        };
+        let stub = Router::new()
+            .route("/osub/v1/messages", message("osub"))
+            .route("/asub/v1/messages", message("asub"))
+            .route("/org/v1/messages", message("org"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                r#"
+providers:
+  - id: osub
+    wire: anthropic_messages
+    allow_client_credential: true
+    provider_type: openai-subscription
+    base_url: http://127.0.0.1:{port}/osub
+    models: [{{id: m, upstream_id: m}}]
+  - id: asub
+    wire: anthropic_messages
+    allow_client_credential: true
+    provider_type: anthropic-subscription
+    base_url: http://127.0.0.1:{port}/asub
+    models: [{{id: m, upstream_id: m}}]
+  - id: org
+    wire: anthropic_messages
+    base_url: http://127.0.0.1:{port}/org
+    models: [{{id: m, upstream_id: m}}]
+aliases:
+  - id: m
+    options: [{{model: osub/m}}, {{model: asub/m}}, {{model: org/m}}]
+"#
+            ),
+            "test",
+        )
+        .expect("parses");
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .expect("resolves");
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).expect("builds"), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        (app, sent, server)
+    }
+
+    async fn ask_as(app: &Router, model: &str, headers: &[(&str, &str)]) -> StatusCode {
+        use tower::ServiceExt;
+        let mut request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request
+            .body(axum::body::Body::from(format!(
+                r#"{{"model":"{model}","max_tokens":16,"messages":[{{"role":"user","content":"hi"}}]}}"#
+            )))
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    const CLAUDE_CODE: &str = "claude-cli/2.1.303 (external, cli)";
+
+    /// The incident this exists for: a Claude Code subscription token routed to
+    /// an OpenAI subscription went to chatgpt.com. Routed, the option is
+    /// skipped; named, it is refused before anything is sent.
+    #[tokio::test]
+    async fn claude_codes_token_never_reaches_an_openai_subscription() {
+        let (app, sent, server) = subscription_app().await;
+        let claude_code = [
+            (GATEWAY_KEY_HEADER, TEST_KEY),
+            ("authorization", "Bearer sk-ant-oat01-users-own"),
+            ("user-agent", CLAUDE_CODE),
+        ];
+
+        assert_eq!(ask_as(&app, "m", &claude_code).await, StatusCode::OK);
+        assert_eq!(
+            ask_as(&app, "osub/m", &claude_code).await,
+            StatusCode::FORBIDDEN
+        );
+
+        assert_eq!(
+            sent.lock().unwrap().as_slice(),
+            [(
+                "asub",
+                Some("Bearer sk-ant-oat01-users-own".to_string()),
+                None
+            )],
+            "served by the Anthropic subscription, on the caller's own token"
+        );
+        server.abort();
+    }
+
+    /// Codex signed in with ChatGPT: its token, and the account it names, go
+    /// to the OpenAI subscription.
+    #[tokio::test]
+    async fn another_clients_token_reaches_the_openai_subscription_only() {
+        let (app, sent, server) = subscription_app().await;
+        let codex = [
+            (GATEWAY_KEY_HEADER, TEST_KEY),
+            ("authorization", "Bearer chatgpt-token"),
+            ("chatgpt-account-id", "acct_1"),
+            ("user-agent", "codex_cli_rs/0.162.0 (Mac OS 15.0.0)"),
+        ];
+
+        assert_eq!(ask_as(&app, "m", &codex).await, StatusCode::OK);
+        assert_eq!(ask_as(&app, "asub/m", &codex).await, StatusCode::FORBIDDEN);
+
+        assert_eq!(
+            sent.lock().unwrap().as_slice(),
+            [(
+                "osub",
+                Some("Bearer chatgpt-token".to_string()),
+                Some("acct_1".to_string())
+            )]
+        );
+        server.abort();
+    }
+
+    /// The gateway key in `Authorization` leaves the caller nothing to
+    /// forward, so neither subscription can serve them and the organization's
+    /// account does -- with no `Authorization` of the caller's, and no account
+    /// id that belongs to a credential nobody sent.
+    #[tokio::test]
+    async fn a_caller_who_brought_no_credential_is_served_on_the_organizations_account() {
+        let (app, sent, server) = subscription_app().await;
+        let bearer = format!("Bearer {TEST_KEY}");
+        let keyed = [
+            ("authorization", bearer.as_str()),
+            ("chatgpt-account-id", "acct_1"),
+            ("user-agent", CLAUDE_CODE),
+        ];
+
+        assert_eq!(ask_as(&app, "m", &keyed).await, StatusCode::OK);
+
+        assert_eq!(sent.lock().unwrap().as_slice(), [("org", None, None)]);
+        server.abort();
+    }
+
     // ---- Remedies reach every request, named ones included -----------------
 
     /// Three providers behind one stub that keeps every body it is sent, all
@@ -5897,6 +6287,7 @@ providers:
             billing: Billing::Metered,
             credential_absent: false,
             allow_client_credential: false,
+            provider_type: None,
             strip_path_prefix: None,
             refused_betas: Vec::new(),
             bearer_auth: false,
@@ -6437,7 +6828,7 @@ providers:
         // A local model server: no credential because none is needed, which is
         // not the same as no credential because the caller must bring one.
         let resolved = provider(false, Credential::None);
-        let plan = credential_plan(&resolved, true, &HeaderMap::new(), None)
+        let plan = credential_plan(&resolved, None, None)
             .expect("attaching nothing is the right answer here");
         assert!(matches!(plan, CredentialPlan::Provider(Credential::None)));
     }

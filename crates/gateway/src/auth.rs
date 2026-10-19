@@ -116,6 +116,51 @@ pub fn key_prefix(raw: &str) -> String {
 /// confused by, that token.
 pub const GATEWAY_KEY_HEADER: &str = "x-tuneloop-key";
 
+/// Whose credential the caller's `Authorization` is.
+///
+/// Nothing on the wire says: opencode and pi speak either API with whatever
+/// they hold. What can be told is whether the caller is Claude Code, and that
+/// is enough, because an Anthropic subscription is usable from Claude Code
+/// alone. So Claude Code's credential is Anthropic's and anyone else's is not.
+/// Which provider is sent which is `Provider::provider_type`'s to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientCredential {
+    ClaudeCode,
+    Other,
+}
+
+impl ClientCredential {
+    /// Claude Code's if either thing it sends says so, which errs toward
+    /// calling a credential Anthropic's: mistaking Claude Code for another
+    /// client would send its token to OpenAI, while the opposite mistake
+    /// costs a caller a fallback.
+    ///
+    /// - The user-agent's product token, `claude-cli/2.1.303 (external, cli)`.
+    /// - `oauth-2025-04-20` in `anthropic-beta`, without which Anthropic
+    ///   refuses an OAuth token -- so whatever carries a subscription token
+    ///   sends it, whatever its user-agent.
+    pub fn of(headers: &http::HeaderMap) -> Self {
+        let user_agent = headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let claude_cli = tuneloop_core::record::harness_from_user_agent(user_agent)
+            .0
+            .is_some_and(|name| name == "claude-cli");
+        let oauth = headers
+            .get_all("anthropic-beta")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|beta| beta.trim() == "oauth-2025-04-20");
+        if claude_cli || oauth {
+            ClientCredential::ClaudeCode
+        } else {
+            ClientCredential::Other
+        }
+    }
+}
+
 /// The verified caller, carried into the handler.
 ///
 /// **This is the tenancy choke point.** Every route that serves traffic already
@@ -127,11 +172,11 @@ pub const GATEWAY_KEY_HEADER: &str = "x-tuneloop-key";
 pub struct ApiKey {
     /// First few characters of the presented key: safe to log, useless alone.
     pub prefix: String,
-    /// True when the gateway key arrived in its own header, which means
-    /// `Authorization` belongs to the caller and is theirs to have forwarded.
-    /// False when the gateway key *was* `Authorization` or `x-api-key`, in
-    /// which case there is nothing of the caller's to forward.
-    pub client_credential_available: bool,
+    /// The caller's own credential, when there is one to forward: the gateway
+    /// key arrived in its own header, which leaves `Authorization` the
+    /// caller's, and something is in it. `None` when the gateway key *was*
+    /// `Authorization` or `x-api-key`, or when nothing else was sent.
+    pub client_credential: Option<ClientCredential>,
     /// Whose request this is. The same string every pin, cache and health key
     /// built below is scoped by, and the one stamped on the capture record.
     pub org_id: String,
@@ -249,9 +294,13 @@ where
             }
         };
 
+        let client_credential = (presented.dedicated_header
+            && parts.headers.contains_key(http::header::AUTHORIZATION))
+        .then(|| ClientCredential::of(&parts.headers));
+
         Ok(ApiKey {
             prefix: key_prefix(&presented.key),
-            client_credential_available: presented.dedicated_header,
+            client_credential,
             org_id: identity.org_id,
             org,
         })
@@ -300,6 +349,56 @@ mod tests {
             )
         }));
         keys
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> http::HeaderMap {
+        let mut out = http::HeaderMap::new();
+        for (name, value) in pairs {
+            out.append(
+                http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn claude_codes_user_agent_marks_its_credential() {
+        let sent = headers(&[("user-agent", "claude-cli/2.1.303 (external, cli)")]);
+        assert_eq!(ClientCredential::of(&sent), ClientCredential::ClaudeCode);
+    }
+
+    /// Anthropic refuses an OAuth token without this beta, so whatever carries
+    /// one of its subscription tokens sends it, Claude Code's user-agent or
+    /// not -- here split across two headers, as a client may.
+    #[test]
+    fn the_oauth_beta_marks_an_anthropic_credential() {
+        let sent = headers(&[
+            ("user-agent", "opencode/1.17"),
+            ("anthropic-beta", "claude-code-20250219"),
+            (
+                "anthropic-beta",
+                "interleaved-thinking-2025-05-14, oauth-2025-04-20",
+            ),
+        ]);
+        assert_eq!(ClientCredential::of(&sent), ClientCredential::ClaudeCode);
+    }
+
+    #[test]
+    fn any_other_client_is_not_claude_code() {
+        for sent in [
+            headers(&[("user-agent", "codex_cli_rs/0.162.0 (Mac OS 15.0.0)")]),
+            headers(&[("user-agent", "opencode/1.17"), ("anthropic-beta", "oauth")]),
+            // The product token, not a substring of it.
+            headers(&[("user-agent", "not-claude-cli/1.0")]),
+            headers(&[]),
+        ] {
+            assert_eq!(
+                ClientCredential::of(&sent),
+                ClientCredential::Other,
+                "{sent:?}"
+            );
+        }
     }
 
     #[test]

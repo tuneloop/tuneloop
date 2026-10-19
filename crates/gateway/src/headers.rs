@@ -61,6 +61,8 @@ const NEVER_FORWARD: &[&str] = &[
 ];
 
 const ANTHROPIC_VERSION: &str = "anthropic-version";
+/// The account a ChatGPT token belongs to, which Codex sends beside it.
+const CHATGPT_ACCOUNT: &str = "chatgpt-account-id";
 /// The only version Anthropic has published, and what its SDKs send.
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -102,9 +104,13 @@ pub fn upstream_headers(
     let mut out = HeaderMap::with_capacity(inbound.len() + 2);
     for (name, value) in inbound {
         let lower = name.as_str().to_ascii_lowercase();
-        // The one header whose treatment the plan changes.
-        if forwarding && lower == "authorization" {
-            out.append(name.clone(), value.clone());
+        // The headers whose treatment the plan changes: the caller's
+        // credential, and the ChatGPT account Codex names beside it, which
+        // travels with that credential and to nobody it is not sent to.
+        if lower == "authorization" || lower == CHATGPT_ACCOUNT {
+            if forwarding {
+                out.append(name.clone(), value.clone());
+            }
             continue;
         }
         if is_hop_by_hop(&lower) || is_never_forward(&lower) || connection_scoped.contains(&lower) {
@@ -499,6 +505,32 @@ mod tests {
             "oauth-2025-04-20",
             "the OAuth capability must survive or the token is refused"
         );
+    }
+
+    /// Codex names the ChatGPT account beside its token. It travels with the
+    /// token it belongs to, and to nobody the token is not sent to.
+    #[test]
+    fn the_chatgpt_account_travels_only_with_the_callers_token() {
+        let inbound = headers(&[
+            ("authorization", "Bearer chatgpt-token"),
+            ("chatgpt-account-id", "acct_1"),
+        ]);
+        let forwarded = upstream_headers(
+            &inbound,
+            CredentialPlan::ForwardClient,
+            Wire::OpenaiResponses,
+            &unrestricted(),
+        );
+        assert_eq!(forwarded.get("chatgpt-account-id").unwrap(), "acct_1");
+
+        let ours = Credential::ApiKey("sk-org".to_string());
+        let substituted = upstream_headers(
+            &inbound,
+            CredentialPlan::Provider(&ours),
+            Wire::AnthropicMessages,
+            &unrestricted(),
+        );
+        assert!(substituted.get("chatgpt-account-id").is_none());
     }
 
     #[test]
