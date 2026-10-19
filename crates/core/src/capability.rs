@@ -96,6 +96,15 @@ pub struct Capabilities {
     /// it would reach the model as an empty function named `web_search`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_hosted_search: Option<bool>,
+    /// The `max_uses` cap on Anthropic's web search server tool.
+    ///
+    /// Meta's Messages endpoint runs the search and refuses the cap -- "web_search
+    /// field `max_uses` is not supported" -- which Claude Code sets to 8 on every
+    /// WebSearch call. Declined, the cap is taken off and the search kept: it
+    /// bounds how many searches one request may run, and says nothing about what
+    /// to search for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_web_search_max_uses: Option<bool>,
     /// Which rungs the `effort` slot accepts, when it accepts any.
     ///
     /// A set rather than the five booleans LiteLLM spells this with, because
@@ -183,6 +192,9 @@ impl Capabilities {
                 .supports_mid_conversation_system
                 .or(self.supports_mid_conversation_system),
             supports_hosted_search: over.supports_hosted_search.or(self.supports_hosted_search),
+            supports_web_search_max_uses: over
+                .supports_web_search_max_uses
+                .or(self.supports_web_search_max_uses),
             reasoning_effort_levels: over
                 .reasoning_effort_levels
                 .clone()
@@ -211,6 +223,8 @@ pub struct Demands {
     pub mid_conversation_system: bool,
     /// A provider-run search tool among `tools`, on either wire.
     pub hosted_search: bool,
+    /// One of those carries a `max_uses` cap.
+    pub web_search_max_uses: bool,
     /// One of those sits between an assistant `tool_use` and the `tool_result`
     /// answering it, where converting it to a user turn would separate the two.
     ///
@@ -253,6 +267,7 @@ pub enum Unmet {
     StructuredOutput,
     MidConversationSystem,
     HostedSearch,
+    WebSearchMaxUses,
     /// The conversation does not fit, with the answer reserved for.
     ///
     /// Carries both numbers because this is the one gap whose severity is a
@@ -292,6 +307,14 @@ impl Demands {
                 .get("tools")
                 .and_then(Value::as_array)
                 .is_some_and(|tools| tools.iter().any(is_hosted_search)),
+            web_search_max_uses: body
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| is_hosted_search(tool) && tool.get("max_uses").is_some())
+                }),
             system_splits_a_tool_pair: system_splits_a_tool_pair(body),
             max_tokens: body.get("max_tokens").and_then(Value::as_u64),
             // Not in the body. See the field.
@@ -442,6 +465,8 @@ impl Capabilities {
 
         if demands.hosted_search && declines(self.supports_hosted_search) {
             unmet.push(Unmet::HostedSearch);
+        } else if demands.web_search_max_uses && declines(self.supports_web_search_max_uses) {
+            unmet.push(Unmet::WebSearchMaxUses);
         }
 
         // The window, with the answer reserved out of it. `max_input_tokens` is
@@ -503,6 +528,8 @@ impl Capabilities {
             || (declines(self.supports_mid_conversation_system) && has_system_value(body))
             || (declines(self.supports_hosted_search)
                 && memchr::memmem::find(body, b"web_search").is_some())
+            || (declines(self.supports_web_search_max_uses)
+                && memchr::memmem::find(body, b"\"max_uses\"").is_some())
     }
 
     /// Lower an OpenAI-shaped effort to a rung this model declares, on a body
@@ -602,6 +629,7 @@ impl Capabilities {
                 // handed it; the model answers without searching, as it does on
                 // every translated model, where the tool has no equivalent.
                 Unmet::HostedSearch => remedies.push(Remedy::DropHostedSearch),
+                Unmet::WebSearchMaxUses => remedies.push(Remedy::DropWebSearchMaxUses),
                 // The schema is the request. There is no smaller version of it
                 // to send, and inlining it into the prompt as LiteLLM does on
                 // Bedrock Invoke is unenforced -- a caller that asked for a
@@ -680,6 +708,8 @@ pub enum Remedy {
     SystemAsUserTurn,
     /// Take hosted search tools out of `tools`, and a `tool_choice` naming one.
     DropHostedSearch,
+    /// Take `max_uses` off each hosted search tool, keeping the tool.
+    DropWebSearchMaxUses,
 }
 
 /// The beta `thinking.block_binding` requires, on Anthropic's API and Bedrock.
@@ -753,6 +783,11 @@ impl Plan {
                         applied.push("drop_hosted_search".to_string());
                     }
                 }
+                Remedy::DropWebSearchMaxUses => {
+                    if drop_web_search_max_uses(body) {
+                        applied.push("drop_web_search_max_uses".to_string());
+                    }
+                }
             }
         }
         applied
@@ -766,6 +801,20 @@ fn is_hosted_search(tool: &Value) -> bool {
     tool.get("type")
         .and_then(Value::as_str)
         .is_some_and(|kind| kind.starts_with("web_search"))
+}
+
+/// Remove `max_uses` from every hosted search tool. True when any carried one.
+fn drop_web_search_max_uses(body: &mut Value) -> bool {
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut removed = false;
+    for tool in tools.iter_mut().filter(|tool| is_hosted_search(tool)) {
+        if let Some(tool) = tool.as_object_mut() {
+            removed |= tool.remove("max_uses").is_some();
+        }
+    }
+    removed
 }
 
 /// Remove hosted search from `tools` (the key with it, when nothing is left)
@@ -1614,6 +1663,36 @@ mod tests {
         assert!(!Capabilities::default().may_need_remedy(&serde_json::to_vec(&body).unwrap()));
         let plain = json!({"tools": [{"type": "function", "name": "f"}]});
         assert!(no_hosted_search().serves(&Demands::of(&plain)));
+    }
+
+    /// Claude Code's WebSearch request, as 2.1.303 sends it. Meta runs the
+    /// search and 400s on the cap: "web_search field `max_uses` is not
+    /// supported". The cap goes; the search, and everything else, stays.
+    #[test]
+    fn a_search_cap_is_taken_off_for_a_model_that_refuses_it() {
+        let refuses = Capabilities {
+            supports_web_search_max_uses: Some(false),
+            ..Capabilities::default()
+        };
+        let body = json!({
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}],
+            "messages": [{"role": "user", "content": "Perform a web search for the query: rust"}],
+        });
+        assert!(refuses.may_need_remedy(&serde_json::to_vec(&body).unwrap()));
+        let plan = refuses.plan(&Demands::of(&body)).expect("a plan");
+        assert_eq!(plan.remedies, vec![Remedy::DropWebSearchMaxUses]);
+        let mut out = body.clone();
+        assert_eq!(plan.apply(&mut out), vec!["drop_web_search_max_uses"]);
+        assert_eq!(
+            out["tools"],
+            json!([{"type": "web_search_20250305", "name": "web_search"}])
+        );
+        assert_eq!(out["messages"], body["messages"]);
+
+        // Absent is the cap honoured, as everywhere else.
+        assert!(Capabilities::default().serves(&Demands::of(&body)));
+        let uncapped = json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]});
+        assert!(refuses.serves(&Demands::of(&uncapped)));
     }
 
     #[test]

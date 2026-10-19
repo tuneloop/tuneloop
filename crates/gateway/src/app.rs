@@ -5153,6 +5153,8 @@ providers:
             .header(GATEWAY_KEY_HEADER, TEST_KEY)
             .header("content-type", "application/json")
             .header("anthropic-beta", "context-management-2025-06-27")
+            .header("user-agent", "claude-cli/2.1.303 (external, cli)")
+            .header("x-app", "cli")
             .body(axum::body::Body::from(sent.to_string()))
             .unwrap();
         let response = app.oneshot(request).await.unwrap();
@@ -5177,6 +5179,13 @@ providers:
             headers.get("anthropic-beta").unwrap(),
             "context-management-2025-06-27"
         );
+        // Fireworks runs Anthropic's web search server tool only for a caller
+        // that looks like Claude Code, and 400s it for anyone else.
+        assert_eq!(
+            headers.get("user-agent").unwrap(),
+            "claude-cli/2.1.303 (external, cli)"
+        );
+        assert_eq!(headers.get("x-app").unwrap(), "cli");
         let mut expected = sent.clone();
         expected["model"] = "m".into();
         assert_eq!(body, &expected);

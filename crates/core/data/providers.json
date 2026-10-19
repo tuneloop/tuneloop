@@ -579,7 +579,15 @@
           "price": {
             "key": "glm-5.3"
           },
-          "verifies_thinking_signatures": false
+          "verifies_thinking_signatures": false,
+          "reasoning_effort_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "glm-5.3-flash",
@@ -588,7 +596,15 @@
           "price": {
             "key": "glm-5.3-flash"
           },
-          "verifies_thinking_signatures": false
+          "verifies_thinking_signatures": false,
+          "reasoning_effort_levels": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
         },
         {
           "id": "kimi-k3",
@@ -614,7 +630,8 @@
           "price": {
             "key": "muse-spark-open"
           },
-          "verifies_thinking_signatures": false
+          "verifies_thinking_signatures": false,
+          "supports_mid_conversation_system": false
         }
       ]
     },
@@ -1040,11 +1057,13 @@
       "models": [
         {
           "id": "muse-wonder-1.0",
-          "verifies_thinking_signatures": false
+          "verifies_thinking_signatures": false,
+          "supports_web_search_max_uses": false
         },
         {
           "id": "muse-spark-1.3",
-          "verifies_thinking_signatures": false
+          "verifies_thinking_signatures": false,
+          "supports_web_search_max_uses": false
         }
       ]
     }

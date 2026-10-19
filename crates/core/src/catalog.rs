@@ -540,6 +540,92 @@ mod tests {
         }
     }
 
+    /// Measured on each host's Messages endpoint, 2026-10-19, with Claude
+    /// Code 2.1.303's WebSearch request (`max_uses: 8`): Meta runs the search
+    /// without the cap and 400s with it ("web_search field `max_uses` is not
+    /// supported"), on both models. Fireworks runs it as sent, Muse Spark Open
+    /// included -- the same weights family on another host is another answer.
+    #[test]
+    fn meta_takes_web_search_without_its_cap() {
+        let meta = ProviderType::Meta.spec();
+        for id in meta.model_ids() {
+            let caps = meta.model(id).unwrap().capabilities;
+            assert_eq!(caps.supports_web_search_max_uses, Some(false), "meta/{id}");
+            assert_eq!(caps.supports_hosted_search, None, "meta/{id} searches");
+        }
+        let fireworks = ProviderType::Fireworks.spec();
+        for id in fireworks.model_ids() {
+            assert_eq!(
+                fireworks
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .supports_web_search_max_uses,
+                None,
+                "fireworks/{id}"
+            );
+        }
+    }
+
+    /// GLM 5.3 thinks on every request on Fireworks. Both models refuse `none`
+    /// on both wires -- "GLM-5.3 is a thinking-only model; disabling thinking
+    /// (reasoning_effort='none') is not supported." -- and take `minimal` on
+    /// Responses and `low` to `max` on Messages (2026-10-19). Declared on
+    /// Fireworks' entries, the host measured.
+    #[test]
+    fn fireworks_glm_takes_every_rung_but_none() {
+        let fireworks = ProviderType::Fireworks.spec();
+        for id in ["glm-5.3", "glm-5.3-flash"] {
+            assert_eq!(
+                fireworks
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .reasoning_effort_levels
+                    .as_deref(),
+                Some(
+                    &[
+                        Effort::Minimal,
+                        Effort::Low,
+                        Effort::Medium,
+                        Effort::High,
+                        Effort::XHigh,
+                        Effort::Max
+                    ][..]
+                ),
+                "fireworks/{id}"
+            );
+        }
+    }
+
+    /// Muse Spark Open on Fireworks' Messages endpoint ignores a
+    /// mid-conversation `system` ("reply only in Portuguese" answered in
+    /// English, 2 of 2, 2026-10-19) and follows the same words as a
+    /// `<system-reminder>` user turn, which is the remedy's shape. Every other
+    /// Fireworks and Meta model followed it as sent, Qwen 3.8 Max included,
+    /// which keeps its shared declaration: its chat template refuses the turn
+    /// elsewhere, and the remedy costs nothing here.
+    #[test]
+    fn muse_spark_open_takes_a_system_note_as_a_user_turn() {
+        let fireworks = ProviderType::Fireworks.spec();
+        let muse = fireworks.model("muse-spark-open").unwrap();
+        assert_eq!(
+            muse.capabilities.supports_mid_conversation_system,
+            Some(false)
+        );
+        for id in ["deepseek-v4.1-flash", "glm-5.3", "glm-5.3-flash", "kimi-k3"] {
+            assert_eq!(
+                fireworks
+                    .model(id)
+                    .unwrap()
+                    .capabilities
+                    .supports_mid_conversation_system,
+                None,
+                "fireworks/{id}"
+            );
+        }
+    }
+
     #[test]
     fn meta_serves_muse_over_responses_on_six_rungs() {
         let meta = ProviderType::parse("meta").expect("a type");
@@ -669,9 +755,10 @@ mod tests {
     /// deserializes, so the list cannot go stale in the permissive direction.
     #[test]
     fn every_key_in_the_catalog_is_one_something_reads() {
-        const CAPABILITY_KEYS: [(&str, &str); 10] = [
+        const CAPABILITY_KEYS: [(&str, &str); 11] = [
             ("supports_adaptive_thinking", "false"),
             ("supports_hosted_search", "false"),
+            ("supports_web_search_max_uses", "false"),
             ("supports_effort", "false"),
             ("supports_native_structured_output", "false"),
             ("supports_mid_conversation_system", "false"),
@@ -742,8 +829,9 @@ mod tests {
     /// keeps a conversation that passed through another model from 400ing on
     /// Claude. Every other model served over Anthropic's wire says it does
     /// not, and keeps its own reasoning: OpenCode Go's doc says replayed
-    /// history is safe there, and Fireworks and Meta tell Claude Code to
-    /// connect to them directly. No Claude model anywhere says so.
+    /// history is safe there, and every Fireworks and Meta model took a
+    /// thinking block signed empty, by the gateway and in Anthropic's shape
+    /// alike (Messages, 2026-10-19). No Claude model anywhere says so.
     #[test]
     fn every_model_but_claude_on_anthropics_wire_keeps_its_own_reasoning() {
         for ty in ProviderType::ALL {
