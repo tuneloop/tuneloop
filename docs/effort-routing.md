@@ -122,7 +122,9 @@ remedy code path.
 clamps Max→xhigh), so **a Codex ask can never trigger a `max`-rung bump**; the
 extreme end of the ladder is reachable only from Anthropic-wire clients. The
 recorded columns hold the normalized rung (`Effort::as_str`), never the raw
-client string — `Shape.reasoning_effort` keeps the raw string, as today.
+client string — `Shape.reasoning_effort` keeps the raw string, as today. The
+applied rung is the one the **upstream** was sent: a Claude Code `max` translated
+onto an OpenAI model records `xhigh`, on the row, the header and the pin.
 
 ## 5. Load validation
 
@@ -325,6 +327,15 @@ settled semantic in §2.
    would be restated over the client's own budget, lowering a 31,999 to 2,048.
    The same goes for `thinking: {type: disabled}`. Such a request is served as
    sent and records no applied rung.
+
+One gap is left open on purpose. A floor that a restating model cannot fit
+into the request's `max_tokens` — Haiku, `max_tokens` ≤ 1,024, where no thinking
+budget fits at all — is not applied: the body goes as sent and the row records
+no applied rung. Selecting each option against its floor instead would move such
+a request off the floored tier to the default one, usually Opus, to honour a
+reasoning floor the cheap model could never have met. No captured Claude Code
+body is that small (every one in the corpus sends 32,000), so neither side of
+the trade is common, and the cheaper answer stands.
 
 And two numbers moved: migration 026 rather than 025 (§9), store migration 012
 rather than 009 (§10).

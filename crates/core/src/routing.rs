@@ -1074,8 +1074,9 @@ pub struct Route {
     /// Set last, by [`Routing::divert`], once the model is settled: a floor
     /// belongs to an option, so a route that moves to a sibling takes the
     /// sibling's. A continuation's ask has been stood in for by its pin's
-    /// applied rung before routing sees it, which is how it is served at the
-    /// rung its decision was taken at rather than re-deciding one.
+    /// applied rung before routing sees it, and its caller sets this to exactly
+    /// that rung afterwards -- served at the rung its decision was taken at,
+    /// not re-floored by a configuration published since.
     pub effort: Option<Effort>,
 }
 

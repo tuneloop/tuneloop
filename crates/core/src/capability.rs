@@ -898,7 +898,7 @@ pub fn ask_effort(body: &mut Value, wire: Wire, rung: Effort) -> Option<Effort> 
 /// `rung` as it reads back once `wire` has spelled it: `minimal` is `low` on
 /// Anthropic and `max` is `xhigh` on OpenAI. A rung with no word on the wire is
 /// said some other way and keeps its own name.
-fn spelled(rung: Effort, wire: Wire) -> Effort {
+pub fn spelled(rung: Effort, wire: Wire) -> Effort {
     effort_label(rung, wire)
         .and_then(Effort::from_label)
         .unwrap_or(rung)

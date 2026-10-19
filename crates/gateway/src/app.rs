@@ -13,7 +13,7 @@ use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable, Warmth};
 use tuneloop_core::capability::{
-    ask_effort, tokens_from_bytes, Capabilities, Demands, THINKING_BINDING_BETA,
+    ask_effort, spelled, tokens_from_bytes, Capabilities, Demands, THINKING_BINDING_BETA,
 };
 use tuneloop_core::config::Wire;
 use tuneloop_core::constants::DEFAULT_PEEK_LIMIT_BYTES;
@@ -1646,16 +1646,23 @@ async fn route_auto(
         // §6: a continuation is served at the rung its decision applied, not
         // at its own ask -- every call in the turn then sends the bytes the
         // first one did, and reads the cache it wrote. It reaches routing as
-        // the request's demand, so the option's floor and the model's
-        // capabilities are asked about the rung that will actually be sent.
-        if let Some(applied) = pinned.and_then(|pin| pin.effort_applied) {
+        // the request's demand, so the model's capabilities are asked about
+        // the rung that will actually be sent.
+        let applied = pinned.and_then(|pin| pin.effort_applied);
+        if let Some(applied) = applied {
             demands.effort = Some(applied);
         }
         let basis = match turn {
             Turn::Indeterminate => Basis::Indeterminate(pin),
             _ => Basis::Inherited(pin),
         };
-        return (routing.resolve(basis, &models, &demands), demands);
+        let mut route = routing.resolve(basis, &models, &demands);
+        // Exactly that rung, not re-floored: `divert` would raise it to a floor
+        // published since the decision, changing the bytes mid-turn.
+        if applied.is_some() {
+            route.effort = applied;
+        }
+        return (route, demands);
     }
 
     // An own-lineage harness call. §2 says *route by rules, do not pin*, and
@@ -2665,6 +2672,12 @@ fn outbound_for(
                 }
                 in_flight.response_wire = Some(conversion.to);
                 in_flight.client_tools = translated.client_tools;
+                // The rung `reshape` recorded is in the client's vocabulary;
+                // the one that goes upstream is in this wire's, and that is the
+                // one the row, the header and the pin should name.
+                in_flight.effort_applied = in_flight
+                    .effort_applied
+                    .map(|rung| spelled(rung, conversion.to));
                 let (converted, remedied) =
                     reshape_translated(&resolved.capabilities, conversion.to, translated.body);
                 in_flight.remedies_applied.extend(remedied);
@@ -4307,6 +4320,41 @@ mod tests {
         let reshaped = reshape(&haiku, Wire::OpenaiResponses, body.clone(), None, None);
         assert_eq!(reshaped.body, body);
         assert!(reshaped.remedies.is_empty(), "{:?}", reshaped.remedies);
+    }
+
+    /// The rung recorded is the one that went upstream. Anthropic's `max` has
+    /// no OpenAI word and translates as `xhigh`; the row, the header and the
+    /// pin say so rather than repeating the client's spelling.
+    #[test]
+    fn a_rung_translated_onto_openai_is_recorded_as_sent() {
+        use tuneloop_core::translate::Effort;
+        let resolved = bedrock(
+            Wire::OpenaiResponses,
+            "us.openai.gpt-5.4",
+            Some(translate::Translation::new(
+                Wire::AnthropicMessages,
+                Wire::OpenaiResponses,
+            )),
+        );
+        let uri: http::Uri = "/v1/messages".parse().unwrap();
+        let headers = HeaderMap::new();
+        let inbound = Inbound {
+            method: &Method::POST,
+            uri: &uri,
+            headers: &headers,
+            client_credential_available: false,
+            config_version: None,
+        };
+        let mut in_flight = InFlight::begin("org", "tl", "POST", "/v1/messages", &headers);
+        in_flight.effort_applied = Some(Effort::Max);
+        let body = Bytes::from_static(
+            br#"{"model":"gpt-5.4","stream":true,"max_tokens":1024,
+                "output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let out = outbound_for(&resolved, &body, &inbound, &mut in_flight)
+            .unwrap_or_else(|_| panic!("refused"));
+        assert_eq!(json(&out.body)["reasoning"]["effort"], "xhigh");
+        assert_eq!(in_flight.effort_applied, Some(Effort::XHigh));
     }
 
     /// `thinking.block_binding` only parses with its beta. On an HTTP
@@ -6144,6 +6192,46 @@ routing:
         );
         assert_eq!(upstream["thinking"]["budget_tokens"], 8192);
         assert_eq!(recorded.in_flight.effort_applied, Some(Effort::XHigh));
+        server.abort();
+    }
+
+    /// The pinned rung exactly, not re-floored: a floor raised mid-turn would
+    /// otherwise change the bytes of every continuation after the publish,
+    /// where §6 has the rung fixed for the life of the decision. `floored`'s
+    /// floor is `medium`; this lineage was decided at `low` before it.
+    #[tokio::test]
+    async fn a_continuation_keeps_its_pinned_rung_under_a_floor_raised_since() {
+        use tuneloop_core::translate::Effort;
+        let pins = Arc::new(tuneloop_core::pin::LocalPins::new());
+        let flight = InFlight::begin(
+            TENANT,
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &session_header("sess-effort"),
+        );
+        pins.write(
+            &PinKey::new(TENANT, &flight.lineage),
+            &tuneloop_core::pin::Pin {
+                model: "floored".to_string(),
+                effort_asked: Some(Effort::Low),
+                effort_applied: Some(Effort::Low),
+                ..Default::default()
+            },
+            5 * 60 * 1000,
+            flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+        let (app, seen, mut records, server) = effort_app("floor", pins).await;
+        let body = continuation("ok").replace(
+            r#""max_tokens":1024,"#,
+            r#""max_tokens":1024,"output_config":{"effort":"low"},"#,
+        );
+        let (upstream, _, recorded) =
+            served_at(&app, "/v1/messages", &body, &seen, &mut records).await;
+        assert_eq!(upstream["output_config"]["effort"], "low");
+        assert_eq!(recorded.in_flight.effort_applied, Some(Effort::Low));
         server.abort();
     }
 
