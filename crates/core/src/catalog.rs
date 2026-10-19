@@ -520,6 +520,49 @@ mod tests {
         );
     }
 
+    /// DeepSeek V4.1 Flash 1017 is, in Fireworks' words, "a minor update to
+    /// DeepSeek-V4.1-Flash" (Hugging Face `deepseek-ai/DeepSeek-V4.1-Flash-1017`).
+    /// Fireworks still serves the original, so this keeps its own id beside
+    /// `deepseek-v4.1-flash`: a shared id would let a fallback swap one
+    /// checkpoint for the other unannounced.
+    ///
+    /// Nothing is declared. Measured on Fireworks' Responses wire on
+    /// 2026-10-19: every rung from `none` to `max` answers 200, `text.format`
+    /// comes back schema-valid, and a mid-conversation `system` is read
+    /// (prompt tokens add up, and a secret word given in one comes back).
+    ///
+    /// The price is checked in the raw file, not through `price_for`: without
+    /// its own row the id prefix-matches `deepseek-v4.1-flash` and is priced
+    /// at that rate. The two rates are equal today, so that would go unnoticed
+    /// until either one changed.
+    #[test]
+    fn fireworks_serves_deepseek_v4_1_flash_1017_under_its_own_id() {
+        let fireworks = ProviderType::Fireworks.spec();
+        let flash = fireworks.model("deepseek-v4.1-flash-1017").unwrap();
+        assert_eq!(
+            flash.upstream_id,
+            "accounts/fireworks/models/deepseek-v4p1-flash-1017"
+        );
+        assert_eq!(flash.wire, None);
+        assert!(flash.context_1m);
+        assert_eq!(flash.capabilities, Capabilities::default());
+        assert_eq!(
+            fireworks.model("deepseek-v4.1-flash").unwrap().upstream_id,
+            "accounts/fireworks/models/deepseek-v4p1-flash"
+        );
+
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row = &prices["fireworks"][flash.price.unwrap().key.unwrap()];
+        assert_eq!(
+            (
+                row["input"].as_f64(),
+                row["cache_read"].as_f64(),
+                row["output"].as_f64()
+            ),
+            (Some(0.3), Some(0.006), Some(1.2))
+        );
+    }
+
     /// `Capabilities` is flattened into each entry, and a flatten cannot deny
     /// unknown fields -- so a misspelled capability here would parse, declare
     /// nothing, and fail open. This walks the raw file instead. The known keys
