@@ -873,7 +873,7 @@ fn effort_from_anthropic(request: &Map<String, Value>) -> Option<Effort> {
 }
 
 /// Read it out of an OpenAI-shaped request, in either spelling.
-fn effort_from_openai(request: &Map<String, Value>) -> Option<Effort> {
+pub(crate) fn effort_from_openai(request: &Map<String, Value>) -> Option<Effort> {
     request
         .get("reasoning")
         .and_then(|reasoning| reasoning.get("effort"))

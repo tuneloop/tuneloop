@@ -115,6 +115,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "025_remedies_applied",
         include_str!("../../../migrations/025_remedies_applied.sql"),
     ),
+    (
+        "026_route_effort",
+        include_str!("../../../migrations/026_route_effort.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -414,6 +418,7 @@ impl Store {
         // `INSERT`.
         all.push(&record.org_id);
         all.push(&remedies_applied);
+        all.push(&record.route_effort_requested);
 
         let written =
             self.client
@@ -827,7 +832,8 @@ insert into requests (
     -- can check. Append is the one edit that cannot silently shift a value
     -- into the wrong column; every column since has been added here.
     org_id,
-    remedies_applied
+    remedies_applied,
+    route_effort_requested
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -848,7 +854,8 @@ insert into requests (
     $62, $63, $64,
     $65, $66,
     $67,
-    $68
+    $68,
+    $69
 )
 on conflict (id) do nothing
 ";
@@ -1407,6 +1414,25 @@ mod postgres_backed {
             )
             .await
             .expect("queueing a turn");
+    }
+
+    /// 026's column: the ask as a ladder label, and null on a row that asked
+    /// for nothing.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_requested_rung_lands_in_its_column() {
+        let (store, _schema) = migrated().await;
+        let mut asked = crate::spool::tests::record("asked", 1_791_564_306_161);
+        asked.route_effort_requested = Some("xhigh".to_string());
+        let silent = crate::spool::tests::record("silent", 1_791_564_306_162);
+        for record in [&asked, &silent] {
+            assert!(store.insert(record, None, None).await.expect("inserts"));
+        }
+        let select = "select route_effort_requested from requests where id = $1";
+        for (id, expected) in [("asked", Some("xhigh")), ("silent", None)] {
+            let row = store.client.query_one(select, &[&id]).await.unwrap();
+            assert_eq!(row.get::<_, Option<String>>(0).as_deref(), expected, "{id}");
+        }
     }
 
     /// 025's column, written by `insert` from the record: what was applied, in

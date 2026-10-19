@@ -807,6 +807,14 @@ pub struct CaptureRecord {
     /// was worth anything, and that ratio is unanswerable if the two collapse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_prefix_tokens: Option<u64>,
+    /// The reasoning rung a routed request asked for, normalized across the
+    /// wires' spellings -- `output_config.effort`, Codex's `reasoning.effort`,
+    /// `reasoning_effort` -- to one of `Effort::as_str`'s labels, never the
+    /// client's raw string. A legacy `thinking.budget_tokens` is not an ask and
+    /// is not recorded here. Null on named traffic and wherever nothing was
+    /// asked (effort-routing.md §9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_effort_requested: Option<String>,
 
     /// What this turn was labelled, when the **request path** labelled it: a
     /// value per signal, keyed by the name the organization gave it.

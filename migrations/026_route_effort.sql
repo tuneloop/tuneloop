@@ -1,0 +1,20 @@
+-- The reasoning rung a routed request asked for, and the one it was served at.
+--
+-- effort-routing.md (R12). A tier option may name a floor -- `{model: haiku,
+-- effort: medium}` -- and the lineage is served at `max(floor, ask)`, clamped
+-- down to what the model declares. So the rung a client sent and the rung the
+-- model received can differ, in either direction:
+--
+--   requested  the client's ask, normalized across the wires' spellings
+--              (`output_config.effort`, `reasoning.effort`, `reasoning_effort`)
+--              to one ladder label: none, minimal, low, medium, high, xhigh, max
+--   applied    what reached the model after the floor and the clamp
+--
+-- `requested <> applied` is a floor raising an ask or a ceiling lowering one,
+-- and only the pair says which. A legacy `thinking.budget_tokens` is not an ask
+-- and records nothing.
+--
+-- Null on named traffic, and wherever nothing was asked or applied.
+-- Nullable and additive: pods on the previous build keep inserting their
+-- shorter column list through the rolling deploy.
+alter table requests add column if not exists route_effort_requested text;

@@ -1179,7 +1179,7 @@ async fn proxy(
     // remedied for a stranger. `Bytes` is refcounted, so keeping it is a clone
     // of a pointer.
     let client_body = body.clone();
-    let (body, remedies) = reshape(&resolved.capabilities, body);
+    let (body, remedies) = reshape(&resolved.capabilities, wire, body);
     in_flight.remedies_applied = remedies;
 
     in_flight.record_route(route.clone());
@@ -1319,7 +1319,7 @@ async fn proxy(
     // Reshaped afresh for the sibling, from the client's bytes, and recorded
     // over whatever the refused attempt needed: the row describes the attempt
     // that served.
-    let (body, remedies) = reshape(&resolved.capabilities, client_body);
+    let (body, remedies) = reshape(&resolved.capabilities, wire, client_body);
     in_flight.remedies_applied = remedies;
 
     // One hop, not a walk (§4.4). A second refusal is recorded and returned: if
@@ -1458,7 +1458,7 @@ async fn alias_failover(
     let mut timings = refused.timings;
     timings.redispatched();
     in_flight.failover_status = Some(refused.status);
-    let (body, remedies) = reshape(&resolved.capabilities, client_body);
+    let (body, remedies) = reshape(&resolved.capabilities, protocol, client_body);
     in_flight.remedies_applied = remedies;
 
     match relay(
@@ -1564,6 +1564,9 @@ async fn route_auto(
     // permissive answer and matches what `Turn::Indeterminate` already does with
     // everything else it could not read.
     let mut demands = parsed.as_ref().map(Demands::of).unwrap_or_default();
+    // The client's own ask, recorded before anything below can stand a pinned
+    // rung in for it (effort-routing.md §9).
+    in_flight.effort_requested = demands.effort;
     // How large the conversation is, from the two things that can answer it.
     //
     // This one is the floor and costs nothing: the body is the whole
@@ -1743,8 +1746,12 @@ async fn route_auto(
 /// only a body carrying a word some remediable demand cannot be spelled without
 /// is parsed. A model that declares nothing never even scans.
 ///
+/// `wire` is the client's: the remedies are written in the body's own
+/// vocabulary, and a body that will be translated is checked again in the
+/// upstream's by [`reshape_translated`].
+///
 /// Returns the original bytes unless a remedy actually fired.
-fn reshape(capabilities: &Capabilities, body: Bytes) -> (Bytes, Vec<String>) {
+fn reshape(capabilities: &Capabilities, wire: Wire, body: Bytes) -> (Bytes, Vec<String>) {
     if !capabilities.may_need_remedy(&body) {
         return (body, Vec::new());
     }
@@ -1762,7 +1769,7 @@ fn reshape(capabilities: &Capabilities, body: Bytes) -> (Bytes, Vec<String>) {
     if plan.is_empty() {
         return (body, Vec::new());
     }
-    let applied = plan.apply(&mut parsed);
+    let applied = plan.apply(&mut parsed, wire);
     match serde_json::to_vec(&parsed) {
         Ok(rewritten) if !applied.is_empty() => (Bytes::from(rewritten), applied),
         _ => (body, Vec::new()),
@@ -1783,7 +1790,7 @@ fn reshape_translated(
     body: Vec<u8>,
 ) -> (Bytes, Vec<String>) {
     if wire == Wire::AnthropicMessages {
-        return reshape(capabilities, Bytes::from(body));
+        return reshape(capabilities, wire, Bytes::from(body));
     }
     if capabilities.reasoning_effort_levels.is_none()
         || !body
@@ -4169,6 +4176,26 @@ mod tests {
         assert_eq!(in_flight.remedies_applied, vec!["legacy_thinking:4096"]);
     }
 
+    /// The same request one step earlier, on the client's bytes. Codex's ask
+    /// is read now, and Haiku's plan for it is a restatement -- in Anthropic's
+    /// vocabulary, which a Responses body has no slot for. It waits for the
+    /// translated pass above rather than writing `thinking` into Codex's body
+    /// and being recorded twice.
+    #[test]
+    fn a_codex_body_is_not_restated_before_it_is_translated() {
+        let haiku = Capabilities {
+            supports_effort: Some(false),
+            supports_adaptive_thinking: Some(false),
+            ..Capabilities::default()
+        };
+        let body = Bytes::from_static(
+            br#"{"model":"h","input":"Say hi","stream":true,"reasoning":{"effort":"high"}}"#,
+        );
+        let (out, remedies) = reshape(&haiku, Wire::OpenaiResponses, body.clone());
+        assert_eq!(out, body);
+        assert!(remedies.is_empty(), "{remedies:?}");
+    }
+
     /// `thinking.block_binding` only parses with its beta. On an HTTP
     /// Anthropic upstream that is the header; on Bedrock it goes in the body.
     #[test]
@@ -4523,6 +4550,26 @@ providers:
         // The demands come back beside the route for the failover path's sake;
         // nothing here asks what the request needed, only where it went.
         (route.0, flight.pin_read.clone(), flight)
+    }
+
+    // --- effort ------------------------------------------------------------
+
+    /// The ask is recorded on every routed request, whichever branch it takes:
+    /// this one inherits, and the next one decides.
+    #[tokio::test]
+    async fn a_routed_request_records_the_rung_it_asked_for() {
+        use tuneloop_core::translate::Effort;
+        let (_, session) = held_on_haiku().await;
+        let asked = |kind: &str| {
+            format!(
+                r#"{{"model":"tuneloop-auto","max_tokens":1024,"output_config":{{"effort":"xhigh"}},
+                "messages":[{{"role":"user","content":[{{"type":"{kind}","text":"go"}}]}}]}}"#
+            )
+        };
+        let (_, _, ask) = routed_with(None, &asked("text"), &session).await;
+        assert_eq!(ask.effort_requested, Some(Effort::XHigh));
+        let (_, _, continuation) = routed_with(None, &continuation("ok"), &session).await;
+        assert_eq!(continuation.effort_requested, None, "it asked for nothing");
     }
 
     // --- context windows ---------------------------------------------------

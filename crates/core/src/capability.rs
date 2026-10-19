@@ -39,7 +39,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::config::Wire;
-use crate::translate::Effort;
+use crate::translate::{effort_from_openai, Effort};
 
 /// The beta that asks an Anthropic model for its 1M-token context window.
 ///
@@ -201,9 +201,10 @@ impl Capabilities {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Demands {
     pub adaptive_thinking: bool,
-    /// From `output_config.effort`. `None` covers both "absent" and a label we
-    /// do not know, and the second is deliberate: an unrecognised rung is not
-    /// evidence that the model refuses it.
+    /// The client's ask: `output_config.effort`, or `reasoning.effort` /
+    /// `reasoning_effort` on an OpenAI-shaped body. `None` covers both
+    /// "absent" and a label we do not know, and the second is deliberate: an
+    /// unrecognised rung is not evidence that the model refuses it.
     pub effort: Option<Effort>,
     /// `output_config.format` is present.
     pub structured_output: bool,
@@ -280,10 +281,16 @@ impl Demands {
                 .and_then(|thinking| thinking.get("type"))
                 .and_then(Value::as_str)
                 == Some("adaptive"),
+            // Each wire's own spelling: Anthropic's slot, then Codex's
+            // `reasoning.effort` and a chat client's `reasoning_effort`. The
+            // spellings never meet on one body, so reading all of them is
+            // reading whichever is there. A legacy `thinking.budget_tokens` is
+            // deliberately not among them (effort-routing.md §2).
             effort: output_config
                 .and_then(|config| config.get("effort"))
                 .and_then(Value::as_str)
-                .and_then(Effort::from_label),
+                .and_then(Effort::from_label)
+                .or_else(|| body.as_object().and_then(effort_from_openai)),
             structured_output: output_config
                 .and_then(|config| config.get("format"))
                 .is_some(),
@@ -517,11 +524,10 @@ impl Capabilities {
     /// Pro no `none`, which is why each declares its own ladder.
     pub fn clamp_openai_effort(&self, body: &mut Value, wire: Wire) -> Option<String> {
         let levels = self.reasoning_effort_levels.as_ref()?;
-        let slot = match wire {
-            Wire::OpenaiChatCompletions => body.get_mut("reasoning_effort")?,
-            Wire::OpenaiResponses => body.get_mut("reasoning")?.get_mut("effort")?,
-            Wire::AnthropicMessages => return None,
-        };
+        if wire == Wire::AnthropicMessages {
+            return None;
+        }
+        let slot = effort_slot(body, wire)?;
         let wanted = Effort::from_label(slot.as_str()?)?;
         if levels.contains(&wanted) {
             return None;
@@ -715,10 +721,19 @@ impl Plan {
     /// Mutates in place, and the caller reserialises only if this returns a
     /// non-empty list: a request needing nothing goes upstream as the client's
     /// own bytes.
-    pub fn apply(&self, body: &mut Value) -> Vec<String> {
+    ///
+    /// `wire` is the vocabulary `body` is written in. The effort clamp moves
+    /// that wire's own slot; the two restatements are Anthropic's vocabulary and
+    /// are skipped on any other, because a body that reaches an Anthropic model
+    /// from an OpenAI client is remedied again once translated
+    /// (`app::reshape_translated`), and an OpenAI-native model takes named
+    /// rungs and never needs them.
+    pub fn apply(&self, body: &mut Value, wire: Wire) -> Vec<String> {
+        let restates = wire == Wire::AnthropicMessages;
         let mut applied = Vec::new();
         for remedy in &self.remedies {
             match remedy {
+                Remedy::LegacyThinking(_) | Remedy::DisableThinking if !restates => {}
                 Remedy::LegacyThinking(budget) => {
                     set(
                         body,
@@ -734,13 +749,11 @@ impl Plan {
                     applied.push("disable_thinking".to_string());
                 }
                 Remedy::ClampEffort(rung) => {
-                    if let Some(label) = rung.anthropic_label() {
-                        if let Some(config) = body.get_mut("output_config") {
-                            if let Some(effort) = config.get_mut("effort") {
-                                *effort = Value::String(label.to_string());
-                                applied.push(format!("clamp_effort:{label}"));
-                            }
-                        }
+                    if let (Some(label), Some(slot)) =
+                        (effort_label(*rung, wire), effort_slot(body, wire))
+                    {
+                        *slot = Value::String(label.to_string());
+                        applied.push(format!("clamp_effort:{label}"));
                     }
                 }
                 Remedy::SystemAsUserTurn => {
@@ -788,6 +801,25 @@ fn drop_hosted_search(body: &mut Value) -> bool {
         removed = true;
     }
     removed
+}
+
+/// Where `wire` states an effort: Anthropic's `output_config.effort`,
+/// Responses' `reasoning.effort`, chat completions' `reasoning_effort`.
+fn effort_slot(body: &mut Value, wire: Wire) -> Option<&mut Value> {
+    match wire {
+        Wire::AnthropicMessages => body.get_mut("output_config")?.get_mut("effort"),
+        Wire::OpenaiResponses => body.get_mut("reasoning")?.get_mut("effort"),
+        Wire::OpenaiChatCompletions => body.get_mut("reasoning_effort"),
+    }
+}
+
+/// How `wire` spells a rung. Anthropic has no word for `none` -- not thinking
+/// is said with `thinking: {type: disabled}` -- and OpenAI none for `max`.
+fn effort_label(rung: Effort, wire: Wire) -> Option<&'static str> {
+    match wire {
+        Wire::AnthropicMessages => rung.anthropic_label(),
+        Wire::OpenaiResponses | Wire::OpenaiChatCompletions => Some(rung.openai_label()),
+    }
 }
 
 fn set(body: &mut Value, key: &str, value: Value) {
@@ -930,6 +962,17 @@ mod tests {
         // Not evidence the model refuses it -- evidence we have not heard of it.
         let body = json!({"output_config": {"effort": "colossal"}});
         assert_eq!(Demands::of(&body).effort, None);
+    }
+
+    #[test]
+    fn an_openai_effort_is_an_ask_in_either_spelling() {
+        // Codex states its ask as `reasoning.effort`, a chat client as
+        // `reasoning_effort`. Neither was read, so a routed Codex ask was
+        // invisible to every capability check and to the row.
+        let responses = json!({"reasoning": {"effort": "high", "summary": "auto"}});
+        assert_eq!(Demands::of(&responses).effort, Some(Effort::High));
+        let chat = json!({"reasoning_effort": "low"});
+        assert_eq!(Demands::of(&chat).effort, Some(Effort::Low));
     }
 
     #[test]
@@ -1150,7 +1193,7 @@ mod tests {
         let demands = Demands::of(body);
         let plan = haiku().plan(&demands).expect("a plan");
         let mut out = body.clone();
-        let applied = plan.apply(&mut out);
+        let applied = plan.apply(&mut out, Wire::AnthropicMessages);
         (out, applied)
     }
 
@@ -1340,7 +1383,7 @@ mod tests {
         let messages = json!([{"role": "user", "content": "ask"}]);
         let named = |capabilities: &Capabilities, body: Value| {
             let plan = capabilities.plan(&Demands::of(&body)).expect("a plan");
-            plan.apply(&mut body.clone())
+            plan.apply(&mut body.clone(), Wire::AnthropicMessages)
         };
         assert_eq!(
             named(
@@ -1494,7 +1537,7 @@ mod tests {
         assert_eq!(plan.remedies, vec![Remedy::ClampEffort(Effort::High)]);
 
         let mut out = body.clone();
-        plan.apply(&mut out);
+        plan.apply(&mut out, Wire::AnthropicMessages);
         assert_eq!(out["output_config"]["effort"], "high");
         assert_eq!(
             out["output_config"]["format"],
@@ -1505,6 +1548,42 @@ mod tests {
             json!({"type": "adaptive"}),
             "still adaptive"
         );
+    }
+
+    #[test]
+    fn a_clamp_on_a_codex_body_moves_the_openai_slot() {
+        let capped = Capabilities {
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
+            ..Capabilities::default()
+        };
+        let body = json!({"reasoning": {"effort": "xhigh", "summary": "auto"}, "input": []});
+        let plan = capped.plan(&Demands::of(&body)).expect("a plan");
+        let mut out = body.clone();
+        assert_eq!(
+            plan.apply(&mut out, Wire::OpenaiResponses),
+            vec!["clamp_effort:high"]
+        );
+        assert_eq!(
+            out["reasoning"],
+            json!({"effort": "high", "summary": "auto"})
+        );
+        assert!(out.get("output_config").is_none(), "{out}");
+    }
+
+    /// Restatement is Anthropic vocabulary. Written into a Codex body it would
+    /// put `thinking` into a Responses request -- and it is not lost by being
+    /// skipped here: a body translated onto Haiku's wire is remedied again once
+    /// it speaks Anthropic (`app::reshape_translated`).
+    #[test]
+    fn a_restatement_is_never_written_into_an_openai_body() {
+        let body = json!({"reasoning": {"effort": "high"}, "input": []});
+        let plan = haiku().plan(&Demands::of(&body)).expect("a plan");
+        let mut out = body.clone();
+        assert_eq!(
+            plan.apply(&mut out, Wire::OpenaiResponses),
+            Vec::<String>::new()
+        );
+        assert_eq!(out, body);
     }
 
     #[test]
@@ -1589,7 +1668,10 @@ mod tests {
             .expect("a plan");
         assert_eq!(plan.remedies, vec![Remedy::DropHostedSearch]);
         let mut out = body.clone();
-        assert_eq!(plan.apply(&mut out), vec!["drop_hosted_search"]);
+        assert_eq!(
+            plan.apply(&mut out, Wire::AnthropicMessages),
+            vec!["drop_hosted_search"]
+        );
         assert_eq!(
             out["tools"],
             json!([{"type": "function", "name": "exec_command", "parameters": {}}])
@@ -1600,7 +1682,7 @@ mod tests {
         no_hosted_search()
             .plan(&Demands::of(&alone))
             .unwrap()
-            .apply(&mut out);
+            .apply(&mut out, Wire::AnthropicMessages);
         assert!(
             out.get("tools").is_none() && out.get("tool_choice").is_none(),
             "{out}"
@@ -1643,7 +1725,7 @@ mod tests {
             if plan.is_empty() {
                 continue;
             }
-            plan.apply(&mut body);
+            plan.apply(&mut body, Wire::AnthropicMessages);
             let after = Demands::of(&body);
             assert!(
                 haiku().serves(&after),

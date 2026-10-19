@@ -137,6 +137,12 @@ pub struct InFlight {
     /// the body went as the client sent it. On every request, named ones
     /// included -- see `reshape` in `app`.
     pub remedies_applied: Vec<String>,
+    /// The reasoning rung a **routed** request asked for, in whichever wire's
+    /// spelling it arrived: `output_config.effort`, `reasoning.effort`,
+    /// `reasoning_effort`. Normalized to the ladder, so a Codex `high` and a
+    /// Claude Code `high` are one value. `None` on named traffic and on a
+    /// request that asked for nothing (effort-routing.md §9).
+    pub effort_requested: Option<tuneloop_core::translate::Effort>,
     /// What the pin table said when the **request path** asked, and `None` when
     /// it never asked — which from R5 means a named request only: §2's
     /// comparison needs the incumbent on every deciding turn, so the read is
@@ -335,6 +341,7 @@ impl InFlight {
             target_prefix_tokens: None,
             failover_status: None,
             remedies_applied: Vec::new(),
+            effort_requested: None,
             pin_read: None,
             warmth_probe: None,
             classified: None,
@@ -908,6 +915,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         route_reason: in_flight.route_reason.map(str::to_string),
         predicted_model: in_flight.predicted_model.clone(),
         target_prefix_tokens: in_flight.target_prefix_tokens,
+        route_effort_requested: in_flight.effort_requested.map(|e| e.as_str().to_string()),
         upstream_url: in_flight.upstream_url.clone(),
         // True when a conversion rebuilt the body, which is the one case where
         // the request shape and the response shape disagree.
@@ -1148,6 +1156,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         route_reason: in_flight.route_reason.map(str::to_string),
         predicted_model: in_flight.predicted_model.clone(),
         target_prefix_tokens: in_flight.target_prefix_tokens,
+        route_effort_requested: in_flight.effort_requested.map(|e| e.as_str().to_string()),
         upstream_url: in_flight.upstream_url.clone(),
         // Bedrock always rewrites: SigV4 signs a hash of the body.
         body_rewritten: true,
@@ -1821,6 +1830,22 @@ mod tests {
             assert_eq!(
                 build_record(&c).remedies_applied,
                 ["system_as_user_turn"],
+                "event_stream={event_stream}"
+            );
+        }
+    }
+
+    /// The ask, as the ladder's own label, whichever builder the response
+    /// shape takes it through.
+    #[test]
+    fn the_requested_rung_reaches_the_record() {
+        for event_stream in [false, true] {
+            let mut c = captured(false, br#"{"id":"msg_2","stop_reason":"end_turn"}"#);
+            c.in_flight.event_stream = event_stream;
+            c.in_flight.effort_requested = Some(tuneloop_core::translate::Effort::XHigh);
+            assert_eq!(
+                build_record(&c).route_effort_requested.as_deref(),
+                Some("xhigh"),
                 "event_stream={event_stream}"
             );
         }
