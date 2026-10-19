@@ -16,6 +16,10 @@ declaration or "measured, nothing to declare", and the PR says which.
 
 - **`providers.json`.** Add `id` (canonical across hosts) and `upstream_id` where
   the host names it differently. Add `wire` where it differs from the type's.
+  A host that serves the model over more formats lists them in `other_wires`.
+  The type's list covers every model, and a model served over fewer names its
+  own (`[]` opts out). Each format is its own set of measurements: run §2 and §3
+  over every one the model is served over.
   Set `context_1m` only when the model has a native 1M window upstream, since
   Claude Code sizes its local accounting from it.
 - **Where a declaration goes.** Under `models` if the behaviour is the model's,
@@ -45,7 +49,7 @@ for a drop.
 | `reasoning_effort_levels` | Which rungs the model takes. A rung outside the list is clamped down to the highest one under it (`clamp_effort`), never up. With none under it, routing passes the model over. | Send each rung: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `supports_native_structured_output` | `output_config.format`, which Claude Code's title calls use. Orthogonal to `effort`. No remedy: routing passes the model over. | Send `format` alone. Haiku 4.5 takes it and refuses `effort`. |
 | `supports_mid_conversation_system` | A `role: "system"` message after the conversation starts, which Claude Code and agent harnesses send every turn. Declining it triggers `system_as_user_turn`, which sends the message as a `<system-reminder>` user turn. | Refusal: Claude Code's shape (top-level `system`, a `system` message after the first `user`) 400s. Silent drop: compare `prompt_tokens` for `[sysA, user]`, `[sysB, user]`, `[sysA, sysB, user]` and `[sysA, user, sysB]`. They should add up; Gemini's last three were all equal. Or tell the model a secret word in a later `system` message and ask for it. Either failure means `false`. |
-| `verifies_thinking_signatures` | Anthropic-format hosts only: whether a `thinking` block the host did not sign is refused. Absent strips such blocks. | Send a conversation with another model's thinking block. `false` only for a host measured to accept it (OpenCode Go). |
+| `verifies_thinking_signatures` | Anthropic-format hosts only: whether a `thinking` block the host did not sign is refused. Absent strips such blocks. | Send a conversation with another model's thinking block. `false` for a host measured to accept it (OpenCode Go), and for one whose docs point Claude Code straight at it (Fireworks, Meta): there the strip would drop the model's own reasoning. |
 | `serves_traffic`, `decisions` | Decision-only models (the classifier's). | Only if the model has no chat endpoint, or answers a decision API. |
 
 ## 3. What the wire has to get right

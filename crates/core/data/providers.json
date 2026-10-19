@@ -538,6 +538,9 @@
     },
     "fireworks": {
       "wire": "openai_responses",
+      "other_wires": [
+        "anthropic_messages"
+      ],
       "base_url": "https://api.fireworks.ai/inference",
       "billing": "metered",
       "price_list": "fireworks",
@@ -548,7 +551,8 @@
           "context_1m": true,
           "price": {
             "key": "deepseek-v4.1-flash"
-          }
+          },
+          "verifies_thinking_signatures": false
         },
         {
           "id": "deepseek-v4.1-flash-1017",
@@ -556,7 +560,8 @@
           "context_1m": true,
           "price": {
             "key": "deepseek-v4.1-flash-1017"
-          }
+          },
+          "verifies_thinking_signatures": false
         },
         {
           "id": "qwen3.8-max",
@@ -564,7 +569,8 @@
           "context_1m": true,
           "price": {
             "key": "qwen3.8-max"
-          }
+          },
+          "verifies_thinking_signatures": false
         },
         {
           "id": "glm-5.3",
@@ -572,7 +578,8 @@
           "context_1m": true,
           "price": {
             "key": "glm-5.3"
-          }
+          },
+          "verifies_thinking_signatures": false
         },
         {
           "id": "glm-5.3-flash",
@@ -580,7 +587,8 @@
           "context_1m": true,
           "price": {
             "key": "glm-5.3-flash"
-          }
+          },
+          "verifies_thinking_signatures": false
         },
         {
           "id": "kimi-k3",
@@ -588,7 +596,8 @@
           "context_1m": true,
           "price": {
             "key": "kimi-k3"
-          }
+          },
+          "verifies_thinking_signatures": false
         },
         {
           "id": "muse-spark-open",
@@ -604,7 +613,8 @@
           ],
           "price": {
             "key": "muse-spark-open"
-          }
+          },
+          "verifies_thinking_signatures": false
         }
       ]
     },
@@ -1020,15 +1030,21 @@
     },
     "meta": {
       "wire": "openai_responses",
+      "other_wires": [
+        "anthropic_messages"
+      ],
       "base_url": "https://api.meta.ai",
+      "bearer_auth": true,
       "billing": "metered",
       "price_list": "meta",
       "models": [
         {
-          "id": "muse-wonder-1.0"
+          "id": "muse-wonder-1.0",
+          "verifies_thinking_signatures": false
         },
         {
-          "id": "muse-spark-1.3"
+          "id": "muse-spark-1.3",
+          "verifies_thinking_signatures": false
         }
       ]
     }

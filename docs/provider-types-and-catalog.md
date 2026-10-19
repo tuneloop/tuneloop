@@ -73,6 +73,28 @@ The user never picks a wire. On hosts like OpenCode Go the model decides it, and
 
 At runtime, `Registry::resolve` reads the wire from the resolved model instead of `providers[index].wire`; the relay / translate / refuse decision is otherwise unchanged. `apply_credential` already keys on wire, so a chat-completions model on OpenCode Go gets a bearer token while its Messages siblings get `x-api-key`, from the same credential.
 
+#### One model, several wires
+
+Some hosts serve the *same* model over more than one format, from one base URL and one key. Fireworks and Meta answer every model on `/v1/messages` and on `/v1/responses`, and their own docs point Claude Code straight at the Messages endpoint. A model lists those extra formats as `other_wires`. A type declares them for all its models, and a model the host serves over fewer names its own list, `[]` to opt out:
+
+```json
+"meta": {
+  "wire": "openai_responses",
+  "other_wires": ["anthropic_messages"],
+  "bearer_auth": true,
+  ...
+}
+```
+
+**The caller's wire picks the endpoint, never the provider.** A caller whose wire the model is served over is relayed over it untranslated: Claude Code reaches Meta on Messages, Codex reaches it on Responses. Any other caller is translated onto the model's own `wire`, exactly as before. Which provider serves a name, and the order of tier and alias options, are untouched. The classifier names no wire, so it gets the model's own.
+
+**What a native relay needs from the type.** Two host facts the translated path never exercised:
+
+- **The credential header.** `x-api-key` on Messages is what Anthropic and z.ai take, but Meta's Messages endpoint takes a bearer token alone. `bearer_auth: true` sends the key as `Authorization: Bearer` on every wire.
+- **Thinking signatures.** The gateway strips thinking blocks Anthropic did not sign before a Messages relay, unless the model declares `verifies_thinking_signatures: false`. On a host that is not Anthropic, that strip would drop the model's own reasoning every turn, so every non-Claude model served over Messages declares it, as OpenCode Go's do.
+
+A model's own `base_url` is where its own wire is answered, so a model with one declares no `other_wires`. Old snapshots carry no `other_wires` and mean what they always did. The request row's `wire` column is now a fact about the request, not the model: one Meta model shows `anthropic_messages` for Claude Code and `openai_responses` for Codex.
+
 ### 3. Model Namespacing: `provider/model`
 
 A gateway model id is now `<provider-key>/<model-id>`, where `<provider-key>` is the instance name and `<model-id>` is the catalog id:

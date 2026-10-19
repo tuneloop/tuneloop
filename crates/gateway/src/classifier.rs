@@ -330,6 +330,7 @@ mod tests {
             allow_client_credential: false,
             strip_path_prefix: None,
             refused_betas: Vec::new(),
+            bearer_auth: false,
             upstream_model: "us.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
             translate: None,
         }
@@ -417,6 +418,36 @@ mod tests {
             ),
             Err(classify::EndpointError::NoCredential { .. })
         ));
+    }
+
+    /// Meta's Messages endpoint takes a bearer token and nothing else; the
+    /// call is still a Messages call, so it still names Anthropic's version.
+    #[test]
+    fn a_bearer_hosts_messages_classifier_sends_a_bearer_and_the_version() {
+        let mut meta = bedrock();
+        meta.transport = Transport::Http;
+        meta.base_url = "https://api.meta.ai".to_string();
+        meta.credential = Credential::ApiKey("meta-key".to_string());
+        meta.bearer_auth = true;
+        let endpoint =
+            Endpoint::resolve(ClassifierKind::Llm, "meta/muse-spark-1.3", &meta).unwrap();
+        let context = classify::TurnContext {
+            repo: None,
+            turns: vec![classify::Turn {
+                user_text: "plan the cache".to_string(),
+                ..classify::Turn::default()
+            }],
+        };
+        let call = endpoint.call(&Question::seed(), &context, 0);
+        let header = |name: &str| {
+            call.headers
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(header("authorization"), Some("Bearer meta-key"));
+        assert_eq!(header("x-api-key"), None);
+        assert_eq!(header("anthropic-version"), Some("2023-06-01"));
     }
 
     /// Responses and chat completions are asked for a strict `json_schema`, so

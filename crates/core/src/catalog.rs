@@ -141,6 +141,10 @@ struct SharedModel {
 pub struct TypeSpec {
     /// The default for a model that names no wire of its own.
     pub wire: Wire,
+    /// Formats this host also serves each of its models over, at the same
+    /// address and on the same key. See `ModelSpec::Mapped::other_wires`.
+    #[serde(default)]
+    other_wires: Vec<Wire>,
     #[serde(default)]
     pub transport: Transport,
     #[serde(default)]
@@ -151,6 +155,9 @@ pub struct TypeSpec {
     /// `Provider::refused_betas`.
     #[serde(default)]
     pub refused_betas: Vec<String>,
+    /// See `Provider::bearer_auth`.
+    #[serde(default)]
+    pub bearer_auth: bool,
     #[serde(default)]
     pub allow_client_credential: bool,
     pub billing: Billing,
@@ -199,6 +206,10 @@ struct TypeModel {
     upstream_id: Option<String>,
     #[serde(default)]
     wire: Option<Wire>,
+    /// In place of the type's `other_wires`, for a model the host does not
+    /// serve over all of them. An empty list opts out.
+    #[serde(default)]
+    other_wires: Option<Vec<Wire>>,
     /// Where this model is served when not at the type's `base_url`, as a
     /// template over `{endpoint}`.
     #[serde(default)]
@@ -220,6 +231,8 @@ pub struct CatalogModel {
     pub upstream_id: String,
     /// `Some` only when it differs from the type's default wire.
     pub wire: Option<Wire>,
+    /// The other formats it is served over, its own never among them.
+    pub other_wires: Vec<Wire>,
     /// A template over `{endpoint}`; `None` is the type's.
     pub base_url: Option<String>,
     pub context_1m: bool,
@@ -249,10 +262,19 @@ impl TypeSpec {
         let own = self.models.iter().find(|m| m.id == id)?;
         let shared = catalog().models.get(id);
         let base = shared.map(|s| s.capabilities.clone()).unwrap_or_default();
+        let wire = own.wire.unwrap_or(self.wire);
         Some(CatalogModel {
             id: own.id.clone(),
             upstream_id: own.upstream_id.clone().unwrap_or_else(|| own.id.clone()),
             wire: own.wire.filter(|wire| *wire != self.wire),
+            other_wires: own
+                .other_wires
+                .as_ref()
+                .unwrap_or(&self.other_wires)
+                .iter()
+                .copied()
+                .filter(|other| *other != wire)
+                .collect(),
             base_url: own.base_url.clone(),
             context_1m: own
                 .context_1m
@@ -383,6 +405,75 @@ mod tests {
             go.model("gpt-5.6-luna").unwrap().wire,
             Some(Wire::OpenaiResponses)
         );
+    }
+
+    /// Both hosts answer every model on Messages as well as Responses, at the
+    /// same address: their own docs point Claude Code straight at it. OpenCode
+    /// Go serves each model over one format and 500s on the others.
+    #[test]
+    fn fireworks_and_meta_serve_each_model_over_messages_too() {
+        for ty in [ProviderType::Fireworks, ProviderType::Meta] {
+            let spec = ty.spec();
+            for id in spec.model_ids() {
+                assert_eq!(
+                    spec.model(id).unwrap().other_wires,
+                    [Wire::AnthropicMessages],
+                    "{ty}/{id}"
+                );
+            }
+        }
+        let go = ProviderType::OpenCodeGo.spec();
+        for id in go.model_ids() {
+            assert!(
+                go.model(id).unwrap().other_wires.is_empty(),
+                "opencode-go/{id}"
+            );
+        }
+    }
+
+    /// A type's other wires reach each of its models, less the model's own;
+    /// a model that names a list of its own -- an empty one, to opt out --
+    /// gets that list instead.
+    #[test]
+    fn a_model_opts_out_of_its_types_other_wires_by_naming_its_own() {
+        let spec: TypeSpec = serde_json::from_value(serde_json::json!({
+            "wire": "openai_responses",
+            "other_wires": ["anthropic_messages", "openai_chat_completions"],
+            "billing": "metered",
+            "price_list": "openai",
+            "models": [
+                {"id": "everywhere"},
+                {"id": "responses-only", "other_wires": []},
+                {"id": "chat-native", "wire": "openai_chat_completions"},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            spec.model("everywhere").unwrap().other_wires,
+            [Wire::AnthropicMessages, Wire::OpenaiChatCompletions]
+        );
+        assert!(spec.model("responses-only").unwrap().other_wires.is_empty());
+        assert_eq!(
+            spec.model("chat-native").unwrap().other_wires,
+            [Wire::AnthropicMessages]
+        );
+    }
+
+    /// A model's own URL is where its own wire is answered -- Azure serves
+    /// Claude under `/anthropic` and everything else under `/openai` -- and
+    /// nothing carries an address for any other.
+    #[test]
+    fn a_model_with_its_own_url_is_served_over_its_own_wire_alone() {
+        for ty in ProviderType::ALL {
+            let spec = ty.spec();
+            for id in spec.model_ids() {
+                let model = spec.model(id).unwrap();
+                assert!(
+                    model.base_url.is_none() || model.other_wires.is_empty(),
+                    "{ty}/{id} names its own URL and other wires"
+                );
+            }
+        }
     }
 
     #[test]
@@ -526,10 +617,12 @@ mod tests {
     /// `deepseek-v4.1-flash`: a shared id would let a fallback swap one
     /// checkpoint for the other unannounced.
     ///
-    /// Nothing is declared. Measured on Fireworks' Responses wire on
-    /// 2026-10-19: every rung from `none` to `max` answers 200, `text.format`
-    /// comes back schema-valid, and a mid-conversation `system` is read
-    /// (prompt tokens add up, and a secret word given in one comes back).
+    /// Nothing is declared from measurement. Measured on Fireworks' Responses
+    /// wire on 2026-10-19: every rung from `none` to `max` answers 200,
+    /// `text.format` comes back schema-valid, and a mid-conversation `system`
+    /// is read (prompt tokens add up, and a secret word given in one comes
+    /// back). Served over Messages too, it keeps its own reasoning, as every
+    /// Fireworks model does.
     ///
     /// The price is checked in the raw file, not through `price_for`: without
     /// its own row the id prefix-matches `deepseek-v4.1-flash` and is priced
@@ -545,7 +638,13 @@ mod tests {
         );
         assert_eq!(flash.wire, None);
         assert!(flash.context_1m);
-        assert_eq!(flash.capabilities, Capabilities::default());
+        assert_eq!(
+            flash.capabilities,
+            Capabilities {
+                verifies_thinking_signatures: Some(false),
+                ..Capabilities::default()
+            }
+        );
         assert_eq!(
             fireworks.model("deepseek-v4.1-flash").unwrap().upstream_id,
             "accounts/fireworks/models/deepseek-v4p1-flash"
@@ -610,6 +709,7 @@ mod tests {
                             "id",
                             "upstream_id",
                             "wire",
+                            "other_wires",
                             "base_url",
                             "context_1m",
                             "price"
@@ -638,35 +738,26 @@ mod tests {
         }
     }
 
-    /// OpenCode Go does not verify thinking-block signatures (its doc: replayed
-    /// history is safe there), so each model it serves over Anthropic's wire
-    /// says so, and keeps its own reasoning. No Claude model anywhere says so:
-    /// Anthropic verifies every signature, and the strip is what keeps a
-    /// conversation that passed through another model from 400ing on Claude.
+    /// Anthropic verifies every thinking-block signature, and the strip is what
+    /// keeps a conversation that passed through another model from 400ing on
+    /// Claude. Every other model served over Anthropic's wire says it does
+    /// not, and keeps its own reasoning: OpenCode Go's doc says replayed
+    /// history is safe there, and Fireworks and Meta tell Claude Code to
+    /// connect to them directly. No Claude model anywhere says so.
     #[test]
-    fn only_a_host_measured_not_to_verify_signatures_declares_it() {
-        let go = ProviderType::OpenCodeGo.spec();
-        for model in go
-            .models
-            .iter()
-            .filter(|m| m.wire.unwrap_or(go.wire) == Wire::AnthropicMessages)
-        {
-            let declared = go
-                .model(&model.id)
-                .unwrap()
-                .capabilities
-                .verifies_thinking_signatures;
-            assert_eq!(declared, Some(false), "opencode-go/{}", model.id);
-        }
+    fn every_model_but_claude_on_anthropics_wire_keeps_its_own_reasoning() {
         for ty in ProviderType::ALL {
-            for id in ty.spec().model_ids().filter(|id| id.starts_with("claude-")) {
-                let declared = ty
-                    .spec()
-                    .model(id)
-                    .unwrap()
-                    .capabilities
-                    .verifies_thinking_signatures;
-                assert_ne!(declared, Some(false), "{ty}/{id}");
+            let spec = ty.spec();
+            for id in spec.model_ids() {
+                let model = spec.model(id).unwrap();
+                let declared = model.capabilities.verifies_thinking_signatures;
+                if id.starts_with("claude-") {
+                    assert_ne!(declared, Some(false), "{ty}/{id}");
+                } else if model.wire.unwrap_or(spec.wire) == Wire::AnthropicMessages
+                    || model.other_wires.contains(&Wire::AnthropicMessages)
+                {
+                    assert_eq!(declared, Some(false), "{ty}/{id}");
+                }
             }
         }
     }
