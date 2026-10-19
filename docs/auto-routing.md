@@ -557,6 +557,12 @@ model or the prompt, and the `classifier_timeout` rate is what says so. The
 worker keeps its own far looser bound — a queue row that takes three seconds
 costs nobody a pause.
 
+> **Since 2026-10-19 the worker no longer runs continuously.** It was the only
+> classifier spend in production, on labels nothing read back, so the `classify`
+> Deployment is gone and `router classify` is a one-off over the last day
+> (`deploy/k8s/classify-job.yaml`). Named traffic and skipped turns stay
+> unlabelled unless someone runs it.
+
 **The queue worker stays.** It classifies *named* traffic, which is where the
 task_type distribution comes from — and the brief's step 1 ("for each user
 message we extract lightweight signals") feeds the model-mix audit and dataset

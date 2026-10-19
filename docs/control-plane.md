@@ -1243,6 +1243,11 @@ model call is a real Bedrock call. Verified by hand instead — two orgs, one pu
 and one not, and the claim reached only its own rows; then a wrong master key, a classifier naming a
 model nobody serves, an unpublish and a republish, each producing the line it should.
 
+*Since 2026-10-19:* the Deployment is gone. `router classify` reads the organizations once, labels
+the last day (`--hours`), and exits; it runs as a Job from `deploy/k8s/classify-job.yaml`. The claim
+gained a `received_at` lower bound, since with nothing draining the queue continuously it is most of
+the table. The per-org claim and requeue are unchanged.
+
 ---
 
 ## Verification

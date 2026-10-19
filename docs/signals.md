@@ -347,6 +347,12 @@ when no rule reads an `llm` signal, the blocking call — p50 908ms / p90 981ms 
 front of a developer's first token — does not have to happen on the request
 path at all.
 
+> **Since 2026-10-19 the worker no longer runs continuously.** It was the only
+> classifier spend in production, on labels nothing read back, so the `classify`
+> Deployment is gone and `router classify` is a one-off over the last day
+> (`deploy/k8s/classify-job.yaml`). Named traffic and skipped turns stay
+> unlabelled unless someone runs it.
+
 The saving is unusually clean, because the label is not lost. `auto-routing.md`
 §6 keeps the queue worker precisely so that named traffic still gets signals
 for the model-mix audit, and the worker claims on `classifier_status is null`.

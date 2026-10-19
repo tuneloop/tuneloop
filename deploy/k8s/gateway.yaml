@@ -33,7 +33,7 @@ spec:
             - name: ROUTER_BIND
               value: "0.0.0.0:4318"
             # No configuration file anywhere: the gateway reads published
-            # snapshots from Postgres, and so does the classify worker. The
+            # snapshots from Postgres, and so does `router classify`. The
             # `router-config` ConfigMap this manifest used to carry is deleted
             # from it -- `kubectl apply` does not prune, so the object itself
             # stays in the cluster unreferenced for one release, which is what a
@@ -109,89 +109,6 @@ spec:
       volumes:
         - name: spool
           emptyDir: {}
----
-# The classifier worker: label the turns that carry a routing decision, and
-# route nothing.
-#
-# A workload of its own rather than a thread in the gateway, and the reason is
-# structural. The gateway's capture task is a single sequential consumer of a
-# bounded channel; awaiting a ~1s model call inside it drains that channel
-# slower than traffic fills it, and a full channel drops traces. The
-# spool->Postgres writer has the same shape -- one consumer, one checkpoint --
-# so a slow call there blocks every row behind it. Postgres is already a queue
-# that does not have either problem: `for update skip locked`, per-row retry,
-# and a restart that resumes where it stopped.
-#
-# Being a separate Deployment is what that buys in practice: it can crash, be
-# scaled to zero, or fall behind for an hour, and the data plane does not
-# notice.
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: classify
-  namespace: tuneloop
-spec:
-  # One. The claim is safe for more (`skip locked`, and the write is
-  # conditional), but `requeue_running` on startup would steal rows a second
-  # worker had in flight -- so going past one means a claim timestamp first.
-  replicas: 1
-  selector:
-    matchLabels:
-      app: classify
-  template:
-    metadata:
-      labels:
-        app: classify
-    spec:
-      # The same service account as the gateway, for the same reason: its IRSA
-      # role is what reaches the blob bucket. The worker re-reads request
-      # bodies from S3 that the gateway wrote there.
-      serviceAccountName: gateway
-      containers:
-        - name: classify
-          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
-          command: ["router", "classify"]
-          # One worker per organization, each on the classifier that
-          # organization published. So this container reads the same two things
-          # the gateway does and nothing else: the database, and the master key
-          # that opens what was sealed into it.
-          #
-          # **Every provider secret is gone from here.** They were needed while
-          # the worker loaded a configuration file, because resolving that file
-          # resolved *every* provider before the classifier's own model was
-          # looked up -- so a missing key for a provider this worker never calls
-          # failed its startup, and the list had to stay in step with the
-          # gateway's. A published snapshot carries its own sealed credentials,
-          # which loosens exactly that coupling.
-          env:
-            - name: DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-                  name: tuneloop-secrets
-                  key: DATABASE_URL
-            - name: TUNELOOP_CONFIG_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: tuneloop-secrets
-                  key: TUNELOOP_CONFIG_KEY
-            - name: BLOB_S3_BUCKET
-              valueFrom:
-                secretKeyRef:
-                  name: tuneloop-secrets
-                  key: BLOB_S3_BUCKET
-                  optional: true
-            - name: BLOB_S3_PREFIX
-              value: blobs
-          # No probes. The worker serves nothing, and a liveness check that
-          # restarts it mid-batch would leave rows in `running` for the next
-          # startup to requeue -- churn in place of a signal. Whether it is
-          # keeping up is a query: rows with a null classifier_status.
-          resources:
-            requests:
-              cpu: 50m
-              memory: 128Mi
-            limits:
-              memory: 256Mi
 ---
 apiVersion: v1
 kind: Service

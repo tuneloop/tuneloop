@@ -454,9 +454,16 @@ impl Store {
     /// I/O is what turns a queue into an incident. `for update skip locked` is
     /// the ordinary Postgres-as-queue idiom: a restart resumes where it stopped
     /// and a second consumer can join without coordination.
+    ///
+    /// **Bounded below by `since`.** The queue is every unlabelled turn ever
+    /// captured, and with no worker draining it continuously that is most of
+    /// the table, so a run says how far back it means to pay for. Rows before
+    /// `since` are left null rather than marked, so a wider run can still
+    /// reach them.
     pub async fn claim_for_classification(
         &self,
         org_id: &str,
+        since: std::time::SystemTime,
         limit: i64,
     ) -> Result<Vec<ClaimedTurn>, StoreError> {
         let rows = self
@@ -468,12 +475,13 @@ impl Store {
                      where classifier_status is null
                        and turn_kind in ('user', 'subagent')
                        and org_id = $1
+                       and received_at >= $3
                      order by received_at
                      limit $2
                      for update skip locked
                  )
                  returning id, request_blob, path, record -> 'request_headers'",
-                &[&org_id, &limit],
+                &[&org_id, &limit, &since],
             )
             .await
             .map_err(StoreError::Query)?;
@@ -1480,7 +1488,7 @@ mod postgres_backed {
         queued(&store, "req_beta", "org_beta", 3600).await;
 
         let claimed = store
-            .claim_for_classification("org_alpha", 20)
+            .claim_for_classification("org_alpha", std::time::UNIX_EPOCH, 20)
             .await
             .expect("claiming");
         assert_eq!(
@@ -1502,7 +1510,7 @@ mod postgres_backed {
         // Claimed rows leave the queue, which is what stops a second pass
         // re-classifying what the first one is still working on.
         assert!(store
-            .claim_for_classification("org_alpha", 20)
+            .claim_for_classification("org_alpha", std::time::UNIX_EPOCH, 20)
             .await
             .expect("claiming")
             .is_empty());
@@ -1521,11 +1529,11 @@ mod postgres_backed {
         queued(&store, "req_alpha", "org_alpha", 60).await;
         queued(&store, "req_beta", "org_beta", 3600).await;
         store
-            .claim_for_classification("org_alpha", 20)
+            .claim_for_classification("org_alpha", std::time::UNIX_EPOCH, 20)
             .await
             .unwrap();
         store
-            .claim_for_classification("org_beta", 20)
+            .claim_for_classification("org_beta", std::time::UNIX_EPOCH, 20)
             .await
             .unwrap();
 
@@ -1540,6 +1548,34 @@ mod postgres_backed {
             Some("running"),
             "beta's worker is mid-flight on this row; sweeping it would pay for a \
              second classification of it"
+        );
+    }
+
+    /// The claim reaches back only as far as it is told to. The queue is every
+    /// unlabelled turn ever captured, so an unbounded claim on an occasional
+    /// run labels the whole history, oldest first, at full price.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_claim_reaches_back_only_as_far_as_it_is_told() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        queued(&store, "req_recent", "org_alpha", 60).await;
+        queued(&store, "req_old", "org_alpha", 2 * 86_400).await;
+
+        let since = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        let claimed = store
+            .claim_for_classification("org_alpha", since, 20)
+            .await
+            .expect("claiming");
+        assert_eq!(
+            claimed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["req_recent"],
+            "the old row is first by received_at, so a claim ignoring `since` takes it"
+        );
+        assert_eq!(
+            status_of(&store, "req_old").await,
+            None,
+            "left on the queue, not marked: a wider run later can still reach it"
         );
     }
 

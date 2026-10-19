@@ -1,0 +1,70 @@
+# `router classify`, run once: label the last day's unlabelled turns, offline,
+# and exit. Shadow labels only -- nothing served or routed reads them.
+#
+#     kubectl create -f deploy/k8s/classify-job.yaml
+#     kubectl logs -n tuneloop -f job/<the name it printed>
+#
+# `create`, not `apply`: `generateName` gives every run a Job of its own, and
+# deploy.sh never touches this file. It used to be a Deployment draining the
+# queue around the clock, and that was the only classifier spend production
+# had -- Haiku calls on named traffic, for labels nothing read back.
+#
+# A Job rather than `kubectl exec ... router classify` in the gateway pod: the
+# CLI shares the gateway container's memory limit, and an exec'd run can
+# OOM-kill the gateway.
+#
+# One at a time. A run starts by handing back rows an interrupted run left
+# `running`, which would steal rows a second concurrent run had in flight.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: classify-
+  namespace: tuneloop
+spec:
+  # Not retried. A failed run leaves its claimed rows `running`, and the next
+  # run requeues them; retrying here would re-spend on whatever made it fail.
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app: classify
+    spec:
+      restartPolicy: Never
+      # The gateway's service account: its IRSA role is what reaches the blob
+      # bucket, and the run re-reads request bodies from S3.
+      serviceAccountName: gateway
+      containers:
+        - name: classify
+          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
+          # Every turn in the window costs one classifier call. Widen with
+          # `--hours`, e.g. ["router", "classify", "--hours", "72"].
+          command: ["router", "classify"]
+          # The database, and the master key that opens the credentials each
+          # organization sealed into its snapshot. No provider secrets: each
+          # organization's classifier credential comes from its snapshot.
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: DATABASE_URL
+            - name: TUNELOOP_CONFIG_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: TUNELOOP_CONFIG_KEY
+            - name: BLOB_S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: BLOB_S3_BUCKET
+                  optional: true
+            - name: BLOB_S3_PREFIX
+              value: blobs
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi

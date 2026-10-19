@@ -592,11 +592,11 @@ pub enum RouteReason {
     ///
     /// signals.md §8. A header signal is known before the classifier would be
     /// asked, so an organization whose rules read only headers never waits for
-    /// one on the request path -- the queue worker still labels the turn
-    /// afterwards, because a skipped turn leaves `classifier_status` null. A
+    /// one on the request path -- the turn stays on the queue for `router
+    /// classify`, because a skipped turn leaves `classifier_status` null. A
     /// reason of its own because §8's whole argument is that a fall-through
     /// without one makes a working router and a broken one look identical:
-    /// this is neither `default_tier` (a classifier exists, and the turn will
+    /// this is neither `default_tier` (a classifier exists, and the turn can
     /// be labelled afterwards) nor `classifier_timeout` (nothing was waited
     /// for).
     ClassifierSkipped,
