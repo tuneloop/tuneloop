@@ -2234,7 +2234,11 @@ impl Routing {
     /// the subscription, or when nothing above has a usable subscription
     /// option -- the caller has none, or it is out.
     fn climbed(&self, route: Route, models: &dyn Models, demands: &Demands) -> Route {
-        if !self.use_subscription_models_first || on_subscription(models, &route.model) {
+        // Servable as well as the caller's: `pick_among` answers with an
+        // exhausted option when nothing in the tier is up, and that is not a
+        // subscription serving.
+        let serving = on_subscription(models, &route.model) && is_servable(models, &route.model);
+        if !self.use_subscription_models_first || serving {
             return route;
         }
         let Some(rank) = self.rank(&route.tier) else {
@@ -2839,6 +2843,38 @@ rules:
         );
         assert_eq!(route.tier, "t1");
         assert_eq!(route.model, "cheap");
+    }
+
+    /// A tier whose only option is the caller's subscription, exhausted, still
+    /// answers with it (`pick_among`'s last pass serves something rather than
+    /// nothing). That is not a subscription serving, so the climb goes on to
+    /// one that is.
+    #[test]
+    fn an_exhausted_subscription_pick_still_climbs_to_one_that_serves() {
+        const LADDER: &str = r#"
+model_id: tuneloop-auto
+default_tier: t2
+use_subscription_models_first: true
+tiers:
+  - id: t1
+    options: [{model: a-sub}]
+  - id: t2
+    options: [{model: b-sub}]
+rules:
+  - match: {task_type: [coding:explore]}
+    tier: t1
+"#;
+        let route = routing(LADDER).resolve(
+            asked("coding:explore", Incumbent::None),
+            &Subscribed {
+                subscribed: &["a-sub", "b-sub"],
+                down: &["a-sub"],
+            },
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t2");
+        assert_eq!(route.model, "b-sub");
+        assert_eq!(route.reason, RouteReason::SubscriptionFirst);
     }
 
     /// A subscription option is still subject to what the request needs: one
