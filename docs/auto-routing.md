@@ -645,6 +645,24 @@ Once the subscription is out (the health memo, per caller, until the window's
 own reset), nothing climbs and the tiers serve their other options. Escalation
 is unchanged.
 
+**Past the plan is not out (2026-10-19).** A subscription can keep serving
+past its plan on paid usage: Anthropic's extra usage, or ChatGPT credits. Those
+requests succeed, so the health memo never sees them, and they bill at API
+rates. `note_plan` reads every successful response to a caller's own
+credential (`record::plan_state`):
+
+- **Anthropic**, by Claude Code's own rule: `-unified-status: rejected` with
+  `-overage-status: allowed` or `allowed_warning`, or `-overage-in-use: true`.
+  Until `-unified-reset`.
+- **ChatGPT**, which states no "on credits": a success while an
+  `x-codex-*-used-percent` window reads 100. Until that window's `-reset-at`.
+
+Either way, the model is marked past the plan for that caller, in a second
+map beside the health memo. `callers_subscription` then reads false, so the
+model loses its in-tier preference, the climb and the same-tier return, but
+stays fully servable and is priced at API rates, which is how it bills. A
+response within the plan clears the mark.
+
 **Absent is off**, so snapshots published before the flag route as they did.
 The compiler writes it into every snapshot with a ladder: as set, or, unset, on
 exactly when a provider forwards the caller's own subscription. An org-held flat

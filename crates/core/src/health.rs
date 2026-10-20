@@ -174,6 +174,19 @@ pub trait Health: Send + Sync {
     /// predicate that decides whether to retry — so that "what we retried on"
     /// and "what we avoid next time" can never drift apart.
     fn mark_down(&self, key: &HealthKey, now_ms: u64, cooldown_ms: u64);
+
+    /// Whether `key`'s subscription is past its plan's own allowance as of
+    /// `now_ms`: still serving, on paid usage. Not a reason to avoid the model,
+    /// only a reason not to prefer it as a subscription.
+    fn past_plan(&self, _key: &HealthKey, _now_ms: u64) -> bool {
+        false
+    }
+
+    /// Record that `key`'s plan allowance is spent until `until_ms`.
+    fn mark_past_plan(&self, _key: &HealthKey, _until_ms: u64) {}
+
+    /// Record that `key` was served within its plan again.
+    fn clear_past_plan(&self, _key: &HealthKey) {}
 }
 
 /// Whether an outcome says the **model** cannot serve right now, rather than
@@ -275,6 +288,9 @@ pub struct DownModel {
 #[derive(Clone, Default)]
 pub struct LocalHealth {
     down_until_ms: Arc<RwLock<HashMap<HealthKey, u64>>>,
+    /// Subscriptions serving past their plan, until the plan's own reset. A
+    /// map of its own because it is a different fact: these still serve.
+    past_plan_until_ms: Arc<RwLock<HashMap<HealthKey, u64>>>,
 }
 
 impl LocalHealth {
@@ -354,6 +370,28 @@ impl Health for LocalHealth {
         let entry = map.entry(key.clone()).or_insert(until);
         *entry = (*entry).max(until);
     }
+
+    fn past_plan(&self, key: &HealthKey, now_ms: u64) -> bool {
+        self.past_plan_until_ms
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .is_some_and(|&until| until > now_ms)
+    }
+
+    fn mark_past_plan(&self, key: &HealthKey, until_ms: u64) {
+        self.past_plan_until_ms
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.clone(), until_ms);
+    }
+
+    fn clear_past_plan(&self, key: &HealthKey) {
+        self.past_plan_until_ms
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key);
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +400,29 @@ mod tests {
 
     const MINUTE: u64 = 60_000;
     const HOUR: u64 = 60 * MINUTE;
+
+    /// A separate fact from `down`: the model still serves, so it is never
+    /// in cooldown for it, and the mark lapses at the plan's reset or when a
+    /// response says the plan is serving again.
+    #[test]
+    fn past_the_plan_is_its_own_fact_and_lapses_or_clears() {
+        let health = LocalHealth::new();
+        let key = HealthKey::new("org_a", CredentialScope::Caller("tl_sk_alpha"), "m");
+        let other = HealthKey::new("org_a", CredentialScope::Caller("tl_sk_beta"), "m");
+
+        health.mark_past_plan(&key, 5 * HOUR);
+        assert!(health.past_plan(&key, HOUR));
+        assert!(!health.is_down(&key, HOUR), "it still serves");
+        assert!(!health.past_plan(&other, HOUR), "another caller's plan");
+        assert!(!health.past_plan(&key, 5 * HOUR), "lapses at the reset");
+
+        health.mark_past_plan(&key, 5 * HOUR);
+        health.clear_past_plan(&key);
+        assert!(
+            !health.past_plan(&key, HOUR),
+            "a within-plan response clears it"
+        );
+    }
 
     /// The gateway's own credential, which is what most of these are about.
     const SHARED: CredentialScope<'static> = CredentialScope::Shared;

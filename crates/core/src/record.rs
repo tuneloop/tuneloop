@@ -402,6 +402,73 @@ impl AnthropicLimits {
     }
 }
 
+/// What a successful response from a subscription says about the plan behind
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanState {
+    /// Nothing this gateway reads: not a subscription's response, or a vendor
+    /// with no vocabulary here.
+    Unknown,
+    /// Served within the plan's own allowance.
+    Within,
+    /// Served past it, on paid usage, until the plan's own allowance returns
+    /// -- `None` where the response did not say when.
+    Past { until_ms: Option<u64> },
+}
+
+/// Whether a successful subscription response was served within the plan or
+/// past it.
+///
+/// **Anthropic** by Claude Code's own rule, from its header parser: past the
+/// plan when `anthropic-ratelimit-unified-status` is `rejected` (the plan's
+/// windows are spent) while `-overage-status` is `allowed` or
+/// `allowed_warning` (extra usage is serving), or when newer responses say
+/// `-overage-in-use: true`. Until `-unified-reset`, the binding window's.
+///
+/// **ChatGPT** states no "on credits" anywhere, so a success while a window
+/// reads 100% used is the signal: the plan is spent and something else paid.
+/// Until the spent window's reset.
+pub fn plan_state(headers: &BTreeMap<String, String>) -> PlanState {
+    let to_ms = |seconds: u64| seconds.saturating_mul(1_000);
+    if headers
+        .keys()
+        .any(|k| k.starts_with("anthropic-ratelimit-unified-"))
+    {
+        let get = |name: &str| headers.get(name).map(|v| v.trim());
+        let spent = get("anthropic-ratelimit-unified-status") == Some("rejected");
+        let overage_serves = matches!(
+            get("anthropic-ratelimit-unified-overage-status"),
+            Some("allowed" | "allowed_warning")
+        );
+        if get("anthropic-ratelimit-unified-overage-in-use") == Some("true")
+            || (spent && overage_serves)
+        {
+            return PlanState::Past {
+                until_ms: get("anthropic-ratelimit-unified-reset")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(to_ms),
+            };
+        }
+        // Spent with nothing serving past it is a refusal, and the health
+        // memo's to answer; it says nothing about a plan that served.
+        return if spent {
+            PlanState::Unknown
+        } else {
+            PlanState::Within
+        };
+    }
+    let windows = chatgpt_windows(headers);
+    if windows.is_empty() {
+        PlanState::Unknown
+    } else if windows.iter().any(|(used, _)| *used >= 100.0) {
+        PlanState::Past {
+            until_ms: spent_reset(&windows).map(to_ms),
+        }
+    } else {
+        PlanState::Within
+    }
+}
+
 /// When the upstream that just refused said it serves again, in epoch
 /// milliseconds, or `None` if it said nothing this gateway understands.
 ///
@@ -416,21 +483,52 @@ pub fn recovers_at_ms(headers: &BTreeMap<String, String>, body: &[u8]) -> Option
         .or_else(|| chatgpt_recovers_at_ms(headers, body))
 }
 
-/// The ChatGPT backend's reset for a spent plan, read as Codex reads it
-/// (openai/codex `codex-api/src/api_bridge.rs` and `rate_limits.rs`).
-///
-/// A `usage_limit_reached` refusal carries `error.resets_at`, epoch seconds,
-/// in its body. Failing that, the `x-<limit>-{primary,secondary}-*` windows:
-/// `x-codex-active-limit` names which family refused (`codex_other` is
-/// `x-codex-other-*`), and a window at 100% used resets at its own
-/// `-reset-at`. With both spent, the later reset, since nothing serves before
-/// it.
+/// A ChatGPT response's plan windows, as (percent used, reset in epoch
+/// seconds), read as Codex reads them (openai/codex `codex-api/src/
+/// rate_limits.rs`): `x-<limit>-{primary,secondary}-*`, in the family
+/// `x-codex-active-limit` names (`codex_other` is `x-codex-other-*`).
 ///
 /// A named limit with no windows of its own falls back to the default
 /// `x-codex-*` ones. That is the observed shape, not a guess: a Plus account
 /// is told `premium` on every response, for every model, with only the
-/// default windows beside it. Only a spent window ever states a reset, so the
-/// fallback cannot lengthen a cooldown on a window with room left.
+/// default windows beside it.
+fn chatgpt_windows(headers: &BTreeMap<String, String>) -> Vec<(f64, Option<u64>)> {
+    let reports = |family: &str| {
+        ["primary", "secondary"]
+            .iter()
+            .any(|window| headers.contains_key(&format!("x-{family}-{window}-used-percent")))
+    };
+    let family = headers
+        .get("x-codex-active-limit")
+        .map(|id| id.trim().to_ascii_lowercase().replace('_', "-"))
+        .filter(|id| !id.is_empty() && reports(id))
+        .unwrap_or_else(|| "codex".to_string());
+    ["primary", "secondary"]
+        .iter()
+        .filter_map(|window| {
+            let header = |field: &str| headers.get(&format!("x-{family}-{window}-{field}"));
+            let used: f64 = header("used-percent")?.trim().parse().ok()?;
+            let reset = header("reset-at").and_then(|v| v.trim().parse::<u64>().ok());
+            Some((used, reset))
+        })
+        .collect()
+}
+
+/// The latest reset among the spent windows, since nothing serves before it.
+/// Only a window at 100% used states one, so a window with room left can
+/// never lengthen a wait.
+fn spent_reset(windows: &[(f64, Option<u64>)]) -> Option<u64> {
+    windows
+        .iter()
+        .filter(|(used, _)| *used >= 100.0)
+        .filter_map(|(_, reset)| *reset)
+        .max()
+}
+
+/// The ChatGPT backend's reset for a spent plan, read as Codex reads it
+/// (openai/codex `codex-api/src/api_bridge.rs`): a `usage_limit_reached`
+/// refusal carries `error.resets_at`, epoch seconds, in its body, and failing
+/// that the spent window's own reset ([`chatgpt_windows`]).
 fn chatgpt_recovers_at_ms(headers: &BTreeMap<String, String>, body: &[u8]) -> Option<u64> {
     #[derive(Deserialize)]
     struct Refusal {
@@ -448,32 +546,8 @@ fn chatgpt_recovers_at_ms(headers: &BTreeMap<String, String>, body: &[u8]) -> Op
         .and_then(|refusal| refusal.error.resets_at)
         .and_then(|seconds| u64::try_from(seconds).ok());
 
-    let reports = |family: &str| {
-        ["primary", "secondary"]
-            .iter()
-            .any(|window| headers.contains_key(&format!("x-{family}-{window}-used-percent")))
-    };
-    let family = headers
-        .get("x-codex-active-limit")
-        .map(|id| id.trim().to_ascii_lowercase().replace('_', "-"))
-        .filter(|id| !id.is_empty() && reports(id))
-        .unwrap_or_else(|| "codex".to_string());
-    let spent_window = || {
-        ["primary", "secondary"]
-            .iter()
-            .filter_map(|window| {
-                let header = |field: &str| headers.get(&format!("x-{family}-{window}-{field}"));
-                let used: f64 = header("used-percent")?.trim().parse().ok()?;
-                if used < 100.0 {
-                    return None;
-                }
-                header("reset-at")?.trim().parse::<u64>().ok()
-            })
-            .max()
-    };
-
     stated
-        .or_else(spent_window)
+        .or_else(|| spent_reset(&chatgpt_windows(headers)))
         .map(|seconds| seconds.saturating_mul(1_000))
 }
 
@@ -1402,6 +1476,99 @@ mod tests {
             ("x-codex-credits-balance", "0"),
         ]);
         assert_eq!(recovers_at_ms(&headers, b""), Some(1_792_474_213_000));
+    }
+
+    // ---- plan_state ----------------------------------------------------
+
+    /// Claude Code's own rule, from its header parser: the plan's windows are
+    /// spent (`status: rejected`) and extra usage is serving
+    /// (`overage-status: allowed` or `allowed_warning`), or newer responses
+    /// simply say `overage-in-use: true`.
+    #[test]
+    fn an_anthropic_response_served_on_extra_usage_is_past_the_plan() {
+        let past = PlanState::Past {
+            until_ms: Some(1_790_007_600_000),
+        };
+        for overage in ["allowed", "allowed_warning"] {
+            let headers = headers_of(&[
+                ("anthropic-ratelimit-unified-status", "rejected"),
+                ("anthropic-ratelimit-unified-overage-status", overage),
+                ("anthropic-ratelimit-unified-reset", "1790007600"),
+            ]);
+            assert_eq!(plan_state(&headers), past, "{overage}");
+        }
+        let explicit = headers_of(&[
+            ("anthropic-ratelimit-unified-status", "allowed"),
+            ("anthropic-ratelimit-unified-overage-in-use", "true"),
+            ("anthropic-ratelimit-unified-reset", "1790007600"),
+        ]);
+        assert_eq!(plan_state(&explicit), past);
+    }
+
+    /// Every captured subscription response so far: within the plan, extra
+    /// usage switched off by the organization.
+    #[test]
+    fn an_anthropic_response_within_its_windows_is_within_the_plan() {
+        let headers = headers_of(&[
+            ("anthropic-ratelimit-unified-status", "allowed"),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+            (
+                "anthropic-ratelimit-unified-overage-disabled-reason",
+                "org_level_disabled",
+            ),
+            ("anthropic-ratelimit-unified-reset", "1790007600"),
+        ]);
+        assert_eq!(plan_state(&headers), PlanState::Within);
+        let warned = headers_of(&[("anthropic-ratelimit-unified-status", "allowed_warning")]);
+        assert_eq!(plan_state(&warned), PlanState::Within, "near, not past");
+    }
+
+    /// The ChatGPT backend states no "on credits" at all, so a 200 while a
+    /// window reads 100% used is the signal: the plan is spent, so something
+    /// else paid. Until that window's reset.
+    #[test]
+    fn a_chatgpt_response_with_a_spent_window_is_past_the_plan() {
+        let headers = headers_of(&[
+            ("x-codex-active-limit", "premium"),
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-reset-at", "1792474213"),
+            ("x-codex-secondary-used-percent", "40"),
+            ("x-codex-secondary-reset-at", "1793019501"),
+            ("x-codex-credits-has-credits", "True"),
+        ]);
+        assert_eq!(
+            plan_state(&headers),
+            PlanState::Past {
+                until_ms: Some(1_792_474_213_000)
+            }
+        );
+    }
+
+    /// The captured Plus response: 1% and 3% used.
+    #[test]
+    fn a_chatgpt_response_with_room_is_within_the_plan() {
+        let headers = headers_of(&[
+            ("x-codex-active-limit", "premium"),
+            ("x-codex-primary-used-percent", "1"),
+            ("x-codex-primary-reset-at", "1792474213"),
+            ("x-codex-secondary-used-percent", "3"),
+            ("x-codex-secondary-reset-at", "1793019501"),
+            ("x-codex-credits-has-credits", "False"),
+        ]);
+        assert_eq!(plan_state(&headers), PlanState::Within);
+    }
+
+    #[test]
+    fn a_response_with_no_plan_headers_says_nothing_about_a_plan() {
+        assert_eq!(
+            plan_state(&headers_of(&[("content-type", "text/event-stream")])),
+            PlanState::Unknown
+        );
+        // An API key's counters are not a plan.
+        assert_eq!(
+            plan_state(&headers_of(&[("anthropic-ratelimit-requests-limit", "50")])),
+            PlanState::Unknown
+        );
     }
 
     /// `x-codex-active-limit` names which family of windows refused, the way
