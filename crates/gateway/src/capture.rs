@@ -33,9 +33,8 @@ use tuneloop_core::openai;
 use tuneloop_core::pin::PinTable;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::record::{
-    anthropic_limits_from, harness_from_user_agent, new_id, redact_headers,
-    summarize_anthropic_sse, AnthropicLimits, CaptureRecord, Shape, StreamSummary, Usage,
-    UsageSource,
+    anthropic_limits_from, harness_from_user_agent, new_id, recovers_at_ms, redact_headers,
+    summarize_anthropic_sse, CaptureRecord, Shape, StreamSummary, Usage, UsageSource,
 };
 use tuneloop_core::spool::Spool;
 
@@ -661,10 +660,10 @@ async fn run(
             record.route_model.as_deref(),
             captured.in_flight.health_scope(),
             health_status(record.status, captured.stream_failure_status),
-            record
-                .anthropic_limits
-                .as_ref()
-                .and_then(AnthropicLimits::recovers_at_ms),
+            // The same reading the failover makes of a refusal, so a retry's
+            // refusal states its reset as the first one's does -- Anthropic in
+            // its headers, the ChatGPT backend in its body.
+            recovers_at_ms(&captured.response_headers, &captured.response_body),
             &health,
             captured.in_flight.health_cooldown_ms,
         );
