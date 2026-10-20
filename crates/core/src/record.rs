@@ -422,9 +422,15 @@ pub fn recovers_at_ms(headers: &BTreeMap<String, String>, body: &[u8]) -> Option
 /// A `usage_limit_reached` refusal carries `error.resets_at`, epoch seconds,
 /// in its body. Failing that, the `x-<limit>-{primary,secondary}-*` windows:
 /// `x-codex-active-limit` names which family refused (`codex_other` is
-/// `x-codex-other-*`, and `codex` the default), and a window at 100% used
-/// resets at its own `-reset-at`. With both spent, the later reset, since
-/// nothing serves before it.
+/// `x-codex-other-*`), and a window at 100% used resets at its own
+/// `-reset-at`. With both spent, the later reset, since nothing serves before
+/// it.
+///
+/// A named limit with no windows of its own falls back to the default
+/// `x-codex-*` ones. That is the observed shape, not a guess: a Plus account
+/// is told `premium` on every response, for every model, with only the
+/// default windows beside it. Only a spent window ever states a reset, so the
+/// fallback cannot lengthen a cooldown on a window with room left.
 fn chatgpt_recovers_at_ms(headers: &BTreeMap<String, String>, body: &[u8]) -> Option<u64> {
     #[derive(Deserialize)]
     struct Refusal {
@@ -442,10 +448,15 @@ fn chatgpt_recovers_at_ms(headers: &BTreeMap<String, String>, body: &[u8]) -> Op
         .and_then(|refusal| refusal.error.resets_at)
         .and_then(|seconds| u64::try_from(seconds).ok());
 
+    let reports = |family: &str| {
+        ["primary", "secondary"]
+            .iter()
+            .any(|window| headers.contains_key(&format!("x-{family}-{window}-used-percent")))
+    };
     let family = headers
         .get("x-codex-active-limit")
         .map(|id| id.trim().to_ascii_lowercase().replace('_', "-"))
-        .filter(|id| !id.is_empty())
+        .filter(|id| !id.is_empty() && reports(id))
         .unwrap_or_else(|| "codex".to_string());
     let spent_window = || {
         ["primary", "secondary"]
@@ -1368,6 +1379,29 @@ mod tests {
             recovers_at_ms(&window("100.0", "100.0"), b"{}"),
             Some(1_790_500_000_000)
         );
+    }
+
+    /// What the ChatGPT backend sent a Plus account on 2026-10-19, through
+    /// this gateway, for both gpt-6.1-sol and gpt-6-luna: an active limit of
+    /// `premium` and no `x-premium-*` windows, only the default `x-codex-*`
+    /// ones. Here with the 5-hour window spent.
+    #[test]
+    fn an_active_limit_with_no_windows_of_its_own_reads_the_default_ones() {
+        let headers = headers_of(&[
+            ("x-codex-active-limit", "premium"),
+            ("x-codex-plan-type", "plus"),
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-window-minutes", "300"),
+            ("x-codex-primary-reset-at", "1792474213"),
+            ("x-codex-primary-reset-after-seconds", "17994"),
+            ("x-codex-secondary-used-percent", "3"),
+            ("x-codex-secondary-window-minutes", "10080"),
+            ("x-codex-secondary-reset-at", "1793019501"),
+            ("x-codex-credits-has-credits", "False"),
+            ("x-codex-credits-unlimited", "False"),
+            ("x-codex-credits-balance", "0"),
+        ]);
+        assert_eq!(recovers_at_ms(&headers, b""), Some(1_792_474_213_000));
     }
 
     /// `x-codex-active-limit` names which family of windows refused, the way
