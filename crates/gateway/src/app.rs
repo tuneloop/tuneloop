@@ -6001,6 +6001,85 @@ providers:
         server.abort();
     }
 
+    /// Two spent ChatGPT plans in one tier. The first refusal is marked by the
+    /// failover; the retry's is recorded by the capture writer, and it states
+    /// its reset the same way -- so the second is avoided for its hour too,
+    /// rather than re-probed every minute.
+    #[tokio::test]
+    async fn a_retry_onto_another_spent_chatgpt_plan_is_avoided_until_its_reset() {
+        let resets_at = now_ms() / 1_000 + 3_600;
+        let spent = move || async move {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("x-codex-primary-used-percent", "100.0")],
+                axum::Json(serde_json::json!({"error": {
+                    "type": "usage_limit_reached",
+                    "resets_at": resets_at,
+                }})),
+            )
+        };
+        let stub = Router::new()
+            .route("/a/v1/messages", post(spent))
+            .route("/b/v1/messages", post(spent));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: a\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/a\n    models: [{{id: m, upstream_id: m}}]\n  - id: b\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/b\n    models: [{{id: m, upstream_id: m}}]\naliases: []\nrouting:\n  model_id: tuneloop-auto\n  default_tier: t1\n  tiers:\n    - id: t1\n      options: [{{model: a/m}}, {{model: b/m}}]\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let routing = config.routing.clone();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let health = Arc::new(LocalHealth::new());
+        let spool = std::env::temp_dir().join(format!(
+            "tuneloop-retry-reset-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let (capture, _writer) = crate::capture::start(
+            &spool,
+            Arc::new(tuneloop_core::cache::LocalTable::default()),
+            Arc::new(tuneloop_core::pin::LocalPins::default()),
+            health.clone(),
+        )
+        .unwrap();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), routing),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: health.clone(),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+
+        assert_eq!(
+            ask_for(&app, "tuneloop-auto").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // The writer runs detached, after the response.
+        let second = health_key(CredentialScope::Shared, "b/m");
+        for _ in 0..200 {
+            if health.is_down(&second, now_ms()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            health.is_down(&second, now_ms() + 30 * 60 * 1_000),
+            "the retry's own stated hour, not the configured minute"
+        );
+        server.abort();
+        let _ = std::fs::remove_dir_all(&spool);
+    }
+
     /// `bare_alias_fallback: none` compiles to a one-option alias, and a
     /// one-option alias has nowhere to go.
     #[tokio::test]
