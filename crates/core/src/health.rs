@@ -380,10 +380,15 @@ impl Health for LocalHealth {
     }
 
     fn mark_past_plan(&self, key: &HealthKey, until_ms: u64) {
-        self.past_plan_until_ms
+        let mut map = self
+            .past_plan_until_ms
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key.clone(), until_ms);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The later expiry wins, as in `mark_down`: a paid response that
+        // states no reset gets a short fallback, and must not cut short a
+        // reset another one stated. Only a within-plan response clears.
+        let entry = map.entry(key.clone()).or_insert(until_ms);
+        *entry = (*entry).max(until_ms);
     }
 
     fn clear_past_plan(&self, key: &HealthKey) {
@@ -422,6 +427,18 @@ mod tests {
             !health.past_plan(&key, HOUR),
             "a within-plan response clears it"
         );
+    }
+
+    /// A second paid response that states no reset gets the configured
+    /// fallback, a minute, and must not cut short the hour the first one
+    /// stated: neither said the plan was serving again.
+    #[test]
+    fn a_later_mark_without_a_reset_keeps_the_known_one() {
+        let health = LocalHealth::new();
+        let key = HealthKey::new("org_a", CredentialScope::Caller("tl_sk_alpha"), "m");
+        health.mark_past_plan(&key, HOUR);
+        health.mark_past_plan(&key, MINUTE);
+        assert!(health.past_plan(&key, 30 * MINUTE));
     }
 
     /// The gateway's own credential, which is what most of these are about.
