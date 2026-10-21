@@ -36,7 +36,7 @@ use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use crate::orgs::{OrgRuntime, Orgs};
 use tuneloop_core::catalog::ProviderType;
 use tuneloop_core::config::{Billing, Credential, Transport};
-use tuneloop_core::record::{anthropic_limits_from, redact_headers, AnthropicLimits};
+use tuneloop_core::record::{recovers_at_ms, redact_headers};
 use tuneloop_core::translate::{self, Encoder, Upstream};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
@@ -1239,16 +1239,18 @@ async fn proxy(
     // notion of "down": `divert` asks `is_servable`, which asks the memo, so the
     // model that just refused is already excluded by the time it is consulted.
     let refused_model = refused.captured.in_flight.gateway_model();
-    // The refusal's own headers, when it had any: a subscription 429 names the
-    // epoch its binding window rolls, and avoiding the model for sixty seconds
-    // would re-probe an exhausted five-hour window three hundred times. An R7
+    // The refusal's own word on when it lifts, when it had one: a subscription
+    // 429 names the epoch its binding window rolls (Anthropic in its headers,
+    // the ChatGPT backend in its body), and avoiding the model for sixty
+    // seconds would re-probe an exhausted five-hour window three hundred times. An R7
     // refusal generated here carries no upstream headers, reads as `None`, and
     // lands on the configured value — as does every Bedrock 503.
     let now = now_ms();
     let cooldown = cooldown_ms(
-        anthropic_limits_from(&refused.captured.response_headers)
-            .as_ref()
-            .and_then(AnthropicLimits::recovers_at_ms),
+        recovers_at_ms(
+            &refused.captured.response_headers,
+            &refused.captured.response_body,
+        ),
         now,
         routing.health_cooldown_ms,
     );
@@ -1411,9 +1413,10 @@ async fn alias_failover(
     let refused_model = refused.captured.in_flight.gateway_model();
     let now = now_ms();
     let cooldown = cooldown_ms(
-        anthropic_limits_from(&refused.captured.response_headers)
-            .as_ref()
-            .and_then(AnthropicLimits::recovers_at_ms),
+        recovers_at_ms(
+            &refused.captured.response_headers,
+            &refused.captured.response_body,
+        ),
         now,
         key.org.health_cooldown_ms(),
     );
@@ -5868,6 +5871,157 @@ providers:
         assert_eq!(ask_for(&app, "a/m").await, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(asked.lock().unwrap().as_slice(), ["a"]);
         server.abort();
+    }
+
+    /// A spent ChatGPT plan says when it serves again, in Codex's shape, and
+    /// the memo avoids it until then instead of re-probing it every minute.
+    #[tokio::test]
+    async fn a_spent_chatgpt_plan_is_avoided_until_the_reset_it_states() {
+        let resets_at = now_ms() / 1_000 + 3_600;
+        let stub = Router::new()
+            .route(
+                "/a/v1/messages",
+                post(move || async move {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [
+                            ("x-codex-primary-used-percent", "100.0"),
+                            ("x-codex-rate-limit-reached-type", "rate_limit_reached"),
+                        ],
+                        axum::Json(serde_json::json!({"error": {
+                            "type": "usage_limit_reached",
+                            "resets_at": resets_at,
+                            "plan_type": "plus",
+                        }})),
+                    )
+                }),
+            )
+            .route(
+                "/b/v1/messages",
+                post(|| async {
+                    axum::Json(serde_json::json!({
+                        "id": "msg_b", "type": "message", "role": "assistant",
+                        "content": [], "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: a\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/a\n    models: [{{id: m, upstream_id: m}}]\n  - id: b\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/b\n    models: [{{id: m, upstream_id: m}}]\n{FALLING_BACK}\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let health = Arc::new(LocalHealth::new());
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: health.clone(),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+
+        assert_eq!(ask_for(&app, "m").await, StatusCode::OK);
+        let key = health_key(CredentialScope::Shared, "a/m");
+        assert!(
+            health.is_down(&key, now_ms() + 30 * 60 * 1_000),
+            "parked for the hour it stated, not the minute configured"
+        );
+        assert!(
+            !health.is_down(&key, (resets_at + 60) * 1_000),
+            "and no longer"
+        );
+        server.abort();
+    }
+
+    /// Two spent ChatGPT plans in one tier. The first refusal is marked by the
+    /// failover; the retry's is recorded by the capture writer, and it states
+    /// its reset the same way -- so the second is avoided for its hour too,
+    /// rather than re-probed every minute.
+    #[tokio::test]
+    async fn a_retry_onto_another_spent_chatgpt_plan_is_avoided_until_its_reset() {
+        let resets_at = now_ms() / 1_000 + 3_600;
+        let spent = move || async move {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("x-codex-primary-used-percent", "100.0")],
+                axum::Json(serde_json::json!({"error": {
+                    "type": "usage_limit_reached",
+                    "resets_at": resets_at,
+                }})),
+            )
+        };
+        let stub = Router::new()
+            .route("/a/v1/messages", post(spent))
+            .route("/b/v1/messages", post(spent));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: a\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/a\n    models: [{{id: m, upstream_id: m}}]\n  - id: b\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}/b\n    models: [{{id: m, upstream_id: m}}]\naliases: []\nrouting:\n  model_id: tuneloop-auto\n  default_tier: t1\n  tiers:\n    - id: t1\n      options: [{{model: a/m}}, {{model: b/m}}]\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let routing = config.routing.clone();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let health = Arc::new(LocalHealth::new());
+        let spool = std::env::temp_dir().join(format!(
+            "tuneloop-retry-reset-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let (capture, _writer) = crate::capture::start(
+            &spool,
+            Arc::new(tuneloop_core::cache::LocalTable::default()),
+            Arc::new(tuneloop_core::pin::LocalPins::default()),
+            health.clone(),
+        )
+        .unwrap();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), routing),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: health.clone(),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+
+        assert_eq!(
+            ask_for(&app, "tuneloop-auto").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // The writer runs detached, after the response.
+        let second = health_key(CredentialScope::Shared, "b/m");
+        for _ in 0..200 {
+            if health.is_down(&second, now_ms()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            health.is_down(&second, now_ms() + 30 * 60 * 1_000),
+            "the retry's own stated hour, not the configured minute"
+        );
+        server.abort();
+        let _ = std::fs::remove_dir_all(&spool);
     }
 
     /// `bare_alias_fallback: none` compiles to a one-option alias, and a
