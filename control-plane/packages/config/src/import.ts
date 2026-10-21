@@ -192,6 +192,7 @@ function routingEntry(vocabulary: Vocabulary) {
         .min(1_000)
         .max(24 * 60 * 60 * 1000)
         .optional(),
+      use_subscription_models_first: z.boolean().optional(),
       tiers: z.array(tierEntry).default([]),
       rules: z.array(ruleEntry(vocabulary)).default([]),
     })
@@ -259,6 +260,8 @@ export interface ImportedRouting {
   classifierTimeoutMs: number
   classifierSystemPrompt: string | null
   classifierUserTemplate: string | null
+  /** Null when the document does not say. See migration 012. */
+  useSubscriptionModelsFirst: boolean | null
   tiers: Array<{ tierId: string; options: Array<{ model: string }> }>
   rules: Array<{
     tierId: string
@@ -447,7 +450,8 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
       ladder.horizon_calls !== undefined ||
       ladder.output_tokens_per_call !== undefined ||
       ladder.switch_threshold_usd !== undefined ||
-      ladder.health_cooldown_ms !== undefined)
+      ladder.health_cooldown_ms !== undefined ||
+      ladder.use_subscription_models_first !== undefined)
   if (statesLadder && (ladder!.model_id === undefined || ladder!.default_tier === undefined)) {
     throw new ImportRefused(
       'routing: a ladder needs both `model_id` and `default_tier`. A `routing:` block holding only ' +
@@ -486,6 +490,7 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
         classifierTimeoutMs: doc.classifier?.timeout_ms ?? ROUTING_DEFAULTS.classifierTimeoutMs,
         classifierSystemPrompt: doc.classifier?.system_prompt ?? null,
         classifierUserTemplate: doc.classifier?.user_template ?? null,
+        useSubscriptionModelsFirst: ladder!.use_subscription_models_first ?? null,
         tiers: ladder!.tiers.map((tier) => ({
           tierId: tier.id,
           options: tier.options.map((option) => ({ model: option.model })),

@@ -1378,7 +1378,9 @@ impl AliasWalk {
     /// registry refuses to build.
     fn pick(&self, models: &dyn Models) -> String {
         let options: Vec<&str> = self.options.iter().map(String::as_str).collect();
-        tuneloop_core::routing::pick_among(&options, models, &self.demands)
+        // An alias's order is the fallback order its owner consented to, so
+        // a subscription does not jump it the way it does a tier's.
+        tuneloop_core::routing::pick_among(&options, models, &self.demands, false)
             .map_or_else(|| self.options[0].clone(), |pick| pick.model)
     }
 }
@@ -4363,6 +4365,7 @@ mod tests {
             output_tokens_per_call: 350,
             switch_threshold_usd: 0.0,
             health_cooldown_ms: 60_000,
+            use_subscription_models_first: false,
             tiers: vec![tier("t1", "claude-haiku-4-5"), tier("t3", "claude-opus-5")],
             // No rules, which is what makes these tests about §5's table rather
             // than about §2's: every decision lands on `default_tier`, so the
@@ -6051,6 +6054,151 @@ aliases:
         assert_eq!(ask_as(&app, "m", &keyed).await, StatusCode::OK);
 
         assert_eq!(sent.lock().unwrap().as_slice(), [("org", None, None)]);
+        server.abort();
+    }
+
+    // ---- use_subscription_models_first, through the request path -----------
+
+    /// Each upstream call: the model it named, and its `Authorization`.
+    type Called = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+    /// `t1` on the organization's account only, `t2` with a metered head and
+    /// an Anthropic subscription beside it. No classifier and no rules, so a
+    /// session's turn lands on the default tier, `t1`, and the flag climbs it.
+    /// The subscription answers `asub_status`; everything else a 200. Records
+    /// the upstream model each call named, since `org` serves both tiers.
+    async fn climbing_app(
+        asub_status: u16,
+    ) -> (Router, Called, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let sent: Called = Arc::default();
+        let message = |status: u16| {
+            let sent = sent.clone();
+            post(move |headers: HeaderMap, body: Bytes| async move {
+                let model = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let authorization = headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_string());
+                sent.lock().unwrap().push((model, authorization));
+                let mut response = axum::Json(serde_json::json!({
+                    "id": "msg", "type": "message", "role": "assistant",
+                    "content": [], "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                }))
+                .into_response();
+                *response.status_mut() = StatusCode::from_u16(status).unwrap();
+                response
+            })
+        };
+        let stub = Router::new()
+            .route("/org/v1/messages", message(200))
+            .route("/asub/v1/messages", message(asub_status));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                r#"
+providers:
+  - id: org
+    wire: anthropic_messages
+    base_url: http://127.0.0.1:{port}/org
+    models: [{{id: cheap, upstream_id: cheap}}, {{id: mid, upstream_id: mid}}]
+  - id: asub
+    wire: anthropic_messages
+    allow_client_credential: true
+    provider_type: anthropic-subscription
+    base_url: http://127.0.0.1:{port}/asub
+    models: [{{id: m, upstream_id: m}}]
+aliases: []
+routing:
+  model_id: tuneloop-auto
+  default_tier: t1
+  use_subscription_models_first: true
+  tiers:
+    - id: t1
+      options: [{{model: org/cheap}}]
+    - id: t2
+      options: [{{model: org/mid}}, {{model: asub/m}}]
+"#
+            ),
+            "test",
+        )
+        .expect("parses");
+        let routing = config.routing.clone();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .expect("resolves");
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).expect("builds"), routing),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        (app, sent, server)
+    }
+
+    const CLAUDE_CODE_SESSION: [(&str, &str); 4] = [
+        (GATEWAY_KEY_HEADER, TEST_KEY),
+        ("authorization", "Bearer sk-ant-oat01-users-own"),
+        ("user-agent", CLAUDE_CODE),
+        ("x-claude-code-session-id", "sess-climb"),
+    ];
+
+    #[tokio::test]
+    async fn a_subscription_caller_climbs_to_their_subscription() {
+        let (app, sent, server) = climbing_app(200).await;
+        assert_eq!(
+            ask_as(&app, "tuneloop-auto", &CLAUDE_CODE_SESSION).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            sent.lock().unwrap().as_slice(),
+            [(
+                "m".to_string(),
+                Some("Bearer sk-ant-oat01-users-own".to_string())
+            )]
+        );
+        server.abort();
+    }
+
+    /// The window is out. The climb was for the subscription alone, so the
+    /// retry serves the rules' tier, not `t2`'s metered head.
+    #[tokio::test]
+    async fn a_refused_climb_is_served_from_the_rules_tier() {
+        let (app, sent, server) = climbing_app(429).await;
+        assert_eq!(
+            ask_as(&app, "tuneloop-auto", &CLAUDE_CODE_SESSION).await,
+            StatusCode::OK
+        );
+        let sent = sent.lock().unwrap();
+        let asked: Vec<_> = sent.iter().map(|(model, _)| model.as_str()).collect();
+        assert_eq!(asked, ["m", "cheap"], "not `mid`, t2's metered head");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_caller_without_a_subscription_does_not_climb() {
+        let (app, sent, server) = climbing_app(200).await;
+        let bearer = format!("Bearer {TEST_KEY}");
+        let keyed = [
+            ("authorization", bearer.as_str()),
+            ("user-agent", CLAUDE_CODE),
+            ("x-claude-code-session-id", "sess-keyed"),
+        ];
+        assert_eq!(ask_as(&app, "tuneloop-auto", &keyed).await, StatusCode::OK);
+        assert_eq!(
+            sent.lock().unwrap().as_slice(),
+            [("cheap".to_string(), None)]
+        );
         server.abort();
     }
 

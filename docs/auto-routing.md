@@ -615,6 +615,52 @@ routing:
       tier: t3
 ```
 
+### `use_subscription_models_first`: no dollars for notional savings (2026-10-19)
+
+A caller who brings their own subscription (PR #73's `forwards`: Claude Code to
+an `anthropic-subscription`, any other client to an `openai-subscription`)
+costs the organization nothing on it, while every metered option costs money.
+The price list can't see that; it prices a subscription model at list. So with
+`routing.use_subscription_models_first` on, per request and only for such a
+caller:
+
+- **Within a tier**, an eligible option on the caller's subscription comes
+  ahead of list order.
+- **A tier with none climbs** to the nearest tier above whose pick is on the
+  caller's subscription (`route_reason = subscription_first`, `predicted_model`
+  = what the rules' tier would have served). Going up never lowers quality. It
+  applies wherever a tier is entered: rules, the default tier, harness calls.
+  A downgrade is therefore never from a subscription model to a metered one
+  while the subscription serves: the climbed target is at or below the
+  incumbent's tier, and a subscription-to-subscription downgrade is priced at
+  API rates as before, which is the right unit for quota.
+- **A refused climb goes back to the rules' tier.** The 429 hop `divert`s a
+  `subscription_first` route to the tier `predicted_model` is in, not to the
+  climbed tier's metered head, which would be a dearer tier paid in money.
+- **An exhausted subscription incumbent holds nothing.** Its warm cache is on a
+  model that cannot serve, so the target applies as against a cold cache;
+  holding would divert the session to the climbed tier's metered head.
+
+Once the subscription is out (the health memo, per caller, until the window's
+own reset), nothing climbs and the tiers serve their other options. Escalation
+is unchanged.
+
+**Absent is off**, so snapshots published before the flag route as they did.
+The compiler writes it into every snapshot with a ladder: as set, or, unset, on
+exactly when a provider forwards the caller's own subscription. An org-held flat
+plan (OpenCode Go) does not count: one shared plan preferred first for every
+caller would be drained at once. The control plane stores null for "not
+chosen", so the setting follows the providers until someone picks. Under the
+flag, compile warns about each tier lacking an option of a subscription type
+some other tier has, naming where its callers climb to.
+
+**Eligibility lost its as-sent preference** in the same change. A tier's pick
+was "up and serves as sent", then "up and serves after remedies", whatever the
+list order. Now any option that serves as sent or after remedies is eligible,
+and list order (after the subscription, under the flag) decides. A remedy is a
+difference we know how to close, and list order is the operator's preference.
+The one lossy remedy, dropping hosted web search, is not special-cased yet.
+
 ### `harness_prompt` is a second match dimension, not a second mechanism
 
 R4 settled that an own-lineage harness call decides without a classifier, which

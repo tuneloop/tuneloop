@@ -127,7 +127,12 @@ If you have your own Claude subscription, the gateway forwards your
 credential to Anthropic — you keep your existing billing relationship.
 It is sent to Anthropic subscription models and nowhere else: on
 `tuneloop-auto`, an option your credential cannot pay for (an OpenAI
-subscription, say) is skipped for the next one in its tier.
+subscription, say) is skipped for the next one in its tier. With
+**Subscriptions first** on, which is the default when your organization has a
+subscription provider, `tuneloop-auto` serves you from your subscription
+wherever a tier has a model on it, climbing to a higher tier when yours has
+none, and falls back to the organization's models only once your
+subscription's usage limit is reached.
 
 Use Anthropic models as you normally would. You are also free to pick any other
 model from the [models](#complete-list-of-supported-models) list below.

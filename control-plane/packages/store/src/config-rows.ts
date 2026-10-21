@@ -103,7 +103,8 @@ export async function readRouting(db: DB, orgId: string): Promise<RoutingRow | n
             classifier_kind AS "classifierKind",
             classifier_model AS "classifierModel", classifier_timeout_ms AS "classifierTimeoutMs",
             classifier_system_prompt AS "classifierSystemPrompt",
-            classifier_user_template AS "classifierUserTemplate"
+            classifier_user_template AS "classifierUserTemplate",
+            use_subscription_models_first AS "useSubscriptionModelsFirst"
        FROM org_routing WHERE org_id = $1`,
     [orgId],
   )
