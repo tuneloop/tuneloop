@@ -125,6 +125,9 @@ tick rather than sharing the main line's one.
 
 If you have your own Claude subscription, the gateway forwards your
 credential to Anthropic — you keep your existing billing relationship.
+It is sent to Anthropic subscription models and nowhere else: on
+`tuneloop-auto`, an option your credential cannot pay for (an OpenAI
+subscription, say) is skipped for the next one in its tier.
 
 Use Anthropic models as you normally would. You are also free to pick any other
 model from the [models](#complete-list-of-supported-models) list below.
@@ -462,7 +465,8 @@ is refused.
 
 If you have a ChatGPT subscription: the gateway forwards your credential to
 OpenAI and you keep your billing relationship. It holds no OpenAI key of its
-own for this path, so without a subscription these come back as a 403.
+own for this path, so without a subscription these come back as a 403. Claude
+Code's credential is Anthropic's, so from Claude Code these are always a 403.
 
 - `gpt-6-astra`
 - `gpt-5.6-sol`

@@ -222,11 +222,12 @@ const AUTHORED_FIELDS: [&str; 6] = ["id", "type", "credential", "region", "endpo
 
 /// `Provider` fields the type fixes, named so the refusal can say so rather
 /// than calling a familiar field unknown.
-const FIXED_FIELDS: [&str; 10] = [
+const FIXED_FIELDS: [&str; 11] = [
     "wire",
     "transport",
     "base_url",
     "allow_client_credential",
+    "provider_type",
     "strip_path_prefix",
     "refused_betas",
     "bearer_auth",
@@ -299,6 +300,7 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
             }
         }
     }
+    warnings.extend(subscription_only_tiers(&root, &expanded));
 
     root.insert(
         "providers".to_string(),
@@ -313,6 +315,51 @@ pub fn compile(document: Value) -> Result<Compiled, CompileError> {
         aliases: report,
         warnings,
     })
+}
+
+/// Tiers that only a caller's own subscription can serve.
+///
+/// Every option forwards the caller's credential and the organization holds
+/// none of its own for any of them, so a caller who did not bring the right
+/// subscription has nothing to be served from. Routing does not move such a
+/// caller to another tier: a tier with nothing servable falls back to its
+/// head, and the head refuses.
+fn subscription_only_tiers(root: &Map<String, Value>, expanded: &[Expanded]) -> Vec<String> {
+    let needs_the_callers = |model: &str| {
+        let provider_id = model.split('/').next().unwrap_or_default();
+        expanded
+            .iter()
+            .any(|p| p.id == provider_id && p.spec.allow_client_credential && p.credential_missing)
+    };
+    let tiers = root
+        .get("routing")
+        .and_then(|routing| routing.get("tiers"))
+        .and_then(Value::as_array);
+    tiers
+        .into_iter()
+        .flatten()
+        .filter_map(|tier| {
+            let id = tier.get("id").and_then(Value::as_str)?;
+            let models: Vec<&str> = tier
+                .get("options")
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(|option| option.get("model").and_then(Value::as_str))
+                .collect();
+            (!models.is_empty() && models.iter().all(|m| needs_the_callers(m))).then(|| {
+                format!(
+                    "tier `{id}` is served only from callers' own subscriptions ({}), and this \
+                     organization holds no credential for them: a caller without one is refused \
+                     there. Add an option on the organization's own account.",
+                    models
+                        .iter()
+                        .map(|m| format!("`{m}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+        })
+        .collect()
 }
 
 /// Remove what says only "the default": a `signals:` block equal to the seed,
@@ -582,6 +629,9 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
 
     let mut out = Map::new();
     out.insert("id".into(), json!(id));
+    // Not `type`: that key is what marks an *authored* provider, and a
+    // snapshot compiled again has to pass through unchanged.
+    out.insert("provider_type".into(), json!(provider_type.as_str()));
     out.insert("wire".into(), json!(spec.wire.as_str()));
     if spec.transport != Transport::Http {
         out.insert("transport".into(), json!(spec.transport.as_str()));
@@ -1185,6 +1235,50 @@ mod tests {
             matches!(error, CompileError::UnknownField { .. }),
             "{error}"
         );
+        let error = refused(
+            "providers:\n  - type: anthropic-subscription\n    provider_type: openai-subscription\n",
+        );
+        assert!(
+            matches!(error, CompileError::FixedByType { ref field, .. } if field == "provider_type"),
+            "{error}"
+        );
+    }
+
+    /// The type reaches the snapshot, because whose credential a provider is
+    /// sent turns on it and the snapshot is all the gateway reads.
+    #[test]
+    fn a_compiled_provider_names_its_type() {
+        let out = compiled(&format!(
+            "providers:\n  - type: openai-subscription\n    models: [gpt-6-sol]\n  - id: org\n    type: anthropic-platform\n    credential: {KEY}\n    models: [claude-opus-5]\n"
+        ));
+        assert_eq!(
+            out.document["providers"][0]["provider_type"],
+            "openai-subscription"
+        );
+        assert_eq!(
+            out.document["providers"][1]["provider_type"], "anthropic-platform",
+            "named however the instance is"
+        );
+        let config = Config::from_json(out.document).expect("the output parses");
+        assert_eq!(
+            config.providers[0].provider_type,
+            Some(ProviderType::OpenaiSubscription)
+        );
+    }
+
+    /// Prod's t4 on 2026-10-19: one option, a subscription the organization
+    /// holds no key for. A caller without that subscription is refused there,
+    /// because a tier with nothing servable falls back to its head rather than
+    /// to another tier. t5 has an option on the organization's own key.
+    #[test]
+    fn a_tier_only_a_callers_own_subscription_can_serve_is_warned_about() {
+        let out = compiled(&format!(
+            "providers:\n  - type: anthropic-subscription\n    models: [claude-opus-5-5, claude-fable-5-1]\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [claude-fable-5-1]\nrouting:\n  tiers:\n    - id: t4\n      options: [{{model: anthropic-subscription/claude-opus-5-5}}]\n    - id: t5\n      options: [{{model: anthropic-subscription/claude-fable-5-1}}, {{model: anthropic-platform/claude-fable-5-1}}]\n"
+        ));
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        let warning = &out.warnings[0];
+        assert!(warning.contains("`t4`"), "{warning}");
+        assert!(warning.contains("anthropic-subscription"), "{warning}");
     }
 
     #[test]

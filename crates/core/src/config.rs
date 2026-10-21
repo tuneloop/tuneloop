@@ -475,8 +475,26 @@ pub struct Provider {
     /// header of its own, so the subscription pays rather than the org's API
     /// account. Off by default, because turning it on silently moves who is
     /// billed.
+    ///
+    /// Necessary and not sufficient: whose credential is forwarded is decided
+    /// by [`Provider::provider_type`].
     #[serde(default)]
     pub allow_client_credential: bool,
+
+    /// The catalog type this provider was compiled from.
+    ///
+    /// Read for one decision: which caller's own credential this provider is
+    /// sent. A caller can bring one credential, issued by one vendor, and
+    /// nothing on the wire says which -- so the type says it instead. Claude
+    /// Code's goes only to an `anthropic-subscription`, any other client's
+    /// only to an `openai-subscription`.
+    ///
+    /// **Absent forwards nothing.** That covers a hand-written provider and a
+    /// snapshot published before the compiler wrote this field, and it is the
+    /// polarity that cannot be wrong in the costly direction: guessing would
+    /// eventually send a developer's token to a vendor that never issued it.
+    #[serde(default)]
+    pub provider_type: Option<crate::catalog::ProviderType>,
 
     /// Removed from the client's inbound path before it is joined to
     /// `base_url`, when present.
@@ -896,6 +914,8 @@ pub struct ResolvedProvider {
     pub base_url: String,
     pub credential: Credential,
     pub allow_client_credential: bool,
+    /// See `Provider::provider_type`.
+    pub provider_type: Option<crate::catalog::ProviderType>,
     /// See `Provider::strip_path_prefix`.
     pub strip_path_prefix: Option<String>,
     /// See `Provider::refused_betas`.
@@ -1032,6 +1052,7 @@ impl Config {
                 base_url,
                 credential,
                 allow_client_credential: provider.allow_client_credential,
+                provider_type: provider.provider_type,
                 strip_path_prefix: provider.strip_path_prefix,
                 refused_betas: provider.refused_betas,
                 bearer_auth: provider.bearer_auth,

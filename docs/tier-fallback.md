@@ -460,9 +460,10 @@ The key is now `(credential, model)`:
   request.
 - **Both sides derive it, and must agree.** The write side reads
   `credential_mode` — what the dispatch actually did. The decision side runs
-  before dispatch and cannot, so it re-derives from `allow_client_credential`
-  plus whether the caller brought an `Authorization` at all, which is
-  `credential_plan`'s own `ForwardClient` predicate. If those two ever disagree,
+  before dispatch and cannot, so it asks `forwards`, the predicate
+  `credential_plan`'s `ForwardClient` comes from: the provider's type, and
+  whether the caller brought a credential that type is sent (since
+  2026-10-19; before that, any `Authorization` at all). If those two ever disagree,
   a caller marks an entry they will never read.
 - **`/healthz` reports `shared`, not who.** The endpoint is unauthenticated.
   That a model is down for a single account is the operator's business; *which

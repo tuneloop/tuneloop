@@ -110,6 +110,8 @@ pub struct Resolved {
     /// Whether this provider accepts the caller's own credential in place of
     /// ours. See `ResolvedProvider::allow_client_credential`.
     pub allow_client_credential: bool,
+    /// Which caller's credential, when it does. See `Provider::provider_type`.
+    pub provider_type: Option<crate::catalog::ProviderType>,
     /// See `ResolvedProvider::strip_path_prefix`.
     pub strip_path_prefix: Option<String>,
     /// See `Provider::refused_betas`.
@@ -621,6 +623,7 @@ impl Registry {
             billing: provider.billing,
             credential_absent: provider.credential_absent,
             allow_client_credential: provider.allow_client_credential,
+            provider_type: provider.provider_type,
             strip_path_prefix: provider.strip_path_prefix.clone(),
             refused_betas: provider.refused_betas.clone(),
             bearer_auth: provider.bearer_auth,

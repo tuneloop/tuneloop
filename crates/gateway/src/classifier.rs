@@ -327,6 +327,7 @@ mod tests {
             billing: Billing::Metered,
             credential_absent: false,
             allow_client_credential: false,
+            provider_type: None,
             strip_path_prefix: None,
             refused_betas: Vec::new(),
             bearer_auth: false,
