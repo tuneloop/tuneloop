@@ -923,6 +923,13 @@ pub struct ModelFacts {
     /// writes breakpoints that name no TTL). The gateway knows both halves;
     /// see `app::write_ttl`.
     pub write_ttl: CacheTtl,
+    /// Served on the caller's own subscription: this request carries their
+    /// credential and this model's provider is sent it. Per request, like
+    /// `down`, because it depends on who is asking.
+    ///
+    /// The one place a price list is silent about whose money it is. See the
+    /// equal-rank branch of [`Routing::arbitrate`].
+    pub callers_subscription: bool,
 }
 
 /// How [`Routing::resolve`] asks about a model it is thinking of routing to.
@@ -1641,7 +1648,7 @@ impl Routing {
     /// if warmth is Cold         -> apply(target)   # a move is free
     /// if warmth is Unmarked     -> apply(target)   # reads nothing, writes nothing
     /// if rank(target) > rank(current)  -> apply(target)      # escalate, always
-    /// if rank(target) == rank(current) -> hold
+    /// if rank(target) == rank(current) -> hold, unless back to the caller's subscription
     /// if rank(target) < rank(current)  -> apply(target) iff EV is positive
     /// ```
     ///
@@ -1700,6 +1707,21 @@ impl Routing {
             return self.applied(target, models, Some(hold), demands);
         }
         if target_rank == current_rank {
+            // A tier's options are meant to be interchangeable, so moving
+            // between them rebuilds a warm cache for nothing -- except when
+            // the session is on a metered fallback and the pick is the
+            // caller's own subscription again. A window 429 moved it here and
+            // the pin followed, so without this it pays per call for the rest
+            // of its life once the window resets. The rebuild lands on the
+            // subscription; staying is what costs money.
+            let on_subscription = |id: &str| {
+                models
+                    .look_up(id)
+                    .is_some_and(|facts| facts.callers_subscription)
+            };
+            if on_subscription(&target.model) && !on_subscription(&model) {
+                return self.applied(target, models, Some(hold), demands);
+            }
             return hold;
         }
 
@@ -2281,6 +2303,7 @@ pub fn unpriced(_gateway_model: &str) -> Option<ModelFacts> {
         unavailable: false,
         down: false,
         write_ttl: CacheTtl::FiveMinutes,
+        callers_subscription: false,
     })
 }
 
@@ -2484,7 +2507,69 @@ rules:
                 unavailable: false,
                 down: self.0.contains(&gateway_model),
                 write_ttl: CacheTtl::FiveMinutes,
+                callers_subscription: false,
             })
+        }
+    }
+
+    /// A [`Models`] where one model is on the caller's own subscription, the
+    /// named ones are in cooldown, and every other id is metered and up.
+    struct Subscribed {
+        subscription: &'static str,
+        down: &'static [&'static str],
+    }
+
+    impl Models for Subscribed {
+        fn look_up(&self, gateway_model: &str) -> Option<ModelFacts> {
+            Some(ModelFacts {
+                price: None,
+                unavailable: false,
+                down: self.down.contains(&gateway_model),
+                write_ttl: CacheTtl::FiveMinutes,
+                callers_subscription: gateway_model == self.subscription,
+            })
+        }
+    }
+
+    /// A window 429 moved the session off its subscription to the metered
+    /// sibling, and the pin followed. Once the window resets, the next
+    /// decision into that tier goes back, warm cache or not: staying costs
+    /// money on every call, and the rebuild lands on the subscription.
+    #[test]
+    fn a_session_returns_to_the_callers_subscription_once_it_serves_again() {
+        let route = routing(PAIRS).resolve(
+            asked("coding:explore", warm("t1-second", 50_000)),
+            &Subscribed {
+                subscription: "t1-first",
+                down: &[],
+            },
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t1");
+        assert_eq!(route.model, "t1-first");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+    }
+
+    /// Everything else at equal rank holds against a warm cache, as before.
+    #[test]
+    fn an_equal_rank_otherwise_still_holds() {
+        let table = [
+            ("none", &[][..], "metered beside metered"),
+            ("t1-first", &["t1-first"][..], "the window has not reset"),
+            (
+                "t1-second",
+                &[][..],
+                "already on the subscription, beside a metered head",
+            ),
+        ];
+        for (subscription, down, why) in table {
+            let route = routing(PAIRS).resolve(
+                asked("coding:explore", warm("t1-second", 50_000)),
+                &Subscribed { subscription, down },
+                &nothing(),
+            );
+            assert_eq!(route.model, "t1-second", "{why}");
+            assert_eq!(route.reason, RouteReason::Inherited, "{why}");
         }
     }
 
@@ -2804,6 +2889,7 @@ rules:
                     unavailable: gateway_model == "t1-first",
                     down: false,
                     write_ttl: CacheTtl::FiveMinutes,
+                    callers_subscription: false,
                 })
             }
         }
@@ -2828,6 +2914,7 @@ rules:
             unavailable: false,
             down: true,
             write_ttl: CacheTtl::FiveMinutes,
+            callers_subscription: false,
         };
         assert!(facts.down && !facts.unavailable);
     }
@@ -2976,6 +3063,7 @@ rules:
             unavailable: false,
             down: false,
             write_ttl: CacheTtl::FiveMinutes,
+            callers_subscription: false,
         })
     }
 
@@ -4403,6 +4491,7 @@ rules:
                 unavailable: true,
                 down: false,
                 write_ttl: CacheTtl::FiveMinutes,
+                callers_subscription: false,
             })
         };
         let route = routing(TIERS).resolve(
