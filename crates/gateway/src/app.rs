@@ -36,7 +36,7 @@ use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use crate::orgs::{OrgRuntime, Orgs};
 use tuneloop_core::catalog::ProviderType;
 use tuneloop_core::config::{Billing, Credential, Transport};
-use tuneloop_core::record::{recovers_at_ms, redact_headers};
+use tuneloop_core::record::{plan_state, recovers_at_ms, redact_headers, PlanState};
 use tuneloop_core::translate::{self, Encoder, Upstream};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
@@ -1898,17 +1898,18 @@ impl Models for RegistryModels<'_> {
         // so a tier or alias reaches a sibling instead of a 403 every turn.
         let credential = self.caller.map(|caller| caller.credential);
         facts.unavailable |= nothing_authenticates(&resolved, credential);
-        // Only subscription types are sent a caller's credential, so this is
-        // also "the caller's own subscription pays".
-        facts.callers_subscription = forwards(&resolved, credential);
-        facts.down = self.health.is_down(
-            &HealthKey::new(
-                self.tenant,
-                health_scope_for(&resolved, self.caller),
-                gateway_model,
-            ),
-            self.now_ms,
+        let key = HealthKey::new(
+            self.tenant,
+            health_scope_for(&resolved, self.caller),
+            gateway_model,
         );
+        // Only subscription types are sent a caller's credential, so this is
+        // also "the caller's own subscription pays" -- unless the plan is
+        // spent and paid usage is serving, which costs like anything metered
+        // (see `note_plan`). It still serves: only the preference goes.
+        facts.callers_subscription =
+            forwards(&resolved, credential) && !self.health.past_plan(&key, self.now_ms);
+        facts.down = self.health.is_down(&key, self.now_ms);
         Some(facts)
     }
 
@@ -2001,6 +2002,37 @@ fn nothing_authenticates(resolved: &Resolved, client_credential: Option<ClientCr
     resolved.allow_client_credential
         && resolved.credential == Credential::None
         && !forwards(resolved, client_credential)
+}
+
+/// What a subscription's successful response says about the plan behind it,
+/// recorded where routing reads it.
+///
+/// Served past the plan -- Anthropic's extra usage, or a ChatGPT window at
+/// 100% -- the subscription costs like any metered option, so routing stops
+/// preferring it (`ModelFacts::callers_subscription`) until the plan's own
+/// reset. Served within it again, the mark clears. Keyed like the health memo,
+/// per caller and model; only a response to the caller's own credential says
+/// anything about their plan.
+fn note_plan(state: &AppState, in_flight: &InFlight, headers: &HeaderMap) {
+    if in_flight.credential_mode != "client" {
+        return;
+    }
+    let model = in_flight.gateway_model();
+    let key = HealthKey::new(&in_flight.org_id, in_flight.health_scope(), &model);
+    match plan_state(&stored_headers(headers)) {
+        PlanState::Past { until_ms } => {
+            let now = now_ms();
+            // A plan that did not say when gets the configured cooldown: the
+            // next response that reaches it says again.
+            let until = until_ms
+                .unwrap_or_else(|| now.saturating_add(in_flight.health_cooldown_ms))
+                .min(now.saturating_add(tuneloop_core::constants::MAX_HEALTH_COOLDOWN_MS));
+            state.health.mark_past_plan(&key, until);
+            tracing::debug!(%model, until_ms = until, "served past the plan; not preferring it");
+        }
+        PlanState::Within => state.health.clear_past_plan(&key),
+        PlanState::Unknown => {}
+    }
 }
 
 /// A caller who brought a credential of their own.
@@ -3042,6 +3074,7 @@ async fn relay(
             headers,
             body,
         } => {
+            note_plan(state, &in_flight, &headers);
             // Whether this is a stream is the response's answer, not the
             // request's. `"stream": true` can sit past the peek window in a
             // 150KB body, and a bigger window only moves the cliff; the
@@ -4505,6 +4538,29 @@ providers:
             assert!(!theirs(caller, "vendor-claude-opus-5"), "the org's account");
         }
         assert!(!theirs(None, "claude-opus-5"), "brought nothing");
+    }
+
+    /// Past the plan is not out of service: the option stays available and up,
+    /// it is only no longer the caller's subscription for routing to prefer.
+    #[test]
+    fn a_subscription_past_its_plan_still_serves_but_is_not_preferred() {
+        let registry = both_subscriptions_registry();
+        let health = LocalHealth::new();
+        health.mark_past_plan(
+            &health_key(CredentialScope::Caller("tl_sk_alpha"), "claude-opus-5"),
+            now_ms() + 60 * 60 * 1_000,
+        );
+        let facts = RegistryModels::new(
+            &registry,
+            TENANT,
+            Wire::AnthropicMessages,
+            &health,
+            claude_code("tl_sk_alpha"),
+        )
+        .look_up("claude-opus-5")
+        .expect("resolves");
+        assert!(!facts.callers_subscription);
+        assert!(!facts.unavailable && !facts.down);
     }
 
     /// A refusal on a provider this caller's credential was not sent to is
@@ -6224,8 +6280,23 @@ aliases:
     async fn climbing_app(
         asub_status: u16,
     ) -> (Router, Called, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let (app, sent, server, _) = climbing_app_answering(asub_status, &[]).await;
+        (app, sent, server)
+    }
+
+    /// The same, with the headers the subscription answers with, and the
+    /// memo handed back.
+    async fn climbing_app_answering(
+        asub_status: u16,
+        asub_headers: &'static [(&'static str, &'static str)],
+    ) -> (
+        Router,
+        Called,
+        tokio::task::JoinHandle<std::io::Result<()>>,
+        Arc<LocalHealth>,
+    ) {
         let sent: Called = Arc::default();
-        let message = |status: u16| {
+        let message = |status: u16, answering: &'static [(&'static str, &'static str)]| {
             let sent = sent.clone();
             post(move |headers: HeaderMap, body: Bytes| async move {
                 let model = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["model"]
@@ -6243,12 +6314,15 @@ aliases:
                 }))
                 .into_response();
                 *response.status_mut() = StatusCode::from_u16(status).unwrap();
+                for (name, value) in answering {
+                    response.headers_mut().insert(*name, value.parse().unwrap());
+                }
                 response
             })
         };
         let stub = Router::new()
-            .route("/org/v1/messages", message(200))
-            .route("/asub/v1/messages", message(asub_status));
+            .route("/org/v1/messages", message(200, &[]))
+            .route("/asub/v1/messages", message(asub_status, asub_headers));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move { axum::serve(listener, stub).await });
@@ -6287,6 +6361,7 @@ routing:
             .clone()
             .resolve(&|_| Ok("test-credential".to_string()))
             .expect("resolves");
+        let health = Arc::new(LocalHealth::new());
         let app = router(AppState {
             orgs: one_org(config.registry(providers).expect("builds"), routing),
             pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
@@ -6294,10 +6369,10 @@ routing:
             client: crate::client::build(),
             keys: KeySet::for_tests(TEST_KEY, TENANT),
             capture: None,
-            health: Arc::new(LocalHealth::new()),
+            health: health.clone(),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
         });
-        (app, sent, server)
+        (app, sent, server, health)
     }
 
     const CLAUDE_CODE_SESSION: [(&str, &str); 4] = [
@@ -6336,6 +6411,69 @@ routing:
         let sent = sent.lock().unwrap();
         let asked: Vec<_> = sent.iter().map(|(model, _)| model.as_str()).collect();
         assert_eq!(asked, ["m", "cheap"], "not `mid`, t2's metered head");
+        server.abort();
+    }
+
+    /// Anthropic's extra usage, in Claude Code's own terms: the plan's windows
+    /// spent, overage serving.
+    const ON_EXTRA_USAGE: &[(&str, &str)] = &[
+        ("anthropic-ratelimit-unified-status", "rejected"),
+        ("anthropic-ratelimit-unified-overage-status", "allowed"),
+        ("anthropic-ratelimit-unified-reset", "4102444800"),
+    ];
+
+    /// A climb answered on extra usage costs money like any metered option, so
+    /// the next turn is not climbed to it. It is still served -- this turn was.
+    #[tokio::test]
+    async fn a_subscription_past_its_plan_is_no_longer_climbed_to() {
+        let (app, sent, server, _) = climbing_app_answering(200, ON_EXTRA_USAGE).await;
+        for _ in 0..2 {
+            assert_eq!(
+                ask_as(&app, "tuneloop-auto", &CLAUDE_CODE_SESSION).await,
+                StatusCode::OK
+            );
+        }
+        let asked: Vec<_> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        assert_eq!(asked, ["m", "cheap"]);
+        server.abort();
+    }
+
+    /// A response within the plan clears the mark, so the climb resumes. Here
+    /// the subscription is reached by name while it is marked.
+    #[tokio::test]
+    async fn a_response_within_the_plan_clears_the_mark() {
+        const WITHIN: &[(&str, &str)] = &[
+            ("anthropic-ratelimit-unified-status", "allowed"),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+        ];
+        let (app, sent, server, health) = climbing_app_answering(200, WITHIN).await;
+        let key = HealthKey::new(
+            TENANT,
+            CredentialScope::Caller(&crate::auth::key_prefix(TEST_KEY)),
+            "asub/m",
+        );
+        health.mark_past_plan(&key, now_ms() + 60 * 60 * 1_000);
+
+        assert_eq!(
+            ask_as(&app, "asub/m", &CLAUDE_CODE_SESSION).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            ask_as(&app, "tuneloop-auto", &CLAUDE_CODE_SESSION).await,
+            StatusCode::OK
+        );
+        let asked: Vec<_> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect();
+        assert_eq!(asked, ["m", "m"], "climbed again");
         server.abort();
     }
 
