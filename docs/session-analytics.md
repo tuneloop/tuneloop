@@ -1,0 +1,327 @@
+# Session analytics in the router
+
+Bringing the parts of `~/projects/tuneloop-enterprise` that matter into this
+repo, with the gateway's capture as the only way session content arrives.
+Background, measurements and the reasoning behind each decision are in
+`~/projects/newCo-X/docs/oss_plan.md` and the discussion of 2026-10-22. This
+document is the plan of record.
+
+Status: **planned**. Nothing below is built.
+
+## 1. What this is
+
+The enterprise product gets sessions from a Claude Code `SessionEnd` hook that
+uploads the transcript, plus a few git facts read on the developer's machine.
+From those it builds the session viewer, links sessions to PRs and tickets,
+attributes merged code to sessions line by line, and mines benchmark tasks.
+
+Here, the gateway already sees every model call. So:
+
+- **Session content comes from capture.** Sessions are rebuilt from `requests`
+  rows and their blobs, for every agent the gateway serves.
+- **Git state comes from the agent where it sends it, and from a small
+  `SessionStart` hook where it doesn't.** That means Claude Code, today.
+- **Linkage, attribution and replay run on the rebuilt sessions,** with GitHub
+  and Jira reached from the server.
+
+## 2. Decisions already made
+
+- **The router's Postgres is the central database.** Enterprise tables arrive
+  as migrations in this repo as each milestone needs them; nothing is copied
+  wholesale.
+- **The `SessionEnd` transcript upload is dropped.** So is the ingest CLI that
+  performs it, and its `backfill` and `upload --source` paths.
+- **A `SessionStart` hook is added for Claude Code,** for the session's git
+  state. Codex sends the same facts in `x-codex-turn-metadata.workspaces` on
+  every turn and needs no hook (§6).
+- **Identity is a gateway key per person, or a header carrying the user's
+  email.**
+- **Task Replay v2 is ported. Bench (one task per merged PR) is not.**
+- **Not ported:** skills, instructions and CLAUDE.md snapshots, tool health
+  and tool-error advice, recurring themes and insights, kitchen-sink detectors,
+  sharing and access requests, and enterprise's own auth. The control plane's
+  sign-in, orgs and invites stay. Time to Ship is a demo mock in enterprise
+  (`apps/server/src/mock/time-to-ship.ts`), so there is nothing to port.
+
+## 3. What the two codebases look like
+
+| | Router (this repo) | Enterprise |
+|---|---|---|
+| Server | Fastify, `pg` (`control-plane/apps/server`) | Fastify, `pg` (`apps/server`) |
+| UI | React 19 + Vite (`control-plane/apps/server/src/web`) | Vanilla TS single-page app (`apps/server/src/client`) |
+| Jobs | None (`router classify` is a one-off Job) | `pg-boss` in Postgres (`apps/worker`) |
+| Tenancy | Multi-org: `org_id` on users, keys and requests | **Single-tenant: no `org_id` in any migration** |
+| Migrations | Gateway ledger `migrations/` (001–025); control-plane ledger `packages/store/migrations` (001–012) | `packages/store/migrations` (001–045) |
+
+Three consequences shape every milestone:
+
+1. **Every ported table gains `org_id`, and every ported query is scoped by
+   it.** This is the bulk of the porting work and the place a leak would come
+   from. The control plane's isolation tests are the model to follow.
+2. **UI is a rewrite into React, not a move.** The enterprise client's logic
+   (filters, viewer layout) carries over; its DOM code does not.
+3. **Migrations follow the existing ownership rule: a table belongs to the
+   ledger of whoever reads it on the request path**
+   (`control-plane/packages/store/migrations/001_users.sql`). Session,
+   artifact, attribution and replay tables go to the control-plane ledger.
+   Anything the gateway reads or writes per request goes to the gateway
+   ledger.
+
+## 4. Milestones
+
+Each exit criterion is written so it can fail. Where a criterion compares
+against enterprise output, the enterprise prod dump
+(`~/projects/tuneloop-enterprise/tuneloop-prod.dump`) supplies hook-uploaded
+transcripts of sessions the team also ran through the gateway. Check the
+overlap before relying on it.
+
+### E0 — Foundation: identity, a queue, a worker
+
+- **Identity on every request.**
+  - `api_keys` gains an optional `user_id`. Keys are gateway ledger, because
+    the gateway reads them.
+  - A header (name to decide, e.g. `x-tuneloop-user`) can carry an email
+    instead. It is resolved to a `users` row, creating a pending one the way
+    enterprise's `upsertPendingUser` does.
+  - Capture records the resolved user on the request. Today it keeps only
+    `key_prefix`, although `KeyIdentity` already holds `key_id`
+    (`crates/core/src/keys.rs`).
+- **A job queue and a worker.** `pg-boss` brings its own schema. The worker
+  becomes `control-plane/apps/worker`.
+- **Exit:**
+  - A request made with a per-person key records that person. A request with
+    an org key and the email header records the person the header names. A
+    request with neither records no user, and nothing fails.
+  - The worker runs a no-op job end to end.
+  - Migrations apply to a copy of the dev database (`createdb -T
+    tuneloop_router <copy>`), never to `tuneloop_router` itself first.
+- **Hands to E1/E2:** a user on every row that can have one.
+
+### E1 — Session start context, shipped early
+
+Ship it before attribution and replay need it. Like capture, it only records
+sessions from the day it's installed.
+
+- **An endpoint on the gateway,** authenticated with the gateway key. Agents
+  already reach the gateway; the control plane may not be reachable from
+  laptops. A table `session_context` (gateway ledger) holds one row per
+  session per start event.
+- **The hook** is a managed-settings snippet: a command using only `git` and
+  `curl`, with no `jq`. It sends:
+  - the same fields as Codex's `workspaces`: `remote_urls`, the full HEAD SHA,
+    and a dirty flag;
+  - the git root and every worktree path;
+  - the branch;
+  - the repo-local `git config user.email`;
+  - `git diff HEAD`, size-capped, skipping files named like secrets (the rule
+    `eval/taskreplay/mine/overlay.py` uses);
+  - the list of untracked files.
+- **SessionStart fires on startup, resume, clear and compaction.** Keep every
+  event, so a resumed session gets its new state.
+- **Codex rows** are written into the same table from the first user turn's
+  `x-codex-turn-metadata.workspaces`. Then the readers see one shape.
+- **Exit:**
+  - A Claude Code session started through the gateway with the hook gets a
+    `session_context` row whose SHA equals `git rev-parse HEAD`, and whose diff
+    applies cleanly to that commit.
+  - A Codex session gets a row from its header, with the same remote and SHA.
+  - A session without the hook gets no row, and nothing downstream fails.
+
+### E2 — Sessions rebuilt from capture
+
+Requests and blobs become the enterprise `Session` model
+(`tuneloop-enterprise/packages/core/src/core/model.ts`), as a fifth source
+format beside the four transcript parsers. Everything downstream then runs
+unchanged.
+
+- **Grouping.** Group by `(org_id, session_id, agent_id)`. Drop the agent's
+  own side calls using `harness_prompt_kind` (title generation, the security
+  monitor and the rest).
+- **History.** Every request re-sends the conversation, so a segment is its
+  last request plus every response.
+- **Decoding responses.** Responses are stored as the upstream sent them, not
+  as the client received them. Decode them with the gateway's own translators,
+  which already turn each provider's format into the client's.
+- **Compaction.** Detect it (nothing does today) and stitch the segments on
+  either side.
+- **Subagents.**
+  - Claude Code: the `x-claude-code-agent-id` lineage, joined to the parent's
+    Agent tool call.
+  - Codex: `thread_id` and the parent thread in its metadata.
+  - opencode: a child is a separate session. Match its first message to the
+    parent's `task` prompt.
+  - pi: no subagents.
+- **Session end.** There is no end event, so a session is ended after an idle
+  timeout. Ending enqueues the analysis job.
+- **Extra per-turn data the transcript never had:** the model that actually
+  served each turn, its route reason and its cost.
+- **Exit (parity):**
+  - For sessions present both as an enterprise upload and as gateway capture,
+    the rebuilt session matches on:
+    - user turns, by text;
+    - tool calls, by name and input;
+    - subagent count;
+    - token totals, within the gateway's own accounting.
+  - Every mismatch is listed and explained, or fixed.
+
+### E3 — The Sessions tab
+
+- **Port the analysis pipeline to the worker:** `segment-blocks`,
+  `classify-turns`, `block-outcomes` and `enrich-session`, with their tables:
+  `sessions`, `turns`, `turn_annotations`, `blocks` and the rest. All of them
+  gain `org_id`.
+- **Rewrite the session list and viewer in the control plane's React app.**
+  Scope them by org, then by team and person.
+- **Exit:**
+  - A session run through the gateway appears in the list within the idle
+    timeout plus one analysis run.
+  - Its viewer shows turns, tool calls, subagents, blocks, cost, and the
+    served model for each turn.
+  - A second org cannot see it (an isolation test).
+
+### E4 — GitHub, Jira, the Artifacts tab, cost per artifact
+
+- **Port the GitHub App and its pieces:**
+  - the webhook route and `pull_requests`/`webhook_deliveries`;
+  - installation tokens;
+  - an app-manifest setup flow, because each self-hosted install needs its
+    own App;
+  - `outcomes-git` and `github-pr`.
+- **Port Jira:** the webhook, the API client, `outcomes-ticket` and
+  `jira-ticket`.
+- **Port the artifact tables,** `block_artifacts`, and the Artifacts tab.
+- **Cost per artifact uses the gateway's recorded cost,** not costs estimated
+  from token counts.
+  - Until E6 it counts only explicit links: sessions that opened the PR,
+    touched the ticket, or were linked by hand.
+  - Don't publish the number before E6. Inferred links will change it.
+- **Exit:**
+  - A session that runs `gh pr create` shows that PR in Artifacts, charged
+    with that session's block spend.
+  - A PR merged on GitHub lands a `pull_requests` row through the webhook.
+  - A ticket key mentioned through the Jira tools links the ticket.
+
+### E5 — The replay driver, as a shared engine
+
+Port `eval/taskreplay/mine/snapshot_driver.py` and the planner it depends on.
+It is the engine for both shell-aware attribution (E6b) and Task Replay (E7).
+
+- **Inputs:**
+  - a rebuilt session (E2);
+  - its start context (E1), or the default branch at session start when
+    there is none;
+  - a repo mirror fetched through the GitHub App, including `refs/pull/*`.
+- **Runtime:**
+  - one container per session, with no network, from a small image: bash,
+    coreutils, git, Python, sed/perl, Node;
+  - real isolation in the hosted version (a sandboxed runtime such as gVisor),
+    because it runs commands taken from people's sessions;
+  - off the gateway's nodes.
+- **Output:** a diff after every file-changing step, so each changed line
+  keeps the time and block of the step that made it.
+- **Reads from the wire.** A Read's start line and line count are parsed from
+  the numbered text the model saw. Nothing on the wire says whether a read
+  covered the whole file, so a read cannot restore a file until something
+  does (open decision).
+- **Exit:**
+  - Replaying a session from its start context reproduces the content of its
+    later reads at a measured rate, and the rate is recorded.
+  - A session whose edits were made by `python3 - <<EOF` scripts yields those
+    edits in its diffs.
+
+### E6 — Line attribution, churn, defect rate
+
+- **E6a: port it as it is.**
+  - `authored-lines` (edit-tool inputs only), the `pr-attribution` job, the
+    ledger tables and `user_git_identities`.
+  - Repo identity comes from `session_context`'s remote, and repo-relative
+    paths from its git root and worktree paths. Committer matching uses its
+    repo-local email.
+  - Then churn. Defect rate needs both the ledger and Jira (E4).
+- **E6b: shell-aware attribution.**
+  - The authored-lines index also takes lines from E5's per-step diffs.
+  - This is the change that counts work done through scripts. In the team's
+    own sessions, 47% of file-changing calls were shell commands, mostly
+    Python `s.replace` scripts.
+- **Exit:**
+  - E6a: a merged PR whose lines the agent wrote with Edit credits that
+    session in the ledger.
+  - A merged PR whose lines came from a `python3 - <<EOF` replace credits
+    nobody under E6a and the session under E6b. That is the red→green pair.
+  - A session with no start context is skipped, with a reason, not
+    mis-attributed.
+
+### E7 — Task Replay
+
+Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
+
+- **Mining stages become jobs.** Their `tr_*` tables, created ad hoc in
+  `mine/db.py` today, move into migrations. So do the `taskreplay_*` tables
+  (enterprise 031–045).
+- **Mining reads rebuilt sessions (E2) and start context (E1)**, not uploaded
+  transcripts. History is passed as plain text, because Claude Code's native
+  resume needs the local JSONL.
+- **Remove the hard-coded repo registry and paths** (`mine/repos.py`,
+  `config.py`). The repo mirror replaces the operator's clones, and
+  GitHub App REST calls replace `gh`.
+- **Extend redaction** to the history and model inputs before mining any other
+  org's data (`GENERALIZING.md`).
+- **Sandboxes:** see open decision 4.
+- **Exit:**
+  - Tasks mined from gateway capture pass the existing gates: the
+    starting-state gate and the commit gate.
+  - On sessions that exist in both forms, yield is compared against mining
+    from uploaded transcripts. The gap is measured, not assumed.
+
+## 5. Order
+
+E0 → E1 and E2 together → E3 → E4 → E5 → E6a → E6b → E7.
+
+- E1 goes early only because its data is not retroactive.
+- E6a needs E4's PR events and E1's repo facts.
+- E6b and E7 need E5.
+
+## 6. What each agent sends today
+
+Measured on 2026-10-22 against the local gateway (spool `2026-10-22.tlr`).
+
+| | Working dir | Root | Remote | Commit | Branch | Uncommitted | Where |
+|---|---|---|---|---|---|---|---|
+| Codex 0.163 | ✓ | ✓ | ✓ | full SHA, every user turn | — | flag | `x-codex-turn-metadata.workspaces` |
+| Claude Code 2.1.308 | ✓ | — | — | short SHA | ✓ | file names | Prompt text; moved three times between 2.1.263 and 2.1.308 |
+| opencode 1.18.30 | ✓ | ✓ | — | — | — | — | `<env>` in the system prompt |
+| pi | ✓ | — | — | — | — | — | Last line of the system prompt |
+
+Notes:
+- pi's user-agent is `Anthropic/JS`, so the gateway labels its harness
+  "Anthropic JS".
+- Codex 0.163 bodies carry no `tools` key; tools arrive in an
+  `additional_tools` input item.
+- Codex sends its model calls from a background daemon, so a gateway key
+  exported in a terminal can silently go missing. Prefer `http_headers` over
+  `env_http_headers` in `deploy/CONNECT.md`.
+
+## 7. Open decisions
+
+1. **Where decoding happens.** Rebuilding sessions needs the gateway's
+   per-provider decoders, which are Rust. Recommended: a Rust step writes a
+   neutral transcript, and a TypeScript adapter maps it into the `Session`
+   model. The alternative is re-implementing the decoders in TypeScript.
+2. **Raw body retention.** Bodies grow with the square of session length and
+   are ~94% of stored bytes, with no retention policy today (`PLAN.md`). Once
+   sessions are rebuilt, keep the rebuilt form and expire raw bodies after N
+   days?
+3. **Untracked files in the start context.** A list only, or the contents of
+   small text files too?
+4. **Task Replay sandboxes.** Modal, or containers on our own infrastructure?
+   This depends on whether replay ships in the open-source repo or is a hosted
+   service (`oss_plan.md` §5).
+5. **One turn classifier.** Enterprise's `classify-turns.ts` copies the
+   router's classifier by hand and hardcodes the seed signals, so an org's own
+   signals cannot be replayed. After E3, one definition should feed both.
+6. **opencode and pi start state.** Use the default branch at session start,
+   or write a small plugin or extension for each?
+7. **Capture durability.** The 1024-entry capture queue drops records when it
+   fills, and the cluster spool sits on temporary pod storage. Neither
+   mattered while capture fed routing analysis. Both matter once capture is
+   the only copy of a session.
