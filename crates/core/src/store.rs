@@ -238,7 +238,6 @@ pub struct SessionClaim {
     pub max_attempts: i32,
     /// A session rebuilt by an older version is due again.
     pub parse_version: i32,
-    pub sources: Vec<String>,
     pub limit: i64,
 }
 
@@ -799,9 +798,8 @@ impl Store {
                        and (claimed_at is null
                             or claimed_at < now() - $3::double precision * interval '1 second')
                        and rebuild_attempts < $4
-                       and source = any($5)
                      order by last_request_at
-                     limit $6
+                     limit $5
                      for update skip locked
                  ) due
                  where s.org_id = due.org_id and s.session_id = due.session_id
@@ -811,7 +809,6 @@ impl Store {
                     &claim.parse_version,
                     &claim.lease.as_secs_f64(),
                     &claim.max_attempts,
-                    &claim.sources,
                     &claim.limit,
                 ],
             )
@@ -845,7 +842,8 @@ impl Store {
                         agent_id, turn_kind, model_upstream,
                         input_tokens, output_tokens, cache_read_tokens,
                         cache_creation_tokens, cache_creation_5m, cache_creation_1h,
-                        cost_usd, request_blob, response_blob
+                        cost_usd, request_blob, response_blob, provider_id,
+                        record -> 'request_headers', harness_prompt_kind, path
                    from requests
                   where org_id = $1 and session_id = $2 and received_at <= $3
                   order by received_at, id",
@@ -885,6 +883,12 @@ impl Store {
                     cost_usd: row.get(15),
                     request_blob: row.get(16),
                     response_blob: row.get(17),
+                    provider_id: row.get(18),
+                    request_headers: row
+                        .get::<_, Option<serde_json::Value>>(19)
+                        .unwrap_or_default(),
+                    harness_prompt_kind: row.get(20),
+                    path: row.get(21),
                     ..Default::default()
                 }
             })
@@ -1690,7 +1694,6 @@ mod postgres_backed {
             lease: std::time::Duration::from_secs(300),
             max_attempts: 3,
             parse_version: 1,
-            sources: vec!["claude-code".to_string()],
             limit: 10,
         }
     }
@@ -1771,6 +1774,18 @@ mod postgres_backed {
             .unwrap()
             .get(0);
         assert_eq!(count, 1);
+    }
+
+    /// Every client's sessions are rebuilt, not a list of known ones: a client
+    /// with no tool vocabulary still has a conversation.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_session_from_any_client_is_claimed() {
+        let (store, _schema) = migrated().await;
+        let mut record = in_session("r1", "s1", 3600);
+        record.harness = Some("hermes".into());
+        insert(&store, record).await;
+        assert_eq!(claimed_ids(&store).await, ["s1"]);
     }
 
     /// The exit criterion: two workers, and each idle session goes to exactly
@@ -1914,8 +1929,8 @@ mod postgres_backed {
             .await
             .unwrap();
         assert_eq!(turns.len(), 2);
-        assert!(turns[0].is_main_thread());
-        assert!(!turns[1].is_main_thread());
+        assert!(turns[0].is_read());
+        assert!(!turns[1].is_read());
         assert_eq!(turns[0].wire, "anthropic_messages");
         assert_eq!(turns[0].transport, "http");
         // No TTL split reported: the whole write is the 5m bucket.

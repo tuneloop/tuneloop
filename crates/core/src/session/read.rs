@@ -6,12 +6,15 @@
 
 use serde_json::Value;
 
+use super::responses::{self, Continues};
 use super::{messages, Item, RebuildError, Turn};
 use crate::config::Wire;
 
 pub struct Request {
-    /// The conversation so far, as the client sent it.
+    /// The conversation so far, as the client sent it -- or, when
+    /// `continues` is set, only what is new since the state it names.
     pub history: Vec<Item>,
+    pub continues: Option<Continues>,
     /// The agent's own call rather than the conversation, read from the body.
     ///
     /// The stored tag is not enough: rows captured before the turn reader
@@ -21,17 +24,135 @@ pub struct Request {
 }
 
 pub fn request(turn: &Turn) -> Result<Request, RebuildError> {
-    if !messages::is_messages(&turn.inbound_protocol) {
-        return Err(RebuildError::UnsupportedRequest {
-            inbound: turn.inbound_protocol.clone(),
-        });
-    }
+    let wire = match turn.client() {
+        Some(wire @ (Wire::AnthropicMessages | Wire::OpenaiResponses)) => wire,
+        _ => {
+            return Err(RebuildError::UnsupportedRequest {
+                inbound: turn.inbound_protocol.clone(),
+            })
+        }
+    };
     let body: Value =
         serde_json::from_slice(&turn.request_body).map_err(|_| RebuildError::BadRequestBody)?;
-    let history = messages::history(&body).ok_or(RebuildError::BadRequestBody)?;
+    let (history, continues) = match wire {
+        Wire::OpenaiResponses => (responses::history(&body), responses::continues(&body)),
+        _ => (messages::history(&body), None),
+    };
+    // Codex says in its metadata header which thread a request is on, and
+    // the turn reader reads it there.
+    let header = |name: &str| turn.request_headers.get(name).and_then(Value::as_str);
     let side_call = matches!(
-        crate::turn::read_of(Wire::AnthropicMessages, |_| None, &body).turn,
+        crate::turn::read_of(wire, header, &body).turn,
         crate::turn::Turn::Harness(_)
     );
-    Ok(Request { history, side_call })
+    Ok(Request {
+        history: history.ok_or(RebuildError::BadRequestBody)?,
+        continues,
+        side_call,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::model::ContentBlock;
+    use crate::session::Role;
+    use bytes::Bytes;
+    use serde_json::{json, Value};
+
+    fn codex(body: Value) -> Turn {
+        Turn {
+            inbound_protocol: "openai_responses".into(),
+            request_body: Bytes::from(body.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// One reply is several items and one round of results is one per call;
+    /// grouped back, a Responses history reads message for message like a
+    /// Messages one. What Codex injects in the user's role is context.
+    #[test]
+    fn a_responses_history_is_grouped_into_the_messages_it_amounts_to() {
+        let request = request(&codex(json!({"model": "gpt-6.1-sol", "store": false, "input": [
+            {"type": "additional_tools", "tools": []},
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "You are Codex."}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix the build"}]},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "look first"}], "encrypted_content": "x"},
+            {"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "await tools.exec_command({cmd: 'ls'})"},
+            {"type": "function_call", "call_id": "c2", "name": "read", "namespace": "mcp__files", "arguments": "{\"path\":\"a.rs\"}"},
+            {"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"},
+            {"type": "function_call_output", "call_id": "c2", "output": "fn a() {}"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Fixed."}]}
+        ]})))
+        .unwrap();
+
+        let roles: Vec<Role> = request.history.iter().map(|i| i.role).collect();
+        assert_eq!(
+            roles,
+            [
+                Role::Context,
+                Role::Context,
+                Role::User,
+                Role::Assistant,
+                Role::User,
+                Role::Assistant
+            ]
+        );
+        assert_eq!(
+            request.history[3].blocks,
+            [
+                ContentBlock::Thinking {
+                    text: "look first".into()
+                },
+                ContentBlock::ToolUse {
+                    id: "c1".into(),
+                    name: "exec".into(),
+                    input: json!("await tools.exec_command({cmd: 'ls'})")
+                },
+                ContentBlock::ToolUse {
+                    id: "c2".into(),
+                    name: "mcp__files__read".into(),
+                    input: json!({"path": "a.rs"})
+                },
+            ]
+        );
+        assert_eq!(
+            request.history[4].blocks.len(),
+            2,
+            "one message for the round"
+        );
+        assert_eq!(request.continues, None);
+    }
+
+    /// Rows from before the format names settled record `anthropic` for a
+    /// request to `/v1/responses`. The path is what the gateway routed on.
+    #[test]
+    fn the_path_says_what_format_a_request_is_in() {
+        let mut turn = codex(json!({"model": "gpt-6.1-sol", "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+        ]}));
+        turn.inbound_protocol = "anthropic".into();
+        turn.path = "/v1/responses".into();
+        let request = request(&turn).unwrap();
+        assert_eq!(request.history.len(), 1);
+        assert_eq!(request.history[0].role, Role::User);
+    }
+
+    #[test]
+    fn a_chained_request_says_what_it_continues() {
+        let after = request(&codex(
+            json!({"previous_response_id": "resp_9", "input": []}),
+        ))
+        .unwrap();
+        assert_eq!(after.continues, Some(Continues::Response("resp_9".into())));
+        let kept = request(&codex(
+            json!({"conversation": {"id": "conv_1"}, "input": []}),
+        ))
+        .unwrap();
+        assert_eq!(
+            kept.continues,
+            Some(Continues::Conversation("conv_1".into()))
+        );
+    }
 }

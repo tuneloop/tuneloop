@@ -165,6 +165,19 @@ pub struct Project {
     pub branch: Option<String>,
 }
 
+/// A subagent spawned in this session, linked to the call that spawned it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentMeta {
+    pub agent_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Raw {
@@ -189,5 +202,7 @@ pub struct Session {
     pub tokens: TokenUsage,
     pub events: Vec<Event>,
     pub tool_calls: Vec<ToolCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Vec<SubagentMeta>>,
     pub raw: Raw,
 }

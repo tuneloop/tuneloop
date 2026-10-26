@@ -7,14 +7,6 @@ use serde_json::Value;
 use super::model::ContentBlock;
 use super::{Item, Role};
 
-/// The format's names, on either side. `anthropic` is the spelling on rows
-/// captured before the rename to `anthropic_messages`.
-const SPELLINGS: &[&str] = &["anthropic", "anthropic_messages"];
-
-pub fn is_messages(name: &str) -> bool {
-    SPELLINGS.contains(&name)
-}
-
 /// A request's history, or `None` for a body that has none.
 ///
 /// `system`-role entries are left out. Claude Code adds notes to what it sends

@@ -4,17 +4,21 @@
 //! the requests and whichever provider answered them.
 //!
 //! Every request re-sends the conversation so far, so the conversation is the
-//! last request's history plus its reply. Two things make it more than that:
+//! last request's history plus its reply. Three things make it more than that:
 //!
 //! - **The replies are the ground truth for the assistant side.** A client
 //!   re-sends its own copy of each reply, which can differ from what the model
 //!   produced. The reply also carries what the copy cannot: the model that
-//!   served it, its usage and its cost. So the reply to request *k* is placed
-//!   at the position request *k+1* puts its copy, and wins.
+//!   served it, its usage and its cost. So where a request carries its copy
+//!   of a reply, the reply is kept.
 //! - **Each message is taken from the first request that carried it.** A
 //!   client may rewrite history it re-sends -- Claude Code clears old tool
 //!   results to save context -- and the first copy is what the model actually
 //!   read at the time.
+//! - **A history is not only ever appended to.** Claude Code has inserted
+//!   messages before earlier replies, and drops a reply it did not keep. So a
+//!   request's history is matched to what came before by identity -- a tool
+//!   call or result by its id, anything else by its text -- not by position.
 //!
 //! Only the main thread is assembled here: the agent's own side calls are not
 //! the conversation, and subagents are joined in a later slice
@@ -25,11 +29,13 @@ use std::collections::HashMap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::claude_code::map_action;
+use super::claude_code::{self, MappedAction};
 use super::model::{
-    AssistantMessage, ContentBlock, Event, Project, Raw, Session, SystemEvent, TokenUsage,
-    ToolCall, ToolResult, UserMessage,
+    AssistantMessage, CanonicalAction, ContentBlock, Event, Project, Raw, Session, SubagentMeta,
+    SystemEvent, TokenUsage, ToolCall, ToolResult, UserMessage,
 };
+use super::responses::Continues;
+use super::{codex, opencode, pi};
 use super::{decode, read, Item, RebuildError, Role, Turn, PARSE_VERSION};
 use crate::store::{RebuiltSession, SessionOutcome};
 use crate::time::iso8601_of;
@@ -42,10 +48,193 @@ struct Placed {
     served: Option<Served>,
 }
 
+/// What two copies of one message have in common, whatever else a client
+/// changed: the ids of its tool calls or results, which survive Claude Code
+/// clearing a result's content, or else its text.
+#[derive(PartialEq)]
+enum Identity<'a> {
+    Calls(Vec<&'a str>),
+    Results(Vec<&'a str>),
+    Text(Vec<&'a str>),
+}
+
+fn identity(item: &Item) -> (Role, Identity<'_>) {
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    let mut text = Vec::new();
+    for block in &item.blocks {
+        match block {
+            ContentBlock::ToolUse { id, .. } => calls.push(id.as_str()),
+            ContentBlock::ToolResult { tool_use_id, .. } => results.push(tool_use_id.as_str()),
+            ContentBlock::Text { text: t } => text.push(t.trim()),
+            ContentBlock::Thinking { .. } => {}
+        }
+    }
+    let identity = if !calls.is_empty() {
+        Identity::Calls(calls)
+    } else if !results.is_empty() {
+        Identity::Results(results)
+    } else {
+        Identity::Text(text)
+    };
+    (item.role, identity)
+}
+
 struct Served {
+    /// The provider's id for the reply, which a chained request names.
+    id: Option<String>,
     model: Option<String>,
     usage: TokenUsage,
     cost_usd: Option<f64>,
+}
+
+/// One lineage's history: the main thread's, or one subagent's.
+#[derive(Default)]
+struct Thread {
+    /// Histories the client stopped carrying altogether, each with what
+    /// followed it: `history_break` where a compaction or a `/clear` began
+    /// again without it, `history_gap` where a request leaned on state the
+    /// gateway never saw.
+    finished: Vec<(Vec<Placed>, &'static str)>,
+    /// The history as of the last request placed.
+    current: Vec<Placed>,
+    /// The agent summarised this thread's conversation, and the next history
+    /// is expected to begin again from the summary.
+    compacting: bool,
+}
+
+impl Thread {
+    /// Its events: each history, with the break that came between.
+    fn events(self, agent: Option<&str>) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut before: Option<&'static str> = None;
+        let segments = self
+            .finished
+            .into_iter()
+            .map(|(segment, after)| (segment, Some(after)))
+            .chain(std::iter::once((self.current, None)));
+        for (segment, after) in segments {
+            if let Some(subtype) = before {
+                events.push(Event::System(SystemEvent {
+                    ts: segment.first().map(|placed| iso8601_of(placed.at_ms)),
+                    is_sidechain: agent.is_some(),
+                    subtype: Some(subtype.to_string()),
+                    text: None,
+                }));
+            }
+            events.extend(segment.iter().map(|placed| event_of(placed, agent)));
+            before = after;
+        }
+        events
+    }
+
+    /// What it was first asked: a subagent's task, as its spawner sent it.
+    fn first_ask(&self) -> Option<String> {
+        let first = self
+            .finished
+            .first()
+            .map(|(segment, _)| segment)
+            .unwrap_or(&self.current);
+        first
+            .iter()
+            .find(|placed| placed.item.role == Role::User)
+            .map(|placed| text_of(&placed.item.blocks))
+    }
+
+    /// Place a request's history, and the reply to it.
+    fn place(&mut self, turn: &Turn, request: read::Request, reply: decode::Reply) {
+        // A request that leans on provider-held state sent only what is new.
+        // The rest is what this rebuild placed up to the state it names.
+        let served_as = |placed: &Placed, id: &str| {
+            placed.served.as_ref().and_then(|s| s.id.as_deref()) == Some(id)
+        };
+        let sent: Vec<Item> = match &request.continues {
+            None => request.history,
+            Some(continues) => {
+                let upto = match continues {
+                    Continues::Response(id) => self
+                        .current
+                        .iter()
+                        .position(|p| served_as(p, id))
+                        .map(|at| at + 1),
+                    Continues::Conversation(_) => Some(self.current.len()),
+                };
+                match upto {
+                    Some(upto) => self.current[..upto]
+                        .iter()
+                        .map(|placed| placed.item.clone())
+                        .chain(request.history)
+                        .collect(),
+                    None => {
+                        let before = std::mem::take(&mut self.current);
+                        self.finished.push((before, "history_gap"));
+                        request.history
+                    }
+                }
+            }
+        };
+
+        // Where each sent item was placed before, if it was.
+        let mut from = 0;
+        let matched: Vec<Option<usize>> = sent
+            .iter()
+            .map(|item| {
+                let found = self.current[from..]
+                    .iter()
+                    .position(|placed| identity(&placed.item) == identity(item))
+                    .or_else(|| {
+                        // A reply whose copy does not read the same -- an
+                        // encoder that named a call differently live -- is
+                        // still the reply at this point in the history.
+                        let next = self.current.get(from)?;
+                        (item.role == Role::Assistant && next.served.is_some()).then_some(0)
+                    });
+                found.map(|offset| {
+                    from += offset + 1;
+                    from - 1
+                })
+            })
+            .collect();
+
+        let mut before: Vec<Option<Placed>> = std::mem::take(&mut self.current)
+            .into_iter()
+            .map(Some)
+            .collect();
+        if !before.is_empty() && matched.iter().all(Option::is_none) {
+            // Nothing carried over: a new history, not a changed one.
+            let after = if self.compacting {
+                "compact_boundary"
+            } else {
+                "history_break"
+            };
+            self.finished
+                .push((before.drain(..).flatten().collect(), after));
+        }
+        let mut history: Vec<Placed> = sent
+            .into_iter()
+            .zip(matched)
+            .map(|(item, at)| match at.and_then(|at| before[at].take()) {
+                Some(placed) => placed,
+                None => Placed {
+                    item,
+                    at_ms: turn.received_at_ms,
+                    served: None,
+                },
+            })
+            .collect();
+        history.push(Placed {
+            item: reply.item,
+            at_ms: turn.received_at_ms + turn.duration_ms,
+            served: Some(Served {
+                id: reply.id,
+                model: reply.model,
+                usage: turn.usage,
+                cost_usd: turn.cost_usd,
+            }),
+        });
+        self.current = history;
+        self.compacting = false;
+    }
 }
 
 /// Rebuild one session from its turns, in the order they were received.
@@ -65,11 +254,11 @@ pub fn rebuild(source: &str, session_id: &str, turns: &[Turn]) -> Result<Session
 pub struct Rebuilder {
     source: String,
     session_id: String,
-    /// Each one unbroken history. A new one starts wherever the client
-    /// stopped re-sending what came before.
-    segments: Vec<Vec<Placed>>,
+    main: Thread,
+    /// Each subagent's own thread, by its id, in the order they first spoke.
+    subagents: Vec<(String, Thread)>,
     hash: Sha256,
-    /// The main thread's first request and last reply.
+    /// The first request read and the last reply, across every thread.
     span: Option<(u64, u64)>,
     /// Every turn's, side calls and subagents included.
     cost_usd: Option<f64>,
@@ -89,20 +278,24 @@ impl Rebuilder {
         Self {
             source: source.to_string(),
             session_id: session_id.to_string(),
-            segments: vec![Vec::new()],
+            main: Thread::default(),
+            subagents: Vec::new(),
             hash,
             span: None,
             cost_usd: None,
         }
     }
 
-    /// The next turn. A turn whose tags put it off the main thread is counted
-    /// and not read, so its bodies may be left empty.
+    /// The next turn. A turn tagged as a side call is counted and not read,
+    /// so its bodies may be left empty.
     pub fn push(&mut self, turn: &Turn) -> Result<(), RebuildError> {
         if let Some(cost) = turn.cost_usd {
             *self.cost_usd.get_or_insert(0.0) += cost;
         }
-        if !turn.is_main_thread() {
+        if turn.harness_prompt_kind.as_deref() == Some("conversation_summary") {
+            self.thread(&turn.agent_id).compacting = true;
+        }
+        if !turn.is_read() {
             return Ok(());
         }
 
@@ -124,38 +317,23 @@ impl Rebuilder {
         let Some(reply) = decode::reply(turn)? else {
             return Ok(());
         };
-
-        let sent = &request.history;
-        let history = self.segments.last_mut().expect("never empty");
-        // The same history sent again, one short of where it had got to: the
-        // client did not keep the last reply, and this request replaces it.
-        if sent.len() + 1 == history.len()
-            && history.last().is_some_and(|placed| placed.served.is_some())
-        {
-            history.pop();
-        }
-        if sent.len() < history.len() || !same_roles(history, sent) {
-            self.segments.push(Vec::new());
-        }
-
-        let history = self.segments.last_mut().expect("never empty");
-        for item in &sent[history.len()..] {
-            history.push(Placed {
-                item: item.clone(),
-                at_ms: turn.received_at_ms,
-                served: None,
-            });
-        }
-        history.push(Placed {
-            item: reply.item,
-            at_ms: end,
-            served: Some(Served {
-                model: reply.model,
-                usage: turn.usage,
-                cost_usd: turn.cost_usd,
-            }),
-        });
+        self.thread(&turn.agent_id).place(turn, request, reply);
         Ok(())
+    }
+
+    /// The thread a lineage's turns go to: the main thread's, or a subagent's.
+    fn thread(&mut self, agent: &Option<String>) -> &mut Thread {
+        let Some(agent) = agent else {
+            return &mut self.main;
+        };
+        let at = match self.subagents.iter().position(|(id, _)| id == agent) {
+            Some(at) => at,
+            None => {
+                self.subagents.push((agent.clone(), Thread::default()));
+                self.subagents.len() - 1
+            }
+        };
+        &mut self.subagents[at].1
     }
 
     pub fn finish(self) -> Result<(Session, Totals), RebuildError> {
@@ -163,17 +341,16 @@ impl Rebuilder {
             return Err(RebuildError::Empty);
         };
 
-        let mut events = Vec::new();
-        for (n, segment) in self.segments.iter().enumerate() {
-            if n > 0 {
-                events.push(Event::System(SystemEvent {
-                    ts: segment.first().map(|placed| iso8601_of(placed.at_ms)),
-                    is_sidechain: false,
-                    subtype: Some("history_break".into()),
-                    text: None,
-                }));
-            }
-            events.extend(segment.iter().map(event_of));
+        // The main thread, then each subagent's, as enterprise merges them.
+        let firsts: Vec<Option<String>> = self
+            .subagents
+            .iter()
+            .map(|(_, thread)| thread.first_ask())
+            .collect();
+        let mut events = self.main.events(None);
+        let ids: Vec<String> = self.subagents.iter().map(|(id, _)| id.clone()).collect();
+        for (id, thread) in self.subagents {
+            events.extend(thread.events(Some(&id)));
         }
         if !events.iter().any(|e| matches!(e, Event::Assistant(_))) {
             return Err(RebuildError::NeverAnswered);
@@ -192,6 +369,9 @@ impl Rebuilder {
             }
         }
 
+        let vocabulary = Vocabulary::of(&self.source);
+        let tool_calls = tool_calls(vocabulary, &events);
+        let subagents = linked(&ids, &firsts, &tool_calls);
         let session = Session {
             id: format!("{}:{}", self.source, self.session_id),
             session_id: self.session_id.clone(),
@@ -202,8 +382,9 @@ impl Rebuilder {
             ended_at: Some(iso8601_of(ended_ms)),
             models,
             tokens,
-            tool_calls: tool_calls(&events),
+            tool_calls,
             events,
+            subagents: (!subagents.is_empty()).then_some(subagents),
             raw: Raw {
                 path: "gateway".into(),
                 content_hash: hex::encode(self.hash.finalize()),
@@ -255,42 +436,43 @@ fn provider_of(source: &str) -> &'static str {
     }
 }
 
-/// Whether a request re-sends the history so far, role for role. A compaction
-/// can keep the count and change everything, so the count alone is not enough.
-fn same_roles(history: &[Placed], sent: &[Item]) -> bool {
-    history
+fn text_of(blocks: &[ContentBlock]) -> String {
+    blocks
         .iter()
-        .zip(sent)
-        .all(|(placed, item)| placed.item.role == item.role)
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn event_of(placed: &Placed) -> Event {
+/// An item as an event: a subagent's, `agent`, as a sidechain.
+fn event_of(placed: &Placed, agent: Option<&str>) -> Event {
     let ts = Some(iso8601_of(placed.at_ms));
     let blocks = placed.item.blocks.clone();
+    let is_sidechain = agent.is_some();
+    let agent_id = agent.map(str::to_string);
     match placed.item.role {
-        Role::User => {
-            let text = blocks
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            Event::User(UserMessage {
-                ts,
-                is_sidechain: false,
-                agent_id: None,
-                text,
-                blocks,
-            })
-        }
+        Role::User => Event::User(UserMessage {
+            ts,
+            is_sidechain,
+            agent_id,
+            text: text_of(&blocks),
+            blocks,
+        }),
+        Role::Context => Event::System(SystemEvent {
+            ts,
+            is_sidechain,
+            subtype: Some("context".into()),
+            text: Some(text_of(&blocks)),
+        }),
         Role::Assistant => {
             let served = placed.served.as_ref();
             Event::Assistant(AssistantMessage {
                 ts,
-                is_sidechain: false,
-                agent_id: None,
+                is_sidechain,
+                agent_id,
                 model: served.and_then(|s| s.model.clone()),
                 blocks,
                 usage: served.map(|s| s.usage).unwrap_or_default(),
@@ -300,9 +482,118 @@ fn event_of(placed: &Placed) -> Event {
     }
 }
 
+/// Each subagent, linked to the call that spawned it.
+///
+/// By the rule enterprise links Codex's by -- the spawn whose result names
+/// the subagent -- and otherwise by Claude Code's `Agent` call, whose prompt
+/// is the subagent's first message. One call spawns one subagent.
+fn linked(ids: &[String], firsts: &[Option<String>], calls: &[ToolCall]) -> Vec<SubagentMeta> {
+    let spawns: Vec<&ToolCall> = calls
+        .iter()
+        .filter(|call| call.action == CanonicalAction::TaskSpawn && !call.is_sidechain)
+        .collect();
+    let mut used: Vec<&str> = Vec::new();
+    ids.iter()
+        .zip(firsts)
+        .map(|(id, first)| {
+            let unused = |call: &&&ToolCall| !used.contains(&call.id.as_str());
+            let named = |call: &&&ToolCall| {
+                call.result.raw.as_ref().is_some_and(|raw| match raw {
+                    Value::String(text) => text.contains(id.as_str()),
+                    other => other.to_string().contains(id.as_str()),
+                })
+            };
+            let prompted = |call: &&&ToolCall| {
+                let prompt = call.input.get("prompt").and_then(Value::as_str);
+                matches!((prompt, first), (Some(p), Some(f)) if !p.trim().is_empty() && f.contains(p.trim()))
+            };
+            let spawn = spawns
+                .iter()
+                .filter(unused)
+                .find(named)
+                .or_else(|| spawns.iter().filter(unused).find(prompted));
+            if let Some(spawn) = spawn {
+                used.push(&spawn.id);
+            }
+            let string = |key: &str| {
+                spawn
+                    .and_then(|call| call.input.get(key))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            SubagentMeta {
+                agent_id: id.clone(),
+                agent_type: string("subagent_type"),
+                description: string("description")
+                    .or_else(|| string("task_name").map(|name| name.replace('_', " "))),
+                tool_use_id: spawn.map(|call| call.id.clone()),
+            }
+        })
+        .collect()
+}
+
+/// How a harness names its tools and says one failed.
+#[derive(Clone, Copy)]
+enum Vocabulary {
+    ClaudeCode,
+    Codex,
+    OpenCode,
+    /// pi, which reaches the gateway through the Anthropic JS SDK and so is
+    /// labelled `Anthropic`.
+    Pi,
+    /// A client with no vocabulary of its own: its tools are not classified,
+    /// rather than read as some other harness's.
+    Unknown,
+}
+
+impl Vocabulary {
+    fn of(source: &str) -> Self {
+        match source {
+            "claude-code" => Vocabulary::ClaudeCode,
+            "codex" => Vocabulary::Codex,
+            "opencode" => Vocabulary::OpenCode,
+            "Anthropic" => Vocabulary::Pi,
+            _ => Vocabulary::Unknown,
+        }
+    }
+
+    fn map(self, name: &str, input: &Value) -> MappedAction {
+        match self {
+            Vocabulary::ClaudeCode => claude_code::map_action(name, input),
+            Vocabulary::Codex => codex::map_action(name, input),
+            Vocabulary::OpenCode => opencode::map_action(name, input),
+            Vocabulary::Pi => pi::map_action(name, input),
+            Vocabulary::Unknown => MappedAction {
+                action: CanonicalAction::Other,
+                target: Default::default(),
+                name: None,
+            },
+        }
+    }
+
+    fn input(self, mapped: &MappedAction, input: &Value) -> Value {
+        match self {
+            Vocabulary::Codex => codex::input_of(mapped, input),
+            _ => input.clone(),
+        }
+    }
+
+    /// The others flag a failed result; Codex says so only in the output.
+    fn failed(self, flagged: bool, output: &Value) -> bool {
+        flagged
+            || match self {
+                Vocabulary::Codex => match output {
+                    Value::String(text) => codex::failed(text),
+                    other => codex::failed(&other.to_string()),
+                },
+                _ => false,
+            }
+    }
+}
+
 /// Every `tool_use`, joined to its `tool_result` and classified. A call with
-/// no result reads as succeeded, as it does in enterprise's adapter.
-fn tool_calls(events: &[Event]) -> Vec<ToolCall> {
+/// no result reads as succeeded, as it does in enterprise's adapters.
+fn tool_calls(vocabulary: Vocabulary, events: &[Event]) -> Vec<ToolCall> {
     let mut results: HashMap<&str, (bool, &Value)> = HashMap::new();
     for event in events {
         if let Event::User(message) = event {
@@ -328,21 +619,22 @@ fn tool_calls(events: &[Event]) -> Vec<ToolCall> {
             let ContentBlock::ToolUse { id, name, input } = block else {
                 continue;
             };
-            let mapped = map_action(name, input);
+            let mapped = vocabulary.map(name, input);
             let result = results.get(id.as_str());
-            let is_error = result.is_some_and(|(is_error, _)| *is_error);
+            let is_error =
+                result.is_some_and(|(flagged, output)| vocabulary.failed(*flagged, output));
             calls.push(ToolCall {
                 id: id.clone(),
+                input: vocabulary.input(&mapped, input),
                 name: mapped.name.unwrap_or_else(|| name.clone()),
                 action: mapped.action,
-                input: input.clone(),
                 target: mapped.target,
                 result: ToolResult {
                     ok: !is_error,
                     is_error,
                     raw: result.map(|(_, content)| (*content).clone()),
                 },
-                is_sidechain: false,
+                is_sidechain: message.is_sidechain,
                 ts: message.ts.clone(),
             });
         }
@@ -588,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn side_calls_and_subagents_are_not_the_main_thread() {
+    fn side_calls_are_not_the_conversation() {
         let mut turns = two_turns();
         let mut title = turn(
             1_000,
@@ -596,24 +888,123 @@ mod tests {
             &reply(json!([{"type": "text", "text": "Bug fix"}])),
         );
         title.turn_kind = Some("harness".into());
-        let mut subagent = turn(
-            1_500,
-            json!([{"role": "user", "content": "search the repo"}]),
-            &reply(json!([{"type": "text", "text": "found it"}])),
-        );
-        subagent.agent_id = Some("agent_1".into());
-        subagent.turn_kind = Some("subagent".into());
         turns.insert(1, title);
-        turns.insert(2, subagent);
 
-        assert!(!turns[1].is_main_thread());
-        assert!(!turns[2].is_main_thread());
+        assert!(!turns[1].is_read());
+        // Nor is counting a request's tokens, which Claude Code does with the
+        // session's id on it.
+        let mut count = turns[0].clone();
+        count.path = "/v1/messages/count_tokens".into();
+        assert!(!count.is_read());
         let session = rebuild("claude-code", "s1", &turns).unwrap();
         assert_eq!(kinds(&session), ["user", "assistant", "user", "assistant"]);
         assert_eq!(
             session.tokens.input, 200,
             "side calls are not the session's tokens"
         );
+    }
+
+    /// A subagent is its own thread in the same session: placed apart from
+    /// the main thread, marked as a sidechain, and linked to the `Agent` call
+    /// that spawned it -- the one whose prompt is the subagent's first message.
+    #[test]
+    fn a_subagent_is_a_sidechain_linked_to_the_call_that_spawned_it() {
+        let spawn = json!({"type": "tool_use", "id": "tu_a", "name": "Agent", "input": {
+            "description": "find the bug", "prompt": "Find where the writer drops records.", "subagent_type": "Explore"
+        }});
+        let sub = |at: u64, messages: Value, text: &str| {
+            let mut t = turn(
+                at,
+                messages,
+                &reply(json!([{"type": "text", "text": text}])),
+            );
+            t.agent_id = Some("ag_1".into());
+            t.turn_kind = Some("subagent".into());
+            t.usage.input = 7;
+            t
+        };
+        let turns = vec![
+            turn(0, json!([ask()]), &reply(json!([spawn]))),
+            sub(
+                500,
+                json!([{"role": "user", "content": "Find where the writer drops records."}]),
+                "In drain_once.",
+            ),
+            turn(
+                2_000,
+                json!([ask(), {"role": "assistant", "content": [spawn]},
+                       {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_a", "content": "In drain_once."}]}]),
+                &reply(json!([{"type": "text", "text": "Fixed."}])),
+            ),
+        ];
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+
+        assert_eq!(
+            kinds(&session),
+            [
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "user",
+                "assistant"
+            ]
+        );
+        let sidechain: Vec<(bool, Option<&str>)> = session.events[4..]
+            .iter()
+            .map(|e| match e {
+                Event::User(u) => (u.is_sidechain, u.agent_id.as_deref()),
+                Event::Assistant(a) => (a.is_sidechain, a.agent_id.as_deref()),
+                Event::System(_) => panic!("no system event"),
+            })
+            .collect();
+        assert_eq!(sidechain, [(true, Some("ag_1")), (true, Some("ag_1"))]);
+        assert_eq!(
+            session.tokens.input, 207,
+            "a subagent's tokens are the session's"
+        );
+
+        let subagents = session.subagents.as_ref().expect("one subagent");
+        assert_eq!(subagents.len(), 1);
+        assert_eq!(subagents[0].agent_id, "ag_1");
+        assert_eq!(subagents[0].tool_use_id.as_deref(), Some("tu_a"));
+        assert_eq!(subagents[0].description.as_deref(), Some("find the bug"));
+        assert_eq!(subagents[0].agent_type.as_deref(), Some("Explore"));
+    }
+
+    /// Codex names the spawned thread in `spawn_agent`'s result, which is how
+    /// enterprise links the two.
+    #[test]
+    fn a_codex_subagent_is_linked_by_the_thread_its_spawn_returned() {
+        let spawn = json!({"type": "function_call", "call_id": "c9", "name": "spawn_agent", "arguments": "{\"task_name\":\"audit_codex\"}"});
+        let spawned = json!({"type": "function_call_output", "call_id": "c9", "output": "{\"agent_id\":\"th_2\"}"});
+        let mut child = codex(
+            500,
+            json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Audit it."}]}]),
+            &[done()],
+            "resp_c",
+        );
+        child.agent_id = Some("th_2".into());
+        let turns = vec![
+            codex(
+                0,
+                json!([codex_ask()]),
+                std::slice::from_ref(&spawn),
+                "resp_1",
+            ),
+            child,
+            codex(
+                2_000,
+                json!([codex_ask(), spawn, spawned]),
+                &[done()],
+                "resp_2",
+            ),
+        ];
+        let session = rebuild("codex", "s1", &turns).unwrap();
+        let subagents = session.subagents.as_ref().expect("one subagent");
+        assert_eq!(subagents[0].agent_id, "th_2");
+        assert_eq!(subagents[0].tool_use_id.as_deref(), Some("c9"));
+        assert_eq!(subagents[0].description.as_deref(), Some("audit codex"));
     }
 
     /// A suggestion that runs a tool continues in a second call, and rows
@@ -675,6 +1066,29 @@ mod tests {
         assert_eq!(user(&session, 0).text, "fix the bug");
     }
 
+    /// Claude Code has inserted messages into the history it re-sends -- a
+    /// note naming the skills and the date, placed before the first reply --
+    /// so a history is not only ever appended to. Seen on a September
+    /// session, read as the history breaking and its first exchange twice.
+    #[test]
+    fn a_message_the_client_inserts_into_its_history_does_not_break_it() {
+        let mut turns = two_turns();
+        let note = json!({"role": "user", "content": [{"type": "text", "text": "Skills available: tdd. Today's date is 2026-09-21."}]});
+        turns[1].request_body = Bytes::from(
+            json!({"model": "claude-opus-5", "messages": [ask(), note, reading_copy(), tool_result()]}).to_string(),
+        );
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        assert_eq!(
+            kinds(&session),
+            ["user", "user", "assistant", "user", "assistant"]
+        );
+        assert_eq!(
+            assistant(&session, 0).model.as_deref(),
+            Some("claude-opus-5"),
+            "the reply, not the client's copy"
+        );
+    }
+
     /// Claude Code adds `system`-role notes to the conversation it sends, and
     /// a note in one request need not be in the next. A note is not a turn:
     /// counted as one, it shifts every position after it and reads as the
@@ -708,6 +1122,169 @@ mod tests {
         turns.push(looped);
         let session = rebuild("claude-code", "s1", &turns).unwrap();
         assert_eq!(kinds(&session), ["user", "assistant", "user", "assistant"]);
+    }
+
+    /// A Codex turn: its `input` so far, and the reply's finished items.
+    fn codex(at: u64, input: Value, output: &[Value], id: &str) -> Turn {
+        let mut events = vec![json!({"type": "response.created", "response": {"id": id}})];
+        for (n, item) in output.iter().enumerate() {
+            events.push(
+                json!({"type": "response.output_item.done", "output_index": n, "item": item}),
+            );
+        }
+        events.push(json!({"type": "response.completed", "response": {"id": id, "status": "completed", "model": "gpt-6.1-sol", "output": []}}));
+        Turn {
+            received_at_ms: T0 + at,
+            duration_ms: 500,
+            status: 200,
+            inbound_protocol: "openai_responses".into(),
+            wire: "openai_responses".into(),
+            transport: "http".into(),
+            provider_id: "openai".into(),
+            model_upstream: "gpt-6.1-sol".into(),
+            request_blob: Some(format!("req{at}")),
+            response_blob: Some(format!("resp{at}")),
+            request_body: Bytes::from(
+                json!({"model": "gpt-6.1-sol", "store": false, "input": input}).to_string(),
+            ),
+            response_body: Bytes::from(
+                events
+                    .iter()
+                    .map(|e| format!("data: {e}\n\n"))
+                    .collect::<String>(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn developer() -> Value {
+        json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "You are Codex."}]})
+    }
+
+    fn codex_ask() -> Value {
+        json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "list the files"}]})
+    }
+
+    fn ls_call() -> Value {
+        json!({"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{\"cmd\":\"ls\"}"})
+    }
+
+    fn ls_output() -> Value {
+        json!({"type": "function_call_output", "call_id": "c1", "output": "a.rs"})
+    }
+
+    fn done() -> Value {
+        json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "One file."}]})
+    }
+
+    #[test]
+    fn a_codex_session_is_rebuilt_from_its_responses_requests() {
+        let turns = vec![
+            codex(0, json!([developer(), codex_ask()]), &[ls_call()], "resp_1"),
+            codex(
+                2_000,
+                json!([developer(), codex_ask(), ls_call(), ls_output()]),
+                &[done()],
+                "resp_2",
+            ),
+        ];
+        let session = rebuild("codex", "s1", &turns).unwrap();
+        assert_eq!(session.provider, "openai");
+        assert_eq!(
+            kinds(&session),
+            ["system", "user", "assistant", "user", "assistant"]
+        );
+        assert_eq!(assistant(&session, 0).model.as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(session.tool_calls.len(), 1);
+        assert_eq!(session.tool_calls[0].result.raw, Some(json!("a.rs")));
+    }
+
+    /// Each harness names its tools its own way, and Codex reports a failure
+    /// only in the output.
+    #[test]
+    fn a_codex_sessions_tools_are_read_in_codexs_vocabulary() {
+        let failed = json!({"type": "function_call_output", "call_id": "c1", "output": "Process exited with code 1\nls: no such file"});
+        let turns = vec![
+            codex(0, json!([codex_ask()]), &[ls_call()], "resp_1"),
+            codex(
+                2_000,
+                json!([codex_ask(), ls_call(), failed]),
+                &[done()],
+                "resp_2",
+            ),
+        ];
+        let session = rebuild("codex", "s1", &turns).unwrap();
+        let call = &session.tool_calls[0];
+        assert_eq!(call.action, CanonicalAction::Shell);
+        assert_eq!(call.target.command.as_deref(), Some("ls"));
+        assert!(call.result.is_error);
+    }
+
+    /// opencode and pi name their tools in lower case, and any other client
+    /// is read with no vocabulary at all rather than with someone else's.
+    #[test]
+    fn each_client_is_read_in_its_own_vocabulary() {
+        let bash =
+            json!({"type": "tool_use", "id": "tu_b", "name": "bash", "input": {"command": "ls"}});
+        let turns = vec![turn(0, json!([ask()]), &reply(json!([bash])))];
+        for (source, expected) in [
+            ("opencode", CanonicalAction::Shell),
+            ("Anthropic", CanonicalAction::Shell),
+            ("curl", CanonicalAction::Other),
+        ] {
+            let session = rebuild(source, "s1", &turns).unwrap();
+            assert_eq!(session.tool_calls[0].action, expected, "{source}");
+        }
+        let edit = json!({"type": "tool_use", "id": "tu_e", "name": "Edit", "input": {"file_path": "a.rs"}});
+        let turns = vec![turn(0, json!([ask()]), &reply(json!([edit])))];
+        let unknown = rebuild("curl", "s1", &turns).unwrap();
+        assert_eq!(
+            unknown.tool_calls[0].action,
+            CanonicalAction::Other,
+            "not Claude Code's"
+        );
+    }
+
+    /// A request that leans on a reply the provider kept sends only what is
+    /// new. The rest is the reply it names and everything before it.
+    #[test]
+    fn a_chained_turn_continues_the_reply_it_names() {
+        let mut second = codex(2_000, json!([ls_output()]), &[done()], "resp_2");
+        second.request_body = Bytes::from(
+            json!({"model": "gpt-6.1-sol", "previous_response_id": "resp_1", "input": [ls_output()]})
+                .to_string(),
+        );
+        let turns = vec![
+            codex(0, json!([codex_ask()]), &[ls_call()], "resp_1"),
+            second,
+        ];
+        let session = rebuild("codex", "s1", &turns).unwrap();
+        assert_eq!(kinds(&session), ["user", "assistant", "user", "assistant"]);
+    }
+
+    /// The reply named was never captured -- made somewhere other than the
+    /// gateway. What came before it is not known, and the session says so
+    /// rather than reading as complete.
+    #[test]
+    fn a_chained_turn_whose_reply_was_never_captured_is_a_gap() {
+        let mut second = codex(2_000, json!([ls_output()]), &[done()], "resp_2");
+        second.request_body = Bytes::from(
+            json!({"model": "gpt-6.1-sol", "previous_response_id": "resp_elsewhere", "input": [codex_ask()]})
+                .to_string(),
+        );
+        let turns = vec![
+            codex(0, json!([codex_ask()]), &[ls_call()], "resp_1"),
+            second,
+        ];
+        let session = rebuild("codex", "s1", &turns).unwrap();
+        assert_eq!(
+            kinds(&session),
+            ["user", "assistant", "system", "user", "assistant"]
+        );
+        let Event::System(SystemEvent { subtype, .. }) = &session.events[2] else {
+            panic!("a system event");
+        };
+        assert_eq!(subtype.as_deref(), Some("history_gap"));
     }
 
     /// A request sent again with the same history means the client did not
@@ -784,28 +1361,70 @@ mod tests {
         assert_eq!(subtype.as_deref(), Some("history_break"));
     }
 
+    /// A compaction is the agent summarising the conversation in a call of
+    /// its own, then starting again from the summary. The break it leaves is
+    /// named for it, as Claude Code's transcript names it.
     #[test]
-    fn a_wire_not_yet_decoded_is_refused() {
+    fn a_compaction_is_marked_as_one() {
         let mut turns = two_turns();
-        turns[1].wire = "openai_responses".into();
-        assert!(matches!(
-            rebuild("claude-code", "s1", &turns),
-            Err(RebuildError::UnsupportedReply { .. })
+        let mut summarise = turn(
+            3_000,
+            json!([{"role": "user", "content": "Summarise the conversation so far."}]),
+            &reply(json!([{"type": "text", "text": "We fixed a bug."}])),
+        );
+        summarise.turn_kind = Some("harness".into());
+        summarise.harness_prompt_kind = Some("conversation_summary".into());
+        turns.push(summarise);
+        turns.push(turn(
+            4_000,
+            json!([{"role": "user", "content": "This session is being continued from a previous conversation. We fixed a bug."}]),
+            &reply(json!([{"type": "text", "text": "Continuing."}])),
         ));
-        let mut bedrock = two_turns();
-        bedrock[0].transport = "bedrock".into();
-        assert!(matches!(
-            rebuild("claude-code", "s1", &bedrock),
-            Err(RebuildError::UnsupportedReply { .. })
-        ));
-        // And a client format with no reader yet is refused before any reply
-        // is looked at.
-        let mut responses = two_turns();
-        responses[0].inbound_protocol = "openai_responses".into();
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
         assert_eq!(
-            rebuild("claude-code", "s1", &responses),
+            kinds(&session),
+            [
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "system",
+                "user",
+                "assistant"
+            ]
+        );
+        let Event::System(SystemEvent { subtype, .. }) = &session.events[4] else {
+            panic!("a system event");
+        };
+        assert_eq!(subtype.as_deref(), Some("compact_boundary"));
+    }
+
+    #[test]
+    fn a_reply_with_no_decoder_is_refused() {
+        // An envelope this build does not know.
+        let mut enveloped = two_turns();
+        enveloped[0].transport = "vertex".into();
+        assert!(matches!(
+            rebuild("claude-code", "s1", &enveloped),
+            Err(RebuildError::UnsupportedReply { .. })
+        ));
+        // A format neither named nor recognisable from its bytes.
+        let mut unnamed = two_turns();
+        unnamed[1].wire = "opencode-go".into();
+        unnamed[1].response_body = Bytes::from_static(b"not a reply");
+        assert!(matches!(
+            rebuild("claude-code", "s1", &unnamed),
+            Err(RebuildError::UnsupportedReply { .. })
+        ));
+        // And a client format with no reader is refused before any reply is
+        // looked at. The gateway takes no chat-completions requests, so rows
+        // in it are curl's, from September.
+        let mut chat = two_turns();
+        chat[0].inbound_protocol = "openai_chat_completions".into();
+        assert_eq!(
+            rebuild("claude-code", "s1", &chat),
             Err(RebuildError::UnsupportedRequest {
-                inbound: "openai_responses".into()
+                inbound: "openai_chat_completions".into()
             })
         );
     }
@@ -905,10 +1524,10 @@ mod tests {
     #[test]
     fn a_rebuild_that_cannot_succeed_is_refused_with_its_reason() {
         let mut turns = two_turns();
-        turns[0].transport = "bedrock".into();
+        turns[0].transport = "vertex".into();
         match crate::session::outcome_of("claude-code", "s1", &turns) {
             crate::store::SessionOutcome::Refused(reason) => {
-                assert!(reason.contains("bedrock"), "{reason}")
+                assert!(reason.contains("vertex"), "{reason}")
             }
             other => panic!("expected a refusal, got {other:?}"),
         }

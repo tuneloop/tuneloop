@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::Result;
 use bytes::Bytes;
 use tuneloop_core::blob::{AnyBlobStore, BlobRef, BlobStore};
-use tuneloop_core::session::{Rebuilder, PARSE_VERSION, SUPPORTED_SOURCES};
+use tuneloop_core::session::{Rebuilder, PARSE_VERSION};
 use tuneloop_core::store::{ClaimedSession, SessionClaim, SessionOutcome, Store};
 
 /// How long a claim holds. Long enough for the longest session's blobs to
@@ -43,7 +43,6 @@ pub async fn run(store: &Store, blobs: &AnyBlobStore, options: &Options) -> Resu
         lease: LEASE,
         max_attempts: MAX_ATTEMPTS,
         parse_version: PARSE_VERSION,
-        sources: SUPPORTED_SOURCES.iter().map(|s| s.to_string()).collect(),
         limit: BATCH,
     };
 
@@ -91,7 +90,7 @@ pub async fn run(store: &Store, blobs: &AnyBlobStore, options: &Options) -> Resu
     }
 }
 
-/// Read one session's turns and rebuild it, loading each main-thread body only
+/// Read one session's turns and rebuild it, loading each body it reads only
 /// while it is being read.
 async fn rebuild(store: &Store, blobs: &AnyBlobStore, claimed: &ClaimedSession) -> SessionOutcome {
     let turns = match store
@@ -104,7 +103,7 @@ async fn rebuild(store: &Store, blobs: &AnyBlobStore, claimed: &ClaimedSession) 
 
     let mut rebuilder = Rebuilder::new(&claimed.source, &claimed.session_id);
     for mut turn in turns {
-        if turn.is_main_thread() {
+        if turn.is_read() {
             turn.request_body = match load(blobs, &turn.request_blob).await {
                 Ok(body) => body,
                 Err(error) => return SessionOutcome::Failed(format!("a request body: {error}")),

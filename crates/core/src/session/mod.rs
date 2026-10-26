@@ -22,16 +22,21 @@
 
 mod assemble;
 pub mod claude_code;
+pub mod codex;
 mod decode;
 mod messages;
 pub mod model;
+pub mod opencode;
+pub mod pi;
 mod read;
+mod responses;
 
 use bytes::Bytes;
 
 pub use assemble::{rebuild, Rebuilder, Totals};
 use model::{ContentBlock, TokenUsage};
 
+use crate::config::Wire;
 use crate::store::SessionOutcome;
 
 /// Bumped whenever the same captured requests would rebuild into a different
@@ -44,15 +49,25 @@ pub struct Turn {
     pub received_at_ms: u64,
     pub duration_ms: u64,
     pub status: u16,
-    /// The client's format (`anthropic_messages`, `openai_responses`, ...):
-    /// what the request body is in.
+    /// The client's format as recorded (`anthropic_messages`,
+    /// `openai_responses`, ...). Older rows can be wrong; see [`Turn::client`].
     pub inbound_protocol: String,
+    /// The path the request was sent to.
+    pub path: String,
     /// The upstream's format: what the stored response is in.
     pub wire: String,
     /// `http`, or `bedrock` for the event-stream envelope.
     pub transport: String,
+    /// The configured provider that served it, which a translated reply's
+    /// encoder is built for.
+    pub provider_id: String,
     pub agent_id: Option<String>,
     pub turn_kind: Option<String>,
+    /// Which of the agent's own calls a side call is, when it is one.
+    pub harness_prompt_kind: Option<String>,
+    /// The headers the client sent, as capture recorded them: Codex says in
+    /// `x-codex-turn-metadata` which thread a request is on.
+    pub request_headers: serde_json::Value,
     pub model_upstream: String,
     pub usage: TokenUsage,
     pub cost_usd: Option<f64>,
@@ -64,11 +79,23 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// Whether the stored tags put this on the main thread: not a subagent,
-    /// not the agent's own side call. A cheap first cut that needs no body;
-    /// [`read`] looks again at the body for what the tags miss.
-    pub fn is_main_thread(&self) -> bool {
-        self.agent_id.is_none() && self.turn_kind.as_deref() != Some("harness")
+    /// Whether this is read at all: not the agent's own side call, by its
+    /// stored tag, and not a count of a request's tokens. A cheap first cut
+    /// that needs no body; [`read`] looks again at the body for what the tag
+    /// misses.
+    pub fn is_read(&self) -> bool {
+        self.turn_kind.as_deref() != Some("harness") && !self.path.ends_with("/count_tokens")
+    }
+
+    /// The format the client sent, from the path the gateway routed it on.
+    /// The recorded format is the fallback: rows from before the names
+    /// settled record `anthropic` for a request to `/v1/responses`.
+    pub fn client(&self) -> Option<Wire> {
+        match self.path.as_str() {
+            "/v1/messages" => Some(Wire::AnthropicMessages),
+            "/v1/responses" => Some(Wire::OpenaiResponses),
+            _ => wire_named(&self.inbound_protocol),
+        }
     }
 }
 
@@ -85,6 +112,9 @@ pub struct Item {
 pub enum Role {
     User,
     Assistant,
+    /// What the agent puts into the conversation that neither side said: a
+    /// developer message, the environment, a project's instructions.
+    Context,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -116,6 +146,18 @@ pub fn outcome_of(source: &str, session_id: &str, turns: &[Turn]) -> SessionOutc
     rebuilder.outcome()
 }
 
+/// A format by the name a row records it under. `anthropic` is the spelling
+/// before the rename to `anthropic_messages`; `openai`, and the provider names
+/// recorded from 2026-09-27 to 2026-10-15, name no format.
+fn wire_named(name: &str) -> Option<Wire> {
+    match name {
+        "anthropic" | "anthropic_messages" => Some(Wire::AnthropicMessages),
+        "openai_responses" => Some(Wire::OpenaiResponses),
+        "openai_chat_completions" => Some(Wire::OpenaiChatCompletions),
+        _ => None,
+    }
+}
+
 /// The adapter id for a harness, as enterprise names them.
 ///
 /// The gateway labels a harness by its user agent's first token. A harness
@@ -130,9 +172,6 @@ pub fn source_of(harness: Option<&str>) -> String {
         None => "unknown".to_string(),
     }
 }
-
-/// Sources this build can rebuild.
-pub const SUPPORTED_SOURCES: &[&str] = &["claude-code"];
 
 #[cfg(test)]
 mod tests {
