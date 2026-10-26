@@ -750,27 +750,43 @@ impl Store {
         };
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(record.received_at_ms);
         let source = crate::session::source_of(record.harness.as_deref());
+        // opencode's subagent is a session of its own, naming its parent.
+        let parent = record
+            .request_headers
+            .get("x-parent-session-id")
+            .map(String::as_str)
+            .filter(|parent| !parent.is_empty() && *parent != session_id);
+
         // `least` and `greatest`, because the writer drains in completion order
         // and several gateways drain their own spools: a request can land after
         // a newer one. A session with new requests gets its failure count back,
         // since whatever failed may not be what the new requests hit.
-        self.client
-            .execute(
-                "insert into sessions
-                     (org_id, session_id, source, key_id, first_request_at, last_request_at)
-                 values ($1, $2, $3, $4, $5, $5)
-                 on conflict (org_id, session_id) do update set
-                     first_request_at = least(sessions.first_request_at, excluded.first_request_at),
-                     last_request_at = greatest(sessions.last_request_at, excluded.last_request_at),
-                     key_id = case when excluded.last_request_at >= sessions.last_request_at
-                                   then coalesce(excluded.key_id, sessions.key_id)
-                                   else sessions.key_id end,
-                     rebuild_attempts = case when excluded.last_request_at > sessions.last_request_at
-                                             then 0 else sessions.rebuild_attempts end",
-                &[&org_id, &session_id, &source, &record.key_id, &at],
-            )
-            .await
-            .map_err(StoreError::Query)?;
+        //
+        // The parent's row is moved forward with the child's, created if the
+        // parent made no request of its own: the parent is what is rebuilt.
+        for (session, parent) in
+            std::iter::once((session_id, parent)).chain(parent.map(|parent| (parent, None)))
+        {
+            self.client
+                .execute(
+                    "insert into sessions
+                         (org_id, session_id, source, key_id, parent_session_id,
+                          first_request_at, last_request_at)
+                     values ($1, $2, $3, $4, $5, $6, $6)
+                     on conflict (org_id, session_id) do update set
+                         first_request_at = least(sessions.first_request_at, excluded.first_request_at),
+                         last_request_at = greatest(sessions.last_request_at, excluded.last_request_at),
+                         parent_session_id = coalesce(sessions.parent_session_id, excluded.parent_session_id),
+                         key_id = case when excluded.last_request_at >= sessions.last_request_at
+                                       then coalesce(excluded.key_id, sessions.key_id)
+                                       else sessions.key_id end,
+                         rebuild_attempts = case when excluded.last_request_at > sessions.last_request_at
+                                                 then 0 else sessions.rebuild_attempts end",
+                    &[&org_id, &session, &source, &record.key_id, &parent, &at],
+                )
+                .await
+                .map_err(StoreError::Query)?;
+        }
         Ok(())
     }
 
@@ -798,6 +814,7 @@ impl Store {
                        and (claimed_at is null
                             or claimed_at < now() - $3::double precision * interval '1 second')
                        and rebuild_attempts < $4
+                       and parent_session_id is null
                      order by last_request_at
                      limit $5
                      for update skip locked
@@ -828,6 +845,10 @@ impl Store {
 
     /// Every request in a session up to `through`, in the order received, with
     /// empty bodies: the caller reads the blobs it needs.
+    ///
+    /// A child session's requests are the parent's too, each on a lineage
+    /// named for the child, which is how the rebuild reads them: as a
+    /// subagent's thread.
     pub async fn session_turns(
         &self,
         org_id: &str,
@@ -839,13 +860,18 @@ impl Store {
             .query(
                 "select received_at, duration_ms, status,
                         record ->> 'inbound_protocol', record ->> 'wire', upstream,
-                        agent_id, turn_kind, model_upstream,
+                        case when session_id = $2 then agent_id else session_id end,
+                        turn_kind, model_upstream,
                         input_tokens, output_tokens, cache_read_tokens,
                         cache_creation_tokens, cache_creation_5m, cache_creation_1h,
                         cost_usd, request_blob, response_blob, provider_id,
                         record -> 'request_headers', harness_prompt_kind, path
                    from requests
-                  where org_id = $1 and session_id = $2 and received_at <= $3
+                  where org_id = $1
+                    and (session_id = $2
+                         or session_id in (select session_id from sessions
+                                            where org_id = $1 and parent_session_id = $2))
+                    and received_at <= $3
                   order by received_at, id",
                 &[&org_id, &session_id, &through],
             )
@@ -1786,6 +1812,61 @@ mod postgres_backed {
         record.harness = Some("hermes".into());
         insert(&store, record).await;
         assert_eq!(claimed_ids(&store).await, ["s1"]);
+    }
+
+    /// opencode runs a subagent as a session of its own, and names the parent
+    /// in `x-parent-session-id`. The child is folded into the parent: never
+    /// rebuilt alone, read as one of the parent's subagent threads, and what
+    /// makes the parent due again when it changes.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn an_opencode_child_session_is_folded_into_its_parent() {
+        let (store, _schema) = migrated().await;
+        let child = |id: &str, age_s: u64| {
+            let mut record = in_session(id, "ses_child", age_s);
+            record.harness = Some("opencode".into());
+            record
+                .request_headers
+                .insert("x-parent-session-id".into(), "ses_parent".into());
+            record
+        };
+        let mut parent = in_session("p1", "ses_parent", 7200);
+        parent.harness = Some("opencode".into());
+        insert(&store, parent).await;
+        insert(&store, child("c1", 7100)).await;
+
+        let claimed = store.claim_sessions(&claim()).await.unwrap();
+        let ids: Vec<&str> = claimed.iter().map(|c| c.session_id.as_str()).collect();
+        assert_eq!(ids, ["ses_parent"], "the child is not rebuilt alone");
+
+        let turns = store
+            .session_turns("org_test", "ses_parent", claimed[0].through)
+            .await
+            .unwrap();
+        let lineages: Vec<Option<&str>> = turns.iter().map(|t| t.agent_id.as_deref()).collect();
+        assert_eq!(lineages, [None, Some("ses_child")]);
+        assert!(store
+            .finish_session(&claimed[0], 1, &rebuilt())
+            .await
+            .unwrap());
+
+        // The child goes on after the parent was rebuilt: the parent is due.
+        insert(&store, child("c2", 3600)).await;
+        assert_eq!(claimed_ids(&store).await, ["ses_parent"]);
+    }
+
+    /// A child whose parent made no request through the gateway still has a
+    /// session to be folded into.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_child_whose_parent_was_never_captured_still_has_one() {
+        let (store, _schema) = migrated().await;
+        let mut record = in_session("c1", "ses_child", 3600);
+        record
+            .request_headers
+            .insert("x-parent-session-id".into(), "ses_parent".into());
+        insert(&store, record).await;
+        assert_eq!(claimed_ids(&store).await, ["ses_parent"]);
     }
 
     /// The exit criterion: two workers, and each idle session goes to exactly

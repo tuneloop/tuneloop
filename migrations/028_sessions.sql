@@ -25,6 +25,11 @@ create table if not exists sessions (
     source              text        not null,
     -- The key of the newest request: whose session this is.
     key_id              text,
+    -- Set on a session that is another's subagent: opencode runs a subagent as
+    -- a session of its own and names the parent in `x-parent-session-id`. Such
+    -- a session is never rebuilt alone; its parent reads it as one of its
+    -- subagent threads.
+    parent_session_id   text,
     first_request_at    timestamptz not null,
     -- The newest request seen, by the capture writer. Idleness is measured
     -- from it, and a rebuild is due whenever it is past `rebuilt_through`.
@@ -66,6 +71,10 @@ create table if not exists sessions (
 create index if not exists sessions_due on sessions (last_request_at)
     where rebuilt_through is null or rebuilt_through < last_request_at;
 
+-- A parent's children, which its rebuild reads.
+create index if not exists sessions_children on sessions (org_id, parent_session_id)
+    where parent_session_id is not null;
+
 create table if not exists session_blobs (
     org_id     text  not null,
     session_id text  not null,
@@ -84,7 +93,8 @@ create table if not exists session_blobs (
 -- started recording it, otherwise the prefix matched within the organization,
 -- the fallback `usage.ts` uses. Requests with no organization predate 019 and
 -- belong to no one, so they make no session.
-insert into sessions (org_id, session_id, source, key_id, first_request_at, last_request_at)
+insert into sessions
+    (org_id, session_id, source, key_id, parent_session_id, first_request_at, last_request_at)
 select span.org_id,
        span.session_id,
        case when newest.harness = 'claude-cli' then 'claude-code'
@@ -94,9 +104,11 @@ select span.org_id,
                 (select k.id from api_keys k
                   where k.org_id = span.org_id and k.prefix = newest.key_prefix
                   order by k.created_at limit 1)),
+       nullif(span.parent, span.session_id),
        span.first_at,
        span.last_at
-  from (select org_id, session_id, min(received_at) as first_at, max(received_at) as last_at
+  from (select org_id, session_id, min(received_at) as first_at, max(received_at) as last_at,
+               max(nullif(record -> 'request_headers' ->> 'x-parent-session-id', '')) as parent
           from requests
          where org_id is not null and session_id is not null
          group by org_id, session_id) span
@@ -107,3 +119,15 @@ select span.org_id,
          order by r.received_at desc
          limit 1) newest
 on conflict (org_id, session_id) do nothing;
+
+-- Every parent named has a session, captured or not, and is as recent as its
+-- latest child: that is what makes a parent due when a child changes.
+insert into sessions (org_id, session_id, source, key_id, first_request_at, last_request_at)
+select org_id, parent_session_id, min(source), min(key_id),
+       min(first_request_at), max(last_request_at)
+  from sessions
+ where parent_session_id is not null
+ group by org_id, parent_session_id
+on conflict (org_id, session_id) do update set
+    first_request_at = least(sessions.first_request_at, excluded.first_request_at),
+    last_request_at = greatest(sessions.last_request_at, excluded.last_request_at);

@@ -209,8 +209,14 @@ unchanged.
   - **Subagents:** each lineage (`agent_id`: Claude Code's agent id, Codex's
     thread) is its own thread, emitted as sidechain events after the main
     thread's, and linked to its spawning call: the spawn whose result names it
-    (enterprise's rule for Codex), else the `Agent` call whose prompt is its
-    first message.
+    (enterprise's rule for Codex), else the call whose prompt is its first
+    message (Claude Code's `Agent`, opencode's `task`).
+  - **opencode's children:** opencode runs a subagent as a session of its own
+    and names the parent in `x-parent-session-id` (646 prod requests, 7
+    children, 2026-09-24/25). The child's row records its parent, is never
+    rebuilt alone, and moves the parent forward; the parent's rebuild reads
+    each child as a subagent thread. One level: a child's own children are not
+    folded through it.
   - **Tool vocabularies:** Claude Code's, Codex's, opencode's and pi's, ported
     from enterprise's `actions.ts`. pi arrives labelled `Anthropic` (its SDK's
     user agent). Any other client's tools are left unclassified.
@@ -222,9 +228,6 @@ unchanged.
   build:**
   - Codex's unified `exec` envelope is one tool call, not the `tools.*` calls
     inside it, which enterprise recovers with a JavaScript parser.
-  - opencode's child sessions are sessions of their own, not folded into the
-    parent's `task` call (3 opencode sessions in prod in the 30 days to
-    2026-10-26).
   - Skills invoked without a tool call (Claude Code's injected `SKILL.md`,
     Codex's `<skill>`) are not synthesised as calls; enterprise reads the
     first from a transcript-only flag.
