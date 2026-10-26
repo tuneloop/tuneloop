@@ -280,6 +280,38 @@ impl fmt::Display for Transport {
     }
 }
 
+/// A format a host serves a model over besides the model's own, and where.
+///
+/// Most hosts answer every format at one address, and an entry is then the
+/// wire alone. Moonshot answers Responses at `api.moonshot.ai/v1` and Messages
+/// at `api.moonshot.ai/anthropic`: one host and one key, two prefixes. Its
+/// Messages entry names that address, and the client's path is appended to it
+/// as sent. A bare entry is at the model's own address, whatever its
+/// neighbours name, and every snapshot written before an entry could carry one
+/// is all bare.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum OtherWire {
+    Bare(Wire),
+    At { wire: Wire, base_url: String },
+}
+
+impl OtherWire {
+    pub fn wire(&self) -> Wire {
+        match self {
+            OtherWire::Bare(wire) | OtherWire::At { wire, .. } => *wire,
+        }
+    }
+
+    /// Where this wire is served, if not at the model's address.
+    pub fn base_url(&self) -> Option<&str> {
+        match self {
+            OtherWire::Bare(_) => None,
+            OtherWire::At { base_url, .. } => Some(base_url),
+        }
+    }
+}
+
 /// A model entry: either a bare name or glob (`claude-*`), or a mapping that
 /// renames the model on its way upstream. The rename is what carries a
 /// friendly name onto a Bedrock inference-profile id.
@@ -312,16 +344,18 @@ pub enum ModelSpec {
         /// always did.
         #[serde(default)]
         wire: Option<Wire>,
-        /// Formats the same host also serves this model over, at the same
-        /// address and on the same key.
+        /// Formats the same host also serves this model over, on the same key,
+        /// each at the model's address unless the entry names its own (see
+        /// [`OtherWire`]).
         ///
         /// Fireworks and Meta answer one model on Messages and on Responses
         /// alike, so a caller speaking one of these is relayed over it rather
         /// than translated onto `wire`, which stays the model's for any caller
-        /// that speaks neither. Empty on every snapshot written before this
+        /// that speaks neither. A translated request is sent in `wire`, and so
+        /// to the model's address. Empty on every snapshot written before this
         /// field existed, which is a model served over `wire` alone.
         #[serde(default)]
-        other_wires: Vec<Wire>,
+        other_wires: Vec<OtherWire>,
         /// Where this model is served, when it is not the provider's
         /// `base_url`.
         ///
@@ -379,8 +413,9 @@ impl ModelSpec {
         }
     }
 
-    /// The formats this model is also served over. See `ModelSpec::Mapped`.
-    pub fn other_wires(&self) -> &[Wire] {
+    /// The formats this model is also served over, each with its address if
+    /// that is not the model's. See `ModelSpec::Mapped`.
+    pub fn other_wires(&self) -> &[OtherWire] {
         match self {
             ModelSpec::Bare(_) => &[],
             ModelSpec::Mapped { other_wires, .. } => other_wires,

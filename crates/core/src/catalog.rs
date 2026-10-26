@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 
 use crate::capability::Capabilities;
-use crate::config::{Billing, PriceRef, Transport, Wire};
+use crate::config::{Billing, OtherWire, PriceRef, Transport, Wire};
 
 const CATALOG_JSON: &str = include_str!("../data/providers.json");
 
@@ -57,11 +57,13 @@ pub enum ProviderType {
     Typesafe,
     #[serde(rename = "meta")]
     Meta,
+    #[serde(rename = "moonshot")]
+    Moonshot,
 }
 
 impl ProviderType {
     /// Every type, for the control plane's type picker.
-    pub const ALL: [ProviderType; 12] = [
+    pub const ALL: [ProviderType; 13] = [
         ProviderType::AnthropicSubscription,
         ProviderType::AnthropicPlatform,
         ProviderType::OpenaiSubscription,
@@ -74,6 +76,7 @@ impl ProviderType {
         ProviderType::AzureFoundry,
         ProviderType::Typesafe,
         ProviderType::Meta,
+        ProviderType::Moonshot,
     ];
 
     /// The spelling in a document, and this type's key in `providers.json`.
@@ -93,6 +96,7 @@ impl ProviderType {
             ProviderType::AzureFoundry => "azure-foundry",
             ProviderType::Typesafe => "typesafe",
             ProviderType::Meta => "meta",
+            ProviderType::Moonshot => "moonshot",
         }
     }
 
@@ -141,10 +145,11 @@ struct SharedModel {
 pub struct TypeSpec {
     /// The default for a model that names no wire of its own.
     pub wire: Wire,
-    /// Formats this host also serves each of its models over, at the same
-    /// address and on the same key. See `ModelSpec::Mapped::other_wires`.
+    /// Formats this host also serves each of its models over, on the same key,
+    /// each at `base_url` unless the entry names its own. See
+    /// `ModelSpec::Mapped::other_wires`.
     #[serde(default)]
-    other_wires: Vec<Wire>,
+    other_wires: Vec<OtherWire>,
     #[serde(default)]
     pub transport: Transport,
     #[serde(default)]
@@ -209,7 +214,7 @@ struct TypeModel {
     /// In place of the type's `other_wires`, for a model the host does not
     /// serve over all of them. An empty list opts out.
     #[serde(default)]
-    other_wires: Option<Vec<Wire>>,
+    other_wires: Option<Vec<OtherWire>>,
     /// Where this model is served when not at the type's `base_url`, as a
     /// template over `{endpoint}`.
     #[serde(default)]
@@ -231,8 +236,9 @@ pub struct CatalogModel {
     pub upstream_id: String,
     /// `Some` only when it differs from the type's default wire.
     pub wire: Option<Wire>,
-    /// The other formats it is served over, its own never among them.
-    pub other_wires: Vec<Wire>,
+    /// The other formats it is served over, its own never among them, each
+    /// with its address if that is not the type's `base_url`.
+    pub other_wires: Vec<OtherWire>,
     /// A template over `{endpoint}`; `None` is the type's.
     pub base_url: Option<String>,
     pub context_1m: bool,
@@ -272,8 +278,8 @@ impl TypeSpec {
                 .as_ref()
                 .unwrap_or(&self.other_wires)
                 .iter()
-                .copied()
-                .filter(|other| *other != wire)
+                .filter(|other| other.wire() != wire)
+                .cloned()
                 .collect(),
             base_url: own.base_url.clone(),
             context_1m: own
@@ -299,6 +305,11 @@ fn catalog() -> &'static Catalog {
 mod tests {
     use super::*;
     use crate::translate::Effort;
+
+    /// Which wires a model is also served over, without where.
+    fn other_wires_of(model: &CatalogModel) -> Vec<Wire> {
+        model.other_wires.iter().map(OtherWire::wire).collect()
+    }
     use serde_json::Value;
 
     #[test]
@@ -415,10 +426,11 @@ mod tests {
         for ty in [ProviderType::Fireworks, ProviderType::Meta] {
             let spec = ty.spec();
             for id in spec.model_ids() {
+                let model = spec.model(id).unwrap();
                 assert_eq!(
-                    spec.model(id).unwrap().other_wires,
-                    [Wire::AnthropicMessages],
-                    "{ty}/{id}"
+                    model.other_wires,
+                    [OtherWire::Bare(Wire::AnthropicMessages)],
+                    "{ty}/{id}: at the same address, so bare"
                 );
             }
         }
@@ -449,19 +461,69 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            spec.model("everywhere").unwrap().other_wires,
+            other_wires_of(&spec.model("everywhere").unwrap()),
             [Wire::AnthropicMessages, Wire::OpenaiChatCompletions]
         );
         assert!(spec.model("responses-only").unwrap().other_wires.is_empty());
         assert_eq!(
-            spec.model("chat-native").unwrap().other_wires,
+            other_wires_of(&spec.model("chat-native").unwrap()),
             [Wire::AnthropicMessages]
         );
     }
 
+    /// An entry carries its own address and nothing else's: one wire at a
+    /// different prefix does not move its neighbour, and a model that names a
+    /// list of its own brings that list's addresses with it.
+    #[test]
+    fn each_other_wire_keeps_its_own_address() {
+        let spec: TypeSpec = serde_json::from_value(serde_json::json!({
+            "wire": "openai_responses",
+            "base_url": "https://host.test",
+            "other_wires": [
+                {"wire": "anthropic_messages", "base_url": "https://host.test/anthropic"},
+                "openai_chat_completions"
+            ],
+            "billing": "metered",
+            "price_list": "x",
+            "models": [
+                {"id": "everywhere"},
+                {"id": "messages-elsewhere-only", "other_wires": [
+                    {"wire": "anthropic_messages", "base_url": "https://other.test"}
+                ]},
+                {"id": "responses-only", "other_wires": []},
+            ],
+        }))
+        .unwrap();
+        let address = |model: &CatalogModel, wire: Wire| {
+            model
+                .other_wires
+                .iter()
+                .find(|other| other.wire() == wire)
+                .map(|other| other.base_url().map(str::to_string))
+        };
+        let everywhere = spec.model("everywhere").unwrap();
+        assert_eq!(
+            address(&everywhere, Wire::AnthropicMessages),
+            Some(Some("https://host.test/anthropic".to_string()))
+        );
+        assert_eq!(
+            address(&everywhere, Wire::OpenaiChatCompletions),
+            Some(None),
+            "listed bare, so at the model's address"
+        );
+        let own = spec.model("messages-elsewhere-only").unwrap();
+        assert_eq!(
+            address(&own, Wire::AnthropicMessages),
+            Some(Some("https://other.test".to_string()))
+        );
+        assert_eq!(address(&own, Wire::OpenaiChatCompletions), None);
+        assert!(spec.model("responses-only").unwrap().other_wires.is_empty());
+    }
+
     /// A model's own URL is where its own wire is answered -- Azure serves
-    /// Claude under `/anthropic` and everything else under `/openai` -- and
-    /// nothing carries an address for any other.
+    /// Claude under `/anthropic` and everything else under `/openai` -- so a
+    /// model with one lists no other wires. A host that answers another wire
+    /// elsewhere says so on that wire's entry in `other_wires` instead.
     #[test]
     fn a_model_with_its_own_url_is_served_over_its_own_wire_alone() {
         for ty in ProviderType::ALL {
@@ -801,6 +863,129 @@ mod tests {
         );
     }
 
+    /// Moonshot serves Kimi K3 and K3.1 Pro over Responses and over Messages
+    /// from one host and one key, but at two prefixes (probed 2026-10-26,
+    /// unauthenticated: `/v1/responses` and `/anthropic/v1/messages` answer
+    /// 401, `/v1/messages` 404s). So the type's address is the bare host,
+    /// which `/v1/responses` joins as the client sends it, and the Messages
+    /// address is named beside it; `strip_path_prefix` would take `/v1` off
+    /// the Messages path too.
+    ///
+    /// Both models have a 1M window and take `low`, `high` and `max`, as
+    /// Moonshot documents them. The rates are Moonshot's, supplied 2026-10-26.
+    ///
+    /// Measured on both models, 2026-10-26, directly and through a gateway:
+    ///
+    /// - Declared: `verifies_thinking_signatures: false`. A thinking block
+    ///   signed `""` and one signed with junk were both read, and the
+    ///   conversation went on (Messages).
+    /// - Nothing to declare: `thinking: adaptive` and `output_config.effort`
+    ///   alone and together, `output_config.format` alone and with effort,
+    ///   Anthropic's `web_search` server tool with and without `max_uses` and
+    ///   with Claude Code's `User-Agent` (all Messages, 200); `text.format`
+    ///   (Responses, 200); a `system` message before and after the first user
+    ///   turn, both read (Responses); `low`, `high` and `max` on both wires.
+    ///   Rungs outside those three were not sent: the gateway clamps to the
+    ///   declared ones.
+    #[test]
+    fn moonshot_serves_kimi_over_responses_and_messages_at_two_addresses() {
+        let moonshot = ProviderType::Moonshot.spec();
+        assert_eq!(moonshot.wire, Wire::OpenaiResponses);
+        assert_eq!(
+            moonshot.base_url.as_deref(),
+            Some("https://api.moonshot.ai")
+        );
+        assert_eq!(moonshot.strip_path_prefix, None);
+        assert!(
+            !moonshot.bearer_auth,
+            "Messages took a fake x-api-key and a fake bearer alike (401 `Invalid Authentication`, \
+             where no header at all is `Incorrect API key provided`)"
+        );
+        assert_eq!(
+            moonshot.model_ids().collect::<Vec<_>>(),
+            ["kimi-k3.1-pro", "kimi-k3"]
+        );
+        for id in moonshot.model_ids() {
+            let model = moonshot.model(id).unwrap();
+            assert_eq!(model.upstream_id, id, "{id}");
+            assert_eq!(model.wire, None, "{id}");
+            assert_eq!(
+                model.other_wires,
+                [OtherWire::At {
+                    wire: Wire::AnthropicMessages,
+                    base_url: "https://api.moonshot.ai/anthropic".into()
+                }],
+                "{id}"
+            );
+            assert!(model.context_1m, "{id}");
+            // Exactly these two, so a third is a decision and not an accident:
+            // see the measurements above for why nothing else is declared.
+            assert_eq!(
+                model.capabilities,
+                Capabilities {
+                    reasoning_effort_levels: Some(vec![Effort::Low, Effort::High, Effort::Max]),
+                    verifies_thinking_signatures: Some(false),
+                    ..Capabilities::default()
+                },
+                "{id}"
+            );
+        }
+        // No other type has a second address, so none names one.
+        for ty in ProviderType::ALL
+            .into_iter()
+            .filter(|ty| *ty != ProviderType::Moonshot)
+        {
+            let spec = ty.spec();
+            for id in spec.model_ids() {
+                assert!(
+                    spec.model(id)
+                        .unwrap()
+                        .other_wires
+                        .iter()
+                        .all(|other| other.base_url().is_none()),
+                    "{ty}/{id}"
+                );
+            }
+        }
+    }
+
+    /// Moonshot's two rows, read from the raw file: `kimi-k3.1-pro` extends
+    /// `kimi-k3`, so without a row of its own `price_for` would price it at
+    /// K3's rate and the catalog's every-entry-resolves test would pass.
+    #[test]
+    fn moonshot_prices_each_model_from_a_row_of_its_own() {
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row = |id: &str| -> Vec<Option<f64>> {
+            [
+                "input",
+                "output",
+                "cache_read",
+                "cache_write_5m",
+                "cache_write_1h",
+            ]
+            .iter()
+            .map(|field| prices["moonshot"][id][*field].as_f64())
+            .collect()
+        };
+        assert_eq!(
+            row("kimi-k3.1-pro"),
+            [Some(2.0), Some(10.0), Some(0.2), Some(2.0), Some(4.0)]
+        );
+        assert_eq!(
+            row("kimi-k3"),
+            [Some(3.0), Some(15.0), Some(0.3), Some(3.0), Some(6.0)]
+        );
+        let moonshot = ProviderType::Moonshot.spec();
+        for id in moonshot.model_ids() {
+            let key = moonshot.model(id).unwrap().price.and_then(|p| p.key);
+            assert_eq!(
+                key.as_deref().unwrap_or(id),
+                id,
+                "{id} is priced under its own key"
+            );
+        }
+    }
+
     /// `Capabilities` is flattened into each entry, and a flatten cannot deny
     /// unknown fields -- so a misspelled capability here would parse, declare
     /// nothing, and fail open. This walks the raw file instead. The known keys
@@ -895,7 +1080,7 @@ mod tests {
                 if id.starts_with("claude-") {
                     assert_ne!(declared, Some(false), "{ty}/{id}");
                 } else if model.wire.unwrap_or(spec.wire) == Wire::AnthropicMessages
-                    || model.other_wires.contains(&Wire::AnthropicMessages)
+                    || other_wires_of(&model).contains(&Wire::AnthropicMessages)
                 {
                     assert_eq!(declared, Some(false), "{ty}/{id}");
                 }
