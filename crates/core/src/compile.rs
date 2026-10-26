@@ -793,7 +793,16 @@ fn model_document(model: &CatalogModel) -> Value {
         out.insert("wire".into(), json!(wire.as_str()));
     }
     if !model.other_wires.is_empty() {
-        let wires: Vec<&str> = model.other_wires.iter().map(|wire| wire.as_str()).collect();
+        // A bare wire stays a string, so a host with one address writes what
+        // it always did.
+        let wires: Vec<Value> = model
+            .other_wires
+            .iter()
+            .map(|other| match other.base_url() {
+                None => json!(other.wire().as_str()),
+                Some(base_url) => json!({"wire": other.wire().as_str(), "base_url": base_url}),
+            })
+            .collect();
         out.insert("other_wires".into(), json!(wires));
     }
     if let Some(base_url) = &model.base_url {
@@ -1125,6 +1134,31 @@ mod tests {
             claude_code.bearer_auth,
             "Meta's Messages endpoint takes a bearer"
         );
+    }
+
+    /// Moonshot answers Messages at `/anthropic` and Responses under `/v1` on
+    /// one host, so the snapshot carries the second address and each caller
+    /// lands on its own: Claude Code at `/anthropic/v1/messages`, Codex at
+    /// `/v1/responses`, with no prefix stripped from either path.
+    #[test]
+    fn a_models_other_wires_address_reaches_the_snapshot() {
+        let out = compiled(&format!(
+            "providers:\n  - type: moonshot\n    credential: {KEY}\n    models: [kimi-k3.1-pro]\n"
+        ));
+        let r = registry(&out);
+        let claude_code = r
+            .resolve("moonshot/kimi-k3.1-pro", Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(claude_code.wire, Wire::AnthropicMessages);
+        assert_eq!(claude_code.translate, None);
+        assert_eq!(claude_code.base_url, "https://api.moonshot.ai/anthropic");
+        let codex = r
+            .resolve("moonshot/kimi-k3.1-pro", Wire::OpenaiResponses)
+            .unwrap();
+        assert_eq!(codex.translate, None);
+        assert_eq!(codex.base_url, "https://api.moonshot.ai");
+        assert_eq!(codex.strip_path_prefix, None);
+        assert!(!codex.bearer_auth);
     }
 
     const SUB_AND_BEDROCK: &str = "providers:

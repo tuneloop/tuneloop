@@ -76,6 +76,11 @@ PROVIDERS = {
         "yaml": lambda: "  - id: meta\n    type: meta\n    api_key_env: META_API_KEY\n",
         "models": ["muse-spark-1.3", "muse-wonder-1.0"],
     },
+    "moonshot": {
+        "env": ["MOONSHOT_API_KEY"],
+        "yaml": lambda: "  - id: moonshot\n    type: moonshot\n    api_key_env: MOONSHOT_API_KEY\n",
+        "models": ["kimi-k3.1-pro", "kimi-k3"],
+    },
     "gemini": {
         "env": ["GEMINI_API_KEY"],
         "yaml": lambda: "  - id: gemini\n    type: gemini\n    api_key_env: GEMINI_API_KEY\n",

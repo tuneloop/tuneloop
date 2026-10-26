@@ -24,7 +24,9 @@ use std::collections::HashMap;
 use regex::Regex;
 
 use crate::capability::Capabilities;
-use crate::config::{Alias, Billing, Credential, PriceRef, ResolvedProvider, Transport, Wire};
+use crate::config::{
+    Alias, Billing, Credential, OtherWire, PriceRef, ResolvedProvider, Transport, Wire,
+};
 use crate::translate::{adapter_exists, Translation};
 
 #[derive(Debug, thiserror::Error)]
@@ -182,7 +184,7 @@ struct Entry {
     context_1m: bool,
     wire: Wire,
     /// See `ModelSpec::Mapped::other_wires`.
-    other_wires: Vec<Wire>,
+    other_wires: Vec<OtherWire>,
     capabilities: Capabilities,
     price: Option<PriceRef>,
     /// The model's own endpoint, trailing slash removed. See
@@ -589,10 +591,14 @@ impl Registry {
         let provider = &self.providers[found.provider];
         // The caller's wire picks the endpoint when the host serves the model
         // over it, and only the endpoint: who serves the name was settled above.
-        let served = if found.other_wires.contains(&wire) {
-            wire
-        } else {
-            found.wire
+        let other = found.other_wires.iter().find(|other| other.wire() == wire);
+        let served = other.map_or(found.wire, OtherWire::wire);
+        // A wire the model is served over besides its own may sit at an
+        // address of its own; a translated request is sent in the model's
+        // wire, and so to the model's address.
+        let own_base_url = match other.and_then(OtherWire::base_url) {
+            Some(url) if served != found.wire => Some(url.trim_end_matches('/').to_string()),
+            _ => found.base_url,
         };
         let translate = if served == wire {
             None
@@ -616,7 +622,7 @@ impl Registry {
             provider_id: provider.id.clone(),
             wire: served,
             transport: provider.transport,
-            base_url: model_base_url(provider, served, found.base_url),
+            base_url: model_base_url(provider, served, own_base_url),
             credential: provider.credential.clone(),
             price_list: provider.price_list.clone(),
             price: found.price,
@@ -656,7 +662,7 @@ struct Found {
     provider: usize,
     upstream: String,
     wire: Wire,
-    other_wires: Vec<Wire>,
+    other_wires: Vec<OtherWire>,
     capabilities: Capabilities,
     price: Option<PriceRef>,
     base_url: Option<String>,
@@ -1344,6 +1350,51 @@ providers:
         // The classifier names no wire of its own, so it gets the model's.
         let classifier = r.resolve_for_classifier("muse-wonder-1.0").unwrap();
         assert_eq!(classifier.wire, Wire::OpenaiResponses);
+    }
+
+    /// Moonshot serves Responses at `api.moonshot.ai/v1` and Messages at
+    /// `api.moonshot.ai/anthropic` (probed 2026-10-26: `/v1/messages` is a
+    /// 404). A caller relayed over the other wire goes to the address named
+    /// for it; the model's own wire stays at `base_url`. Each entry of
+    /// `other_wires` carries its own address, or none: a wire listed bare is
+    /// at the model's, whatever its neighbours name.
+    #[test]
+    fn each_other_wire_may_be_served_at_an_address_of_its_own() {
+        let r = registry(
+            r#"
+providers:
+  - id: moonshot
+    wire: openai_responses
+    base_url: https://api.moonshot.test
+    models:
+      - id: kimi-k3
+        other_wires:
+          - {wire: anthropic_messages, base_url: "https://api.moonshot.test/anthropic/"}
+          - openai_chat_completions
+"#,
+        );
+        let chat = r.resolve("kimi-k3", Wire::OpenaiChatCompletions).unwrap();
+        assert_eq!(chat.wire, Wire::OpenaiChatCompletions);
+        assert_eq!(
+            chat.base_url, "https://api.moonshot.test",
+            "a bare entry is at the model's address, not its neighbour's"
+        );
+
+        let claude_code = r.resolve("kimi-k3", Wire::AnthropicMessages).unwrap();
+        assert_eq!(claude_code.wire, Wire::AnthropicMessages);
+        assert_eq!(claude_code.translate, None);
+        assert_eq!(
+            claude_code.base_url, "https://api.moonshot.test/anthropic",
+            "the trailing slash is dropped, as for a model's own base_url"
+        );
+
+        let codex = r.resolve("kimi-k3", Wire::OpenaiResponses).unwrap();
+        assert_eq!(codex.base_url, "https://api.moonshot.test");
+
+        // The classifier names no wire, so it gets the model's own, and its
+        // address with it.
+        let classifier = r.resolve_for_classifier("kimi-k3").unwrap();
+        assert_eq!(classifier.base_url, "https://api.moonshot.test");
     }
 
     /// A caller whose wire the model is not served over is translated to the

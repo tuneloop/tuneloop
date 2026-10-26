@@ -1116,6 +1116,40 @@
           "supports_web_search_max_uses": false
         }
       ]
+    },
+    "moonshot": {
+      "wire": "openai_responses",
+      "other_wires": [
+        {
+          "wire": "anthropic_messages",
+          "base_url": "https://api.moonshot.ai/anthropic"
+        }
+      ],
+      "base_url": "https://api.moonshot.ai",
+      "billing": "metered",
+      "price_list": "moonshot",
+      "models": [
+        {
+          "id": "kimi-k3.1-pro",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+          ],
+          "verifies_thinking_signatures": false
+        },
+        {
+          "id": "kimi-k3",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+          ],
+          "verifies_thinking_signatures": false
+        }
+      ]
     }
   }
 }
