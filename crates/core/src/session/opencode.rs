@@ -1,6 +1,7 @@
 //! opencode's tool vocabulary: a port of enterprise's
 //! `adapters/opencode/actions.ts`. opencode names its tools in lower case, and
-//! its file tools take `filePath`.
+//! its file tools take `filePath`. Its `task` tool has since been renamed
+//! `subagent` (`packages/core/src/tool/plugin/subagent.ts`); both spawn.
 
 use serde_json::Value;
 
@@ -41,7 +42,7 @@ pub fn map_action(name: &str, input: &Value) -> MappedAction {
         mapped(CanonicalAction::Shell, command)
     } else if SEARCH.contains(&tool) {
         mapped(CanonicalAction::Search, Target::default())
-    } else if tool == "task" {
+    } else if tool == "task" || tool == "subagent" {
         mapped(CanonicalAction::TaskSpawn, Target::default())
     } else if TODO.contains(&tool) {
         mapped(CanonicalAction::Todo, Target::default())
@@ -85,6 +86,7 @@ mod tests {
             ("glob", CanonicalAction::Search),
             ("list", CanonicalAction::Search),
             ("task", CanonicalAction::TaskSpawn),
+            ("subagent", CanonicalAction::TaskSpawn),
             ("todowrite", CanonicalAction::Todo),
             ("webfetch", CanonicalAction::Web),
             ("lsp", CanonicalAction::Other),

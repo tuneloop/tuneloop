@@ -523,7 +523,9 @@ fn linked(ids: &[String], firsts: &[Option<String>], calls: &[ToolCall]) -> Vec<
             };
             SubagentMeta {
                 agent_id: id.clone(),
-                agent_type: string("subagent_type"),
+                // Claude Code's `Agent` names the type `subagent_type`;
+                // opencode's `subagent`, `agent`.
+                agent_type: string("subagent_type").or_else(|| string("agent")),
                 description: string("description")
                     .or_else(|| string("task_name").map(|name| name.replace('_', " "))),
                 tool_use_id: spawn.map(|call| call.id.clone()),
@@ -970,6 +972,40 @@ mod tests {
         assert_eq!(subagents[0].tool_use_id.as_deref(), Some("tu_a"));
         assert_eq!(subagents[0].description.as_deref(), Some("find the bug"));
         assert_eq!(subagents[0].agent_type.as_deref(), Some("Explore"));
+    }
+
+    /// opencode's `subagent` tool (`task` before it was renamed) spawns a
+    /// child that is a lineage of the parent's session, and names the child's
+    /// session in its result. Its type is in `agent`.
+    #[test]
+    fn an_opencode_child_is_linked_to_the_subagent_call_that_spawned_it() {
+        let spawn = json!({"type": "tool_use", "id": "tu_s", "name": "subagent", "input": {
+            "agent": "explore", "description": "Map the inbox", "prompt": "List what the inbox module exports."
+        }});
+        let mut child = turn(
+            500,
+            json!([{"role": "user", "content": "List what the inbox module exports."}]),
+            &reply(json!([{"type": "text", "text": "Three functions."}])),
+        );
+        child.agent_id = Some("ses_child".into());
+        let turns = vec![
+            turn(0, json!([ask()]), &reply(json!([spawn]))),
+            child,
+            turn(
+                2_000,
+                json!([ask(), {"role": "assistant", "content": [spawn]},
+                       {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_s",
+                        "content": "Three functions. (sessionID: ses_child)"}]}]),
+                &reply(json!([{"type": "text", "text": "Done."}])),
+            ),
+        ];
+        let session = rebuild("opencode", "ses_parent", &turns).unwrap();
+        assert_eq!(session.tool_calls[0].action, CanonicalAction::TaskSpawn);
+        let subagents = session.subagents.as_ref().expect("one subagent");
+        assert_eq!(subagents[0].agent_id, "ses_child");
+        assert_eq!(subagents[0].tool_use_id.as_deref(), Some("tu_s"));
+        assert_eq!(subagents[0].agent_type.as_deref(), Some("explore"));
+        assert_eq!(subagents[0].description.as_deref(), Some("Map the inbox"));
     }
 
     /// Codex names the spawned thread in `spawn_agent`'s result, which is how

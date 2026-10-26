@@ -14,14 +14,21 @@
 //! |---|---|---|
 //! | Claude Code | `x-claude-code-session-id` | `x-claude-code-agent-id` |
 //! | Codex | `session_id` from `x-codex-turn-metadata` | `thread_id` from the same |
-//! | anything else | the first of `session-id`, `x-session-affinity`, `x-session-id`, `session_id` | none — the main thread |
+//! | anything else | the first of `x-session-id`, `x-session-affinity`, `session_id`, `session-id` | `x-opencode-session-id`, when it is not the session |
 //!
 //! The last row is one rule over four spellings of "this id is my session":
-//! opencode sends `x-session-id` and `x-session-affinity` (both its `ses_…`
-//! id), pi sends `x-session-affinity` on Anthropic's wire when
-//! `sendSessionAffinityHeaders` is set and `session_id` on OpenAI's. Each id is
-//! stable across a resume and distinct per session, and a subagent in either is
-//! a session of its own, so the agent half stays empty.
+//! opencode sends `x-session-id` and `x-session-affinity`, pi sends
+//! `x-session-affinity` on Anthropic's wire when `sendSessionAffinityHeaders`
+//! is set and `session_id` on OpenAI's, and a Codex older than its metadata
+//! header sends only `session-id`. Each id is stable across a resume.
+//!
+//! opencode's two headers carry its *affinity*, not the session's own id: a
+//! child's parent, a fork's source, otherwise the session itself
+//! (`packages/core/src/session/affinity.ts`). Its own id is in
+//! `x-opencode-session-id`. So a child is its parent's session on a lineage of
+//! its own, as a Claude Code subagent is, and its decision cannot overwrite the
+//! parent's. `session-id` is read last because opencode used to send a coarser
+//! one there -- a `task…` id over a parent and its children -- on 2026-09-24/25.
 //!
 //! **`agent_id` is null on the main thread, on every harness.** That is a
 //! convention worth stating because it is load-bearing for queries: a lineage
@@ -150,9 +157,12 @@ impl Lineage {
             };
         }
 
+        let session = generic_session(&header);
         Self {
-            session_id: generic_session(&header),
-            agent_id: None,
+            agent_id: stated(OPENCODE_SESSION)
+                .filter(|own| session.as_deref() != Some(*own))
+                .map(str::to_string),
+            session_id: session,
         }
     }
 
@@ -207,11 +217,12 @@ fn generic_session<'a>(header: &impl Fn(&str) -> Option<&'a str>) -> Option<Stri
 const CLAUDE_CODE_SESSION: &str = "x-claude-code-session-id";
 const CLAUDE_CODE_AGENT: &str = "x-claude-code-agent-id";
 const GENERIC_SESSION: [&str; 4] = [
-    "session-id",
-    "x-session-affinity",
     "x-session-id",
+    "x-session-affinity",
     "session_id",
+    "session-id",
 ];
+const OPENCODE_SESSION: &str = "x-opencode-session-id";
 const CODEX_TURN_METADATA: &str = "x-codex-turn-metadata";
 
 #[cfg(test)]
@@ -341,8 +352,7 @@ mod tests {
     }
 
     /// opencode 1.17, captured: both headers carry its `ses_…` id, on every
-    /// npm package, stable across `-s` resume. A Task subagent is a child
-    /// session with an id of its own.
+    /// npm package, stable across `-s` resume.
     #[test]
     fn opencode_states_its_session_in_its_affinity_headers() {
         let got = lineage(&[
@@ -379,21 +389,58 @@ mod tests {
         assert_eq!(responses, messages);
     }
 
+    /// `x-session-id` first. opencode used to send a coarser `session-id` (a
+    /// `task…` id covering a parent and its children, 2026-09-24/25), and the
+    /// session is the id it names its parent by. `session-id` stays last: a
+    /// Codex older than its metadata header sends nothing else.
     #[test]
-    fn the_plain_session_header_wins_and_a_blank_one_falls_through() {
+    fn the_affinity_headers_win_over_the_plain_session_header() {
         assert_eq!(
-            lineage(&[("session-id", "a"), ("x-session-affinity", "b")])
+            lineage(&[("session-id", "task_1"), ("x-session-id", "ses_1")])
                 .session_id
                 .as_deref(),
-            Some("a")
+            Some("ses_1")
         );
         assert_eq!(
-            lineage(&[("session-id", ""), ("x-session-affinity", "b")])
+            lineage(&[("session-id", "task_1"), ("x-session-affinity", "ses_1")])
                 .session_id
                 .as_deref(),
-            Some("b")
+            Some("ses_1")
+        );
+        assert_eq!(
+            lineage(&[("session-id", "a"), ("x-session-affinity", "")])
+                .session_id
+                .as_deref(),
+            Some("a"),
+            "a blank header falls through"
         );
         assert_eq!(lineage(&[("x-session-affinity", "")]), Lineage::default());
+    }
+
+    /// opencode at `8eb272c` (2026-10-26): `x-session-id` and
+    /// `x-session-affinity` carry its affinity -- a child's parent, a fork's
+    /// source, otherwise the session itself -- and `x-opencode-session-id` the
+    /// session's own id. A child is its parent's session on a lineage of its
+    /// own, as a Claude Code subagent is: its decision must not overwrite the
+    /// parent's.
+    #[test]
+    fn an_opencode_child_is_its_parents_session_on_a_lineage_of_its_own() {
+        let child = lineage(&[
+            ("x-session-id", "ses_parent"),
+            ("x-session-affinity", "ses_parent"),
+            ("x-opencode-session-id", "ses_child"),
+            ("x-parent-session-id", "ses_parent"),
+        ]);
+        assert_eq!(child.session_id.as_deref(), Some("ses_parent"));
+        assert_eq!(child.agent_id.as_deref(), Some("ses_child"));
+
+        let parent = lineage(&[
+            ("x-session-id", "ses_parent"),
+            ("x-session-affinity", "ses_parent"),
+            ("x-opencode-session-id", "ses_parent"),
+        ]);
+        assert_eq!(parent.session_id.as_deref(), Some("ses_parent"));
+        assert!(parent.is_main_thread());
     }
 
     #[test]
