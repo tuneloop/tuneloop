@@ -22,6 +22,21 @@ pub fn date_of(millis: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` from unix milliseconds: ISO 8601 in UTC, the
+/// form JavaScript's `Date.toISOString` writes and the session model's
+/// readers parse.
+pub fn iso8601_of(millis: u64) -> String {
+    let day = (millis / 1000) % 86_400;
+    format!(
+        "{}T{:02}:{:02}:{:02}.{:03}Z",
+        date_of(millis),
+        day / 3600,
+        (day / 60) % 60,
+        day % 60,
+        millis % 1000
+    )
+}
+
 /// `YYYYMMDD` — SigV4's credential-scope date.
 pub fn basic_date(secs: u64) -> String {
     let (y, m, d) = civil_from_days((secs / 86_400) as i64);
@@ -43,6 +58,13 @@ pub fn amz_datetime(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso8601_matches_javascripts_to_iso_string() {
+        // `new Date(1440938160123).toISOString()`.
+        assert_eq!(iso8601_of(1_440_938_160_123), "2015-08-30T12:36:00.123Z");
+        assert_eq!(iso8601_of(0), "1970-01-01T00:00:00.000Z");
+    }
 
     #[test]
     fn formats_the_shapes_sigv4_expects() {

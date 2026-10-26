@@ -117,10 +117,10 @@ overlap before relying on it.
 - **Hands to E1/E2:** a `key_id` on every new request, and a user behind every
   key.
 
-### E1 — Session start context, shipped early
+### E1 — Session start context
 
-Ship it before attribution and replay need it. Like capture, it only records
-sessions from the day it's installed.
+Ship it before attribution and replay need it (E5). Like capture, it only
+records sessions from the day it's installed.
 
 - **An endpoint on the gateway,** authenticated with the gateway key. Agents
   already reach the gateway; the control plane may not be reachable from
@@ -150,9 +150,53 @@ sessions from the day it's installed.
 ### E2 — Sessions rebuilt from capture
 
 Requests and blobs become the enterprise `Session` model
-(`tuneloop-enterprise/packages/core/src/core/model.ts`), as a fifth source
-format beside the four transcript parsers. Everything downstream then runs
+(`tuneloop-enterprise/packages/core/src/core/model.ts`). The gateway is one
+more adapter: what enterprise's `tuneloop-normalized` format was made for, a
+source with no transcript file. Everything downstream reads `Session` and runs
 unchanged.
+
+- **A Rust worker builds it,** `router sessions`, beside the gateway's
+  decoders. It writes a complete `Session`, `toolCalls` included: the tool
+  vocabulary for each harness (enterprise's `adapters/*/actions.ts` and Codex's
+  `exec` envelope) is ported to Rust. The harness transcript parsers are not
+  ported; the wire replaces them.
+- **Stored the way enterprise stores it:** a `sessions` summary row and a
+  gzipped `session_blobs` row (control-plane ledger), moved here from E3.
+  - Both gain `org_id`. `key_id` replaces `user_id`; the user is resolved
+    through `api_keys.user_id` (E0).
+  - Cost is summed from `requests.cost_usd`, with `cost_source = 'gateway'`.
+  - Worker state: `last_request_at` (newest request seen), `rebuilt_through`
+    (what the stored blob reflects), `rebuild_attempts`, `rebuild_error`.
+  - Not yet: `title`, `first_prompt`, `repo`, `branch`, `cwd`. They are added
+    when there is a decision on how to fill them; nothing special-cases the
+    agent's title-generation call or parses prompt text.
+  - Dropped: `analyzed_at` (E3 adds it), `bench_attempt_id`,
+    `price_table_version` (per request here; a session can span two).
+- **Three layers, because capture stores the two sides of an exchange
+  differently** (`crates/core/src/session`): a request as the client sent
+  it, in the client's format; a response as the provider sent it, in the
+  upstream's format.
+  - **Read:** a reader per client format turns a request's history into
+    items. Messages is built. Responses (Codex) is next after decoding, and
+    handles provider-held state whenever a request carries it: input after
+    `previous_response_id` or `conversation` is a delta on what was rebuilt
+    up to the turn it names, and a turn not in capture is a marked gap. Prod
+    had none on 2026-10-26 (5,138 Responses requests, all `store: false`,
+    none chained), so that is covered by fixtures.
+  - **Decode:** a stored response, run back through the gateway's
+    translation to the reply the client received. Built for Messages relayed
+    over HTTP. Still to do: translated replies (Responses, chat completions,
+    rows spelled `openai`) and Bedrock's event stream, through the encoders
+    and `fold.rs`. In prod over the 30 days to 2026-10-26, 1,231 of 1,318
+    Claude Code sessions need this.
+  - **Assemble:** format-neutral. Built for main threads, with Claude Code's
+    tool vocabulary. Still to do: each other client's tool vocabulary
+    (Codex's with its `exec` envelope), subagents, compaction (until then a
+    history that shrinks is marked `history_break`), and opencode's child
+    sessions.
+- **Then the parity run below.** Open going in: user text carries Claude
+  Code's `<system-reminder>` blocks, which a transcript's typed prompt does
+  not.
 
 - **Grouping.** Group by `(org_id, session_id, agent_id)`. Drop the agent's
   own side calls using `harness_prompt_kind` (title generation, the security
@@ -173,7 +217,7 @@ unchanged.
   - pi: no subagents.
 - **Session end.** There is no end event, so a session is ended after an idle
   timeout.
-  - A long-running worker, `control-plane/apps/worker`, sweeps for sessions
+  - The worker runs continuously and sweeps for sessions
     idle past the timeout. It claims each with `for update skip locked`, the
     way the classify worker did (`migrations/007_classifier.sql`).
   - A state row per session records the last request seen and how far
@@ -199,8 +243,8 @@ unchanged.
 
 - **Port the analysis pipeline to the worker:** `segment-blocks`,
   `classify-turns`, `block-outcomes` and `enrich-session`, with their tables:
-  `sessions`, `turns`, `turn_annotations`, `blocks` and the rest. All of them
-  gain `org_id`.
+  `turns`, `turn_annotations`, `blocks` and the rest (`sessions` arrived in
+  E2). All of them gain `org_id`.
 - **Rewrite the session list and viewer in the control plane's React app.**
   Scope them by org, then by team and person.
 - **Exit:**
@@ -306,9 +350,15 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
 
 ## 5. Order
 
-E0 → E1 and E2 together → E3 → E4 → E5 → E6a → E6b → E7.
+E0 → E2 → E3 → E1 → E4 → E5 → E6a → E6b → E7.
 
-- E1 goes early only because its data is not retroactive.
+- E1's data is not retroactive, and it was first planned alongside E2 for
+  that reason. Deferred on 2026-10-26: what the gap costs is the uncommitted
+  diff of Claude Code sessions that start on a dirty tree. Branch, short SHA,
+  working directory and dirty file names are already in Claude Code's prompt
+  text, a short SHA resolves against the repo mirror later, and Codex sends
+  its start state in a header with no hook. Its first consumer is E5, so it
+  only has to land before that.
 - E6a needs E4's PR events and E1's repo facts.
 - E6b and E7 need E5.
 
@@ -334,10 +384,8 @@ Notes:
 
 ## 7. Open decisions
 
-1. **Where decoding happens.** Rebuilding sessions needs the gateway's
-   per-provider decoders, which are Rust. Recommended: a Rust step writes a
-   neutral transcript, and a TypeScript adapter maps it into the `Session`
-   model. The alternative is re-implementing the decoders in TypeScript.
+1. ~~**Where decoding happens.**~~ Decided 2026-10-26: a Rust worker writes the
+   complete `Session` (E2).
 2. **Raw body retention.** Bodies grow with the square of session length and
    are ~94% of stored bytes, with no retention policy today (`PLAN.md`). Once
    sessions are rebuilt, keep the rebuilt form and expire raw bodies after N

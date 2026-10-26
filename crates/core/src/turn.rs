@@ -409,7 +409,10 @@ pub fn read_of<'a>(
 /// Claude Code's `anthropic_messages` body.
 fn read_anthropic(value: &serde_json::Value) -> TurnRead {
     let Some(ask) = trailing_ask(value) else {
-        return TurnRead::plain(Turn::Continuation);
+        return TurnRead::plain(match side_thread(value) {
+            Some(prompt) => Turn::Harness(prompt),
+            None => Turn::Continuation,
+        });
     };
     match harness_prompt(value, &ask) {
         Some(prompt) => TurnRead::plain(Turn::Harness(prompt)),
@@ -631,7 +634,12 @@ fn trailing_blocks(value: &serde_json::Value) -> Vec<String> {
     else {
         return Vec::new();
     };
-    match last.get("content") {
+    message_blocks(last)
+}
+
+/// A message's text blocks, reminders stripped.
+fn message_blocks(message: &serde_json::Value) -> Vec<String> {
+    match message.get("content") {
         Some(serde_json::Value::String(text)) => vec![strip_reminders(text)],
         Some(serde_json::Value::Array(blocks)) => blocks
             .iter()
@@ -640,6 +648,41 @@ fn trailing_blocks(value: &serde_json::Value) -> Vec<String> {
             .map(strip_reminders)
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The agent's own call a continuation belongs to, when it is not the
+/// developer's turn going on.
+///
+/// A call on the main thread's prefix -- a suggestion, an activity summary --
+/// can run a tool, and then the agent sends the result back in a second call
+/// that ends in a `tool_result` like any continuation. What says whose it is,
+/// is the last thing anyone asked: walking back past tool results and the
+/// agent's replies to the latest user message with real text.
+///
+/// Only the prompts that share the main thread's prefix. They inherit exactly
+/// as a continuation does, so reading their tool loops as theirs changes the
+/// row and no routing decision; an own-lineage prompt would start deciding.
+fn side_thread(value: &serde_json::Value) -> Option<HarnessPrompt> {
+    let messages = value.get("messages")?.as_array()?;
+    let asked = messages.iter().rev().find(|m| {
+        m.get("role").and_then(serde_json::Value::as_str) == Some("user")
+            && !m
+                .get("content")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(|b| block_type(b) == Some("tool_result")))
+    })?;
+    let blocks = message_blocks(asked);
+    let ask = blocks
+        .iter()
+        .map(|text| text.trim_start())
+        .rfind(|text| !text.is_empty() && !is_synthetic(text))?;
+    if ask.starts_with(SUGGESTION_MODE_OPENING) {
+        Some(HarnessPrompt::NextPromptSuggestion)
+    } else if ask.starts_with(ACTIVITY_SUMMARY_OPENING) {
+        Some(HarnessPrompt::ActivitySummary)
+    } else {
+        None
     }
 }
 
@@ -992,6 +1035,24 @@ mod tests {
         );
         assert_eq!(got.turn, Turn::Continuation);
         assert!(!got.turn.decides());
+    }
+
+    /// A suggestion that ran a tool gets the tool's result back in a second
+    /// call, which ends in a `tool_result` like any continuation. It is still
+    /// the suggestion's thread, not the developer's turn going on, and the
+    /// row should say so. Routing does not change: both inherit.
+    #[test]
+    fn a_tool_loop_inside_a_suggestion_is_the_suggestions() {
+        let got = anthropic(
+            r#"{"messages":[
+                 {"role":"user","content":"fix the build"},
+                 {"role":"assistant","content":[{"type":"text","text":"done"}]},
+                 {"role":"user","content":[{"type":"text","text":"[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"}]},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo"}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::NextPromptSuggestion));
+        assert!(got.turn.inherits());
     }
 
     /// The largest error available on this path, and a silent one: 39.7% of

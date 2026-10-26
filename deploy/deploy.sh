@@ -191,6 +191,10 @@ if do_gateway; then
   run kubectl apply -f deploy/k8s/gateway.yaml
   run kubectl rollout restart deployment/gateway -n "$NAMESPACE"
   run kubectl rollout status deployment/gateway -n "$NAMESPACE" --timeout=10m
+  # After the gateway, whose init container creates the tables it works from.
+  run kubectl apply -f deploy/k8s/sessions.yaml
+  run kubectl rollout restart deployment/sessions -n "$NAMESPACE"
+  run kubectl rollout status deployment/sessions -n "$NAMESPACE" --timeout=5m
 fi
 
 if do_control_plane; then
