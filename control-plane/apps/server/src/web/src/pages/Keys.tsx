@@ -2,15 +2,13 @@
  * Gateway keys.
  *
  * The credential a harness sends to the *data plane* -- what every other
- * screen here configures, this is what gets to ask for. Until now the only way
- * to mint one was `router keys create` from a shell holding `DATABASE_URL`,
- * which made "onboarding is self-service" untrue for the one item on the list
- * that a person cannot start without.
+ * screen here configures, this is what gets to ask for. This screen is the only
+ * place one is minted.
  *
- * Readable at every role, with the controls shown only to an admin or owner --
- * the same arrangement as the member list, and for the same reason: the server
- * refuses the rest regardless, and a hidden button is a courtesy rather than
- * the rule.
+ * Every key belongs to a person, and is how that person's requests are
+ * attributed to them. Anyone mints and revokes their own; an owner or admin
+ * also picks whose key it is, and revokes anyone's. The server refuses the rest
+ * regardless, and a hidden control is a courtesy rather than the rule.
  *
  * Two things this screen has to say out loud, because both read as bugs
  * otherwise. A minted key does not work immediately -- the gateway picks it up
@@ -18,7 +16,7 @@
  * its hash was stored.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { keys as keysApi, type GatewayKey, type MintedKey } from '@/lib/api'
+import { keys as keysApi, members as membersApi, type GatewayKey, type Member, type MintedKey } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Panel } from '@/components/ui/panel'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -26,8 +24,7 @@ import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 import { useSession } from '@/session'
 
-/** The expiries the form offers. `null` is no expiry, which is what every key
- * the CLI has ever minted carries. */
+/** The expiries the form offers. `null` is no expiry. */
 const EXPIRY_CHOICES: Array<{ value: string; label: string; days: number | null }> = [
   { value: 'never', label: 'Never', days: null },
   { value: '30', label: '30 days', days: 30 },
@@ -43,6 +40,8 @@ export function Keys() {
   const [minted, setMinted] = useState<MintedKey | null>(null)
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
+  /** Who a key can be minted for. Only an owner or admin is offered a choice. */
+  const [people, setPeople] = useState<Member[]>([])
 
   const canManage = me?.user.role === 'owner' || me?.user.role === 'admin'
 
@@ -55,6 +54,14 @@ export function Keys() {
       setError(err as Error)
     }
   }, [])
+
+  useEffect(() => {
+    if (!canManage) return
+    membersApi
+      .list()
+      .then((answer) => setPeople(answer.members))
+      .catch((err) => setError(err as Error))
+  }, [canManage])
 
   useEffect(() => {
     void load()
@@ -77,13 +84,14 @@ export function Keys() {
     <div className="flex flex-col gap-6">
       {error && <Alert>{error.message}</Alert>}
 
-      {canManage && (
+      {me && (
         <Card>
           <CardHeader>
             <CardTitle>Mint a gateway key</CardTitle>
             <CardDescription>
               The value is shown once — only its hash is stored, so it cannot be shown again. A new key
-              starts working within {reconcileSeconds} seconds, when the gateway next reloads.
+              starts working within {reconcileSeconds} seconds, when the gateway next reloads. Requests
+              made with it are attributed to the person it belongs to.
             </CardDescription>
           </CardHeader>
           <CardBody>
@@ -95,10 +103,12 @@ export function Keys() {
                 const name = String(form.get('name') ?? '')
                 const choice = String(form.get('expiry') ?? 'never')
                 const days = EXPIRY_CHOICES.find((c) => c.value === choice)?.days ?? null
+                const owner = form.get('user')
+                const userId = owner ? String(owner) : undefined
                 void run(async () => {
                   setMinted(null)
                   setCopied(false)
-                  setMinted(await keysApi.create(name, days))
+                  setMinted(await keysApi.create(name, days, userId))
                 })
                 event.currentTarget.reset()
               }}
@@ -108,6 +118,20 @@ export function Keys() {
                   <Input name="name" required maxLength={64} placeholder="laptop, CI, staging" />
                 </Field>
               </div>
+              {canManage && (
+                <div className="sm:w-56">
+                  <Field label="For">
+                    <Select name="user" defaultValue={me.user.id}>
+                      {people.length === 0 && <option value={me.user.id}>{me.user.email}</option>}
+                      {people.map((person) => (
+                        <option key={person.id} value={person.id}>
+                          {person.email}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                </div>
+              )}
               <div className="sm:w-40">
                 <Field label="Expires">
                   <Select name="expiry" defaultValue="never">
@@ -176,6 +200,9 @@ export function Keys() {
                 <div className="truncate text-sm font-medium">{key.name}</div>
                 <div className="truncate font-mono text-xs text-muted-fg">{key.prefix}…</div>
               </div>
+              <div className="min-w-0 truncate text-xs text-muted-fg">
+                {key.user.email ?? 'removed member'}
+              </div>
               <div className="text-xs text-muted-fg">
                 <div>created {new Date(key.createdAt).toLocaleDateString()}</div>
                 <div>
@@ -189,7 +216,7 @@ export function Keys() {
               <Badge tone={key.state === 'active' ? 'primary' : key.state === 'revoked' ? 'warn' : 'muted'}>
                 {key.state}
               </Badge>
-              {canManage && key.state !== 'revoked' && (
+              {(canManage || key.user.id === me?.user.id) && key.state !== 'revoked' && (
                 <Button
                   variant="ghost"
                   size="sm"
@@ -204,9 +231,9 @@ export function Keys() {
         </div>
         {rows.some((key) => key.state === 'revoked') && (
           <CardBody className="border-t border-border text-xs text-muted-fg">
-            A revoked key is kept rather than deleted: captured requests carry only its prefix, so
-            removing the row would leave what it spent attributed to nobody. The gateway stops
-            accepting it within {reconcileSeconds} seconds of the revocation.
+            A revoked key is kept rather than deleted: captured requests point at it, so removing the
+            row would leave what it spent attributed to nobody. The gateway stops accepting it within{' '}
+            {reconcileSeconds} seconds of the revocation.
           </CardBody>
         )}
       </Card>

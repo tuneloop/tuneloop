@@ -194,9 +194,10 @@ forms still have no drag handle.
 
 ## Gateway keys are minted here
 
-The Keys screen mints the credential a client sends to the *gateway*. It is the one item on
-`docs/control-plane.md`'s onboarding list that used to need a shell — `router keys create --org <id>`
-with `DATABASE_URL` in the environment — and both still work, writing the same rows.
+The Keys screen mints the credential a client sends to the *gateway*, and it is the only place one
+is minted. Every key belongs to a user, and that is how a request through the gateway is attributed
+to a person: anyone mints and revokes their own, and an owner or admin picks whose key it is and
+revokes anyone's. Removing a member revokes their keys.
 
 The raw key exists once, in the 201 from `POST /api/keys`. Only its sha256 is stored, so there is no
 route that reads one back and no way to add one: a key that was not copied is revoked and re-minted,

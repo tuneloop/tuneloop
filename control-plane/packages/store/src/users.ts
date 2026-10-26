@@ -16,6 +16,7 @@
  */
 import type { DB, PgHandle } from './db'
 import { newUserId } from './ids'
+import { revokeUserKeys } from './keys'
 
 export type OrgRole = 'owner' | 'admin' | 'member'
 export type UserStatus = 'pending' | 'active'
@@ -191,9 +192,16 @@ export async function setRole(db: DB, orgId: string, userId: string, role: OrgRo
   return (await db.run(`UPDATE users SET role = $1 WHERE id = $2 AND org_id = $3`, [role, userId, orgId])) > 0
 }
 
-/** Remove a member. Their sessions and any outstanding invite cascade. */
+/**
+ * Remove a member. Their sessions and any outstanding invite cascade; their
+ * gateway keys are revoked in the same transaction, because nothing cascades
+ * across to `api_keys` (026).
+ */
 export async function deleteMember(db: DB, orgId: string, userId: string): Promise<boolean> {
-  return (await db.run(`DELETE FROM users WHERE id = $1 AND org_id = $2`, [userId, orgId])) > 0
+  return db.tx(async (tx) => {
+    await revokeUserKeys(tx, orgId, userId)
+    return (await tx.run(`DELETE FROM users WHERE id = $1 AND org_id = $2`, [userId, orgId])) > 0
+  })
 }
 
 /**

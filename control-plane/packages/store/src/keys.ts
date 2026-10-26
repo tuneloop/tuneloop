@@ -1,11 +1,11 @@
 /**
  * Gateway API keys: minting, and the rows behind the keys screen.
  *
- * **This is the second implementation of a format Rust already has.**
- * `crates/core/src/keys.rs` mints the same keys for `router keys create`, and
- * `crates/gateway/src/auth.rs` verifies whatever either side produced by
- * looking the sha256 up in a map. So the three facts below are a contract
- * across the language boundary, not choices this module is free to revisit:
+ * **The only minter, and the gateway verifies in another language.**
+ * `crates/gateway/src/auth.rs` looks the sha256 of a presented key up in a
+ * map, and `crates/core/src/keys.rs` computes that hash and the prefix. So the
+ * three facts below are a contract across the language boundary, not choices
+ * this module is free to revisit:
  * the visible prefix is `tl_sk_` followed by 48 hex characters, the stored
  * hash is a plain sha256 of the trimmed raw key, and `prefix` is its first
  * twelve characters. `crates/core/data/key-vectors.json` is generated from
@@ -100,17 +100,41 @@ export interface GatewayKey {
   /** Null means no expiry. Enforced in the gateway at request time. */
   expiresAt: Date | null
   revokedAt: Date | null
+  /** Whose key this is, and so whose requests it makes. Every key has one. */
+  userId: string
+  /** Null once that user has been removed: there is no foreign key across the
+   * two ledgers, so the row outlives them (revoked, by `deleteMember`). */
+  userEmail: string | null
+  userName: string | null
 }
 
-const SELECT_KEY = `SELECT id, name, prefix, created_at AS "createdAt",
-                           expires_at AS "expiresAt", revoked_at AS "revokedAt"
-                      FROM api_keys`
+/** Over `k`, an `api_keys` row or a CTE shaped like one. The join is scoped
+ * by org as well as id, so a key can never be labelled with another
+ * organization's user. */
+const KEY_COLUMNS = `k.id, k.name, k.prefix, k.created_at AS "createdAt",
+                     k.expires_at AS "expiresAt", k.revoked_at AS "revokedAt",
+                     k.user_id AS "userId", u.email AS "userEmail", u.name AS "userName"`
+const WITH_USER = `LEFT JOIN users u ON u.id = k.user_id AND u.org_id = k.org_id`
 
 /** Every key this organization holds, revoked ones included: a revoked key is
  * the evidence that a key was rotated, and hiding it would make the usage
  * screen's "(revoked)" rows come from nowhere. */
 export async function listKeys(db: DB, orgId: string): Promise<GatewayKey[]> {
-  return db.all<GatewayKey>(`${SELECT_KEY} WHERE org_id = $1 ORDER BY created_at DESC, id`, [orgId])
+  return db.all<GatewayKey>(
+    `SELECT ${KEY_COLUMNS} FROM api_keys k ${WITH_USER}
+      WHERE k.org_id = $1 ORDER BY k.created_at DESC, k.id`,
+    [orgId],
+  )
+}
+
+/** Whose key `id` is, within this organization. Undefined for a key it does
+ * not hold, which a route answers the same way as a missing one. */
+export async function findKeyHolder(db: DB, orgId: string, id: string): Promise<string | undefined> {
+  const row = await db.get<{ userId: string }>(
+    `SELECT user_id AS "userId" FROM api_keys WHERE id = $1 AND org_id = $2`,
+    [id, orgId],
+  )
+  return row?.userId
 }
 
 export interface CreatedKey extends GatewayKey {
@@ -119,7 +143,11 @@ export interface CreatedKey extends GatewayKey {
 }
 
 /**
- * Mint a key for an organization.
+ * Mint a key for a user in an organization.
+ *
+ * The caller has established that `userId` is in `orgId` (`findOrgUser`).
+ * Nothing in the database can: `users` is the control plane's table and
+ * `api_keys` the gateway's, and 026 put no foreign key across that line.
  *
  * The expiry is computed by Postgres from `now()` rather than by this process,
  * so it cannot land before `created_at` on a machine whose clock disagrees
@@ -131,27 +159,34 @@ export interface CreatedKey extends GatewayKey {
  */
 export async function createKey(
   db: DB,
-  input: { orgId: string; name: string; expiresInDays: number | null },
+  input: { orgId: string; userId: string; name: string; expiresInDays: number | null },
 ): Promise<CreatedKey> {
   const minted = mintKey()
   const ms = input.expiresInDays === null ? null : String(input.expiresInDays * 24 * 60 * 60 * 1000)
-  const row = await db.get<{ createdAt: Date; expiresAt: Date | null }>(
-    `INSERT INTO api_keys (id, org_id, name, prefix, hash, expires_at)
-     VALUES ($1, $2, $3, $4, $5,
-             CASE WHEN $6::double precision IS NULL THEN NULL
-                  ELSE now() + $6::double precision * interval '1 millisecond' END)
-     RETURNING created_at AS "createdAt", expires_at AS "expiresAt"`,
-    [minted.id, input.orgId, input.name, minted.prefix, minted.hash, ms],
+  const row = await db.get<GatewayKey>(
+    `WITH k AS (
+       INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6,
+               CASE WHEN $7::double precision IS NULL THEN NULL
+                    ELSE now() + $7::double precision * interval '1 millisecond' END)
+       RETURNING *
+     )
+     SELECT ${KEY_COLUMNS} FROM k ${WITH_USER}`,
+    [minted.id, input.orgId, input.userId, input.name, minted.prefix, minted.hash, ms],
   )
-  return {
-    id: minted.id,
-    name: input.name,
-    prefix: minted.prefix,
-    createdAt: row!.createdAt,
-    expiresAt: row!.expiresAt,
-    revokedAt: null,
-    raw: minted.raw,
-  }
+  return { ...row!, raw: minted.raw }
+}
+
+/**
+ * Revoke every live key a user holds. What removing a member does to their
+ * keys: with no foreign key from `api_keys.user_id`, nothing else would stop
+ * them working.
+ */
+export async function revokeUserKeys(db: DB, orgId: string, userId: string): Promise<number> {
+  return db.run(
+    `UPDATE api_keys SET revoked_at = now() WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL`,
+    [orgId, userId],
+  )
 }
 
 /**

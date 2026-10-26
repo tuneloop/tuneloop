@@ -127,6 +127,8 @@ export interface GatewayKey {
   expiresAt: string | null
   revokedAt: string | null
   state: KeyState
+  /** Whose key. `email` is null once that user has been removed. */
+  user: { id: string; email: string | null; name: string | null }
 }
 
 export interface MintedKey extends GatewayKey {
@@ -136,8 +138,9 @@ export interface MintedKey extends GatewayKey {
 
 export const keys = {
   list: () => api.get<{ keys: GatewayKey[]; reconcileSeconds: number }>('/api/keys'),
-  create: (name: string, expiresInDays: number | null) =>
-    api.post<MintedKey & { reconcileSeconds: number }>('/api/keys', { name, expiresInDays }),
+  /** `userId` absent mints the viewer's own key, the only kind a member may. */
+  create: (name: string, expiresInDays: number | null, userId?: string) =>
+    api.post<MintedKey & { reconcileSeconds: number }>('/api/keys', { name, expiresInDays, userId }),
   revoke: (id: string) =>
     api.post<{ ok: true; alreadyRevoked: boolean; reconcileSeconds: number }>(
       `/api/keys/${encodeURIComponent(id)}/revoke`,

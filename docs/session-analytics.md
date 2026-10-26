@@ -34,8 +34,11 @@ Here, the gateway already sees every model call. So:
 - **A `SessionStart` hook is added for Claude Code,** for the session's git
   state. Codex sends the same facts in `x-codex-turn-metadata.workspaces` on
   every turn and needs no hook (§6).
-- **Identity is a gateway key per person, or a header carrying the user's
-  email.**
+- **Identity is the gateway key.** Every key belongs to one user. No header
+  carries an email.
+- **No job queue until there is an event to queue.** Session analysis runs from
+  a worker that sweeps for idle sessions. The queue is chosen at E4, when
+  webhooks bring the first real events (open decision 8).
 - **Task Replay v2 is ported. Bench (one task per merged PR) is not.**
 - **Not ported:** skills, instructions and CLAUDE.md snapshots, tool health
   and tool-error advice, recurring themes and insights, kitchen-sink detectors,
@@ -75,27 +78,44 @@ against enterprise output, the enterprise prod dump
 transcripts of sessions the team also ran through the gateway. Check the
 overlap before relying on it.
 
-### E0 — Foundation: identity, a queue, a worker
+### E0 — Foundation: identity
 
-- **Identity on every request.**
-  - `api_keys` gains an optional `user_id`. Keys are gateway ledger, because
-    the gateway reads them.
-  - A header (name to decide, e.g. `x-tuneloop-user`) can carry an email
-    instead. It is resolved to a `users` row, creating a pending one the way
-    enterprise's `upsertPendingUser` does.
-  - Capture records the resolved user on the request. Today it keeps only
-    `key_prefix`, although `KeyIdentity` already holds `key_id`
-    (`crates/core/src/keys.rs`).
-- **A job queue and a worker.** `pg-boss` brings its own schema. The worker
-  becomes `control-plane/apps/worker`.
+- **Every key belongs to a user.**
+  - `api_keys` gains a required `user_id`. It is plain `text` with no foreign
+    key, like `org_config_versions.published_by`: `api_keys` is gateway ledger,
+    and `users` is control-plane ledger, which migrates after it.
+  - Existing keys go to their org's earliest active owner, else its earliest
+    active admin. An org with keys and neither fails the migration, which
+    names the org. (019 deleted keys it could not assign; this refuses
+    instead.)
+- **Capture records `key_id`.** Today it keeps only `key_prefix`, which is six
+  hex characters with no uniqueness constraint, although `KeyIdentity` already
+  holds `key_id` (`crates/core/src/keys.rs`).
+  - The user is resolved through `api_keys` when reading, not copied onto the
+    request. Correcting a key's user corrects its history.
+  - Rows captured before this have no `key_id`. Readers fall back to
+    `key_prefix` within the org, the join `usage.ts` uses today.
+- **The control plane is the only place keys are minted.**
+  - Members mint and revoke their own keys. Owners and admins mint for anyone
+    in the org and revoke any key in it. The mint path refuses a user outside
+    the org.
+  - The keys screen shows each key's user.
+  - `router keys` and `router orgs` are removed, along with the Rust mint
+    path. `scripts/gateway.py` seeds its org and key with SQL.
+- **Tests:** red→green for the mint and revoke rules and for capture's
+  `key_id`. The backfill runs once, so it is verified on a database copy, not
+  tested.
 - **Exit:**
-  - A request made with a per-person key records that person. A request with
-    an org key and the email header records the person the header names. A
-    request with neither records no user, and nothing fails.
-  - The worker runs a no-op job end to end.
+  - A request made with a key records that key's `key_id`, which resolves to
+    the key's user.
+  - A member can mint a key for themselves and is refused one for anyone else.
   - Migrations apply to a copy of the dev database (`createdb -T
     tuneloop_router <copy>`), never to `tuneloop_router` itself first.
-- **Hands to E1/E2:** a user on every row that can have one.
+  - Before deploying, the cluster database has no org with keys and neither
+    an active owner nor an active admin. The migration runs as the gateway's
+    init container, so such an org would fail the deploy.
+- **Hands to E1/E2:** a `key_id` on every new request, and a user behind every
+  key.
 
 ### E1 — Session start context, shipped early
 
@@ -152,9 +172,20 @@ unchanged.
     parent's `task` prompt.
   - pi: no subagents.
 - **Session end.** There is no end event, so a session is ended after an idle
-  timeout. Ending enqueues the analysis job.
+  timeout.
+  - A long-running worker, `control-plane/apps/worker`, sweeps for sessions
+    idle past the timeout. It claims each with `for update skip locked`, the
+    way the classify worker did (`migrations/007_classifier.sql`).
+  - A state row per session records the last request seen and how far
+    analysis has got. A session can resume after the timeout, so it can end
+    more than once, and each end is processed.
+  - No queue: there is no event to put on one.
 - **Extra per-turn data the transcript never had:** the model that actually
   served each turn, its route reason and its cost.
+- **Exit (worker):**
+  - With two worker replicas running, each idle session is processed exactly
+    once.
+  - A session that resumes after being processed is processed again.
 - **Exit (parity):**
   - For sessions present both as an enterprise upload and as gateway capture,
     the rebuilt session matches on:
@@ -325,3 +356,20 @@ Notes:
    fills, and the cluster spool sits on temporary pod storage. Neither
    mattered while capture fed routing analysis. Both matter once capture is
    the only copy of a session.
+8. **A job queue, at E4.** GitHub and Jira webhooks are the first real events,
+   and Task Replay runs need concurrency limits and timeouts. What was found
+   when this was deferred (2026-10-26):
+   - **Redis** exists, but only for the gateway's prefix and pin tables. It is
+     set up as a throwaway cache (no snapshots, no append-only file, no
+     volume) and is optional: with `REDIS_URL` unset, a single gateway keeps
+     both tables in process (`deploy/k8s/redis.yaml`). A queue in it would
+     share the 256 MB cap under `volatile-ttl`, which evicts the prefix
+     table's entries (they have TTLs) to make room for queue keys (which
+     don't). So: a second Redis, and Redis made mandatory for analytics.
+   - **pg-boss** adds no infrastructure, and enterprise's jobs are written
+     against it. It migrates its own schema when it starts, outside both
+     ledgers and the init container. In enterprise, web and worker starting
+     together on a fresh database deadlocked on that (`40P01`), fixed with an
+     advisory lock (`tuneloop-enterprise/packages/store/src/queue.ts`).
+     Starting it only in the worker, or `migrate: false` with its schema
+     applied from a ledger, avoids it.

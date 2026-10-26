@@ -439,7 +439,7 @@ mod tests {
     }
 
     fn in_flight_from(body: &str, headers: &http::HeaderMap) -> InFlight {
-        let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", headers);
+        let mut flight = InFlight::begin(TENANT, "k_ab", "tl_ab", "POST", "/v1/messages", headers);
         flight.wire = Wire::AnthropicMessages;
         flight.provider_id = "anthropic".to_string();
         flight.model_upstream = "claude-opus-5".to_string();
@@ -1382,7 +1382,8 @@ mod tests {
         let mut headers = http::HeaderMap::new();
         headers.insert("x-codex-turn-metadata", metadata.parse().unwrap());
 
-        let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/responses", &headers);
+        let mut flight =
+            InFlight::begin(TENANT, "k_ab", "tl_ab", "POST", "/v1/responses", &headers);
         flight.wire = Wire::OpenaiResponses;
         flight.provider_id = "openai".to_string();
         flight.model_upstream = "gpt-5.3".to_string();

@@ -235,6 +235,19 @@ describe('a gateway key belongs to one organization and is reachable from no oth
     }
   })
 
+  it('an admin cannot mint a key for somebody in another organization', async () => {
+    const res = await as(h.app, alphaOwner, {
+      method: 'POST',
+      url: '/api/keys',
+      payload: { name: 'for-beta-owner', userId: betaOwner.userId },
+    })
+    expect(res.statusCode).toBe(404)
+    const minted = await h.db.get<{ n: number }>(
+      `SELECT count(*)::int AS n FROM api_keys WHERE name = 'for-beta-owner'`,
+    )
+    expect(minted?.n).toBe(0)
+  })
+
   it('a foreign key id is not revocable, and the key keeps working', async () => {
     const { id } = (
       await as(h.app, betaOwner, {

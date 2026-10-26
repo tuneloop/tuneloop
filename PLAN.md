@@ -507,7 +507,6 @@ A `capture: full | metadata_only | sampled(rate)` dial and a retention job exist
 ## 8. Inspection
 
 ```
-router keys create --name laptop | list | revoke <id>
 router tail [--follow] [--model] [--key]
 router show <id> [--request | --response | --sse | --raw] [--out file.json]
 router stats --since 24h --by model|harness|path|session

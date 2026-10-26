@@ -51,6 +51,9 @@ pub struct InFlight {
     pub id: String,
     pub received_at_ms: u64,
     pub key_prefix: String,
+    /// `api_keys.id` of the key this request authenticated with. The prefix is
+    /// a label; this is the key, and through `api_keys.user_id` the person.
+    pub key_id: String,
     /// The organization this request authenticated as.
     ///
     /// Carried from the request path rather than looked up here, because here
@@ -293,6 +296,7 @@ impl InFlight {
 
     pub fn begin(
         org_id: &str,
+        key_id: &str,
         key_prefix: &str,
         method: &str,
         path: &str,
@@ -308,6 +312,7 @@ impl InFlight {
             id: new_id(),
             received_at_ms: now_ms(),
             key_prefix: key_prefix.to_string(),
+            key_id: key_id.to_string(),
             org_id: org_id.to_string(),
             // Overwritten by the request path from the organization's own
             // `routing:` block. The default stands for a request whose
@@ -894,6 +899,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         received_at_ms: in_flight.received_at_ms,
         key_prefix: in_flight.key_prefix.clone(),
         org_id: Some(in_flight.org_id.clone()),
+        key_id: Some(in_flight.key_id.clone()),
         inbound_protocol: in_flight.wire.to_string(),
         method: in_flight.method.clone(),
         path: in_flight.path.clone(),
@@ -1134,6 +1140,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         received_at_ms: in_flight.received_at_ms,
         key_prefix: in_flight.key_prefix.clone(),
         org_id: Some(in_flight.org_id.clone()),
+        key_id: Some(in_flight.key_id.clone()),
         inbound_protocol: "anthropic".to_string(),
         method: in_flight.method.clone(),
         path: in_flight.path.clone(),
@@ -1424,6 +1431,7 @@ mod tests {
     fn the_scope_follows_the_credential_that_paid_not_the_key_that_authenticated() {
         let mut in_flight = InFlight::begin(
             TENANT,
+            "k_test",
             "tl_sk_alpha",
             "POST",
             "/v1/messages",
@@ -1646,6 +1654,7 @@ mod tests {
     fn reads_the_client_fingerprint_off_the_request() {
         let in_flight = InFlight::begin(
             TENANT,
+            "k_test",
             "tl_sk_abcdef",
             "POST",
             "/v1/messages",
@@ -1681,6 +1690,7 @@ mod tests {
     fn codex_session_identity_is_read_from_its_own_header() {
         let in_flight = InFlight::begin(
             TENANT,
+            "k_test",
             "tl_sk_abcdef",
             "POST",
             "/v1/responses",
@@ -1702,6 +1712,7 @@ mod tests {
     fn claude_codes_session_header_still_wins_where_both_appear() {
         let in_flight = InFlight::begin(
             TENANT,
+            "k_test",
             "tl_sk_abcdef",
             "POST",
             "/v1/messages",
@@ -1717,6 +1728,7 @@ mod tests {
     fn a_request_without_the_session_headers_records_nulls_not_guesses() {
         let in_flight = InFlight::begin(
             TENANT,
+            "k_test",
             "tl_sk_abcdef",
             "POST",
             "/v1/messages",
@@ -1731,6 +1743,7 @@ mod tests {
     fn captured(stream: bool, response: &'static [u8]) -> Captured {
         let mut in_flight = InFlight::begin(
             TENANT,
+            "k_test",
             "tl_sk_abcdef",
             "POST",
             "/v1/messages",
@@ -1826,6 +1839,22 @@ mod tests {
         }
     }
 
+    /// The key a request authenticated with is on its row, whichever builder
+    /// the response shape takes it through. It is how a session is attributed
+    /// to a person (`api_keys.user_id`).
+    #[test]
+    fn the_key_id_reaches_the_record() {
+        for event_stream in [false, true] {
+            let mut c = captured(false, br#"{"id":"msg_2","stop_reason":"end_turn"}"#);
+            c.in_flight.event_stream = event_stream;
+            assert_eq!(
+                build_record(&c).key_id.as_deref(),
+                Some("k_test"),
+                "event_stream={event_stream}"
+            );
+        }
+    }
+
     #[test]
     fn an_aborted_stream_still_records_what_arrived() {
         let partial = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"usage\":{\"input_tokens\":40,\"output_tokens\":1}}}\n\n";
@@ -1842,6 +1871,7 @@ mod tests {
     fn openai_captured(wire: Wire, request: &'static [u8], response: &'static [u8]) -> Captured {
         let mut in_flight = InFlight::begin(
             TENANT,
+            "k_test",
             "tl_sk_abcdef",
             "POST",
             "/v1/responses",

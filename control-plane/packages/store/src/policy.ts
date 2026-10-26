@@ -76,10 +76,28 @@ export function canReadKeys(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'member')
 }
 
-/** Mint and revoke gateway API keys. A member cannot: a key is a credential
- * that spends money, and read access to configuration is not consent to that. */
+/** Mint and revoke gateway keys for anyone in the organization. A member
+ * cannot; a member holds their own keys and nobody else's (`canMintKeyFor`). */
 export function canManageKeys(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'admin')
+}
+
+/**
+ * Mint a gateway key belonging to `userId`.
+ *
+ * Every role may mint their own. A key is how a person's work through the
+ * gateway is attributed to them (docs/session-analytics.md, E0), so a person
+ * who cannot hold a key of their own cannot be told apart from whoever minted
+ * one for them. Whether `userId` is in the organization is the route's
+ * question; this is pure.
+ */
+export function canMintKeyFor(viewer: Viewer, userId: string): boolean {
+  return userId === viewer.userId || canManageKeys(viewer)
+}
+
+/** Revoke a key: its holder may, and so may anyone who manages keys. */
+export function canRevokeKey(viewer: Viewer, key: { userId: string }): boolean {
+  return key.userId === viewer.userId || canManageKeys(viewer)
 }
 
 /** Invite people, change their roles, remove them. */

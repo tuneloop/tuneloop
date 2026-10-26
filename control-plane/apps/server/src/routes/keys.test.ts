@@ -108,23 +108,33 @@ describe('what each role may do', () => {
   })
 
   /**
-   * A member reads and cannot write. The list is readable at every role
-   * deliberately — the usage screen already names these keys to a member, and
-   * a boundary that does not hold is worse than none. What a member cannot do
-   * is create a credential that spends the organization's money.
+   * The list is readable at every role deliberately — the usage screen already
+   * names these keys to a member, and a boundary that does not hold is worse
+   * than none.
    */
-  it('a member reads the list and mints nothing', async () => {
+  it('a member reads the list', async () => {
     const readable = await list(member)
     expect(readable.statusCode).toBe(200)
     expect((readable.json() as { keys: unknown[] }).keys.length).toBeGreaterThan(0)
-
-    const refused = await mint(member, { name: 'sneaky' })
-    expect(refused.statusCode).toBe(403)
-    const before = (await list(owner)).json() as { keys: Array<{ name: string }> }
-    expect(before.keys.some((k) => k.name === 'sneaky')).toBe(false)
   })
 
-  it('a member cannot revoke', async () => {
+  /** A key is how a person's work is attributed, so a person may hold one. */
+  it('a member mints a key for themselves and revokes it', async () => {
+    const minted = await mint(member, { name: 'my-laptop' })
+    expect(minted.statusCode).toBe(201)
+    const { id } = minted.json() as { id: string }
+    const revoked = await as(h.app, member, { method: 'POST', url: `/api/keys/${id}/revoke` })
+    expect(revoked.statusCode).toBe(200)
+  })
+
+  it('a member is refused a key for anyone else', async () => {
+    const refused = await mint(member, { name: 'sneaky', userId: admin.userId })
+    expect(refused.statusCode).toBe(403)
+    const after = (await list(owner)).json() as { keys: Array<{ name: string }> }
+    expect(after.keys.some((k) => k.name === 'sneaky')).toBe(false)
+  })
+
+  it("a member cannot revoke somebody else's key", async () => {
     const { id } = (await mint(owner, { name: 'target' })).json() as { id: string }
     const refused = await as(h.app, member, { method: 'POST', url: `/api/keys/${id}/revoke` })
     expect(refused.statusCode).toBe(403)
@@ -137,6 +147,53 @@ describe('what each role may do', () => {
     expect(
       (await h.app.inject({ method: 'POST', url: '/api/keys', payload: { name: 'x' } })).statusCode,
     ).toBe(401)
+  })
+})
+
+describe('every key belongs to a user', () => {
+  type Listed = { keys: Array<{ id: string; user: { id: string; email: string } | null }> }
+
+  async function userOf(id: string) {
+    return ((await list(owner)).json() as Listed).keys.find((k) => k.id === id)?.user
+  }
+
+  it('belongs to whoever minted it when no user is named', async () => {
+    const { id } = (await mint(admin, { name: 'admin-own' })).json() as { id: string }
+    expect(await userOf(id)).toMatchObject({ id: admin.userId, email: admin.email })
+    const row = await h.db.get<{ userId: string }>(`SELECT user_id AS "userId" FROM api_keys WHERE id = $1`, [id])
+    expect(row?.userId).toBe(admin.userId)
+  })
+
+  it('an admin mints for a member, and the key is theirs', async () => {
+    const minted = await mint(admin, { name: 'for-member', userId: member.userId })
+    expect(minted.statusCode).toBe(201)
+    const { id } = minted.json() as { id: string }
+    expect(await userOf(id)).toMatchObject({ id: member.userId, email: member.email })
+  })
+
+  it('refuses a user this organization does not have', async () => {
+    const refused = await mint(owner, { name: 'for-nobody', userId: 'u_nobody' })
+    expect(refused.statusCode).toBe(404)
+    const after = (await list(owner)).json() as { keys: Array<{ name: string }> }
+    expect(after.keys.some((k) => k.name === 'for-nobody')).toBe(false)
+  })
+
+  /**
+   * There is no foreign key from `api_keys.user_id` to `users` (it crosses the
+   * two ledgers), so nothing in the database stops a removed member's key
+   * working. The removal has to.
+   */
+  it("removing a member revokes the member's keys", async () => {
+    const leaver = await inviteAndAccept(h.app, owner, { email: 'leaver@keys.test', role: 'member' })
+    const { id } = (await mint(leaver, { name: 'leaver-laptop' })).json() as { id: string }
+    const removed = await as(h.app, owner, {
+      method: 'POST',
+      url: '/api/members/remove',
+      payload: { userId: leaver.userId },
+    })
+    expect(removed.statusCode).toBe(200)
+    const after = (await list(owner)).json() as { keys: Array<{ id: string; state: string }> }
+    expect(after.keys.find((k) => k.id === id)?.state).toBe('revoked')
   })
 })
 
