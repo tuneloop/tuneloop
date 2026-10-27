@@ -135,6 +135,9 @@ struct Thread {
     /// The agent summarised this thread's conversation, and the next history
     /// is expected to begin again from the summary.
     compacting: bool,
+    /// The conversation the provider keeps that the last reply was in, when
+    /// the request for it named one.
+    conversation: Option<String>,
 }
 
 impl Thread {
@@ -231,7 +234,19 @@ impl Thread {
         // new, after the reply it names.
         let (anchor, mut from) = match &request.continues {
             None => self.anchor(&keys),
-            Some(Continues::Conversation(_)) => (tip, 0),
+            // Only a continuation of the same conversation. Another one -- or
+            // one this thread was not in -- has history this did not see.
+            Some(Continues::Conversation(id))
+                if self.conversation.as_deref() == Some(id.as_str()) =>
+            {
+                (tip, 0)
+            }
+            Some(Continues::Conversation(_)) => {
+                if tip.is_some() {
+                    self.mark("history_gap", at_ms);
+                }
+                (None, 0)
+            }
             Some(Continues::Response(id)) => {
                 let named = self
                     .live()
@@ -304,6 +319,10 @@ impl Thread {
             }),
         );
         self.compacting = false;
+        self.conversation = match request.continues {
+            Some(Continues::Conversation(id)) => Some(id),
+            _ => None,
+        };
     }
 }
 
@@ -1552,6 +1571,46 @@ mod tests {
         ];
         let session = rebuild("codex", "s1", &turns).unwrap();
         assert_eq!(kinds(&session), ["user", "assistant", "user", "assistant"]);
+    }
+
+    /// A request on a conversation the provider keeps sends only what is new
+    /// to that conversation. It continues the thread only when the thread's
+    /// last reply was in the same conversation; one naming another is not a
+    /// continuation of it, and the session says the history in between is
+    /// missing rather than joining two conversations into one.
+    #[test]
+    fn a_request_on_another_conversation_is_a_gap_not_a_continuation() {
+        let on = |at: u64, conversation: &str, text: &str, id: &str| {
+            let input = json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}]);
+            let mut t = codex(at, input.clone(), &[done()], id);
+            t.request_body = Bytes::from(
+                json!({"model": "gpt-6.1-sol", "conversation": conversation, "input": input})
+                    .to_string(),
+            );
+            t
+        };
+        let turns = vec![
+            on(0, "conv_A", "list the files", "resp_1"),
+            on(1_000, "conv_A", "and the tests?", "resp_2"),
+            on(2_000, "conv_B", "something unrelated", "resp_3"),
+        ];
+        let session = rebuild("codex", "s1", &turns).unwrap();
+        assert_eq!(
+            kinds(&session),
+            [
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "system",
+                "user",
+                "assistant"
+            ]
+        );
+        let Event::System(SystemEvent { subtype, .. }) = &session.events[4] else {
+            panic!("a system event");
+        };
+        assert_eq!(subtype.as_deref(), Some("history_gap"));
     }
 
     /// The reply named was never captured -- made somewhere other than the
