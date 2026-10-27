@@ -370,7 +370,14 @@ impl Rebuilder {
             return Ok(());
         }
 
-        let request = read::request(turn)?;
+        let request = match read::request(turn) {
+            Ok(request) => request,
+            // A request the provider refused may have been refused for this
+            // very body. It moved nothing forward, so it is skipped rather
+            // than refusing the session around it.
+            Err(_) if !(200..300).contains(&turn.status) => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let end = turn.received_at_ms + turn.duration_ms;
         self.span = Some(match self.span {
             None => (turn.received_at_ms, end),
@@ -1528,6 +1535,24 @@ mod tests {
                 text: "second try".into()
             }]
         );
+    }
+
+    /// A request the provider refused may have been refused for its body --
+    /// one this cannot read either. It moved nothing forward, so it is
+    /// skipped; it does not refuse the session around it.
+    #[test]
+    fn a_refused_request_with_an_unreadable_body_does_not_refuse_the_session() {
+        let mut turns = two_turns();
+        let mut refused = turn(
+            1_000,
+            json!([]),
+            r#"{"type":"error","error":{"type":"invalid_request_error"}}"#,
+        );
+        refused.status = 400;
+        refused.request_body = Bytes::from_static(br#"{"model":"claude-opus-5","max_tokens":10}"#);
+        turns.insert(1, refused);
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        assert_eq!(kinds(&session), ["user", "assistant", "user", "assistant"]);
     }
 
     #[test]
