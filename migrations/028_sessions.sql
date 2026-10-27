@@ -13,10 +13,10 @@
 -- **No foreign key to `organizations`,** for the reason `requests.org_id` has
 -- none: a session is derived from requests, which outlive their organization.
 --
--- Ported without `title`, `first_prompt`, `repo`, `branch` and `cwd`: each is
--- added when there is a decision on how to fill it. `n_turns` arrives with the
--- turn logic (E3), `analyzed_at` with the analysis. `user_id` is replaced by
--- `key_id`, and the user is resolved through `api_keys.user_id` (026).
+-- Ported without `title`, `repo`, `branch` and `cwd`: each is added when there
+-- is a decision on how to fill it. `n_turns` arrives with the turn logic (E3),
+-- `analyzed_at` with the analysis. `user_id` is replaced by `key_id`, and the
+-- user is resolved through `api_keys.user_id` (026).
 create table if not exists sessions (
     org_id              text        not null,
     session_id          text        not null,
@@ -47,6 +47,9 @@ create table if not exists sessions (
     cost_source         text        not null default 'gateway',
     content_hash        text,
     parse_version       integer,
+    -- The developer's first real prompt, by enterprise's rule: what the list
+    -- shows a session by until it has a title.
+    first_prompt        text,
 
     -- The worker's state.
     --
@@ -65,6 +68,9 @@ create table if not exists sessions (
 -- oldest first.
 create index if not exists sessions_due on sessions (last_request_at)
     where rebuilt_through is null or rebuilt_through < last_request_at;
+
+-- The Sessions tab's list: an organization's sessions, newest first.
+create index if not exists sessions_org_started on sessions (org_id, started_at desc, session_id desc);
 
 create table if not exists session_blobs (
     org_id     text  not null,

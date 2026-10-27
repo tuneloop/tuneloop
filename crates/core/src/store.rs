@@ -263,6 +263,9 @@ pub struct RebuiltSession {
     pub tokens: crate::session::model::TokenUsage,
     pub cost_usd: Option<f64>,
     pub content_hash: String,
+    /// The developer's first real prompt on the main thread: what the list
+    /// shows a session by until it has a title.
+    pub first_prompt: Option<String>,
     /// The session document, gzipped.
     pub gz: Vec<u8>,
 }
@@ -912,7 +915,7 @@ impl Store {
             SessionOutcome::Rebuilt(rebuilt) => {
                 let tokens = |n: u64| n as i64;
                 let t = &rebuilt.tokens;
-                let rest: [&(dyn ToSql + Sync); 15] = [
+                let rest: [&(dyn ToSql + Sync); 16] = [
                     &rebuilt.provider,
                     &rebuilt.started_at,
                     &rebuilt.ended_at,
@@ -928,6 +931,7 @@ impl Store {
                     &parse_version,
                     &claimed.through,
                     &rebuilt.gz,
+                    &rebuilt.first_prompt,
                 ];
                 let params: Vec<&(dyn ToSql + Sync)> = key.iter().chain(&rest).copied().collect();
                 self.client
@@ -940,7 +944,7 @@ impl Store {
                                  tok_cache_create_5m = $11, tok_cache_create_1h = $12,
                                  tok_cache_read = $13, cost_usd = $14,
                                  content_hash = $15, parse_version = $16,
-                                 rebuilt_through = $17, claimed_at = null,
+                                 rebuilt_through = $17, first_prompt = $19, claimed_at = null,
                                  rebuild_attempts = 0, rebuild_error = null
                              where org_id = $1 and session_id = $2 and claimed_at = $3
                              returning org_id, session_id
@@ -1709,6 +1713,7 @@ mod postgres_backed {
             tokens: Default::default(),
             cost_usd: Some(0.5),
             content_hash: "hash".into(),
+            first_prompt: Some("fix the flaky test".into()),
             gz: vec![1, 2, 3],
         })
     }
@@ -1836,6 +1841,16 @@ mod postgres_backed {
             .expect("the document is stored")
             .get(0);
         assert_eq!(gz, [1, 2, 3]);
+        let first_prompt: Option<String> = store
+            .client
+            .query_one(
+                "select first_prompt from sessions where session_id = 's1'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(first_prompt.as_deref(), Some("fix the flaky test"));
         assert!(claimed_ids(&store).await.is_empty(), "rebuilt and quiet");
 
         // Resumed, but still active: not yet.
