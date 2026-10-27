@@ -228,8 +228,11 @@ unchanged.
       `uuid` / `parentUuid`). A request is the path the model read, from the
       first message to the newest, so the rebuild knows each parent as it
       places it: the message before it in the request, or where the request
-      picked up -- for a rewind, the message it went back to. The first
-      message after a compaction or a break follows none.
+      picked up -- for a rewind, the message it went back to. A history
+      started again (a compaction, a break, a gap) follows its mark, which
+      follows no message but names the last one before it as its
+      `logicalParentUuid`, as Claude Code's `compact_boundary` does: context
+      (`parentUuid` alone) stops there, the conversation goes on through it.
       - Checked against Claude Code's own transcript of a session in this repo
         (2026-10-27), rebuilt from prod capture around its three rewinds: all
         three fork points agree, and 1,449 of 1,454 messages present in both.
@@ -332,8 +335,12 @@ unchanged.
     `control-plane/packages/store/src/session-doc.ts`. One addition: the
     rebuild's marks are a divider where a thread was rewound, compacted or
     broken. A rewind's divider names the turn the branch went back to, with a
-    jump to it, and the branch it left is folded away and kept out of the
-    turn count, the outline and the stepper.
+    jump to it, and what the rewind left is folded away and kept out of the
+    turn count, the outline and the stepper. What was left is decided from
+    ancestry, not placement: what the thread's latest message goes back
+    through (across compactions by their logical parents) is never left, so
+    a branch returned to (pi's `/tree`) shows again, and a branch that had a
+    compaction of its own is left whole.
   - **Who sees what:** owners and admins every session; a member only those
     run on their own keys. Others' sessions are a 404. Enterprise's teams,
     shares and access requests are not ported.
