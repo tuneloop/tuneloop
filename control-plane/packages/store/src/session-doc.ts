@@ -226,16 +226,18 @@ function buildTranscriptCore(session: SessionDoc): {
   const turns: TranscriptTurn[] = []
   const toolTurn = new Map<string, { turn: number; userTurn: number }>()
   let lastUserIdx = -1
-  // A branch mark names the turn its branch continues from: the turn at or
-  // before the parent of the next message in its thread. So each event's
-  // latest turn in its thread is kept, by its id, and each thread's mark
-  // waits for the message after it.
-  const lastTurn = new Map<string, number>()
+  // A branch mark names the turn its branch continues from: the turn of the
+  // parent of the next message in its thread. Each event's turn is kept by
+  // its id -- its own, or for one no turn shows (a context note, a message of
+  // tool results), its parent's: along the branch, not the latest in the log,
+  // which after a rewind is the branch it left. Each thread's mark waits for
+  // the message after it.
   const turnAt = new Map<string, number>()
   const waiting = new Map<string, TranscriptTurn>()
+  let emitted: number | undefined
   const emit = (turn: TranscriptTurn) => {
     turns.push(turn)
-    lastTurn.set(turn.agentId ?? 'main', turns.length - 1)
+    emitted = turns.length - 1
   }
   for (const ev of session.events) {
     const thread = ev.agentId ?? 'main'
@@ -244,8 +246,9 @@ function buildTranscriptCore(session: SessionDoc): {
       if (ev.parentUuid) mark.fork = turnAt.get(ev.parentUuid)
       waiting.delete(thread)
     }
+    emitted = undefined
     place(ev)
-    if (ev.uuid) turnAt.set(ev.uuid, lastTurn.get(thread) ?? -1)
+    if (ev.uuid) turnAt.set(ev.uuid, emitted ?? (ev.parentUuid ? (turnAt.get(ev.parentUuid) ?? -1) : -1))
   }
   return { turns, toolTurn }
 

@@ -155,6 +155,23 @@ describe('rewinds', () => {
       ['history_break', undefined],
     ])
   })
+
+  it('a hidden message at the start of the new branch leads back to its parent’s turn, not the latest one', () => {
+    const ids = (e: SessionEvent, uuid: string, parentUuid?: string) => ({ ...e, uuid, ...(parentUuid ? { parentUuid } : {}) }) as SessionEvent
+    const t = buildTranscript(
+      doc([
+        ids(user('fix the writer', 0), 'main.0'),
+        ids(assistant([{ type: 'text', text: 'Fixed.' }], 1), 'main.1', 'main.0'),
+        ids(user('now the tests', 2), 'main.2', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'Tests pass.' }], 3), 'main.3', 'main.2'),
+        { kind: 'system', ts: at(4), isSidechain: false, subtype: 'history_branch' },
+        // A note the new branch's request carried first, which no turn shows.
+        ids({ kind: 'system', ts: at(4), isSidechain: false, subtype: 'context', text: 'AGENTS.md: be terse' }, 'main.5', 'main.1'),
+        ids(user('now the docs', 4), 'main.6', 'main.5'),
+      ]),
+    )
+    expect(t.turns.filter((x) => x.role === 'system').map((x) => x.fork)).toEqual([1])
+  })
 })
 
 describe('edits', () => {
