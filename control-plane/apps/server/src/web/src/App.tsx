@@ -16,6 +16,7 @@ import { Keys } from '@/pages/Keys'
 import { Providers } from '@/pages/Providers'
 import { Publish } from '@/pages/Publish'
 import { Routing } from '@/pages/Routing'
+import { Sessions } from '@/pages/Sessions'
 import { Settings } from '@/pages/Settings'
 import { Usage } from '@/pages/Usage'
 import { ConfigProvider } from '@/config-state'
@@ -29,6 +30,7 @@ const TABS = [
   { path: '/routing', label: 'Routing' },
   { path: '/publish', label: 'Publish' },
   { path: '/usage', label: 'Usage' },
+  { path: '/sessions', label: 'Sessions' },
   { path: '/keys', label: 'Keys' },
   { path: '/settings', label: 'Settings' },
 ]
@@ -132,6 +134,8 @@ export function App() {
           </ConfigProvider>
         ) : tab === '/usage' ? (
           <Usage />
+        ) : tab === '/sessions' ? (
+          <Sessions />
         ) : tab === '/keys' ? (
           <Keys />
         ) : (

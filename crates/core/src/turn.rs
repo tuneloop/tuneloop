@@ -223,6 +223,17 @@ pub enum HarnessPrompt {
     /// session header on it -- so read as a developer ask it was classified,
     /// and labelled `coding:plan`.
     ConversationSummary,
+    /// Claude Code's check on an agent whose developer walked away: its own
+    /// system prompt over one message (the agent's state, its tool calls so
+    /// far, the developer's last ask and the tail of the agent's output),
+    /// deciding which of four states the agent is in and whether to notify the
+    /// developer's phone.
+    ///
+    /// Seven calls in one session on 2026-09-09 (2.1.266), none in prod
+    /// through 2026-10-27, and the same opening in 2.1.311. Read as a
+    /// developer ask, it pins: classified on `auto`, and even on named traffic
+    /// the writer sets the session's pin to the small model it names.
+    AwayNotification,
 }
 
 impl HarnessPrompt {
@@ -233,7 +244,7 @@ impl HarnessPrompt {
     /// reason: `routing.rules` match on these names, and a rule that says
     /// `security_moniter` would otherwise parse, match nothing, route nothing
     /// and look configured — the `NormalizationNotes` failure exactly.
-    pub const ALL: [HarnessPrompt; 8] = [
+    pub const ALL: [HarnessPrompt; 9] = [
         HarnessPrompt::SecurityMonitor,
         HarnessPrompt::NextPromptSuggestion,
         HarnessPrompt::ConversationTitle,
@@ -242,6 +253,7 @@ impl HarnessPrompt {
         HarnessPrompt::QuotaProbe,
         HarnessPrompt::HarnessThread,
         HarnessPrompt::ConversationSummary,
+        HarnessPrompt::AwayNotification,
     ];
 
     /// A name from config or a capture, back to the kind.
@@ -280,6 +292,9 @@ impl HarnessPrompt {
             // Its own system prompt over a transcript in one user message: it
             // reads nothing of the conversation's cached prefix.
             HarnessPrompt::ConversationSummary => true,
+            // A 16k-character system prompt of its own over one message: it
+            // reads nothing of the conversation's cached prefix.
+            HarnessPrompt::AwayNotification => true,
             HarnessPrompt::NextPromptSuggestion => false,
             HarnessPrompt::SlashCommandEcho => false,
             // Sent on the main thread's conversation, so it reads the
@@ -300,6 +315,7 @@ impl HarnessPrompt {
             HarnessPrompt::QuotaProbe => "quota_probe",
             HarnessPrompt::HarnessThread => "harness_thread",
             HarnessPrompt::ConversationSummary => "conversation_summary",
+            HarnessPrompt::AwayNotification => "away_notification",
         }
     }
 }
@@ -409,7 +425,10 @@ pub fn read_of<'a>(
 /// Claude Code's `anthropic_messages` body.
 fn read_anthropic(value: &serde_json::Value) -> TurnRead {
     let Some(ask) = trailing_ask(value) else {
-        return TurnRead::plain(Turn::Continuation);
+        return TurnRead::plain(match side_thread(value) {
+            Some(prompt) => Turn::Harness(prompt),
+            None => Turn::Continuation,
+        });
     };
     match harness_prompt(value, &ask) {
         Some(prompt) => TurnRead::plain(Turn::Harness(prompt)),
@@ -573,6 +592,9 @@ fn harness_prompt(value: &serde_json::Value, ask: &str) -> Option<HarnessPrompt>
     if system_blocks(value).any(|text| text.trim_start().starts_with(SECURITY_MONITOR_OPENING)) {
         return Some(HarnessPrompt::SecurityMonitor);
     }
+    if system_blocks(value).any(|text| text.trim_start().starts_with(AWAY_NOTIFICATION_OPENING)) {
+        return Some(HarnessPrompt::AwayNotification);
+    }
     if system_blocks(value).any(|text| text.trim_start().starts_with(SUMMARIZER_OPENING)) {
         return Some(HarnessPrompt::ConversationSummary);
     }
@@ -631,7 +653,12 @@ fn trailing_blocks(value: &serde_json::Value) -> Vec<String> {
     else {
         return Vec::new();
     };
-    match last.get("content") {
+    message_blocks(last)
+}
+
+/// A message's text blocks, reminders stripped.
+fn message_blocks(message: &serde_json::Value) -> Vec<String> {
+    match message.get("content") {
         Some(serde_json::Value::String(text)) => vec![strip_reminders(text)],
         Some(serde_json::Value::Array(blocks)) => blocks
             .iter()
@@ -640,6 +667,61 @@ fn trailing_blocks(value: &serde_json::Value) -> Vec<String> {
             .map(strip_reminders)
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The agent's own call a continuation belongs to, when it is not the
+/// developer's turn going on.
+///
+/// A call on the main thread's prefix -- a suggestion, an activity summary --
+/// can run a tool, and then the agent sends the result back in a second call
+/// that ends in a `tool_result` like any continuation. What says whose it is,
+/// is the last thing anyone asked: walking back past tool results and the
+/// agent's replies to the latest user message with real text.
+///
+/// Only the prompts that share the main thread's prefix. They inherit exactly
+/// as a continuation does, so reading their tool loops as theirs changes the
+/// row and no routing decision; an own-lineage prompt would start deciding.
+///
+/// The ask can also come with the results themselves: Claude Code asks for an
+/// activity summary while a parallel call is still running, appended to the
+/// results back so far.
+fn side_thread(value: &serde_json::Value) -> Option<HarnessPrompt> {
+    let messages = value.get("messages")?.as_array()?;
+    let last = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(serde_json::Value::as_str) != Some("system"))?;
+    if let Some(prompt) = side_prompt(last) {
+        return Some(prompt);
+    }
+    let asked = messages.iter().rev().find(|m| {
+        m.get("role").and_then(serde_json::Value::as_str) == Some("user")
+            && !m
+                .get("content")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|blocks| blocks.iter().any(|b| block_type(b) == Some("tool_result")))
+    })?;
+    side_prompt(asked)
+}
+
+/// The prompt a user-role message asks, when it is one of the agent's own
+/// that share the main thread's prefix.
+fn side_prompt(message: &serde_json::Value) -> Option<HarnessPrompt> {
+    if message.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+        return None;
+    }
+    let blocks = message_blocks(message);
+    let ask = blocks
+        .iter()
+        .map(|text| text.trim_start())
+        .rfind(|text| !text.is_empty() && !is_synthetic(text))?;
+    if ask.starts_with(SUGGESTION_MODE_OPENING) {
+        Some(HarnessPrompt::NextPromptSuggestion)
+    } else if ask.starts_with(ACTIVITY_SUMMARY_OPENING) {
+        Some(HarnessPrompt::ActivitySummary)
+    } else {
+        None
     }
 }
 
@@ -947,6 +1029,11 @@ const ACTIVITY_SUMMARY_OPENING: &str = "Describe your most recent action";
 /// the whole 125KB prefix. The prompt's own first line separates all 432.
 const SECURITY_MONITOR_OPENING: &str = "You are a security monitor for autonomous AI coding agents";
 
+/// Claude Code's away-notification check: the same in 2.1.266 (captured) and
+/// 2.1.311 (its binary).
+const AWAY_NOTIFICATION_OPENING: &str =
+    "A user kicked off a Claude Code agent to do a coding task and walked away.";
+
 /// pi's compaction system prompt, on both its history summary and its
 /// split-turn summary (pi 1.1, captured).
 const SUMMARIZER_OPENING: &str = "You are a context summarization assistant.";
@@ -992,6 +1079,42 @@ mod tests {
         );
         assert_eq!(got.turn, Turn::Continuation);
         assert!(!got.turn.decides());
+    }
+
+    /// A suggestion that ran a tool gets the tool's result back in a second
+    /// call, which ends in a `tool_result` like any continuation. It is still
+    /// the suggestion's thread, not the developer's turn going on, and the
+    /// row should say so. Routing does not change: both inherit.
+    #[test]
+    fn a_tool_loop_inside_a_suggestion_is_the_suggestions() {
+        let got = anthropic(
+            r#"{"messages":[
+                 {"role":"user","content":"fix the build"},
+                 {"role":"assistant","content":[{"type":"text","text":"done"}]},
+                 {"role":"user","content":[{"type":"text","text":"[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]"}]},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo"}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::NextPromptSuggestion));
+        assert!(got.turn.inherits());
+    }
+
+    /// Claude Code asks for an activity summary while a parallel call is still
+    /// running, appended to the results that are back so far. Seen on a
+    /// subagent's thread in October. Read as the turn going on, the session
+    /// rebuilt from it had the summary as a branch of the subagent's work.
+    #[test]
+    fn an_activity_summary_sent_with_tool_results_is_the_summarys() {
+        let got = anthropic(
+            r#"{"messages":[
+                 {"role":"user","content":"map the repo"},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}},
+                                                {"type":"tool_use","id":"t2","name":"Bash","input":{}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},
+                                           {"type":"text","text":"Describe your most recent action in 3-5 words using present tense (-ing)."}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::ActivitySummary));
+        assert!(got.turn.inherits(), "as the continuation it was read as");
     }
 
     /// The largest error available on this path, and a silent one: 39.7% of
@@ -1080,6 +1203,21 @@ mod tests {
                 "messages":[{"role":"user","content":"<transcript>\n{\"user\":\"<command-name>/model</command-name>\"}\n</transcript>"}]}"#,
         );
         assert_eq!(got.turn, Turn::Harness(HarnessPrompt::SecurityMonitor));
+    }
+
+    /// Its message quotes the developer's last ask and the agent's own output,
+    /// so it is told apart by its system prompt, as the monitor is.
+    #[test]
+    fn an_away_notification_check_is_not_a_developer_ask() {
+        let got = anthropic(
+            r#"{"model":"claude-haiku-4-5","max_tokens":1024,"thinking":{"type":"disabled"},
+                "system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.266.d1d; cc_entrypoint=cli;"},
+                          {"type":"text","text":"A user kicked off a Claude Code agent to do a coding task and walked away. Read the tail of what the agent just said and decide which of four states it's in, so the system knows whether to notify the user."}],
+                "messages":[{"role":"user","content":"Current state: working (for 1m)\nTool calls so far: Bash×55\nUser's most recent ask: \"fix the build\"\n\nAssistant message tail (last 2000 chars):\nRunning the tests."}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::AwayNotification));
+        assert!(!got.turn.pins(), "the developer's pin is not its to write");
+        assert!(HarnessPrompt::AwayNotification.has_own_lineage());
     }
 
     #[test]
@@ -1246,7 +1384,8 @@ mod tests {
                 | HarnessPrompt::ActivitySummary
                 | HarnessPrompt::QuotaProbe
                 | HarnessPrompt::HarnessThread
-                | HarnessPrompt::ConversationSummary => {}
+                | HarnessPrompt::ConversationSummary
+                | HarnessPrompt::AwayNotification => {}
             }
             assert_eq!(HarnessPrompt::parse(prompt.as_str()), Some(prompt));
         }

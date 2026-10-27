@@ -1,0 +1,60 @@
+# `router sessions`: rebuild sessions from capture once they go quiet
+# (docs/session-analytics.md, E2).
+#
+# Its own Deployment rather than a task in the gateway: a rebuild reads every
+# body in a session, and a long session's bodies add up to more than the
+# gateway's 512Mi can spare beside the traffic it serves. Any number of
+# replicas can run; each session goes to one of them.
+#
+# No init container. Its tables are the gateway's migrations, run by the
+# gateway's init container, and deploy.sh rolls this out after the gateway. A
+# worker that starts first logs a failed claim and retries.
+#
+# **Needs the blob store to be S3.** Without BLOB_S3_BUCKET the gateway keeps
+# bodies on its own pod's disk, which this pod cannot read, and every rebuild
+# fails with the blob it could not load.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sessions
+  namespace: tuneloop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sessions
+  template:
+    metadata:
+      labels:
+        app: sessions
+    spec:
+      # The gateway's, for its S3 access: this reads the bucket the gateway
+      # writes.
+      serviceAccountName: gateway
+      containers:
+        - name: sessions
+          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
+          command: ["router", "sessions"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: DATABASE_URL
+            - name: BLOB_S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: BLOB_S3_BUCKET
+                  optional: true
+            - name: BLOB_S3_PREFIX
+              value: blobs
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            # A rebuild holds one session's history and the body in hand. The
+            # longest sessions captured so far re-send a few hundred KB per
+            # request, so this is headroom, not a measured working set.
+            limits:
+              memory: 1Gi

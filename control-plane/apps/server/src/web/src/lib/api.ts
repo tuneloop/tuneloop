@@ -595,3 +595,107 @@ export const usage = {
           : ''),
     ),
 }
+
+// ---- Sessions ---------------------------------------------------------------
+
+export interface SessionOwner {
+  id: string
+  name: string | null
+  email: string
+}
+
+export interface SessionListItem {
+  id: string
+  /** The developer's first prompt, until sessions have titles. */
+  title: string | null
+  startedAt: string | null
+  endedAt: string | null
+  source: string
+  models: string[]
+  nToolCalls: number | null
+  /** Every request in the session, side calls included, billed and notional together. */
+  costUsd: number | null
+  owner: SessionOwner | null
+}
+
+export interface SessionCursor {
+  beforeAt: string
+  beforeId: string
+}
+
+export interface TranscriptTool {
+  name: string
+  action: string
+  ok: boolean
+  idx?: number
+  target?: string
+  command?: string
+  output?: string
+  hunks?: { del: string; ins: string }[]
+  fileDiffs?: Array<{ path: string; hunks: { del: string; ins: string }[] }>
+  error?: string
+  agentId?: string
+}
+
+export interface TranscriptTurn {
+  role: 'user' | 'assistant' | 'system'
+  ts?: string
+  sidechain: boolean
+  agentId?: string
+  text: string
+  tools: TranscriptTool[]
+  /** On a `system` turn: where the history was rewound, compacted or broken. */
+  mark?: string
+  /** On a `history_branch` mark: the turn the new branch continues from (global index; -1 for the start). */
+  fork?: number
+  /** Part of a branch a rewind left, which the conversation did not go on with. */
+  abandoned?: boolean
+}
+
+export interface SubagentInfo {
+  agentId: string
+  agentType?: string
+  description?: string
+  toolUseId?: string
+}
+
+export interface SessionDetail {
+  session: SessionListItem & {
+    provider: string | null
+    tokens: { input: number; output: number; cacheCreate5m: number; cacheCreate1h: number; cacheRead: number }
+  }
+  transcript: { turns: TranscriptTurn[]; subagents: SubagentInfo[] }
+  /** How many distinct files the session changed: the Files tab's count. */
+  files: number
+}
+
+export interface FileEdit {
+  path: string
+  op: 'edit' | 'multiedit' | 'write'
+  hunks: { del: string; ins: string }[]
+  ts?: string
+  turn: number
+  userTurn: number
+}
+
+export interface SessionQuery {
+  from?: string
+  to?: string
+  q?: string
+  /** `me`, or a user id. */
+  user?: string
+}
+
+export const sessions = {
+  list: (query: SessionQuery, cursor?: SessionCursor | null) => {
+    const params = new URLSearchParams()
+    for (const [k, v] of Object.entries(query)) if (v) params.set(k, v)
+    if (cursor) {
+      params.set('beforeAt', cursor.beforeAt)
+      params.set('beforeId', cursor.beforeId)
+    }
+    return api.get<{ sessions: SessionListItem[]; nextCursor: SessionCursor | null }>(`/api/sessions?${params}`)
+  },
+  get: (id: string) => api.get<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`),
+  files: (id: string) => api.get<{ edits: FileEdit[] }>(`/api/sessions/${encodeURIComponent(id)}/files`),
+}

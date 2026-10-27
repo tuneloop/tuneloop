@@ -7758,7 +7758,7 @@ providers:
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["harness_prompt"].as_array().expect("a list").len(), 8);
+        assert_eq!(body["harness_prompt"].as_array().expect("a list").len(), 9);
         assert_eq!(body["method"], serde_json::json!(["llm", "header"]));
         // An organization's signals are its own rows now, not a closed set
         // this binary serves (signals.md §11).

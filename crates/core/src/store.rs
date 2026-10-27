@@ -123,6 +123,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "027_requests_key_id",
         include_str!("../../../migrations/027_requests_key_id.sql"),
     ),
+    (
+        "028_sessions",
+        include_str!("../../../migrations/028_sessions.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -209,6 +213,64 @@ pub struct ClaimedTurn {
     pub blob: Option<String>,
     pub path: String,
     pub headers: serde_json::Value,
+}
+
+/// A session a worker has claimed (`Store::claim_sessions`).
+#[derive(Debug, Clone)]
+pub struct ClaimedSession {
+    pub org_id: String,
+    pub session_id: String,
+    pub source: String,
+    /// The newest request when it was claimed: what this rebuild covers.
+    pub through: std::time::SystemTime,
+    /// The captures noted when it was claimed: what this rebuild covers, and
+    /// what it is recorded as having covered.
+    pub captures: i64,
+    /// The lease. Finishing presents it, and is refused once it has lapsed.
+    pub claimed_at: std::time::SystemTime,
+}
+
+/// Which sessions a sweep claims.
+#[derive(Debug, Clone)]
+pub struct SessionClaim {
+    /// How long a session must have been quiet. There is no end event.
+    pub idle: std::time::Duration,
+    /// How long a claim holds before another worker may take the session.
+    pub lease: std::time::Duration,
+    /// Failures after which a session is left alone until it has new requests.
+    pub max_attempts: i32,
+    /// A session rebuilt by an older version is due again.
+    pub parse_version: i32,
+    pub limit: i64,
+}
+
+/// What a rebuild came to.
+#[derive(Debug, Clone)]
+pub enum SessionOutcome {
+    Rebuilt(RebuiltSession),
+    /// Will fail the same way until the code changes: a wire not decoded yet,
+    /// a body that is not a request. Not retried until a new parse version or
+    /// new requests.
+    Refused(String),
+    /// Might not happen again: a blob that would not load. Retried.
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct RebuiltSession {
+    pub provider: String,
+    pub started_at: Option<std::time::SystemTime>,
+    pub ended_at: Option<std::time::SystemTime>,
+    pub n_tool_calls: i32,
+    pub models: Vec<String>,
+    pub tokens: crate::session::model::TokenUsage,
+    pub cost_usd: Option<f64>,
+    pub content_hash: String,
+    /// The developer's first real prompt on the main thread: what the list
+    /// shows a session by until it has a title.
+    pub first_prompt: Option<String>,
+    /// The session document, gzipped.
+    pub gz: Vec<u8>,
 }
 
 pub struct Store {
@@ -422,6 +484,7 @@ impl Store {
                     id: record.id.clone(),
                     source,
                 })?;
+        self.touch_session(record).await?;
         Ok(written > 0)
     }
 
@@ -678,6 +741,288 @@ impl Store {
                 compiled: row.get(2),
             })
             .collect())
+    }
+
+    // ---- sessions ----
+
+    /// Note a request against its session: create the row, or move its newest
+    /// request forward. Called by `insert`, on every attempt rather than only
+    /// the first, so a write retried after this failed still lands it.
+    ///
+    /// A session is the person's whose key opened it, and that never changes:
+    /// whose it is decides who may read it, and its id is no secret (the usage
+    /// list shows it to every member, and a client puts it on a header). A
+    /// request on another person's key that names it leaves the row alone, as
+    /// `session_turns` leaves it out of the transcript. The same person on
+    /// another key -- one rotated mid-session -- is still the session.
+    async fn touch_session(&self, record: &CaptureRecord) -> Result<(), StoreError> {
+        let (Some(org_id), Some(session_id)) =
+            (record.org_id.as_deref(), record.session_id.as_deref())
+        else {
+            return Ok(());
+        };
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(record.received_at_ms);
+        let source = crate::session::source_of(record.harness.as_deref());
+        // `least` and `greatest`, because the writer drains in completion order
+        // and several gateways drain their own spools: a request can land after
+        // a newer one. A session with a new request -- however late, since it
+        // still makes the session due -- gets its failure count back, since
+        // whatever failed may not be what the new request hits.
+        self.client
+            .execute(
+                "insert into sessions
+                     (org_id, session_id, source, key_id, first_request_at, last_request_at, captures)
+                 values ($1, $2, $3, $4, $5, $5, 1)
+                 on conflict (org_id, session_id) do update set
+                     captures = sessions.captures + 1,
+                     first_request_at = least(sessions.first_request_at, excluded.first_request_at),
+                     last_request_at = greatest(sessions.last_request_at, excluded.last_request_at),
+                     rebuild_attempts = 0
+                 where sessions.key_id is null
+                    or excluded.key_id is null
+                    or excluded.key_id = sessions.key_id
+                    or exists (select 1
+                                 from api_keys theirs
+                                 join api_keys ours on ours.user_id = theirs.user_id
+                                where theirs.id = excluded.key_id and theirs.org_id = sessions.org_id
+                                  and ours.id = sessions.key_id and ours.org_id = sessions.org_id)",
+                &[&org_id, &session_id, &source, &record.key_id, &at],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(())
+    }
+
+    /// Claim sessions that have gone quiet and have requests not yet rebuilt.
+    ///
+    /// The claim is a lease written in this one statement, not a lock held
+    /// across the rebuild: a rebuild reads blobs, and a transaction held open
+    /// across that I/O is what turns a queue into an incident. `skip locked`
+    /// keeps two workers sweeping at once off each other's rows, and the lease
+    /// keeps them off once the claim has committed.
+    pub async fn claim_sessions(
+        &self,
+        claim: &SessionClaim,
+    ) -> Result<Vec<ClaimedSession>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "update sessions s set claimed_at = now()
+                 from (
+                     select org_id, session_id from sessions
+                     where last_request_at < now() - $1::double precision * interval '1 second'
+                       and (rebuilt_captures is null
+                            or rebuilt_captures < captures
+                            or parse_version is distinct from $2)
+                       and (claimed_at is null
+                            or claimed_at < now() - $3::double precision * interval '1 second')
+                       and rebuild_attempts < $4
+                     order by last_request_at
+                     limit $5
+                     for update skip locked
+                 ) due
+                 where s.org_id = due.org_id and s.session_id = due.session_id
+                 returning s.org_id, s.session_id, s.source, s.last_request_at, s.claimed_at, s.captures",
+                &[
+                    &claim.idle.as_secs_f64(),
+                    &claim.parse_version,
+                    &claim.lease.as_secs_f64(),
+                    &claim.max_attempts,
+                    &claim.limit,
+                ],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(rows
+            .iter()
+            .map(|row| ClaimedSession {
+                org_id: row.get(0),
+                session_id: row.get(1),
+                source: row.get(2),
+                through: row.get(3),
+                claimed_at: row.get(4),
+                captures: row.get(5),
+            })
+            .collect())
+    }
+
+    /// Every request in a session up to `through`, in the order received, with
+    /// empty bodies: the caller reads the blobs it needs.
+    ///
+    /// Only the session owner's requests, by the rule `touch_session` keeps: a
+    /// request on another person's key that names this session is not part of
+    /// it. Requests from before keys were recorded (027) carry none and count.
+    pub async fn session_turns(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        through: std::time::SystemTime,
+    ) -> Result<Vec<crate::session::Turn>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                "select received_at, duration_ms, status,
+                        record ->> 'inbound_protocol', record ->> 'wire', upstream,
+                        agent_id, turn_kind, model_upstream,
+                        input_tokens, output_tokens, cache_read_tokens,
+                        cache_creation_tokens, cache_creation_5m, cache_creation_1h,
+                        cost_usd, request_blob, response_blob, provider_id,
+                        record -> 'request_headers', harness_prompt_kind, path, id
+                   from requests
+                  where org_id = $1 and session_id = $2 and received_at <= $3
+                    and (key_id is null
+                         or exists (select 1
+                                      from sessions s
+                                      left join api_keys ours
+                                             on ours.id = s.key_id and ours.org_id = s.org_id
+                                      left join api_keys theirs
+                                             on theirs.id = requests.key_id and theirs.org_id = s.org_id
+                                     where s.org_id = $1 and s.session_id = $2
+                                       and (s.key_id is null
+                                            or s.key_id = requests.key_id
+                                            or theirs.user_id = ours.user_id)))
+                  order by received_at, id",
+                &[&org_id, &session_id, &through],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let tokens = |n: usize| row.get::<_, i64>(n).max(0) as u64;
+                let (total, five, hour) = (tokens(12), tokens(13), tokens(14));
+                crate::session::Turn {
+                    received_at_ms: row
+                        .get::<_, std::time::SystemTime>(0)
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                    duration_ms: row.get::<_, i64>(1).max(0) as u64,
+                    status: row.get::<_, i32>(2) as u16,
+                    inbound_protocol: row.get::<_, Option<String>>(3).unwrap_or_default(),
+                    wire: row.get::<_, Option<String>>(4).unwrap_or_default(),
+                    transport: row.get(5),
+                    agent_id: row.get(6),
+                    turn_kind: row.get(7),
+                    model_upstream: row.get(8),
+                    usage: crate::session::model::TokenUsage {
+                        input: tokens(9),
+                        output: tokens(10),
+                        cache_read: tokens(11),
+                        // A provider that reports no TTL split reports its
+                        // whole write as the 5m bucket, as enterprise's model
+                        // asks.
+                        cache_create_5m: if five + hour == 0 { total } else { five },
+                        cache_create_1h: hour,
+                    },
+                    cost_usd: row.get(15),
+                    request_blob: row.get(16),
+                    response_blob: row.get(17),
+                    provider_id: row.get(18),
+                    request_headers: row
+                        .get::<_, Option<serde_json::Value>>(19)
+                        .unwrap_or_default(),
+                    harness_prompt_kind: row.get(20),
+                    path: row.get(21),
+                    id: row.get(22),
+                    ..Default::default()
+                }
+            })
+            .collect())
+    }
+
+    /// Record what a rebuild came to. False when the claim had lapsed and
+    /// another worker may have the session: nothing is written then.
+    pub async fn finish_session(
+        &self,
+        claimed: &ClaimedSession,
+        parse_version: i32,
+        outcome: &SessionOutcome,
+    ) -> Result<bool, StoreError> {
+        let key: [&(dyn ToSql + Sync); 3] =
+            [&claimed.org_id, &claimed.session_id, &claimed.claimed_at];
+        let written = match outcome {
+            // One statement, so the summary and the document land together or
+            // not at all, and only while the claim is still this worker's.
+            SessionOutcome::Rebuilt(rebuilt) => {
+                let tokens = |n: u64| n as i64;
+                let t = &rebuilt.tokens;
+                let rest: [&(dyn ToSql + Sync); 17] = [
+                    &rebuilt.provider,
+                    &rebuilt.started_at,
+                    &rebuilt.ended_at,
+                    &rebuilt.n_tool_calls,
+                    &rebuilt.models,
+                    &tokens(t.input),
+                    &tokens(t.output),
+                    &tokens(t.cache_create_5m),
+                    &tokens(t.cache_create_1h),
+                    &tokens(t.cache_read),
+                    &rebuilt.cost_usd,
+                    &rebuilt.content_hash,
+                    &parse_version,
+                    &claimed.through,
+                    &rebuilt.gz,
+                    &rebuilt.first_prompt,
+                    &claimed.captures,
+                ];
+                let params: Vec<&(dyn ToSql + Sync)> = key.iter().chain(&rest).copied().collect();
+                self.client
+                    .execute(
+                        "with done as (
+                             update sessions set
+                                 provider = $4, started_at = $5, ended_at = $6,
+                                 n_tool_calls = $7, models = $8,
+                                 tok_input = $9, tok_output = $10,
+                                 tok_cache_create_5m = $11, tok_cache_create_1h = $12,
+                                 tok_cache_read = $13, cost_usd = $14,
+                                 content_hash = $15, parse_version = $16,
+                                 rebuilt_through = $17, first_prompt = $19,
+                                 rebuilt_captures = $20, claimed_at = null,
+                                 rebuild_attempts = 0, rebuild_error = null
+                             where org_id = $1 and session_id = $2 and claimed_at = $3
+                             returning org_id, session_id
+                         )
+                         insert into session_blobs (org_id, session_id, gz)
+                         select org_id, session_id, $18 from done
+                         on conflict (org_id, session_id) do update set gz = excluded.gz",
+                        &params,
+                    )
+                    .await
+            }
+            // Done with, as far as this version can tell: the document from any
+            // earlier rebuild stays.
+            SessionOutcome::Refused(reason) => {
+                let rest: [&(dyn ToSql + Sync); 4] =
+                    [&claimed.through, &parse_version, reason, &claimed.captures];
+                let params: Vec<&(dyn ToSql + Sync)> = key.iter().chain(&rest).copied().collect();
+                self.client
+                    .execute(
+                        "update sessions set
+                             rebuilt_through = $4, parse_version = $5, rebuild_error = $6,
+                             rebuilt_captures = $7,
+                             claimed_at = null, rebuild_attempts = 0
+                         where org_id = $1 and session_id = $2 and claimed_at = $3",
+                        &params,
+                    )
+                    .await
+            }
+            SessionOutcome::Failed(reason) => {
+                let rest: [&(dyn ToSql + Sync); 1] = [reason];
+                let params: Vec<&(dyn ToSql + Sync)> = key.iter().chain(&rest).copied().collect();
+                self.client
+                    .execute(
+                        "update sessions set
+                             rebuild_attempts = rebuild_attempts + 1, rebuild_error = $4,
+                             claimed_at = null
+                         where org_id = $1 and session_id = $2 and claimed_at = $3",
+                        &params,
+                    )
+                    .await
+            }
+        }
+        .map_err(StoreError::Query)?;
+        Ok(written > 0)
     }
 }
 
@@ -1373,6 +1718,379 @@ mod postgres_backed {
             key_id(store.client.query_one(select, &[&"older"]).await.unwrap()),
             None
         );
+    }
+
+    // ---- sessions ----
+
+    /// A captured request in session `session`, `age_s` seconds old.
+    fn in_session(id: &str, session: &str, age_s: u64) -> CaptureRecord {
+        let mut record = crate::spool::tests::record(id, now_ms() - age_s * 1000);
+        record.session_id = Some(session.to_string());
+        record
+    }
+
+    fn claim() -> SessionClaim {
+        SessionClaim {
+            idle: std::time::Duration::from_secs(600),
+            lease: std::time::Duration::from_secs(300),
+            max_attempts: 3,
+            parse_version: 1,
+            limit: 10,
+        }
+    }
+
+    fn rebuilt() -> SessionOutcome {
+        SessionOutcome::Rebuilt(RebuiltSession {
+            provider: "anthropic".into(),
+            started_at: None,
+            ended_at: None,
+            n_tool_calls: 0,
+            models: vec!["claude-opus-5".into()],
+            tokens: Default::default(),
+            cost_usd: Some(0.5),
+            content_hash: "hash".into(),
+            first_prompt: Some("fix the flaky test".into()),
+            gz: vec![1, 2, 3],
+        })
+    }
+
+    async fn insert(store: &Store, record: CaptureRecord) {
+        store.insert(&record, None, None).await.expect("inserts");
+    }
+
+    async fn claimed_ids(store: &Store) -> Vec<String> {
+        let mut ids: Vec<String> = store
+            .claim_sessions(&claim())
+            .await
+            .expect("claims")
+            .into_iter()
+            .map(|c| c.session_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// A second connection onto the same scratch schema: another worker.
+    async fn another_worker(schema: &str) -> Store {
+        let url = std::env::var("TUNELOOP_TEST_DATABASE_URL").unwrap();
+        let store = Store::connect(&url).await.expect("connecting");
+        store
+            .client
+            .batch_execute(&format!("set search_path to {schema}"))
+            .await
+            .unwrap();
+        store
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_captured_request_keeps_its_session_current() {
+        let (store, _schema) = migrated().await;
+        insert(&store, in_session("r1", "s1", 3600)).await;
+        insert(&store, in_session("r0", "s1", 7200)).await;
+
+        let row = store
+            .client
+            .query_one(
+                "select source, key_id, first_request_at, last_request_at
+                   from sessions where org_id = 'org_test' and session_id = 's1'",
+                &[],
+            )
+            .await
+            .expect("the session has a row");
+        assert_eq!(row.get::<_, String>(0), "claude-code");
+        assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("k_test"));
+        let first: std::time::SystemTime = row.get(2);
+        let last: std::time::SystemTime = row.get(3);
+        // An older request arriving late moves the start back, not the end.
+        assert!(last.duration_since(first).unwrap() >= std::time::Duration::from_secs(3599));
+
+        // A request with no session is no session's.
+        let mut loose = crate::spool::tests::record("r2", now_ms());
+        loose.session_id = None;
+        insert(&store, loose).await;
+        let count: i64 = store
+            .client
+            .query_one("select count(*) from sessions", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 1);
+    }
+
+    /// Every client's sessions are rebuilt, not a list of known ones: a client
+    /// with no tool vocabulary still has a conversation.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_session_from_any_client_is_claimed() {
+        let (store, _schema) = migrated().await;
+        let mut record = in_session("r1", "s1", 3600);
+        record.harness = Some("hermes".into());
+        insert(&store, record).await;
+        assert_eq!(claimed_ids(&store).await, ["s1"]);
+    }
+
+    /// The exit criterion: two workers, and each idle session goes to exactly
+    /// one of them. Still-active sessions go to neither.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn each_idle_session_is_claimed_by_exactly_one_worker() {
+        let (store, schema) = migrated().await;
+        for n in 0..6 {
+            insert(&store, in_session(&format!("r{n}"), &format!("s{n}"), 3600)).await;
+        }
+        insert(&store, in_session("active", "busy", 5)).await;
+        let other = another_worker(&schema).await;
+
+        let rules = claim();
+        let (a, b) = tokio::join!(store.claim_sessions(&rules), other.claim_sessions(&rules));
+        let mut all: Vec<String> = a
+            .unwrap()
+            .into_iter()
+            .chain(b.unwrap())
+            .map(|c| c.session_id)
+            .collect();
+        all.sort();
+        assert_eq!(all, ["s0", "s1", "s2", "s3", "s4", "s5"]);
+        // And nothing more for anyone while the claims hold.
+        assert!(claimed_ids(&store).await.is_empty());
+        assert!(claimed_ids(&other).await.is_empty());
+    }
+
+    /// A session belongs to the person whose key opened it. Its id is no
+    /// secret -- the usage list shows it to every member -- so a request on
+    /// someone else's key that names it must neither take the session over
+    /// (whose it is decides who may read it) nor join its transcript. The
+    /// same person on a second key, rotated mid-session, is still the session.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_request_on_another_persons_key_neither_takes_a_session_nor_joins_it() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_test").await;
+        for (id, user) in [
+            ("k_alice", "u_alice"),
+            ("k_alice2", "u_alice"),
+            ("k_bob", "u_bob"),
+        ] {
+            store
+                .client
+                .execute(
+                    "insert into api_keys (id, org_id, user_id, name, prefix, hash)
+                     values ($1, 'org_test', $2, $1, $1, $1)",
+                    &[&id, &user],
+                )
+                .await
+                .unwrap();
+        }
+        let on = |id: &str, age_s: u64, key: &str| {
+            let mut record = in_session(id, "s1", age_s);
+            record.key_id = Some(key.to_string());
+            record
+        };
+        insert(&store, on("r1", 7200, "k_alice")).await;
+        insert(&store, on("r2", 7100, "k_alice2")).await;
+        // The newest request, from someone else.
+        insert(&store, on("r3", 7000, "k_bob")).await;
+
+        let row = store
+            .client
+            .query_one(
+                "select key_id, last_request_at from sessions where session_id = 's1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some("k_alice"));
+        let last: std::time::SystemTime = row.get(1);
+        let r2_at =
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(now_ms() - 7100 * 1000);
+        let skew = last.duration_since(r2_at).unwrap_or_else(|e| e.duration());
+        assert!(
+            skew < std::time::Duration::from_secs(5),
+            "Bob's request did not move it"
+        );
+
+        let turns = store
+            .session_turns("org_test", "s1", std::time::SystemTime::now())
+            .await
+            .unwrap();
+        let ids: Vec<&str> = turns.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["r1", "r2"]);
+    }
+
+    /// A request written after its session was rebuilt, though received before
+    /// the session's newest -- a long one that finished late, a spool drained
+    /// after an outage -- makes the session due again. Judged by received
+    /// time it changed nothing, and was left out of the session for good.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_request_written_late_makes_a_rebuilt_session_due_again() {
+        let (store, _schema) = migrated().await;
+        insert(&store, in_session("r1", "s1", 7200)).await;
+        insert(&store, in_session("r3", "s1", 3600)).await;
+        let claimed = store.claim_sessions(&claim()).await.unwrap();
+        assert!(store
+            .finish_session(&claimed[0], 1, &rebuilt())
+            .await
+            .unwrap());
+        assert!(claimed_ids(&store).await.is_empty(), "rebuilt and quiet");
+
+        // Received between the two, written only now.
+        insert(&store, in_session("r2", "s1", 5400)).await;
+        assert_eq!(claimed_ids(&store).await, ["s1"]);
+    }
+
+    /// A late request also earns back a session's tries, as a newer one
+    /// does: whatever failed may not be what it brings. Otherwise a session
+    /// out of tries stays out though it now has requests it never saw.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_request_written_late_gives_a_failing_session_its_tries_back() {
+        let (store, _schema) = migrated().await;
+        insert(&store, in_session("r1", "s1", 7200)).await;
+        insert(&store, in_session("r3", "s1", 3600)).await;
+        store
+            .client
+            .execute("update sessions set rebuild_attempts = 5", &[])
+            .await
+            .unwrap();
+        assert!(claimed_ids(&store).await.is_empty(), "out of tries");
+
+        // Received between the two, written only now.
+        insert(&store, in_session("r2", "s1", 5400)).await;
+        assert_eq!(claimed_ids(&store).await, ["s1"]);
+    }
+
+    /// The other exit criterion: a session rebuilt and then resumed is due
+    /// again, once it has gone quiet again.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_session_that_resumes_is_rebuilt_again() {
+        let (store, _schema) = migrated().await;
+        insert(&store, in_session("r1", "s1", 7200)).await;
+        let claimed = store.claim_sessions(&claim()).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(store
+            .finish_session(&claimed[0], 1, &rebuilt())
+            .await
+            .unwrap());
+        let gz: Vec<u8> = store
+            .client
+            .query_one("select gz from session_blobs where session_id = 's1'", &[])
+            .await
+            .expect("the document is stored")
+            .get(0);
+        assert_eq!(gz, [1, 2, 3]);
+        let first_prompt: Option<String> = store
+            .client
+            .query_one(
+                "select first_prompt from sessions where session_id = 's1'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(first_prompt.as_deref(), Some("fix the flaky test"));
+        assert!(claimed_ids(&store).await.is_empty(), "rebuilt and quiet");
+
+        // Resumed, but still active: not yet.
+        insert(&store, in_session("r2", "s1", 5)).await;
+        assert!(claimed_ids(&store).await.is_empty());
+        // Quiet again.
+        insert(&store, in_session("r3", "s1", 3600)).await;
+        store
+            .client
+            .execute(
+                "update sessions set last_request_at = now() - interval '1 hour'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(claimed_ids(&store).await, ["s1"]);
+    }
+
+    /// A worker that died holding a claim loses it when the lease lapses, and
+    /// cannot then overwrite whoever took the session over.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_lapsed_claim_is_taken_over_and_cannot_finish() {
+        let (store, _schema) = migrated().await;
+        insert(&store, in_session("r1", "s1", 7200)).await;
+        let stale = store.claim_sessions(&claim()).await.unwrap().remove(0);
+        store
+            .client
+            .execute(
+                "update sessions set claimed_at = now() - interval '1 hour'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let fresh = store.claim_sessions(&claim()).await.unwrap();
+        assert_eq!(fresh.len(), 1, "taken over");
+        assert!(!store.finish_session(&stale, 1, &rebuilt()).await.unwrap());
+        assert!(store
+            .finish_session(&fresh[0], 1, &rebuilt())
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn failures_are_retried_and_then_left_alone() {
+        let (store, _schema) = migrated().await;
+        insert(&store, in_session("r1", "s1", 7200)).await;
+        for _ in 0..3 {
+            let claimed = store.claim_sessions(&claim()).await.unwrap();
+            assert_eq!(claimed.len(), 1);
+            let failed = SessionOutcome::Failed("blob unavailable".into());
+            assert!(store.finish_session(&claimed[0], 1, &failed).await.unwrap());
+        }
+        assert!(claimed_ids(&store).await.is_empty(), "three strikes");
+
+        // A refusal is not retried at all until something changes.
+        insert(&store, in_session("r2", "s2", 7200)).await;
+        let claimed = store.claim_sessions(&claim()).await.unwrap();
+        let refused = SessionOutcome::Refused("not decoded yet".into());
+        assert!(store
+            .finish_session(&claimed[0], 1, &refused)
+            .await
+            .unwrap());
+        assert!(claimed_ids(&store).await.is_empty());
+        // A new version of the rebuild is something changing.
+        let mut next = claim();
+        next.parse_version = 2;
+        let again = store.claim_sessions(&next).await.unwrap();
+        let ids: Vec<&str> = again.iter().map(|c| c.session_id.as_str()).collect();
+        assert!(ids.contains(&"s2"), "{ids:?}");
+    }
+
+    /// Every request up to the claim, in order, with what the rebuild reads.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_sessions_turns_are_read_in_order_up_to_the_claim() {
+        let (store, _schema) = migrated().await;
+        let mut first = in_session("r1", "s1", 7200);
+        first.usage.cache_creation_tokens = 40;
+        first.turn_kind = Some("user".into());
+        insert(&store, first).await;
+        let mut side = in_session("r2", "s1", 7100);
+        side.turn_kind = Some("harness".into());
+        insert(&store, side).await;
+        let claimed = store.claim_sessions(&claim()).await.unwrap().remove(0);
+        // After the claim: not part of this rebuild.
+        insert(&store, in_session("r3", "s1", 1)).await;
+
+        let turns = store
+            .session_turns("org_test", "s1", claimed.through)
+            .await
+            .unwrap();
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].is_read());
+        assert!(!turns[1].is_read());
+        assert_eq!(turns[0].wire, "anthropic_messages");
+        assert_eq!(turns[0].transport, "http");
+        // No TTL split reported: the whole write is the 5m bucket.
+        assert_eq!(turns[0].usage.cache_create_5m, 40);
     }
 
     async fn status_of(store: &Store, id: &str) -> Option<String> {

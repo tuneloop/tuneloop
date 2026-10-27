@@ -21,6 +21,7 @@ use tuneloop_core::Config;
 mod classify;
 mod http;
 mod publish;
+mod sessions;
 
 #[derive(Parser)]
 #[command(name = "router", about = "Inspect captured gateway traffic")]
@@ -166,6 +167,27 @@ enum Command {
         #[arg(long, default_value_t = 24)]
         hours: u64,
     },
+    /// Rebuild sessions from capture once they go quiet, and keep doing it.
+    ///
+    /// Any number can run at once: each session goes to one of them. See
+    /// `sessions.rs`.
+    Sessions {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        /// Where compressed bodies live, when not using S3.
+        #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
+        blobs: PathBuf,
+        /// How long a session must have been quiet before it is rebuilt. There
+        /// is no end event; a session that resumes is rebuilt again.
+        #[arg(long, default_value_t = 30)]
+        idle_minutes: u64,
+        /// How often to look for sessions that have gone quiet.
+        #[arg(long, default_value_t = 60)]
+        interval_seconds: u64,
+        /// Rebuild what is due now, then exit.
+        #[arg(long)]
+        once: bool,
+    },
     /// Delete spool day-files already written durably to Postgres and blobs.
     ///
     /// Not retention: a drained spool file is a redundant copy, and the spool
@@ -269,6 +291,24 @@ async fn main() -> Result<()> {
         return run_classifier(database_url, blobs, *hours).await;
     }
 
+    if let Command::Sessions {
+        database_url,
+        blobs,
+        idle_minutes,
+        interval_seconds,
+        once,
+    } = &cli.command
+    {
+        let store = Store::connect(database_url).await?;
+        let blobs = open_blobs(blobs).await?;
+        let options = sessions::Options {
+            idle: std::time::Duration::from_secs(idle_minutes * 60),
+            interval: std::time::Duration::from_secs(*interval_seconds),
+            once: *once,
+        };
+        return sessions::run(&store, &blobs, &options).await;
+    }
+
     if let Command::Prune { keep, apply } = &cli.command {
         let today = format!("{}.tlr", tuneloop_core::time::date_of(now_ms()));
         let report = tuneloop_core::writer::reclaimable(&cli.spool, &today, *keep)?;
@@ -307,18 +347,7 @@ async fn main() -> Result<()> {
     } = &cli.command
     {
         let store = tuneloop_core::store::Store::connect(database_url).await?;
-        let blob_store = match std::env::var("BLOB_S3_BUCKET") {
-            Ok(bucket) => {
-                let prefix =
-                    std::env::var("BLOB_S3_PREFIX").unwrap_or_else(|_| "blobs".to_string());
-                tuneloop_core::blob::AnyBlobStore::S3(
-                    tuneloop_core::blob::S3BlobStore::new(bucket, prefix).await,
-                )
-            }
-            Err(_) => {
-                tuneloop_core::blob::AnyBlobStore::Local(tuneloop_core::blob::LocalFs::open(blobs)?)
-            }
-        };
+        let blob_store = open_blobs(blobs).await?;
         let mut writer = tuneloop_core::writer::Writer::new(&cli.spool, blob_store, store);
         let report = writer.drain_once().await?;
         println!(
@@ -351,11 +380,24 @@ async fn main() -> Result<()> {
         | Command::Migrate { .. }
         | Command::Drain { .. }
         | Command::Prune { .. }
-        | Command::Classify { .. } => {
+        | Command::Classify { .. }
+        | Command::Sessions { .. } => {
             unreachable!("handled above")
         }
     }
     Ok(())
+}
+
+/// The blob store: S3 when `BLOB_S3_BUCKET` is set, as the gateway decides,
+/// otherwise `dir`.
+async fn open_blobs(dir: &PathBuf) -> Result<AnyBlobStore> {
+    Ok(match std::env::var("BLOB_S3_BUCKET") {
+        Ok(bucket) => {
+            let prefix = std::env::var("BLOB_S3_PREFIX").unwrap_or_else(|_| "blobs".to_string());
+            AnyBlobStore::S3(tuneloop_core::blob::S3BlobStore::new(bucket, prefix).await)
+        }
+        Err(_) => AnyBlobStore::Local(tuneloop_core::blob::LocalFs::open(dir)?),
+    })
 }
 
 fn load(dir: &PathBuf) -> Result<Vec<Frame>> {
@@ -949,13 +991,7 @@ async fn run_classifier(database_url: &str, blobs: &PathBuf, hours: u64) -> Resu
     let since = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
 
     let store = Arc::new(Store::connect(database_url).await?);
-    let blob_store = Arc::new(match std::env::var("BLOB_S3_BUCKET") {
-        Ok(bucket) => {
-            let prefix = std::env::var("BLOB_S3_PREFIX").unwrap_or_else(|_| "blobs".to_string());
-            AnyBlobStore::S3(tuneloop_core::blob::S3BlobStore::new(bucket, prefix).await)
-        }
-        Err(_) => AnyBlobStore::Local(tuneloop_core::blob::LocalFs::open(blobs)?),
-    });
+    let blob_store = Arc::new(open_blobs(blobs).await?);
     let client = Arc::new(http::Client::new());
 
     let published: Vec<(String, i64)> = store

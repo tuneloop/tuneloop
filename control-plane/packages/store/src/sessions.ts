@@ -1,0 +1,183 @@
+/**
+ * Sessions, read from the gateway's `sessions` and `session_blobs` (repo-root
+ * migrations/028_sessions.sql).
+ *
+ * The gateway writes both: the capture writer keeps a row per session current,
+ * and `router sessions` rebuilds each one into enterprise's session document
+ * once it has gone quiet. A session is listed once it has a document; until
+ * then there is nothing to open.
+ *
+ * Whose a session is comes from its key: `sessions.key_id` is the key of its
+ * newest request, and `api_keys.user_id` the person it belongs to. Every join
+ * is scoped by organization as well as by id, as `keys.ts`'s are.
+ */
+import { gunzipSync } from 'node:zlib'
+import type { DB } from './db'
+import { buildTranscript, fileChanges, type FileEdit, type SessionDoc, type TokenUsage, type Transcript } from './session-doc'
+
+export interface SessionOwner {
+  id: string
+  name: string | null
+  email: string
+}
+
+export interface SessionListItem {
+  id: string
+  /** The developer's first prompt, until sessions have titles. */
+  title: string | null
+  startedAt: string | null
+  endedAt: string | null
+  source: string
+  models: string[]
+  nToolCalls: number | null
+  /** Every request in the session, side calls included, billed and notional together. */
+  costUsd: number | null
+  owner: SessionOwner | null
+}
+
+export interface SessionSummary extends SessionListItem {
+  provider: string | null
+  tokens: TokenUsage
+}
+
+export interface SessionListOptions {
+  from?: Date
+  to?: Date
+  /** Only sessions run on this person's keys. */
+  ownerId?: string
+  /** A substring of the first prompt, matched literally and without case. */
+  q?: string
+  limit?: number
+  /** Keyset cursor: the `startedAt` and `id` of the last row already seen. */
+  before?: { startedAt: Date; id: string }
+}
+
+const OWNER = `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id
+               LEFT JOIN users u ON u.id = k.user_id AND u.org_id = s.org_id`
+
+const COLUMNS = `s.session_id AS id, s.first_prompt AS title,
+                 s.started_at AS "startedAt", s.ended_at AS "endedAt",
+                 s.source, s.models, s.n_tool_calls AS "nToolCalls", s.cost_usd AS "costUsd",
+                 u.id AS "ownerId", u.name AS "ownerName", u.email AS "ownerEmail"`
+
+/** Only sessions the rebuild has written a document for. */
+const REBUILT = `EXISTS (SELECT 1 FROM session_blobs b WHERE b.org_id = s.org_id AND b.session_id = s.session_id)`
+
+interface ListRow {
+  id: string
+  title: string | null
+  startedAt: Date | null
+  endedAt: Date | null
+  source: string
+  models: string[] | null
+  nToolCalls: number | null
+  costUsd: number | null
+  ownerId: string | null
+  ownerName: string | null
+  ownerEmail: string | null
+}
+
+function item(row: ListRow): SessionListItem {
+  return {
+    id: row.id,
+    title: row.title,
+    startedAt: row.startedAt ? new Date(row.startedAt).toISOString() : null,
+    endedAt: row.endedAt ? new Date(row.endedAt).toISOString() : null,
+    source: row.source,
+    models: row.models ?? [],
+    nToolCalls: row.nToolCalls == null ? null : Number(row.nToolCalls),
+    costUsd: row.costUsd == null ? null : Number(row.costUsd),
+    owner: row.ownerId && row.ownerEmail ? { id: row.ownerId, name: row.ownerName, email: row.ownerEmail } : null,
+  }
+}
+
+/** A search term for ILIKE, with its own `%`, `_` and `\\` taken literally. */
+function literal(q: string): string {
+  return q.replace(/[\\%_]/g, (c) => `\\${c}`)
+}
+
+/**
+ * An organization's rebuilt sessions, newest first. Keyset paginated on
+ * `(started_at, session_id)`, the `sessions_org_started` index's order.
+ */
+export async function listSessions(db: DB, orgId: string, options: SessionListOptions = {}): Promise<SessionListItem[]> {
+  const limit = Math.min(Math.max(options.limit ?? 50, 1), 200)
+  const params: unknown[] = [orgId]
+  const where = ['s.org_id = $1', REBUILT]
+  const bind = (value: unknown) => {
+    params.push(value)
+    return `$${params.length}`
+  }
+  if (options.from) where.push(`s.started_at >= ${bind(options.from)}`)
+  if (options.to) where.push(`s.started_at < ${bind(options.to)}`)
+  if (options.ownerId) where.push(`k.user_id = ${bind(options.ownerId)}`)
+  if (options.q) where.push(`s.first_prompt ILIKE '%' || ${bind(literal(options.q))} || '%'`)
+  if (options.before) {
+    where.push(`(s.started_at, s.session_id) < (${bind(options.before.startedAt)}, ${bind(options.before.id)})`)
+  }
+  const rows = await db.all<ListRow>(
+    `SELECT ${COLUMNS}
+       FROM sessions s
+       ${OWNER}
+      WHERE ${where.join(' AND ')}
+      ORDER BY s.started_at DESC, s.session_id DESC
+      LIMIT ${limit}`,
+    params,
+  )
+  return rows.map(item)
+}
+
+/** One rebuilt session: its summary and its document. Null when there is none to open. */
+export async function loadSession(
+  db: DB,
+  orgId: string,
+  sessionId: string,
+): Promise<{ summary: SessionSummary; doc: SessionDoc } | null> {
+  const row = await db.get<
+    ListRow & {
+      provider: string | null
+      tokInput: number | null
+      tokOutput: number | null
+      tokCacheCreate5m: number | null
+      tokCacheCreate1h: number | null
+      tokCacheRead: number | null
+      gz: Buffer
+    }
+  >(
+    `SELECT ${COLUMNS}, s.provider,
+            s.tok_input AS "tokInput", s.tok_output AS "tokOutput",
+            s.tok_cache_create_5m AS "tokCacheCreate5m", s.tok_cache_create_1h AS "tokCacheCreate1h",
+            s.tok_cache_read AS "tokCacheRead",
+            b.gz
+       FROM sessions s
+       JOIN session_blobs b ON b.org_id = s.org_id AND b.session_id = s.session_id
+       ${OWNER}
+      WHERE s.org_id = $1 AND s.session_id = $2`,
+    [orgId, sessionId],
+  )
+  if (!row) return null
+  const tokens = (n: number | null) => (n == null ? 0 : Number(n))
+  return {
+    summary: {
+      ...item(row),
+      provider: row.provider,
+      tokens: {
+        input: tokens(row.tokInput),
+        output: tokens(row.tokOutput),
+        cacheCreate5m: tokens(row.tokCacheCreate5m),
+        cacheCreate1h: tokens(row.tokCacheCreate1h),
+        cacheRead: tokens(row.tokCacheRead),
+      },
+    },
+    // `gz` is bytea, which node-pg hands back as a Buffer.
+    doc: JSON.parse(gunzipSync(row.gz).toString('utf8')) as SessionDoc,
+  }
+}
+
+/** What the viewer shows of a session: its transcript, and how many files it changed. */
+export function viewOf(doc: SessionDoc): { transcript: Transcript; files: number } {
+  return {
+    transcript: buildTranscript(doc),
+    files: new Set(fileChanges(doc).map((e: FileEdit) => e.path)).size,
+  }
+}

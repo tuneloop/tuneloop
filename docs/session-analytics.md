@@ -6,7 +6,7 @@ Background, measurements and the reasoning behind each decision are in
 `~/projects/newCo-X/docs/oss_plan.md` and the discussion of 2026-10-22. This
 document is the plan of record.
 
-Status: **planned**. Nothing below is built.
+Status: E0 and E2 built; the rest planned.
 
 ## 1. What this is
 
@@ -117,10 +117,10 @@ overlap before relying on it.
 - **Hands to E1/E2:** a `key_id` on every new request, and a user behind every
   key.
 
-### E1 — Session start context, shipped early
+### E1 — Session start context
 
-Ship it before attribution and replay need it. Like capture, it only records
-sessions from the day it's installed.
+Ship it before attribution and replay need it (E5). Like capture, it only
+records sessions from the day it's installed.
 
 - **An endpoint on the gateway,** authenticated with the gateway key. Agents
   already reach the gateway; the control plane may not be reachable from
@@ -150,42 +150,162 @@ sessions from the day it's installed.
 ### E2 — Sessions rebuilt from capture
 
 Requests and blobs become the enterprise `Session` model
-(`tuneloop-enterprise/packages/core/src/core/model.ts`), as a fifth source
-format beside the four transcript parsers. Everything downstream then runs
+(`tuneloop-enterprise/packages/core/src/core/model.ts`). The gateway is one
+more adapter: what enterprise's `tuneloop-normalized` format was made for, a
+source with no transcript file. Everything downstream reads `Session` and runs
 unchanged.
 
-- **Grouping.** Group by `(org_id, session_id, agent_id)`. Drop the agent's
-  own side calls using `harness_prompt_kind` (title generation, the security
-  monitor and the rest).
-- **History.** Every request re-sends the conversation, so a segment is its
-  last request plus every response.
-- **Decoding responses.** Responses are stored as the upstream sent them, not
-  as the client received them. Decode them with the gateway's own translators,
-  which already turn each provider's format into the client's.
-- **Compaction.** Detect it (nothing does today) and stitch the segments on
-  either side.
-- **Subagents.**
-  - Claude Code: the `x-claude-code-agent-id` lineage, joined to the parent's
-    Agent tool call.
-  - Codex: `thread_id` and the parent thread in its metadata.
-  - opencode: a child is a separate session. Match its first message to the
-    parent's `task` prompt.
-  - pi: no subagents.
-- **Session end.** There is no end event, so a session is ended after an idle
-  timeout.
-  - A long-running worker, `control-plane/apps/worker`, sweeps for sessions
-    idle past the timeout. It claims each with `for update skip locked`, the
-    way the classify worker did (`migrations/007_classifier.sql`).
-  - A state row per session records the last request seen and how far
-    analysis has got. A session can resume after the timeout, so it can end
-    more than once, and each end is processed.
-  - No queue: there is no event to put on one.
-- **Extra per-turn data the transcript never had:** the model that actually
-  served each turn, its route reason and its cost.
-- **Exit (worker):**
+- **A Rust worker builds it,** `router sessions` (`crates/cli/src/sessions.rs`,
+  `deploy/k8s/sessions.yaml`), beside the gateway's decoders. It writes a
+  complete `Session`, `toolCalls` and `subagents` included. The harness
+  transcript parsers are not ported; the wire replaces them.
+- **Stored the way enterprise stores it** (`migrations/028_sessions.sql`,
+  gateway ledger because Rust writes both): a `sessions` summary row and a
+  gzipped `session_blobs` row, moved here from E3.
+  - Both gain `org_id`. `key_id` replaces `user_id`; the user is resolved
+    through `api_keys.user_id` (E0).
+  - Cost is summed from `requests.cost_usd` over every request in the
+    session, side calls and subagents included, with `cost_source = 'gateway'`.
+  - Worker state: `last_request_at` (kept current by the capture writer, and
+    what idleness is measured from), `captures` and `rebuilt_captures` (a
+    rebuild is due whenever they differ, so a request written late still
+    gets in), `rebuilt_through`, a `claimed_at` lease, `rebuild_attempts`,
+    `rebuild_error`.
+  - Whose a session is: the person whose key opened it, fixed then. A request
+    on another person's key that names it is not part of it.
+  - `first_prompt`, by enterprise's `firstUserPrompt` rule, applied per text
+    block. Not yet: `title`, `repo`, `branch`, `cwd`. They are added when
+    there is a decision on how to fill them; nothing special-cases the
+    agent's title-generation call.
+  - Dropped: `analyzed_at` (E3 adds it), `bench_attempt_id`,
+    `price_table_version` (per request here; a session can span two).
+- **Three layers, because capture stores the two sides of an exchange
+  differently** (`crates/core/src/session`): a request as the client sent it,
+  in the client's format; a response as the provider sent it, in the
+  upstream's format.
+  - **Read** (`read.rs`): a reader per client format, Messages and Responses,
+    turns a request's history into format-neutral items. Responses items are
+    grouped back into the messages they amount to. What an agent injects
+    (developer messages, Codex's environment and AGENTS.md) is context, shown
+    as system events. Side calls are recognised again from the body with the
+    turn reader, because older rows mis-tag a suggestion's tool loop.
+    Provider-held state is handled whenever a request carries it: input after
+    `previous_response_id` or `conversation` is a delta on what was rebuilt up
+    to the turn it names, and a turn not in capture is a `history_gap`. Prod
+    had none on 2026-10-26 (5,138 Responses requests, all `store: false`, none
+    chained), so that is covered by fixtures.
+  - **Decode** (`decode.rs`): a stored response run back through the gateway's
+    own response path: Bedrock's event stream unwrapped, the upstream's
+    events through `translate::Encoder` when the formats differ (built from
+    the client's request, as the gateway built it), then folded into the one
+    reply. Every pair of client and upstream format the gateway serves.
+    Rows from 2026-09-27 to 2026-10-15 record the upstream as a provider name
+    (`fireworks`, `openai`, `meta`, `gemini`); the format is then read from
+    the bytes.
+  - **Assemble** (`assemble.rs`): format-neutral. Each lineage's history is
+    a log that is only appended to: a request adds what follows the last
+    message already placed, then its reply.
+    - Messages are found by identity -- a tool call or result by its id,
+      anything else by its text. Not by bytes: a copy carries cache markers
+      the reply did not (Claude Code marks the previous reply in every
+      request), and Claude Code clears old tool results. Not by position:
+      Claude Code inserts messages before earlier replies, which are then not
+      placed at all.
+    - The reply wins over the client's copy of it, and the first copy of a
+      message over later ones. A translated reply's minted ids are minted
+      from the request's id, as the gateway minted them live.
+    - Where the last message placed is not in the request, it picks up at the
+      latest placed message it carries, and what came after stays:
+      - a lone reply after it is one the client did not keep (a retry), and is
+        dropped;
+      - anything more is a branch the client left (a rewind), kept behind a
+        `history_branch` mark, or `compact_boundary` when the agent's
+        summariser ran just before (a compaction that kept some messages);
+      - a request that carries nothing placed starts again behind
+        `compact_boundary` or `history_break`.
+    - Unanswered requests place nothing.
+    - Each message names the one it follows on its branch (enterprise's
+      `uuid` / `parentUuid`). A request is the path the model read, from the
+      first message to the newest, so the rebuild knows each parent as it
+      places it: the message before it in the request, or where the request
+      picked up -- for a rewind, the message it went back to. A history
+      started again (a compaction, a break, a gap) follows its mark, which
+      follows no message but names the last one before it as its
+      `logicalParentUuid`, as Claude Code's `compact_boundary` does: context
+      (`parentUuid` alone) stops there, the conversation goes on through it.
+      A compaction that kept messages is the same, except that its mark
+      follows what it kept, so context goes on through those.
+      - Checked against Claude Code's own transcript of a session in this repo
+        (2026-10-27), rebuilt from prod capture around its three rewinds: all
+        three fork points agree, and 1,449 of 1,454 messages present in both.
+        The five others are one choice, not an error: after a compaction that
+        keeps the last message, the request reads summary → kept message →
+        next prompt, and the links follow it; Claude Code's transcript chains
+        the kept message to its pre-compaction parent instead. The request's
+        order is what the model read, which is what replay needs.
+      - Not knowable from the wire: a rewind not followed by a request, and
+        whether a rewind also restored the files (E5's concern).
+  - **Subagents:** each lineage (`agent_id`: Claude Code's agent id, Codex's
+    thread, opencode's own session id) is its own thread, emitted as sidechain
+    events after the main thread's, and linked to its spawning call: the spawn
+    whose result names it (Claude Code's `Agent` result carries `agentId: …`,
+    Codex's spawn result `agent_id`, opencode's `sessionID`), else the call
+    whose prompt is its first message. Enterprise reads Claude Code's link
+    from the `toolUseId` in the subagent's `.meta.json` instead.
+  - **opencode's children are lineages, not sessions.** opencode's
+    `x-session-id` carries its affinity -- a child's parent, a fork's source --
+    and `x-opencode-session-id` the session's own id
+    (`crates/core/src/lineage.rs`). So a child is its parent's session on a
+    lineage of its own, as a Claude Code subagent is. A fork is the same: a
+    thread in its source's session, not a session of its own as enterprise has
+    it. Before 2026-09-24 the gateway derived no session for opencode, and on
+    09-24/25 it keyed one by a coarser `session-id`; that history is not
+    rebuilt into these shapes.
+  - **Tool vocabularies:** Claude Code's, Codex's, opencode's and pi's, ported
+    from enterprise's `actions.ts`. pi arrives labelled `Anthropic` (its SDK's
+    user agent). Any other client's tools are left unclassified.
+- **Session end.** There is no end event, so a session is rebuilt once it has
+  been quiet for `--idle-minutes` (30), and again whenever it resumes and goes
+  quiet again. Any number of workers can run: a claim is a lease taken with
+  `for update skip locked`, and a worker whose lease lapsed cannot write.
+- **Gaps, each a fidelity question rather than a session that fails to
+  build:**
+  - Codex's unified `exec` envelope is one tool call, not the `tools.*` calls
+    inside it, which enterprise recovers with a JavaScript parser.
+  - Skills invoked without a tool call (Claude Code's injected `SKILL.md`,
+    Codex's `<skill>`) are not synthesised as calls; enterprise reads the
+    first from a transcript-only flag.
+  - User text carries Claude Code's `<system-reminder>` blocks, which a
+    transcript's typed prompt does not.
+- **To do:**
+  - **Mark Claude Code's compaction as `compact_boundary`.** Its compaction
+    call is the main history with "CRITICAL: Respond with TEXT ONLY…"
+    appended to the last user message. It reads as a continuation, which is
+    the right routing: unlike pi's, it reads the main thread's cached prefix.
+    But the summary is placed as a reply, and the request after it is marked
+    `history_break`. The fix belongs in the session reader alone: recognise
+    the instruction in a main-thread request and set the flag pi's summariser
+    sets, leaving the turn reader and routing as they are. Unverified: whether
+    a compaction at a turn boundary (a manual `/compact`, or an auto-compact
+    before a new prompt) sends the instruction as a user message of its own,
+    which would read as a developer ask and pin. One capture of a manual
+    `/compact` settles it.
+  - **Recognise Claude Code's activity summary again.** Its tag stopped
+    appearing in prod at 2.1.281: 828 of 11,306 requests on 2.1.263, none from
+    2026-09-24 on (2.1.289's 97,968 requests, 2.1.309–311's 1,174), while
+    suggestion and monitor tags kept arriving. The 2.1.311 binary assembles
+    the ask from pieces ("Describe", "the agent's", "most recent action in 3-5
+    words…", beside "say something NEW"), so `ACTIVITY_SUMMARY_OPENING` likely
+    no longer matches. Capture one 2.1.311 activity summary before changing
+    the matcher. It matters for routing too: arriving as a user message of
+    its own, it reads as a developer ask, is classified, and pins.
+- **Exit (worker):** met by `store::postgres_backed`.
   - With two worker replicas running, each idle session is processed exactly
     once.
   - A session that resumes after being processed is processed again.
+- **Exit (coverage):** a stratified sample of prod sessions -- up to six per
+  combination of client format, upstream format and transport over 30 days --
+  rebuilds, and every one that does not says why.
 - **Exit (parity):**
   - For sessions present both as an enterprise upload and as gateway capture,
     the rebuilt session matches on:
@@ -199,10 +319,37 @@ unchanged.
 
 - **Port the analysis pipeline to the worker:** `segment-blocks`,
   `classify-turns`, `block-outcomes` and `enrich-session`, with their tables:
-  `sessions`, `turns`, `turn_annotations`, `blocks` and the rest. All of them
-  gain `org_id`.
+  `turns`, `turn_annotations`, `blocks` and the rest (`sessions` arrived in
+  E2). All of them gain `org_id`.
 - **Rewrite the session list and viewer in the control plane's React app.**
   Scope them by org, then by team and person.
+- **Status (2026-10-27): the tab is built without the analysis.**
+  - **List:** Session (named by the first prompt, which the rebuild records by
+    enterprise's `firstUserPrompt` rule), Owner (the session's key's user),
+    Date and Cost; the time window, a search of the first prompt, and a person
+    filter for owners and admins. Keyset paged.
+  - **Drawer:** enterprise's, ported (`control-plane/apps/server/src/web/src/sessions/`).
+    Transcript, Files and Summary tabs; the main thread and each subagent as
+    threads, with the spawn banner and the link back; the turn stepper,
+    scroll-spy, outline and search; the error stepper; per-file diffs headed
+    by their prompt. The server shapes the transcript with enterprise's own
+    code (`buildTranscriptCore`, `fileChanges`, `parseApplyPatch`), ported to
+    `control-plane/packages/store/src/session-doc.ts`. One addition: the
+    rebuild's marks are a divider where a thread was rewound, compacted or
+    broken. A rewind's divider names the turn the branch went back to, with a
+    jump to it, and what the rewind left is folded away and kept out of the
+    turn count, the outline and the stepper. What was left is decided from
+    ancestry, not placement: what the thread's latest message goes back
+    through (across compactions by their logical parents) is never left, so
+    a branch returned to (pi's `/tree`) shows again, and a branch that had a
+    compaction of its own is left whole.
+  - **Who sees what:** owners and admins every session; a member only those
+    run on their own keys. Others' sessions are a 404. Enterprise's teams,
+    shares and access requests are not ported.
+  - **Not yet, all needing the analysis:** blocks and the "View by" filter,
+    the Outcomes, Complexity and Work type columns and facets, intent,
+    decisions, artifact chips, and per-turn served model and cost (the
+    document carries them; enterprise's viewer does not show them).
 - **Exit:**
   - A session run through the gateway appears in the list within the idle
     timeout plus one analysis run.
@@ -306,9 +453,15 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
 
 ## 5. Order
 
-E0 → E1 and E2 together → E3 → E4 → E5 → E6a → E6b → E7.
+E0 → E2 → E3 → E1 → E4 → E5 → E6a → E6b → E7.
 
-- E1 goes early only because its data is not retroactive.
+- E1's data is not retroactive, and it was first planned alongside E2 for
+  that reason. Deferred on 2026-10-26: what the gap costs is the uncommitted
+  diff of Claude Code sessions that start on a dirty tree. Branch, short SHA,
+  working directory and dirty file names are already in Claude Code's prompt
+  text, a short SHA resolves against the repo mirror later, and Codex sends
+  its start state in a header with no hook. Its first consumer is E5, so it
+  only has to land before that.
 - E6a needs E4's PR events and E1's repo facts.
 - E6b and E7 need E5.
 
@@ -334,10 +487,8 @@ Notes:
 
 ## 7. Open decisions
 
-1. **Where decoding happens.** Rebuilding sessions needs the gateway's
-   per-provider decoders, which are Rust. Recommended: a Rust step writes a
-   neutral transcript, and a TypeScript adapter maps it into the `Session`
-   model. The alternative is re-implementing the decoders in TypeScript.
+1. ~~**Where decoding happens.**~~ Decided 2026-10-26: a Rust worker writes the
+   complete `Session` (E2).
 2. **Raw body retention.** Bodies grow with the square of session length and
    are ~94% of stored bytes, with no retention policy today (`PLAN.md`). Once
    sessions are rebuilt, keep the rebuilt form and expire raw bodies after N

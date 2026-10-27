@@ -67,6 +67,7 @@ instructions and tools into it, which is the same value for every session.
 | Client | Call | Recognised as |
 |---|---|---|
 | Claude Code | security monitor, title, suggestion, activity summary, quota probe | the matching `harness_prompt` |
+| Claude Code | the away-notification check: whether to notify a developer who walked away | `away_notification` |
 | Codex | its own turns (`thread_source: system`) | `harness_thread` |
 | Codex | a subagent's result returned to the waiting parent (`<subagent_notification>`) | continuation of the parent's turn |
 | opencode | title, sent to `small_model` | `conversation_title` |
