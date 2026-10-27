@@ -55,6 +55,20 @@ export function canReadUsage(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'member')
 }
 
+/**
+ * Open any session in the organization, rather than only one's own.
+ *
+ * A session is a transcript: what a person asked, what they pasted, what the
+ * agent read on their machine. That is not usage, which reports what was
+ * spent, so this is narrower than `canReadUsage`. Owners and admins see every
+ * session; a member sees the sessions run on their own keys
+ * (`api_keys.user_id`). Enterprise decides per session, with teams, shares and
+ * access requests; until those exist, this is its default with none of them.
+ */
+export function canReadAllSessions(viewer: Viewer): boolean {
+  return atLeast(viewer.role, 'admin')
+}
+
 /** Edit providers, models, routing, and publish. */
 export function canEditConfig(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'admin')

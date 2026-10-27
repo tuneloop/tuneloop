@@ -1,0 +1,254 @@
+/**
+ * The Sessions tab, read from the gateway's `sessions` and `session_blobs`.
+ *
+ * Who sees what is the point of most of these: owners and admins see every
+ * session in their organization, a member only the sessions run on their own
+ * keys, and nobody another organization's. A session the viewer may not open
+ * is a 404, as one that does not exist is, so a member cannot learn which
+ * sessions a colleague has by guessing ids.
+ *
+ * Rows are inserted as the gateway's rebuild writes them, gzipped document
+ * and all, and read back through the routes.
+ */
+import { gzipSync } from 'node:zlib'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
+
+let h: Harness
+let owner: Session
+let admin: Session
+let member: Session
+let rival: Session
+
+const T0 = new Date('2026-10-20T00:00:00.000Z')
+const at = (hours: number) => new Date(T0.getTime() + hours * 3600_000)
+const WINDOW = 'from=2026-10-20T00:00:00.000Z&to=2026-10-27T00:00:00.000Z'
+
+/** A small but real document: a prompt, an edit, its result, a reply. */
+function document(sessionId: string, prompt: string) {
+  return {
+    id: `claude-code:${sessionId}`,
+    sessionId,
+    source: 'claude-code',
+    provider: 'anthropic',
+    models: ['claude-opus-5'],
+    tokens: { input: 10, output: 5, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 100 },
+    events: [
+      { kind: 'user', isSidechain: false, text: prompt, blocks: [{ type: 'text', text: prompt }] },
+      {
+        kind: 'assistant',
+        isSidechain: false,
+        model: 'claude-opus-5',
+        usage: { input: 10, output: 5, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 100 },
+        costUsd: 0.02,
+        blocks: [
+          { type: 'text', text: 'Editing.' },
+          { type: 'tool_use', id: 'tu_1', name: 'Edit', input: { file_path: 'src/a.rs', old_string: 'x = 1', new_string: 'x = 2' } },
+        ],
+      },
+      { kind: 'user', isSidechain: false, text: '', blocks: [{ type: 'tool_result', toolUseId: 'tu_1', isError: false, content: 'ok' }] },
+    ],
+    toolCalls: [
+      {
+        id: 'tu_1',
+        name: 'Edit',
+        action: 'file_write',
+        input: { file_path: 'src/a.rs', old_string: 'x = 1', new_string: 'x = 2' },
+        target: { paths: ['src/a.rs'] },
+        result: { ok: true, isError: false, raw: 'ok' },
+        isSidechain: false,
+      },
+    ],
+    project: {},
+    raw: { path: 'gateway', contentHash: 'h' },
+  }
+}
+
+/** A session as the rebuild leaves it; `rebuilt: false` is one still waiting. */
+async function session(input: {
+  orgId: string
+  id: string
+  keyId: string | null
+  startedAt: Date
+  firstPrompt: string | null
+  rebuilt?: boolean
+  costUsd?: number
+}) {
+  const rebuilt = input.rebuilt ?? true
+  await h.db.run(
+    `INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at,
+                           provider, started_at, ended_at, n_tool_calls, models,
+                           tok_input, tok_output, tok_cache_create_5m, tok_cache_create_1h, tok_cache_read,
+                           cost_usd, content_hash, parse_version, rebuilt_through, first_prompt)
+     VALUES ($1, $2, 'claude-code', $3, $4, $4,
+             $5, $6, $7, $8, $9, 10, 5, 0, 0, 100, $10, $11, 1, $12, $13)`,
+    [
+      input.orgId,
+      input.id,
+      input.keyId,
+      input.startedAt,
+      rebuilt ? 'anthropic' : null,
+      rebuilt ? input.startedAt : null,
+      rebuilt ? new Date(input.startedAt.getTime() + 60_000) : null,
+      rebuilt ? 1 : null,
+      rebuilt ? ['claude-opus-5'] : null,
+      rebuilt ? (input.costUsd ?? 0.25) : null,
+      rebuilt ? 'h' : null,
+      rebuilt ? input.startedAt : null,
+      input.firstPrompt,
+    ],
+  )
+  if (rebuilt) {
+    await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, $2, $3)`, [
+      input.orgId,
+      input.id,
+      gzipSync(JSON.stringify(document(input.id, input.firstPrompt ?? ''))),
+    ])
+  }
+}
+
+async function key(id: string, who: Session) {
+  await h.db.run(
+    `INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash, created_at) VALUES ($1, $2, $3, $4, $5, $6, now())`,
+    [id, who.orgId, who.userId, `${id} key`, `tl_${id}`, `hash-${id}`],
+  )
+}
+
+type Row = { id: string; title: string | null; owner: { id: string; email: string } | null }
+
+async function list(who: Session, query = WINDOW): Promise<{ status: number; ids: string[]; body: any }> {
+  const res = await as(h.app, who, { method: 'GET', url: `/api/sessions?${query}` })
+  const body = res.json()
+  return { status: res.statusCode, ids: res.statusCode === 200 ? body.sessions.map((s: Row) => s.id) : [], body }
+}
+
+beforeAll(async () => {
+  h = await createHarness()
+  owner = await signup(h.app, { email: 'owner@sessions.test', orgName: 'Sessions Co' })
+  admin = await inviteAndAccept(h.app, owner, { email: 'admin@sessions.test', role: 'admin' })
+  member = await inviteAndAccept(h.app, owner, { email: 'member@sessions.test', role: 'member' })
+  rival = await signup(h.app, { email: 'owner@rival-sessions.test', orgName: 'Rival Sessions Co' })
+  await key('k_owner', owner)
+  await key('k_member', member)
+  await key('k_rival', rival)
+
+  await session({ orgId: owner.orgId, id: 's_owner_old', keyId: 'k_owner', startedAt: at(1), firstPrompt: 'fix the flaky writer test' })
+  await session({ orgId: owner.orgId, id: 's_member', keyId: 'k_member', startedAt: at(2), firstPrompt: 'add 100% coverage to spool' })
+  await session({ orgId: owner.orgId, id: 's_owner_new', keyId: 'k_owner', startedAt: at(3), firstPrompt: 'migrate the router config' })
+  await session({ orgId: owner.orgId, id: 's_waiting', keyId: 'k_owner', startedAt: at(4), firstPrompt: null, rebuilt: false })
+  await session({ orgId: owner.orgId, id: 's_nobody', keyId: null, startedAt: at(5), firstPrompt: 'no key on record' })
+  await session({ orgId: rival.orgId, id: 's_rival', keyId: 'k_rival', startedAt: at(2), firstPrompt: 'the rival work' })
+}, 120_000)
+
+afterAll(async () => {
+  await h?.close()
+})
+
+describe('the list', () => {
+  it("an owner or admin sees every rebuilt session in the organization, newest first, with whose it is", async () => {
+    for (const who of [owner, admin]) {
+      const { status, ids, body } = await list(who)
+      expect(status).toBe(200)
+      expect(ids).toEqual(['s_nobody', 's_owner_new', 's_member', 's_owner_old'])
+      const row = body.sessions.find((s: Row) => s.id === 's_member')
+      expect(row).toMatchObject({
+        title: 'add 100% coverage to spool',
+        source: 'claude-code',
+        models: ['claude-opus-5'],
+        costUsd: 0.25,
+        nToolCalls: 1,
+        startedAt: at(2).toISOString(),
+        owner: { id: member.userId, email: 'member@sessions.test' },
+      })
+      expect(body.sessions.find((s: Row) => s.id === 's_nobody').owner).toBeNull()
+    }
+  })
+
+  it('a member sees only the sessions run on their own keys', async () => {
+    const { status, ids } = await list(member)
+    expect(status).toBe(200)
+    expect(ids).toEqual(['s_member'])
+  })
+
+  it('an admin narrows the list to one person; a member may not look at anyone else', async () => {
+    expect((await list(admin, `${WINDOW}&user=${member.userId}`)).ids).toEqual(['s_member'])
+    expect((await list(owner, `${WINDOW}&user=me`)).ids).toEqual(['s_owner_new', 's_owner_old'])
+    expect((await list(member, `${WINDOW}&user=me`)).ids).toEqual(['s_member'])
+    expect((await list(member, `${WINDOW}&user=${owner.userId}`)).status).toBe(403)
+  })
+
+  it("searches the first prompt, taking the search's own characters literally", async () => {
+    expect((await list(owner, `${WINDOW}&q=FLAKY`)).ids).toEqual(['s_owner_old'])
+    expect((await list(owner, `${WINDOW}&q=${encodeURIComponent('100%')}`)).ids).toEqual(['s_member'])
+    expect((await list(owner, `${WINDOW}&q=${encodeURIComponent('%')}`)).ids).toEqual(['s_member'])
+  })
+
+  it('keeps to the window it was asked for', async () => {
+    const narrow = `from=${at(2).toISOString()}&to=${at(3).toISOString()}`
+    expect((await list(owner, narrow)).ids).toEqual(['s_member'])
+  })
+
+  it('pages newest first by a cursor, without repeating or skipping a row', async () => {
+    const first = await list(owner, `${WINDOW}&limit=2`)
+    expect(first.ids).toEqual(['s_nobody', 's_owner_new'])
+    const cursor = first.body.nextCursor
+    expect(cursor).toBeTruthy()
+    const page = (c: { beforeAt: string; beforeId: string }) =>
+      list(owner, `${WINDOW}&limit=2&beforeAt=${encodeURIComponent(c.beforeAt)}&beforeId=${c.beforeId}`)
+    const second = await page(cursor)
+    expect(second.ids).toEqual(['s_member', 's_owner_old'])
+    // A full last page still hands back a cursor (the Usage list's rule); the
+    // page after it is empty, and says to stop.
+    const third = await page(second.body.nextCursor)
+    expect(third.ids).toEqual([])
+    expect(third.body.nextCursor).toBeNull()
+  })
+})
+
+describe('one session', () => {
+  const open = (who: Session, id: string, rest = '') => as(h.app, who, { method: 'GET', url: `/api/sessions/${encodeURIComponent(id)}${rest}` })
+
+  it('opens with its summary and its transcript, and says how many files it changed', async () => {
+    const res = await open(owner, 's_member')
+    expect(res.statusCode).toBe(200)
+    const body = res.json()
+    expect(body.session).toMatchObject({
+      id: 's_member',
+      title: 'add 100% coverage to spool',
+      source: 'claude-code',
+      provider: 'anthropic',
+      models: ['claude-opus-5'],
+      costUsd: 0.25,
+      tokens: { input: 10, output: 5, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 100 },
+      owner: { id: member.userId },
+    })
+    expect(body.transcript.turns.map((t: { role: string; text: string }) => [t.role, t.text])).toEqual([
+      ['user', 'add 100% coverage to spool'],
+      ['assistant', 'Editing.'],
+    ])
+    expect(body.files).toBe(1)
+  })
+
+  it("lists the session's edits for the Files tab", async () => {
+    const res = await open(member, 's_member', '/files')
+    expect(res.statusCode).toBe(200)
+    expect(res.json().edits).toEqual([
+      { path: 'src/a.rs', op: 'edit', hunks: [{ del: 'x = 1', ins: 'x = 2' }], turn: 1, userTurn: 0 },
+    ])
+  })
+
+  it("is a 404 to a member who did not run it, to another organization, and before it is rebuilt", async () => {
+    expect((await open(member, 's_member')).statusCode).toBe(200)
+    for (const [who, id] of [
+      [member, 's_owner_new'],
+      [member, 's_nobody'],
+      [rival, 's_member'],
+      [owner, 's_rival'],
+      [owner, 's_waiting'],
+      [owner, 'no-such-session'],
+    ] as const) {
+      expect((await open(who, id)).statusCode, `${who.email} → ${id}`).toBe(404)
+      expect((await open(who, id, '/files')).statusCode, `${who.email} → ${id}/files`).toBe(404)
+    }
+  })
+})

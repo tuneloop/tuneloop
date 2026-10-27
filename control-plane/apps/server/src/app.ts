@@ -20,6 +20,7 @@ import { registerInviteRoutes } from './routes/invites'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
 import { registerOrgRoutes } from './routes/org'
+import { registerSessionRoutes } from './routes/sessions'
 import { registerUsageRoutes } from './routes/usage'
 
 export interface AppDeps {
@@ -77,6 +78,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerKeyRoutes(app, { db: deps.db })
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
   registerUsageRoutes(app, { db: deps.db })
+  registerSessionRoutes(app, { db: deps.db })
   registerConfigRoutes(app, {
     db: deps.db,
     validator: deps.validator ?? null,
