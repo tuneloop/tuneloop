@@ -1119,15 +1119,18 @@ export function renderSession(opts: DrawerOptions): () => void {
       e.stopPropagation()
       switchScope(b.getAttribute('data-agent') || 'main')
     }
+  // Back to the call that spawned a subagent, in whichever thread made it --
+  // enterprise's goes to the main thread, which a subagent's own spawn is not
+  // in -- and whether it is a banner or a row in a message.
   for (const b of $$('.tx-sub-back'))
     b.onclick = () => {
-      switchScope('main')
+      const agent = b.getAttribute('data-agent') || ''
+      const call = $$('.tx-spawn, .tool-block.agent .tool-block-row').find((el) => el.getAttribute('data-agent') === agent)
+      switchScope(call?.closest('.tx-scope-pane')?.getAttribute('data-scope') || 'main')
       requestAnimationFrame(() => {
-        const el = byId('txspawn-' + (b.getAttribute('data-agent') || ''))
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' })
-          flashEl(el)
-        }
+        if (!call) return
+        call.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        flashEl(call.closest('.tx-spawn, .tool-block'))
       })
     }
 

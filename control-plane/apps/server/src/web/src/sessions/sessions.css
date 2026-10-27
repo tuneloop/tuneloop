@@ -230,6 +230,10 @@
 .tl-sx .tx-hl {background: #fde68a !important; border-radius: 2px; padding: 0 1px; scroll-margin-top: calc(var(--head-h, 120px) + 10px); }
 .tl-sx .tx-hl.active {background: #f97316 !important; color: #fff !important; outline: 2px solid #f97316; }
 
+/* The back link lands on a spawning call's row too, which enterprise never
+ * flashes. */
+.tl-sx .tool-block.flash { animation: tl-sx-flashpulse 1.2s ease; }
+
 /* Over this app's chrome, which enterprise's z-index of 10 does not clear. */
 .tl-sx .overlay { z-index: 40; }
 .tl-sx .drawer { z-index: 41; }

@@ -607,11 +607,12 @@ fn event_of(placed: &Placed, agent: Option<&str>) -> Event {
 /// By the spawn whose result names the subagent, as each client's does:
 /// Claude Code's `agentId: …`, Codex's `agent_id`, opencode's `sessionID`.
 /// Otherwise by the spawn whose prompt is the subagent's first message, which
-/// two spawns with one prompt can confuse. One call spawns one subagent.
+/// two spawns with one prompt can confuse. One call spawns one subagent, from
+/// whichever thread made it: opencode's and Codex's subagents spawn their own.
 fn linked(ids: &[String], firsts: &[Option<String>], calls: &[ToolCall]) -> Vec<SubagentMeta> {
     let spawns: Vec<&ToolCall> = calls
         .iter()
-        .filter(|call| call.action == CanonicalAction::TaskSpawn && !call.is_sidechain)
+        .filter(|call| call.action == CanonicalAction::TaskSpawn)
         .collect();
     let mut used: Vec<&str> = Vec::new();
     ids.iter()
@@ -1194,6 +1195,74 @@ mod tests {
         assert_eq!(subagents[0].tool_use_id.as_deref(), Some("tu_s"));
         assert_eq!(subagents[0].agent_type.as_deref(), Some("explore"));
         assert_eq!(subagents[0].description.as_deref(), Some("Map the inbox"));
+    }
+
+    /// A subagent can spawn its own: opencode's children can call `subagent`,
+    /// and Codex's threads `spawn_agent`. The spawn is then in the parent
+    /// subagent's thread, and links the same way.
+    #[test]
+    fn a_subagent_spawned_by_a_subagent_is_linked_to_its_call() {
+        let spawn = |id: &str, description: &str, prompt: &str| {
+            json!({"type": "tool_use", "id": id, "name": "subagent", "input": {
+                "agent": "explore", "description": description, "prompt": prompt
+            }})
+        };
+        let result = |id: &str, text: &str| json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": text}]});
+        let on = |agent: &str, at: u64, messages: Value, content: Value| {
+            let mut t = turn(at, messages, &reply(content));
+            t.agent_id = Some(agent.into());
+            t
+        };
+        let a_spawn = spawn("tu_a", "inbox", "Map the inbox.");
+        let b_spawn = spawn("tu_b", "exports", "List the exports.");
+        let turns = vec![
+            turn(0, json!([ask()]), &reply(json!([a_spawn]))),
+            on(
+                "ses_a",
+                500,
+                json!([{"role": "user", "content": "Map the inbox."}]),
+                json!([b_spawn]),
+            ),
+            on(
+                "ses_b",
+                700,
+                json!([{"role": "user", "content": "List the exports."}]),
+                json!([{"type": "text", "text": "Three."}]),
+            ),
+            on(
+                "ses_a",
+                900,
+                json!([{"role": "user", "content": "Map the inbox."}, {"role": "assistant", "content": [b_spawn]},
+                       result("tu_b", "Three. (sessionID: ses_b)")]),
+                json!([{"type": "text", "text": "Mapped."}]),
+            ),
+            turn(
+                2_000,
+                json!([ask(), {"role": "assistant", "content": [a_spawn]}, result("tu_a", "Mapped. (sessionID: ses_a)")]),
+                &reply(json!([{"type": "text", "text": "Done."}])),
+            ),
+        ];
+        let session = rebuild("opencode", "ses_root", &turns).unwrap();
+        let linked: Vec<(&str, Option<&str>, Option<&str>)> = session
+            .subagents
+            .as_ref()
+            .expect("two subagents")
+            .iter()
+            .map(|s| {
+                (
+                    s.agent_id.as_str(),
+                    s.tool_use_id.as_deref(),
+                    s.description.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            linked,
+            [
+                ("ses_a", Some("tu_a"), Some("inbox")),
+                ("ses_b", Some("tu_b"), Some("exports"))
+            ]
+        );
     }
 
     /// Codex names the spawned thread in `spawn_agent`'s result, which is how
