@@ -27,6 +27,14 @@
  * rewound, compacted or broken. Enterprise has no equivalent. */
 .tl-sx .tx-mark { display: flex; align-items: center; gap: 10px; margin: 14px 0; color: var(--muted); font-size: 11.5px; letter-spacing: .03em; }
 .tl-sx .tx-mark::before, .tl-sx .tx-mark::after { content: ""; flex: 1; border-top: 1px dashed var(--line); }
+.tl-sx .tx-mark-jump { border: 0; background: transparent; color: var(--emerald); font: inherit; letter-spacing: inherit; cursor: pointer; padding: 0; }
+.tl-sx .tx-mark-jump:hover { text-decoration: underline; }
+/* A rewind's abandoned branch, folded away above the mark that left it. */
+.tl-sx .tx-abandoned { margin: 10px 0; padding-left: 10px; border-left: 2px dashed var(--line); }
+.tl-sx .tx-abandoned-toggle { border: 0; background: transparent; color: var(--muted); font-size: 12px; cursor: pointer; padding: 2px 0; }
+.tl-sx .tx-abandoned-toggle:hover { color: var(--emerald); }
+.tl-sx .tx-abandoned-body { display: none; opacity: .75; }
+.tl-sx .tx-abandoned.on .tx-abandoned-body { display: block; }
 
 /* Ported. */
 .tl-sx .empty {color: var(--muted); font-size: 13px; font-style: italic; }

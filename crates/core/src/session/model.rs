@@ -68,6 +68,14 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserMessage {
+    /// This event's id, and the id of the one it follows on its branch:
+    /// enterprise's `uuid` and `parentUuid`. A rewind's new branch follows the
+    /// message it went back to; the first message after a compaction or a
+    /// break follows none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_uuid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
     pub is_sidechain: bool,
@@ -80,6 +88,14 @@ pub struct UserMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantMessage {
+    /// This event's id, and the id of the one it follows on its branch:
+    /// enterprise's `uuid` and `parentUuid`. A rewind's new branch follows the
+    /// message it went back to; the first message after a compaction or a
+    /// break follows none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_uuid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
     pub is_sidechain: bool,
@@ -98,6 +114,14 @@ pub struct AssistantMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemEvent {
+    /// This event's id, and the id of the one it follows on its branch:
+    /// enterprise's `uuid` and `parentUuid`. A rewind's new branch follows the
+    /// message it went back to; the first message after a compaction or a
+    /// break follows none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_uuid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
     pub is_sidechain: bool,

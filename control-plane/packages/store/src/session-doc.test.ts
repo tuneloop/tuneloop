@@ -132,6 +132,31 @@ describe('turns', () => {
   })
 })
 
+describe('rewinds', () => {
+  it('a branch mark says which turn the new branch continues from, by the next message’s parent', () => {
+    const ids = (e: SessionEvent, uuid: string, parentUuid?: string) => ({ ...e, uuid, ...(parentUuid ? { parentUuid } : {}) }) as SessionEvent
+    const t = buildTranscript(
+      doc([
+        ids(user('fix the writer', 0), 'main.0'),
+        ids(assistant([{ type: 'text', text: 'Fixed.' }], 1), 'main.1', 'main.0'),
+        ids(user('now the tests', 2), 'main.2', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'Tests pass.' }], 3), 'main.3', 'main.2'),
+        { kind: 'system', ts: at(4), isSidechain: false, subtype: 'history_branch' },
+        ids(user('now the docs', 4), 'main.5', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'Docs done.' }], 5), 'main.6', 'main.5'),
+        { kind: 'system', ts: at(6), isSidechain: false, subtype: 'history_break' },
+        ids(user('start over', 6), 'main.8'),
+      ]),
+    )
+    const marks = t.turns.filter((x) => x.role === 'system').map((x) => [x.mark, x.fork])
+    // Back to "Fixed.", turn 1; a break has no turn it continues from.
+    expect(marks).toEqual([
+      ['history_branch', 1],
+      ['history_break', undefined],
+    ])
+  })
+})
+
 describe('edits', () => {
   const edit = call(
     'tu_e',

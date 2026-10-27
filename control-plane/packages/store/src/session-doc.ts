@@ -25,6 +25,9 @@ interface BaseEvent {
   isSidechain: boolean
   /** The subagent whose thread it is in; absent on the main thread. */
   agentId?: string
+  /** This event's id, and the one it follows on its branch. */
+  uuid?: string
+  parentUuid?: string
 }
 
 export type SessionEvent =
@@ -104,6 +107,12 @@ export interface TranscriptTurn {
   tools: TranscriptTool[]
   /** On a `system` turn: where the history was rewound, compacted or broken. */
   mark?: string
+  /**
+   * On a `history_branch` mark: the turn the new branch continues from, as a
+   * global index; -1 when it goes back before the first turn. The turns
+   * between it and the mark are the branch the client left.
+   */
+  fork?: number
 }
 
 export interface SubagentInfo {
@@ -217,7 +226,30 @@ function buildTranscriptCore(session: SessionDoc): {
   const turns: TranscriptTurn[] = []
   const toolTurn = new Map<string, { turn: number; userTurn: number }>()
   let lastUserIdx = -1
+  // A branch mark names the turn its branch continues from: the turn at or
+  // before the parent of the next message in its thread. So each event's
+  // latest turn in its thread is kept, by its id, and each thread's mark
+  // waits for the message after it.
+  const lastTurn = new Map<string, number>()
+  const turnAt = new Map<string, number>()
+  const waiting = new Map<string, TranscriptTurn>()
+  const emit = (turn: TranscriptTurn) => {
+    turns.push(turn)
+    lastTurn.set(turn.agentId ?? 'main', turns.length - 1)
+  }
   for (const ev of session.events) {
+    const thread = ev.agentId ?? 'main'
+    const mark = waiting.get(thread)
+    if (mark && ev.kind !== 'system') {
+      if (ev.parentUuid) mark.fork = turnAt.get(ev.parentUuid)
+      waiting.delete(thread)
+    }
+    place(ev)
+    if (ev.uuid) turnAt.set(ev.uuid, lastTurn.get(thread) ?? -1)
+  }
+  return { turns, toolTurn }
+
+  function place(ev: SessionEvent): void {
     if (ev.kind === 'assistant') {
       let text = ''
       const tools: TranscriptTool[] = []
@@ -284,21 +316,22 @@ function buildTranscriptCore(session: SessionDoc): {
           }
         }
       }
-      if (!text && tools.length === 0) continue
+      if (!text && tools.length === 0) return
       const idx = turns.length
       for (const id of ids) toolTurn.set(id, { turn: idx, userTurn: lastUserIdx })
-      turns.push({ role: 'assistant', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: clip(text, 20000), tools })
+      emit({ role: 'assistant', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: clip(text, 20000), tools })
     } else if (ev.kind === 'user') {
       const text = ev.text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ').trim()
-      if (!text) continue
+      if (!text) return
       // Only a real prompt is the intent an edit links back to.
       if (!isSyntheticUser(text)) lastUserIdx = turns.length
-      turns.push({ role: 'user', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: clip(text, 20000), tools: [] })
+      emit({ role: 'user', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: clip(text, 20000), tools: [] })
     } else if (ev.subtype && MARKS.has(ev.subtype)) {
-      turns.push({ role: 'system', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: '', tools: [], mark: ev.subtype })
+      const turn: TranscriptTurn = { role: 'system', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: '', tools: [], mark: ev.subtype }
+      turns.push(turn)
+      if (ev.subtype === 'history_branch') waiting.set(ev.agentId ?? 'main', turn)
     }
   }
-  return { turns, toolTurn }
 }
 
 // Claude Code's own "user" messages: slash-command echoes and output, the

@@ -478,37 +478,87 @@ export function renderSession(opts: DrawerOptions): () => void {
   })
 
   type UserTurn = { i: number; text: string }
+  /**
+   * One thread's turns. A rewind's abandoned branch -- the turns between the
+   * turn its mark continues from and the mark -- is folded away and left out
+   * of the turn count and the outline: the conversation the agent went on
+   * with did not include it. The mark says where the branch went back to.
+   */
   function renderScopeBlocks(items: Item[], isSub: boolean): { blocksHtml: string; userTurns: UserTurn[] } {
+    const abandoned = new Set<number>()
+    for (const { gi, t } of items) {
+      if (t.mark !== 'history_branch' || t.fork == null) continue
+      for (const it of items) if (it.gi > t.fork && it.gi < gi) abandoned.add(it.gi)
+    }
     const blocks: string[] = []
+    // An abandoned run being gathered, and how many prompts are in it.
+    let left: string[] = []
+    let leftPrompts = 0
+    const closeLeft = () => {
+      if (!left.length) return
+      const label = 'Abandoned branch · ' + leftPrompts + ' prompt' + (leftPrompts === 1 ? '' : 's')
+      blocks.push(
+        '<div class="tx-abandoned"><button class="tx-abandoned-toggle" type="button" data-label="' +
+          esc(label) +
+          '">' +
+          esc(label) +
+          ' · show</button><div class="tx-abandoned-body">' +
+          left.join('') +
+          '</div></div>',
+      )
+      left = []
+      leftPrompts = 0
+    }
+    const put = (html: string, off: boolean) => {
+      if (off) left.push(html)
+      else {
+        closeLeft()
+        blocks.push(html)
+      }
+    }
     // Consecutive tool-only turns, shown as one run of calls.
     let run: TranscriptTool[] = []
+    let runOff = false
     const userTurns: UserTurn[] = []
     const flushRun = () => {
-      if (run.length) blocks.push('<div class="turn asst toolrun"><div class="role">Tool calls · ' + run.length + '</div>' + toolsHtml(run) + '</div>')
+      if (run.length) put('<div class="turn asst toolrun"><div class="role">Tool calls · ' + run.length + '</div>' + toolsHtml(run) + '</div>', runOff)
       run = []
     }
+    const markHtml = (tt: TranscriptTurn) => {
+      if (tt.mark === 'history_branch' && tt.fork != null) {
+        let k = -1
+        for (let j = 0; j < userTurns.length; j++) if (userTurns[j]!.i <= tt.fork) k = j
+        const to =
+          k >= 0
+            ? '<button class="tx-mark-jump" type="button" data-k="' + k + '">#' + (k + 1) + ' · ' + esc(clipLine(userTurns[k]!.text, 80)) + '</button>'
+            : 'the start'
+        return '<div class="tx-mark">Rewound to ' + to + ' · what follows continues from there</div>'
+      }
+      return '<div class="tx-mark">' + esc(MARK_LABEL[tt.mark ?? ''] ?? tt.mark ?? '') + '</div>'
+    }
     for (const { gi: i, t: tt } of items) {
+      const off = abandoned.has(i)
+      if (run.length && off !== runOff) flushRun()
+      runOff = off
       const tools = tt.tools || []
       if (tt.role === 'user') {
         flushRun()
-        userTurns.push({ i, text: tt.text })
-        blocks.push(
-          '<div class="turn user" id="txt-' +
-            i +
-            '"><div class="role">' +
-            (isSub ? 'Prompt' : 'You') +
-            '<span class="tnum">#' +
-            userTurns.length +
-            '</span></div>' +
-            textBlock(tt.text) +
-            '</div>',
-        )
+        const who = isSub ? 'Prompt' : 'You'
+        let label: string
+        if (off) {
+          leftPrompts++
+          label = who + ' · abandoned'
+        } else {
+          userTurns.push({ i, text: tt.text })
+          label = who + '<span class="tnum">#' + userTurns.length + '</span>'
+        }
+        put('<div class="turn user" id="txt-' + i + '"><div class="role">' + label + '</div>' + textBlock(tt.text) + '</div>', off)
       } else if (tt.role === 'system') {
         flushRun()
-        if (tt.mark) blocks.push('<div class="tx-mark">' + esc(MARK_LABEL[tt.mark] ?? tt.mark) + '</div>')
+        if (tt.mark) put(markHtml(tt), off)
       } else if (tt.text) {
         flushRun()
-        blocks.push(
+        put(
           '<div class="turn asst" id="txt-' +
             i +
             '"><div class="role">' +
@@ -517,13 +567,14 @@ export function renderSession(opts: DrawerOptions): () => void {
             textBlock(tt.text, true) +
             (tools.length ? toolsHtml(tools) : '') +
             '</div>',
+          off,
         )
       } else if (tools.length) {
         // A spawning call is its own banner; the rest fold into the run.
         const spawns = tools.filter((x) => x.agentId && subMeta[x.agentId])
         if (spawns.length) {
           flushRun()
-          for (const sp of spawns) blocks.push(spawnBlockHtml(sp))
+          for (const sp of spawns) put(spawnBlockHtml(sp), off)
           const keep = tools.filter((x) => !(x.agentId && subMeta[x.agentId]))
           if (keep.length) run = run.concat(keep)
         } else {
@@ -532,6 +583,7 @@ export function renderSession(opts: DrawerOptions): () => void {
       }
     }
     flushRun()
+    closeLeft()
     return { blocksHtml: blocks.join(''), userTurns }
   }
 
@@ -801,6 +853,12 @@ export function renderSession(opts: DrawerOptions): () => void {
       const tb = b.closest('.tool-block')?.querySelector('.tool-block-body')
       if (tb) b.classList.toggle('on', tb.classList.toggle('on'))
     }
+  for (const b of $$('.tx-abandoned-toggle'))
+    b.onclick = () => {
+      const on = b.parentElement?.classList.toggle('on')
+      b.textContent = (b.getAttribute('data-label') || '') + (on ? ' · hide' : ' · show')
+    }
+  for (const b of $$('.tx-mark-jump')) b.onclick = () => jumpToTurn(Number(b.getAttribute('data-k')))
   for (const b of $$('[data-pane="transcript"] .msg-more'))
     b.onclick = () => {
       const on = b.previousElementSibling?.classList.toggle('on')
@@ -904,10 +962,17 @@ export function renderSession(opts: DrawerOptions): () => void {
   wireOutline()
   if (userTurns.length) updateIndicator(0)
 
+  /** Unfold an abandoned branch that `el` sits in. */
+  function openAbandoned(el: Element) {
+    const branch = el.closest('.tx-abandoned')
+    if (branch && !branch.classList.contains('on')) branch.querySelector<HTMLElement>('.tx-abandoned-toggle')?.click()
+  }
+
   /** Reveal an error panel, opening a collapsed run of calls if it sits in one. */
   function revealErr(anchor: string) {
     const el = byId('txerr-' + anchor)
     if (!el) return
+    openAbandoned(el)
     const rest = el.closest('.tool-rest')
     if (rest && !rest.classList.contains('on')) {
       rest.classList.add('on')
@@ -957,6 +1022,7 @@ export function renderSession(opts: DrawerOptions): () => void {
     searchCapped = false
   }
   function expandAncestors(el: Element) {
+    openAbandoned(el)
     const tb = el.closest('.tool-block-body')
     if (tb && !tb.classList.contains('on')) {
       tb.classList.add('on')

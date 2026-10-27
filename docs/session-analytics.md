@@ -224,6 +224,22 @@ unchanged.
       - a request that carries nothing placed starts again behind
         `compact_boundary` or `history_break`.
     - Unanswered requests place nothing.
+    - Each message names the one it follows on its branch (enterprise's
+      `uuid` / `parentUuid`). A request is the path the model read, from the
+      first message to the newest, so the rebuild knows each parent as it
+      places it: the message before it in the request, or where the request
+      picked up -- for a rewind, the message it went back to. The first
+      message after a compaction or a break follows none.
+      - Checked against Claude Code's own transcript of a session in this repo
+        (2026-10-27), rebuilt from prod capture around its three rewinds: all
+        three fork points agree, and 1,449 of 1,454 messages present in both.
+        The five others are one choice, not an error: after a compaction that
+        keeps the last message, the request reads summary → kept message →
+        next prompt, and the links follow it; Claude Code's transcript chains
+        the kept message to its pre-compaction parent instead. The request's
+        order is what the model read, which is what replay needs.
+      - Not knowable from the wire: a rewind not followed by a request, and
+        whether a rewind also restored the files (E5's concern).
   - **Subagents:** each lineage (`agent_id`: Claude Code's agent id, Codex's
     thread, opencode's own session id) is its own thread, emitted as sidechain
     events after the main thread's, and linked to its spawning call: the spawn
@@ -315,7 +331,9 @@ unchanged.
     code (`buildTranscriptCore`, `fileChanges`, `parseApplyPatch`), ported to
     `control-plane/packages/store/src/session-doc.ts`. One addition: the
     rebuild's marks are a divider where a thread was rewound, compacted or
-    broken.
+    broken. A rewind's divider names the turn the branch went back to, with a
+    jump to it, and the branch it left is folded away and kept out of the
+    turn count, the outline and the stepper.
   - **Who sees what:** owners and admins every session; a member only those
     run on their own keys. Others' sessions are a 404. Enterprise's teams,
     shares and access requests are not ported.

@@ -646,6 +646,8 @@ export interface TranscriptTurn {
   tools: TranscriptTool[]
   /** On a `system` turn: where the history was rewound, compacted or broken. */
   mark?: string
+  /** On a `history_branch` mark: the turn the new branch continues from (global index; -1 for the start). */
+  fork?: number
 }
 
 export interface SubagentInfo {

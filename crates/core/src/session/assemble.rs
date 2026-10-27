@@ -54,6 +54,10 @@ struct Placed {
     served: Option<Served>,
     /// A reply the client did not keep: it sent the same history again.
     dropped: bool,
+    /// Where in the log the message it follows on its branch is: the one
+    /// before it in the request that sent it, or what that request picked up
+    /// from. `None` for the first message of a history.
+    parent: Option<usize>,
 }
 
 /// What two copies of one message have in common, whatever else a client
@@ -142,12 +146,19 @@ struct Thread {
 
 impl Thread {
     fn events(self, agent: Option<&str>) -> Vec<Event> {
+        // Unique across the session: the thread, and the place in its log.
+        let id = |at: usize| format!("{}.{at}", agent.unwrap_or("main"));
         self.log
             .iter()
-            .filter_map(|entry| match entry {
+            .enumerate()
+            .filter_map(|(at, entry)| match entry {
                 Entry::Placed(placed) if placed.dropped => None,
-                Entry::Placed(placed) => Some(event_of(placed, agent)),
+                Entry::Placed(placed) => {
+                    Some(event_of(placed, agent, Some(id(at)), placed.parent.map(id)))
+                }
                 Entry::Mark { subtype, at_ms } => Some(Event::System(SystemEvent {
+                    uuid: None,
+                    parent_uuid: None,
                     ts: Some(iso8601_of(*at_ms)),
                     is_sidechain: agent.is_some(),
                     agent_id: agent.map(str::to_string),
@@ -213,14 +224,23 @@ impl Thread {
         self.log.push(Entry::Mark { subtype, at_ms });
     }
 
-    fn push(&mut self, item: Item, at_ms: u64, served: Option<Served>) {
+    /// Place an item after `parent`, returning where it went.
+    fn push(
+        &mut self,
+        item: Item,
+        at_ms: u64,
+        served: Option<Served>,
+        parent: Option<usize>,
+    ) -> usize {
         self.log.push(Entry::Placed(Placed {
             key: key(&item),
             item,
             at_ms,
             served,
             dropped: false,
+            parent,
         }));
+        self.log.len() - 1
     }
 
     /// Place what a request adds to the history, and the reply to it.
@@ -260,6 +280,8 @@ impl Thread {
             }
         };
 
+        // What the first new item follows: where this request picked up.
+        let mut parent = anchor;
         match anchor {
             Some(anchor) => {
                 // What is placed after where this picks up, which the client
@@ -272,10 +294,11 @@ impl Thread {
                 // A reply whose copy does not read the same -- an encoder
                 // that named a call differently live -- is still the reply
                 // at this point in the history.
-                if let (Some((_, true)), Some(copy)) = (left.first(), sent.get(from)) {
+                if let (Some(&(reply, true)), Some(copy)) = (left.first(), sent.get(from)) {
                     if copy.role == Role::Assistant {
                         from += 1;
                         left.remove(0);
+                        parent = Some(reply);
                     }
                 }
                 match left[..] {
@@ -305,8 +328,9 @@ impl Thread {
             None => {}
         }
 
+        // Each new item follows the one before it, and the reply the last.
         for item in sent.into_iter().skip(from) {
-            self.push(item, at_ms, None);
+            parent = Some(self.push(item, at_ms, None, parent));
         }
         self.push(
             reply.item,
@@ -317,6 +341,7 @@ impl Thread {
                 usage: turn.usage,
                 cost_usd: turn.cost_usd,
             }),
+            parent,
         );
         self.compacting = false;
         self.conversation = match request.continues {
@@ -586,13 +611,20 @@ fn text_of(blocks: &[ContentBlock]) -> String {
 }
 
 /// An item as an event: a subagent's, `agent`, as a sidechain.
-fn event_of(placed: &Placed, agent: Option<&str>) -> Event {
+fn event_of(
+    placed: &Placed,
+    agent: Option<&str>,
+    uuid: Option<String>,
+    parent_uuid: Option<String>,
+) -> Event {
     let ts = Some(iso8601_of(placed.at_ms));
     let blocks = placed.item.blocks.clone();
     let is_sidechain = agent.is_some();
     let agent_id = agent.map(str::to_string);
     match placed.item.role {
         Role::User => Event::User(UserMessage {
+            uuid,
+            parent_uuid,
             ts,
             is_sidechain,
             agent_id,
@@ -600,6 +632,8 @@ fn event_of(placed: &Placed, agent: Option<&str>) -> Event {
             blocks,
         }),
         Role::Context => Event::System(SystemEvent {
+            uuid,
+            parent_uuid,
             ts,
             is_sidechain,
             agent_id,
@@ -609,6 +643,8 @@ fn event_of(placed: &Placed, agent: Option<&str>) -> Event {
         Role::Assistant => {
             let served = placed.served.as_ref();
             Event::Assistant(AssistantMessage {
+                uuid,
+                parent_uuid,
                 ts,
                 is_sidechain,
                 agent_id,
@@ -1858,6 +1894,121 @@ mod tests {
             })
             .collect();
         assert_eq!(marks, [(true, Some("ag_1"), Some("history_break"))]);
+    }
+
+    fn ids(e: &Event) -> (Option<&str>, Option<&str>) {
+        match e {
+            Event::User(u) => (u.uuid.as_deref(), u.parent_uuid.as_deref()),
+            Event::Assistant(a) => (a.uuid.as_deref(), a.parent_uuid.as_deref()),
+            Event::System(s) => (s.uuid.as_deref(), s.parent_uuid.as_deref()),
+        }
+    }
+
+    /// The event whose text (a message's, or its first block's) is `text`.
+    fn find<'a>(session: &'a Session, text: &str) -> &'a Event {
+        session
+            .events
+            .iter()
+            .find(|e| match e {
+                Event::User(u) => u.text == text,
+                Event::Assistant(a) => matches!(a.blocks.iter().find(|b| matches!(b, ContentBlock::Text { .. })), Some(ContentBlock::Text { text: t }) if t == text),
+                Event::System(_) => false,
+            })
+            .unwrap_or_else(|| panic!("no event reads {text:?}"))
+    }
+
+    /// Each message names the one it follows on its branch (enterprise's
+    /// `uuid` / `parentUuid`), which is what a reader walks to get the
+    /// conversation as it stood at any message: the request a client sends
+    /// is that path, so the rebuild knows each parent as it places it.
+    #[test]
+    fn a_message_names_the_message_it_follows() {
+        // A conversation: each message follows the one before it.
+        let session = rebuild("claude-code", "s1", &two_turns()).unwrap();
+        let chain: Vec<(Option<&str>, Option<&str>)> = session.events.iter().map(ids).collect();
+        assert!(chain.iter().all(|(id, _)| id.is_some()), "{chain:?}");
+        assert_eq!(chain[0].1, None);
+        for pair in chain.windows(2) {
+            assert_eq!(pair[1].1, pair[0].0, "{chain:?}");
+        }
+
+        // A rewind: both branches follow the message it went back to.
+        let fixed = says("assistant", "Fixed.");
+        let mut turns = two_turns();
+        turns.push(turn(
+            4_000,
+            json!([
+                ask(),
+                reading_copy(),
+                tool_result(),
+                fixed,
+                says("user", "now the tests")
+            ]),
+            &reply(json!([{"type": "text", "text": "Tests pass."}])),
+        ));
+        turns.push(turn(
+            6_000,
+            json!([
+                ask(),
+                reading_copy(),
+                tool_result(),
+                fixed,
+                says("user", "now the docs")
+            ]),
+            &reply(json!([{"type": "text", "text": "Docs done."}])),
+        ));
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        let fork = ids(find(&session, "Fixed.")).0;
+        assert_eq!(ids(find(&session, "now the tests")).1, fork);
+        assert_eq!(ids(find(&session, "now the docs")).1, fork);
+        assert_eq!(
+            ids(find(&session, "Docs done.")).1,
+            ids(find(&session, "now the docs")).0
+        );
+
+        // A retry: the reply the client kept follows the ask, as the dropped one did.
+        let turns = vec![
+            turn(
+                0,
+                json!([ask()]),
+                &reply(json!([{"type": "text", "text": "first try"}])),
+            ),
+            turn(
+                1_000,
+                json!([ask()]),
+                &reply(json!([{"type": "text", "text": "second try"}])),
+            ),
+        ];
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        assert_eq!(
+            ids(find(&session, "second try")).1,
+            ids(find(&session, "fix the bug")).0
+        );
+
+        // A history that kept nothing starts again from no message.
+        let mut turns = two_turns();
+        turns.push(turn(
+            4_000,
+            json!([says("user", "Summary of the conversation so far")]),
+            &reply(json!([{"type": "text", "text": "Continuing."}])),
+        ));
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        assert_eq!(
+            ids(find(&session, "Summary of the conversation so far")).1,
+            None
+        );
+
+        // A reply whose copy reads differently is still what the next message follows.
+        let mut turns = two_turns();
+        turns[1].request_body = Bytes::from(
+            json!({"model": "claude-opus-5", "messages": [ask(),
+                {"role": "assistant", "content": [{"type": "text", "text": "Reading."},
+                    {"type": "tool_use", "id": "tu_live", "name": "Read", "input": {"file_path": "src/a.rs"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_live", "content": "fn a() {}"}]}]})
+            .to_string(),
+        );
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        assert_eq!(ids(&session.events[2]).1, ids(&session.events[1]).0);
     }
 
     /// A compaction that keeps some of the conversation verbatim -- Codex
