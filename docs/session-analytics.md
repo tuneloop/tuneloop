@@ -251,12 +251,28 @@ unchanged.
     first from a transcript-only flag.
   - User text carries Claude Code's `<system-reminder>` blocks, which a
     transcript's typed prompt does not.
-  - Claude Code's compaction call is not recognised as a side call. It is
-    the main history with "CRITICAL: Respond with TEXT ONLY" appended to the
-    last message, so it reads as a continuation: the summary is placed as a
-    reply, and the history after it is marked `history_break` rather than
-    `compact_boundary`. Tagging it changes routing (it shares the main
-    thread's prefix, unlike pi's), so it is not done here.
+- **To do:**
+  - **Mark Claude Code's compaction as `compact_boundary`.** Its compaction
+    call is the main history with "CRITICAL: Respond with TEXT ONLY…"
+    appended to the last user message. It reads as a continuation, which is
+    the right routing: unlike pi's, it reads the main thread's cached prefix.
+    But the summary is placed as a reply, and the request after it is marked
+    `history_break`. The fix belongs in the session reader alone: recognise
+    the instruction in a main-thread request and set the flag pi's summariser
+    sets, leaving the turn reader and routing as they are. Unverified: whether
+    a compaction at a turn boundary (a manual `/compact`, or an auto-compact
+    before a new prompt) sends the instruction as a user message of its own,
+    which would read as a developer ask and pin. One capture of a manual
+    `/compact` settles it.
+  - **Recognise Claude Code's activity summary again.** Its tag stopped
+    appearing in prod at 2.1.281: 828 of 11,306 requests on 2.1.263, none from
+    2026-09-24 on (2.1.289's 97,968 requests, 2.1.309–311's 1,174), while
+    suggestion and monitor tags kept arriving. The 2.1.311 binary assembles
+    the ask from pieces ("Describe", "the agent's", "most recent action in 3-5
+    words…", beside "say something NEW"), so `ACTIVITY_SUMMARY_OPENING` likely
+    no longer matches. Capture one 2.1.311 activity summary before changing
+    the matcher. It matters for routing too: arriving as a user message of
+    its own, it reads as a developer ask, is classified, and pins.
 - **Exit (worker):** met by `store::postgres_backed`.
   - With two worker replicas running, each idle session is processed exactly
     once.
