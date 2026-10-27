@@ -1796,7 +1796,7 @@ mod tests {
     #[test]
     fn the_vocabulary_offers_exactly_what_the_validator_accepts() {
         let vocabulary = vocabulary();
-        assert_eq!(vocabulary.harness_prompt.len(), 8);
+        assert_eq!(vocabulary.harness_prompt.len(), 9);
         assert_eq!(vocabulary.method, ["llm", "header"]);
         // Every method it offers is one a signal can be written with.
         for method in &vocabulary.method {

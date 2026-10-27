@@ -222,9 +222,10 @@ unchanged.
   - **Subagents:** each lineage (`agent_id`: Claude Code's agent id, Codex's
     thread, opencode's own session id) is its own thread, emitted as sidechain
     events after the main thread's, and linked to its spawning call: the spawn
-    whose result names it (enterprise's rule for Codex), else the call whose
-    prompt is its first message (Claude Code's `Agent`, opencode's `subagent`,
-    formerly `task`).
+    whose result names it (Claude Code's `Agent` result carries `agentId: …`,
+    Codex's spawn result `agent_id`, opencode's `sessionID`), else the call
+    whose prompt is its first message. Enterprise reads Claude Code's link
+    from the `toolUseId` in the subagent's `.meta.json` instead.
   - **opencode's children are lineages, not sessions.** opencode's
     `x-session-id` carries its affinity -- a child's parent, a fork's source --
     and `x-opencode-session-id` the session's own id
@@ -250,18 +251,12 @@ unchanged.
     first from a transcript-only flag.
   - User text carries Claude Code's `<system-reminder>` blocks, which a
     transcript's typed prompt does not.
-  - Two Claude Code side calls the turn reader does not recognise, which land
-    on the main thread:
-    - its compaction call: the main history with "CRITICAL: Respond with TEXT
-      ONLY" appended to the last message, read as a continuation. The
-      summary is placed as a reply, and the history after it is marked
-      `history_break` rather than `compact_boundary`;
-    - its "walked away" state classifier, which drives the phone
-      notification (its own system prompt over one message), read as a
-      developer ask. Each one reads as a break and then a branch back. It
-      also re-pins routing: 3 prod rows in 30 days to 2026-10-26.
-
-    Tagging either changes routing, so neither is done here.
+  - Claude Code's compaction call is not recognised as a side call. It is
+    the main history with "CRITICAL: Respond with TEXT ONLY" appended to the
+    last message, so it reads as a continuation: the summary is placed as a
+    reply, and the history after it is marked `history_break` rather than
+    `compact_boundary`. Tagging it changes routing (it shares the main
+    thread's prefix, unlike pi's), so it is not done here.
 - **Exit (worker):** met by `store::postgres_backed`.
   - With two worker replicas running, each idle session is processed exactly
     once.

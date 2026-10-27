@@ -223,6 +223,17 @@ pub enum HarnessPrompt {
     /// session header on it -- so read as a developer ask it was classified,
     /// and labelled `coding:plan`.
     ConversationSummary,
+    /// Claude Code's check on an agent whose developer walked away: its own
+    /// system prompt over one message (the agent's state, its tool calls so
+    /// far, the developer's last ask and the tail of the agent's output),
+    /// deciding which of four states the agent is in and whether to notify the
+    /// developer's phone.
+    ///
+    /// Seven calls in one session on 2026-09-09 (2.1.266), none in prod
+    /// through 2026-10-27, and the same opening in 2.1.311. Read as a
+    /// developer ask, it pins: classified on `auto`, and even on named traffic
+    /// the writer sets the session's pin to the small model it names.
+    AwayNotification,
 }
 
 impl HarnessPrompt {
@@ -233,7 +244,7 @@ impl HarnessPrompt {
     /// reason: `routing.rules` match on these names, and a rule that says
     /// `security_moniter` would otherwise parse, match nothing, route nothing
     /// and look configured — the `NormalizationNotes` failure exactly.
-    pub const ALL: [HarnessPrompt; 8] = [
+    pub const ALL: [HarnessPrompt; 9] = [
         HarnessPrompt::SecurityMonitor,
         HarnessPrompt::NextPromptSuggestion,
         HarnessPrompt::ConversationTitle,
@@ -242,6 +253,7 @@ impl HarnessPrompt {
         HarnessPrompt::QuotaProbe,
         HarnessPrompt::HarnessThread,
         HarnessPrompt::ConversationSummary,
+        HarnessPrompt::AwayNotification,
     ];
 
     /// A name from config or a capture, back to the kind.
@@ -280,6 +292,9 @@ impl HarnessPrompt {
             // Its own system prompt over a transcript in one user message: it
             // reads nothing of the conversation's cached prefix.
             HarnessPrompt::ConversationSummary => true,
+            // A 16k-character system prompt of its own over one message: it
+            // reads nothing of the conversation's cached prefix.
+            HarnessPrompt::AwayNotification => true,
             HarnessPrompt::NextPromptSuggestion => false,
             HarnessPrompt::SlashCommandEcho => false,
             // Sent on the main thread's conversation, so it reads the
@@ -300,6 +315,7 @@ impl HarnessPrompt {
             HarnessPrompt::QuotaProbe => "quota_probe",
             HarnessPrompt::HarnessThread => "harness_thread",
             HarnessPrompt::ConversationSummary => "conversation_summary",
+            HarnessPrompt::AwayNotification => "away_notification",
         }
     }
 }
@@ -575,6 +591,9 @@ fn harness_prompt(value: &serde_json::Value, ask: &str) -> Option<HarnessPrompt>
     // monitor as the thing it is monitoring.
     if system_blocks(value).any(|text| text.trim_start().starts_with(SECURITY_MONITOR_OPENING)) {
         return Some(HarnessPrompt::SecurityMonitor);
+    }
+    if system_blocks(value).any(|text| text.trim_start().starts_with(AWAY_NOTIFICATION_OPENING)) {
+        return Some(HarnessPrompt::AwayNotification);
     }
     if system_blocks(value).any(|text| text.trim_start().starts_with(SUMMARIZER_OPENING)) {
         return Some(HarnessPrompt::ConversationSummary);
@@ -1010,6 +1029,11 @@ const ACTIVITY_SUMMARY_OPENING: &str = "Describe your most recent action";
 /// the whole 125KB prefix. The prompt's own first line separates all 432.
 const SECURITY_MONITOR_OPENING: &str = "You are a security monitor for autonomous AI coding agents";
 
+/// Claude Code's away-notification check: the same in 2.1.266 (captured) and
+/// 2.1.311 (its binary).
+const AWAY_NOTIFICATION_OPENING: &str =
+    "A user kicked off a Claude Code agent to do a coding task and walked away.";
+
 /// pi's compaction system prompt, on both its history summary and its
 /// split-turn summary (pi 1.1, captured).
 const SUMMARIZER_OPENING: &str = "You are a context summarization assistant.";
@@ -1181,6 +1205,21 @@ mod tests {
         assert_eq!(got.turn, Turn::Harness(HarnessPrompt::SecurityMonitor));
     }
 
+    /// Its message quotes the developer's last ask and the agent's own output,
+    /// so it is told apart by its system prompt, as the monitor is.
+    #[test]
+    fn an_away_notification_check_is_not_a_developer_ask() {
+        let got = anthropic(
+            r#"{"model":"claude-haiku-4-5","max_tokens":1024,"thinking":{"type":"disabled"},
+                "system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.266.d1d; cc_entrypoint=cli;"},
+                          {"type":"text","text":"A user kicked off a Claude Code agent to do a coding task and walked away. Read the tail of what the agent just said and decide which of four states it's in, so the system knows whether to notify the user."}],
+                "messages":[{"role":"user","content":"Current state: working (for 1m)\nTool calls so far: Bash×55\nUser's most recent ask: \"fix the build\"\n\nAssistant message tail (last 2000 chars):\nRunning the tests."}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::AwayNotification));
+        assert!(!got.turn.pins(), "the developer's pin is not its to write");
+        assert!(HarnessPrompt::AwayNotification.has_own_lineage());
+    }
+
     #[test]
     fn a_suggestion_call_is_not_a_developer_ask() {
         let got = anthropic(
@@ -1345,7 +1384,8 @@ mod tests {
                 | HarnessPrompt::ActivitySummary
                 | HarnessPrompt::QuotaProbe
                 | HarnessPrompt::HarnessThread
-                | HarnessPrompt::ConversationSummary => {}
+                | HarnessPrompt::ConversationSummary
+                | HarnessPrompt::AwayNotification => {}
             }
             assert_eq!(HarnessPrompt::parse(prompt.as_str()), Some(prompt));
         }

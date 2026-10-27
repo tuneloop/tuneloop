@@ -59,6 +59,7 @@ const VOCABULARY: Vocabulary = {
     'quota_probe',
     'harness_thread',
     'conversation_summary',
+    'away_notification',
   ],
   wire: ['anthropic_messages', 'openai_responses', 'openai_chat_completions'],
   transport: ['http', 'bedrock'],

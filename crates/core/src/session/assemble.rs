@@ -553,9 +553,10 @@ fn event_of(placed: &Placed, agent: Option<&str>) -> Event {
 
 /// Each subagent, linked to the call that spawned it.
 ///
-/// By the rule enterprise links Codex's by -- the spawn whose result names
-/// the subagent -- and otherwise by Claude Code's `Agent` call, whose prompt
-/// is the subagent's first message. One call spawns one subagent.
+/// By the spawn whose result names the subagent, as each client's does:
+/// Claude Code's `agentId: …`, Codex's `agent_id`, opencode's `sessionID`.
+/// Otherwise by the spawn whose prompt is the subagent's first message, which
+/// two spawns with one prompt can confuse. One call spawns one subagent.
 fn linked(ids: &[String], firsts: &[Option<String>], calls: &[ToolCall]) -> Vec<SubagentMeta> {
     let spawns: Vec<&ToolCall> = calls
         .iter()
@@ -977,7 +978,8 @@ mod tests {
 
     /// A subagent is its own thread in the same session: placed apart from
     /// the main thread, marked as a sidechain, and linked to the `Agent` call
-    /// that spawned it -- the one whose prompt is the subagent's first message.
+    /// that spawned it. Its result here does not name it, so the link is the
+    /// fallback: the call whose prompt is the subagent's first message.
     #[test]
     fn a_subagent_is_a_sidechain_linked_to_the_call_that_spawned_it() {
         let spawn = json!({"type": "tool_use", "id": "tu_a", "name": "Agent", "input": {
@@ -1041,6 +1043,72 @@ mod tests {
         assert_eq!(subagents[0].tool_use_id.as_deref(), Some("tu_a"));
         assert_eq!(subagents[0].description.as_deref(), Some("find the bug"));
         assert_eq!(subagents[0].agent_type.as_deref(), Some("Explore"));
+    }
+
+    /// Claude Code's `Agent` result names the subagent it ran (`agentId: …`,
+    /// the id its requests carry), in every local capture of a spawn that ran
+    /// (2.1.263 to 2.1.289). That is the link, not the prompt: two spawns
+    /// with the same prompt, whose subagents first speak in the other order,
+    /// are each linked to their own call.
+    #[test]
+    fn a_claude_code_subagent_is_linked_by_the_agent_id_its_result_names() {
+        let spawn = |id: &str, description: &str| {
+            json!({"type": "tool_use", "id": id, "name": "Agent", "input": {
+                "description": description, "prompt": "Review the diff for races.", "subagent_type": "general-purpose"
+            }})
+        };
+        let ran = |id: &str, agent: &str| {
+            json!({"type": "tool_result", "tool_use_id": id, "content": [{"type": "text", "text": format!(
+                "No races found.\nagentId: {agent} (use SendMessage with to: '{agent}', summary: '<5-10 word recap>' to continue this agent)\n<usage>subagent_tokens: 1200\ntool_uses: 3\nduration_ms: 9000</usage>"
+            )}]})
+        };
+        let sub = |at: u64, agent: &str| {
+            let mut t = turn(
+                at,
+                json!([{"role": "user", "content": "Review the diff for races."}]),
+                &reply(json!([{"type": "text", "text": "No races found."}])),
+            );
+            t.agent_id = Some(agent.into());
+            t.turn_kind = Some("subagent".into());
+            t
+        };
+        let spawns = json!([
+            spawn("tu_a", "review writer"),
+            spawn("tu_b", "review spool")
+        ]);
+        let turns = vec![
+            turn(0, json!([ask()]), &reply(spawns.clone())),
+            // The second spawn's subagent speaks first.
+            sub(500, "a2222222222222222"),
+            sub(600, "a1111111111111111"),
+            turn(
+                2_000,
+                json!([ask(), {"role": "assistant", "content": spawns},
+                       {"role": "user", "content": [ran("tu_a", "a1111111111111111"), ran("tu_b", "a2222222222222222")]}]),
+                &reply(json!([{"type": "text", "text": "Both clean."}])),
+            ),
+        ];
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        let linked: Vec<(&str, Option<&str>, Option<&str>)> = session
+            .subagents
+            .as_ref()
+            .expect("two subagents")
+            .iter()
+            .map(|s| {
+                (
+                    s.agent_id.as_str(),
+                    s.tool_use_id.as_deref(),
+                    s.description.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            linked,
+            [
+                ("a2222222222222222", Some("tu_b"), Some("review spool")),
+                ("a1111111111111111", Some("tu_a"), Some("review writer")),
+            ]
+        );
     }
 
     /// opencode's `subagent` tool (`task` before it was renamed) spawns a
