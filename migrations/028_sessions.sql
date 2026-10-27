@@ -23,7 +23,9 @@ create table if not exists sessions (
     -- The adapter id (`claude-code`, `codex`), or the harness's own label for
     -- one with no adapter yet.
     source              text        not null,
-    -- The key of the newest request: whose session this is.
+    -- The key of the first request: whose session this is, for good. A request
+    -- on another person's key that names the session is not part of it
+    -- (`Store::touch_session`, `Store::session_turns`).
     key_id              text,
     first_request_at    timestamptz not null,
     -- The newest request seen, by the capture writer. Idleness is measured
@@ -86,19 +88,20 @@ create table if not exists session_blobs (
 -- writer keeps these rows (`Store::touch_session`).
 --
 -- The harness-to-source mapping is `session::source_of`'s, restated in SQL for
--- this one statement. The key is the newest request's: `key_id` where 027 had
+-- this one statement. The source and the key are the first request's, as
+-- `Store::touch_session` takes them. The key is `key_id` where 027 had
 -- started recording it, otherwise the prefix matched within the organization,
 -- the fallback `usage.ts` uses. Requests with no organization predate 019 and
 -- belong to no one, so they make no session.
 insert into sessions (org_id, session_id, source, key_id, first_request_at, last_request_at)
 select span.org_id,
        span.session_id,
-       case when newest.harness = 'claude-cli' then 'claude-code'
-            when newest.harness like 'codex%' then 'codex'
-            else coalesce(newest.harness, 'unknown') end,
-       coalesce(newest.key_id,
+       case when opener.harness = 'claude-cli' then 'claude-code'
+            when opener.harness like 'codex%' then 'codex'
+            else coalesce(opener.harness, 'unknown') end,
+       coalesce(opener.key_id,
                 (select k.id from api_keys k
-                  where k.org_id = span.org_id and k.prefix = newest.key_prefix
+                  where k.org_id = span.org_id and k.prefix = opener.key_prefix
                   order by k.created_at limit 1)),
        span.first_at,
        span.last_at
@@ -110,6 +113,6 @@ select span.org_id,
         select r.harness, r.key_id, r.key_prefix
           from requests r
          where r.org_id = span.org_id and r.session_id = span.session_id
-         order by r.received_at desc
-         limit 1) newest
+         order by r.received_at
+         limit 1) opener
 on conflict (org_id, session_id) do nothing;

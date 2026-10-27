@@ -745,6 +745,13 @@ impl Store {
     /// Note a request against its session: create the row, or move its newest
     /// request forward. Called by `insert`, on every attempt rather than only
     /// the first, so a write retried after this failed still lands it.
+    ///
+    /// A session is the person's whose key opened it, and that never changes:
+    /// whose it is decides who may read it, and its id is no secret (the usage
+    /// list shows it to every member, and a client puts it on a header). A
+    /// request on another person's key that names it leaves the row alone, as
+    /// `session_turns` leaves it out of the transcript. The same person on
+    /// another key -- one rotated mid-session -- is still the session.
     async fn touch_session(&self, record: &CaptureRecord) -> Result<(), StoreError> {
         let (Some(org_id), Some(session_id)) =
             (record.org_id.as_deref(), record.session_id.as_deref())
@@ -765,11 +772,16 @@ impl Store {
                  on conflict (org_id, session_id) do update set
                      first_request_at = least(sessions.first_request_at, excluded.first_request_at),
                      last_request_at = greatest(sessions.last_request_at, excluded.last_request_at),
-                     key_id = case when excluded.last_request_at >= sessions.last_request_at
-                                   then coalesce(excluded.key_id, sessions.key_id)
-                                   else sessions.key_id end,
                      rebuild_attempts = case when excluded.last_request_at > sessions.last_request_at
-                                             then 0 else sessions.rebuild_attempts end",
+                                             then 0 else sessions.rebuild_attempts end
+                 where sessions.key_id is null
+                    or excluded.key_id is null
+                    or excluded.key_id = sessions.key_id
+                    or exists (select 1
+                                 from api_keys theirs
+                                 join api_keys ours on ours.user_id = theirs.user_id
+                                where theirs.id = excluded.key_id and theirs.org_id = sessions.org_id
+                                  and ours.id = sessions.key_id and ours.org_id = sessions.org_id)",
                 &[&org_id, &session_id, &source, &record.key_id, &at],
             )
             .await
@@ -831,6 +843,10 @@ impl Store {
 
     /// Every request in a session up to `through`, in the order received, with
     /// empty bodies: the caller reads the blobs it needs.
+    ///
+    /// Only the session owner's requests, by the rule `touch_session` keeps: a
+    /// request on another person's key that names this session is not part of
+    /// it. Requests from before keys were recorded (027) carry none and count.
     pub async fn session_turns(
         &self,
         org_id: &str,
@@ -849,6 +865,17 @@ impl Store {
                         record -> 'request_headers', harness_prompt_kind, path, id
                    from requests
                   where org_id = $1 and session_id = $2 and received_at <= $3
+                    and (key_id is null
+                         or exists (select 1
+                                      from sessions s
+                                      left join api_keys ours
+                                             on ours.id = s.key_id and ours.org_id = s.org_id
+                                      left join api_keys theirs
+                                             on theirs.id = requests.key_id and theirs.org_id = s.org_id
+                                     where s.org_id = $1 and s.session_id = $2
+                                       and (s.key_id is null
+                                            or s.key_id = requests.key_id
+                                            or theirs.user_id = ours.user_id)))
                   order by received_at, id",
                 &[&org_id, &session_id, &through],
             )
@@ -1819,6 +1846,67 @@ mod postgres_backed {
         // And nothing more for anyone while the claims hold.
         assert!(claimed_ids(&store).await.is_empty());
         assert!(claimed_ids(&other).await.is_empty());
+    }
+
+    /// A session belongs to the person whose key opened it. Its id is no
+    /// secret -- the usage list shows it to every member -- so a request on
+    /// someone else's key that names it must neither take the session over
+    /// (whose it is decides who may read it) nor join its transcript. The
+    /// same person on a second key, rotated mid-session, is still the session.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_request_on_another_persons_key_neither_takes_a_session_nor_joins_it() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_test").await;
+        for (id, user) in [
+            ("k_alice", "u_alice"),
+            ("k_alice2", "u_alice"),
+            ("k_bob", "u_bob"),
+        ] {
+            store
+                .client
+                .execute(
+                    "insert into api_keys (id, org_id, user_id, name, prefix, hash)
+                     values ($1, 'org_test', $2, $1, $1, $1)",
+                    &[&id, &user],
+                )
+                .await
+                .unwrap();
+        }
+        let on = |id: &str, age_s: u64, key: &str| {
+            let mut record = in_session(id, "s1", age_s);
+            record.key_id = Some(key.to_string());
+            record
+        };
+        insert(&store, on("r1", 7200, "k_alice")).await;
+        insert(&store, on("r2", 7100, "k_alice2")).await;
+        // The newest request, from someone else.
+        insert(&store, on("r3", 7000, "k_bob")).await;
+
+        let row = store
+            .client
+            .query_one(
+                "select key_id, last_request_at from sessions where session_id = 's1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some("k_alice"));
+        let last: std::time::SystemTime = row.get(1);
+        let r2_at =
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(now_ms() - 7100 * 1000);
+        let skew = last.duration_since(r2_at).unwrap_or_else(|e| e.duration());
+        assert!(
+            skew < std::time::Duration::from_secs(5),
+            "Bob's request did not move it"
+        );
+
+        let turns = store
+            .session_turns("org_test", "s1", std::time::SystemTime::now())
+            .await
+            .unwrap();
+        let ids: Vec<&str> = turns.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["r1", "r2"]);
     }
 
     /// The other exit criterion: a session rebuilt and then resumed is due
