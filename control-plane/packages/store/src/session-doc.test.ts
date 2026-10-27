@@ -156,6 +156,72 @@ describe('rewinds', () => {
     ])
   })
 
+  // What a branch left is what the conversation as it ended does not go
+  // through: the latest message's ancestry, across compactions by their
+  // logical parents, decides it -- not the order things were placed in.
+  const ids = (e: SessionEvent, uuid: string, parentUuid?: string, logicalParentUuid?: string) =>
+    ({ ...e, uuid, ...(parentUuid ? { parentUuid } : {}), ...(logicalParentUuid ? { logicalParentUuid } : {}) }) as SessionEvent
+  const branch = (uuid: string) => ids({ kind: 'system', ts: at(9), isSidechain: false, subtype: 'history_branch' }, uuid)
+  const compaction = (uuid: string, logical: string) =>
+    ids({ kind: 'system', ts: at(9), isSidechain: false, subtype: 'compact_boundary' }, uuid, undefined, logical)
+  const left = (t: { turns: { role: string; text: string; mark?: string; abandoned?: boolean }[] }) =>
+    t.turns.filter((x) => x.abandoned).map((x) => x.mark ?? x.text)
+
+  it('a branch the developer returns to is shown again; the one in between is what was left', () => {
+    // pi's /tree: rewind to P, work on B, then switch back to A and go on.
+    const t = buildTranscript(
+      doc([
+        ids(user('P', 0), 'main.0'),
+        ids(assistant([{ type: 'text', text: 'p' }], 1), 'main.1', 'main.0'),
+        ids(user('A', 2), 'main.2', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'a' }], 3), 'main.3', 'main.2'),
+        branch('main.4'),
+        ids(user('B', 4), 'main.5', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'b' }], 5), 'main.6', 'main.5'),
+        branch('main.7'),
+        ids(user('A again', 6), 'main.8', 'main.3'),
+        ids(assistant([{ type: 'text', text: 'a2' }], 7), 'main.9', 'main.8'),
+      ]),
+    )
+    expect(left(t)).toEqual(['history_branch', 'B', 'b'])
+  })
+
+  it('a rewind across a compaction leaves both halves of the branch it left', () => {
+    const t = buildTranscript(
+      doc([
+        ids(user('P', 0), 'main.0'),
+        ids(assistant([{ type: 'text', text: 'p' }], 1), 'main.1', 'main.0'),
+        ids(user('A1', 2), 'main.2', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'a1' }], 3), 'main.3', 'main.2'),
+        compaction('main.4', 'main.3'),
+        ids(user('summary of A1', 4), 'main.5', 'main.4'),
+        ids(assistant([{ type: 'text', text: 'a2' }], 5), 'main.6', 'main.5'),
+        branch('main.7'),
+        ids(user('B', 6), 'main.8', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'b' }], 7), 'main.9', 'main.8'),
+      ]),
+    )
+    expect(left(t)).toEqual(['A1', 'a1', 'compact_boundary', 'summary of A1', 'a2'])
+  })
+
+  it('a compaction on the branch the conversation ended on keeps everything before it', () => {
+    const t = buildTranscript(
+      doc([
+        ids(user('P', 0), 'main.0'),
+        ids(assistant([{ type: 'text', text: 'p' }], 1), 'main.1', 'main.0'),
+        ids(user('A', 2), 'main.2', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'a' }], 3), 'main.3', 'main.2'),
+        branch('main.4'),
+        ids(user('B', 4), 'main.5', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'b' }], 5), 'main.6', 'main.5'),
+        compaction('main.7', 'main.6'),
+        ids(user('summary of B', 6), 'main.8', 'main.7'),
+        ids(assistant([{ type: 'text', text: 'c' }], 7), 'main.9', 'main.8'),
+      ]),
+    )
+    expect(left(t)).toEqual(['A', 'a'])
+  })
+
   it('a hidden message at the start of the new branch leads back to its parent’s turn, not the latest one', () => {
     const ids = (e: SessionEvent, uuid: string, parentUuid?: string) => ({ ...e, uuid, ...(parentUuid ? { parentUuid } : {}) }) as SessionEvent
     const t = buildTranscript(

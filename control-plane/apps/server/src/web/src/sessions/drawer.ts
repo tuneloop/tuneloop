@@ -479,17 +479,12 @@ export function renderSession(opts: DrawerOptions): () => void {
 
   type UserTurn = { i: number; text: string }
   /**
-   * One thread's turns. A rewind's abandoned branch -- the turns between the
-   * turn its mark continues from and the mark -- is folded away and left out
-   * of the turn count and the outline: the conversation the agent went on
-   * with did not include it. The mark says where the branch went back to.
+   * One thread's turns. What a rewind left -- `abandoned`, which the server
+   * decides from the conversation's ancestry -- is folded away and kept out
+   * of the turn count and the outline. The mark says where the branch went
+   * back to.
    */
   function renderScopeBlocks(items: Item[], isSub: boolean): { blocksHtml: string; userTurns: UserTurn[] } {
-    const abandoned = new Set<number>()
-    for (const { gi, t } of items) {
-      if (t.mark !== 'history_branch' || t.fork == null) continue
-      for (const it of items) if (it.gi > t.fork && it.gi < gi) abandoned.add(it.gi)
-    }
     const blocks: string[] = []
     // An abandoned run being gathered, and how many prompts are in it.
     let left: string[] = []
@@ -537,7 +532,7 @@ export function renderSession(opts: DrawerOptions): () => void {
       return '<div class="tx-mark">' + esc(MARK_LABEL[tt.mark ?? ''] ?? tt.mark ?? '') + '</div>'
     }
     for (const { gi: i, t: tt } of items) {
-      const off = abandoned.has(i)
+      const off = Boolean(tt.abandoned)
       if (run.length && off !== runOff) flushRun()
       runOff = off
       const tools = tt.tools || []

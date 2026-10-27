@@ -28,6 +28,12 @@ interface BaseEvent {
   /** This event's id, and the one it follows on its branch. */
   uuid?: string
   parentUuid?: string
+  /**
+   * On a mark that starts a history again (a compaction, a break, a gap):
+   * the last message before it. The conversation goes on through it; the
+   * context, which `parentUuid` alone follows, does not.
+   */
+  logicalParentUuid?: string
 }
 
 export type SessionEvent =
@@ -109,10 +115,11 @@ export interface TranscriptTurn {
   mark?: string
   /**
    * On a `history_branch` mark: the turn the new branch continues from, as a
-   * global index; -1 when it goes back before the first turn. The turns
-   * between it and the mark are the branch the client left.
+   * global index; -1 when it goes back before the first turn.
    */
   fork?: number
+  /** Part of a branch a rewind left, which the conversation did not go on with. */
+  abandoned?: boolean
 }
 
 export interface SubagentInfo {
@@ -233,6 +240,8 @@ function buildTranscriptCore(session: SessionDoc): {
   // which after a rewind is the branch it left. Each thread's mark waits for
   // the message after it.
   const turnAt = new Map<string, number>()
+  // The turn each event shows as, a mark's included.
+  const shownAs = new Map<string, number>()
   const waiting = new Map<string, TranscriptTurn>()
   let emitted: number | undefined
   const emit = (turn: TranscriptTurn) => {
@@ -247,8 +256,16 @@ function buildTranscriptCore(session: SessionDoc): {
       waiting.delete(thread)
     }
     emitted = undefined
+    const before = turns.length
     place(ev)
-    if (ev.uuid) turnAt.set(ev.uuid, emitted ?? (ev.parentUuid ? (turnAt.get(ev.parentUuid) ?? -1) : -1))
+    if (ev.uuid) {
+      turnAt.set(ev.uuid, emitted ?? (ev.parentUuid ? (turnAt.get(ev.parentUuid) ?? -1) : -1))
+      if (turns.length > before) shownAs.set(ev.uuid, turns.length - 1)
+    }
+  }
+  for (const uuid of leftBehind(session.events)) {
+    const at = shownAs.get(uuid)
+    if (at !== undefined) turns[at]!.abandoned = true
   }
   return { turns, toolTurn }
 
@@ -335,6 +352,45 @@ function buildTranscriptCore(session: SessionDoc): {
       if (ev.subtype === 'history_branch') waiting.set(ev.agentId ?? 'main', turn)
     }
   }
+}
+
+/**
+ * The events of each branch a rewind left. What the conversation as it ended
+ * went through -- each thread's latest message's ancestry, crossing a
+ * compaction by its logical parent -- is never left, so a branch the
+ * developer returned to (pi's /tree) shows again, and what a compaction on
+ * that path summarised stays. Of the rest, what lies between a rewind's fork
+ * and its mark was left: both halves of a branch that had its own compaction.
+ */
+function leftBehind(events: SessionEvent[]): Set<string> {
+  const byId = new Map<string, SessionEvent>()
+  const threads = new Map<string, SessionEvent[]>()
+  for (const ev of events) {
+    if (ev.uuid) byId.set(ev.uuid, ev)
+    const key = ev.agentId ?? 'main'
+    const thread = threads.get(key) ?? []
+    thread.push(ev)
+    threads.set(key, thread)
+  }
+  const isMark = (ev: SessionEvent) => ev.kind === 'system' && ev.subtype !== undefined && MARKS.has(ev.subtype)
+  const left = new Set<string>()
+  for (const thread of threads.values()) {
+    const path = new Set<string>()
+    let at: SessionEvent | undefined = [...thread].reverse().find((ev) => ev.uuid && !isMark(ev))
+    while (at?.uuid && !path.has(at.uuid)) {
+      path.add(at.uuid)
+      const next: string | undefined = at.parentUuid ?? at.logicalParentUuid
+      at = next ? byId.get(next) : undefined
+    }
+    thread.forEach((mark, i) => {
+      if (mark.kind !== 'system' || mark.subtype !== 'history_branch') return
+      const resumed = thread.slice(i + 1).find((ev) => ev.kind !== 'system')
+      const fork = resumed?.parentUuid ? thread.findIndex((ev) => ev.uuid === resumed.parentUuid) : -1
+      if (fork < 0) return
+      for (const ev of thread.slice(fork + 1, i)) if (ev.uuid && !path.has(ev.uuid)) left.add(ev.uuid)
+    })
+  }
+  return left
 }
 
 // Claude Code's own "user" messages: slash-command echoes and output, the

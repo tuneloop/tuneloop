@@ -127,6 +127,10 @@ enum Entry {
     Mark {
         subtype: &'static str,
         at_ms: u64,
+        /// For a mark that starts a history again, where the history before
+        /// it left off: the conversation goes on through it, the context does
+        /// not. `None` for a rewind's mark, whose branch names its own parent.
+        logical_parent: Option<usize>,
     },
 }
 
@@ -156,9 +160,14 @@ impl Thread {
                 Entry::Placed(placed) => {
                     Some(event_of(placed, agent, Some(id(at)), placed.parent.map(id)))
                 }
-                Entry::Mark { subtype, at_ms } => Some(Event::System(SystemEvent {
-                    uuid: None,
+                Entry::Mark {
+                    subtype,
+                    at_ms,
+                    logical_parent,
+                } => Some(Event::System(SystemEvent {
+                    uuid: Some(id(at)),
                     parent_uuid: None,
+                    logical_parent_uuid: logical_parent.map(id),
                     ts: Some(iso8601_of(*at_ms)),
                     is_sidechain: agent.is_some(),
                     agent_id: agent.map(str::to_string),
@@ -220,8 +229,15 @@ impl Thread {
         (None, 0)
     }
 
-    fn mark(&mut self, subtype: &'static str, at_ms: u64) {
-        self.log.push(Entry::Mark { subtype, at_ms });
+    /// Mark where a history stopped following the one before, returning
+    /// where the mark went.
+    fn mark(&mut self, subtype: &'static str, at_ms: u64, logical_parent: Option<usize>) -> usize {
+        self.log.push(Entry::Mark {
+            subtype,
+            at_ms,
+            logical_parent,
+        });
+        self.log.len() - 1
     }
 
     /// Place an item after `parent`, returning where it went.
@@ -250,6 +266,8 @@ impl Thread {
         let keys: Vec<Option<u64>> = sent.iter().map(key).collect();
         let tip = self.live().next_back().map(|(at, _)| at);
 
+        // A mark this request starts its history again under, if any.
+        let mut restart: Option<usize> = None;
         // A request that leans on provider-held state sends only what is
         // new, after the reply it names.
         let (anchor, mut from) = match &request.continues {
@@ -263,7 +281,7 @@ impl Thread {
             }
             Some(Continues::Conversation(_)) => {
                 if tip.is_some() {
-                    self.mark("history_gap", at_ms);
+                    restart = Some(self.mark("history_gap", at_ms, tip));
                 }
                 (None, 0)
             }
@@ -274,7 +292,7 @@ impl Thread {
                     .find(|(_, p)| p.served.as_ref().and_then(|s| s.id.as_deref()) == Some(id))
                     .map(|(at, _)| at);
                 if named.is_none() {
-                    self.mark("history_gap", at_ms);
+                    restart = Some(self.mark("history_gap", at_ms, tip));
                 }
                 (named, 0)
             }
@@ -312,7 +330,7 @@ impl Thread {
                         } else {
                             "history_branch"
                         };
-                        self.mark(subtype, at_ms);
+                        self.mark(subtype, at_ms, None);
                     }
                 }
             }
@@ -323,11 +341,16 @@ impl Thread {
                 } else {
                     "history_break"
                 };
-                self.mark(subtype, at_ms);
+                restart = Some(self.mark(subtype, at_ms, tip));
             }
             None => {}
         }
 
+        // A history started again follows its mark, as Claude Code's summary
+        // follows its `compact_boundary`.
+        if restart.is_some() {
+            parent = restart;
+        }
         // Each new item follows the one before it, and the reply the last.
         for item in sent.into_iter().skip(from) {
             parent = Some(self.push(item, at_ms, None, parent));
@@ -634,6 +657,7 @@ fn event_of(
         Role::Context => Event::System(SystemEvent {
             uuid,
             parent_uuid,
+            logical_parent_uuid: None,
             ts,
             is_sidechain,
             agent_id,
@@ -1985,7 +2009,10 @@ mod tests {
             ids(find(&session, "fix the bug")).0
         );
 
-        // A history that kept nothing starts again from no message.
+        // A history that kept nothing starts again under its mark, which follows
+        // no message but names, as its logical parent, the last one before it
+        // -- Claude Code's `compact_boundary` does the same -- so a reader can
+        // follow a conversation across a compaction, and context stops at it.
         let mut turns = two_turns();
         turns.push(turn(
             4_000,
@@ -1993,9 +2020,23 @@ mod tests {
             &reply(json!([{"type": "text", "text": "Continuing."}])),
         ));
         let session = rebuild("claude-code", "s1", &turns).unwrap();
+        let mark = session
+            .events
+            .iter()
+            .find_map(|e| match e {
+                Event::System(s) if s.subtype.as_deref() == Some("history_break") => Some(s),
+                _ => None,
+            })
+            .expect("a break");
+        assert!(mark.uuid.is_some());
+        assert_eq!(mark.parent_uuid, None);
+        assert_eq!(
+            mark.logical_parent_uuid.as_deref(),
+            ids(find(&session, "Fixed.")).0
+        );
         assert_eq!(
             ids(find(&session, "Summary of the conversation so far")).1,
-            None
+            mark.uuid.as_deref()
         );
 
         // A reply whose copy reads differently is still what the next message follows.

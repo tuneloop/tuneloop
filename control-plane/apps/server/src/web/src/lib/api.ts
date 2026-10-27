@@ -648,6 +648,8 @@ export interface TranscriptTurn {
   mark?: string
   /** On a `history_branch` mark: the turn the new branch continues from (global index; -1 for the start). */
   fork?: number
+  /** Part of a branch a rewind left, which the conversation did not go on with. */
+  abandoned?: boolean
 }
 
 export interface SubagentInfo {

@@ -114,6 +114,11 @@ pub struct AssistantMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemEvent {
+    /// On a mark that starts a history again -- a compaction, a break, a
+    /// gap -- the last message before it, as Claude Code's `compact_boundary`
+    /// records it: the conversation goes on through it, the context does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logical_parent_uuid: Option<String>,
     /// This event's id, and the id of the one it follows on its branch:
     /// enterprise's `uuid` and `parentUuid`. A rewind's new branch follows the
     /// message it went back to; the first message after a compaction or a
