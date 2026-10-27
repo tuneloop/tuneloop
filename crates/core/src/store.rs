@@ -843,7 +843,7 @@ impl Store {
                         input_tokens, output_tokens, cache_read_tokens,
                         cache_creation_tokens, cache_creation_5m, cache_creation_1h,
                         cost_usd, request_blob, response_blob, provider_id,
-                        record -> 'request_headers', harness_prompt_kind, path
+                        record -> 'request_headers', harness_prompt_kind, path, id
                    from requests
                   where org_id = $1 and session_id = $2 and received_at <= $3
                   order by received_at, id",
@@ -889,6 +889,7 @@ impl Store {
                         .unwrap_or_default(),
                     harness_prompt_kind: row.get(20),
                     path: row.get(21),
+                    id: row.get(22),
                     ..Default::default()
                 }
             })

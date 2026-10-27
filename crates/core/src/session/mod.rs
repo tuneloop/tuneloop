@@ -46,6 +46,9 @@ pub const PARSE_VERSION: i32 = 1;
 /// One captured request, as the rebuild reads it.
 #[derive(Debug, Clone, Default)]
 pub struct Turn {
+    /// The request's id, which the gateway mints a translated reply's own ids
+    /// from: a tool call the upstream left unnamed is named after it.
+    pub id: String,
     pub received_at_ms: u64,
     pub duration_ms: u64,
     pub status: u16,
@@ -108,7 +111,7 @@ pub struct Item {
     pub blocks: Vec<ContentBlock>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
     User,
     Assistant,

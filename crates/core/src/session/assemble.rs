@@ -3,8 +3,9 @@
 //! Format-neutral: everything here works on [`Item`]s, whichever client sent
 //! the requests and whichever provider answered them.
 //!
-//! Every request re-sends the conversation so far, so the conversation is the
-//! last request's history plus its reply. Three things make it more than that:
+//! Every request re-sends the conversation so far. Each lineage's history is a
+//! log that is only appended to: what a request adds is what follows the last
+//! message already placed, and then its reply.
 //!
 //! - **The replies are the ground truth for the assistant side.** A client
 //!   re-sends its own copy of each reply, which can differ from what the model
@@ -15,16 +16,19 @@
 //!   client may rewrite history it re-sends -- Claude Code clears old tool
 //!   results to save context -- and the first copy is what the model actually
 //!   read at the time.
-//! - **A history is not only ever appended to.** Claude Code has inserted
-//!   messages before earlier replies, and drops a reply it did not keep. So a
-//!   request's history is matched to what came before by identity -- a tool
-//!   call or result by its id, anything else by its text -- not by position.
+//! - **A message is found by identity**: a tool call or result by its id,
+//!   anything else by its text. Not by its bytes, since a copy carries cache
+//!   markers the reply did not and Claude Code clears old results. Not by
+//!   position, since Claude Code has inserted messages before earlier replies.
+//! - **Nothing placed is taken out but a reply the client did not keep.** A
+//!   rewind's abandoned branch, and what a compaction summarised, stay in the
+//!   session behind a mark.
 //!
-//! Only the main thread is assembled here: the agent's own side calls are not
-//! the conversation, and subagents are joined in a later slice
-//! (docs/session-analytics.md, E2).
+//! The agent's own side calls are not the conversation, and each subagent is
+//! a thread of its own.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -44,14 +48,18 @@ use crate::time::iso8601_of;
 /// what the gateway recorded about serving it.
 struct Placed {
     item: Item,
+    /// What a later copy of it is found by: its [`identity`], hashed.
+    key: Option<u64>,
     at_ms: u64,
     served: Option<Served>,
+    /// A reply the client did not keep: it sent the same history again.
+    dropped: bool,
 }
 
 /// What two copies of one message have in common, whatever else a client
 /// changed: the ids of its tool calls or results, which survive Claude Code
 /// clearing a result's content, or else its text.
-#[derive(PartialEq)]
+#[derive(PartialEq, Hash)]
 enum Identity<'a> {
     Calls(Vec<&'a str>),
     Results(Vec<&'a str>),
@@ -80,6 +88,24 @@ fn identity(item: &Item) -> (Role, Identity<'_>) {
     (item.role, identity)
 }
 
+/// An item's identity as a key, or `None` for an item nothing should be found
+/// by: a context note, which an agent repeats word for word, or a reply with
+/// nothing in it but thinking.
+fn key(item: &Item) -> Option<u64> {
+    if item.role == Role::Context {
+        return None;
+    }
+    let identity = identity(item);
+    if let (_, Identity::Text(text)) = &identity {
+        if text.iter().all(|t| t.is_empty()) {
+            return None;
+        }
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    identity.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 struct Served {
     /// The provider's id for the reply, which a chained request names.
     id: Option<String>,
@@ -88,151 +114,194 @@ struct Served {
     cost_usd: Option<f64>,
 }
 
+enum Entry {
+    Placed(Placed),
+    /// Where a request's history stopped following the one before it:
+    /// `history_branch` for a rewind, `compact_boundary` after the agent's
+    /// summariser, `history_break` for a history that kept nothing, and
+    /// `history_gap` where a request leaned on state the gateway never saw.
+    Mark {
+        subtype: &'static str,
+        at_ms: u64,
+    },
+}
+
 /// One lineage's history: the main thread's, or one subagent's.
 #[derive(Default)]
 struct Thread {
-    /// Histories the client stopped carrying altogether, each with what
-    /// followed it: `history_break` where a compaction or a `/clear` began
-    /// again without it, `history_gap` where a request leaned on state the
-    /// gateway never saw.
-    finished: Vec<(Vec<Placed>, &'static str)>,
-    /// The history as of the last request placed.
-    current: Vec<Placed>,
+    /// Everything placed, in order. Only ever appended to: a rewind's
+    /// abandoned branch and what a compaction summarised stay, behind a mark.
+    log: Vec<Entry>,
     /// The agent summarised this thread's conversation, and the next history
     /// is expected to begin again from the summary.
     compacting: bool,
 }
 
 impl Thread {
-    /// Its events: each history, with the break that came between.
     fn events(self, agent: Option<&str>) -> Vec<Event> {
-        let mut events = Vec::new();
-        let mut before: Option<&'static str> = None;
-        let segments = self
-            .finished
-            .into_iter()
-            .map(|(segment, after)| (segment, Some(after)))
-            .chain(std::iter::once((self.current, None)));
-        for (segment, after) in segments {
-            if let Some(subtype) = before {
-                events.push(Event::System(SystemEvent {
-                    ts: segment.first().map(|placed| iso8601_of(placed.at_ms)),
+        self.log
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Placed(placed) if placed.dropped => None,
+                Entry::Placed(placed) => Some(event_of(placed, agent)),
+                Entry::Mark { subtype, at_ms } => Some(Event::System(SystemEvent {
+                    ts: Some(iso8601_of(*at_ms)),
                     is_sidechain: agent.is_some(),
                     subtype: Some(subtype.to_string()),
                     text: None,
-                }));
-            }
-            events.extend(segment.iter().map(|placed| event_of(placed, agent)));
-            before = after;
-        }
-        events
+                })),
+            })
+            .collect()
     }
 
     /// What it was first asked: a subagent's task, as its spawner sent it.
     fn first_ask(&self) -> Option<String> {
-        let first = self
-            .finished
-            .first()
-            .map(|(segment, _)| segment)
-            .unwrap_or(&self.current);
-        first
-            .iter()
+        self.live()
+            .map(|(_, placed)| placed)
             .find(|placed| placed.item.role == Role::User)
             .map(|placed| text_of(&placed.item.blocks))
     }
 
-    /// Place a request's history, and the reply to it.
+    /// Each placed item still in the history, by its place in the log.
+    fn live(&self) -> impl DoubleEndedIterator<Item = (usize, &Placed)> {
+        self.log
+            .iter()
+            .enumerate()
+            .filter_map(|(at, entry)| match entry {
+                Entry::Placed(placed) if !placed.dropped => Some((at, placed)),
+                _ => None,
+            })
+    }
+
+    fn placed(&mut self, at: usize) -> &mut Placed {
+        match &mut self.log[at] {
+            Entry::Placed(placed) => placed,
+            Entry::Mark { .. } => unreachable!("only placed items are found"),
+        }
+    }
+
+    /// Where a request's history picks up from what is placed, and from which
+    /// of its items on it is new.
+    ///
+    /// The last item placed, found in it, is the usual answer: matching on
+    /// that first is what keeps a message sent twice from reading as a
+    /// return to the first. Failing that -- a retry, a rewind, a compaction
+    /// -- the latest placed item it carries, searching back from its end.
+    /// Either way what comes before is not placed again, so a message a
+    /// client inserts into earlier history is not placed at all.
+    fn anchor(&self, keys: &[Option<u64>]) -> (Option<usize>, usize) {
+        let tip = self.live().next_back();
+        if let Some((at, Placed { key: Some(tip), .. })) = tip {
+            if let Some(from) = keys.iter().rposition(|key| key == &Some(*tip)) {
+                return (Some(at), from + 1);
+            }
+        }
+        for (from, key) in keys.iter().enumerate().rev() {
+            let Some(key) = key else { continue };
+            if let Some((at, _)) = self.live().rev().find(|(_, p)| p.key == Some(*key)) {
+                return (Some(at), from + 1);
+            }
+        }
+        (None, 0)
+    }
+
+    fn mark(&mut self, subtype: &'static str, at_ms: u64) {
+        self.log.push(Entry::Mark { subtype, at_ms });
+    }
+
+    fn push(&mut self, item: Item, at_ms: u64, served: Option<Served>) {
+        self.log.push(Entry::Placed(Placed {
+            key: key(&item),
+            item,
+            at_ms,
+            served,
+            dropped: false,
+        }));
+    }
+
+    /// Place what a request adds to the history, and the reply to it.
     fn place(&mut self, turn: &Turn, request: read::Request, reply: decode::Reply) {
-        // A request that leans on provider-held state sent only what is new.
-        // The rest is what this rebuild placed up to the state it names.
-        let served_as = |placed: &Placed, id: &str| {
-            placed.served.as_ref().and_then(|s| s.id.as_deref()) == Some(id)
-        };
-        let sent: Vec<Item> = match &request.continues {
-            None => request.history,
-            Some(continues) => {
-                let upto = match continues {
-                    Continues::Response(id) => self
-                        .current
-                        .iter()
-                        .position(|p| served_as(p, id))
-                        .map(|at| at + 1),
-                    Continues::Conversation(_) => Some(self.current.len()),
-                };
-                match upto {
-                    Some(upto) => self.current[..upto]
-                        .iter()
-                        .map(|placed| placed.item.clone())
-                        .chain(request.history)
-                        .collect(),
-                    None => {
-                        let before = std::mem::take(&mut self.current);
-                        self.finished.push((before, "history_gap"));
-                        request.history
-                    }
+        let at_ms = turn.received_at_ms;
+        let sent = request.history;
+        let keys: Vec<Option<u64>> = sent.iter().map(key).collect();
+        let tip = self.live().next_back().map(|(at, _)| at);
+
+        // A request that leans on provider-held state sends only what is
+        // new, after the reply it names.
+        let (anchor, mut from) = match &request.continues {
+            None => self.anchor(&keys),
+            Some(Continues::Conversation(_)) => (tip, 0),
+            Some(Continues::Response(id)) => {
+                let named = self
+                    .live()
+                    .rev()
+                    .find(|(_, p)| p.served.as_ref().and_then(|s| s.id.as_deref()) == Some(id))
+                    .map(|(at, _)| at);
+                if named.is_none() {
+                    self.mark("history_gap", at_ms);
                 }
+                (named, 0)
             }
         };
 
-        // Where each sent item was placed before, if it was.
-        let mut from = 0;
-        let matched: Vec<Option<usize>> = sent
-            .iter()
-            .map(|item| {
-                let found = self.current[from..]
-                    .iter()
-                    .position(|placed| identity(&placed.item) == identity(item))
-                    .or_else(|| {
-                        // A reply whose copy does not read the same -- an
-                        // encoder that named a call differently live -- is
-                        // still the reply at this point in the history.
-                        let next = self.current.get(from)?;
-                        (item.role == Role::Assistant && next.served.is_some()).then_some(0)
-                    });
-                found.map(|offset| {
-                    from += offset + 1;
-                    from - 1
-                })
-            })
-            .collect();
-
-        let mut before: Vec<Option<Placed>> = std::mem::take(&mut self.current)
-            .into_iter()
-            .map(Some)
-            .collect();
-        if !before.is_empty() && matched.iter().all(Option::is_none) {
+        match anchor {
+            Some(anchor) => {
+                // What is placed after where this picks up, which the client
+                // did not carry forward, and whether each is a reply.
+                let mut left: Vec<(usize, bool)> = self
+                    .live()
+                    .filter(|(at, _)| *at > anchor)
+                    .map(|(at, placed)| (at, placed.served.is_some()))
+                    .collect();
+                // A reply whose copy does not read the same -- an encoder
+                // that named a call differently live -- is still the reply
+                // at this point in the history.
+                if let (Some((_, true)), Some(copy)) = (left.first(), sent.get(from)) {
+                    if copy.role == Role::Assistant {
+                        from += 1;
+                        left.remove(0);
+                    }
+                }
+                match left[..] {
+                    [] => {}
+                    // The same history sent again: the client did not keep
+                    // the reply -- a stream that broke, retried.
+                    [(reply, true)] => self.placed(reply).dropped = true,
+                    _ => {
+                        let subtype = if self.compacting {
+                            "compact_boundary"
+                        } else {
+                            "history_branch"
+                        };
+                        self.mark(subtype, at_ms);
+                    }
+                }
+            }
             // Nothing carried over: a new history, not a changed one.
-            let after = if self.compacting {
-                "compact_boundary"
-            } else {
-                "history_break"
-            };
-            self.finished
-                .push((before.drain(..).flatten().collect(), after));
+            None if tip.is_some() && request.continues.is_none() => {
+                let subtype = if self.compacting {
+                    "compact_boundary"
+                } else {
+                    "history_break"
+                };
+                self.mark(subtype, at_ms);
+            }
+            None => {}
         }
-        let mut history: Vec<Placed> = sent
-            .into_iter()
-            .zip(matched)
-            .map(|(item, at)| match at.and_then(|at| before[at].take()) {
-                Some(placed) => placed,
-                None => Placed {
-                    item,
-                    at_ms: turn.received_at_ms,
-                    served: None,
-                },
-            })
-            .collect();
-        history.push(Placed {
-            item: reply.item,
-            at_ms: turn.received_at_ms + turn.duration_ms,
-            served: Some(Served {
+
+        for item in sent.into_iter().skip(from) {
+            self.push(item, at_ms, None);
+        }
+        self.push(
+            reply.item,
+            turn.received_at_ms + turn.duration_ms,
+            Some(Served {
                 id: reply.id,
                 model: reply.model,
                 usage: turn.usage,
                 cost_usd: turn.cost_usd,
             }),
-        });
-        self.current = history;
+        );
         self.compacting = false;
     }
 }
@@ -1106,6 +1175,8 @@ mod tests {
     /// note naming the skills and the date, placed before the first reply --
     /// so a history is not only ever appended to. Seen on a September
     /// session, read as the history breaking and its first exchange twice.
+    /// What a request adds is what follows the last message already placed,
+    /// so a note inserted before it is not placed at all.
     #[test]
     fn a_message_the_client_inserts_into_its_history_does_not_break_it() {
         let mut turns = two_turns();
@@ -1114,10 +1185,7 @@ mod tests {
             json!({"model": "claude-opus-5", "messages": [ask(), note, reading_copy(), tool_result()]}).to_string(),
         );
         let session = rebuild("claude-code", "s1", &turns).unwrap();
-        assert_eq!(
-            kinds(&session),
-            ["user", "user", "assistant", "user", "assistant"]
-        );
+        assert_eq!(kinds(&session), ["user", "assistant", "user", "assistant"]);
         assert_eq!(
             assistant(&session, 0).model.as_deref(),
             Some("claude-opus-5"),
@@ -1367,9 +1435,170 @@ mod tests {
         assert_eq!(kinds(&session), ["user", "assistant"]);
     }
 
-    /// A history that gets shorter is a compaction, a `/clear` or a rewind.
-    /// Stitching those is a later slice; until then the break is marked, so
-    /// nothing reads two conversations as one.
+    fn says(role: &str, text: &str) -> Value {
+        json!({"role": role, "content": [{"type": "text", "text": text}]})
+    }
+
+    /// The developer typing the same thing twice is two messages, not the
+    /// second one going back to the first.
+    #[test]
+    fn a_message_sent_twice_is_two_messages() {
+        let turns = vec![
+            turn(
+                0,
+                json!([ask()]),
+                &reply(json!([{"type": "text", "text": "a"}])),
+            ),
+            turn(
+                1_000,
+                json!([ask(), says("assistant", "a"), says("user", "continue")]),
+                &reply(json!([{"type": "text", "text": "b"}])),
+            ),
+            turn(
+                2_000,
+                json!([
+                    ask(),
+                    says("assistant", "a"),
+                    says("user", "continue"),
+                    says("assistant", "b"),
+                    says("user", "continue")
+                ]),
+                &reply(json!([{"type": "text", "text": "c"}])),
+            ),
+        ];
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        assert_eq!(
+            kinds(&session),
+            [
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "user",
+                "assistant"
+            ]
+        );
+        assert_eq!(text_of(&assistant(&session, 1).blocks), "b");
+    }
+
+    /// The client's copy of a reply can read differently from the reply: an
+    /// encoder that named a call differently live. It is still the reply at
+    /// that point in the history, and nothing was rewound.
+    #[test]
+    fn a_reply_whose_copy_reads_differently_is_still_the_reply() {
+        let mut turns = two_turns();
+        let renamed = json!({"role": "assistant", "content": [
+            {"type": "text", "text": "Reading."},
+            {"type": "tool_use", "id": "tu_live", "name": "Read", "input": {"file_path": "src/a.rs"}}
+        ]});
+        let result = json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_live", "content": "fn a() {}"}
+        ]});
+        turns[1].request_body = Bytes::from(
+            json!({"model": "claude-opus-5", "messages": [ask(), renamed, result]}).to_string(),
+        );
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        assert_eq!(kinds(&session), ["user", "assistant", "user", "assistant"]);
+        assert_eq!(
+            assistant(&session, 0).model.as_deref(),
+            Some("claude-opus-5"),
+            "the reply, not the client's copy"
+        );
+    }
+
+    /// A rewind goes back to an earlier message and carries on from there.
+    /// What came after that message still happened -- its tools ran -- so it
+    /// stays, and where the new branch begins is marked.
+    #[test]
+    fn a_rewind_keeps_the_branch_it_left() {
+        let fixed = says("assistant", "Fixed.");
+        let mut turns = two_turns();
+        turns.push(turn(
+            4_000,
+            json!([
+                ask(),
+                reading_copy(),
+                tool_result(),
+                fixed,
+                says("user", "now the tests")
+            ]),
+            &reply(json!([{"type": "text", "text": "Tests pass."}])),
+        ));
+        turns.push(turn(
+            6_000,
+            json!([
+                ask(),
+                reading_copy(),
+                tool_result(),
+                fixed,
+                says("user", "now the docs")
+            ]),
+            &reply(json!([{"type": "text", "text": "Docs done."}])),
+        ));
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        assert_eq!(
+            kinds(&session),
+            [
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "system",
+                "user",
+                "assistant"
+            ]
+        );
+        assert_eq!(user(&session, 2).text, "now the tests");
+        let Event::System(SystemEvent { subtype, .. }) = &session.events[6] else {
+            panic!("a system event");
+        };
+        assert_eq!(subtype.as_deref(), Some("history_branch"));
+        assert_eq!(user(&session, 3).text, "now the docs");
+    }
+
+    /// A compaction that keeps some of the conversation verbatim -- Codex
+    /// keeps the developer's recent messages -- still replaced the rest with
+    /// a summary. What it replaced happened, so it stays, before the boundary.
+    #[test]
+    fn a_compaction_that_keeps_messages_keeps_the_work_before_it() {
+        let mut turns = two_turns();
+        let mut summarise = turn(
+            3_000,
+            json!([{"role": "user", "content": "Summarise the conversation so far."}]),
+            &reply(json!([{"type": "text", "text": "We fixed a bug."}])),
+        );
+        summarise.turn_kind = Some("harness".into());
+        summarise.harness_prompt_kind = Some("conversation_summary".into());
+        turns.push(summarise);
+        turns.push(turn(
+            4_000,
+            json!([ask(), says("user", "We fixed a bug.")]),
+            &reply(json!([{"type": "text", "text": "Continuing."}])),
+        ));
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        assert_eq!(
+            kinds(&session),
+            [
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "system",
+                "user",
+                "assistant"
+            ]
+        );
+        let Event::System(SystemEvent { subtype, .. }) = &session.events[4] else {
+            panic!("a system event");
+        };
+        assert_eq!(subtype.as_deref(), Some("compact_boundary"));
+        assert_eq!(session.tool_calls.len(), 1, "the call it summarised");
+    }
+
+    /// A history that keeps none of what came before is a compaction or a
+    /// `/clear`. Nothing reads two conversations as one: the break is marked.
     #[test]
     fn a_history_that_shrinks_is_marked_as_a_break() {
         let mut turns = two_turns();

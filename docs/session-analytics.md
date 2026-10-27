@@ -197,15 +197,28 @@ unchanged.
     Rows from 2026-09-27 to 2026-10-15 record the upstream as a provider name
     (`fireworks`, `openai`, `meta`, `gemini`); the format is then read from
     the bytes.
-  - **Assemble** (`assemble.rs`): format-neutral. A request's history is
-    matched to what was placed before by identity -- a tool call or result by
-    its id, anything else by its text -- not by position, because Claude Code
-    inserts messages into history it re-sends. The reply wins over the
-    client's copy of it; the first copy of a message wins over later ones;
-    retries and unanswered requests place nothing; a request that keeps
-    nothing of the history before it starts a new one, marked
-    `compact_boundary` when the agent's summariser ran just before and
-    `history_break` otherwise.
+  - **Assemble** (`assemble.rs`): format-neutral. Each lineage's history is
+    a log that is only appended to: a request adds what follows the last
+    message already placed, then its reply.
+    - Messages are found by identity -- a tool call or result by its id,
+      anything else by its text. Not by bytes: a copy carries cache markers
+      the reply did not (Claude Code marks the previous reply in every
+      request), and Claude Code clears old tool results. Not by position:
+      Claude Code inserts messages before earlier replies, which are then not
+      placed at all.
+    - The reply wins over the client's copy of it, and the first copy of a
+      message over later ones. A translated reply's minted ids are minted
+      from the request's id, as the gateway minted them live.
+    - Where the last message placed is not in the request, it picks up at the
+      latest placed message it carries, and what came after stays:
+      - a lone reply after it is one the client did not keep (a retry), and is
+        dropped;
+      - anything more is a branch the client left (a rewind), kept behind a
+        `history_branch` mark, or `compact_boundary` when the agent's
+        summariser ran just before (a compaction that kept some messages);
+      - a request that carries nothing placed starts again behind
+        `compact_boundary` or `history_break`.
+    - Unanswered requests place nothing.
   - **Subagents:** each lineage (`agent_id`: Claude Code's agent id, Codex's
     thread, opencode's own session id) is its own thread, emitted as sidechain
     events after the main thread's, and linked to its spawning call: the spawn
@@ -237,6 +250,18 @@ unchanged.
     first from a transcript-only flag.
   - User text carries Claude Code's `<system-reminder>` blocks, which a
     transcript's typed prompt does not.
+  - Two Claude Code side calls the turn reader does not recognise, which land
+    on the main thread:
+    - its compaction call: the main history with "CRITICAL: Respond with TEXT
+      ONLY" appended to the last message, read as a continuation. The
+      summary is placed as a reply, and the history after it is marked
+      `history_break` rather than `compact_boundary`;
+    - its "walked away" state classifier, which drives the phone
+      notification (its own system prompt over one message), read as a
+      developer ask. Each one reads as a break and then a branch back. It
+      also re-pins routing: 3 prod rows in 30 days to 2026-10-26.
+
+    Tagging either changes routing, so neither is done here.
 - **Exit (worker):** met by `store::postgres_backed`.
   - With two worker replicas running, each idle session is processed exactly
     once.

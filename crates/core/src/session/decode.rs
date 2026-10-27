@@ -147,10 +147,12 @@ fn translated(turn: &Turn, client: Wire, upstream: Wire, body: &[u8]) -> Option<
     let client_tools = translate::request(&turn.request_body, conversion, &provider)
         .map(|translated| translated.client_tools)
         .unwrap_or_default();
+    // Built as the gateway built it, so the ids it mints are the ones the
+    // client got and re-sends.
     let mut encoder = Encoder::for_conversion(
         conversion,
         &turn.model_upstream,
-        "rebuilt".to_string(),
+        turn.id.clone(),
         turn.received_at_ms / 1000,
         &client_tools,
         &provider,
@@ -289,6 +291,30 @@ mod tests {
     fn a_reply_from_a_chat_upstream_is_the_messages_reply_the_client_got() {
         let got = decoded(&turn("openai_chat_completions", "http", sse(CHAT)));
         assert_eq!(text(&got.item.blocks), "Hello");
+    }
+
+    /// A call id that only numbers the calls in one response (Kimi K3 on
+    /// Together) is replaced with one the gateway mints from the request's id.
+    /// The client's copy carries that id, so the rebuild has to mint the same.
+    #[test]
+    fn a_call_id_the_gateway_minted_is_the_one_the_client_got() {
+        let numbered = [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"ls_0","function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
+        ];
+        let mut turn = turn("openai_chat_completions", "http", sse(&numbered));
+        turn.id = "0179300000000ab120007".into();
+        let got = decoded(&turn);
+        let ids: Vec<&str> = got
+            .item
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["toolu_msg_0179300000000ab120007_0"]);
     }
 
     /// Bedrock wraps each event in its own binary framing, which the client
