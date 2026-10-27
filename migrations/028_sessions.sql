@@ -55,9 +55,17 @@ create table if not exists sessions (
 
     -- The worker's state.
     --
-    -- `rebuilt_through` is the `last_request_at` the stored document reflects.
+    -- `captures` counts the requests noted against the session, and
+    -- `rebuilt_captures` is that count as the stored document reflects it: a
+    -- rebuild is due whenever the two differ. Counted, not compared by time,
+    -- because a request can be written long after newer ones -- a long request
+    -- finishing late, a spool drained after an outage -- and judged by when it
+    -- was received it would change nothing. `rebuilt_through` is the
+    -- `last_request_at` the stored document reflects.
     -- `claimed_at` is a lease: a worker that dies holding one loses it when it
     -- lapses, and a worker whose lease lapsed cannot write its result.
+    captures            bigint      not null default 0,
+    rebuilt_captures    bigint,
     rebuilt_through     timestamptz,
     claimed_at          timestamptz,
     rebuild_attempts    integer     not null default 0,
@@ -69,7 +77,7 @@ create table if not exists sessions (
 -- What the worker's sweep asks for: sessions with requests not yet rebuilt,
 -- oldest first.
 create index if not exists sessions_due on sessions (last_request_at)
-    where rebuilt_through is null or rebuilt_through < last_request_at;
+    where rebuilt_captures is null or rebuilt_captures < captures;
 
 -- The Sessions tab's list: an organization's sessions, newest first.
 create index if not exists sessions_org_started on sessions (org_id, started_at desc, session_id desc);

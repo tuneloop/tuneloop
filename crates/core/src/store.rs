@@ -223,6 +223,9 @@ pub struct ClaimedSession {
     pub source: String,
     /// The newest request when it was claimed: what this rebuild covers.
     pub through: std::time::SystemTime,
+    /// The captures noted when it was claimed: what this rebuild covers, and
+    /// what it is recorded as having covered.
+    pub captures: i64,
     /// The lease. Finishing presents it, and is refused once it has lapsed.
     pub claimed_at: std::time::SystemTime,
 }
@@ -767,9 +770,10 @@ impl Store {
         self.client
             .execute(
                 "insert into sessions
-                     (org_id, session_id, source, key_id, first_request_at, last_request_at)
-                 values ($1, $2, $3, $4, $5, $5)
+                     (org_id, session_id, source, key_id, first_request_at, last_request_at, captures)
+                 values ($1, $2, $3, $4, $5, $5, 1)
                  on conflict (org_id, session_id) do update set
+                     captures = sessions.captures + 1,
                      first_request_at = least(sessions.first_request_at, excluded.first_request_at),
                      last_request_at = greatest(sessions.last_request_at, excluded.last_request_at),
                      rebuild_attempts = case when excluded.last_request_at > sessions.last_request_at
@@ -807,8 +811,8 @@ impl Store {
                  from (
                      select org_id, session_id from sessions
                      where last_request_at < now() - $1::double precision * interval '1 second'
-                       and (rebuilt_through is null
-                            or rebuilt_through < last_request_at
+                       and (rebuilt_captures is null
+                            or rebuilt_captures < captures
                             or parse_version is distinct from $2)
                        and (claimed_at is null
                             or claimed_at < now() - $3::double precision * interval '1 second')
@@ -818,7 +822,7 @@ impl Store {
                      for update skip locked
                  ) due
                  where s.org_id = due.org_id and s.session_id = due.session_id
-                 returning s.org_id, s.session_id, s.source, s.last_request_at, s.claimed_at",
+                 returning s.org_id, s.session_id, s.source, s.last_request_at, s.claimed_at, s.captures",
                 &[
                     &claim.idle.as_secs_f64(),
                     &claim.parse_version,
@@ -837,6 +841,7 @@ impl Store {
                 source: row.get(2),
                 through: row.get(3),
                 claimed_at: row.get(4),
+                captures: row.get(5),
             })
             .collect())
     }
@@ -942,7 +947,7 @@ impl Store {
             SessionOutcome::Rebuilt(rebuilt) => {
                 let tokens = |n: u64| n as i64;
                 let t = &rebuilt.tokens;
-                let rest: [&(dyn ToSql + Sync); 16] = [
+                let rest: [&(dyn ToSql + Sync); 17] = [
                     &rebuilt.provider,
                     &rebuilt.started_at,
                     &rebuilt.ended_at,
@@ -959,6 +964,7 @@ impl Store {
                     &claimed.through,
                     &rebuilt.gz,
                     &rebuilt.first_prompt,
+                    &claimed.captures,
                 ];
                 let params: Vec<&(dyn ToSql + Sync)> = key.iter().chain(&rest).copied().collect();
                 self.client
@@ -971,7 +977,8 @@ impl Store {
                                  tok_cache_create_5m = $11, tok_cache_create_1h = $12,
                                  tok_cache_read = $13, cost_usd = $14,
                                  content_hash = $15, parse_version = $16,
-                                 rebuilt_through = $17, first_prompt = $19, claimed_at = null,
+                                 rebuilt_through = $17, first_prompt = $19,
+                                 rebuilt_captures = $20, claimed_at = null,
                                  rebuild_attempts = 0, rebuild_error = null
                              where org_id = $1 and session_id = $2 and claimed_at = $3
                              returning org_id, session_id
@@ -986,12 +993,14 @@ impl Store {
             // Done with, as far as this version can tell: the document from any
             // earlier rebuild stays.
             SessionOutcome::Refused(reason) => {
-                let rest: [&(dyn ToSql + Sync); 3] = [&claimed.through, &parse_version, reason];
+                let rest: [&(dyn ToSql + Sync); 4] =
+                    [&claimed.through, &parse_version, reason, &claimed.captures];
                 let params: Vec<&(dyn ToSql + Sync)> = key.iter().chain(&rest).copied().collect();
                 self.client
                     .execute(
                         "update sessions set
                              rebuilt_through = $4, parse_version = $5, rebuild_error = $6,
+                             rebuilt_captures = $7,
                              claimed_at = null, rebuild_attempts = 0
                          where org_id = $1 and session_id = $2 and claimed_at = $3",
                         &params,
@@ -1907,6 +1916,28 @@ mod postgres_backed {
             .unwrap();
         let ids: Vec<&str> = turns.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["r1", "r2"]);
+    }
+
+    /// A request written after its session was rebuilt, though received before
+    /// the session's newest -- a long one that finished late, a spool drained
+    /// after an outage -- makes the session due again. Judged by received
+    /// time it changed nothing, and was left out of the session for good.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_request_written_late_makes_a_rebuilt_session_due_again() {
+        let (store, _schema) = migrated().await;
+        insert(&store, in_session("r1", "s1", 7200)).await;
+        insert(&store, in_session("r3", "s1", 3600)).await;
+        let claimed = store.claim_sessions(&claim()).await.unwrap();
+        assert!(store
+            .finish_session(&claimed[0], 1, &rebuilt())
+            .await
+            .unwrap());
+        assert!(claimed_ids(&store).await.is_empty(), "rebuilt and quiet");
+
+        // Received between the two, written only now.
+        insert(&store, in_session("r2", "s1", 5400)).await;
+        assert_eq!(claimed_ids(&store).await, ["s1"]);
     }
 
     /// The other exit criterion: a session rebuilt and then resumed is due

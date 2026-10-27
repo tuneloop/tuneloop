@@ -166,12 +166,17 @@ unchanged.
     through `api_keys.user_id` (E0).
   - Cost is summed from `requests.cost_usd` over every request in the
     session, side calls and subagents included, with `cost_source = 'gateway'`.
-  - Worker state: `last_request_at` (kept current by the capture writer),
-    `rebuilt_through` (what the stored document reflects), a `claimed_at`
-    lease, `rebuild_attempts`, `rebuild_error`.
-  - Not yet: `title`, `first_prompt`, `repo`, `branch`, `cwd`. They are added
-    when there is a decision on how to fill them; nothing special-cases the
-    agent's title-generation call or parses prompt text.
+  - Worker state: `last_request_at` (kept current by the capture writer, and
+    what idleness is measured from), `captures` and `rebuilt_captures` (a
+    rebuild is due whenever they differ, so a request written late still
+    gets in), `rebuilt_through`, a `claimed_at` lease, `rebuild_attempts`,
+    `rebuild_error`.
+  - Whose a session is: the person whose key opened it, fixed then. A request
+    on another person's key that names it is not part of it.
+  - `first_prompt`, by enterprise's `firstUserPrompt` rule, applied per text
+    block. Not yet: `title`, `repo`, `branch`, `cwd`. They are added when
+    there is a decision on how to fill them; nothing special-cases the
+    agent's title-generation call.
   - Dropped: `analyzed_at` (E3 adds it), `bench_attempt_id`,
     `price_table_version` (per request here; a session can span two).
 - **Three layers, because capture stores the two sides of an exchange
