@@ -281,6 +281,27 @@ unchanged.
   E2). All of them gain `org_id`.
 - **Rewrite the session list and viewer in the control plane's React app.**
   Scope them by org, then by team and person.
+- **Status (2026-10-27): the tab is built without the analysis.**
+  - **List:** Session (named by the first prompt, which the rebuild records by
+    enterprise's `firstUserPrompt` rule), Owner (the session's key's user),
+    Date and Cost; the time window, a search of the first prompt, and a person
+    filter for owners and admins. Keyset paged.
+  - **Drawer:** enterprise's, ported (`control-plane/apps/server/src/web/src/sessions/`).
+    Transcript, Files and Summary tabs; the main thread and each subagent as
+    threads, with the spawn banner and the link back; the turn stepper,
+    scroll-spy, outline and search; the error stepper; per-file diffs headed
+    by their prompt. The server shapes the transcript with enterprise's own
+    code (`buildTranscriptCore`, `fileChanges`, `parseApplyPatch`), ported to
+    `control-plane/packages/store/src/session-doc.ts`. One addition: the
+    rebuild's marks are a divider where a thread was rewound, compacted or
+    broken.
+  - **Who sees what:** owners and admins every session; a member only those
+    run on their own keys. Others' sessions are a 404. Enterprise's teams,
+    shares and access requests are not ported.
+  - **Not yet, all needing the analysis:** blocks and the "View by" filter,
+    the Outcomes, Complexity and Work type columns and facets, intent,
+    decisions, artifact chips, and per-turn served model and cost (the
+    document carries them; enterprise's viewer does not show them).
 - **Exit:**
   - A session run through the gateway appears in the list within the idle
     timeout plus one analysis run.

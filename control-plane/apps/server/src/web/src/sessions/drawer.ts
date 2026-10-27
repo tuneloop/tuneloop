@@ -1,0 +1,1143 @@
+/**
+ * The session drawer's contents: header, tabs, transcript, navigation, files.
+ *
+ * Ported from tuneloop-enterprise's `client/sessions.ts` (`openDetail` and the
+ * Files view), so a session reads and navigates the same in both apps. It is
+ * imperative DOM code on purpose, as the original is: search wraps matches in
+ * `<mark>` and the turn stepper scrolls and flashes elements directly, which
+ * React would fight over if it owned the same nodes. React renders the frame
+ * once and hands this module the element to fill.
+ *
+ * Left out, because nothing here has the data: the block filter ("View by"),
+ * the summary's facets, intent, decisions and artifact chips, sharing, and the
+ * cross-session error walk. Added: the rebuild's marks, as a divider where a
+ * thread's history was rewound, compacted or broken.
+ */
+import type { FileEdit, SessionDetail, SubagentInfo, TranscriptTool, TranscriptTurn } from '@/lib/api'
+import { esc, renderMd } from './markdown'
+
+export interface DrawerOptions {
+  /** The scroll container, whose scroll drives the turn indicator. */
+  drawer: HTMLElement
+  /** The element the drawer's contents are written into. */
+  body: HTMLElement
+  detail: SessionDetail
+  loadFiles: () => Promise<FileEdit[]>
+  onClose: () => void
+}
+
+const MARK_LABEL: Record<string, string> = {
+  history_branch: 'Rewound · what follows continues from an earlier point',
+  compact_boundary: 'Compacted · what follows continues from a summary',
+  history_break: 'History restarted',
+  history_gap: 'Earlier history was not captured',
+}
+
+// ---- Helpers ----------------------------------------------------------------
+
+function clipLine(s: string | null | undefined, n: number): string {
+  const t = String(s || '').replace(/\s+/g, ' ').trim()
+  return t.length > n ? t.slice(0, n) + '…' : t
+}
+
+function usd(n: number | null | undefined): string {
+  return '$' + (Number(n) || 0).toFixed(2)
+}
+
+function dayOf(s: string | null | undefined): string {
+  return s ? String(s).slice(0, 10) : ''
+}
+
+/** Restart a flash animation, so a repeated jump to one anchor flashes again. */
+function flashEl(el: Element | null) {
+  if (!el) return
+  el.classList.remove('flash')
+  void (el as HTMLElement).offsetWidth
+  el.classList.add('flash')
+}
+
+/** Flash when the element arrives in view, not after the smooth scroll's tail. */
+function flashOnSettle(el: Element | null) {
+  if (!el) return
+  let last: number | null = null
+  let stable = 0
+  let frames = 0
+  const tick = () => {
+    frames++
+    const r = el.getBoundingClientRect()
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800
+    const center = r.top + r.height / 2
+    const inView = center > vh * 0.25 && center < vh * 0.75
+    if (last !== null && Math.abs(r.top - last) < 0.5) stable++
+    else stable = 0
+    last = r.top
+    if (inView || stable >= 2 || frames > 90) {
+      flashEl(el)
+      return
+    }
+    requestAnimationFrame(tick)
+  }
+  requestAnimationFrame(tick)
+}
+
+// ---- Diffs (the Files tab and inline tool diffs) -----------------------------
+
+type Row = { t: ' ' | '-' | '+' | '~'; s: string }
+
+/** A line diff by LCS. Hunks are capped server-side, so O(n·m) is fine. */
+function diffLines(a: string, b: string): Row[] {
+  const A = a ? a.split('\n') : []
+  const B = b ? b.split('\n') : []
+  const n = A.length
+  const m = B.length
+  const dp: number[][] = []
+  for (let i = 0; i <= n; i++) dp.push(new Array<number>(m + 1).fill(0))
+  const cell = (i: number, j: number) => dp[i]![j]!
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--) dp[i]![j] = A[i] === B[j] ? cell(i + 1, j + 1) + 1 : Math.max(cell(i + 1, j), cell(i, j + 1))
+  const rows: Row[] = []
+  let i = 0
+  let j = 0
+  while (i < n && j < m) {
+    if (A[i] === B[j]) {
+      rows.push({ t: ' ', s: A[i]! })
+      i++
+      j++
+    } else if (cell(i + 1, j) >= cell(i, j + 1)) rows.push({ t: '-', s: A[i++]! })
+    else rows.push({ t: '+', s: B[j++]! })
+  }
+  while (i < n) rows.push({ t: '-', s: A[i++]! })
+  while (j < m) rows.push({ t: '+', s: B[j++]! })
+  return rows
+}
+
+const DIFF_ROW_CAP = 60
+
+/** Apply an edit to a file's running content, so a later write diffs against it. */
+function applyEdit(s: string, oldStr: string, newStr: string): string {
+  if (!oldStr) return s
+  const i = s.indexOf(oldStr)
+  return i < 0 ? s : s.slice(0, i) + newStr + s.slice(i + oldStr.length)
+}
+
+function editRows(e: FileEdit, prev: string): { rows: Row[]; next: string } {
+  if (e.op === 'write') {
+    const content = e.hunks[0]?.ins || ''
+    return { rows: diffLines(prev, content), next: content }
+  }
+  let rows: Row[] = []
+  let next = prev
+  e.hunks.forEach((h, hi) => {
+    if (hi) rows.push({ t: '~', s: '' })
+    rows = rows.concat(diffLines(h.del, h.ins))
+    if (next) next = applyEdit(next, h.del, h.ins)
+  })
+  return { rows, next }
+}
+
+function rowHtml(r: Row): string {
+  if (r.t === '~') return '<div class="dl sep">⋯</div>'
+  const cls = r.t === '+' ? 'add' : r.t === '-' ? 'del' : 'ctx'
+  const gut = r.t === '+' ? '+' : r.t === '-' ? '−' : ' '
+  return '<div class="dl ' + cls + '"><span class="dg">' + gut + '</span><span class="dt">' + esc(r.s) + '</span></div>'
+}
+
+function diffHtml(rows: Row[]): string {
+  const head = rows.slice(0, DIFF_ROW_CAP).map(rowHtml).join('')
+  const rest =
+    rows.length > DIFF_ROW_CAP
+      ? '<div class="dl-rest">' +
+        rows.slice(DIFF_ROW_CAP).map(rowHtml).join('') +
+        '</div><button class="fc-rows-more" type="button">+ ' +
+        (rows.length - DIFF_ROW_CAP) +
+        ' more lines</button>'
+      : ''
+  return '<div class="fc-diff">' + head + rest + '</div>'
+}
+
+/** The last two directories and the file name of a path, the name in bold. */
+function shortPathHtml(p: string): string {
+  const parts = String(p || '').split('/').filter(Boolean)
+  const base = parts.length ? parts.pop()! : String(p || '')
+  const dirs = parts.slice(-2)
+  const prefix = (parts.length > dirs.length ? '…/' : '') + (dirs.length ? dirs.join('/') + '/' : '')
+  return (prefix ? '<span class="fc-dir">' + esc(prefix) + '</span>' : '') + '<span class="fc-base">' + esc(base) + '</span>'
+}
+
+type PreparedEdit = FileEdit & { _first: boolean; _rows: Row[]; _add: number; _del: number; _narr: string }
+
+/** Each edit's rows once, in order, each file's content carried along. */
+function prepEdits(edits: FileEdit[], transcript: TranscriptTurn[]): PreparedEdit[] {
+  const prevByFile: Record<string, string> = {}
+  return edits.map((e) => {
+    const first = !(e.path in prevByFile)
+    const r = editRows(e, prevByFile[e.path] || '')
+    prevByFile[e.path] = r.next
+    let add = 0
+    let del = 0
+    for (const x of r.rows) {
+      if (x.t === '+') add++
+      else if (x.t === '-') del++
+    }
+    return { ...e, _first: first, _rows: r.rows, _add: add, _del: del, _narr: narrationFor(e, transcript) }
+  })
+}
+
+/** The nearest assistant text at or before the edit, but after its prompt. */
+function narrationFor(e: FileEdit, transcript: TranscriptTurn[]): string {
+  const lo = e.userTurn >= 0 ? e.userTurn + 1 : 0
+  for (let k = Math.min(e.turn, transcript.length - 1); k >= lo; k--) {
+    const t = transcript[k]
+    if (t && t.role === 'assistant' && t.text) return t.text
+  }
+  return ''
+}
+
+function groupBy<T>(items: T[], keyFn: (item: T) => string): Array<{ key: string; items: T[] }> {
+  const order: string[] = []
+  const map: Record<string, T[]> = {}
+  for (const it of items) {
+    const k = keyFn(it)
+    if (!(k in map)) {
+      map[k] = []
+      order.push(k)
+    }
+    map[k]!.push(it)
+  }
+  return order.map((k) => ({ key: k, items: map[k]! }))
+}
+
+function editHtml(e: PreparedEdit, showNarr: boolean): string {
+  const verb =
+    e.op === 'write' ? (e._first ? 'Created' : 'Rewrote') : e.op === 'multiedit' ? 'Edited · ' + e.hunks.length + ' hunks' : 'Edited'
+  const stat = ' (+' + e._add + (e._del ? ' −' + e._del : '') + ')'
+  const narr =
+    showNarr && e._narr
+      ? '<div class="fc-narr" title="' + esc(clipLine(e._narr, 600)) + '">▸ ' + esc(clipLine(e._narr, 240)) + '</div>'
+      : ''
+  const diff = e._rows.length ? diffHtml(e._rows) : '<div class="fc-noop">no textual change (or beyond the captured window)</div>'
+  return '<div class="fc-edit">' + narr + '<div class="fc-edit-h"><span class="fc-op">' + esc(verb) + stat + '</span></div>' + diff + '</div>'
+}
+
+function fileCardHtml(path: string, edits: PreparedEdit[], bodyHtml: string): string {
+  let add = 0
+  let del = 0
+  for (const e of edits) {
+    add += e._add
+    del += e._del
+  }
+  return (
+    '<div class="fc-file collapsed" data-path="' +
+    esc(path) +
+    '"><button class="fc-head" type="button"><span class="fc-caret">▾</span><span class="fc-path" title="' +
+    esc(path) +
+    '">' +
+    shortPathHtml(path) +
+    '</span><span class="fc-stat"><span class="fc-add">+' +
+    add +
+    '</span> <span class="fc-del">−' +
+    del +
+    '</span> · ' +
+    edits.length +
+    ' edit' +
+    (edits.length > 1 ? 's' : '') +
+    '</span></button><div class="fc-body">' +
+    bodyHtml +
+    '</div></div>'
+  )
+}
+
+function msgPreviewHtml(msg: string): string {
+  const t = String(msg || '')
+  if (!t) return '<span class="fc-pseg-empty">(work before the first prompt)</span>'
+  if (t.length <= 200) return esc(t)
+  return (
+    '<span class="msg"><span class="msg-prev">' +
+    esc(t.slice(0, 200)) +
+    ' …</span><span class="msg-full">' +
+    esc(t) +
+    '</span></span><button class="msg-more" type="button">Show more ↓</button>'
+  )
+}
+
+/** Within a file, each run of edits headed by the prompt that led to it. */
+function promptSegmentsHtml(edits: PreparedEdit[], transcript: TranscriptTurn[]): string {
+  return groupBy(edits, (e) => String(e.userTurn))
+    .map((g) => {
+      const ut = parseInt(g.key, 10)
+      const msg = ut >= 0 && transcript[ut] ? transcript[ut]!.text : ''
+      const jump =
+        ut >= 0 ? '<button class="fc-jump" type="button" data-u="' + ut + '" title="Open this prompt in the transcript">→ transcript</button>' : ''
+      let lastNarr = ''
+      const body = g.items
+        .map((e) => {
+          const show = Boolean(e._narr) && e._narr !== lastNarr
+          if (e._narr) lastNarr = e._narr
+          return editHtml(e, show)
+        })
+        .join('')
+      return '<div class="fc-pseg"><div class="fc-pseg-h"><div class="fc-pseg-msg">' + msgPreviewHtml(msg) + '</div>' + jump + '</div>' + body + '</div>'
+    })
+    .join('')
+}
+
+function filesHtml(edits: PreparedEdit[], transcript: TranscriptTurn[]): string {
+  if (!edits.length) return '<div class="empty">No file changes in this session.</div>'
+  return groupBy(edits, (e) => e.path)
+    .map((g) => fileCardHtml(g.key, g.items, promptSegmentsHtml(g.items, transcript)))
+    .join('')
+}
+
+// ---- The drawer --------------------------------------------------------------
+
+/** Fill the drawer with one session. Returns what undoes it. */
+export function renderSession(opts: DrawerOptions): () => void {
+  const { drawer, body, detail: d } = opts
+  const $ = <T extends Element = HTMLElement>(sel: string) => body.querySelector<T & Element>(sel) as T | null
+  const $$ = <T extends Element = HTMLElement>(sel: string) => Array.from(body.querySelectorAll<T & Element>(sel)) as T[]
+  const byId = (id: string) => document.getElementById(id)
+  const s = d.session
+  const allTurns = d.transcript.turns
+  const subMeta: Record<string, SubagentInfo> = {}
+  for (const sa of d.transcript.subagents) subMeta[sa.agentId] = sa
+
+  const headTop =
+    '<div class="drawer-head-top"><h2 title="' +
+    esc(s.title || '') +
+    '">' +
+    esc(clipLine(s.title, 120) || '(untitled)') +
+    '</h2><button class="x" type="button" data-close>close</button></div>'
+  const fileCount = d.files
+  const tabs =
+    '<div class="drawer-tabs"><button class="dtab on" type="button" data-dtab="transcript">Transcript</button>' +
+    (fileCount ? '<button class="dtab" type="button" data-dtab="files">Files (' + fileCount + ')</button>' : '') +
+    '<button class="dtab" type="button" data-dtab="summary">Summary</button></div>'
+
+  // Summary: when and cost, as enterprise has them, then what this app knows
+  // that enterprise's facets would have shown.
+  const owner = s.owner ? s.owner.name || s.owner.email : '—'
+  const t = s.tokens
+  let sum = '<div class="kv">'
+  sum += '<span class="k">when</span><span class="num">' + esc(dayOf(s.startedAt)) + '</span>'
+  sum += '<span class="k">cost</span><span class="num">' + usd(s.costUsd) + '</span>'
+  sum += '<span class="k">Owner</span><span>' + esc(owner) + '</span>'
+  sum += '<span class="k">Harness</span><span>' + esc(s.source) + '</span>'
+  sum += '<span class="k">Model</span><span>' + (s.models.length ? s.models.map(esc).join(', ') : '—') + '</span>'
+  sum += '<span class="k">Tool calls</span><span class="num">' + (s.nToolCalls ?? '—') + '</span>'
+  sum +=
+    '<span class="k">Tokens</span><span class="num">' +
+    t.input.toLocaleString() +
+    ' in · ' +
+    t.output.toLocaleString() +
+    ' out · ' +
+    t.cacheRead.toLocaleString() +
+    ' cache read · ' +
+    (t.cacheCreate5m + t.cacheCreate1h).toLocaleString() +
+    ' cache write</span>'
+  sum += '</div>'
+
+  // ---- Transcript: tool blocks, messages, scopes ----
+  const TOOLCAP = 4
+  let errSeq = 0
+  let errSink: string[] | null = null
+  const CMD_COLLAPSE_LINES = 2
+
+  function toolDiffHtml(hunks: { del: string; ins: string }[]): string {
+    let rows: Row[] = []
+    hunks.forEach((h, hi) => {
+      if (hi) rows.push({ t: '~', s: '' })
+      rows = rows.concat(diffLines(h.del, h.ins))
+    })
+    return diffHtml(rows)
+  }
+
+  function toolBlockHtml(tl: TranscriptTool): string {
+    const agent = tl.agentId && subMeta[tl.agentId]
+    const go = agent ? '<span class="tool-chip-go">view →</span>' : ''
+    const attr = agent ? ' data-agent="' + esc(tl.agentId) + '"' : ''
+    const errBadge = tl.ok ? '' : '<span class="tool-badge err">error</span>'
+    let cmd = ''
+    if (tl.command) {
+      const lines = tl.command.split('\n')
+      if (lines.length > CMD_COLLAPSE_LINES) {
+        cmd =
+          '<div class="tool-block-cmd collapsible"><pre class="tool-cmd-pre">' +
+          esc(lines.slice(0, CMD_COLLAPSE_LINES).join('\n')) +
+          '</pre><pre class="tool-cmd-full">' +
+          esc(tl.command) +
+          '</pre><button class="tool-cmd-toggle" type="button"><span class="tool-cmd-arrow" style="transform:rotate(90deg)">&#9654;</span> expand</button></div>'
+      } else {
+        cmd = '<div class="tool-block-cmd"><pre class="tool-cmd-pre">' + esc(tl.command) + '</pre></div>'
+      }
+    }
+    let toolBody = ''
+    let toggle = ''
+    if (tl.fileDiffs && tl.fileDiffs.length) {
+      toolBody =
+        '<div class="tool-block-body"><div class="tool-file-diffs">' +
+        tl.fileDiffs
+          .map((file) => '<section class="tool-file-diff"><div class="tool-file-diff-path">' + esc(file.path) + '</div>' + toolDiffHtml(file.hunks) + '</section>')
+          .join('') +
+        '</div></div>'
+      toggle = '<button class="tool-out-toggle" type="button">diff' + (tl.fileDiffs.length > 1 ? ' · ' + tl.fileDiffs.length + ' files' : '') + '</button>'
+    } else if (tl.hunks && tl.hunks.length) {
+      toolBody = '<div class="tool-block-body">' + toolDiffHtml(tl.hunks) + '</div>'
+      toggle = '<button class="tool-out-toggle" type="button">diff</button>'
+    } else if (tl.output && tl.ok) {
+      // A failed call shows its result in the error panel instead.
+      toolBody = '<div class="tool-block-body"><pre class="tool-output-pre">' + esc(tl.output) + '</pre></div>'
+      toggle = '<button class="tool-out-toggle" type="button">output</button>'
+    }
+    const row = '<div class="tool-block-row"' + attr + '><span class="tool-block-name">' + esc(tl.name) + '</span>' + errBadge + cmd + go + toggle + '</div>'
+    let errPanel = ''
+    if (!tl.ok && tl.error) {
+      errSeq++
+      const anchor = tl.idx != null ? String(tl.idx) : 's' + errSeq
+      if (errSink) errSink.push(anchor)
+      errPanel =
+        '<div class="tx-error" id="txerr-' + anchor + '"><div class="tx-error-h">⚠ ' + esc(tl.name) + '</div><div class="tx-error-b">' + esc(tl.error) + '</div></div>'
+    }
+    return (
+      '<div class="tool-block' +
+      (tl.ok ? '' : ' err') +
+      (agent ? ' agent' : '') +
+      '"' +
+      (tl.idx != null ? ' id="txtool-' + tl.idx + '"' : '') +
+      '>' +
+      row +
+      toolBody +
+      errPanel +
+      '</div>'
+    )
+  }
+
+  function toolsHtml(tools: TranscriptTool[]): string {
+    const head = tools.slice(0, TOOLCAP).map(toolBlockHtml).join('')
+    const restArr = tools.slice(TOOLCAP)
+    const rest = restArr.length
+      ? '<div class="tool-rest">' +
+        restArr.map(toolBlockHtml).join('') +
+        '</div><button class="tool-more" type="button" data-n="' +
+        restArr.length +
+        '">+ ' +
+        restArr.length +
+        ' more tool call' +
+        (restArr.length > 1 ? 's' : '') +
+        '</button>'
+      : ''
+    return '<div class="tools">' + head + rest + '</div>'
+  }
+
+  function spawnBlockHtml(sp: TranscriptTool): string {
+    const m = subMeta[sp.agentId!] || ({} as Partial<SubagentInfo>)
+    const lbl = (m.agentType || 'subagent') + (m.description ? ' · ' + m.description : '')
+    return (
+      '<button class="tx-spawn" type="button" id="txspawn-' +
+      esc(sp.agentId) +
+      '" data-agent="' +
+      esc(sp.agentId) +
+      '"><span class="tx-spawn-ico">🤖</span><span class="tx-spawn-lbl">Spawned subagent · ' +
+      esc(lbl) +
+      '</span><span class="tx-spawn-go">view transcript →</span></button>'
+    )
+  }
+
+  const MSG_PREVIEW = 1200
+  /** A message, collapsed to a preview when long; a reply as Markdown, a prompt as written. */
+  function textBlock(text: string, md?: boolean): string {
+    const tx = String(text || '')
+    if (!tx) return ''
+    const render = md ? renderMd : esc
+    const cls = 'text' + (md ? ' md' : '')
+    if (tx.length <= 2000) return '<div class="' + cls + '">' + render(tx) + '</div>'
+    return (
+      '<div class="' +
+      cls +
+      ' msg"><span class="msg-prev">' +
+      render(tx.slice(0, MSG_PREVIEW)) +
+      ' …</span><span class="msg-full">' +
+      render(tx) +
+      '</span></div><button class="msg-more" type="button">Show more ↓</button>'
+    )
+  }
+
+  // Scopes: the main thread first, then each subagent as first seen. Every turn
+  // keeps its global index, which its `txt-<i>` anchor is.
+  type Item = { gi: number; t: TranscriptTurn }
+  const scopeOrder = ['main']
+  const scopeItems: Record<string, Item[]> = { main: [] }
+  const scopeOfTurn: Record<number, string> = {}
+  allTurns.forEach((tt, i) => {
+    const key = tt.agentId || 'main'
+    if (!(key in scopeItems)) {
+      scopeItems[key] = []
+      scopeOrder.push(key)
+    }
+    scopeItems[key]!.push({ gi: i, t: tt })
+    scopeOfTurn[i] = key
+  })
+
+  type UserTurn = { i: number; text: string }
+  function renderScopeBlocks(items: Item[], isSub: boolean): { blocksHtml: string; userTurns: UserTurn[] } {
+    const blocks: string[] = []
+    // Consecutive tool-only turns, shown as one run of calls.
+    let run: TranscriptTool[] = []
+    const userTurns: UserTurn[] = []
+    const flushRun = () => {
+      if (run.length) blocks.push('<div class="turn asst toolrun"><div class="role">Tool calls · ' + run.length + '</div>' + toolsHtml(run) + '</div>')
+      run = []
+    }
+    for (const { gi: i, t: tt } of items) {
+      const tools = tt.tools || []
+      if (tt.role === 'user') {
+        flushRun()
+        userTurns.push({ i, text: tt.text })
+        blocks.push(
+          '<div class="turn user" id="txt-' +
+            i +
+            '"><div class="role">' +
+            (isSub ? 'Prompt' : 'You') +
+            '<span class="tnum">#' +
+            userTurns.length +
+            '</span></div>' +
+            textBlock(tt.text) +
+            '</div>',
+        )
+      } else if (tt.role === 'system') {
+        flushRun()
+        if (tt.mark) blocks.push('<div class="tx-mark">' + esc(MARK_LABEL[tt.mark] ?? tt.mark) + '</div>')
+      } else if (tt.text) {
+        flushRun()
+        blocks.push(
+          '<div class="turn asst" id="txt-' +
+            i +
+            '"><div class="role">' +
+            (isSub ? 'Subagent' : 'Assistant') +
+            '</div>' +
+            textBlock(tt.text, true) +
+            (tools.length ? toolsHtml(tools) : '') +
+            '</div>',
+        )
+      } else if (tools.length) {
+        // A spawning call is its own banner; the rest fold into the run.
+        const spawns = tools.filter((x) => x.agentId && subMeta[x.agentId])
+        if (spawns.length) {
+          flushRun()
+          for (const sp of spawns) blocks.push(spawnBlockHtml(sp))
+          const keep = tools.filter((x) => !(x.agentId && subMeta[x.agentId]))
+          if (keep.length) run = run.concat(keep)
+        } else {
+          run = run.concat(tools)
+        }
+      }
+    }
+    flushRun()
+    return { blocksHtml: blocks.join(''), userTurns }
+  }
+
+  type Scope = { key: string; agentType?: string; description?: string; toolUseId?: string; blocksHtml: string; userTurns: UserTurn[]; errIds: string[] }
+  const scopes: Scope[] = scopeOrder.map((key) => {
+    const errIds: string[] = []
+    errSink = errIds
+    const r = renderScopeBlocks(scopeItems[key]!, key !== 'main')
+    const m: Partial<SubagentInfo> = key === 'main' ? {} : subMeta[key] || {}
+    return { key, agentType: m.agentType, description: m.description, toolUseId: m.toolUseId, blocksHtml: r.blocksHtml, userTurns: r.userTurns, errIds }
+  })
+  errSink = null
+  const scopeByKey: Record<string, Scope> = {}
+  for (const sc of scopes) scopeByKey[sc.key] = sc
+  const hasSub = scopeOrder.length > 1
+  const errCount = errSeq
+
+  let activeScope = 'main'
+  let userTurns = scopeByKey.main!.userTurns
+  let errIds = scopeByKey.main!.errIds
+
+  function scopeBtnHtml(sc: Scope, extra: boolean): string {
+    let lbl: string
+    let ico = ''
+    let title = ''
+    if (sc.key === 'main') lbl = 'Main thread'
+    else {
+      ico = '🤖 '
+      lbl = (sc.agentType || 'subagent') + (sc.description ? ' · ' + clipLine(sc.description, 36) : '')
+      title = (sc.agentType || 'subagent') + (sc.description ? ': ' + sc.description : '')
+    }
+    const err = sc.errIds.length ? '<span class="tx-scope-err">⚠' + sc.errIds.length + '</span>' : ''
+    return (
+      '<button class="tx-scope-btn' +
+      (sc.key === 'main' ? ' on' : '') +
+      (extra ? ' tx-scope-extra' : '') +
+      '" type="button" data-scope="' +
+      esc(sc.key) +
+      '" title="' +
+      esc(title) +
+      '">' +
+      ico +
+      esc(lbl) +
+      err +
+      '</button>'
+    )
+  }
+  const SCOPE_SHOWN = 3
+  const scopeExtra = scopes.length - SCOPE_SHOWN
+  const moreBtn = scopeExtra > 0 ? '<button class="tx-scope-more" type="button" data-more="+' + scopeExtra + ' more">+' + scopeExtra + ' more</button>' : ''
+  const scopeBar = hasSub
+    ? '<div class="tx-scopes' + (scopeExtra > 0 ? ' collapsed' : '') + '">' + scopes.map((sc, i) => scopeBtnHtml(sc, i >= SCOPE_SHOWN)).join('') + moreBtn + '</div>'
+    : ''
+
+  function outlineListHtml(uts: UserTurn[]): string {
+    return uts.length
+      ? uts
+          .map(
+            (u, k) =>
+              '<button class="tx-ol-item" type="button" data-k="' +
+              k +
+              '" data-s="' +
+              esc(clipLine(u.text, 300).toLowerCase()) +
+              '"><span class="tx-ol-n">' +
+              (k + 1) +
+              '</span><span class="tx-ol-tx">' +
+              esc(clipLine(u.text, 90)) +
+              '</span></button>',
+          )
+          .join('')
+      : '<div class="empty">No turns.</div>'
+  }
+  const OUTLINE_SEARCH_MIN = 10
+  function outlineHtml(uts: UserTurn[]): string {
+    const search =
+      uts.length > OUTLINE_SEARCH_MIN ? '<div class="tx-ol-search"><input class="tx-ol-search-input" type="text" placeholder="Filter turns…" /></div>' : ''
+    return search + '<div class="tx-ol-list">' + outlineListHtml(uts) + '</div>'
+  }
+  function filterOutline(q: string) {
+    const list = $('.tx-ol-list')
+    if (!list) return
+    q = (q || '').trim().toLowerCase()
+    let any = false
+    for (const it of Array.from(list.querySelectorAll('.tx-ol-item'))) {
+      const hit = !q || (it.getAttribute('data-s') || '').indexOf(q) >= 0
+      it.classList.toggle('tx-ol-hide', !hit)
+      if (hit) any = true
+    }
+    let none = list.querySelector<HTMLElement>('.tx-ol-none')
+    if (!any && q) {
+      if (!none) {
+        none = document.createElement('div')
+        none.className = 'empty tx-ol-none'
+        none.textContent = 'No matching turns.'
+        list.appendChild(none)
+      }
+      none.style.display = ''
+    } else if (none) none.style.display = 'none'
+  }
+
+  const nav =
+    '<div class="tx-nav"><div class="tx-nav-row">' +
+    '<div class="tx-grp"><span class="tx-grp-lbl">Turn</span>' +
+    '<button class="btn tx-turn-prev" type="button" title="Previous turn">‹</button>' +
+    '<span class="tx-pos"><b class="tx-turn-pos">' +
+    (userTurns.length ? 1 : 0) +
+    '</b>/<span class="tx-turn-total">' +
+    userTurns.length +
+    '</span></span>' +
+    '<button class="btn tx-turn-next" type="button" title="Next turn">›</button>' +
+    '<div class="tx-ol-wrap"><button class="tx-ol-btn" type="button" title="Jump to a turn">▾</button>' +
+    '<div class="tx-outline">' +
+    outlineHtml(userTurns) +
+    '</div></div></div>' +
+    '<div class="tx-grp tx-search"><input class="tx-search-input" type="text" placeholder="Search — press Enter" />' +
+    '<div class="tx-search-results"><button class="btn tx-search-prev" type="button" title="Previous match">‹</button>' +
+    '<span class="tx-pos"><b class="tx-search-pos">0</b>/<span class="tx-search-total">0</span></span>' +
+    '<button class="btn tx-search-next" type="button" title="Next match">›</button>' +
+    '<button class="btn tx-search-x" type="button" title="Clear">×</button></div></div>' +
+    (errCount
+      ? '<div class="tx-grp tx-errs"><span class="tx-grp-lbl">⚠ Errors</span><button class="btn tx-err-prev" type="button">‹</button>' +
+        '<span class="tx-pos"><b class="tx-err-pos">—</b>/<span class="tx-err-total">' +
+        errIds.length +
+        '</span></span><button class="btn tx-err-next" type="button">›</button></div>'
+      : '<span class="tx-grp none">no tool errors</span>') +
+    '</div><div class="tx-now"></div></div>'
+
+  function subPaneHeader(sc: Scope): string {
+    if (sc.key === 'main') return ''
+    const back = sc.toolUseId ? '<button class="tx-sub-back" type="button" data-agent="' + esc(sc.key) + '">↩ back to spawning call</button>' : ''
+    return (
+      '<div class="tx-sub-head"><span class="tx-spawn-ico">🤖</span> <b>' +
+      esc(sc.agentType || 'subagent') +
+      '</b>' +
+      (sc.description ? ' <span class="tx-sub-desc">' + esc(sc.description) + '</span>' : '') +
+      back +
+      '</div>'
+    )
+  }
+  const panesHtml = scopes
+    .map(
+      (sc) =>
+        '<div class="tx-scope-pane' +
+        (sc.key === 'main' ? ' on' : '') +
+        '" data-scope="' +
+        esc(sc.key) +
+        '">' +
+        subPaneHeader(sc) +
+        (sc.blocksHtml || '<div class="empty">No turns.</div>') +
+        '</div>',
+    )
+    .join('')
+
+  const hasTx = allTurns.length > 0
+  const txBody = hasTx ? panesHtml : '<div class="empty">No transcript stored.</div>'
+  body.innerHTML =
+    '<div class="drawer-head">' +
+    headTop +
+    tabs +
+    (hasTx ? scopeBar : '') +
+    (hasTx ? nav : '') +
+    '</div>' +
+    '<div class="dpane" data-pane="summary">' +
+    sum +
+    '</div>' +
+    (fileCount ? '<div class="dpane" data-pane="files"><div class="empty">Loading file changes…</div></div>' : '') +
+    '<div class="dpane on" data-pane="transcript">' +
+    txBody +
+    '</div>'
+
+  // Keep --head-h (the sticky header's height, for scroll margins) current.
+  function syncHeadH() {
+    const h = $('.drawer-head')
+    if (h) drawer.style.setProperty('--head-h', h.offsetHeight + 'px')
+  }
+  // An error's tail is usually where it says what broke: park each panel there.
+  function scrollErrPanels() {
+    for (const el of $$('[data-pane="transcript"] .tx-error-b')) el.scrollTop = el.scrollHeight
+  }
+
+  let filesLoaded = false
+  function showTab(name: string) {
+    for (const x of $$('.dtab')) x.classList.toggle('on', x.getAttribute('data-dtab') === name)
+    for (const p of $$('.dpane')) p.classList.toggle('on', p.getAttribute('data-pane') === name)
+    $('.tx-nav')?.classList.toggle('on', name === 'transcript')
+    $('.tx-scopes')?.classList.toggle('on', name === 'transcript')
+    drawer.scrollTop = 0
+    syncHeadH()
+    if (name === 'files' && !filesLoaded) {
+      filesLoaded = true
+      loadFiles()
+    }
+    if (name === 'transcript')
+      requestAnimationFrame(() => {
+        spy()
+        scrollErrPanels()
+      })
+  }
+  function loadFiles() {
+    opts.loadFiles().then(
+      (edits) => {
+        const pane = $('[data-pane="files"]')
+        if (!pane) return
+        const prepared = prepEdits(edits, allTurns)
+        pane.innerHTML =
+          '<div class="fc-hint">Grouped by file · click a file to see its diff, where edits are headed by the prompt that drove them (▸ is the agent’s note) · → opens the transcript.</div>' +
+          filesHtml(prepared, allTurns)
+        for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.fc-head'))) b.onclick = () => b.parentElement?.classList.toggle('collapsed')
+        for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.fc-rows-more')))
+          b.onclick = () => {
+            b.previousElementSibling?.classList.add('on')
+            b.style.display = 'none'
+          }
+        for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.fc-jump'))) b.onclick = () => jumpToIntent(parseInt(b.getAttribute('data-u') || '-1', 10))
+        for (const b of Array.from(pane.querySelectorAll<HTMLElement>('.msg-more')))
+          b.onclick = () => {
+            const on = b.previousElementSibling?.classList.toggle('on')
+            b.textContent = on ? 'Show less ↑' : 'Show more ↓'
+          }
+      },
+      () => {
+        const pane = $('[data-pane="files"]')
+        if (pane) pane.innerHTML = '<div class="empty">Could not load file changes.</div>'
+      },
+    )
+  }
+  /** From an edit, the prompt that led to it, in the thread that owns it. */
+  function jumpToIntent(u: number) {
+    showTab('transcript')
+    if (u < 0) return
+    switchScope(scopeOfTurn[u] || 'main')
+    requestAnimationFrame(() => {
+      const el = byId('txt-' + u)
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        flashEl(el)
+      }
+    })
+  }
+
+  const closeBtn = $('[data-close]')
+  if (closeBtn) closeBtn.onclick = () => opts.onClose()
+  for (const b of $$('.dtab')) b.onclick = () => showTab(b.getAttribute('data-dtab') || 'transcript')
+  for (const b of $$('.tool-more'))
+    b.onclick = () => {
+      const open = b.previousElementSibling?.classList.toggle('on')
+      const n = Number(b.getAttribute('data-n'))
+      b.textContent = open ? '– show fewer' : '+ ' + n + ' more tool call' + (n > 1 ? 's' : '')
+    }
+  for (const b of $$('.tool-cmd-toggle'))
+    b.onclick = (e) => {
+      e.stopPropagation()
+      const on = b.closest('.tool-block-cmd')?.classList.toggle('on')
+      b.innerHTML = on
+        ? '<span class="tool-cmd-arrow" style="transform:rotate(-90deg)">&#9654;</span> collapse'
+        : '<span class="tool-cmd-arrow" style="transform:rotate(90deg)">&#9654;</span> expand'
+      refreshSearch()
+    }
+  for (const b of $$('.tool-block-body .fc-rows-more'))
+    b.onclick = () => {
+      b.previousElementSibling?.classList.add('on')
+      b.style.display = 'none'
+    }
+  for (const b of $$('.tool-out-toggle'))
+    b.onclick = (e) => {
+      e.stopPropagation()
+      const tb = b.closest('.tool-block')?.querySelector('.tool-block-body')
+      if (tb) b.classList.toggle('on', tb.classList.toggle('on'))
+    }
+  for (const b of $$('[data-pane="transcript"] .msg-more'))
+    b.onclick = () => {
+      const on = b.previousElementSibling?.classList.toggle('on')
+      b.textContent = on ? 'Show less ↑' : 'Show more ↓'
+      refreshSearch()
+    }
+
+  // ---- Navigation: the turn stepper, scroll-spy, outline, error stepper ----
+  let curTurn = 0
+  // A jump sets the indicator itself; mute the spy for the smooth scroll.
+  let spyMuted = false
+  let muteTimer = 0
+  function muteSpy() {
+    spyMuted = true
+    window.clearTimeout(muteTimer)
+    muteTimer = window.setTimeout(() => {
+      spyMuted = false
+    }, 700)
+  }
+  function updateIndicator(k: number) {
+    if (!userTurns.length) return
+    curTurn = k
+    const pos = $('.tx-turn-pos')
+    if (pos) pos.textContent = String(k + 1)
+    const now = $('.tx-now')
+    if (now) now.textContent = '#' + (k + 1) + ' · ' + clipLine(userTurns[k]!.text, 130)
+    for (const it of $$('.tx-ol-item')) it.classList.toggle('cur', it.getAttribute('data-k') === String(k))
+  }
+  function jumpToTurn(k: number) {
+    if (!userTurns.length) return
+    k = Math.max(0, Math.min(userTurns.length - 1, k))
+    updateIndicator(k)
+    muteSpy()
+    const el = byId('txt-' + userTurns[k]!.i)
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      flashEl(el)
+    }
+  }
+  /** The last prompt whose top has passed under the sticky header. */
+  function spy() {
+    if (spyMuted) return
+    const pane = $('[data-pane="transcript"]')
+    if (!pane || !pane.classList.contains('on') || !userTurns.length) return
+    const headEl = $('.drawer-head')
+    const line = (headEl ? headEl.getBoundingClientRect().bottom : 0) + 20
+    let cur = 0
+    for (let k = 0; k < userTurns.length; k++) {
+      const el = byId('txt-' + userTurns[k]!.i)
+      if (el && el.getBoundingClientRect().top <= line) cur = k
+      else break
+    }
+    if (drawer.scrollTop + drawer.clientHeight >= drawer.scrollHeight - 2) cur = userTurns.length - 1
+    if (cur !== curTurn) updateIndicator(cur)
+  }
+  let spyRAF = 0
+  const onScroll = () => {
+    if (!spyRAF)
+      spyRAF = requestAnimationFrame(() => {
+        spyRAF = 0
+        spy()
+      })
+  }
+  drawer.addEventListener('scroll', onScroll)
+  const tp = $('.tx-turn-prev')
+  const tn = $('.tx-turn-next')
+  if (tp) tp.onclick = () => jumpToTurn(curTurn - 1)
+  if (tn) tn.onclick = () => jumpToTurn(curTurn + 1)
+
+  const olBtn = $('.tx-ol-btn')
+  const olPanel = $('.tx-outline')
+  if (olBtn && olPanel)
+    olBtn.onclick = () => {
+      const open = olPanel.classList.toggle('on')
+      olBtn.classList.toggle('on')
+      if (open) $<HTMLInputElement>('.tx-ol-search-input')?.focus()
+    }
+  // Close the outline on a click outside it.
+  const onDocDown = (e: MouseEvent) => {
+    if (olPanel?.classList.contains('on') && !(e.target as Element).closest('.tx-ol-wrap')) {
+      olPanel.classList.remove('on')
+      olBtn?.classList.remove('on')
+    }
+  }
+  document.addEventListener('mousedown', onDocDown)
+  function wireOutline() {
+    for (const it of $$('.tx-ol-item'))
+      it.onclick = () => {
+        olPanel?.classList.remove('on')
+        olBtn?.classList.remove('on')
+        jumpToTurn(parseInt(it.getAttribute('data-k') || '0', 10))
+      }
+    const si = $<HTMLInputElement>('.tx-ol-search-input')
+    if (si) {
+      si.oninput = () => filterOutline(si.value)
+      si.onkeydown = (e) => {
+        if (e.key === 'Enter') $('.tx-ol-item:not(.tx-ol-hide)')?.click()
+      }
+    }
+  }
+  wireOutline()
+  if (userTurns.length) updateIndicator(0)
+
+  /** Reveal an error panel, opening a collapsed run of calls if it sits in one. */
+  function revealErr(anchor: string) {
+    const el = byId('txerr-' + anchor)
+    if (!el) return
+    const rest = el.closest('.tool-rest')
+    if (rest && !rest.classList.contains('on')) {
+      rest.classList.add('on')
+      const mb = rest.nextElementSibling as HTMLElement | null
+      if (mb && mb.classList.contains('tool-more')) mb.style.display = 'none'
+    }
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    flashOnSettle(el)
+  }
+  let errIdx = -1
+  function gotoErr(next: number) {
+    if (!errIds.length) return
+    errIdx = ((next % errIds.length) + errIds.length) % errIds.length
+    const pos = $('.tx-err-pos')
+    if (pos) pos.textContent = String(errIdx + 1)
+    revealErr(errIds[errIdx]!)
+  }
+  const ep = $('.tx-err-prev')
+  const en = $('.tx-err-next')
+  if (ep) ep.onclick = () => gotoErr(errIdx - 1)
+  if (en) en.onclick = () => gotoErr(errIdx + 1)
+
+  // ---- Search: on Enter, highlight and step through the active thread ----
+  const SEARCH_MIN = 2
+  const SEARCH_CAP = 100
+  let searchMatches: HTMLElement[] = []
+  let searchIdx = -1
+  let searchCapped = false
+  let lastSearched: string | null = null
+  const searchInput = $<HTMLInputElement>('.tx-search-input')
+
+  function updateSearchUI(pos: number, total: number) {
+    const p = $('.tx-search-pos')
+    if (p) p.textContent = String(pos)
+    const tt = $('.tx-search-total')
+    if (tt) tt.textContent = total + (searchCapped ? '+' : '')
+  }
+  function clearHighlights() {
+    for (const m of $$('[data-pane="transcript"] .tx-hl')) {
+      const parent = m.parentNode
+      if (!parent) continue
+      parent.replaceChild(document.createTextNode(m.textContent || ''), m)
+      parent.normalize()
+    }
+    searchMatches = []
+    searchIdx = -1
+    searchCapped = false
+  }
+  function expandAncestors(el: Element) {
+    const tb = el.closest('.tool-block-body')
+    if (tb && !tb.classList.contains('on')) {
+      tb.classList.add('on')
+      tb.parentElement?.querySelector('.tool-out-toggle')?.classList.add('on')
+    }
+    for (const sel of ['.msg', '.tool-rest', '.dl-rest', '.tool-block-cmd.collapsible']) {
+      const anc = el.closest(sel)
+      if (anc && !anc.classList.contains('on')) anc.classList.add('on')
+    }
+  }
+  function jumpToSearchMatch(idx: number) {
+    if (!searchMatches.length) return
+    if (searchIdx >= 0) searchMatches[searchIdx]?.classList.remove('active')
+    searchIdx = ((idx % searchMatches.length) + searchMatches.length) % searchMatches.length
+    const mark = searchMatches[searchIdx]!
+    mark.classList.add('active')
+    expandAncestors(mark)
+    mark.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    updateSearchUI(searchIdx + 1, searchMatches.length)
+  }
+  function transcriptSearch(query: string) {
+    clearHighlights()
+    lastSearched = query
+    const sg = $('.tx-search')
+    if (query.length < SEARCH_MIN) {
+      sg?.classList.remove('on')
+      updateSearchUI(0, 0)
+      return
+    }
+    sg?.classList.add('on')
+    const pane = $('[data-pane="transcript"] .tx-scope-pane.on')
+    if (!pane) return
+    const lowerQ = query.toLowerCase()
+    const qLen = query.length
+    const walker = document.createTreeWalker(pane, NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        const el = n.parentElement
+        if (!el) return NodeFilter.FILTER_ACCEPT
+        // Search the full text of a long message or command, never its preview.
+        if (el.closest('.msg-prev')) return NodeFilter.FILTER_REJECT
+        if (el.closest('.tool-cmd-pre')) {
+          const cmdWrap = el.closest('.tool-block-cmd.collapsible')
+          if (cmdWrap && cmdWrap.querySelector('.tool-cmd-full')) return NodeFilter.FILTER_REJECT
+        }
+        return NodeFilter.FILTER_ACCEPT
+      },
+    })
+    const textNodes: Node[] = []
+    while (walker.nextNode()) textNodes.push(walker.currentNode)
+    for (let ni = 0; ni < textNodes.length && searchMatches.length < SEARCH_CAP; ni++) {
+      const node = textNodes[ni]!
+      const lower = (node.textContent || '').toLowerCase()
+      const offsets: number[] = []
+      let idx = lower.indexOf(lowerQ)
+      while (idx !== -1) {
+        offsets.push(idx)
+        idx = lower.indexOf(lowerQ, idx + qLen)
+      }
+      const nodeMarks: HTMLElement[] = []
+      for (let k = offsets.length - 1; k >= 0; k--) {
+        const range = document.createRange()
+        range.setStart(node, offsets[k]!)
+        range.setEnd(node, offsets[k]! + qLen)
+        const mark = document.createElement('mark')
+        mark.className = 'tx-hl'
+        range.surroundContents(mark)
+        nodeMarks.unshift(mark)
+      }
+      searchMatches = searchMatches.concat(nodeMarks)
+    }
+    searchCapped = searchMatches.length >= SEARCH_CAP
+    updateSearchUI(searchMatches.length ? 1 : 0, searchMatches.length)
+    if (searchMatches.length) jumpToSearchMatch(0)
+  }
+  function refreshSearch() {
+    const q = searchInput?.value.trim()
+    if (q) transcriptSearch(q)
+  }
+  if (searchInput) {
+    searchInput.oninput = () => {
+      if (!searchInput.value.trim()) transcriptSearch('')
+    }
+    searchInput.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        const q = searchInput.value.trim()
+        if (q !== lastSearched) transcriptSearch(q)
+        else if (searchMatches.length) jumpToSearchMatch(searchIdx + (e.shiftKey ? -1 : 1))
+      }
+      if (e.key === 'Escape') {
+        searchInput.value = ''
+        transcriptSearch('')
+        searchInput.blur()
+      }
+    }
+  }
+  const spBtn = $('.tx-search-prev')
+  const snBtn = $('.tx-search-next')
+  const sxBtn = $('.tx-search-x')
+  if (spBtn) spBtn.onclick = () => jumpToSearchMatch(searchIdx - 1)
+  if (snBtn) snBtn.onclick = () => jumpToSearchMatch(searchIdx + 1)
+  if (sxBtn)
+    sxBtn.onclick = () => {
+      if (searchInput) searchInput.value = ''
+      transcriptSearch('')
+    }
+
+  // ---- Subagent threads: switch, open from a spawning call, link back ----
+  function switchScope(key: string) {
+    if (!scopeByKey[key]) key = 'main'
+    if (key === activeScope) return
+    activeScope = key
+    userTurns = scopeByKey[key]!.userTurns
+    errIds = scopeByKey[key]!.errIds
+    errIdx = -1
+    curTurn = 0
+    if (searchInput) searchInput.value = ''
+    clearHighlights()
+    updateSearchUI(0, 0)
+    for (const b of $$('.tx-scope-btn')) b.classList.toggle('on', b.getAttribute('data-scope') === key)
+    // Reveal a collapsed pill list if the active thread's pill is tucked away.
+    const sb = $('.tx-scopes')
+    const activeBtn = $('.tx-scope-btn.on')
+    if (sb && sb.classList.contains('collapsed') && activeBtn && activeBtn.classList.contains('tx-scope-extra')) {
+      sb.classList.remove('collapsed')
+      const mb = $('.tx-scope-more')
+      if (mb) mb.textContent = 'show less'
+    }
+    for (const p of $$('.tx-scope-pane')) p.classList.toggle('on', p.getAttribute('data-scope') === key)
+    const tt = $('.tx-turn-total')
+    if (tt) tt.textContent = String(userTurns.length)
+    const et = $('.tx-err-total')
+    if (et) et.textContent = String(errIds.length)
+    const ep2 = $('.tx-err-pos')
+    if (ep2) ep2.textContent = '—'
+    if (olPanel) olPanel.innerHTML = outlineHtml(userTurns)
+    wireOutline()
+    drawer.scrollTop = 0
+    if (userTurns.length) updateIndicator(0)
+    else {
+      const pos = $('.tx-turn-pos')
+      if (pos) pos.textContent = '0'
+      const now = $('.tx-now')
+      if (now) now.textContent = ''
+    }
+    syncHeadH()
+  }
+  for (const b of $$('.tx-scope-btn')) b.onclick = () => switchScope(b.getAttribute('data-scope') || 'main')
+  const scopeMoreEl = $('.tx-scope-more')
+  if (scopeMoreEl)
+    scopeMoreEl.onclick = () => {
+      const sb = $('.tx-scopes')
+      if (!sb) return
+      const collapsed = sb.classList.toggle('collapsed')
+      scopeMoreEl.textContent = collapsed ? scopeMoreEl.getAttribute('data-more') || '' : 'show less'
+      syncHeadH()
+    }
+  for (const b of $$('.tx-spawn, .tool-block.agent .tool-block-row'))
+    b.onclick = (e) => {
+      e.stopPropagation()
+      switchScope(b.getAttribute('data-agent') || 'main')
+    }
+  for (const b of $$('.tx-sub-back'))
+    b.onclick = () => {
+      switchScope('main')
+      requestAnimationFrame(() => {
+        const el = byId('txspawn-' + (b.getAttribute('data-agent') || ''))
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          flashEl(el)
+        }
+      })
+    }
+
+  showTab(hasTx ? 'transcript' : 'summary')
+
+  return () => {
+    drawer.removeEventListener('scroll', onScroll)
+    document.removeEventListener('mousedown', onDocDown)
+    window.clearTimeout(muteTimer)
+    if (spyRAF) cancelAnimationFrame(spyRAF)
+    body.innerHTML = ''
+  }
+}
