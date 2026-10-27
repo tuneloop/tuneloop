@@ -96,9 +96,9 @@ overlap before relying on it.
   - Rows captured before this have no `key_id`. Readers fall back to
     `key_prefix` within the org, the join `usage.ts` uses today.
 - **The control plane is the only place keys are minted.**
-  - Members mint and revoke their own keys. Owners and admins mint for anyone
-    in the org and revoke any key in it. The mint path refuses a user outside
-    the org.
+  - Every role mints keys only for themselves, scoped to the authenticated
+    creator. The mint API takes no user id. Members revoke their own keys;
+    owners and admins may revoke any key in the org.
   - The keys screen shows each key's user.
   - `router keys` and `router orgs` are removed, along with the Rust mint
     path. `scripts/gateway.py` seeds its org and key with SQL.

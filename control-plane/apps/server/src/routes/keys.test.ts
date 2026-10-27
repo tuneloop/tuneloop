@@ -129,7 +129,7 @@ describe('what each role may do', () => {
 
   it('a member is refused a key for anyone else', async () => {
     const refused = await mint(member, { name: 'sneaky', userId: admin.userId })
-    expect(refused.statusCode).toBe(403)
+    expect(refused.statusCode).toBe(400)
     const after = (await list(owner)).json() as { keys: Array<{ name: string }> }
     expect(after.keys.some((k) => k.name === 'sneaky')).toBe(false)
   })
@@ -157,23 +157,29 @@ describe('every key belongs to a user', () => {
     return ((await list(owner)).json() as Listed).keys.find((k) => k.id === id)?.user
   }
 
-  it('belongs to whoever minted it when no user is named', async () => {
-    const { id } = (await mint(admin, { name: 'admin-own' })).json() as { id: string }
-    expect(await userOf(id)).toMatchObject({ id: admin.userId, email: admin.email })
-    const row = await h.db.get<{ userId: string }>(`SELECT user_id AS "userId" FROM api_keys WHERE id = $1`, [id])
-    expect(row?.userId).toBe(admin.userId)
+  it('belongs to its authenticated creator at every role', async () => {
+    for (const creator of [owner, admin, member]) {
+      const minted = await mint(creator, { name: `${creator.userId}-own` })
+      expect(minted.statusCode).toBe(201)
+      const { id } = minted.json() as { id: string }
+      expect(await userOf(id)).toMatchObject({ id: creator.userId, email: creator.email })
+      const row = await h.db.get<{ userId: string }>(`SELECT user_id AS "userId" FROM api_keys WHERE id = $1`, [id])
+      expect(row?.userId).toBe(creator.userId)
+    }
   })
 
-  it('an admin mints for a member, and the key is theirs', async () => {
-    const minted = await mint(admin, { name: 'for-member', userId: member.userId })
-    expect(minted.statusCode).toBe(201)
-    const { id } = minted.json() as { id: string }
-    expect(await userOf(id)).toMatchObject({ id: member.userId, email: member.email })
+  it('refuses an explicit holder at every role, including admins and owners', async () => {
+    for (const creator of [owner, admin, member]) {
+      const refused = await mint(creator, { name: 'for-somebody-else', userId: member.userId })
+      expect(refused.statusCode).toBe(400)
+    }
+    const after = (await list(owner)).json() as { keys: Array<{ name: string }> }
+    expect(after.keys.some((key) => key.name === 'for-somebody-else')).toBe(false)
   })
 
   it('refuses a user this organization does not have', async () => {
     const refused = await mint(owner, { name: 'for-nobody', userId: 'u_nobody' })
-    expect(refused.statusCode).toBe(404)
+    expect(refused.statusCode).toBe(400)
     const after = (await list(owner)).json() as { keys: Array<{ name: string }> }
     expect(after.keys.some((k) => k.name === 'for-nobody')).toBe(false)
   })
@@ -194,6 +200,20 @@ describe('every key belongs to a user', () => {
     expect(removed.statusCode).toBe(200)
     const after = (await list(owner)).json() as { keys: Array<{ id: string; state: string }> }
     expect(after.keys.find((k) => k.id === id)?.state).toBe('revoked')
+  })
+
+  it('refuses minting for a pending invitee', async () => {
+    const invited = await as(h.app, owner, {
+      method: 'POST',
+      url: '/api/members/invite',
+      payload: { email: 'withdrawn@keys.test', role: 'member' },
+    })
+    expect(invited.statusCode).toBe(201)
+    const { userId } = invited.json() as { userId: string }
+    const minted = await mint(admin, { name: 'pending-member', userId })
+    expect(minted.statusCode).toBe(400)
+    const after = (await list(owner)).json() as { keys: Array<{ name: string }> }
+    expect(after.keys.some((key) => key.name === 'pending-member')).toBe(false)
   })
 })
 

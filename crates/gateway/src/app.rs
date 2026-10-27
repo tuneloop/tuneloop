@@ -5603,6 +5603,100 @@ providers:
         assert_eq!(recorded.in_flight.upstream_wire, "anthropic_messages");
     }
 
+    /// Moonshot answers Responses under `/v1` and Messages under
+    /// `/anthropic/v1`, on one host. Each caller is relayed to the address its
+    /// own wire has, with the path it sent and nothing stripped, and the
+    /// credential in the wire's own header.
+    #[tokio::test]
+    async fn each_wire_is_relayed_to_the_address_its_provider_serves_it_at() {
+        use tower::ServiceExt;
+
+        type Seen = Arc<std::sync::Mutex<Vec<(String, HeaderMap)>>>;
+        let seen: Seen = Arc::default();
+        let hit = |path: &'static str, seen: Seen, reply: &'static str| {
+            post(move |headers: HeaderMap| async move {
+                seen.lock().unwrap().push((path.to_string(), headers));
+                ([(http::header::CONTENT_TYPE, "application/json")], reply)
+            })
+        };
+        let stub = Router::new()
+            .route(
+                "/anthropic/v1/messages",
+                hit(
+                    "/anthropic/v1/messages",
+                    seen.clone(),
+                    r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#,
+                ),
+            )
+            .route(
+                "/v1/responses",
+                hit(
+                    "/v1/responses",
+                    seen.clone(),
+                    r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":3,"output_tokens":1}}"#,
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: moonshot\n    wire: openai_responses\n    base_url: http://127.0.0.1:{port}\n    credential: {{kind: api_key, key: {{nonce: '00', ciphertext: '00'}}}}\n    models: [{{id: m, upstream_id: m, other_wires: [{{wire: anthropic_messages, base_url: 'http://127.0.0.1:{port}/anthropic'}}]}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("moonshot-key".to_string()))
+            .unwrap();
+        let (capture, _records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        for (path, body) in [
+            (
+                "/v1/messages",
+                r#"{"model":"moonshot/m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            ("/v1/responses", r#"{"model":"moonshot/m","input":"hi"}"#),
+        ] {
+            let request = http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(GATEWAY_KEY_HEADER, TEST_KEY)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+        }
+        server.abort();
+
+        let seen = seen.lock().unwrap();
+        let paths: Vec<&str> = seen.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["/anthropic/v1/messages", "/v1/responses"]);
+        let (_, messages) = &seen[0];
+        assert_eq!(messages.get("x-api-key").unwrap(), "moonshot-key");
+        assert!(messages.get("authorization").is_none());
+        let (_, responses) = &seen[1];
+        assert_eq!(
+            responses.get("authorization").unwrap(),
+            "Bearer moonshot-key"
+        );
+    }
+
     // ---- Non-streaming requests to a translated model ----------------------
 
     /// What one `stream: false` call through a translated upstream came to.

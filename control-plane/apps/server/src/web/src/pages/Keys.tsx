@@ -7,7 +7,7 @@
  *
  * Every key belongs to a person, and is how that person's requests are
  * attributed to them. Anyone mints and revokes their own; an owner or admin
- * also picks whose key it is, and revokes anyone's. The server refuses the rest
+ * also revokes anyone's. The server refuses the rest
  * regardless, and a hidden control is a courtesy rather than the rule.
  *
  * Two things this screen has to say out loud, because both read as bugs
@@ -16,7 +16,7 @@
  * its hash was stored.
  */
 import { useCallback, useEffect, useState } from 'react'
-import { keys as keysApi, members as membersApi, type GatewayKey, type Member, type MintedKey } from '@/lib/api'
+import { keys as keysApi, type GatewayKey, type MintedKey } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Panel } from '@/components/ui/panel'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -40,8 +40,6 @@ export function Keys() {
   const [minted, setMinted] = useState<MintedKey | null>(null)
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
-  /** Who a key can be minted for. Only an owner or admin is offered a choice. */
-  const [people, setPeople] = useState<Member[]>([])
 
   const canManage = me?.user.role === 'owner' || me?.user.role === 'admin'
 
@@ -54,14 +52,6 @@ export function Keys() {
       setError(err as Error)
     }
   }, [])
-
-  useEffect(() => {
-    if (!canManage) return
-    membersApi
-      .list()
-      .then((answer) => setPeople(answer.members))
-      .catch((err) => setError(err as Error))
-  }, [canManage])
 
   useEffect(() => {
     void load()
@@ -91,7 +81,7 @@ export function Keys() {
             <CardDescription>
               The value is shown once — only its hash is stored, so it cannot be shown again. A new key
               starts working within {reconcileSeconds} seconds, when the gateway next reloads. Requests
-              made with it are attributed to the person it belongs to.
+              made with it are attributed to you.
             </CardDescription>
           </CardHeader>
           <CardBody>
@@ -103,12 +93,10 @@ export function Keys() {
                 const name = String(form.get('name') ?? '')
                 const choice = String(form.get('expiry') ?? 'never')
                 const days = EXPIRY_CHOICES.find((c) => c.value === choice)?.days ?? null
-                const owner = form.get('user')
-                const userId = owner ? String(owner) : undefined
                 void run(async () => {
                   setMinted(null)
                   setCopied(false)
-                  setMinted(await keysApi.create(name, days, userId))
+                  setMinted(await keysApi.create(name, days))
                 })
                 event.currentTarget.reset()
               }}
@@ -118,20 +106,6 @@ export function Keys() {
                   <Input name="name" required maxLength={64} placeholder="laptop, CI, staging" />
                 </Field>
               </div>
-              {canManage && (
-                <div className="sm:w-56">
-                  <Field label="For">
-                    <Select name="user" defaultValue={me.user.id}>
-                      {people.length === 0 && <option value={me.user.id}>{me.user.email}</option>}
-                      {people.map((person) => (
-                        <option key={person.id} value={person.id}>
-                          {person.email}
-                        </option>
-                      ))}
-                    </Select>
-                  </Field>
-                </div>
-              )}
               <div className="sm:w-40">
                 <Field label="Expires">
                   <Select name="expiry" defaultValue="never">

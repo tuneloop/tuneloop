@@ -138,9 +138,9 @@ export interface MintedKey extends GatewayKey {
 
 export const keys = {
   list: () => api.get<{ keys: GatewayKey[]; reconcileSeconds: number }>('/api/keys'),
-  /** `userId` absent mints the viewer's own key, the only kind a member may. */
-  create: (name: string, expiresInDays: number | null, userId?: string) =>
-    api.post<MintedKey & { reconcileSeconds: number }>('/api/keys', { name, expiresInDays, userId }),
+  /** Every key belongs to the authenticated creator. */
+  create: (name: string, expiresInDays: number | null) =>
+    api.post<MintedKey & { reconcileSeconds: number }>('/api/keys', { name, expiresInDays }),
   revoke: (id: string) =>
     api.post<{ ok: true; alreadyRevoked: boolean; reconcileSeconds: number }>(
       `/api/keys/${encodeURIComponent(id)}/revoke`,

@@ -38,17 +38,12 @@ export function canReadConfig(viewer: Viewer): boolean {
 /**
  * Read the organization's usage and spend.
  *
- * Every role, and that is a departure from `docs/control-plane.md`'s sketch,
- * which says a member reads *own* usage. It could not be implemented as
- * written: a captured request carries no person. It carries a `key_prefix`,
- * and a gateway key belongs to the organization rather than to whoever minted
- * it -- it is pasted into a shared config, used by CI, and rotated by whoever
- * is on call. Scoping a member to keys they created would show nothing at all
- * in the ordinary case where an admin minted every key, which is a feature
- * that reads as broken rather than as restricted.
+ * Every role, a departure from `docs/control-plane.md`'s sketch of own usage.
+ * Keys now identify their creators, but this screen still shows organization
+ * spend, including older requests attributed only by their key prefix.
  *
- * What a member still cannot do is see a credential, mint a key or change a
- * configuration. Usage is the evidence of what the organization spent, and
+ * A member cannot see provider credentials or change configuration. Usage is
+ * the evidence of what the organization spent, and
  * somebody who cannot see it cannot tell you it is wrong.
  */
 export function canReadUsage(viewer: Viewer): boolean {
@@ -90,23 +85,10 @@ export function canReadKeys(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'member')
 }
 
-/** Mint and revoke gateway keys for anyone in the organization. A member
- * cannot; a member holds their own keys and nobody else's (`canMintKeyFor`). */
+/** Revoke anyone's gateway keys in the organization. Minting is always scoped
+ * to the authenticated creator, at every role. */
 export function canManageKeys(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'admin')
-}
-
-/**
- * Mint a gateway key belonging to `userId`.
- *
- * Every role may mint their own. A key is how a person's work through the
- * gateway is attributed to them (docs/session-analytics.md, E0), so a person
- * who cannot hold a key of their own cannot be told apart from whoever minted
- * one for them. Whether `userId` is in the organization is the route's
- * question; this is pure.
- */
-export function canMintKeyFor(viewer: Viewer, userId: string): boolean {
-  return userId === viewer.userId || canManageKeys(viewer)
 }
 
 /** Revoke a key: its holder may, and so may anyone who manages keys. */

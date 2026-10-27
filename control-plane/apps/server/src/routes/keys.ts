@@ -20,8 +20,8 @@
  *   organization to act on cannot be told the wrong one.
  * - **Every key belongs to a user**, and that is how a request through the
  *   gateway is attributed to a person (docs/session-analytics.md, E0). Anyone
- *   mints and revokes their own; an owner or admin, anyone's. A `userId` names
- *   someone in the session's organization or is a 404, like the member routes.
+ *   mints their own, scoped to the authenticated creator. A holder revokes
+ *   their own keys; an owner or admin may revoke anyone's in the organization.
  *
  * Revoke rather than delete, and there is deliberately no delete: `requests`
  * carries `key_prefix` with no foreign key here, so removing a row turns every
@@ -31,12 +31,10 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import {
-  canMintKeyFor,
   canReadKeys,
   canRevokeKey,
   createKey,
   findKeyHolder,
-  findOrgUser,
   listKeys,
   revokeKey,
   MAX_EXPIRY_DAYS,
@@ -71,10 +69,7 @@ const CreateBody = z.object({
     .max(MAX_EXPIRY_DAYS, `expiry is at most ${MAX_EXPIRY_DAYS} days`)
     .nullable()
     .default(null),
-  /** Whose key. Absent means the viewer's own, which is the only one a member
-   * may mint. */
-  userId: z.string().trim().min(1).optional(),
-})
+}).strict()
 
 function policyViewer(request: FastifyRequest): Viewer {
   const v = viewerOf(request)
@@ -135,19 +130,13 @@ export function registerKeyRoutes(app: FastifyInstance, deps: KeyDeps): void {
       return reply.code(400).send({ error: body.error.issues[0]?.message ?? 'invalid request' })
     }
     const viewer = policyViewer(request)
-    const userId = body.data.userId ?? viewer.userId
-    if (!canMintKeyFor(viewer, userId)) {
-      return reply.code(403).send({ error: 'a member can mint keys only for themselves' })
-    }
-    if (userId !== viewer.userId && !(await findOrgUser(deps.db, viewer.orgId, userId))) {
-      return reply.code(404).send({ error: 'no such member' })
-    }
     const created = await createKey(deps.db, {
       orgId: viewer.orgId,
-      userId,
+      userId: viewer.userId,
       name: body.data.name,
       expiresInDays: body.data.expiresInDays,
     })
+    if (!created) return reply.code(404).send({ error: 'no such member' })
     return reply.code(201).send({
       ...publicKey(created, Date.now()),
       key: created.raw,

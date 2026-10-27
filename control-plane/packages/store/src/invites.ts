@@ -17,6 +17,7 @@
 import { createHash } from 'node:crypto'
 import type { DB, PgHandle } from './db'
 import { newInviteId, newSecret } from './ids'
+import { revokeUserKeys } from './keys'
 import { claimPendingUser, createPendingUser, normalizeEmail, type ClaimResult, type OrgRole } from './users'
 
 /** How long an invitation stays claimable. */
@@ -168,10 +169,14 @@ export async function listOutstandingInvites(db: DB, orgId: string): Promise<Inv
  * Withdraw an invitation, by deleting the pending account it claims -- the
  * invite row cascades. Scoped to the org and guarded on `pending`, so this can
  * never remove somebody who has already accepted; removing a member is
- * `deleteMember`, a different action with a different confirmation.
+ * `deleteMember`, a different action with a different confirmation. Like
+ * member removal, delete before revoking keys to serialize against minting.
  */
 export async function revokeInvite(db: DB, orgId: string, userId: string): Promise<boolean> {
-  return (
-    (await db.run(`DELETE FROM users WHERE id = $1 AND org_id = $2 AND status = 'pending'`, [userId, orgId])) > 0
-  )
+  return db.tx(async (tx) => {
+    const removed = await tx.run(`DELETE FROM users WHERE id = $1 AND org_id = $2 AND status = 'pending'`, [userId, orgId])
+    if (removed === 0) return false
+    await revokeUserKeys(tx, orgId, userId)
+    return true
+  })
 }
