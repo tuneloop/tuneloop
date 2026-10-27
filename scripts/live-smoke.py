@@ -81,6 +81,11 @@ PROVIDERS = {
         "yaml": lambda: "  - id: moonshot\n    type: moonshot\n    api_key_env: MOONSHOT_API_KEY\n",
         "models": ["kimi-k3.1-pro", "kimi-k3"],
     },
+    "deepseek": {
+        "env": ["DEEPSEEK_API_KEY"],
+        "yaml": lambda: "  - id: deepseek\n    type: deepseek\n    api_key_env: DEEPSEEK_API_KEY\n",
+        "models": ["deepseek-v4.1-flash-1017"],
+    },
     "gemini": {
         "env": ["GEMINI_API_KEY"],
         "yaml": lambda: "  - id: gemini\n    type: gemini\n    api_key_env: GEMINI_API_KEY\n",
