@@ -106,6 +106,8 @@ Some hosts serve the *same* model over more than one format, from one base URL a
 }
 ```
 
+DeepSeek has the same layout, at `api.deepseek.com/v1/responses` and `api.deepseek.com/anthropic/v1/messages`.
+
 A caller relayed over one of `other_wires` goes to that entry's address, or to the model's if the entry is bare; every other request, a translated one included, goes to the model's `base_url`. The client's path is appended to either as sent, so neither address ends in `/v1`, and `strip_path_prefix` stays unset: it is the provider's, so it would take `/v1` off the Messages path too. An entry carries its own address and nothing else's, and a model that names a list of its own brings that list's addresses with it (`[]` opts out of all). The two forms mix in one list, and every snapshot written before the object form existed is all bare.
 
 The model's own wire is still `wire` and `base_url`, not an entry of this list. Folding it in, so that a model is a list of `{wire, base_url}` and nothing else, is the tidier end state, but it rewrites `wire`, `other_wires` and the per-model `base_url` together in every published snapshot, and is a change of its own.

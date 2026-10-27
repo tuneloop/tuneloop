@@ -59,11 +59,13 @@ pub enum ProviderType {
     Meta,
     #[serde(rename = "moonshot")]
     Moonshot,
+    #[serde(rename = "deepseek")]
+    DeepSeek,
 }
 
 impl ProviderType {
     /// Every type, for the control plane's type picker.
-    pub const ALL: [ProviderType; 13] = [
+    pub const ALL: [ProviderType; 14] = [
         ProviderType::AnthropicSubscription,
         ProviderType::AnthropicPlatform,
         ProviderType::OpenaiSubscription,
@@ -77,6 +79,7 @@ impl ProviderType {
         ProviderType::Typesafe,
         ProviderType::Meta,
         ProviderType::Moonshot,
+        ProviderType::DeepSeek,
     ];
 
     /// The spelling in a document, and this type's key in `providers.json`.
@@ -97,6 +100,7 @@ impl ProviderType {
             ProviderType::Typesafe => "typesafe",
             ProviderType::Meta => "meta",
             ProviderType::Moonshot => "moonshot",
+            ProviderType::DeepSeek => "deepseek",
         }
     }
 
@@ -930,10 +934,11 @@ mod tests {
                 "{id}"
             );
         }
-        // No other type has a second address, so none names one.
+        // Only Moonshot and DeepSeek have a second address, so no other type
+        // names one.
         for ty in ProviderType::ALL
             .into_iter()
-            .filter(|ty| *ty != ProviderType::Moonshot)
+            .filter(|ty| !matches!(ty, ProviderType::Moonshot | ProviderType::DeepSeek))
         {
             let spec = ty.spec();
             for id in spec.model_ids() {
@@ -984,6 +989,129 @@ mod tests {
                 "{id} is priced under its own key"
             );
         }
+    }
+
+    /// DeepSeek's own platform serves `deepseek-flash`, which the user
+    /// identified (2026-10-27) as the checkpoint Fireworks serves as
+    /// `deepseek-v4.1-flash-1017`. So it is that id here with DeepSeek's name
+    /// upstream, and the compiler sees two hosts for one model. DeepSeek's
+    /// `/v1/models` calls it `DeepSeek-V4.1-Flash`, with a 1,048,576-token
+    /// window. `deepseek-flash` is DeepSeek's alias, so a new checkpoint
+    /// behind it would make this id wrong without any error.
+    ///
+    /// The layout is Moonshot's: one host, one key, two prefixes. Measured
+    /// 2026-10-27 with a key, since every path 401s without one, made-up paths
+    /// included: `/v1/responses` and `/anthropic/v1/messages` answer, and
+    /// `/v1/messages` is a 404. Messages takes `x-api-key` and a bearer alike.
+    ///
+    /// Measured on both wires, 2026-10-27, directly:
+    ///
+    /// - `reasoning_effort_levels`: `none`, `low`, `high` and `max`, the list
+    ///   the user supplied. `/v1/models` lists `low`, `high` and `max`. Every
+    ///   rung from `none` to `max` answers 200 on Responses, and `low` to `max`
+    ///   on Messages, so the list narrows what DeepSeek accepts and refuses
+    ///   nothing. `medium` clamps to `low`.
+    /// - `supports_native_structured_output: false`. Messages answers 200 to
+    ///   `output_config.format` and drops it: "Name a fruit." came back as
+    ///   `Apple.` with 8 prompt tokens, schema or no schema. Responses follows
+    ///   `text.format` (schema-valid JSON, 99 prompt tokens against 41), but
+    ///   routing reads the flag only from `output_config`, so it costs
+    ///   Responses traffic nothing. The classifier does read it on Responses,
+    ///   so this model cannot classify.
+    /// - `verifies_thinking_signatures: false`. Thinking blocks signed with
+    ///   `""` and with junk were both read, and the conversation went on.
+    /// - Nothing to declare: `thinking: adaptive`, and `output_config.effort`
+    ///   alone and with it; `thinking: disabled`; a mid-conversation `system`,
+    ///   read on both wires (the secret word came back, and Responses' prompt
+    ///   tokens add up: 45, 46, 59, 59); Anthropic's `web_search` with and
+    ///   without `max_uses`, run on Messages.
+    /// - Left undeclared: Responses accepts `web_search` and does not run it.
+    ///   Asked twice: once it answered from memory, once it said the tool was
+    ///   not available. The flag covers every wire, so `false` would also drop
+    ///   the search that works on Messages. Moonshot's Pro has the same trade.
+    #[test]
+    fn deepseek_serves_flash_1017_over_responses_and_messages_at_two_addresses() {
+        let deepseek = ProviderType::DeepSeek.spec();
+        assert_eq!(deepseek.wire, Wire::OpenaiResponses);
+        assert_eq!(
+            deepseek.base_url.as_deref(),
+            Some("https://api.deepseek.com")
+        );
+        assert_eq!(deepseek.strip_path_prefix, None);
+        assert!(
+            !deepseek.bearer_auth,
+            "Messages answered a real key sent as x-api-key and as a bearer"
+        );
+        assert_eq!(deepseek.billing, Billing::Metered);
+        assert_eq!(
+            deepseek.model_ids().collect::<Vec<_>>(),
+            ["deepseek-v4.1-flash-1017"]
+        );
+        let flash = deepseek.model("deepseek-v4.1-flash-1017").unwrap();
+        assert_eq!(flash.upstream_id, "deepseek-flash");
+        assert_eq!(flash.wire, None);
+        assert_eq!(
+            flash.other_wires,
+            [OtherWire::At {
+                wire: Wire::AnthropicMessages,
+                base_url: "https://api.deepseek.com/anthropic".into()
+            }]
+        );
+        assert!(flash.context_1m);
+        assert_eq!(
+            flash.capabilities,
+            Capabilities {
+                reasoning_effort_levels: Some(vec![
+                    Effort::None,
+                    Effort::Low,
+                    Effort::High,
+                    Effort::Max
+                ]),
+                supports_native_structured_output: Some(false),
+                verifies_thinking_signatures: Some(false),
+                ..Capabilities::default()
+            }
+        );
+    }
+
+    /// The peak rate, supplied by the user on 2026-10-27. DeepSeek bills peak
+    /// and off-peak hours differently and the table has no time dimension, so
+    /// off-peak traffic is over-priced here and never under.
+    ///
+    /// No write rate: over a three-turn conversation shaped like Claude
+    /// Code's, Messages reported `cache_creation_input_tokens: 0` on every
+    /// turn. It read 6,144 and then 6,272 tokens from cache, and reported the
+    /// rest as `input_tokens`. So a miss is billed as input, and the zero
+    /// buckets fall back to input in `write_at`, as Fireworks' do.
+    #[test]
+    fn deepseek_prices_flash_at_the_peak_rate() {
+        let deepseek = ProviderType::DeepSeek.spec();
+        assert_eq!(deepseek.price_list, "deepseek");
+        let key = deepseek
+            .model("deepseek-v4.1-flash-1017")
+            .unwrap()
+            .price
+            .and_then(|p| p.key);
+        assert_eq!(
+            key.as_deref(),
+            Some("deepseek-v4.1-flash-1017"),
+            "priced as the model it is, not under DeepSeek's alias"
+        );
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row: Vec<Option<f64>> = [
+            "input",
+            "output",
+            "cache_read",
+            "cache_write_5m",
+            "cache_write_1h",
+        ]
+        .iter()
+        .map(|field| prices["deepseek"]["deepseek-v4.1-flash-1017"][*field].as_f64())
+        .collect();
+        assert_eq!(
+            row,
+            [Some(0.3), Some(1.2), Some(0.006), Some(0.0), Some(0.0)]
+        );
     }
 
     /// `Capabilities` is flattened into each entry, and a flatten cannot deny

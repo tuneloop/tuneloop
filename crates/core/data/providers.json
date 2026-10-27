@@ -1150,6 +1150,36 @@
           "verifies_thinking_signatures": false
         }
       ]
+    },
+    "deepseek": {
+      "wire": "openai_responses",
+      "other_wires": [
+        {
+          "wire": "anthropic_messages",
+          "base_url": "https://api.deepseek.com/anthropic"
+        }
+      ],
+      "base_url": "https://api.deepseek.com",
+      "billing": "metered",
+      "price_list": "deepseek",
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash-1017",
+          "upstream_id": "deepseek-flash",
+          "context_1m": true,
+          "price": {
+            "key": "deepseek-v4.1-flash-1017"
+          },
+          "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ],
+          "supports_native_structured_output": false,
+          "verifies_thinking_signatures": false
+        }
+      ]
     }
   }
 }
