@@ -101,6 +101,9 @@ pub struct SystemEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
     pub is_sidechain: bool,
+    /// The subagent whose thread it is in, as on its messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtype: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

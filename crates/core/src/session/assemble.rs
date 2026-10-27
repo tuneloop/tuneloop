@@ -147,6 +147,7 @@ impl Thread {
                 Entry::Mark { subtype, at_ms } => Some(Event::System(SystemEvent {
                     ts: Some(iso8601_of(*at_ms)),
                     is_sidechain: agent.is_some(),
+                    agent_id: agent.map(str::to_string),
                     subtype: Some(subtype.to_string()),
                     text: None,
                 })),
@@ -565,6 +566,7 @@ fn event_of(placed: &Placed, agent: Option<&str>) -> Event {
         Role::Context => Event::System(SystemEvent {
             ts,
             is_sidechain,
+            agent_id,
             subtype: Some("context".into()),
             text: Some(text_of(&blocks)),
         }),
@@ -1656,6 +1658,43 @@ mod tests {
         };
         assert_eq!(subtype.as_deref(), Some("history_branch"));
         assert_eq!(user(&session, 3).text, "now the docs");
+    }
+
+    /// A mark in a subagent's thread says whose thread it is, as its
+    /// messages do: a reader grouping a session by thread would otherwise put
+    /// it on the main thread.
+    #[test]
+    fn a_mark_in_a_subagents_thread_names_the_subagent() {
+        let sub = |at: u64, ask: &str| {
+            let mut t = turn(
+                at,
+                json!([{"role": "user", "content": ask}]),
+                &reply(json!([{"type": "text", "text": "ok"}])),
+            );
+            t.agent_id = Some("ag_1".into());
+            t
+        };
+        let turns = vec![
+            turn(
+                0,
+                json!([ask()]),
+                &reply(json!([{"type": "text", "text": "ok"}])),
+            ),
+            sub(500, "map the inbox"),
+            sub(900, "start over: map the outbox"),
+        ];
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        let marks: Vec<(bool, Option<&str>, Option<&str>)> = session
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::System(s) => {
+                    Some((s.is_sidechain, s.agent_id.as_deref(), s.subtype.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marks, [(true, Some("ag_1"), Some("history_break"))]);
     }
 
     /// A compaction that keeps some of the conversation verbatim -- Codex
