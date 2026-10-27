@@ -145,9 +145,11 @@ export interface CreatedKey extends GatewayKey {
 /**
  * Mint a key for a user in an organization.
  *
- * The caller has established that `userId` is in `orgId` (`findOrgUser`).
- * Nothing in the database can: `users` is the control plane's table and
- * `api_keys` the gateway's, and 026 put no foreign key across that line.
+ * Membership is checked under a user-row lock held through the insert.
+ * Removing the user must wait for that insert to commit before revoking
+ * their keys. If removal wins the lock, there is no user left to mint for.
+ * Returns undefined for a missing, inactive or foreign holder. There is no
+ * foreign key across the two migration ledgers (026).
  *
  * The expiry is computed by Postgres from `now()` rather than by this process,
  * so it cannot land before `created_at` on a machine whose clock disagrees
@@ -160,21 +162,29 @@ export interface CreatedKey extends GatewayKey {
 export async function createKey(
   db: DB,
   input: { orgId: string; userId: string; name: string; expiresInDays: number | null },
-): Promise<CreatedKey> {
-  const minted = mintKey()
-  const ms = input.expiresInDays === null ? null : String(input.expiresInDays * 24 * 60 * 60 * 1000)
-  const row = await db.get<GatewayKey>(
-    `WITH k AS (
-       INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6,
-               CASE WHEN $7::double precision IS NULL THEN NULL
-                    ELSE now() + $7::double precision * interval '1 millisecond' END)
-       RETURNING *
-     )
-     SELECT ${KEY_COLUMNS} FROM k ${WITH_USER}`,
-    [minted.id, input.orgId, input.userId, input.name, minted.prefix, minted.hash, ms],
-  )
-  return { ...row!, raw: minted.raw }
+): Promise<CreatedKey | undefined> {
+  return db.tx(async (tx) => {
+    const holder = await tx.get(
+      `SELECT id FROM users WHERE id = $1 AND org_id = $2 AND status = 'active' FOR KEY SHARE`,
+      [input.userId, input.orgId],
+    )
+    if (!holder) return undefined
+
+    const minted = mintKey()
+    const ms = input.expiresInDays === null ? null : String(input.expiresInDays * 24 * 60 * 60 * 1000)
+    const row = await tx.get<GatewayKey>(
+      `WITH k AS (
+         INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6,
+                 CASE WHEN $7::double precision IS NULL THEN NULL
+                      ELSE now() + $7::double precision * interval '1 millisecond' END)
+         RETURNING *
+       )
+       SELECT ${KEY_COLUMNS} FROM k ${WITH_USER}`,
+      [minted.id, input.orgId, input.userId, input.name, minted.prefix, minted.hash, ms],
+    )
+    return { ...row!, raw: minted.raw }
+  })
 }
 
 /**

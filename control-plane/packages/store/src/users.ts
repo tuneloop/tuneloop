@@ -195,12 +195,15 @@ export async function setRole(db: DB, orgId: string, userId: string, role: OrgRo
 /**
  * Remove a member. Their sessions and any outstanding invite cascade; their
  * gateway keys are revoked in the same transaction, because nothing cascades
- * across to `api_keys` (026).
+ * across to `api_keys` (026). Delete first: it waits for `createKey`'s user
+ * lock, so the following statement sees and revokes every committed mint.
  */
 export async function deleteMember(db: DB, orgId: string, userId: string): Promise<boolean> {
   return db.tx(async (tx) => {
+    const removed = await tx.run(`DELETE FROM users WHERE id = $1 AND org_id = $2`, [userId, orgId])
+    if (removed === 0) return false
     await revokeUserKeys(tx, orgId, userId)
-    return (await tx.run(`DELETE FROM users WHERE id = $1 AND org_id = $2`, [userId, orgId])) > 0
+    return true
   })
 }
 

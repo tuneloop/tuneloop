@@ -241,7 +241,7 @@ describe('a gateway key belongs to one organization and is reachable from no oth
       url: '/api/keys',
       payload: { name: 'for-beta-owner', userId: betaOwner.userId },
     })
-    expect(res.statusCode).toBe(404)
+    expect(res.statusCode).toBe(400)
     const minted = await h.db.get<{ n: number }>(
       `SELECT count(*)::int AS n FROM api_keys WHERE name = 'for-beta-owner'`,
     )
