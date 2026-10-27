@@ -765,8 +765,9 @@ impl Store {
         let source = crate::session::source_of(record.harness.as_deref());
         // `least` and `greatest`, because the writer drains in completion order
         // and several gateways drain their own spools: a request can land after
-        // a newer one. A session with new requests gets its failure count back,
-        // since whatever failed may not be what the new requests hit.
+        // a newer one. A session with a new request -- however late, since it
+        // still makes the session due -- gets its failure count back, since
+        // whatever failed may not be what the new request hits.
         self.client
             .execute(
                 "insert into sessions
@@ -776,8 +777,7 @@ impl Store {
                      captures = sessions.captures + 1,
                      first_request_at = least(sessions.first_request_at, excluded.first_request_at),
                      last_request_at = greatest(sessions.last_request_at, excluded.last_request_at),
-                     rebuild_attempts = case when excluded.last_request_at > sessions.last_request_at
-                                             then 0 else sessions.rebuild_attempts end
+                     rebuild_attempts = 0
                  where sessions.key_id is null
                     or excluded.key_id is null
                     or excluded.key_id = sessions.key_id
@@ -1934,6 +1934,27 @@ mod postgres_backed {
             .await
             .unwrap());
         assert!(claimed_ids(&store).await.is_empty(), "rebuilt and quiet");
+
+        // Received between the two, written only now.
+        insert(&store, in_session("r2", "s1", 5400)).await;
+        assert_eq!(claimed_ids(&store).await, ["s1"]);
+    }
+
+    /// A late request also earns back a session's tries, as a newer one
+    /// does: whatever failed may not be what it brings. Otherwise a session
+    /// out of tries stays out though it now has requests it never saw.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_request_written_late_gives_a_failing_session_its_tries_back() {
+        let (store, _schema) = migrated().await;
+        insert(&store, in_session("r1", "s1", 7200)).await;
+        insert(&store, in_session("r3", "s1", 3600)).await;
+        store
+            .client
+            .execute("update sessions set rebuild_attempts = 5", &[])
+            .await
+            .unwrap();
+        assert!(claimed_ids(&store).await.is_empty(), "out of tries");
 
         // Received between the two, written only now.
         insert(&store, in_session("r2", "s1", 5400)).await;
