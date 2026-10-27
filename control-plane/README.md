@@ -194,9 +194,12 @@ forms still have no drag handle.
 
 ## Gateway keys are minted here
 
-The Keys screen mints the credential a client sends to the *gateway*. It is the one item on
-`docs/control-plane.md`'s onboarding list that used to need a shell — `router keys create --org <id>`
-with `DATABASE_URL` in the environment — and both still work, writing the same rows.
+The Keys screen mints the credential a client sends to the *gateway*, and it is the only place one
+is minted. Every key belongs to a user, and that is how a request through the gateway is attributed
+to a person: every new key belongs to its authenticated creator. The mint API accepts no user id,
+and pending invitees cannot hold new keys. Anyone revokes their own keys; an owner or admin may
+revoke anyone's in the organization. Removing a member revokes their keys, including a mint that
+was already in flight. Withdrawing an invitation also revokes any keys previously assigned to it.
 
 The raw key exists once, in the 201 from `POST /api/keys`. Only its sha256 is stored, so there is no
 route that reads one back and no way to add one: a key that was not copied is revoked and re-minted,
@@ -204,9 +207,9 @@ which costs nothing. Revoking rather than deleting is deliberate — `requests.k
 foreign key here, so a deleted row would leave whatever that key spent attributed to `(unknown key)`
 on the usage screen forever.
 
-Minting and revoking are an admin's; **reading the list is every role's**, because the usage screen
-already reports spend per key, by name, to a member. Refusing the list would hide nothing and would
-put a boundary somewhere it does not hold.
+**Reading the list is every role's**, because the usage screen already reports spend per key, by
+name, to a member. Refusing the list would hide nothing and would put a boundary somewhere it does
+not hold.
 
 A new key and a revocation both reach the gateway on its 30-second reconcile pass, and both answers
 carry `reconcileSeconds` — so a caller driving the API is told what the screen says rather than
@@ -214,8 +217,8 @@ discovering it as an intermittent 401.
 
 ### The key format is written twice
 
-`crates/core/src/keys.rs` mints the same keys for the CLI, and the gateway verifies whichever side
-produced the one it is handed: it looks a sha256 up in a map and has no way to tell. So
+The control plane mints keys and `crates/core/src/keys.rs` hashes them for the gateway, which looks
+the sha256 up in a map. So
 `crates/core/data/key-vectors.json` pins the format across the two, exactly as `sealed-vectors.json`
 pins the sealing, and `pnpm emit-vectors` regenerates both.
 

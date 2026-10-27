@@ -233,7 +233,7 @@ principle and tracks nothing in practice.
 *Closed in C4.* `POST /api/keys`, `POST /api/keys/:id/revoke` and a Keys tab. `canManageKeys` has a
 caller; minting and revoking are an admin's and reading the list is every role's, because the usage
 screen already names these keys to a member and a boundary that does not hold is worse than none.
-`router keys create` still works and writes the same rows.
+`router keys create` was removed in session-analytics E0; the Keys screen is the only minter.
 
 What the entry asked for and C4 did not do is **rename**. A key's name is the only human label on
 what it spent, and fixing a typo still means revoking and re-minting -- which is not the same key,

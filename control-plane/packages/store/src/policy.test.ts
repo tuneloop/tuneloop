@@ -15,6 +15,7 @@ import {
   canManageOrg,
   canReadConfig,
   canReadKeys,
+  canRevokeKey,
   wouldStrandOrg,
   type Viewer,
 } from './policy'
@@ -28,7 +29,7 @@ describe('what each role may do', () => {
     for (const v of [owner, admin, member]) expect(canReadConfig(v)).toBe(true)
   })
 
-  it('a member edits nothing and mints nothing', () => {
+  it('a member cannot edit configuration or manage other members', () => {
     expect(canEditConfig(member)).toBe(false)
     expect(canManageKeys(member)).toBe(false)
     expect(canManageMembers(member)).toBe(false)
@@ -36,17 +37,22 @@ describe('what each role may do', () => {
   })
 
   /**
-   * Seeing which keys exist is not minting one. The split is deliberate and
-   * the reason is on `canReadKeys`: the usage screen already reports spend per
-   * key, by name, to every member -- so refusing the list would hide nothing
-   * and would put a boundary somewhere it does not hold.
+   * Every key belongs to a person, and a person may hold their own: a member
+   * mints and revokes keys for themselves and for nobody else. Seeing which
+   * keys exist is wider still, for the reason on `canReadKeys`.
    */
-  it('a member sees which keys exist and creates none', () => {
+  it('a member reads keys and revokes only their own', () => {
     expect(canReadKeys(member)).toBe(true)
     expect(canManageKeys(member)).toBe(false)
+    expect(canRevokeKey(member, { userId: member.userId })).toBe(true)
+    expect(canRevokeKey(member, { userId: owner.userId })).toBe(false)
+  })
+
+  it('an owner or admin revokes keys for anyone', () => {
     for (const viewer of [admin, owner]) {
       expect(canReadKeys(viewer)).toBe(true)
       expect(canManageKeys(viewer)).toBe(true)
+      expect(canRevokeKey(viewer, { userId: member.userId })).toBe(true)
     }
   })
 

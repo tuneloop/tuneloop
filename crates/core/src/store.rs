@@ -12,7 +12,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls};
 
 use crate::blob::BlobRef;
-use crate::keys::{KeyIdentity, KeyRecord, Minted};
+use crate::keys::KeyIdentity;
 use crate::record::{CaptureRecord, UsageSource};
 
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -115,6 +115,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "025_remedies_applied",
         include_str!("../../../migrations/025_remedies_applied.sql"),
     ),
+    (
+        "026_api_keys_user",
+        include_str!("../../../migrations/026_api_keys_user.sql"),
+    ),
+    (
+        "027_requests_key_id",
+        include_str!("../../../migrations/027_requests_key_id.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -165,16 +173,6 @@ pub enum StoreError {
     },
     #[error("query: {0}")]
     Query(#[source] tokio_postgres::Error),
-}
-
-/// One organization, as `router orgs list` shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OrgRow {
-    pub id: String,
-    pub name: String,
-    pub slug: String,
-    pub active_config_version: Option<i64>,
-    pub versions: i64,
 }
 
 /// One organization and the snapshot it should be running.
@@ -414,6 +412,7 @@ impl Store {
         // `INSERT`.
         all.push(&record.org_id);
         all.push(&remedies_applied);
+        all.push(&record.key_id);
 
         let written =
             self.client
@@ -524,70 +523,6 @@ impl Store {
 
     // ---- gateway keys ----
 
-    /// Mint a key against an organization.
-    ///
-    /// There is no orgless key. A `org_id` naming a row that does not exist is
-    /// refused by the foreign key rather than producing a key that would
-    /// authenticate as a tenant with no configuration behind it.
-    pub async fn create_key(
-        &self,
-        minted: &Minted,
-        name: &str,
-        org_id: &str,
-    ) -> Result<(), StoreError> {
-        self.client
-            .execute(
-                "insert into api_keys (id, org_id, name, prefix, hash)
-                 values ($1, $2, $3, $4, $5)",
-                &[&minted.id, &org_id, &name, &minted.prefix, &minted.hash],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok(())
-    }
-
-    pub async fn list_keys(&self) -> Result<Vec<KeyRecord>, StoreError> {
-        let rows = self
-            .client
-            .query(
-                "select id, org_id, name, prefix, hash,
-                        (extract(epoch from created_at) * 1000)::bigint,
-                        (extract(epoch from expires_at) * 1000)::bigint,
-                        (extract(epoch from revoked_at) * 1000)::bigint
-                 from api_keys order by created_at",
-                &[],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-
-        Ok(rows
-            .iter()
-            .map(|row| KeyRecord {
-                id: row.get(0),
-                org_id: row.get(1),
-                name: row.get(2),
-                prefix: row.get(3),
-                hash: row.get(4),
-                created_at_ms: row.get::<_, i64>(5) as u64,
-                expires_at_ms: row.get::<_, Option<i64>>(6).map(|v| v as u64),
-                revoked_at_ms: row.get::<_, Option<i64>>(7).map(|v| v as u64),
-            })
-            .collect())
-    }
-
-    /// Returns false when no such key exists, or it was already revoked.
-    pub async fn revoke_key(&self, id: &str) -> Result<bool, StoreError> {
-        let n = self
-            .client
-            .execute(
-                "update api_keys set revoked_at = now() where id = $1 and revoked_at is null",
-                &[&id],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok(n > 0)
-    }
-
     /// Every key the gateway should currently hold, with the organization each
     /// one authenticates as.
     ///
@@ -629,46 +564,6 @@ impl Store {
     }
 
     // ---- organizations and published configuration ----
-
-    /// Create an organization.
-    ///
-    /// The control plane does this on signup. It also lives here because the
-    /// gateway requires an organization to exist before a key can name one, and
-    /// a deployment crossing the multi-tenant cutover has to be able to create
-    /// the first one before there is a control plane to create it from.
-    pub async fn create_org(&self, id: &str, name: &str, slug: &str) -> Result<(), StoreError> {
-        self.client
-            .execute(
-                "insert into organizations (id, name, slug) values ($1, $2, $3)",
-                &[&id, &name, &slug],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok(())
-    }
-
-    pub async fn list_orgs(&self) -> Result<Vec<OrgRow>, StoreError> {
-        let rows = self
-            .client
-            .query(
-                "select id, name, slug, active_config_version,
-                        (select count(*) from org_config_versions v where v.org_id = o.id)
-                 from organizations o order by created_at",
-                &[],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok(rows
-            .iter()
-            .map(|row| OrgRow {
-                id: row.get(0),
-                name: row.get(1),
-                slug: row.get(2),
-                active_config_version: row.get(3),
-                versions: row.get(4),
-            })
-            .collect())
-    }
 
     /// Insert a new configuration version and point the organization at it.
     ///
@@ -784,22 +679,6 @@ impl Store {
             })
             .collect())
     }
-
-    /// How a key has actually been used, derived from captured requests rather
-    /// than from a counter the request path would have to maintain.
-    pub async fn key_usage(&self, prefix: &str) -> Result<(i64, Option<i64>), StoreError> {
-        let row = self
-            .client
-            .query_one(
-                "select count(*),
-                        (extract(epoch from max(received_at)) * 1000)::bigint
-                 from requests where key_prefix = $1",
-                &[&prefix],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok((row.get(0), row.get(1)))
-    }
 }
 
 const INSERT: &str = "
@@ -828,14 +707,15 @@ insert into requests (
     classifier_input_tokens, classifier_output_tokens, classifier_cost_usd,
     failover_ms, failover_status,
     -- Appended, not placed beside `key_prefix` where it belongs logically.
-    -- The parameter list below is a 34-element array followed by 34 `push`
+    -- The parameter list below is a 34-element array followed by 35 `push`
     -- calls, so a column inserted anywhere but the end renumbers every
-    -- placeholder after it by hand -- across a `values` list of 68 that are
+    -- placeholder after it by hand -- across a `values` list of 69 that are
     -- matched to their columns by position alone and by nothing the compiler
     -- can check. Append is the one edit that cannot silently shift a value
     -- into the wrong column; every column since has been added here.
     org_id,
-    remedies_applied
+    remedies_applied,
+    key_id
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -856,7 +736,8 @@ insert into requests (
     $62, $63, $64,
     $65, $66,
     $67,
-    $68
+    $68,
+    $69
 )
 on conflict (id) do nothing
 ";
@@ -897,9 +778,9 @@ mod tests {
         );
     }
 
-    /// `INSERT` matches values to columns by **position alone**, over 68 of
+    /// `INSERT` matches values to columns by **position alone**, over 69 of
     /// them, with nothing the compiler can check in between: `insert` builds a
-    /// 34-element array and then pushes 34 more, and the statement lists its
+    /// 34-element array and then pushes 35 more, and the statement lists its
     /// columns in a separate string entirely.
     ///
     /// The failure this guards is quiet. A column added in the middle shifts
@@ -982,7 +863,7 @@ mod tests {
 #[cfg(test)]
 mod postgres_backed {
     use super::*;
-    use crate::keys::mint;
+    use crate::keys::{hash_hex, prefix_of};
 
     /// The constraint a failure names, which is the only part of a Postgres
     /// error that says *which* rule was broken -- `Display` renders every one
@@ -1040,6 +921,36 @@ mod postgres_backed {
             .expect("creating an organization");
     }
 
+    /// A gateway key, inserted the way the control plane mints one. The gateway
+    /// only reads `api_keys`; `keys.ts` is the one writer.
+    struct TestKey {
+        id: String,
+        hash: String,
+        prefix: String,
+    }
+
+    async fn key(
+        store: &Store,
+        org_id: &str,
+        name: &str,
+    ) -> Result<TestKey, tokio_postgres::Error> {
+        let raw = format!("tl_sk_{org_id}_{name}");
+        let key = TestKey {
+            id: format!("k_{name}"),
+            hash: hash_hex(&raw),
+            prefix: prefix_of(&raw),
+        };
+        store
+            .client
+            .execute(
+                "insert into api_keys (id, org_id, user_id, name, prefix, hash)
+                 values ($1, $2, 'u_test', $3, $4, $5)",
+                &[&key.id, &org_id, &name, &key.prefix, &key.hash],
+            )
+            .await?;
+        Ok(key)
+    }
+
     async fn publish(store: &Store, org_id: &str, version: i64, compiled: serde_json::Value) {
         store
             .client
@@ -1055,8 +966,10 @@ mod postgres_backed {
     /// The upgrade as it actually happens: a database that has been running
     /// this gateway, with keys in it, meeting 017-019 for the first time.
     ///
-    /// Constructed by applying everything *except* those three and recording
-    /// them as done, which is the state of every deployment that took `020`.
+    /// Constructed by applying everything *before* those three and recording it
+    /// as done. Everything after them used to be applied too, but `026` reads
+    /// `api_keys.org_id`, which a database without `019` does not have; real
+    /// deployments met the later migrations in order.
     /// The assertion is the destructive one -- keys that predate organizations
     /// are deleted rather than assigned one -- and it is the only statement in
     /// the whole milestone that cannot be undone by deploying the old binary.
@@ -1074,13 +987,8 @@ mod postgres_backed {
             )
             .await
             .expect("the ledger");
-        for (version, sql) in MIGRATIONS {
-            if version.starts_with("017")
-                || version.starts_with("018")
-                || version.starts_with("019")
-            {
-                continue;
-            }
+        let before = |version: &str| version < "017";
+        for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| before(v)) {
             store.client.batch_execute(sql).await.expect(version);
             store
                 .client
@@ -1103,14 +1011,14 @@ mod postgres_backed {
             .expect("a key from before organizations existed");
 
         let applied = store.migrate().await.expect("the upgrade");
+        let outstanding: Vec<String> = MIGRATIONS
+            .iter()
+            .map(|(v, _)| v.to_string())
+            .filter(|v| !before(v))
+            .collect();
         assert_eq!(
-            applied,
-            vec![
-                "017_organizations".to_string(),
-                "018_org_config_versions".to_string(),
-                "019_api_keys_org".to_string(),
-            ],
-            "only the three organization migrations should have been outstanding"
+            applied, outstanding,
+            "everything from the organization migrations on should have been outstanding"
         );
 
         let remaining: i64 = store
@@ -1167,14 +1075,10 @@ mod postgres_backed {
     #[ignore = "needs a postgres; see the module doc"]
     async fn a_key_cannot_name_an_organization_that_does_not_exist() {
         let (store, _schema) = migrated().await;
-        let minted = mint().unwrap();
-        let error = store
-            .create_key(&minted, "laptop", "org_nobody")
+        let error = key(&store, "org_nobody", "laptop")
             .await
-            .expect_err("a key must not hang from nothing");
-        let StoreError::Query(error) = error else {
-            panic!("expected a query error, got: {error:?}");
-        };
+            .err()
+            .expect("a key must not hang from nothing");
         assert_eq!(violated(&error), "api_keys_org_id_fkey");
     }
 
@@ -1185,13 +1089,8 @@ mod postgres_backed {
         org(&store, "org_alpha").await;
         org(&store, "org_beta").await;
 
-        let alpha = mint().unwrap();
-        let beta = mint().unwrap();
-        store
-            .create_key(&alpha, "alpha", "org_alpha")
-            .await
-            .unwrap();
-        store.create_key(&beta, "beta", "org_beta").await.unwrap();
+        let alpha = key(&store, "org_alpha", "alpha").await.unwrap();
+        let beta = key(&store, "org_beta", "beta").await.unwrap();
 
         let active = store.active_keys().await.expect("reading the set");
         let found = |hash: &str| {
@@ -1216,23 +1115,16 @@ mod postgres_backed {
         let (store, _schema) = migrated().await;
         org(&store, "org_alpha").await;
 
-        let revoked = mint().unwrap();
-        let lately = mint().unwrap();
-        let ancient = mint().unwrap();
-        for (key, name) in [
-            (&revoked, "revoked"),
-            (&lately, "lately"),
-            (&ancient, "ancient"),
-        ] {
-            store.create_key(key, name, "org_alpha").await.unwrap();
-        }
-        store.revoke_key(&revoked.id).await.unwrap();
+        let revoked = key(&store, "org_alpha", "revoked").await.unwrap();
+        let lately = key(&store, "org_alpha", "lately").await.unwrap();
+        let ancient = key(&store, "org_alpha", "ancient").await.unwrap();
         store
             .client
             .batch_execute(&format!(
-                "update api_keys set expires_at = now() - interval '1 hour' where id = '{}';
+                "update api_keys set revoked_at = now() where id = '{}';
+                 update api_keys set expires_at = now() - interval '1 hour' where id = '{}';
                  update api_keys set expires_at = now() - interval '30 days' where id = '{}'",
-                lately.id, ancient.id
+                revoked.id, lately.id, ancient.id
             ))
             .await
             .unwrap();
@@ -1371,8 +1263,7 @@ mod postgres_backed {
             )
             .await
             .unwrap();
-        let key = mint().unwrap();
-        store.create_key(&key, "laptop", "org_alpha").await.unwrap();
+        key(&store, "org_alpha", "laptop").await.unwrap();
 
         // Including while the circular pointer is set, which is the case that
         // would deadlock a naive pair of constraints.
@@ -1454,6 +1345,32 @@ mod postgres_backed {
                     .await
                     .unwrap()
             ),
+            None
+        );
+    }
+
+    /// 027's column, written by `insert` from the record: the key a request
+    /// authenticated with, and null for a frame spooled before the gateway
+    /// recorded one.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_key_id_lands_in_its_column() {
+        let (store, _schema) = migrated().await;
+        let keyed = crate::spool::tests::record("keyed", 1_791_564_306_159);
+        let mut older = crate::spool::tests::record("older", 1_791_564_306_160);
+        older.key_id = None;
+        for record in [&keyed, &older] {
+            assert!(store.insert(record, None, None).await.expect("inserts"));
+        }
+
+        let select = "select key_id from requests where id = $1";
+        let key_id = |row: tokio_postgres::Row| row.get::<_, Option<String>>(0);
+        assert_eq!(
+            key_id(store.client.query_one(select, &[&"keyed"]).await.unwrap()).as_deref(),
+            Some("k_test")
+        );
+        assert_eq!(
+            key_id(store.client.query_one(select, &[&"older"]).await.unwrap()),
             None
         );
     }

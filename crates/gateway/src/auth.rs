@@ -180,6 +180,9 @@ pub struct ApiKey {
     /// Whose request this is. The same string every pin, cache and health key
     /// built below is scoped by, and the one stamped on the capture record.
     pub org_id: String,
+    /// `api_keys.id`: which key, exactly. The prefix is not unique, and this is
+    /// what a request is attributed to a user through (`api_keys.user_id`).
+    pub key_id: String,
     /// What serves it: this organization's registry, tier ladder and
     /// classifier. Held by `Arc` so a configuration swapped mid-request does not
     /// change what this request is being served by half way through.
@@ -195,6 +198,7 @@ impl std::fmt::Debug for ApiKey {
         f.debug_struct("ApiKey")
             .field("prefix", &self.prefix)
             .field("org_id", &self.org_id)
+            .field("key_id", &self.key_id)
             .field("version", &self.org.version)
             .finish()
     }
@@ -302,6 +306,7 @@ where
             prefix: key_prefix(&presented.key),
             client_credential,
             org_id: identity.org_id,
+            key_id: identity.key_id,
             org,
         })
     }

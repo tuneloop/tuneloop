@@ -4,8 +4,15 @@ The gateway reads published snapshots from Postgres. It does not read a
 configuration file and it does not accept a key from the environment as
 anything other than a shim, so a check that wants a gateway in front of its
 mock has to create an organization, publish a configuration and mint a key
-first. That is a database and four `router` invocations, and this is the one
-place that knows how.
+first. That is a database, two `router` invocations and two rows written with
+`psql`, and this is the one place that knows how.
+
+**The organization and the key are inserted directly.** The control plane is
+the only thing that creates either in a real deployment, and these checks run
+without it. A key is only a sha256 and a twelve-character prefix to the
+gateway (`crates/core/src/keys.rs`), and its `user_id` names nobody: there is
+no `users` table in a database only `router migrate` has run against, and
+nothing on the request path reads the column.
 
 **Sealing is not done here.** `router publish` reads the same `*_env` variables
 the configuration file names, seals them with the master key, validates the
@@ -24,8 +31,10 @@ published versions, which is a control-plane action with consequences, and not
 something a test harness should be reaching for.
 """
 
+import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -95,6 +104,17 @@ def _router(args, env=None, check=True):
     return result
 
 
+def _psql(sql, *params):
+    """Run one statement, with `:'p1'`-style psql variables for its values."""
+    args = ["psql", database_url(), "-v", "ON_ERROR_STOP=1", "-qAt"]
+    for i, value in enumerate(params, 1):
+        args += ["-v", f"p{i}={value}"]
+    result = subprocess.run(args, input=sql, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise SystemExit(f"psql failed:\n{result.stderr or result.stdout}\n{sql}")
+    return result.stdout
+
+
 def org_id(check):
     """An organization nobody else is using.
 
@@ -126,7 +146,10 @@ def provision(config_yaml, org, env=None):
         _router(["migrate"], env)
         _migrated = True
 
-    _router(["orgs", "create", "--id", org, "--name", org], env)
+    _psql(
+        "insert into organizations (id, name, slug) values (:'p1', :'p1', :'p1');",
+        org,
+    )
 
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
         handle.write(config_yaml)
@@ -136,10 +159,16 @@ def provision(config_yaml, org, env=None):
     finally:
         os.unlink(config_path)
 
-    minted = _router(["keys", "create", "--name", "check", "--org", org], env)
-    key = minted.stdout.strip()
-    if not key.startswith("tl_sk_"):
-        raise SystemExit(f"minting a key produced {key!r}")
+    # The format `control-plane/packages/store/src/keys.ts` mints.
+    key = "tl_sk_" + secrets.token_hex(24)
+    _psql(
+        "insert into api_keys (id, org_id, user_id, name, prefix, hash)"
+        " values (:'p1', :'p2', 'u_check', 'check', :'p3', :'p4');",
+        "k_" + secrets.token_hex(6),
+        org,
+        key[:12],
+        hashlib.sha256(key.encode()).hexdigest(),
+    )
     return key, env
 
 

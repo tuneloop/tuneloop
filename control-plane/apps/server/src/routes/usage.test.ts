@@ -258,14 +258,14 @@ describe('one organization cannot see another', () => {
     // the join condition, one org's key name appears beside another's traffic.
     const SHARED = 'tl_sk_share'
     await h.db.run(
-      `INSERT INTO api_keys (id, org_id, name, prefix, hash, created_at)
-       VALUES ($1, $2, $3, $4, $5, now())`,
-      ['key_rival', other.orgId, 'the rival CI key', SHARED, 'hash-rival'],
+      `INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, now())`,
+      ['key_rival', other.orgId, other.userId, 'the rival CI key', SHARED, 'hash-rival'],
     )
     await h.db.run(
-      `INSERT INTO api_keys (id, org_id, name, prefix, hash, created_at)
-       VALUES ($1, $2, $3, $4, $5, now())`,
-      ['key_ours', owner.orgId, 'our laptop key', SHARED, 'hash-ours'],
+      `INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, now())`,
+      ['key_ours', owner.orgId, owner.userId, 'our laptop key', SHARED, 'hash-ours'],
     )
     await capture({ orgId: owner.orgId, receivedAt: at(8), keyPrefix: SHARED })
 

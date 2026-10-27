@@ -18,18 +18,23 @@
  * - **No `orgId` parameter, anywhere.** Like the member routes, the
  *   organization comes from the session, so a route that cannot be told which
  *   organization to act on cannot be told the wrong one.
+ * - **Every key belongs to a user**, and that is how a request through the
+ *   gateway is attributed to a person (docs/session-analytics.md, E0). Anyone
+ *   mints their own, scoped to the authenticated creator. A holder revokes
+ *   their own keys; an owner or admin may revoke anyone's in the organization.
  *
  * Revoke rather than delete, and there is deliberately no delete: `requests`
  * carries `key_prefix` with no foreign key here, so removing a row turns every
  * dollar that key spent into `(unknown key)` on the usage screen. Revoking
  * stops the key and keeps the label.
  */
-import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
+import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
 import {
-  canManageKeys,
   canReadKeys,
+  canRevokeKey,
   createKey,
+  findKeyHolder,
   listKeys,
   revokeKey,
   MAX_EXPIRY_DAYS,
@@ -55,8 +60,7 @@ const CreateBody = z.object({
   name: z.string().trim().min(1, 'a name is required').max(64, 'a name is at most 64 characters'),
   /**
    * Null is the ordinary case and means no expiry -- the same meaning
-   * `api_keys.expires_at` gives null, and the only kind of key
-   * `router keys create` can mint at all.
+   * `api_keys.expires_at` gives null.
    */
   expiresInDays: z
     .number()
@@ -65,7 +69,7 @@ const CreateBody = z.object({
     .max(MAX_EXPIRY_DAYS, `expiry is at most ${MAX_EXPIRY_DAYS} days`)
     .nullable()
     .default(null),
-})
+}).strict()
 
 function policyViewer(request: FastifyRequest): Viewer {
   const v = viewerOf(request)
@@ -77,8 +81,7 @@ function policyViewer(request: FastifyRequest): Viewer {
  *
  * `state` is derived here rather than in the browser because three columns
  * decide it and the precedence matters: a key that is both revoked and expired
- * reads as revoked, because that is the one somebody did on purpose. The same
- * ordering `router keys list` uses.
+ * reads as revoked, because that is the one somebody did on purpose.
  */
 function publicKey(key: GatewayKey, now: number): Record<string, unknown> {
   const expired = key.expiresAt !== null && now >= key.expiresAt.getTime()
@@ -90,20 +93,11 @@ function publicKey(key: GatewayKey, now: number): Record<string, unknown> {
     expiresAt: key.expiresAt,
     revokedAt: key.revokedAt,
     state: key.revokedAt !== null ? 'revoked' : expired ? 'expired' : 'active',
+    user: { id: key.userId, email: key.userEmail, name: key.userName },
   }
 }
 
 export function registerKeyRoutes(app: FastifyInstance, deps: KeyDeps): void {
-  /** Gate: may this viewer mint or revoke? Sends the reply and returns false,
-   * the `requireX -> boolean` convention the member routes use. */
-  function requireManage(request: FastifyRequest, reply: FastifyReply): boolean {
-    if (!canManageKeys(policyViewer(request))) {
-      reply.code(403).send({ error: 'only an admin or owner can manage gateway keys' })
-      return false
-    }
-    return true
-  }
-
   /**
    * Every key in the organization, revoked ones included.
    *
@@ -131,17 +125,18 @@ export function registerKeyRoutes(app: FastifyInstance, deps: KeyDeps): void {
    * a credential out of the database.
    */
   app.post('/api/keys', async (request, reply) => {
-    if (!requireManage(request, reply)) return
     const body = CreateBody.safeParse(request.body ?? {})
     if (!body.success) {
       return reply.code(400).send({ error: body.error.issues[0]?.message ?? 'invalid request' })
     }
-    const viewer = viewerOf(request)
+    const viewer = policyViewer(request)
     const created = await createKey(deps.db, {
       orgId: viewer.orgId,
+      userId: viewer.userId,
       name: body.data.name,
       expiresInDays: body.data.expiresInDays,
     })
+    if (!created) return reply.code(404).send({ error: 'no such member' })
     return reply.code(201).send({
       ...publicKey(created, Date.now()),
       key: created.raw,
@@ -155,13 +150,17 @@ export function registerKeyRoutes(app: FastifyInstance, deps: KeyDeps): void {
    * `already-revoked` is a 200 rather than a 409: the caller asked for a state
    * the row is already in, and a second click on a stale tab is not an error.
    * A key belonging to nobody in this organization is a 404, which is what a
-   * foreign id gets -- the permission check has already run, so the status is
-   * about existence and never about who is asking.
+   * foreign id gets. It comes before the 403, which says nothing a member
+   * could not already read: the key list is open to every role.
    */
   app.post('/api/keys/:id/revoke', async (request, reply) => {
-    if (!requireManage(request, reply)) return
-    const viewer = viewerOf(request)
+    const viewer = policyViewer(request)
     const { id } = request.params as { id: string }
+    const holder = await findKeyHolder(deps.db, viewer.orgId, id)
+    if (holder === undefined) return reply.code(404).send({ error: 'no such key' })
+    if (!canRevokeKey(viewer, { userId: holder })) {
+      return reply.code(403).send({ error: 'a member can revoke only their own keys' })
+    }
     const outcome = await revokeKey(deps.db, viewer.orgId, id)
     if (outcome === 'missing') return reply.code(404).send({ error: 'no such key' })
     return reply.send({

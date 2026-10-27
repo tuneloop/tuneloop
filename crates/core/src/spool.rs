@@ -258,6 +258,7 @@ pub(crate) mod tests {
             received_at_ms: millis,
             key_prefix: "tl_sk_abcdef".into(),
             org_id: Some("org_test".into()),
+            key_id: Some("k_test".into()),
             signals: None,
             classifier_fingerprint: None,
             failover_ms: None,

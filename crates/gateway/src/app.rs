@@ -588,6 +588,7 @@ async fn count_tokens(
     // needs no turn read, but it does need the pin.
     let mut in_flight = InFlight::begin(
         &key.org_id,
+        &key.key_id,
         &key.prefix,
         Method::POST.as_str(),
         uri.path(),
@@ -1007,6 +1008,7 @@ async fn proxy(
 ) -> Response {
     let mut in_flight = InFlight::begin(
         &key.org_id,
+        &key.key_id,
         &key.prefix,
         method.as_str(),
         uri.path(),
@@ -3675,8 +3677,14 @@ mod tests {
     /// named request's: a refused *routed* request is the one the fallback
     /// feature needs to be able to count.
     fn routed_flight() -> InFlight {
-        let mut flight =
-            InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        let mut flight = InFlight::begin(
+            TENANT,
+            "k_ab",
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &HeaderMap::new(),
+        );
         flight.model_requested = Some("tuneloop-auto".to_string());
         flight.record_route(Some(Route {
             tier: "t3".to_string(),
@@ -4009,7 +4017,7 @@ mod tests {
             client_credential: None,
             config_version: None,
         };
-        let mut in_flight = InFlight::begin("org", "tl", "POST", path, &headers);
+        let mut in_flight = InFlight::begin("org", "k", "tl", "POST", path, &headers);
         let out = outbound_for(
             resolved,
             &Bytes::from(body.to_string()),
@@ -4775,7 +4783,7 @@ providers:
             headers
         };
         let pins = tuneloop_core::pin::LocalPins::new();
-        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &session);
+        let flight = InFlight::begin(TENANT, "k_ab", "tl_ab", "POST", "/v1/messages", &session);
         pins.write(
             &PinKey::new(TENANT, &flight.lineage),
             &tuneloop_core::pin::Pin {
@@ -4836,7 +4844,7 @@ providers:
         let routing = org.routing.as_ref().expect("a ladder");
         let (pins, _) = held_on_haiku().await;
         let prefixes = tuneloop_core::cache::LocalTable::default();
-        let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", headers);
+        let mut flight = InFlight::begin(TENANT, "k_ab", "tl_ab", "POST", "/v1/messages", headers);
         let mut timings = Timings::start();
         let route = route_auto(
             &org,
@@ -4889,7 +4897,7 @@ providers:
         body: &str,
     ) -> (Route, Demands) {
         let prefixes = tuneloop_core::cache::LocalTable::default();
-        let mut flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", headers);
+        let mut flight = InFlight::begin(TENANT, "k_ab", "tl_ab", "POST", "/v1/messages", headers);
         let mut timings = Timings::start();
         let org = org_runtime(windowed_registry(), Some(branch_tiers()));
         route_auto(
@@ -5171,6 +5179,83 @@ providers:
             .windows(b"event: ping".len())
             .any(|w| w == b"event: ping"));
         server.abort();
+    }
+
+    /// A request is recorded with the key that authenticated it, by id. The
+    /// prefix only labels a key; the id is how a request reaches a person,
+    /// through `api_keys.user_id` (docs/session-analytics.md, E0).
+    #[tokio::test]
+    async fn a_request_is_recorded_with_the_key_that_authenticated_it() {
+        use tower::ServiceExt;
+        use tuneloop_core::keys::{hash_hex, prefix_of, KeyIdentity};
+
+        let stub = Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                (
+                    [(http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: anthropic\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let keys = KeySet::default();
+        keys.replace([(
+            hash_hex(TEST_KEY),
+            KeyIdentity {
+                org_id: TENANT.into(),
+                key_id: "k_laptop".into(),
+                prefix: prefix_of(TEST_KEY),
+                expires_at_ms: None,
+            },
+        )]);
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys,
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"anthropic/m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // Recorded when the body finishes, not when the response starts.
+        axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        assert_eq!(recorded.in_flight.key_id, "k_laptop");
     }
 
     /// The 2026-09-25 incident end to end: a chat upstream answers 200, streams
@@ -7346,7 +7431,7 @@ providers:
         let value: serde_json::Value = serde_json::from_str(declares_a_breakpoint).expect("parses");
         let anchors = cache::anchors_of(&value, Wire::AnthropicMessages);
 
-        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &session);
+        let flight = InFlight::begin(TENANT, "k_ab", "tl_ab", "POST", "/v1/messages", &session);
         let now_ms = flight.received_at_ms;
 
         // Opus holds this prefix from before the lineage came back down. The
@@ -7839,6 +7924,7 @@ providers:
 
         let main_flight = InFlight::begin(
             TENANT,
+            "k_ab",
             "tl_ab",
             "POST",
             "/v1/messages",
@@ -7864,7 +7950,14 @@ providers:
             "x-claude-code-agent-id",
             "a9d3eebc5c38dfd9f".parse().unwrap(),
         );
-        let sub_flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &sub_headers);
+        let sub_flight = InFlight::begin(
+            TENANT,
+            "k_ab",
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &sub_headers,
+        );
         pins.write(
             &PinKey::new(TENANT, &sub_flight.lineage),
             &tuneloop_core::pin::Pin {
@@ -7922,6 +8015,7 @@ providers:
         let pins = tuneloop_core::pin::LocalPins::new();
         let flight = InFlight::begin(
             TENANT,
+            "k_ab",
             "tl_ab",
             "POST",
             "/v1/messages",
@@ -8012,6 +8106,7 @@ providers:
             let pins = tuneloop_core::pin::LocalPins::new();
             let flight = InFlight::begin(
                 TENANT,
+                "k_ab",
                 "tl_ab",
                 "POST",
                 "/v1/messages",
@@ -8183,6 +8278,7 @@ providers:
     async fn a_routed_response_names_the_model_that_served_not_the_one_asked_for() {
         let mut flight = InFlight::begin(
             TENANT,
+            "k_ab",
             "tl_ab",
             "POST",
             "/v1/messages",
@@ -8217,7 +8313,14 @@ providers:
         let mut upstream = HeaderMap::new();
         upstream.insert("content-type", "application/json".parse().unwrap());
 
-        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        let flight = InFlight::begin(
+            TENANT,
+            "k_ab",
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &HeaderMap::new(),
+        );
         let response = build_response(
             StatusCode::OK,
             &upstream,
@@ -8240,7 +8343,14 @@ providers:
     /// which is exactly the kind of thing `Pin`'s own encoding refuses to do.
     #[tokio::test]
     async fn a_turn_nothing_classified_sends_no_task_type_header() {
-        let flight = InFlight::begin(TENANT, "tl_ab", "POST", "/v1/messages", &HeaderMap::new());
+        let flight = InFlight::begin(
+            TENANT,
+            "k_ab",
+            "tl_ab",
+            "POST",
+            "/v1/messages",
+            &HeaderMap::new(),
+        );
         assert!(ServedBy::of(&flight).task_type.is_none());
 
         let response = build_response(
@@ -8414,7 +8524,7 @@ providers:
         let mut headers = HeaderMap::new();
         headers.insert("x-claude-code-session-id", "sess-a".parse().unwrap());
         let pins = tuneloop_core::pin::LocalPins::new();
-        let flight = InFlight::begin(org_id, "tl_ab", "POST", "/v1/messages", &headers);
+        let flight = InFlight::begin(org_id, "k_ab", "tl_ab", "POST", "/v1/messages", &headers);
         pins.write(
             &PinKey::new(org_id, &flight.lineage),
             &tuneloop_core::pin::Pin {

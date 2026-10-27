@@ -1,0 +1,17 @@
+-- Which key authenticated a request, exactly.
+--
+-- `key_prefix` is six hex characters after `tl_sk_` with no uniqueness
+-- constraint, which was enough to label spend on the usage screen and is not
+-- enough to say whose request this was. `api_keys.id` is the only stable name
+-- for a key, and the gateway already holds it for every request it serves
+-- (`KeyIdentity::key_id`). The user is resolved through `api_keys.user_id`
+-- when reading (026), not copied here.
+--
+-- Nullable and not backfilled. Rows from before this have only `key_prefix`,
+-- and a reader falls back to it within the organization -- the join
+-- `usage.ts` already makes. Rewriting every row of the busiest table to save
+-- that fallback is not worth what the write would cost the capture path.
+--
+-- Additive: pods on the previous build keep inserting their shorter column
+-- list through the rolling deploy.
+alter table requests add column if not exists key_id text;

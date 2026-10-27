@@ -740,6 +740,14 @@ pub struct CaptureRecord {
     /// is nullable and no backfill is possible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_id: Option<String>,
+    /// `api_keys.id` of the key that authenticated this request -- which key,
+    /// exactly, where `key_prefix` is only a label -- and through
+    /// `api_keys.user_id`, whose request it was.
+    ///
+    /// `Option` for the spool, the same way and for the same reason as
+    /// `org_id`: a frame written before this field existed reads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 
     pub inbound_protocol: String,
     pub method: String,

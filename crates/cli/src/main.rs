@@ -83,25 +83,6 @@ enum Command {
         #[arg(long, default_value = "transport")]
         by: String,
     },
-    /// Mint, list and revoke gateway keys.
-    Keys {
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
-        #[command(subcommand)]
-        action: KeyAction,
-    },
-    /// Create and list organizations.
-    ///
-    /// The control plane creates these on signup. They are here too because a
-    /// gateway refuses every key naming an organization it cannot find, so a
-    /// deployment has to be able to make the first one before there is a
-    /// control plane to make it from.
-    Orgs {
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
-        #[command(subcommand)]
-        action: OrgAction,
-    },
     /// Compile a configuration file into a snapshot and publish it.
     ///
     /// The gateway reads published snapshots and never a file. This seals every
@@ -203,188 +184,12 @@ enum Command {
     },
 }
 
-#[derive(Subcommand)]
-enum OrgAction {
-    /// Create an organization.
-    Create {
-        /// The id every pin, cache and health key for this tenant is built
-        /// from, and the value stamped on its captured requests. Chosen rather
-        /// than generated, because a deployment migrating onto multi-tenancy
-        /// has to be able to name the one its existing pins were keyed with.
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        name: String,
-        /// URL-facing name. Defaults to the id.
-        #[arg(long)]
-        slug: Option<String>,
-    },
-    /// Show every organization and what it is publishing.
-    List,
-}
-
-#[derive(Subcommand)]
-enum KeyAction {
-    /// Mint a key. The raw value is printed once and cannot be recovered.
-    Create {
-        #[arg(long)]
-        name: String,
-        /// The organization this key authenticates as.
-        ///
-        /// Required, with no default. Every request a key serves is billed,
-        /// cached, pinned and health-tracked under its organization, so a key
-        /// that had to guess one would be a key whose traffic lands somewhere
-        /// nobody chose. The org must already exist -- organizations are
-        /// created by signing up, not by minting a key.
-        #[arg(long)]
-        org: String,
-    },
-    /// Show every key, with how it has actually been used.
-    List,
-    /// Revoke a key by id. The gateway stops accepting it within 30 seconds.
-    Revoke { id: String },
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Migrate touches no spool, so resolve it before loading one.
-    if let Command::Keys {
-        database_url,
-        action,
-    } = &cli.command
-    {
-        let store = tuneloop_core::store::Store::connect(database_url).await?;
-        match action {
-            KeyAction::Create { name, org } => {
-                let minted = tuneloop_core::keys::mint()?;
-                // The foreign key is what refuses an org that does not exist,
-                // but its message is about constraint names. Say the useful
-                // thing instead: there is no way to create an organization from
-                // here, and that is deliberate.
-                store
-                    .create_key(&minted, name, org)
-                    .await
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                        "{error}\n\nIf `{org}` is not an organization that exists, nothing here \
-                         will create it: organizations come from signing up in the control \
-                         plane. `select id, name from organizations;` lists the ones this \
-                         database holds."
-                    )
-                    })?;
-                // The key alone on stdout, everything else on stderr, so
-                // `KEY=$(router keys create --name x --org y)` captures just
-                // the key.
-                println!("{}", minted.raw);
-                eprintln!();
-                eprintln!("  id    {}", minted.id);
-                eprintln!("  name  {name}");
-                eprintln!("  org   {org}");
-                eprintln!();
-                eprintln!("  Shown once. Only its hash is stored.");
-            }
-            KeyAction::List => {
-                let records = store.list_keys().await?;
-                if records.is_empty() {
-                    println!("no keys yet: router keys create --name <name> --org <org>");
-                    return Ok(());
-                }
-                println!(
-                    "{:<16} {:<16} {:<16} {:<14} {:<9} {:>8}  LAST USED",
-                    "ID", "ORG", "NAME", "PREFIX", "STATE", "REQUESTS",
-                );
-                let now = now_ms();
-                for record in &records {
-                    // Usage comes from captured requests, not a counter the
-                    // request path would have to maintain.
-                    let (count, last) = store.key_usage(&record.prefix).await?;
-                    // Expiry is shown beside revocation rather than folded into
-                    // it: both mean the gateway refuses the key, and which one
-                    // it is decides whether re-minting or un-revoking is the
-                    // fix. Revoked wins when a key is both, because that is the
-                    // deliberate act.
-                    let state = if !record.is_active() {
-                        "revoked"
-                    } else if record.expires_at_ms.is_some_and(|at| now >= at) {
-                        "expired"
-                    } else {
-                        "active"
-                    };
-                    println!(
-                        "{:<16} {:<16} {:<16} {:<14} {:<9} {:>8}  {}",
-                        record.id,
-                        truncate(&record.org_id, 16),
-                        truncate(&record.name, 16),
-                        record.prefix,
-                        state,
-                        count,
-                        last.map(|ms| format!("{} UTC", clock(ms as u64)))
-                            .unwrap_or_else(|| "never".into()),
-                    );
-                }
-            }
-            KeyAction::Revoke { id } => {
-                if store.revoke_key(id).await? {
-                    println!("revoked {id}; the gateway stops accepting it within 30s");
-                } else {
-                    println!("no active key with id {id}");
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    if let Command::Orgs {
-        database_url,
-        action,
-    } = &cli.command
-    {
-        let store = tuneloop_core::store::Store::connect(database_url).await?;
-        match action {
-            OrgAction::Create { id, name, slug } => {
-                let slug = slug.clone().unwrap_or_else(|| id.clone());
-                store.create_org(id, name, &slug).await?;
-                println!("{id}");
-                eprintln!();
-                eprintln!("  name  {name}");
-                eprintln!("  slug  {slug}");
-                eprintln!();
-                eprintln!(
-                    "  Publish a configuration next: router publish --org {id} --config <file>"
-                );
-            }
-            OrgAction::List => {
-                let orgs = store.list_orgs().await?;
-                if orgs.is_empty() {
-                    println!("no organizations yet: router orgs create --id <id> --name <name>");
-                    return Ok(());
-                }
-                println!(
-                    "{:<20} {:<20} {:<16} {:>8} {:>9}",
-                    "ID", "NAME", "SLUG", "SERVING", "VERSIONS"
-                );
-                for org in &orgs {
-                    println!(
-                        "{:<20} {:<20} {:<16} {:>8} {:>9}",
-                        truncate(&org.id, 20),
-                        truncate(&org.name, 20),
-                        truncate(&org.slug, 16),
-                        org.active_config_version
-                            .map(|v| v.to_string())
-                            // Not "0": an organization that has published
-                            // nothing is refused, and a zero would read as a
-                            // version it is serving.
-                            .unwrap_or_else(|| "none".into()),
-                        org.versions,
-                    );
-                }
-            }
-        }
-        return Ok(());
-    }
-
+    // The database commands touch no spool, so they are handled before one is
+    // loaded.
     if let Command::Publish {
         database_url,
         org,
@@ -432,7 +237,10 @@ async fn main() -> Result<()> {
     {
         let store = tuneloop_core::store::Store::connect(database_url).await?;
         store.roll_back_to(org, *version).await.with_context(|| {
-            format!("`{org}` has no version {version}; `router orgs list` shows how many it has")
+            format!(
+                "`{org}` has no version {version}; \
+                 `select version from org_config_versions where org_id = '{org}'` lists them"
+            )
         })?;
         eprintln!("  {org} is now serving version {version}.");
         return Ok(());
@@ -538,14 +346,12 @@ async fn main() -> Result<()> {
         } => show(&frames, &id, request, response, raw, headers)?,
         Command::Stats { by } => stats(&frames, &by)?,
         Command::Latency { by } => latency(&frames, &by)?,
-        Command::Orgs { .. }
-        | Command::Publish { .. }
+        Command::Publish { .. }
         | Command::Rollback { .. }
         | Command::Migrate { .. }
         | Command::Drain { .. }
         | Command::Prune { .. }
-        | Command::Classify { .. }
-        | Command::Keys { .. } => {
+        | Command::Classify { .. } => {
             unreachable!("handled above")
         }
     }
