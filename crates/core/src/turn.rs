@@ -663,8 +663,19 @@ fn message_blocks(message: &serde_json::Value) -> Vec<String> {
 /// Only the prompts that share the main thread's prefix. They inherit exactly
 /// as a continuation does, so reading their tool loops as theirs changes the
 /// row and no routing decision; an own-lineage prompt would start deciding.
+///
+/// The ask can also come with the results themselves: Claude Code asks for an
+/// activity summary while a parallel call is still running, appended to the
+/// results back so far.
 fn side_thread(value: &serde_json::Value) -> Option<HarnessPrompt> {
     let messages = value.get("messages")?.as_array()?;
+    let last = messages
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(serde_json::Value::as_str) != Some("system"))?;
+    if let Some(prompt) = side_prompt(last) {
+        return Some(prompt);
+    }
     let asked = messages.iter().rev().find(|m| {
         m.get("role").and_then(serde_json::Value::as_str) == Some("user")
             && !m
@@ -672,7 +683,16 @@ fn side_thread(value: &serde_json::Value) -> Option<HarnessPrompt> {
                 .and_then(serde_json::Value::as_array)
                 .is_some_and(|blocks| blocks.iter().any(|b| block_type(b) == Some("tool_result")))
     })?;
-    let blocks = message_blocks(asked);
+    side_prompt(asked)
+}
+
+/// The prompt a user-role message asks, when it is one of the agent's own
+/// that share the main thread's prefix.
+fn side_prompt(message: &serde_json::Value) -> Option<HarnessPrompt> {
+    if message.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+        return None;
+    }
+    let blocks = message_blocks(message);
     let ask = blocks
         .iter()
         .map(|text| text.trim_start())
@@ -1053,6 +1073,24 @@ mod tests {
         );
         assert_eq!(got.turn, Turn::Harness(HarnessPrompt::NextPromptSuggestion));
         assert!(got.turn.inherits());
+    }
+
+    /// Claude Code asks for an activity summary while a parallel call is still
+    /// running, appended to the results that are back so far. Seen on a
+    /// subagent's thread in October. Read as the turn going on, the session
+    /// rebuilt from it had the summary as a branch of the subagent's work.
+    #[test]
+    fn an_activity_summary_sent_with_tool_results_is_the_summarys() {
+        let got = anthropic(
+            r#"{"messages":[
+                 {"role":"user","content":"map the repo"},
+                 {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}},
+                                                {"type":"tool_use","id":"t2","name":"Bash","input":{}}]},
+                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"},
+                                           {"type":"text","text":"Describe your most recent action in 3-5 words using present tense (-ing)."}]}]}"#,
+        );
+        assert_eq!(got.turn, Turn::Harness(HarnessPrompt::ActivitySummary));
+        assert!(got.turn.inherits(), "as the continuation it was read as");
     }
 
     /// The largest error available on this path, and a silent one: 39.7% of
