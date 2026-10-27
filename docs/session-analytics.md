@@ -233,6 +233,8 @@ unchanged.
       follows no message but names the last one before it as its
       `logicalParentUuid`, as Claude Code's `compact_boundary` does: context
       (`parentUuid` alone) stops there, the conversation goes on through it.
+      A compaction that kept messages is the same, except that its mark
+      follows what it kept, so context goes on through those.
       - Checked against Claude Code's own transcript of a session in this repo
         (2026-10-27), rebuilt from prod capture around its three rewinds: all
         three fork points agree, and 1,449 of 1,454 messages present in both.

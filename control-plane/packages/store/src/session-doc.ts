@@ -375,19 +375,29 @@ function leftBehind(events: SessionEvent[]): Set<string> {
   const isMark = (ev: SessionEvent) => ev.kind === 'system' && ev.subtype !== undefined && MARKS.has(ev.subtype)
   const left = new Set<string>()
   for (const thread of threads.values()) {
+    // Every link back, a compaction mark's to what it kept and to where the
+    // conversation was alike.
     const path = new Set<string>()
-    let at: SessionEvent | undefined = [...thread].reverse().find((ev) => ev.uuid && !isMark(ev))
-    while (at?.uuid && !path.has(at.uuid)) {
-      path.add(at.uuid)
-      const next: string | undefined = at.parentUuid ?? at.logicalParentUuid
-      at = next ? byId.get(next) : undefined
+    const latest = [...thread].reverse().find((ev) => ev.uuid && !isMark(ev))
+    const todo = latest?.uuid ? [latest.uuid] : []
+    for (let id = todo.pop(); id !== undefined; id = todo.pop()) {
+      if (path.has(id)) continue
+      path.add(id)
+      const ev = byId.get(id)
+      if (ev?.parentUuid) todo.push(ev.parentUuid)
+      if (ev?.logicalParentUuid) todo.push(ev.logicalParentUuid)
     }
+    const index = new Map(thread.map((ev, j) => [ev.uuid, j]))
     thread.forEach((mark, i) => {
       if (mark.kind !== 'system' || mark.subtype !== 'history_branch') return
+      // The fork is the resumed message's nearest ancestor from before the
+      // mark: its parent may be a context note the new branch opened with.
       const resumed = thread.slice(i + 1).find((ev) => ev.kind !== 'system')
-      const fork = resumed?.parentUuid ? thread.findIndex((ev) => ev.uuid === resumed.parentUuid) : -1
-      if (fork < 0) return
-      for (const ev of thread.slice(fork + 1, i)) if (ev.uuid && !path.has(ev.uuid)) left.add(ev.uuid)
+      let fork = resumed?.parentUuid
+      while (fork !== undefined && (index.get(fork) ?? -1) > i) fork = byId.get(fork)?.parentUuid
+      const at = fork === undefined ? -1 : (index.get(fork) ?? -1)
+      if (at < 0) return
+      for (const ev of thread.slice(at + 1, i)) if (ev.uuid && !path.has(ev.uuid)) left.add(ev.uuid)
     })
   }
   return left

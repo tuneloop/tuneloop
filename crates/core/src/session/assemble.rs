@@ -127,9 +127,13 @@ enum Entry {
     Mark {
         subtype: &'static str,
         at_ms: u64,
+        /// What a compaction kept, when it kept something: context goes on
+        /// through it. `None` for a history started from nothing, and for a
+        /// rewind's mark, whose branch names its own parent.
+        parent: Option<usize>,
         /// For a mark that starts a history again, where the history before
         /// it left off: the conversation goes on through it, the context does
-        /// not. `None` for a rewind's mark, whose branch names its own parent.
+        /// not. `None` for a rewind's mark.
         logical_parent: Option<usize>,
     },
 }
@@ -163,10 +167,11 @@ impl Thread {
                 Entry::Mark {
                     subtype,
                     at_ms,
+                    parent,
                     logical_parent,
                 } => Some(Event::System(SystemEvent {
                     uuid: Some(id(at)),
-                    parent_uuid: None,
+                    parent_uuid: parent.map(id),
                     logical_parent_uuid: logical_parent.map(id),
                     ts: Some(iso8601_of(*at_ms)),
                     is_sidechain: agent.is_some(),
@@ -231,10 +236,17 @@ impl Thread {
 
     /// Mark where a history stopped following the one before, returning
     /// where the mark went.
-    fn mark(&mut self, subtype: &'static str, at_ms: u64, logical_parent: Option<usize>) -> usize {
+    fn mark(
+        &mut self,
+        subtype: &'static str,
+        at_ms: u64,
+        parent: Option<usize>,
+        logical_parent: Option<usize>,
+    ) -> usize {
         self.log.push(Entry::Mark {
             subtype,
             at_ms,
+            parent,
             logical_parent,
         });
         self.log.len() - 1
@@ -281,7 +293,7 @@ impl Thread {
             }
             Some(Continues::Conversation(_)) => {
                 if tip.is_some() {
-                    restart = Some(self.mark("history_gap", at_ms, tip));
+                    restart = Some(self.mark("history_gap", at_ms, None, tip));
                 }
                 (None, 0)
             }
@@ -292,7 +304,7 @@ impl Thread {
                     .find(|(_, p)| p.served.as_ref().and_then(|s| s.id.as_deref()) == Some(id))
                     .map(|(at, _)| at);
                 if named.is_none() {
-                    restart = Some(self.mark("history_gap", at_ms, tip));
+                    restart = Some(self.mark("history_gap", at_ms, None, tip));
                 }
                 (named, 0)
             }
@@ -324,13 +336,16 @@ impl Thread {
                     // The same history sent again: the client did not keep
                     // the reply -- a stream that broke, retried.
                     [(reply, true)] => self.placed(reply).dropped = true,
+                    // A compaction that kept messages: what follows hangs under
+                    // its mark, which follows what it kept and names where the
+                    // conversation was, so the work it summarised stays on the
+                    // conversation's path.
+                    _ if self.compacting => {
+                        restart = Some(self.mark("compact_boundary", at_ms, parent, tip));
+                    }
+                    // A rewind: the new branch follows where it went back to.
                     _ => {
-                        let subtype = if self.compacting {
-                            "compact_boundary"
-                        } else {
-                            "history_branch"
-                        };
-                        self.mark(subtype, at_ms, None);
+                        self.mark("history_branch", at_ms, None, None);
                     }
                 }
             }
@@ -341,7 +356,7 @@ impl Thread {
                 } else {
                     "history_break"
                 };
-                restart = Some(self.mark(subtype, at_ms, tip));
+                restart = Some(self.mark(subtype, at_ms, None, tip));
             }
             None => {}
         }
@@ -2089,6 +2104,26 @@ mod tests {
         };
         assert_eq!(subtype.as_deref(), Some("compact_boundary"));
         assert_eq!(session.tool_calls.len(), 1, "the call it summarised");
+
+        // What it kept is still context: the mark follows the kept message.
+        // Where the conversation was is its logical parent, so the work the
+        // compaction summarised is still on the conversation's path; and what
+        // follows hangs under the mark.
+        let Event::System(mark) = &session.events[4] else {
+            panic!("a system event");
+        };
+        assert_eq!(
+            mark.parent_uuid.as_deref(),
+            ids(find(&session, "fix the bug")).0
+        );
+        assert_eq!(
+            mark.logical_parent_uuid.as_deref(),
+            ids(find(&session, "Fixed.")).0
+        );
+        assert_eq!(
+            ids(find(&session, "We fixed a bug.")).1,
+            mark.uuid.as_deref()
+        );
     }
 
     /// A history that keeps none of what came before is a compaction or a

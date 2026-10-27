@@ -222,6 +222,45 @@ describe('rewinds', () => {
     expect(left(t)).toEqual(['A', 'a'])
   })
 
+  it('a new branch that opens with a context note still leaves the branch before it', () => {
+    const t = buildTranscript(
+      doc([
+        ids(user('P', 0), 'main.0'),
+        ids(assistant([{ type: 'text', text: 'p' }], 1), 'main.1', 'main.0'),
+        ids(user('A', 2), 'main.2', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'a' }], 3), 'main.3', 'main.2'),
+        branch('main.4'),
+        ids({ kind: 'system', ts: at(4), isSidechain: false, subtype: 'context', text: 'AGENTS.md: be terse' }, 'main.5', 'main.1'),
+        ids(user('B', 5), 'main.6', 'main.5'),
+      ]),
+    )
+    expect(left(t)).toEqual(['A', 'a'])
+  })
+
+  it('a compaction that keeps an old message does not leave the branch the developer returned to', () => {
+    // Back to A after B, then a compaction that keeps P's message: it hangs
+    // under what it kept, and names where the conversation was as its
+    // logical parent.
+    const t = buildTranscript(
+      doc([
+        ids(user('P', 0), 'main.0'),
+        ids(assistant([{ type: 'text', text: 'p' }], 1), 'main.1', 'main.0'),
+        ids(user('A', 2), 'main.2', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'a' }], 3), 'main.3', 'main.2'),
+        branch('main.4'),
+        ids(user('B', 4), 'main.5', 'main.1'),
+        ids(assistant([{ type: 'text', text: 'b' }], 5), 'main.6', 'main.5'),
+        branch('main.7'),
+        ids(user('A again', 6), 'main.8', 'main.3'),
+        ids(assistant([{ type: 'text', text: 'a2' }], 7), 'main.9', 'main.8'),
+        ids({ kind: 'system', ts: at(8), isSidechain: false, subtype: 'compact_boundary' }, 'main.10', 'main.0', 'main.9'),
+        ids(user('summary', 8), 'main.11', 'main.10'),
+        ids(assistant([{ type: 'text', text: 'c' }], 9), 'main.12', 'main.11'),
+      ]),
+    )
+    expect(left(t)).toEqual(['history_branch', 'B', 'b'])
+  })
+
   it('a hidden message at the start of the new branch leads back to its parent’s turn, not the latest one', () => {
     const ids = (e: SessionEvent, uuid: string, parentUuid?: string) => ({ ...e, uuid, ...(parentUuid ? { parentUuid } : {}) }) as SessionEvent
     const t = buildTranscript(
