@@ -132,6 +132,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await h.db.run(`DELETE FROM org_github`)
   await h.db.run(`DELETE FROM github_setups`)
+  await h.db.run(`DELETE FROM github_links`)
 })
 
 describe('connecting', () => {
@@ -285,7 +286,7 @@ describe('finding the installation without its redirect', () => {
   it('there is nothing to check before an App is registered', async () => {
     const res = await check(owner)
     expect(res.statusCode).toBe(200)
-    expect(res.json()).toEqual({ github: null })
+    expect(res.json()).toEqual({ github: null, link: null })
   })
 })
 
@@ -330,6 +331,110 @@ describe('an install by someone with no session here', () => {
   })
 })
 
+/** A setup link, as an admin makes one in Settings: its token is in the URL. */
+async function makeLink(who: Session) {
+  const res = await as(h.app, who, { method: 'POST', url: '/api/github/links' })
+  return { res, token: res.statusCode === 201 ? new URL(res.json().url).searchParams.get('link')! : '' }
+}
+
+// No session: whoever a link was sent to.
+const preview = (token: string) =>
+  h.app.inject({ method: 'GET', url: `/api/github/links/preview?link=${encodeURIComponent(token)}` })
+const linkSetup = (token: string, githubOrg: string | null = 'acme') =>
+  h.app.inject({ method: 'POST', url: '/api/github/links/setup', payload: { link: token, githubOrg } })
+const createdNoSession = (code: string, state: string) =>
+  h.app.inject({ method: 'GET', url: `/api/github/created?code=${code}&state=${encodeURIComponent(state)}` })
+const stateOf = (action: string) => new URL(action).searchParams.get('state')!
+
+describe('a setup link, for a GitHub owner with no account here', () => {
+  it('an admin makes one; it says which organization asked, and who, and lapses in a week', async () => {
+    const before = Date.now()
+    const { res, token } = await makeLink(admin)
+    expect(res.statusCode).toBe(201)
+    expect(res.json().url).toBe(`https://cp.example/github/setup?link=${encodeURIComponent(token)}`)
+    expect(token.length).toBeGreaterThan(30)
+    const expires = new Date(res.json().expiresAt).getTime()
+    expect(Math.abs(expires - (before + 7 * 86_400_000))).toBeLessThan(60_000)
+
+    const seen = await preview(token)
+    expect(seen.statusCode).toBe(200)
+    expect(seen.json()).toMatchObject({ org: 'Acme', by: 'admin@github.test' })
+
+    // Settings says one is out, and never shows its token again.
+    const shown = await connection(owner)
+    expect(shown.link).toMatchObject({ expiresAt: res.json().expiresAt })
+    expect(JSON.stringify(shown)).not.toContain(token)
+    const row = await h.db.get<{ token_hash: string }>(`SELECT token_hash FROM github_links WHERE org_id = $1`, [owner.orgId])
+    expect(row!.token_hash).not.toBe(token)
+  })
+
+  it('with it, someone with no session registers the App for the organization, and the link is spent', async () => {
+    const { token } = await makeLink(admin)
+    const setup = await linkSetup(token)
+    expect(setup.statusCode).toBe(200)
+    expect(setup.json().manifest).toMatchObject({ public: false, setup_url: 'https://cp.example/api/github/installed' })
+
+    const res = await createdNoSession('good-code', stateOf(setup.json().action))
+    expect(res.statusCode).toBe(302)
+    expect(res.headers.location).toBe('https://github.com/apps/tuneloop-acme/installations/new')
+    const row = await h.db.get<{ created_by: string; private_key: any }>(
+      `SELECT created_by, private_key FROM org_github WHERE org_id = $1`,
+      [owner.orgId],
+    )
+    expect(row!.created_by).toBe(admin.userId)
+    expect(h.configKey.open(row!.private_key, owner.orgId)).toBe(privateKey)
+
+    expect((await preview(token)).statusCode).toBe(410)
+    expect((await linkSetup(token)).statusCode).toBe(410)
+    expect((await connection(owner)).link).toBeNull()
+  })
+
+  it('an expired, unknown or revoked link does nothing', async () => {
+    const { token } = await makeLink(owner)
+    await h.db.run(`UPDATE github_links SET expires_at = now() - interval '1 minute' WHERE org_id = $1`, [owner.orgId])
+    expect((await preview(token)).statusCode).toBe(410)
+    expect((await linkSetup(token)).statusCode).toBe(410)
+    expect((await preview('not-a-link')).statusCode).toBe(404)
+
+    const fresh = await makeLink(owner)
+    expect((await as(h.app, admin, { method: 'POST', url: '/api/github/links/revoke' })).statusCode).toBe(200)
+    expect((await preview(fresh.token)).statusCode).toBe(404)
+  })
+
+  it('a new link replaces the one before it', async () => {
+    const first = await makeLink(owner)
+    const second = await makeLink(admin)
+    expect((await preview(first.token)).statusCode).toBe(404)
+    expect((await preview(second.token)).statusCode).toBe(200)
+  })
+
+  it('a link is refused once an App is connected, and cannot replace it', async () => {
+    const { token } = await makeLink(admin)
+    const linkState = stateOf((await linkSetup(token)).json().action)
+    // Meanwhile the owner connects the ordinary way.
+    await register()
+    expect((await makeLink(admin)).res.statusCode).toBe(409)
+
+    const res = await createdNoSession('good-code', linkState)
+    expect(res.headers.location).toBe('/github/done?outcome=connected')
+    const row = await h.db.get<{ created_by: string }>(`SELECT created_by FROM org_github WHERE org_id = $1`, [owner.orgId])
+    expect(row!.created_by).toBe(owner.userId)
+  })
+
+  it('a state from the ordinary flow is no good without its session', async () => {
+    const res = await createdNoSession('good-code', stateOf((await start(owner)).json().action))
+    expect(res.headers.location).toBe('/github/done?outcome=expired')
+    expect(await h.db.get(`SELECT 1 FROM org_github WHERE org_id = $1`, [owner.orgId])).toBeUndefined()
+  })
+
+  it('a code GitHub will not exchange leaves the link usable', async () => {
+    const { token } = await makeLink(admin)
+    const res = await createdNoSession('bad-code', stateOf((await linkSetup(token)).json().action))
+    expect(res.headers.location).toBe('/github/done?outcome=failed')
+    expect((await preview(token)).statusCode).toBe(200)
+  })
+})
+
 describe('who may', () => {
   it('a member can neither connect, see, nor disconnect the App', async () => {
     expect((await start(member)).statusCode).toBe(403)
@@ -338,17 +443,26 @@ describe('who may', () => {
     expect((await as(h.app, member, { method: 'POST', url: '/api/github/disconnect' })).statusCode).toBe(403)
     expect((await check(member)).statusCode).toBe(403)
     expect((await repos(member)).statusCode).toBe(403)
+    expect((await makeLink(member)).res.statusCode).toBe(403)
+    expect((await as(h.app, member, { method: 'POST', url: '/api/github/links/revoke' })).statusCode).toBe(403)
   })
 
   it('another organization sees none, and cannot install or disconnect ours', async () => {
     const state = new URL((await start(owner)).json().action).searchParams.get('state')!
     await created(owner, 'good-code', state)
-    expect(await connection(rival)).toEqual({ github: null })
+    expect(await connection(rival)).toEqual({ github: null, link: null })
     expect((await installed(rival, REAL_INSTALLATION)).headers.location).toBe('/settings?github=not-connected')
     await as(h.app, rival, { method: 'POST', url: '/api/github/disconnect' })
     expect((await connection(owner)).github).not.toBeNull()
-    expect((await check(rival)).json()).toEqual({ github: null })
+    expect((await check(rival)).json()).toEqual({ github: null, link: null })
     expect((await repos(rival)).statusCode).toBe(409)
+  })
+
+  it('another organization’s admin cannot see or revoke our link', async () => {
+    const { token } = await makeLink(owner)
+    expect((await connection(rival)).link).toBeNull()
+    await as(h.app, rival, { method: 'POST', url: '/api/github/links/revoke' })
+    expect((await preview(token)).statusCode).toBe(200)
   })
 
   it('an owner disconnects, and the row is gone', async () => {
@@ -356,6 +470,6 @@ describe('who may', () => {
     await created(owner, 'good-code', state)
     const res = await as(h.app, admin, { method: 'POST', url: '/api/github/disconnect' })
     expect(res.statusCode).toBe(200)
-    expect(await connection(owner)).toEqual({ github: null })
+    expect(await connection(owner)).toEqual({ github: null, link: null })
   })
 })

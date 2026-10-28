@@ -12,6 +12,8 @@
 import { createSign, randomBytes } from 'node:crypto'
 import { MasterKey, type Sealed } from '@tuneloop/cp-config'
 import type { DB } from './db'
+import { newSecret } from './ids'
+import { hashToken } from './invites'
 
 /** github.com. Settings, for GitHub Enterprise Server later. */
 export const GITHUB_WEB = 'https://github.com'
@@ -22,6 +24,9 @@ const API_VERSION = '2026-03-10'
 
 /** GitHub gives the manifest flow an hour; a `state` lasts that long. */
 const SETUP_TTL_MS = 60 * 60 * 1000
+
+/** How long a setup link lasts: time to reach someone and for them to act. */
+const LINK_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
 /** What Settings shows of a connection. No secret is in it. */
 export interface GithubConnection {
@@ -180,46 +185,175 @@ export function githubClient(api = GITHUB_API): GithubClient {
   }
 }
 
-/** Start a manifest flow: the `state` GitHub will hand back. */
-export async function startGithubSetup(db: DB, orgId: string, userId: string): Promise<string> {
+/**
+ * Start a manifest flow: the `state` GitHub will hand back. `linkHash` when
+ * it was started from a setup link, by someone with no session here; `userId`
+ * is then the link's maker.
+ */
+export async function startGithubSetup(
+  db: DB,
+  orgId: string,
+  userId: string,
+  linkHash: string | null = null,
+): Promise<string> {
   const state = randomBytes(24).toString('base64url')
   await db.run(`DELETE FROM github_setups WHERE created_at < now() - interval '1 hour'`)
-  await db.run(`INSERT INTO github_setups (state, org_id, user_id) VALUES ($1, $2, $3)`, [state, orgId, userId])
+  await db.run(`INSERT INTO github_setups (state, org_id, user_id, link_hash) VALUES ($1, $2, $3, $4)`, [
+    state,
+    orgId,
+    userId,
+    linkHash,
+  ])
   return state
 }
 
-/**
- * Take a `state` back, once: it must be this organization's and person's, and
- * within the hour. False otherwise, and a state used once is gone.
- */
-export async function takeGithubSetup(db: DB, state: string, orgId: string, userId: string): Promise<boolean> {
-  const taken = await db.get<{ fresh: boolean }>(
-    `DELETE FROM github_setups WHERE state = $1 AND org_id = $2 AND user_id = $3
-     RETURNING created_at > now() - make_interval(secs => $4) AS fresh`,
-    [state, orgId, userId, SETUP_TTL_MS / 1000],
-  )
-  return Boolean(taken?.fresh)
+/** A manifest flow in progress, as its `state` recorded it. */
+export interface GithubSetup {
+  orgId: string
+  userId: string
+  /** The setup link it was started from, if any. */
+  linkHash: string | null
+  /** Within GitHub's hour. */
+  fresh: boolean
 }
 
-/** Keep a newly registered App, its secrets sealed under the organization. Replaces any earlier one. */
+/**
+ * The flow a `state` names, without ending it: whoever presents it may not be
+ * the person it belongs to, and a refusal must leave theirs usable.
+ */
+export async function githubSetupOf(db: DB, state: string): Promise<GithubSetup | null> {
+  const row = await db.get<GithubSetup>(
+    `SELECT org_id AS "orgId", user_id AS "userId", link_hash AS "linkHash",
+            created_at > now() - make_interval(secs => $2) AS fresh
+       FROM github_setups WHERE state = $1`,
+    [state, SETUP_TTL_MS / 1000],
+  )
+  return row ?? null
+}
+
+/** End a flow, once: false when another request already had it. */
+export async function endGithubSetup(db: DB, state: string): Promise<boolean> {
+  return (await db.run(`DELETE FROM github_setups WHERE state = $1`, [state])) > 0
+}
+
+/** What a setup link says to whoever opens it, and whether it can still be used. */
+export interface GithubLink {
+  hash: string
+  orgId: string
+  /** The organization's name, and who asked: the link's maker. */
+  org: string
+  by: string
+  createdBy: string
+  expiresAt: string
+  /** `ok`, or why it cannot be used: spent, lapsed, or an App is already connected. */
+  status: 'ok' | 'used' | 'expired' | 'connected'
+}
+
+/**
+ * Make a setup link for the organization, replacing any it had out. The token
+ * is returned once, in the URL; only its hash is kept.
+ */
+export async function createGithubLink(
+  db: DB,
+  orgId: string,
+  userId: string,
+): Promise<{ token: string; expiresAt: string }> {
+  const token = newSecret()
+  return db.tx(async (tx) => {
+    await tx.run(`DELETE FROM github_links WHERE org_id = $1`, [orgId])
+    const row = await tx.get<{ expiresAt: Date }>(
+      `INSERT INTO github_links (token_hash, org_id, created_by, expires_at)
+       VALUES ($1, $2, $3, now() + make_interval(secs => $4))
+       RETURNING expires_at AS "expiresAt"`,
+      [hashToken(token), orgId, userId, LINK_TTL_MS / 1000],
+    )
+    return { token, expiresAt: new Date(row!.expiresAt).toISOString() }
+  })
+}
+
+/** A setup link by its token, or by its hash; null when there is none. */
+export async function githubLinkOf(db: DB, link: { token: string } | { hash: string }): Promise<GithubLink | null> {
+  const hash = 'token' in link ? hashToken(link.token) : link.hash
+  const row = await db.get<{
+    orgId: string
+    org: string
+    by: string
+    createdBy: string
+    expiresAt: Date
+    used: boolean
+    expired: boolean
+    connected: boolean
+  }>(
+    `SELECT l.org_id AS "orgId", o.name AS org, coalesce(u.name, u.email, 'an admin') AS by,
+            l.created_by AS "createdBy", l.expires_at AS "expiresAt",
+            l.used_at IS NOT NULL AS used, l.expires_at <= now() AS expired,
+            EXISTS (SELECT 1 FROM org_github g WHERE g.org_id = l.org_id) AS connected
+       FROM github_links l
+       JOIN organizations o ON o.id = l.org_id
+       LEFT JOIN users u ON u.id = l.created_by AND u.org_id = l.org_id
+      WHERE l.token_hash = $1`,
+    [hash],
+  )
+  if (!row) return null
+  return {
+    hash,
+    orgId: row.orgId,
+    org: row.org,
+    by: row.by,
+    createdBy: row.createdBy,
+    expiresAt: new Date(row.expiresAt).toISOString(),
+    status: row.used ? 'used' : row.expired ? 'expired' : row.connected ? 'connected' : 'ok',
+  }
+}
+
+/** Spend a link, once: false when another flow from it got there first. */
+export async function spendGithubLink(db: DB, hash: string): Promise<boolean> {
+  return (await db.run(`UPDATE github_links SET used_at = now() WHERE token_hash = $1 AND used_at IS NULL`, [hash])) > 0
+}
+
+/** The organization's link still out, for Settings: never its token. */
+export async function githubLinkOut(db: DB, orgId: string): Promise<{ createdAt: string; expiresAt: string } | null> {
+  const row = await db.get<{ createdAt: Date; expiresAt: Date }>(
+    `SELECT created_at AS "createdAt", expires_at AS "expiresAt" FROM github_links
+      WHERE org_id = $1 AND used_at IS NULL AND expires_at > now()`,
+    [orgId],
+  )
+  return row ? { createdAt: new Date(row.createdAt).toISOString(), expiresAt: new Date(row.expiresAt).toISOString() } : null
+}
+
+/** Revoke the organization's link. */
+export async function revokeGithubLinks(db: DB, orgId: string): Promise<boolean> {
+  return (await db.run(`DELETE FROM github_links WHERE org_id = $1`, [orgId])) > 0
+}
+
+/**
+ * Keep a newly registered App, its secrets sealed under the organization.
+ * Replaces any earlier one, unless `replace` is false: then an App already
+ * connected stays, and this returns false.
+ */
 export async function saveGithubApp(
   db: DB,
   key: MasterKey,
   orgId: string,
   app: RegisteredApp,
   createdBy: string,
-): Promise<void> {
+  replace = true,
+): Promise<boolean> {
   const seal = (plain: string): Sealed => key.seal(plain, orgId)
-  await db.run(
+  const written = await db.run(
     `INSERT INTO org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type,
                              private_key, client_secret, webhook_secret, created_by)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-     ON CONFLICT (org_id) DO UPDATE SET
+     ON CONFLICT (org_id) DO ${
+       replace
+         ? `UPDATE SET
        app_id = excluded.app_id, app_slug = excluded.app_slug, client_id = excluded.client_id,
        owner_login = excluded.owner_login, owner_type = excluded.owner_type,
        private_key = excluded.private_key, client_secret = excluded.client_secret,
        webhook_secret = excluded.webhook_secret, created_by = excluded.created_by,
-       installation_id = NULL, installed_at = NULL, created_at = now()`,
+       installation_id = NULL, installed_at = NULL, created_at = now()`
+         : 'NOTHING'
+     }`,
     [
       orgId,
       app.id,
@@ -233,6 +367,7 @@ export async function saveGithubApp(
       createdBy,
     ],
   )
+  return written > 0
 }
 
 /** The App's identity and opened key, for minting its own token. Null when there is none. */

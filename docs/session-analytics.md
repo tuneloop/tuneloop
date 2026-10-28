@@ -420,6 +420,21 @@ unchanged.
     starting commit needs: whether a commit exists (and the full hash of a
     short one), its parents, a branch's tip at a time, whether a file exists
     at a commit, and which repo holds a commit.
+  - **When the admin is not a GitHub owner.** GitHub lets an organization's
+    owners (and App managers) register an App, and only owners (or repo admins,
+    on their own repos) install one; anyone else gets *Request*, which an owner
+    approves on GitHub. So:
+    - the installation is looked up as the App (`GET /app/installations`, on
+      its owner) whenever Settings shows it not installed, rather than taken
+      only from the setup redirect, which goes to whoever approved;
+    - Settings lists the repos the installation reaches, so a partial install
+      shows as one, and offers the install link to copy;
+    - an admin can make a **setup link** (`github_links`, migration 031): one
+      use, a week, refused once an App is connected, only its hash kept. A
+      GitHub owner opens it with no account here and registers the App for
+      the organization. After installing they land on a public page; nothing
+      is recorded without a session.
+    - Not built: entering an App by hand (`TBD.md`).
 
 ### E5 — The replay driver, as a shared engine
 

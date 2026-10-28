@@ -135,6 +135,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "030_github",
         include_str!("../../../migrations/030_github.sql"),
     ),
+    (
+        "031_github_links",
+        include_str!("../../../migrations/031_github_links.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the

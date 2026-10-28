@@ -13,7 +13,7 @@
  * GitHub's redirect goes to the owner's browser, not here.
  */
 import { useEffect, useRef, useState } from 'react'
-import { github as githubApi, type GithubConnection, type GithubRepo } from '@/lib/api'
+import { github as githubApi, type GithubConnection, type GithubLinkOut, type GithubRepo } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -29,8 +29,26 @@ const OUTCOMES: Record<string, { tone: 'info' | 'danger'; text: string }> = {
   forbidden: { tone: 'danger', text: 'Only owners and admins can connect GitHub.' },
 }
 
+/**
+ * Post a manifest to GitHub, which takes it as a form, not as JSON. This
+ * leaves the page.
+ */
+export function postManifest(action: string, manifest: Record<string, unknown>): void {
+  const form = document.createElement('form')
+  form.method = 'post'
+  form.action = action
+  const field = document.createElement('input')
+  field.type = 'hidden'
+  field.name = 'manifest'
+  field.value = JSON.stringify(manifest)
+  form.appendChild(field)
+  document.body.appendChild(form)
+  form.submit()
+}
+
 export function GithubPanel() {
   const [connection, setConnection] = useState<GithubConnection | null | undefined>(undefined)
+  const [linkOut, setLinkOut] = useState<GithubLinkOut | null>(null)
   const [githubOrg, setGithubOrg] = useState('')
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
@@ -41,7 +59,9 @@ export function GithubPanel() {
     setChecking(true)
     setError(null)
     try {
-      setConnection((await githubApi.check()).github)
+      const shown = await githubApi.check()
+      setConnection(shown.github)
+      setLinkOut(shown.link)
     } catch (e) {
       setError(e as Error)
     } finally {
@@ -54,6 +74,7 @@ export function GithubPanel() {
       .get()
       .then((res) => {
         setConnection(res.github)
+        setLinkOut(res.link)
         // Registered and not installed: perhaps installed since, by someone else.
         if (res.github && !res.github.installed) void check()
       })
@@ -67,17 +88,7 @@ export function GithubPanel() {
     setError(null)
     try {
       const { action, manifest } = await githubApi.setup(githubOrg.trim() || null)
-      // GitHub takes the manifest as a form post, so this leaves the page.
-      const form = document.createElement('form')
-      form.method = 'post'
-      form.action = action
-      const field = document.createElement('input')
-      field.type = 'hidden'
-      field.name = 'manifest'
-      field.value = JSON.stringify(manifest)
-      form.appendChild(field)
-      document.body.appendChild(form)
-      form.submit()
+      postManifest(action, manifest)
     } catch (e) {
       setError(e as Error)
       setBusy(false)
@@ -154,22 +165,98 @@ export function GithubPanel() {
             </p>
           </>
         ) : (
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-end">
-            <div className="flex-1">
-              <Field
-                label="GitHub organization"
-                hint="Where the App is registered and installed. Leave it empty for your personal account."
-              >
-                <Input value={githubOrg} onChange={(e) => setGithubOrg(e.target.value)} placeholder="e.g. acme" />
-              </Field>
+          <>
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-end">
+              <div className="flex-1">
+                <Field
+                  label="GitHub organization"
+                  hint="Where the App is registered and installed: you need to be an owner of it. Leave it empty for your personal account."
+                >
+                  <Input value={githubOrg} onChange={(e) => setGithubOrg(e.target.value)} placeholder="e.g. acme" />
+                </Field>
+              </div>
+              <Button onClick={() => void connect()} disabled={busy}>
+                Connect GitHub
+              </Button>
             </div>
-            <Button onClick={() => void connect()} disabled={busy}>
-              Connect GitHub
-            </Button>
-          </div>
+            <SetupLink out={linkOut} onChange={setLinkOut} />
+          </>
         )}
       </CardBody>
     </Card>
+  )
+}
+
+/**
+ * A setup link, for an admin who is not an owner of the GitHub organization
+ * to send to someone who is. Its token is shown once, when made; a link
+ * already out shows only its dates.
+ */
+function SetupLink({ out, onChange }: { out: GithubLinkOut | null; onChange: (out: GithubLinkOut | null) => void }) {
+  const [made, setMade] = useState<{ url: string; expiresAt: string } | null>(null)
+  const [error, setError] = useState<Error | null>(null)
+  const [busy, setBusy] = useState(false)
+  const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+
+  async function make() {
+    setBusy(true)
+    setError(null)
+    try {
+      const link = await githubApi.createLink()
+      setMade(link)
+      onChange({ createdAt: new Date().toISOString(), expiresAt: link.expiresAt })
+    } catch (e) {
+      setError(e as Error)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function revoke() {
+    setBusy(true)
+    setError(null)
+    try {
+      await githubApi.revokeLink()
+      setMade(null)
+      onChange(null)
+    } catch (e) {
+      setError(e as Error)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-2 border-t border-border pt-4 text-[13px] text-muted-fg">
+      <p>
+        Not an owner of that GitHub organization? Send a setup link to someone who is. They can open it without an
+        account here, and connect GitHub for you.
+      </p>
+      {error ? <Alert>{error.message}</Alert> : null}
+      {made ? (
+        <>
+          <CopyLink url={made.url} />
+          <p>
+            Works once, until {day(made.expiresAt)}. It is shown only now: copy it before leaving this page.
+          </p>
+        </>
+      ) : out ? (
+        <p>
+          A setup link is out, made {day(out.createdAt)}, working until {day(out.expiresAt)}. Making a new one replaces
+          it.
+        </p>
+      ) : null}
+      <div className="flex gap-2">
+        <Button size="sm" variant="outline" onClick={() => void make()} disabled={busy}>
+          {out || made ? 'Make a new setup link' : 'Make a setup link'}
+        </Button>
+        {out || made ? (
+          <Button size="sm" variant="ghost" onClick={() => void revoke()} disabled={busy}>
+            Revoke it
+          </Button>
+        ) : null}
+      </div>
+    </div>
   )
 }
 

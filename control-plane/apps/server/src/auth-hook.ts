@@ -52,9 +52,12 @@ const PUBLIC_API = new Set([
   '/api/auth/me',
   '/api/invites/preview',
   '/api/invites/accept',
-  // GitHub sends whoever installed the App here, and that may be a GitHub
-  // owner with no account in this control plane. Without a session it records
-  // nothing and only redirects (`routes/github.ts`).
+  // A GitHub owner sent a setup link may have no account in this control
+  // plane. The link is the credential for the first three; the redirect after
+  // an install records nothing without a session (`routes/github.ts`).
+  '/api/github/links/preview',
+  '/api/github/links/setup',
+  '/api/github/created',
   '/api/github/installed',
 ])
 

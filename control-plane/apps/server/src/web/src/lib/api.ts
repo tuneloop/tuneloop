@@ -772,10 +772,31 @@ export interface GithubRepo {
   defaultBranch: string
 }
 
+/** A setup link still out: when it was made and when it lapses. Its token is shown only once. */
+export interface GithubLinkOut {
+  createdAt: string
+  expiresAt: string
+}
+
+/** What Settings shows of GitHub. */
+export interface GithubShown {
+  github: GithubConnection | null
+  link: GithubLinkOut | null
+}
+
 export const github = {
-  get: () => api.get<{ github: GithubConnection | null }>('/api/github'),
+  get: () => api.get<GithubShown>('/api/github'),
   /** Look the installation up as the App, rather than wait for GitHub's redirect. */
-  check: () => api.post<{ github: GithubConnection | null }>('/api/github/check'),
+  check: () => api.post<GithubShown>('/api/github/check'),
+  /** Make a setup link for someone who can register the App; replaces any still out. */
+  createLink: () => api.post<{ url: string; expiresAt: string }>('/api/github/links'),
+  revokeLink: () => api.post<{ revoked: boolean }>('/api/github/links/revoke'),
+  /** Public: what a setup link says. */
+  previewLink: (link: string) =>
+    api.get<{ org: string; by: string; expiresAt: string }>(`/api/github/links/preview?link=${encodeURIComponent(link)}`),
+  /** Public: begin the manifest flow from a setup link. */
+  setupFromLink: (link: string, githubOrg: string | null) =>
+    api.post<{ action: string; manifest: Record<string, unknown> }>('/api/github/links/setup', { link, githubOrg }),
   /** The repos the installation reaches, and how many in all. */
   repos: () => api.get<{ repos: GithubRepo[]; total: number }>('/api/github/repos'),
   /** The manifest to post to GitHub, and where. */

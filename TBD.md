@@ -426,6 +426,19 @@ Correct by design, but it leaves no way to pin a label when testing rules apart 
 - **A pasted error with no task in flight moved from `coding:debug` to `other`** in early spool
   replays (one turn). It's small, but on a seed ladder `other` goes to the default tier.
 
+### A GitHub App can be connected only through GitHub's manifest flow
+Settings → GitHub registers the App through GitHub's manifest flow, run by an admin who is a GitHub owner
+or by a GitHub owner they send a setup link to. There is no form for entering an App made by hand (its
+client ID and private key; the installation is found as the App). Three cases would need one:
+- a security team that creates GitHub Apps itself and will not let a tool register one;
+- an App that already exists, to be reused;
+- a control plane on a network the GitHub owner's browser cannot reach, which the manifest flow's
+  redirects need.
+
+None has come up. The form would reuse `saveGithubApp` and the installation lookup, and should check the
+App's permissions through `GET /app` (read-only) before keeping it, since hand-made ones are easy to get
+wrong. The private key would also travel to the admin, by chat or email, which the link avoids.
+
 ### `router mine` runs one worker
 `deploy/k8s/mine.yaml` runs one replica with `strategy: Recreate`, so no two workers run at once,
 not even during a deploy. Several would mine datasets in parallel instead of in one line across
