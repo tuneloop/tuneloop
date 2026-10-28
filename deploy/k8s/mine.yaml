@@ -61,6 +61,13 @@ spec:
                   optional: true
             - name: BLOB_S3_PREFIX
               value: blobs
+            - name: ROUTER_MIRROR_DIR
+              value: /var/lib/mirrors
+          # The repo mirror: bare partial clones, fetched per dataset. Scratch
+          # space, lost when the pod goes, which costs one clone per repo.
+          volumeMounts:
+            - name: mirrors
+              mountPath: /var/lib/mirrors
           resources:
             requests:
               cpu: 50m
@@ -69,3 +76,7 @@ spec:
             # request body.
             limits:
               memory: 512Mi
+      volumes:
+        - name: mirrors
+          emptyDir:
+            sizeLimit: 20Gi

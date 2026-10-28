@@ -750,3 +750,24 @@ export const datasets = {
     api.get<{ dataset: DatasetListItem; candidates: DatasetCandidate[] }>(`/api/datasets/${encodeURIComponent(id)}`),
   create: (input: NewDataset) => api.post<{ dataset: DatasetListItem }>('/api/datasets', input),
 }
+
+// ---- GitHub -----------------------------------------------------------------
+
+/** The organization's GitHub App, as Settings shows it. */
+export interface GithubConnection {
+  appId: number
+  appSlug: string
+  ownerLogin: string
+  ownerType: string
+  installed: boolean
+  installedAt: string | null
+  createdAt: string
+}
+
+export const github = {
+  get: () => api.get<{ github: GithubConnection | null }>('/api/github'),
+  /** The manifest to post to GitHub, and where. */
+  setup: (githubOrg: string | null) =>
+    api.post<{ action: string; manifest: Record<string, unknown> }>('/api/github/setup', { githubOrg }),
+  disconnect: () => api.post<{ disconnected: boolean }>('/api/github/disconnect'),
+}

@@ -19,8 +19,14 @@ use tuneloop_core::store::{ClassifyScope, Snapshot, Store};
 use tuneloop_core::Config;
 
 mod classify;
+// The App's calls and the repo mirror have no caller until `router mine`
+// resolves tasks' starting commits (docs/session-analytics.md, E7).
+#[allow(dead_code)]
+mod github;
 mod http;
 mod mine;
+#[allow(dead_code)]
+mod mirror;
 mod publish;
 mod sessions;
 

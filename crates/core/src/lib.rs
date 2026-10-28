@@ -11,6 +11,7 @@ pub mod constants;
 pub mod convert;
 pub mod eventstream;
 pub mod fold;
+pub mod github;
 pub mod health;
 pub mod keys;
 pub mod lineage;

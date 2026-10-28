@@ -386,6 +386,39 @@ unchanged.
     with that session's block spend.
   - A PR merged on GitHub lands a `pull_requests` row through the webhook.
   - A ticket key mentioned through the Jira tools links the ticket.
+- **Started first, for mining (decided 2026-10-28): the App and a repo
+  mirror.** Resolving a task's starting commit and drafting it both need git
+  history, so these come ahead of the rest of E4. Webhooks, PR and ticket
+  records and the Artifacts tab stay where they are.
+  - **One private App per organization,** registered by an owner or admin
+    from Settings through GitHub's manifest flow and owned by the
+    organization's GitHub account. Its permissions are read-only (`contents`,
+    `metadata`, `pull_requests`). It subscribes to no events, and its webhook
+    is registered switched off, so E4 can turn it on without a new App. The
+    repos it reaches are the ones chosen when installing it. Being private,
+    it installs only on its owner, so one organization is one GitHub account.
+    github.com only; the web and API bases are settings, for GitHub Enterprise
+    Server later.
+  - **Setup.** The control plane stores a one-hour `state` and posts the
+    manifest to GitHub. It exchanges the returned code
+    (`POST /app-manifests/{code}/conversions`), seals the private key, client
+    secret and webhook secret under the organization, and sends the admin to
+    install the App. The `installation_id` GitHub adds to the setup redirect
+    can be spoofed, so it is checked with the App's own token
+    (`GET /app/installations/{id}`) before it is kept.
+  - **Storage.** `org_github`, gateway ledger like `api_keys`: written by the
+    control plane, read by `router mine`. Tokens are never stored. The App's
+    key signs a 10-minute JWT (RS256, `iss` its client ID), which buys an
+    hour's installation token, minted where it is used: Node's crypto in the
+    control plane, `ring` in Rust.
+  - **The mirror** (`router mine`). The organization's repos come from
+    `GET /installation/repositories`. Each is a bare partial clone
+    (`--filter=blob:none`, plus `refs/pull/*`) in the pod's scratch space,
+    fetched per dataset, through the `git` command, with the token passed per
+    command and never written down. Its queries are the ones resolving a
+    starting commit needs: whether a commit exists (and the full hash of a
+    short one), its parents, a branch's tip at a time, whether a file exists
+    at a commit, and which repo holds a commit.
 
 ### E5 — The replay driver, as a shared engine
 
