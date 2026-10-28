@@ -22,6 +22,9 @@ export const GITHUB_API = 'https://api.github.com'
 /** The API version requests are written against. */
 const API_VERSION = '2026-03-10'
 
+/** How long a GitHub call may take: a hung one should fail, not hold its request open. */
+const GITHUB_TIMEOUT_MS = 10_000
+
 /** GitHub gives the manifest flow an hour; a `state` lasts that long. */
 const SETUP_TTL_MS = 60 * 60 * 1000
 
@@ -138,19 +141,26 @@ export function githubClient(api = GITHUB_API): GithubClient {
       const res = await fetch(`${api}/app-manifests/${encodeURIComponent(code)}/conversions`, {
         method: 'POST',
         headers: headers(),
+        signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
       })
       if (!res.ok) throw new Error(`GitHub refused the registration code (${res.status})`)
       return (await res.json()) as RegisteredApp
     },
     async installation(jwt, installationId) {
-      const res = await fetch(`${api}/app/installations/${installationId}`, { headers: headers(jwt) })
+      const res = await fetch(`${api}/app/installations/${installationId}`, {
+        headers: headers(jwt),
+        signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+      })
       if (res.status === 404) return null
       if (!res.ok) throw new Error(`GitHub refused to look up the installation (${res.status})`)
       return (await res.json()) as Installation
     },
     async installations(jwt) {
       // A private App installs only on its owner, so one page is all of them.
-      const res = await fetch(`${api}/app/installations?per_page=100`, { headers: headers(jwt) })
+      const res = await fetch(`${api}/app/installations?per_page=100`, {
+        headers: headers(jwt),
+        signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+      })
       if (!res.ok) throw new Error(`GitHub refused to list the App's installations (${res.status})`)
       return (await res.json()) as Installation[]
     },
@@ -158,6 +168,7 @@ export function githubClient(api = GITHUB_API): GithubClient {
       const res = await fetch(`${api}/app/installations/${installationId}/access_tokens`, {
         method: 'POST',
         headers: headers(jwt),
+        signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
       })
       if (!res.ok) throw new Error(`GitHub refused an installation token (${res.status})`)
       return ((await res.json()) as { token: string }).token
@@ -168,6 +179,7 @@ export function githubClient(api = GITHUB_API): GithubClient {
       for (let page = 1; page <= REPO_PAGES; page++) {
         const res = await fetch(`${api}/installation/repositories?per_page=100&page=${page}`, {
           headers: headers(token),
+          signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
         })
         if (!res.ok) throw new Error(`GitHub refused to list the App's repos (${res.status})`)
         const body = (await res.json()) as {
@@ -259,16 +271,17 @@ export async function createGithubLink(
   userId: string,
 ): Promise<{ token: string; expiresAt: string }> {
   const token = newSecret()
-  return db.tx(async (tx) => {
-    await tx.run(`DELETE FROM github_links WHERE org_id = $1`, [orgId])
-    const row = await tx.get<{ expiresAt: Date }>(
-      `INSERT INTO github_links (token_hash, org_id, created_by, expires_at)
-       VALUES ($1, $2, $3, now() + make_interval(secs => $4))
-       RETURNING expires_at AS "expiresAt"`,
-      [hashToken(token), orgId, userId, LINK_TTL_MS / 1000],
-    )
-    return { token, expiresAt: new Date(row!.expiresAt).toISOString() }
-  })
+  // One statement against the unique org index: two made at once leave one.
+  const row = await db.get<{ expiresAt: Date }>(
+    `INSERT INTO github_links (token_hash, org_id, created_by, expires_at)
+     VALUES ($1, $2, $3, now() + make_interval(secs => $4))
+     ON CONFLICT (org_id) DO UPDATE SET
+       token_hash = excluded.token_hash, created_by = excluded.created_by,
+       created_at = now(), expires_at = excluded.expires_at, used_at = NULL
+     RETURNING expires_at AS "expiresAt"`,
+    [hashToken(token), orgId, userId, LINK_TTL_MS / 1000],
+  )
+  return { token, expiresAt: new Date(row!.expiresAt).toISOString() }
 }
 
 /** A setup link by its token, or by its hash; null when there is none. */
@@ -375,16 +388,28 @@ export async function githubAppKey(
   db: DB,
   key: MasterKey,
   orgId: string,
-): Promise<{ clientId: string; pem: string; appSlug: string; ownerLogin: string; installationId: number | null } | null> {
+): Promise<{
+  appId: number
+  clientId: string
+  pem: string
+  appSlug: string
+  ownerLogin: string
+  installationId: number | null
+} | null> {
   const row = await db.get<{
+    app_id: string
     client_id: string
     private_key: Sealed
     app_slug: string
     owner_login: string
     installation_id: string | null
-  }>(`SELECT client_id, private_key, app_slug, owner_login, installation_id FROM org_github WHERE org_id = $1`, [orgId])
+  }>(
+    `SELECT app_id, client_id, private_key, app_slug, owner_login, installation_id FROM org_github WHERE org_id = $1`,
+    [orgId],
+  )
   if (!row) return null
   return {
+    appId: Number(row.app_id),
     clientId: row.client_id,
     pem: key.open(row.private_key, orgId),
     appSlug: row.app_slug,
@@ -394,18 +419,25 @@ export async function githubAppKey(
 }
 
 /**
- * Record the App's installation, once GitHub has confirmed it is this App's;
- * null for none, as after it was uninstalled. An unchanged one keeps when it
- * was first seen.
+ * Record the installation GitHub confirmed for App `appId`; null for none, as
+ * after it was uninstalled. An unchanged one keeps when it was first seen.
+ *
+ * Only onto that App: GitHub can take a while to answer, and an organization
+ * that reconnected meanwhile has another App, which this must not touch.
  */
-export async function saveGithubInstallation(db: DB, orgId: string, installationId: number | null): Promise<void> {
+export async function saveGithubInstallation(
+  db: DB,
+  orgId: string,
+  appId: number,
+  installationId: number | null,
+): Promise<void> {
   await db.run(
-    `UPDATE org_github SET installation_id = $2,
-            installed_at = CASE WHEN $2::bigint IS NULL THEN NULL
-                                WHEN installation_id IS NOT DISTINCT FROM $2::bigint THEN installed_at
+    `UPDATE org_github SET installation_id = $3,
+            installed_at = CASE WHEN $3::bigint IS NULL THEN NULL
+                                WHEN installation_id IS NOT DISTINCT FROM $3::bigint THEN installed_at
                                 ELSE now() END
-      WHERE org_id = $1`,
-    [orgId, installationId],
+      WHERE org_id = $1 AND app_id = $2`,
+    [orgId, appId, installationId],
   )
 }
 
@@ -423,7 +455,7 @@ export async function syncGithubInstallation(db: DB, key: MasterKey, orgId: stri
   const found = (await github.installations(appJwt(app.clientId, app.pem))).find(
     (i) => i.account.login.toLowerCase() === owner,
   )
-  await saveGithubInstallation(db, orgId, found?.id ?? null)
+  await saveGithubInstallation(db, orgId, app.appId, found?.id ?? null)
 }
 
 /** The repos the App's installation reaches. Null when it is not installed. */

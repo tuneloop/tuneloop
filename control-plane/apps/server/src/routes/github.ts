@@ -239,7 +239,7 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
       return reply.redirect(settings('failed'))
     }
     if (!found || found.id !== id) return reply.redirect(settings('not-installed'))
-    await saveGithubInstallation(deps.db, v.orgId, id)
+    await saveGithubInstallation(deps.db, v.orgId, key.appId, id)
     return reply.redirect(settings('connected'))
   })
 

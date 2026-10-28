@@ -21,7 +21,9 @@ create table if not exists github_links (
     used_at    timestamptz
 );
 
-create index if not exists github_links_org on github_links (org_id);
+-- One link per organization, by construction: making another overwrites the
+-- row, so two made at once cannot both stay valid.
+create unique index if not exists github_links_org on github_links (org_id);
 
 -- A manifest flow started from a link, rather than by someone signed in.
 alter table github_setups add column if not exists link_hash text;

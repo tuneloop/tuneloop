@@ -42,15 +42,29 @@ function fakeGithub(): GithubClient & {
   installedOn: Array<{ id: number; account: { login: string } }>
   /** Make every call fail, as GitHub being down would. */
   down: boolean
+  /** The id the next registered App gets, so a test can tell two Apps apart. */
+  nextAppId: number
+  /** Hold the next installation lookup until released: GitHub being slow. */
+  gate: { entered: () => void; released: Promise<void> } | null
 } {
+  const held = async () => {
+    const gate = fake.gate
+    if (!gate) return
+    fake.gate = null
+    gate.entered()
+    await gate.released
+  }
   const fake = {
     codes: [] as string[],
     lookedUp: [] as number[],
     installedOn: [] as Array<{ id: number; account: { login: string } }>,
     down: false,
+    nextAppId: 123,
+    gate: null as { entered: () => void; released: Promise<void> } | null,
     async installations(jwt: string) {
       if (fake.down) throw new Error('GitHub could not be reached')
       verifyJwt(jwt)
+      await held()
       return fake.installedOn
     },
     async installationToken(jwt: string, installationId: number) {
@@ -73,7 +87,7 @@ function fakeGithub(): GithubClient & {
       fake.codes.push(code)
       if (code !== 'good-code') throw new Error('GitHub refused the registration code (404)')
       return {
-        id: 123,
+        id: fake.nextAppId,
         slug: 'tuneloop-acme',
         client_id: 'Iv23liFake',
         client_secret: 'secret-client',
@@ -84,6 +98,7 @@ function fakeGithub(): GithubClient & {
     },
     async installation(jwt: string, installationId: number) {
       fake.lookedUp.push(installationId)
+      await held()
       const [header, claims, signature] = jwt.split('.')
       const ok = createVerify('RSA-SHA256')
         .update(`${header}.${claims}`)
@@ -240,6 +255,8 @@ describe('finding the installation without its redirect', () => {
   beforeEach(() => {
     github.installedOn = []
     github.down = false
+    github.nextAppId = 123
+    github.gate = null
   })
 
   // The case it exists for: an owner approved an install someone requested,
@@ -290,10 +307,70 @@ describe('finding the installation without its redirect', () => {
   })
 })
 
+/** Hold GitHub's next installation lookup; `inside` resolves once it is waiting. */
+function hold() {
+  let entered!: () => void
+  let release!: () => void
+  const inside = new Promise<void>((r) => (entered = r))
+  const released = new Promise<void>((r) => (release = r))
+  github.gate = { entered, released }
+  return { inside, release }
+}
+
+/** The organization's App, by id, and the installation recorded on it. */
+const recorded = async () =>
+  h.db.get<{ app_id: string; installation_id: string | null }>(
+    `SELECT app_id, installation_id FROM org_github WHERE org_id = $1`,
+    [owner.orgId],
+  )
+
+describe('an installation found for one App is not written onto another', () => {
+  beforeEach(() => {
+    github.installedOn = []
+    github.down = false
+    github.nextAppId = 123
+    github.gate = null
+  })
+
+  // Reconnecting while GitHub is slow to answer about the App before.
+  it('a check that outlives its App leaves the App that replaced it alone', async () => {
+    await register()
+    github.installedOn = [{ id: REAL_INSTALLATION, account: { login: 'acme' } }]
+    const { inside, release } = hold()
+    const checking = check(owner)
+    await inside
+    await as(h.app, admin, { method: 'POST', url: '/api/github/disconnect' })
+    github.nextAppId = 456
+    await register()
+    release()
+    await checking
+    const row = await recorded()
+    expect(Number(row!.app_id)).toBe(456)
+    expect(row!.installation_id).toBeNull()
+  })
+
+  it('so does the redirect after an install', async () => {
+    await register()
+    const { inside, release } = hold()
+    const redirect = installed(owner, REAL_INSTALLATION)
+    await inside
+    await as(h.app, admin, { method: 'POST', url: '/api/github/disconnect' })
+    github.nextAppId = 456
+    await register()
+    release()
+    await redirect
+    const row = await recorded()
+    expect(Number(row!.app_id)).toBe(456)
+    expect(row!.installation_id).toBeNull()
+  })
+})
+
 describe('the repos the App reaches', () => {
   beforeEach(() => {
     github.installedOn = []
     github.down = false
+    github.nextAppId = 123
+    github.gate = null
   })
 
   it('are listed through an installation token, with which are private or archived', async () => {
@@ -406,6 +483,24 @@ describe('a setup link, for a GitHub owner with no account here', () => {
     const second = await makeLink(admin)
     expect((await preview(first.token)).statusCode).toBe(404)
     expect((await preview(second.token)).statusCode).toBe(200)
+  })
+
+  it('links made at the same moment leave one, and only one, usable', async () => {
+    const made = await Promise.all(Array.from({ length: 8 }, (_, i) => makeLink(i % 2 ? owner : admin)))
+    expect(made.every((m) => m.res.statusCode === 201)).toBe(true)
+    const rows = await h.db.get<{ n: string }>(`SELECT count(*) AS n FROM github_links WHERE org_id = $1`, [owner.orgId])
+    expect(Number(rows!.n)).toBe(1)
+    const usable = await Promise.all(made.map((m) => preview(m.token)))
+    expect(usable.filter((r) => r.statusCode === 200)).toHaveLength(1)
+
+    // By construction, not by luck of timing: a second link for an
+    // organization is refused outright.
+    await expect(
+      h.db.run(
+        `INSERT INTO github_links (token_hash, org_id, created_by, expires_at) VALUES ('another', $1, $2, now() + interval '1 day')`,
+        [owner.orgId, owner.userId],
+      ),
+    ).rejects.toThrow(/github_links_org/)
   })
 
   it('a link is refused once an App is connected, and cannot replace it', async () => {

@@ -130,6 +130,20 @@ impl Mirror {
         Ok(entry.is_some_and(|e| !e.is_empty()))
     }
 
+    /// Make `branch` the default: what the repo's `HEAD` names.
+    pub async fn point_head(&self, branch: &str) -> Result<()> {
+        if branch.is_empty() {
+            bail!("no default branch to point the mirror at");
+        }
+        let target = format!("refs/heads/{branch}");
+        must(
+            self.at(["symbolic-ref", "HEAD", &target]),
+            "set the default branch",
+        )
+        .await?;
+        Ok(())
+    }
+
     /// The branch the repo's `HEAD` names: its default branch.
     pub async fn default_branch(&self) -> Result<Option<String>> {
         run(
@@ -177,9 +191,19 @@ pub async fn sync(
 ) -> Vec<(crate::github::Repo, Result<Mirror>)> {
     let mut synced = Vec::with_capacity(repos.len());
     for repo in repos {
-        let mirror = mirrors
+        let mirror = match mirrors
             .open(org_id, &repo.full_name, &repo.clone_url, token)
-            .await;
+            .await
+        {
+            // A fetch moves branches but not which one is the default, so a
+            // renamed default would keep its old name here. GitHub's listing
+            // says what it is now.
+            Ok(mirror) => mirror
+                .point_head(&repo.default_branch)
+                .await
+                .map(|()| mirror),
+            Err(error) => Err(error),
+        };
         synced.push((repo.clone(), mirror));
     }
     synced
@@ -502,6 +526,44 @@ mod tests {
                 .unwrap(),
             [tip]
         );
+    }
+
+    /// A fetch moves branches, not which one is the default: a repo whose
+    /// default was renamed would keep answering with the old name. Syncing
+    /// takes the default from GitHub's own listing.
+    #[tokio::test]
+    async fn syncing_follows_a_renamed_default_branch() {
+        let scratch = Scratch::new("rename");
+        let up = Upstream::new(&scratch, "router");
+        up.commit("src/a.rs", 1_790_000_000);
+        let repo = |default: &str| crate::github::Repo {
+            full_name: "acme/router".into(),
+            default_branch: default.into(),
+            clone_url: up.url(),
+            archived: false,
+        };
+        let mirrors = Mirrors::new(scratch.0.join("mirrors"));
+        let synced = sync(&mirrors, "org_alpha", &[repo("main")], None).await;
+        assert_eq!(
+            synced[0]
+                .1
+                .as_ref()
+                .unwrap()
+                .default_branch()
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("main")
+        );
+
+        up.git(&["branch", "-m", "main", "trunk"]);
+        let synced = sync(&mirrors, "org_alpha", &[repo("trunk")], None).await;
+        let mirror = synced[0].1.as_ref().unwrap();
+        assert_eq!(
+            mirror.default_branch().await.unwrap().as_deref(),
+            Some("trunk")
+        );
+        assert!(mirror.commit("trunk").await.unwrap().is_some());
     }
 
     #[tokio::test]
