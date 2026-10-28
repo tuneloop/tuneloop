@@ -108,6 +108,17 @@ pub struct Capabilities {
     /// to search for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_web_search_max_uses: Option<bool>,
+    /// An image among the conversation's content: a Messages `image` block, in
+    /// a turn or inside a `tool_result`, or a Responses `input_image`.
+    ///
+    /// GLM 5.3 is text-only, and z.ai takes an image without an error and
+    /// answers as though it saw one (2026-10-28): Responses dropped it and said
+    /// there was no image, Messages called a solid red square green. Claude
+    /// Code puts a screenshot in front of the model whenever its Read tool
+    /// opens one, so a routed session that meets an image has to leave such a
+    /// model, and there is nothing to send it instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
     /// Which rungs the `effort` slot accepts, when it accepts any.
     ///
     /// A set rather than the five booleans LiteLLM spells this with, because
@@ -198,6 +209,7 @@ impl Capabilities {
             supports_web_search_max_uses: over
                 .supports_web_search_max_uses
                 .or(self.supports_web_search_max_uses),
+            supports_vision: over.supports_vision.or(self.supports_vision),
             reasoning_effort_levels: over
                 .reasoning_effort_levels
                 .clone()
@@ -228,6 +240,8 @@ pub struct Demands {
     pub hosted_search: bool,
     /// One of those carries a `max_uses` cap.
     pub web_search_max_uses: bool,
+    /// An image among the conversation's content, on either wire.
+    pub image_input: bool,
     /// One of those sits between an assistant `tool_use` and the `tool_result`
     /// answering it, where converting it to a user turn would separate the two.
     ///
@@ -271,6 +285,7 @@ pub enum Unmet {
     MidConversationSystem,
     HostedSearch,
     WebSearchMaxUses,
+    ImageInput,
     /// The conversation does not fit, with the answer reserved for.
     ///
     /// Carries both numbers because this is the one gap whose severity is a
@@ -318,6 +333,7 @@ impl Demands {
                         .iter()
                         .any(|tool| is_hosted_search(tool) && tool.get("max_uses").is_some())
                 }),
+            image_input: carries_an_image(body),
             system_splits_a_tool_pair: system_splits_a_tool_pair(body),
             max_tokens: body.get("max_tokens").and_then(Value::as_u64),
             // Not in the body. See the field.
@@ -412,6 +428,33 @@ fn has_system_value(body: &[u8]) -> bool {
     })
 }
 
+/// Whether an image is among the conversation's content, on either wire.
+///
+/// Messages puts one in a turn's content as an `image` block, or inside a
+/// `tool_result`, which is where Claude Code's Read tool returns a screenshot.
+/// Responses puts one in a message's content as `input_image`, or in a
+/// `function_call_output`'s `output` list. Read at those places and nowhere
+/// else: a tool call's arguments are the model's own JSON, and can say
+/// `"type": "image"` about anything.
+fn carries_an_image(body: &Value) -> bool {
+    fn blocks(list: Option<&Value>) -> impl Iterator<Item = &Value> {
+        list.and_then(Value::as_array).into_iter().flatten()
+    }
+    fn kind(block: &Value) -> Option<&str> {
+        block.get("type").and_then(Value::as_str)
+    }
+    let is_image = |block: &Value| matches!(kind(block), Some("image" | "input_image"));
+    ["messages", "input"]
+        .into_iter()
+        .flat_map(|key| blocks(body.get(key)))
+        .flat_map(|entry| blocks(entry.get("content")).chain(blocks(entry.get("output"))))
+        .any(|block| {
+            is_image(block)
+                || (kind(block) == Some("tool_result")
+                    && blocks(block.get("content")).any(is_image))
+        })
+}
+
 /// Whether a `system` message appears after the conversation has started.
 ///
 /// The leading run is skipped, and the distinction is not pedantry: a *leading*
@@ -470,6 +513,10 @@ impl Capabilities {
             unmet.push(Unmet::HostedSearch);
         } else if demands.web_search_max_uses && declines(self.supports_web_search_max_uses) {
             unmet.push(Unmet::WebSearchMaxUses);
+        }
+
+        if demands.image_input && declines(self.supports_vision) {
+            unmet.push(Unmet::ImageInput);
         }
 
         // The window, with the answer reserved out of it. `max_input_tokens` is
@@ -535,16 +582,19 @@ impl Capabilities {
                 && memchr::memmem::find(body, b"\"max_uses\"").is_some())
     }
 
-    /// Lower an OpenAI-shaped effort to a rung this model declares, on a body
-    /// translated into `wire`. Returns the remedy's record entry when it moved.
+    /// Move an OpenAI-shaped effort to a rung this model declares, on a body
+    /// in `wire`. Returns the remedy's record entry when it moved.
     ///
-    /// The Anthropic remedies above read Anthropic's vocabulary, and run on the
-    /// client's bytes. A body translated onto an OpenAI wire states its effort
-    /// only once translated -- pi's thinking budget becomes `reasoning_effort:
-    /// xhigh`, which Gemini refuses with "Valid values are: high, low, medium,
-    /// minimal, none" -- so the ladder is applied here, to the bytes that go.
-    /// That list is the API's, not the model's: Flash takes no `minimal` and
-    /// Pro no `none`, which is why each declares its own ladder.
+    /// The Anthropic remedies above read only Anthropic's vocabulary. So the
+    /// ladder is applied here to a body on an OpenAI wire: Codex's own, relayed
+    /// natively (z.ai's GLM 400s on its default `medium`), and one translated
+    /// onto it, which states its effort only once translated (pi's thinking
+    /// budget becomes `reasoning_effort: xhigh`, which Gemini refuses with
+    /// "Valid values are: high, low, medium, minimal, none"). That list is the
+    /// API's, not the model's: Flash takes no `minimal` and Pro no `none`,
+    /// which is why each declares its own ladder. The rung is written as the
+    /// list names it, `max` included, since that list is the host's vocabulary
+    /// and not OpenAI's.
     pub fn clamp_openai_effort(&self, body: &mut Value, wire: Wire) -> Option<String> {
         let levels = self.reasoning_effort_levels.as_ref()?;
         let slot = match wire {
@@ -556,7 +606,7 @@ impl Capabilities {
         if levels.contains(&wanted) {
             return None;
         }
-        let label = self.highest_rung_under(wanted)?.openai_label();
+        let label = self.rung_for(wanted)?.as_str();
         *slot = Value::String(label.to_string());
         Some(format!("clamp_effort:{label}"))
     }
@@ -616,11 +666,11 @@ impl Capabilities {
             match gap {
                 Unmet::AdaptiveThinking | Unmet::EffortUnsupported => restate_reasoning = true,
                 Unmet::EffortLevel(wanted) => {
-                    // Lower the rung rather than abandon the vocabulary. This
+                    // Move the rung rather than abandon the vocabulary. This
                     // keeps adaptive thinking *and* `output_config.format`,
                     // which the fold below gives up -- so it is tried first
                     // wherever the model takes the slot at all.
-                    remedies.push(Remedy::ClampEffort(self.highest_rung_under(wanted)?));
+                    remedies.push(Remedy::ClampEffort(self.rung_for(wanted)?));
                 }
                 Unmet::MidConversationSystem => {
                     if demands.system_splits_a_tool_pair {
@@ -633,6 +683,9 @@ impl Capabilities {
                 // a chat-completions model, where the tool has no equivalent.
                 Unmet::HostedSearch => remedies.push(Remedy::DropHostedSearch),
                 Unmet::WebSearchMaxUses => remedies.push(Remedy::DropWebSearchMaxUses),
+                // The image is the question. Sent anyway, the model answers one
+                // it never saw, and there is no text to put in its place.
+                Unmet::ImageInput => return None,
                 // The schema is the request. There is no smaller version of it
                 // to send, and inlining it into the prompt as LiteLLM does on
                 // Bedrock Invoke is unenforced -- a caller that asked for a
@@ -654,14 +707,20 @@ impl Capabilities {
         Some(Plan { remedies })
     }
 
-    /// The dearest rung this model declares that is no dearer than `wanted`.
-    fn highest_rung_under(&self, wanted: Effort) -> Option<Effort> {
-        self.reasoning_effort_levels
-            .as_ref()?
-            .iter()
-            .copied()
-            .filter(|rung| *rung <= wanted)
-            .max()
+    /// The rung this model runs `wanted` at: the cheapest declared rung at or
+    /// over it, or the dearest under it when none is over. `none` is never
+    /// rounded, since it asks for no reasoning rather than less of it. See
+    /// `an_undeclared_rung_rounds_up_to_the_cheapest_declared_one_over_it`.
+    fn rung_for(&self, wanted: Effort) -> Option<Effort> {
+        let levels = self.reasoning_effort_levels.as_ref()?;
+        if wanted == Effort::None {
+            return levels.contains(&wanted).then_some(wanted);
+        }
+        let rungs = || levels.iter().copied();
+        rungs()
+            .filter(|rung| *rung >= wanted)
+            .min()
+            .or_else(|| rungs().filter(|rung| *rung <= wanted).max())
     }
 
     /// The reasoning request restated in the vocabulary this model does speak.
@@ -704,7 +763,7 @@ pub enum Remedy {
     LegacyThinking(u64),
     /// The same move for `effort: none`, which legacy says as a type.
     DisableThinking,
-    /// Lower `output_config.effort` to a rung this model accepts, touching that
+    /// Move `output_config.effort` to a rung this model accepts, touching that
     /// one key.
     ClampEffort(Effort),
     /// Convert each mid-conversation `system` entry to a `user` turn, in place.
@@ -1011,9 +1070,73 @@ mod tests {
             effort: Some(Effort::Max),
             structured_output: true,
             mid_conversation_system: true,
+            image_input: true,
             ..Demands::default()
         };
         assert!(Capabilities::default().serves(&demanding));
+    }
+
+    /// Where each wire puts an image, which is where Claude Code and Codex put
+    /// a screenshot: in a turn, or in what a tool sent back.
+    #[test]
+    fn an_image_is_read_wherever_either_wire_puts_one() {
+        let png = json!({"type": "base64", "media_type": "image/png", "data": "AA=="});
+        let bodies = [
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "image", "source": png},
+                {"type": "text", "text": "What is this?"},
+            ]}]}),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "image", "source": png},
+                ]},
+            ]}]}),
+            json!({"input": [{"role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+            ]}]}),
+            json!({"input": [{"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+            ]}]}),
+        ];
+        for body in bodies {
+            assert!(Demands::of(&body).image_input, "{body}");
+        }
+    }
+
+    /// Read only where a wire puts content. A tool call's arguments are
+    /// whatever JSON the model wrote, and text about an image is text.
+    #[test]
+    fn an_image_named_anywhere_else_is_not_one() {
+        let bodies = [
+            json!({"messages": [{"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "draw", "input": {"type": "image"}},
+            ]}]}),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "a PNG, 8x8"},
+            ]}]}),
+            json!({"messages": [{"role": "user", "content": "type: image"}]}),
+            json!({"input": "describe an image"}),
+            json!({"input": [{"type": "function_call", "call_id": "c1", "name": "draw",
+                "arguments": "{\"type\":\"image\"}"}]}),
+        ];
+        for body in bodies {
+            assert!(!Demands::of(&body).image_input, "{body}");
+        }
+    }
+
+    #[test]
+    fn an_image_for_a_model_that_cannot_see_has_no_remedy() {
+        let text_only = Capabilities {
+            supports_vision: Some(false),
+            ..Capabilities::default()
+        };
+        let image = Demands {
+            image_input: true,
+            ..Demands::default()
+        };
+        assert_eq!(text_only.unmet(&image), vec![Unmet::ImageInput]);
+        assert!(text_only.plan(&image).is_none());
+        assert!(text_only.serves(&Demands::default()));
     }
 
     #[test]
@@ -1056,14 +1179,20 @@ mod tests {
         );
     }
 
-    /// An undeclared rung clamps **down**, never up: the applied effort never
-    /// exceeds what was asked. On Together's Qwen (low, medium, xhigh) Claude
-    /// Code's default `high` runs at `medium`. A client that wants more asks
-    /// for `xhigh`; a tier that wants more is R12's effort floor, not a rounding
-    /// rule here. With nothing at or below the ask there is no clamp to make,
-    /// so the model is ineligible and routing steps around it.
+    /// An undeclared rung rounds **up**, to the cheapest declared rung over it,
+    /// and down only when none is declared over it. It used to round down, so
+    /// the applied effort never exceeded the ask, and a tier that wanted more
+    /// was to get R12's effort floor. R12 was withdrawn (2026-10-19), and on
+    /// z.ai, Moonshot and DeepSeek (low, high, max) rounding down put Codex's
+    /// default `medium` on the lightest rung of every turn. A rung over the
+    /// ask costs more, and the record shows it. A rung under it thinks less,
+    /// and nothing does. The user chose up (2026-10-28).
+    ///
+    /// `none` is not rounded. It asks for no reasoning at all, which is a
+    /// different request rather than less of the same, so a model that cannot
+    /// stop thinking is ineligible and routing steps around it.
     #[test]
-    fn an_undeclared_rung_clamps_down_to_the_dearest_declared_one_under_it() {
+    fn an_undeclared_rung_rounds_up_to_the_cheapest_declared_one_over_it() {
         let qwen = Capabilities {
             supports_effort: Some(true),
             reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::XHigh]),
@@ -1078,14 +1207,19 @@ mod tests {
         };
         assert_eq!(
             clamp(Effort::High),
-            Some(vec![Remedy::ClampEffort(Effort::Medium)])
+            Some(vec![Remedy::ClampEffort(Effort::XHigh)])
         );
         assert_eq!(
             clamp(Effort::Max),
-            Some(vec![Remedy::ClampEffort(Effort::XHigh)])
+            Some(vec![Remedy::ClampEffort(Effort::XHigh)]),
+            "nothing over it, so down"
         );
         assert_eq!(clamp(Effort::Medium), Some(vec![]));
-        assert_eq!(clamp(Effort::Minimal), None);
+        assert_eq!(
+            clamp(Effort::Minimal),
+            Some(vec![Remedy::ClampEffort(Effort::Low)])
+        );
+        assert_eq!(clamp(Effort::None), None, "`none` is not rounded");
     }
 
     // --- context windows ---------------------------------------------------

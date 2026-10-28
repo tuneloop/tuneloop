@@ -106,7 +106,7 @@ Some hosts serve the *same* model over more than one format, from one base URL a
 }
 ```
 
-DeepSeek has the same layout, at `api.deepseek.com/v1/responses` and `api.deepseek.com/anthropic/v1/messages`.
+DeepSeek has the same layout, at `api.deepseek.com/v1/responses` and `api.deepseek.com/anthropic/v1/messages`. So does z.ai, under an `/api` root: `api.z.ai/api/v1/responses` and `api.z.ai/api/anthropic/v1/messages`, so its `base_url` is `https://api.z.ai/api`.
 
 A caller relayed over one of `other_wires` goes to that entry's address, or to the model's if the entry is bare; every other request, a translated one included, goes to the model's `base_url`. The client's path is appended to either as sent, so neither address ends in `/v1`, and `strip_path_prefix` stays unset: it is the provider's, so it would take `/v1` off the Messages path too. An entry carries its own address and nothing else's, and a model that names a list of its own brings that list's addresses with it (`[]` opts out of all). The two forms mix in one list, and every snapshot written before the object form existed is all bare.
 
@@ -223,7 +223,7 @@ A declared restriction is acted on by remedies, which rewrite the body for the m
 |---|---|
 | `supports_adaptive_thinking: false` | adaptive thinking becomes a thinking budget (Haiku) |
 | `supports_effort: false` | `output_config.effort` becomes a thinking budget, including one translated from a Responses `reasoning.effort` |
-| `reasoning_effort_levels` | an effort moves to the nearest declared rung, on Anthropic's `output_config.effort` and on a translated `reasoning_effort` / `reasoning.effort` (Gemini stops at `high`) |
+| `reasoning_effort_levels` | an undeclared effort rounds up to the cheapest declared rung over it, or down when none is over (Gemini stops at `high`), and `none` is never rounded. On Anthropic's `output_config.effort`, and on `reasoning_effort` / `reasoning.effort` whether relayed natively or translated |
 | `supports_mid_conversation_system: false` | a mid-conversation system turn becomes a user turn |
 | `supports_hosted_search: false` | a provider-run search tool is taken out of the request: Responses' `web_search`, and Anthropic's `web_search_<date>` server tool before translation. Every Bedrock model declares it: no wire there searches. Absent, a translated request carries the search across as the target wire's own, and its calls and results come back in the client's shape, so a host on the translated path that cannot search must declare it |
 | `supports_web_search_max_uses: false` | the `max_uses` cap comes off Anthropic's search tool and the search stays (Meta: "web_search field `max_uses` is not supported"; Claude Code sends `max_uses: 8`) |

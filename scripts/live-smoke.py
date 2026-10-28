@@ -20,7 +20,8 @@ exactly as `gateway.py` does for the mocks: nothing here reads or prints one.
 A provider whose variables are unset is skipped and says so. Each model gets:
 
 * a one-line streaming turn from each client wire it can be reached on --
-  Anthropic Messages (Claude Code, pi) and Responses (Codex);
+  Anthropic Messages (Claude Code, pi) and Responses (Codex), the second at
+  Codex's default `medium` effort;
 * the same turn over Messages at the `max_tokens` Claude Code sends, which is
   past some models' output limit: a host that refuses it rather than capping
   fails every Claude Code turn;
@@ -85,6 +86,11 @@ PROVIDERS = {
         "env": ["DEEPSEEK_API_KEY"],
         "yaml": lambda: "  - id: deepseek\n    type: deepseek\n    api_key_env: DEEPSEEK_API_KEY\n",
         "models": ["deepseek-v4.1-flash-1017"],
+    },
+    "zai": {
+        "env": ["Z_AI_API_KEY"],
+        "yaml": lambda: "  - id: zai\n    type: zai\n    api_key_env: Z_AI_API_KEY\n",
+        "models": ["glm-5.3", "glm-5.3-flash"],
     },
     "gemini": {
         "env": ["GEMINI_API_KEY"],
@@ -257,8 +263,11 @@ def run_model(gateway_model, key, results):
                 status == 200 and "message_stop" in sse,
                 str(status) if status == 200 else f"{status} {sse[:200]}")
 
+    # At Codex's default effort, which every Codex turn carries. Without one,
+    # z.ai's `medium` went upstream unrounded and 400'd, and this turn passed.
     status, sse = post("/v1/responses", key, {
         "model": gateway_model, "stream": True, "max_output_tokens": 400,
+        "reasoning": {"effort": "medium"},
         "input": [{"role": "user", "content": say}]})
     # `incomplete` is a finished stream too: a reasoning model can spend the
     # whole budget thinking, which is the model's answer, not a failure.

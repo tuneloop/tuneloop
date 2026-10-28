@@ -61,11 +61,13 @@ pub enum ProviderType {
     Moonshot,
     #[serde(rename = "deepseek")]
     DeepSeek,
+    #[serde(rename = "zai")]
+    Zai,
 }
 
 impl ProviderType {
     /// Every type, for the control plane's type picker.
-    pub const ALL: [ProviderType; 14] = [
+    pub const ALL: [ProviderType; 15] = [
         ProviderType::AnthropicSubscription,
         ProviderType::AnthropicPlatform,
         ProviderType::OpenaiSubscription,
@@ -80,6 +82,7 @@ impl ProviderType {
         ProviderType::Meta,
         ProviderType::Moonshot,
         ProviderType::DeepSeek,
+        ProviderType::Zai,
     ];
 
     /// The spelling in a document, and this type's key in `providers.json`.
@@ -101,6 +104,7 @@ impl ProviderType {
             ProviderType::Meta => "meta",
             ProviderType::Moonshot => "moonshot",
             ProviderType::DeepSeek => "deepseek",
+            ProviderType::Zai => "zai",
         }
     }
 
@@ -934,12 +938,14 @@ mod tests {
                 "{id}"
             );
         }
-        // Only Moonshot and DeepSeek have a second address, so no other type
-        // names one.
-        for ty in ProviderType::ALL
-            .into_iter()
-            .filter(|ty| !matches!(ty, ProviderType::Moonshot | ProviderType::DeepSeek))
-        {
+        // Only Moonshot, DeepSeek and z.ai have a second address, so no other
+        // type names one.
+        for ty in ProviderType::ALL.into_iter().filter(|ty| {
+            !matches!(
+                ty,
+                ProviderType::Moonshot | ProviderType::DeepSeek | ProviderType::Zai
+            )
+        }) {
             let spec = ty.spec();
             for id in spec.model_ids() {
                 assert!(
@@ -1010,7 +1016,7 @@ mod tests {
     ///   the user supplied. `/v1/models` lists `low`, `high` and `max`. Every
     ///   rung from `none` to `max` answers 200 on Responses, and `low` to `max`
     ///   on Messages, so the list narrows what DeepSeek accepts and refuses
-    ///   nothing. `medium` clamps to `low`.
+    ///   nothing. `medium` rounds up to `high`.
     /// - `supports_native_structured_output: false`. Messages answers 200 to
     ///   `output_config.format` and drops it: "Name a fruit." came back as
     ///   `Apple.` with 8 prompt tokens, schema or no schema. Responses follows
@@ -1114,6 +1120,160 @@ mod tests {
         );
     }
 
+    /// z.ai, which makes GLM, serves GLM 5.3 and GLM 5.3 Flash over Responses
+    /// at `api.z.ai/api/v1/responses` and over Messages at
+    /// `api.z.ai/api/anthropic/v1/messages`. That is Moonshot's layout, one
+    /// host, one key and two prefixes, under an `/api` root. The user supplied
+    /// both addresses (2026-10-28). Without a key Messages answers 401, while
+    /// Responses answers **200** with the failure in the body (`"code": 1001,
+    /// "success": false`), as it does for a made-up path (`"404 NOT_FOUND"`).
+    /// Messages refused a fake `x-api-key` and a fake bearer with the same
+    /// "token expired or incorrect". With no header at all it says
+    /// "Authentication parameter not received".
+    ///
+    /// Both models have a 1,048,576-token window and take `low`, `high` and
+    /// `max`, as z.ai's `/api/v1/models` lists them and the user gave them.
+    ///
+    /// Measured on both models and both wires, 2026-10-28, directly:
+    ///
+    /// - `reasoning_effort_levels`: `low`, `high` and `max`. Every other rung,
+    ///   `none` and `minimal` included, 400s on both wires: "This model always
+    ///   engages in thinking and cannot be disabled; please use low, high, or
+    ///   max". So `medium` rounds up to `high`, `xhigh` to `max` and `minimal`
+    ///   to `low`. `none` is not rounded.
+    /// - `supports_native_structured_output: false`. Messages answers 200 to
+    ///   `output_config.format` and drops it: "Name a fruit." came back as
+    ///   prose with 16 prompt tokens, schema or no schema. Responses follows
+    ///   `text.format` with schema-valid JSON. As on DeepSeek, routing reads the
+    ///   flag only from `output_config`, and neither model can classify.
+    /// - `verifies_thinking_signatures: false`. Thinking blocks signed `""` and
+    ///   with junk were both read, and the conversation went on.
+    /// - Nothing to declare: `thinking: adaptive`, and `output_config.effort`
+    ///   alone and with it; a mid-conversation `system`, read on both wires
+    ///   (the secret word came back). `thinking: disabled` 400s with the
+    ///   message above, but Claude Code sends no `thinking` for a gateway id,
+    ///   and no remedy writes one where adaptive and effort are both taken.
+    /// - Left undeclared: Messages accepts Anthropic's `web_search` with and
+    ///   without `max_uses`, with Claude Code's `User-Agent`, `x-app` and search
+    ///   beta, and never runs it. It reports `web_search_requests: 0`, and the
+    ///   model says it cannot search. Responses runs `web_search`. The flag
+    ///   covers every wire, so `false` would also drop the search that works.
+    ///   This is DeepSeek's trade the other way round.
+    /// - GLM 5.3's `supports_vision: false` is the model's, not z.ai's. See
+    ///   `glm_5_3_cannot_see_an_image_on_any_host`.
+    #[test]
+    fn zai_serves_glm_over_responses_and_messages_at_two_addresses() {
+        let zai = ProviderType::Zai.spec();
+        assert_eq!(zai.wire, Wire::OpenaiResponses);
+        assert_eq!(zai.base_url.as_deref(), Some("https://api.z.ai/api"));
+        assert_eq!(zai.strip_path_prefix, None);
+        assert!(
+            !zai.bearer_auth,
+            "Messages refused a fake x-api-key and a fake bearer alike"
+        );
+        assert_eq!(zai.billing, Billing::Metered);
+        assert_eq!(
+            zai.model_ids().collect::<Vec<_>>(),
+            ["glm-5.3", "glm-5.3-flash"]
+        );
+        for id in zai.model_ids() {
+            let model = zai.model(id).unwrap();
+            assert_eq!(model.upstream_id, id, "{id}");
+            assert_eq!(model.wire, None, "{id}");
+            assert_eq!(
+                model.other_wires,
+                [OtherWire::At {
+                    wire: Wire::AnthropicMessages,
+                    base_url: "https://api.z.ai/api/anthropic".into()
+                }],
+                "{id}"
+            );
+            assert!(model.context_1m, "{id}");
+            // Exactly these three, so a fourth is a decision and not an
+            // accident. The shared `supports_vision` is held by its own test.
+            assert_eq!(
+                Capabilities {
+                    supports_vision: None,
+                    ..model.capabilities
+                },
+                Capabilities {
+                    reasoning_effort_levels: Some(vec![Effort::Low, Effort::High, Effort::Max]),
+                    supports_native_structured_output: Some(false),
+                    verifies_thinking_signatures: Some(false),
+                    ..Capabilities::default()
+                },
+                "{id}"
+            );
+        }
+    }
+
+    /// z.ai's rates, supplied by the user on 2026-10-28 and read here from the
+    /// raw file: `glm-5.3-flash` extends `glm-5.3`, so without a row of its own
+    /// `price_for` would price Flash at the full model's rate.
+    ///
+    /// Cache writes are free. Over a cached three-turn conversation, Messages
+    /// never reported `cache_creation_input_tokens`. Both wires read 8,320
+    /// tokens of system prompt back from turn 2 on, across wires too.
+    #[test]
+    fn zai_prices_each_glm_from_a_row_of_its_own() {
+        assert_eq!(ProviderType::Zai.spec().price_list, "zai");
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row = |id: &str| -> Vec<Option<f64>> {
+            [
+                "input",
+                "output",
+                "cache_read",
+                "cache_write_5m",
+                "cache_write_1h",
+            ]
+            .iter()
+            .map(|field| prices["zai"][id][*field].as_f64())
+            .collect()
+        };
+        assert_eq!(
+            row("glm-5.3"),
+            [Some(1.4), Some(4.4), Some(0.26), Some(0.0), Some(0.0)]
+        );
+        assert_eq!(
+            row("glm-5.3-flash"),
+            [Some(0.15), Some(0.5), Some(0.03), Some(0.0), Some(0.0)]
+        );
+    }
+
+    /// GLM 5.3 is text-only. z.ai, which makes it, lists its
+    /// `input_modalities` as `["text"]` and Flash's as `["text", "image"]`.
+    /// Sent an 8x8 solid red PNG (2026-10-28), GLM 5.3 failed on every host
+    /// and wire tried, but not the same way. Fireworks refuses it on both
+    /// wires ("Invalid image or video input"). z.ai refuses nothing: Responses
+    /// dropped the image (41 prompt tokens, "NO IMAGE"), and Messages counted
+    /// 226 prompt tokens and answered "Green". Flash answered "Red" on all
+    /// four. The failure belongs to the model, so it is declared once, every
+    /// host inherits it, and Flash declares nothing.
+    #[test]
+    fn glm_5_3_cannot_see_an_image_on_any_host() {
+        let mut hosts = Vec::new();
+        for ty in ProviderType::ALL {
+            let spec = ty.spec();
+            if let Some(glm) = spec.model("glm-5.3") {
+                assert_eq!(glm.capabilities.supports_vision, Some(false), "{ty}");
+                hosts.push(ty);
+            }
+            if let Some(flash) = spec.model("glm-5.3-flash") {
+                assert_eq!(flash.capabilities.supports_vision, None, "{ty}");
+            }
+        }
+        assert_eq!(
+            hosts,
+            [
+                ProviderType::OpenCodeGo,
+                ProviderType::Bedrock,
+                ProviderType::Fireworks,
+                ProviderType::Together,
+                ProviderType::Zai
+            ]
+        );
+    }
+
     /// Codex's auto-review reviewer asks for `codex-auto-review` when signed in
     /// with ChatGPT, and for `gpt-5.6-luna` when signed in with an API key
     /// (openai/codex `model-provider/src/provider.rs`, read 2026-10-28). So the
@@ -1149,10 +1309,11 @@ mod tests {
     /// deserializes, so the list cannot go stale in the permissive direction.
     #[test]
     fn every_key_in_the_catalog_is_one_something_reads() {
-        const CAPABILITY_KEYS: [(&str, &str); 11] = [
+        const CAPABILITY_KEYS: [(&str, &str); 12] = [
             ("supports_adaptive_thinking", "false"),
             ("supports_hosted_search", "false"),
             ("supports_web_search_max_uses", "false"),
+            ("supports_vision", "false"),
             ("supports_effort", "false"),
             ("supports_native_structured_output", "false"),
             ("supports_mid_conversation_system", "false"),
