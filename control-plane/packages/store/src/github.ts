@@ -54,8 +54,9 @@ export interface GithubClient {
 }
 
 /**
- * The manifest for a new App: private, read-only, no events, and a webhook
- * registered switched off so E4 can turn it on without a new App.
+ * The manifest for a new App: private, read-only, and no events. No webhook
+ * either: GitHub refuses a hook URL it cannot reach, localhost included, even
+ * one switched off. E4 adds it on the App's settings page, with no new App.
  */
 export function manifest(origin: string, orgName: string): Record<string, unknown> {
   return {
@@ -66,7 +67,6 @@ export function manifest(origin: string, orgName: string): Record<string, unknow
     // Under /api/, so the session guard authenticates GitHub's redirects back.
     redirect_url: `${origin}/api/github/created`,
     setup_url: `${origin}/api/github/installed`,
-    hook_attributes: { url: `${origin}/api/github/webhook`, active: false },
     default_permissions: { contents: 'read', metadata: 'read', pull_requests: 'read' },
     default_events: [],
   }

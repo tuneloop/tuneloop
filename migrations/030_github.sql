@@ -20,8 +20,9 @@ create table if not exists org_github (
     -- The GitHub account that owns the App, and so the only one it installs on.
     owner_login     text        not null,
     owner_type      text        not null,
-    -- Sealed (`{nonce, ciphertext, key_version}`). The client secret and
-    -- webhook secret are kept for E4's webhooks; nothing reads them yet.
+    -- Sealed (`{nonce, ciphertext, key_version}`). The client secret is kept
+    -- for E4, and nothing reads it yet. The webhook secret is null: an App is
+    -- registered with no webhook, which E4 adds on its settings page.
     private_key     jsonb       not null,
     client_secret   jsonb       not null,
     webhook_secret  jsonb,

@@ -104,10 +104,12 @@ describe('connecting', () => {
       url: 'https://cp.example',
       redirect_url: 'https://cp.example/api/github/created',
       setup_url: 'https://cp.example/api/github/installed',
-      hook_attributes: { active: false },
       default_permissions: { contents: 'read', metadata: 'read', pull_requests: 'read' },
       default_events: [],
     })
+    // No webhook: GitHub refuses one it cannot reach, such as localhost, even
+    // switched off. E4 adds it on the App's settings page.
+    expect(manifest).not.toHaveProperty('hook_attributes')
     const personal = (await start(admin, null)).json().action
     expect(personal).toMatch(/^https:\/\/github\.com\/settings\/apps\/new\?state=/)
   })

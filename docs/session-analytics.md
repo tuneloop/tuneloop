@@ -393,16 +393,17 @@ unchanged.
   - **One private App per organization,** registered by an owner or admin
     from Settings through GitHub's manifest flow and owned by the
     organization's GitHub account. Its permissions are read-only (`contents`,
-    `metadata`, `pull_requests`). It subscribes to no events, and its webhook
-    is registered switched off, so E4 can turn it on without a new App. The
+    `metadata`, `pull_requests`). It subscribes to no events and has no
+    webhook: GitHub refuses a hook URL it cannot reach (localhost), even one
+    switched off, so E4 adds it on the App's settings page, without a new App. The
     repos it reaches are the ones chosen when installing it. Being private,
     it installs only on its owner, so one organization is one GitHub account.
     github.com only; the web and API bases are settings, for GitHub Enterprise
     Server later.
   - **Setup.** The control plane stores a one-hour `state` and posts the
     manifest to GitHub. It exchanges the returned code
-    (`POST /app-manifests/{code}/conversions`), seals the private key, client
-    secret and webhook secret under the organization, and sends the admin to
+    (`POST /app-manifests/{code}/conversions`), seals the private key and
+    client secret under the organization, and sends the admin to
     install the App. The `installation_id` GitHub adds to the setup redirect
     can be spoofed, so it is checked with the App's own token
     (`GET /app/installations/{id}`) before it is kept.
