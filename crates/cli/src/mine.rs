@@ -29,6 +29,7 @@ use tuneloop_core::blob::AnyBlobStore;
 use tuneloop_core::config::Config;
 use tuneloop_core::mine::{segment, SEGMENTER_VERSION, TASK_TYPE};
 use tuneloop_core::sealed::ConfigKey;
+use tuneloop_core::signal::Method;
 use tuneloop_core::store::{ClaimedDataset, ClassifyScope, DatasetOutcome, Store};
 
 use crate::http;
@@ -153,6 +154,14 @@ async fn mine(
     // this one can reach them.
     worker.requeue_running().await?;
 
+    // Signals read from a request header: facts about the request, which hold
+    // whichever question its turn is asked under (`Store::turn_labels`).
+    let headers: Vec<String> = signals
+        .iter()
+        .filter(|signal| signal.method == Method::Header)
+        .map(|signal| signal.name.clone())
+        .collect();
+
     let enough = (f64::from(dataset.size) * OVERSAMPLE).ceil() as i64;
     loop {
         if store.dataset_candidates(dataset).await? >= enough {
@@ -176,7 +185,7 @@ async fn mine(
             // replaced rather than removed, so this is a session deleted since.
             if let Some(document) = store.session_document(&dataset.org_id, session).await? {
                 let openings = store
-                    .turn_labels(&dataset.org_id, session, &fingerprint)
+                    .turn_labels(&dataset.org_id, session, &fingerprint, &headers)
                     .await?;
                 let candidates = segment(&document, &openings, &signals);
                 store

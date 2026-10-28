@@ -712,32 +712,44 @@ impl Store {
         Ok(rows.iter().map(claimed_turn).collect())
     }
 
-    /// Every turn of a session, by the request that opened it, with the labels
-    /// this question gave it: what task mining segments on.
+    /// Every turn of a session, by the request that opened it, with its
+    /// labels under this question: what task mining segments on.
     ///
-    /// The row's own when it was answered under `fingerprint`, which is what
-    /// routing saw. Otherwise the latest answer recorded as evidence under
-    /// it. A turn with neither has no label under this question (`None`).
+    /// The question's answers are the row's own when it was answered under
+    /// `fingerprint`, which is what routing saw, and otherwise the latest
+    /// answer recorded as evidence under it. Beside them go the values of the
+    /// `headers` signals, read off the request: a fact about it, which holds
+    /// whichever question was asked, and which evidence (the classifier's
+    /// answer alone) does not carry. A turn with none of these has no label
+    /// (`None`).
     pub async fn turn_labels(
         &self,
         org_id: &str,
         session_id: &str,
         fingerprint: &str,
+        headers: &[String],
     ) -> Result<std::collections::BTreeMap<String, Option<crate::signal::Labels>>, StoreError> {
         let rows = self
             .client
             .query(
                 &format!(
                     "select r.id,
-                            coalesce(
-                                case when r.classifier_fingerprint = $3
-                                          and r.classifier_status = 'ok'
-                                     then r.signals end,
-                                (select c.signals from classifications c
-                                  where c.request_id = r.id and c.fingerprint = $3
-                                    and c.status = 'ok'
-                                  order by c.created_at desc, c.id desc
-                                  limit 1))
+                            nullif(
+                                coalesce(
+                                    case when r.classifier_fingerprint = $3
+                                              and r.classifier_status = 'ok'
+                                         then r.signals end,
+                                    (select c.signals from classifications c
+                                      where c.request_id = r.id and c.fingerprint = $3
+                                        and c.status = 'ok'
+                                      order by c.created_at desc, c.id desc
+                                      limit 1),
+                                    '{{}}'::jsonb)
+                                || coalesce((select jsonb_object_agg(h.key, h.value)
+                                               from jsonb_each(r.signals) h
+                                              where h.key = any($4)),
+                                            '{{}}'::jsonb),
+                                '{{}}'::jsonb)
                        from requests r
                       where r.org_id = $1
                         and r.session_id = $2
@@ -745,7 +757,7 @@ impl Store {
                         and r.turn_kind in ('user', 'subagent')",
                     part_of_its_session("r")
                 ),
-                &[&org_id, &session_id, &fingerprint],
+                &[&org_id, &session_id, &fingerprint, &headers],
             )
             .await
             .map_err(StoreError::Query)?;
@@ -2499,7 +2511,7 @@ mod postgres_backed {
             evidence(&store, id, "fp_now", "ok", Some(plan.clone())).await;
         }
         let labels = store
-            .turn_labels("org_test", "s1", "fp_now")
+            .turn_labels("org_test", "s1", "fp_now", &[])
             .await
             .expect("reading labels");
         assert_eq!(labels.keys().collect::<Vec<_>>(), ["r1", "r2"]);
@@ -3110,7 +3122,7 @@ mod postgres_backed {
             .unwrap();
 
         let labels = store
-            .turn_labels("org_alpha", "s1", "fp_now")
+            .turn_labels("org_alpha", "s1", "fp_now", &[])
             .await
             .expect("reading labels");
         let expected: std::collections::BTreeMap<String, Option<crate::signal::Labels>> = [
@@ -3128,6 +3140,108 @@ mod postgres_backed {
         })
         .collect();
         assert_eq!(labels, expected);
+    }
+
+    /// A header signal's value is a fact about the request, not an answer to a
+    /// question: it holds whichever question a turn was asked again under. A
+    /// turn's labels are its request's header values and this question's
+    /// answers beside them, never an older question's answers.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_turns_header_values_hold_whichever_question_answered_it() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        let labels = |pairs: &[(&str, &str)]| -> serde_json::Value {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect()
+        };
+        let read = |pairs: &[(&str, &str)]| -> Option<crate::signal::Labels> {
+            Some(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            )
+        };
+
+        // An organization whose `repo` comes from a header.
+        for (id, age) in [
+            ("asked_again", 400),
+            ("not_yet", 300),
+            ("current", 200),
+            ("unanswered", 100),
+        ] {
+            queued_in(&store, id, "org_alpha", "s1", age).await;
+        }
+        let old = labels(&[("task_type", "other"), ("repo", "acme/api")]);
+        answered(
+            &store,
+            "asked_again",
+            "ok",
+            Some("fp_before"),
+            Some(old.clone()),
+        )
+        .await;
+        evidence(
+            &store,
+            "asked_again",
+            "fp_now",
+            "ok",
+            Some(labels(&[("task_type", "coding:debug")])),
+        )
+        .await;
+        answered(&store, "not_yet", "ok", Some("fp_before"), Some(old)).await;
+        let now = labels(&[("task_type", "coding:explore"), ("repo", "acme/cli")]);
+        answered(&store, "current", "ok", Some("fp_now"), Some(now)).await;
+        answered(&store, "unanswered", "timeout", None, None).await;
+        let got = store
+            .turn_labels("org_alpha", "s1", "fp_now", &["repo".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            got["asked_again"],
+            read(&[("task_type", "coding:debug"), ("repo", "acme/api")])
+        );
+        assert_eq!(
+            got["not_yet"],
+            read(&[("repo", "acme/api")]),
+            "the header, not the old answer"
+        );
+        assert_eq!(
+            got["current"],
+            read(&[("task_type", "coding:explore"), ("repo", "acme/cli")])
+        );
+        assert_eq!(got["unanswered"], None);
+
+        // One whose `task_type` does: a header type is enough to segment on.
+        queued_in(&store, "typed_by_header", "org_alpha", "s2", 50).await;
+        let old = labels(&[("task_type", "coding:plan"), ("complexity", "substantial")]);
+        answered(
+            &store,
+            "typed_by_header",
+            "ok",
+            Some("fp_before"),
+            Some(old),
+        )
+        .await;
+        evidence(
+            &store,
+            "typed_by_header",
+            "fp_now",
+            "ok",
+            Some(labels(&[("complexity", "routine")])),
+        )
+        .await;
+        let got = store
+            .turn_labels("org_alpha", "s2", "fp_now", &["task_type".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            got["typed_by_header"],
+            read(&[("task_type", "coding:plan"), ("complexity", "routine")])
+        );
     }
 
     /// The distribution the typed columns answered, and the one `signals`
