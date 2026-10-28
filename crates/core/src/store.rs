@@ -1227,11 +1227,28 @@ impl Store {
 
     /// Claim the oldest dataset waiting to be mined: one queued, or one whose
     /// worker's lease lapsed, tried fewer than `max_attempts` times.
+    ///
+    /// An attempt is counted when it is claimed, not when it fails, so that a
+    /// dataset that kills its worker every time cannot do so forever. A last
+    /// attempt that never said how it ended has then left nothing to claim
+    /// the dataset with, so a lapsed lease with no tries left is a failure,
+    /// recorded here.
     pub async fn claim_dataset(
         &self,
         lease: std::time::Duration,
         max_attempts: i32,
     ) -> Result<Option<ClaimedDataset>, StoreError> {
+        self.client
+            .execute(
+                "update datasets set status = 'failed', claimed_at = null, finished_at = now(),
+                     error = 'the last of its ' || attempts || ' attempts stopped without finishing'
+                 where status = 'running'
+                   and claimed_at < now() - $1::double precision * interval '1 second'
+                   and attempts >= $2",
+                &[&lease.as_secs_f64(), &max_attempts],
+            )
+            .await
+            .map_err(StoreError::Query)?;
         let row = self
             .client
             .query_opt(
@@ -3473,6 +3490,40 @@ mod postgres_backed {
         let refused = DatasetOutcome::Refused("no classifier is published".into());
         assert!(store.finish_dataset(&claimed, &refused, 2).await.unwrap());
         assert_eq!(dataset_status(&store, "ds_2").await.0, "failed");
+    }
+
+    /// A last attempt whose worker never said how it ended -- killed, or cut
+    /// off before `finish_dataset` -- leaves no attempt to claim the dataset
+    /// with. Once its lease lapses it has failed, rather than reading as
+    /// running for good.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_dataset_whose_last_attempt_never_finished_fails_when_its_lease_lapses() {
+        let (store, _schema) = migrated().await;
+        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
+        let lease = std::time::Duration::from_secs(300);
+        let _gone = store
+            .claim_dataset(lease, 1)
+            .await
+            .unwrap()
+            .expect("claimed");
+
+        // Its worker may still be on it while the lease holds.
+        assert!(store.claim_dataset(lease, 1).await.unwrap().is_none());
+        assert_eq!(dataset_status(&store, "ds_1").await.0, "running");
+
+        assert!(store
+            .claim_dataset(std::time::Duration::ZERO, 1)
+            .await
+            .unwrap()
+            .is_none());
+        let (status, error, _, finished) = dataset_status(&store, "ds_1").await;
+        assert_eq!(status, "failed");
+        assert_eq!(
+            error.as_deref(),
+            Some("the last of its 1 attempts stopped without finishing")
+        );
+        assert!(finished);
     }
 
     #[tokio::test]
