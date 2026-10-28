@@ -453,6 +453,30 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
 - **Extend redaction** to the history and model inputs before mining any other
   org's data (`GENERALIZING.md`).
 - **Sandboxes:** see open decision 4.
+- **Status (2026-10-28): datasets are mined on demand, up to candidates.**
+  Only Task Replay v2 is ported; enterprise's Bench and its v1
+  `taskreplay_*` tables are not.
+  - **The Benchmarks tab** (owners and admins): a dataset is a name, a number
+    of tasks, a window and whose sessions. Creating one queues a `datasets`
+    row (`migrations/029_datasets.sql`).
+  - **`router mine`** (`crates/cli/src/mine.rs`, `deploy/k8s/mine.yaml`)
+    claims it with a lease, as `router sessions` claims a session; there is
+    no job queue. A batch of sessions at a time, it labels their turns with
+    the organization's own classifier (`router classify --sessions`'s path;
+    open decision 5) and segments them, until they hold 2.5 times the tasks
+    asked for, enterprise's oversampling.
+  - **The segmenter** (`crates/core/src/mine.rs`): a task is a run of a
+    thread's turns with one `task_type`, nothing else; there is no `new_task`
+    signal. A turn opens at a user message whose `requestId` is a `user` or
+    `subagent` request. An unlabelled turn continues its task, what a rewind
+    left (`abandoned`) is skipped, each subagent run is its own task, and
+    other signals take their turns' majority. Enterprise's flags and
+    pre-draft drops (approval starts, context loads, `other`) are not
+    carried over: they were tuned to one team's corpus, and the verifier
+    judges such tasks. "No edits" stays a verifier check on the replayed
+    diff, not on edit-tool calls, because shell edits are common.
+  - **Not yet:** drafting, which needs each session's repo and commit (E1)
+    and a repo mirror (E4), then verifying, freezing and replay.
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.

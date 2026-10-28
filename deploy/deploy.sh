@@ -195,6 +195,9 @@ if do_gateway; then
   run kubectl apply -f deploy/k8s/sessions.yaml
   run kubectl rollout restart deployment/sessions -n "$NAMESPACE"
   run kubectl rollout status deployment/sessions -n "$NAMESPACE" --timeout=5m
+  run kubectl apply -f deploy/k8s/mine.yaml
+  run kubectl rollout restart deployment/mine -n "$NAMESPACE"
+  run kubectl rollout status deployment/mine -n "$NAMESPACE" --timeout=5m
 fi
 
 if do_control_plane; then

@@ -1,0 +1,67 @@
+# `router mine`: mine the datasets the control plane queues (docs/
+# session-analytics.md, E7). It labels each dataset's sessions with the
+# organization's own classifier and segments them into candidate tasks.
+#
+# Idle until someone creates a dataset: a dataset is a `queued` row it claims,
+# and it spends classifier calls only on the sessions a dataset picks.
+#
+# One replica. Each dataset is claimed with a lease, so a second would be safe,
+# but every claim starts by handing back classifier rows an interrupted run
+# left `running` (as `router classify` does), and a second replica would hand
+# back the first's in flight: a duplicate call each, nothing worse.
+#
+# No init container: its tables are the gateway's migrations, run by the
+# gateway's init container, and deploy.sh rolls this out after the gateway.
+#
+# **Needs the blob store to be S3,** as `router sessions` does: the classifier
+# reads request bodies the gateway wrote.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mine
+  namespace: tuneloop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mine
+  template:
+    metadata:
+      labels:
+        app: mine
+    spec:
+      # The gateway's, for its S3 access.
+      serviceAccountName: gateway
+      containers:
+        - name: mine
+          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
+          command: ["router", "mine"]
+          # The database, and the master key that opens the classifier
+          # credential each organization sealed into its snapshot.
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: DATABASE_URL
+            - name: TUNELOOP_CONFIG_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: TUNELOOP_CONFIG_KEY
+            - name: BLOB_S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: BLOB_S3_BUCKET
+                  optional: true
+            - name: BLOB_S3_PREFIX
+              value: blobs
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            # A segment holds one session's document; a classifier call one
+            # request body.
+            limits:
+              memory: 512Mi

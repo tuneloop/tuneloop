@@ -127,6 +127,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "028_sessions",
         include_str!("../../../migrations/028_sessions.sql"),
     ),
+    (
+        "029_datasets",
+        include_str!("../../../migrations/029_datasets.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -184,6 +188,12 @@ pub enum StoreError {
     },
     #[error("serialising request {id}: {source}")]
     Serialise {
+        id: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("reading the document of session {id}: {source}")]
+    Document {
         id: String,
         #[source]
         source: serde_json::Error,
@@ -317,6 +327,38 @@ pub enum SessionOutcome {
     /// new requests.
     Refused(String),
     /// Might not happen again: a blob that would not load. Retried.
+    Failed(String),
+}
+
+/// A dataset a mining worker has claimed (`Store::claim_dataset`).
+#[derive(Debug, Clone)]
+pub struct ClaimedDataset {
+    pub org_id: String,
+    pub id: String,
+    /// Tasks asked for.
+    pub size: i32,
+    /// The sessions it may pick: started in `[since, until)`, on the keys of
+    /// `owners` when there are any.
+    pub since: Option<std::time::SystemTime>,
+    pub until: Option<std::time::SystemTime>,
+    pub owners: Option<Vec<String>>,
+    /// Tries so far, this one included.
+    pub attempts: i32,
+    /// The lease. Every write presents it, and is refused once it has lapsed;
+    /// renewing moves it.
+    pub claimed_at: std::time::SystemTime,
+}
+
+/// What mining a dataset came to.
+#[derive(Debug, Clone)]
+pub enum DatasetOutcome {
+    /// Its sessions hold enough candidates, or there are no more to pick.
+    Ready,
+    /// Will fail the same way however often it is tried: the organization
+    /// publishes no classifier, or one with no `task_type`.
+    Refused(String),
+    /// Might not happen again: a database error, a session that would not
+    /// load. Back on the queue until it has been tried `max_attempts` times.
     Failed(String),
 }
 
@@ -670,19 +712,18 @@ impl Store {
         Ok(rows.iter().map(claimed_turn).collect())
     }
 
-    /// The labels this question gave each turn of a session, by request id:
-    /// what task mining segments on.
+    /// Every turn of a session, by the request that opened it, with the labels
+    /// this question gave it: what task mining segments on.
     ///
     /// The row's own when it was answered under `fingerprint`, which is what
     /// routing saw. Otherwise the latest answer recorded as evidence under
-    /// it. A turn with neither has no label under this question and is
-    /// absent.
+    /// it. A turn with neither has no label under this question (`None`).
     pub async fn turn_labels(
         &self,
         org_id: &str,
         session_id: &str,
         fingerprint: &str,
-    ) -> Result<std::collections::BTreeMap<String, crate::signal::Labels>, StoreError> {
+    ) -> Result<std::collections::BTreeMap<String, Option<crate::signal::Labels>>, StoreError> {
         let rows = self
             .client
             .query(
@@ -710,13 +751,16 @@ impl Store {
             .map_err(StoreError::Query)?;
         let mut labels = std::collections::BTreeMap::new();
         for row in &rows {
-            let Some(signals) = row.get::<_, Option<serde_json::Value>>(1) else {
-                continue;
-            };
-            let signals = serde_json::from_value(signals).map_err(|source| StoreError::Labels {
-                id: row.get(0),
-                source,
-            })?;
+            let signals =
+                match row.get::<_, Option<serde_json::Value>>(1) {
+                    Some(signals) => Some(serde_json::from_value(signals).map_err(|source| {
+                        StoreError::Labels {
+                            id: row.get(0),
+                            source,
+                        }
+                    })?),
+                    None => None,
+                };
             labels.insert(row.get(0), signals);
         }
         Ok(labels)
@@ -1176,6 +1220,340 @@ impl Store {
             }
         }
         .map_err(StoreError::Query)?;
+        Ok(written > 0)
+    }
+
+    // ---- task mining's datasets (migrations/029_datasets.sql) ----
+
+    /// Claim the oldest dataset waiting to be mined: one queued, or one whose
+    /// worker's lease lapsed, tried fewer than `max_attempts` times.
+    pub async fn claim_dataset(
+        &self,
+        lease: std::time::Duration,
+        max_attempts: i32,
+    ) -> Result<Option<ClaimedDataset>, StoreError> {
+        let row = self
+            .client
+            .query_opt(
+                "update datasets d set status = 'running', claimed_at = now(),
+                     attempts = attempts + 1
+                 from (
+                     select org_id, id from datasets
+                     where (status = 'queued'
+                            or (status = 'running'
+                                and claimed_at < now() - $1::double precision * interval '1 second'))
+                       and attempts < $2
+                     order by created_at
+                     limit 1
+                     for update skip locked
+                 ) due
+                 where d.org_id = due.org_id and d.id = due.id
+                 returning d.org_id, d.id, d.size, d.since, d.until, d.owners, d.attempts, d.claimed_at",
+                &[&lease.as_secs_f64(), &max_attempts],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(row.map(|row| ClaimedDataset {
+            org_id: row.get(0),
+            id: row.get(1),
+            size: row.get(2),
+            since: row.get(3),
+            until: row.get(4),
+            owners: row.get(5),
+            attempts: row.get(6),
+            claimed_at: row.get(7),
+        }))
+    }
+
+    /// Move the lease on, and add what the batch since the last renewal
+    /// spent. False when the lease had lapsed: another worker may have the
+    /// dataset, and this one stops.
+    pub async fn renew_dataset(
+        &self,
+        dataset: &mut ClaimedDataset,
+        spent_usd: f64,
+    ) -> Result<bool, StoreError> {
+        let row = self
+            .client
+            .query_opt(
+                "update datasets set claimed_at = now(), spent_usd = spent_usd + $4
+                 where org_id = $1 and id = $2 and claimed_at = $3
+                 returning claimed_at",
+                &[
+                    &dataset.org_id,
+                    &dataset.id,
+                    &dataset.claimed_at,
+                    &spent_usd,
+                ],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        match row {
+            Some(row) => {
+                dataset.claimed_at = row.get(0);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Record the question and segmenter the dataset is mined under. Its
+    /// candidates are the ones both name.
+    pub async fn dataset_question(
+        &self,
+        dataset: &ClaimedDataset,
+        fingerprint: &str,
+        segmenter_version: i32,
+    ) -> Result<bool, StoreError> {
+        let written = self
+            .client
+            .execute(
+                "update datasets set fingerprint = $4, segmenter_version = $5
+                 where org_id = $1 and id = $2 and claimed_at = $3",
+                &[
+                    &dataset.org_id,
+                    &dataset.id,
+                    &dataset.claimed_at,
+                    &fingerprint,
+                    &segmenter_version,
+                ],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(written > 0)
+    }
+
+    /// Up to `limit` sessions for the dataset to label and segment next.
+    ///
+    /// Sessions an earlier attempt picked and did not finish come first.
+    /// Otherwise new ones, at random: rebuilt, started in the dataset's
+    /// window, on its owners' keys when it names any, and not picked before.
+    /// Owner is the person whose key opened the session, as the Sessions tab
+    /// has it.
+    pub async fn pick_dataset_sessions(
+        &self,
+        dataset: &ClaimedDataset,
+        limit: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let in_hand = self
+            .client
+            .query(
+                "select session_id from dataset_sessions
+                  where org_id = $1 and dataset_id = $2 and segmented_at is null
+                  order by picked_at, session_id
+                  limit $3",
+                &[&dataset.org_id, &dataset.id, &limit],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        if !in_hand.is_empty() {
+            return Ok(in_hand.iter().map(|row| row.get(0)).collect());
+        }
+        let picked = self
+            .client
+            .query(
+                "insert into dataset_sessions (org_id, dataset_id, session_id)
+                 select s.org_id, $2, s.session_id
+                   from sessions s
+                  where s.org_id = $1
+                    and exists (select 1 from session_blobs b
+                                 where b.org_id = s.org_id and b.session_id = s.session_id)
+                    and ($3::timestamptz is null or s.started_at >= $3)
+                    and ($4::timestamptz is null or s.started_at < $4)
+                    and ($5::text[] is null
+                         or exists (select 1 from api_keys k
+                                     where k.id = s.key_id and k.org_id = s.org_id
+                                       and k.user_id = any($5)))
+                    and not exists (select 1 from dataset_sessions d
+                                     where d.org_id = s.org_id and d.dataset_id = $2
+                                       and d.session_id = s.session_id)
+                  order by random()
+                  limit $6
+                 returning session_id",
+                &[
+                    &dataset.org_id,
+                    &dataset.id,
+                    &dataset.since,
+                    &dataset.until,
+                    &dataset.owners,
+                    &limit,
+                ],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(picked.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// A session's document, as the rebuild wrote it.
+    pub async fn session_document(
+        &self,
+        org_id: &str,
+        session_id: &str,
+    ) -> Result<Option<crate::session::model::Session>, StoreError> {
+        let Some(row) = self
+            .client
+            .query_opt(
+                "select gz from session_blobs where org_id = $1 and session_id = $2",
+                &[&org_id, &session_id],
+            )
+            .await
+            .map_err(StoreError::Query)?
+        else {
+            return Ok(None);
+        };
+        let gz: Vec<u8> = row.get(0);
+        let document = serde_json::from_reader(flate2::read::GzDecoder::new(gz.as_slice()))
+            .map_err(|source| StoreError::Document {
+                id: session_id.to_string(),
+                source,
+            })?;
+        Ok(Some(document))
+    }
+
+    /// Replace a session's candidates under one question and segmenter with
+    /// `candidates`, in one statement.
+    pub async fn replace_candidates(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        fingerprint: &str,
+        segmenter_version: i32,
+        candidates: &[crate::mine::Candidate],
+    ) -> Result<(), StoreError> {
+        let column = |f: fn(&crate::mine::Candidate) -> String| -> Vec<String> {
+            candidates.iter().map(f).collect()
+        };
+        let agents = column(|c| c.agent_id.clone());
+        let firsts = column(|c| c.first_request_id.clone());
+        let lasts = column(|c| c.last_request_id.clone());
+        let task_types = column(|c| c.task_type.clone());
+        let turns: Vec<i32> = candidates.iter().map(|c| c.turns as i32).collect();
+        let labels: Vec<serde_json::Value> = candidates
+            .iter()
+            .map(|c| serde_json::json!(c.labels))
+            .collect();
+        let prompts: Vec<Option<String>> =
+            candidates.iter().map(|c| c.first_prompt.clone()).collect();
+        // The rows it no longer has go, and the rest are written over: two
+        // sets that do not meet, so one statement can do both.
+        self.client
+            .execute(
+                "with fresh as (
+                     select * from unnest($5::text[], $6::text[], $7::text[], $8::int[],
+                                          $9::text[], $10::jsonb[], $11::text[])
+                         as f(agent_id, first_request_id, last_request_id, turns,
+                              task_type, labels, first_prompt)
+                 ),
+                 gone as (
+                     delete from tr_candidates c
+                      where c.org_id = $1 and c.session_id = $2
+                        and c.fingerprint = $3 and c.segmenter_version = $4
+                        and not exists (select 1 from fresh f
+                                         where f.agent_id = c.agent_id
+                                           and f.first_request_id = c.first_request_id)
+                 )
+                 insert into tr_candidates (org_id, session_id, agent_id, first_request_id,
+                                            last_request_id, turns, task_type, labels,
+                                            first_prompt, fingerprint, segmenter_version)
+                 select $1, $2, agent_id, first_request_id, last_request_id, turns,
+                        task_type, labels, first_prompt, $3, $4
+                   from fresh
+                 on conflict (org_id, session_id, fingerprint, segmenter_version,
+                              agent_id, first_request_id)
+                 do update set last_request_id = excluded.last_request_id,
+                               turns = excluded.turns,
+                               task_type = excluded.task_type,
+                               labels = excluded.labels,
+                               first_prompt = excluded.first_prompt,
+                               created_at = now()",
+                &[
+                    &org_id,
+                    &session_id,
+                    &fingerprint,
+                    &segmenter_version,
+                    &agents,
+                    &firsts,
+                    &lasts,
+                    &turns,
+                    &task_types,
+                    &labels,
+                    &prompts,
+                ],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(())
+    }
+
+    /// The dataset is done with this session.
+    pub async fn session_segmented(
+        &self,
+        dataset: &ClaimedDataset,
+        session_id: &str,
+    ) -> Result<(), StoreError> {
+        self.client
+            .execute(
+                "update dataset_sessions set segmented_at = now()
+                  where org_id = $1 and dataset_id = $2 and session_id = $3",
+                &[&dataset.org_id, &dataset.id, &session_id],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(())
+    }
+
+    /// How many candidates the dataset's sessions hold, under its question
+    /// and segmenter.
+    pub async fn dataset_candidates(&self, dataset: &ClaimedDataset) -> Result<i64, StoreError> {
+        let row = self
+            .client
+            .query_one(
+                "select count(*)
+                   from datasets ds
+                   join dataset_sessions d on d.org_id = ds.org_id and d.dataset_id = ds.id
+                   join tr_candidates c on c.org_id = d.org_id and c.session_id = d.session_id
+                                       and c.fingerprint = ds.fingerprint
+                                       and c.segmenter_version = ds.segmenter_version
+                  where ds.org_id = $1 and ds.id = $2",
+                &[&dataset.org_id, &dataset.id],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        Ok(row.get(0))
+    }
+
+    /// Record what mining the dataset came to, while the lease is still this
+    /// worker's. False when it had lapsed.
+    pub async fn finish_dataset(
+        &self,
+        dataset: &ClaimedDataset,
+        outcome: &DatasetOutcome,
+        max_attempts: i32,
+    ) -> Result<bool, StoreError> {
+        let (status, error): (&str, Option<&str>) = match outcome {
+            DatasetOutcome::Ready => ("ready", None),
+            DatasetOutcome::Refused(reason) => ("failed", Some(reason)),
+            DatasetOutcome::Failed(reason) if dataset.attempts >= max_attempts => {
+                ("failed", Some(reason))
+            }
+            DatasetOutcome::Failed(reason) => ("queued", Some(reason)),
+        };
+        let written = self
+            .client
+            .execute(
+                "update datasets set status = $4, error = $5, claimed_at = null,
+                     finished_at = case when $4 = 'queued' then null else now() end
+                 where org_id = $1 and id = $2 and claimed_at = $3",
+                &[
+                    &dataset.org_id,
+                    &dataset.id,
+                    &dataset.claimed_at,
+                    &status,
+                    &error,
+                ],
+            )
+            .await
+            .map_err(StoreError::Query)?;
         Ok(written > 0)
     }
 }
@@ -2630,8 +3008,8 @@ mod postgres_backed {
 
     /// A turn's label is what this question answered: on its row when routing
     /// or a claim asked it, else the latest answer recorded for it. A turn no
-    /// answer under this question covers has no label, rather than another
-    /// question's.
+    /// answer under this question covers is still a turn, with no label rather
+    /// than another question's: the segmenter needs it for a task's span.
     #[tokio::test]
     #[ignore = "needs a postgres; see the module doc"]
     async fn a_turns_label_is_what_this_question_answered() {
@@ -2694,16 +3072,20 @@ mod postgres_backed {
             .turn_labels("org_alpha", "s1", "fp_now")
             .await
             .expect("reading labels");
-        let expected: std::collections::BTreeMap<String, crate::signal::Labels> =
-            [("routed", "coding:plan"), ("asked_again", "coding:debug")]
-                .into_iter()
-                .map(|(id, task_type)| {
-                    (
-                        id.to_string(),
-                        [("task_type".to_string(), task_type.to_string())].into(),
-                    )
-                })
-                .collect();
+        let expected: std::collections::BTreeMap<String, Option<crate::signal::Labels>> = [
+            ("routed", Some("coding:plan")),
+            ("asked_again", Some("coding:debug")),
+            ("failed_again", None),
+            ("not_asked_again", None),
+        ]
+        .into_iter()
+        .map(|(id, task_type)| {
+            (
+                id.to_string(),
+                task_type.map(|t| [("task_type".to_string(), t.to_string())].into()),
+            )
+        })
+        .collect();
         assert_eq!(labels, expected);
     }
 
@@ -2895,6 +3277,326 @@ mod postgres_backed {
         assert_eq!(
             signals("failed").await,
             serde_json::json!({ "repo": "acme/api" })
+        );
+    }
+
+    // ---- task mining's datasets ----
+
+    async fn dataset_row(
+        store: &Store,
+        org_id: &str,
+        id: &str,
+        since_days: Option<u64>,
+        owners: Option<&[&str]>,
+    ) {
+        let since = since_days
+            .map(|d| std::time::SystemTime::now() - std::time::Duration::from_secs(d * 86_400));
+        let owners: Option<Vec<String>> = owners.map(|o| o.iter().map(|s| s.to_string()).collect());
+        store
+            .client
+            .execute(
+                "insert into datasets (org_id, id, name, created_by, size, since, owners)
+                 values ($1, $2, $2, 'u_owner', 10, $3, $4)",
+                &[&org_id, &id, &since, &owners],
+            )
+            .await
+            .expect("a dataset");
+    }
+
+    async fn key_of(store: &Store, org_id: &str, id: &str, user: &str) {
+        store
+            .client
+            .execute(
+                "insert into api_keys (id, org_id, user_id, name, prefix, hash)
+                 values ($1, $2, $3, $1, $1, $1)",
+                &[&id, &org_id, &user],
+            )
+            .await
+            .expect("a key");
+    }
+
+    /// A session as the rebuild leaves it, `days` old, opened on `key`.
+    /// `doc` is its document; a session without one is still waiting.
+    async fn rebuilt_session(
+        store: &Store,
+        org_id: &str,
+        id: &str,
+        key: &str,
+        days: u64,
+        doc: Option<&crate::session::model::Session>,
+    ) {
+        let started = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        store
+            .client
+            .execute(
+                "insert into sessions (org_id, session_id, source, key_id, first_request_at,
+                                       last_request_at, started_at)
+                 values ($1, $2, 'claude-code', $3, $4, $4, $4)",
+                &[&org_id, &id, &key, &started],
+            )
+            .await
+            .expect("a session");
+        let Some(doc) = doc else { return };
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        serde_json::to_writer(&mut gz, doc).unwrap();
+        let gz = gz.finish().unwrap();
+        store
+            .client
+            .execute(
+                "insert into session_blobs (org_id, session_id, gz) values ($1, $2, $3)",
+                &[&org_id, &id, &gz],
+            )
+            .await
+            .expect("its document");
+    }
+
+    fn document(id: &str) -> crate::session::model::Session {
+        crate::session::model::Session {
+            id: format!("claude-code:{id}"),
+            session_id: id.into(),
+            source: "claude-code".into(),
+            provider: "anthropic".into(),
+            project: Default::default(),
+            started_at: None,
+            ended_at: None,
+            models: vec![],
+            tokens: Default::default(),
+            events: vec![],
+            tool_calls: vec![],
+            subagents: None,
+            raw: crate::session::model::Raw {
+                path: "gateway".into(),
+                content_hash: "h".into(),
+            },
+        }
+    }
+
+    async fn dataset_status(store: &Store, id: &str) -> (String, Option<String>, f64, bool) {
+        let row = store
+            .client
+            .query_one(
+                "select status, error, spent_usd, finished_at is not null from datasets where id = $1",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2), row.get(3))
+    }
+
+    /// One worker has a dataset at a time. A worker whose lease lapsed has
+    /// lost it, and cannot renew it or say how it ended.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_dataset_is_claimed_once_and_a_lapsed_claim_is_taken_over_and_cannot_write() {
+        let (store, _schema) = migrated().await;
+        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
+        let lease = std::time::Duration::from_secs(300);
+
+        let mut first = store
+            .claim_dataset(lease, 3)
+            .await
+            .unwrap()
+            .expect("claimed");
+        assert_eq!(
+            (first.id.as_str(), first.size, first.attempts),
+            ("ds_1", 10, 1)
+        );
+        assert!(
+            store.claim_dataset(lease, 3).await.unwrap().is_none(),
+            "the lease holds"
+        );
+
+        // A lease of nothing has lapsed at once: another worker takes it over.
+        let mut second = store
+            .claim_dataset(std::time::Duration::ZERO, 3)
+            .await
+            .unwrap()
+            .expect("taken over");
+        assert_eq!(second.attempts, 2);
+        assert!(!store.renew_dataset(&mut first, 0.5).await.unwrap());
+        assert!(!store
+            .finish_dataset(&first, &DatasetOutcome::Ready, 3)
+            .await
+            .unwrap());
+
+        assert!(store.renew_dataset(&mut second, 0.25).await.unwrap());
+        assert!(
+            store.renew_dataset(&mut second, 0.5).await.unwrap(),
+            "a renewal moves the lease it holds"
+        );
+        assert!(store
+            .finish_dataset(&second, &DatasetOutcome::Ready, 3)
+            .await
+            .unwrap());
+        assert_eq!(
+            dataset_status(&store, "ds_1").await,
+            ("ready".to_string(), None, 0.75, true)
+        );
+        assert!(
+            store
+                .claim_dataset(std::time::Duration::ZERO, 3)
+                .await
+                .unwrap()
+                .is_none(),
+            "a dataset that is ready is done"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_failed_attempt_is_retried_until_its_tries_run_out_and_a_refusal_is_not() {
+        let (store, _schema) = migrated().await;
+        let lease = std::time::Duration::from_secs(300);
+        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
+
+        let claimed = store.claim_dataset(lease, 2).await.unwrap().unwrap();
+        let failed = DatasetOutcome::Failed("connection reset".into());
+        assert!(store.finish_dataset(&claimed, &failed, 2).await.unwrap());
+        assert_eq!(dataset_status(&store, "ds_1").await.0, "queued");
+
+        let again = store.claim_dataset(lease, 2).await.unwrap().unwrap();
+        assert_eq!(again.attempts, 2);
+        assert!(store.finish_dataset(&again, &failed, 2).await.unwrap());
+        assert_eq!(
+            dataset_status(&store, "ds_1").await,
+            (
+                "failed".to_string(),
+                Some("connection reset".to_string()),
+                0.0,
+                true
+            )
+        );
+
+        dataset_row(&store, "org_alpha", "ds_2", None, None).await;
+        let claimed = store.claim_dataset(lease, 2).await.unwrap().unwrap();
+        assert_eq!(claimed.id, "ds_2");
+        let refused = DatasetOutcome::Refused("no classifier is published".into());
+        assert!(store.finish_dataset(&claimed, &refused, 2).await.unwrap());
+        assert_eq!(dataset_status(&store, "ds_2").await.0, "failed");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_dataset_picks_rebuilt_sessions_in_its_window_on_its_owners_keys_once() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        key_of(&store, "org_alpha", "k_alice", "u_alice").await;
+        key_of(&store, "org_alpha", "k_bob", "u_bob").await;
+        key_of(&store, "org_beta", "k_beta", "u_alice").await;
+        let doc = document("s");
+        rebuilt_session(&store, "org_alpha", "s_in", "k_alice", 1, Some(&doc)).await;
+        rebuilt_session(&store, "org_alpha", "s_in2", "k_alice", 2, Some(&doc)).await;
+        rebuilt_session(&store, "org_alpha", "s_old", "k_alice", 40, Some(&doc)).await;
+        rebuilt_session(&store, "org_alpha", "s_bob", "k_bob", 1, Some(&doc)).await;
+        rebuilt_session(&store, "org_alpha", "s_waiting", "k_alice", 1, None).await;
+        rebuilt_session(&store, "org_beta", "s_beta", "k_beta", 1, Some(&doc)).await;
+        dataset_row(&store, "org_alpha", "ds_1", Some(30), Some(&["u_alice"])).await;
+        let claimed = store
+            .claim_dataset(std::time::Duration::from_secs(300), 3)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        let picked = sorted(store.pick_dataset_sessions(&claimed, 10).await.unwrap());
+        assert_eq!(picked, ["s_in", "s_in2"]);
+        // Not done with yet, so an attempt that lapsed would pick them up again.
+        let again = sorted(store.pick_dataset_sessions(&claimed, 10).await.unwrap());
+        assert_eq!(again, ["s_in", "s_in2"]);
+        for session in &picked {
+            store.session_segmented(&claimed, session).await.unwrap();
+        }
+        assert!(store
+            .pick_dataset_sessions(&claimed, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_sessions_candidates_are_replaced_whole_and_counted_under_the_datasets_question() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        key_of(&store, "org_alpha", "k_alice", "u_alice").await;
+        let doc = document("s1");
+        rebuilt_session(&store, "org_alpha", "s1", "k_alice", 1, Some(&doc)).await;
+        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
+        let claimed = store
+            .claim_dataset(std::time::Duration::from_secs(300), 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.pick_dataset_sessions(&claimed, 10).await.unwrap(),
+            ["s1"]
+        );
+        assert_eq!(
+            store.session_document("org_alpha", "s1").await.unwrap(),
+            Some(doc)
+        );
+        assert_eq!(
+            store.session_document("org_alpha", "nope").await.unwrap(),
+            None
+        );
+
+        let candidate = |first: &str, turns: usize| crate::mine::Candidate {
+            agent_id: crate::mine::MAIN.into(),
+            first_request_id: first.into(),
+            last_request_id: first.into(),
+            turns,
+            task_type: "coding:implement".into(),
+            labels: [("task_type".to_string(), "coding:implement".to_string())].into(),
+            first_prompt: Some("add the endpoint".into()),
+        };
+        store
+            .replace_candidates(
+                "org_alpha",
+                "s1",
+                "fp",
+                1,
+                &[candidate("r1", 2), candidate("r3", 1)],
+            )
+            .await
+            .unwrap();
+        store
+            .replace_candidates("org_alpha", "s1", "fp_other", 1, &[candidate("r1", 1)])
+            .await
+            .unwrap();
+        assert!(store.dataset_question(&claimed, "fp", 1).await.unwrap());
+        assert_eq!(
+            store.dataset_candidates(&claimed).await.unwrap(),
+            2,
+            "another question's candidates are not this dataset's"
+        );
+
+        // Segmented again after the session grew: r3 is gone and r1 longer.
+        store
+            .replace_candidates("org_alpha", "s1", "fp", 1, &[candidate("r1", 3)])
+            .await
+            .unwrap();
+        assert_eq!(store.dataset_candidates(&claimed).await.unwrap(), 1);
+        let row = store
+            .client
+            .query_one(
+                "select turns, labels, first_prompt from tr_candidates
+                  where session_id = 's1' and fingerprint = 'fp'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 3);
+        assert_eq!(
+            row.get::<_, serde_json::Value>(1),
+            serde_json::json!({"task_type": "coding:implement"})
+        );
+        assert_eq!(
+            row.get::<_, Option<String>>(2).as_deref(),
+            Some("add the endpoint")
         );
     }
 }

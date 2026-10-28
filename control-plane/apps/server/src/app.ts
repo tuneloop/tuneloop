@@ -16,6 +16,7 @@ import type { PgHandle } from '@tuneloop/cp-store'
 import { registerGuards } from './auth-hook'
 import { registerAuthRoutes } from './routes/auth'
 import { registerConfigRoutes } from './routes/config'
+import { registerDatasetRoutes } from './routes/datasets'
 import { registerInviteRoutes } from './routes/invites'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
@@ -79,6 +80,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerOrgRoutes(app, { db: deps.db, cookieSecure })
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
+  registerDatasetRoutes(app, { db: deps.db })
   registerConfigRoutes(app, {
     db: deps.db,
     validator: deps.validator ?? null,

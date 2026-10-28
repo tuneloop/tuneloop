@@ -20,6 +20,7 @@ use tuneloop_core::Config;
 
 mod classify;
 mod http;
+mod mine;
 mod publish;
 mod sessions;
 
@@ -193,6 +194,22 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
+    /// Mine the datasets the control plane queues: label their sessions with
+    /// each organization's classifier and segment them into candidate tasks.
+    /// See `mine.rs`.
+    Mine {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        /// Where compressed bodies live, when not using S3.
+        #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
+        blobs: PathBuf,
+        /// How often to look for a dataset when there was none.
+        #[arg(long, default_value_t = 30)]
+        interval_seconds: u64,
+        /// Mine what is waiting, then exit.
+        #[arg(long)]
+        once: bool,
+    },
     /// Delete spool day-files already written durably to Postgres and blobs.
     ///
     /// Not retention: a drained spool file is a redundant copy, and the spool
@@ -315,6 +332,27 @@ async fn main() -> Result<()> {
         return sessions::run(&store, &blobs, &options).await;
     }
 
+    if let Command::Mine {
+        database_url,
+        blobs,
+        interval_seconds,
+        once,
+    } = &cli.command
+    {
+        // Required, as for `classify`: the classifier credentials mining
+        // spends are sealed with it.
+        let config_key = ConfigKey::from_env().with_context(|| {
+            format!("{CONFIG_KEY_ENV} is required: the provider credentials this command spends are sealed with it")
+        })?;
+        let store = Arc::new(Store::connect(database_url).await?);
+        let blobs = Arc::new(open_blobs(blobs).await?);
+        let options = mine::Options {
+            interval: std::time::Duration::from_secs(*interval_seconds),
+            once: *once,
+        };
+        return mine::run(store, blobs, config_key, &options).await;
+    }
+
     if let Command::Prune { keep, apply } = &cli.command {
         let today = format!("{}.tlr", tuneloop_core::time::date_of(now_ms()));
         let report = tuneloop_core::writer::reclaimable(&cli.spool, &today, *keep)?;
@@ -387,7 +425,8 @@ async fn main() -> Result<()> {
         | Command::Drain { .. }
         | Command::Prune { .. }
         | Command::Classify { .. }
-        | Command::Sessions { .. } => {
+        | Command::Sessions { .. }
+        | Command::Mine { .. } => {
             unreachable!("handled above")
         }
     }
