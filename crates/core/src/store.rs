@@ -1316,17 +1316,41 @@ impl Store {
 
     /// Record the question and segmenter the dataset is mined under. Its
     /// candidates are the ones both name.
+    ///
+    /// When either differs from what an earlier attempt recorded -- the
+    /// organization republished its signals, a deploy brought a new
+    /// segmenter -- what that attempt cut no longer counts, so the sessions it
+    /// finished are done again: labelled under this question (no calls where
+    /// the question is the same) and segmented again. The sample is kept.
     pub async fn dataset_question(
         &self,
         dataset: &ClaimedDataset,
         fingerprint: &str,
         segmenter_version: i32,
     ) -> Result<bool, StoreError> {
-        let written = self
+        let row = self
             .client
-            .execute(
-                "update datasets set fingerprint = $4, segmenter_version = $5
-                 where org_id = $1 and id = $2 and claimed_at = $3",
+            .query_one(
+                // One snapshot: `before` reads the pair as it was, while the
+                // update writes the new one.
+                "with before as (
+                     select fingerprint, segmenter_version from datasets
+                      where org_id = $1 and id = $2 and claimed_at = $3
+                 ),
+                 recorded as (
+                     update datasets set fingerprint = $4, segmenter_version = $5
+                      where org_id = $1 and id = $2 and claimed_at = $3
+                     returning 1
+                 ),
+                 reopened as (
+                     update dataset_sessions set segmented_at = null
+                      where org_id = $1 and dataset_id = $2
+                        and exists (select 1 from before
+                                     where fingerprint is distinct from $4
+                                        or segmenter_version is distinct from $5)
+                     returning 1
+                 )
+                 select count(*) from recorded",
                 &[
                     &dataset.org_id,
                     &dataset.id,
@@ -1337,7 +1361,7 @@ impl Store {
             )
             .await
             .map_err(StoreError::Query)?;
-        Ok(written > 0)
+        Ok(row.get::<_, i64>(0) > 0)
     }
 
     /// Up to `limit` sessions for the dataset to label and segment next.
@@ -3566,6 +3590,52 @@ mod postgres_backed {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// A dataset's candidates are those of its question and segmenter. A retry
+    /// under another of either cannot count what an earlier attempt cut, so
+    /// the sessions it finished are done again; under the same pair, nothing.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_dataset_mined_under_a_new_question_or_segmenter_does_its_sessions_again() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        key_of(&store, "org_alpha", "k_alice", "u_alice").await;
+        rebuilt_session(
+            &store,
+            "org_alpha",
+            "s1",
+            "k_alice",
+            1,
+            Some(&document("s1")),
+        )
+        .await;
+        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
+        let claimed = store
+            .claim_dataset(std::time::Duration::from_secs(300), 3)
+            .await
+            .unwrap()
+            .unwrap();
+        let done_again = |fingerprint: &'static str, version: i32| {
+            let (store, claimed) = (&store, &claimed);
+            async move {
+                assert!(store
+                    .dataset_question(claimed, fingerprint, version)
+                    .await
+                    .unwrap());
+                let again = store.pick_dataset_sessions(claimed, 10).await.unwrap();
+                store.session_segmented(claimed, "s1").await.unwrap();
+                again
+            }
+        };
+
+        assert_eq!(done_again("fp1", 1).await, ["s1"], "picked the first time");
+        assert!(
+            done_again("fp1", 1).await.is_empty(),
+            "the same pair: nothing to redo"
+        );
+        assert_eq!(done_again("fp2", 1).await, ["s1"], "a new question");
+        assert_eq!(done_again("fp2", 2).await, ["s1"], "a new segmenter");
     }
 
     #[tokio::test]
