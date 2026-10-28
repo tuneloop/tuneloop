@@ -2136,8 +2136,8 @@ impl Routing {
     /// upstream changes that.
     ///
     /// **Incapable** is a fact about the request: [`Capabilities::plan`] finds
-    /// no remedy, which today means a schema the model will not emit or a
-    /// conversation its window cannot hold. Then the tier itself may have
+    /// no remedy, which today means a schema the model will not emit, an image
+    /// it cannot see, or a conversation its window cannot hold. Then the tier itself may have
     /// nothing to offer, and this leaves it for `default_tier` — the same
     /// escalation [`Routing::route_to`] already performs, arrived at from the
     /// branches that hold rather than choose. Those are most of the traffic in

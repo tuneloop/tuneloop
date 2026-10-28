@@ -86,6 +86,11 @@ PROVIDERS = {
         "yaml": lambda: "  - id: deepseek\n    type: deepseek\n    api_key_env: DEEPSEEK_API_KEY\n",
         "models": ["deepseek-v4.1-flash-1017"],
     },
+    "zai": {
+        "env": ["Z_AI_API_KEY"],
+        "yaml": lambda: "  - id: zai\n    type: zai\n    api_key_env: Z_AI_API_KEY\n",
+        "models": ["glm-5.3", "glm-5.3-flash"],
+    },
     "gemini": {
         "env": ["GEMINI_API_KEY"],
         "yaml": lambda: "  - id: gemini\n    type: gemini\n    api_key_env: GEMINI_API_KEY\n",

@@ -108,6 +108,17 @@ pub struct Capabilities {
     /// to search for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_web_search_max_uses: Option<bool>,
+    /// An image among the conversation's content: a Messages `image` block, in
+    /// a turn or inside a `tool_result`, or a Responses `input_image`.
+    ///
+    /// GLM 5.3 is text-only, and z.ai takes an image without an error and
+    /// answers as though it saw one (2026-10-28): Responses dropped it and said
+    /// there was no image, Messages called a solid red square green. Claude
+    /// Code puts a screenshot in front of the model whenever its Read tool
+    /// opens one, so a routed session that meets an image has to leave such a
+    /// model, and there is nothing to send it instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
     /// Which rungs the `effort` slot accepts, when it accepts any.
     ///
     /// A set rather than the five booleans LiteLLM spells this with, because
@@ -198,6 +209,7 @@ impl Capabilities {
             supports_web_search_max_uses: over
                 .supports_web_search_max_uses
                 .or(self.supports_web_search_max_uses),
+            supports_vision: over.supports_vision.or(self.supports_vision),
             reasoning_effort_levels: over
                 .reasoning_effort_levels
                 .clone()
@@ -228,6 +240,8 @@ pub struct Demands {
     pub hosted_search: bool,
     /// One of those carries a `max_uses` cap.
     pub web_search_max_uses: bool,
+    /// An image among the conversation's content, on either wire.
+    pub image_input: bool,
     /// One of those sits between an assistant `tool_use` and the `tool_result`
     /// answering it, where converting it to a user turn would separate the two.
     ///
@@ -271,6 +285,7 @@ pub enum Unmet {
     MidConversationSystem,
     HostedSearch,
     WebSearchMaxUses,
+    ImageInput,
     /// The conversation does not fit, with the answer reserved for.
     ///
     /// Carries both numbers because this is the one gap whose severity is a
@@ -318,6 +333,7 @@ impl Demands {
                         .iter()
                         .any(|tool| is_hosted_search(tool) && tool.get("max_uses").is_some())
                 }),
+            image_input: carries_an_image(body),
             system_splits_a_tool_pair: system_splits_a_tool_pair(body),
             max_tokens: body.get("max_tokens").and_then(Value::as_u64),
             // Not in the body. See the field.
@@ -412,6 +428,33 @@ fn has_system_value(body: &[u8]) -> bool {
     })
 }
 
+/// Whether an image is among the conversation's content, on either wire.
+///
+/// Messages puts one in a turn's content as an `image` block, or inside a
+/// `tool_result`, which is where Claude Code's Read tool returns a screenshot.
+/// Responses puts one in a message's content as `input_image`, or in a
+/// `function_call_output`'s `output` list. Read at those places and nowhere
+/// else: a tool call's arguments are the model's own JSON, and can say
+/// `"type": "image"` about anything.
+fn carries_an_image(body: &Value) -> bool {
+    fn blocks(list: Option<&Value>) -> impl Iterator<Item = &Value> {
+        list.and_then(Value::as_array).into_iter().flatten()
+    }
+    fn kind(block: &Value) -> Option<&str> {
+        block.get("type").and_then(Value::as_str)
+    }
+    let is_image = |block: &Value| matches!(kind(block), Some("image" | "input_image"));
+    ["messages", "input"]
+        .into_iter()
+        .flat_map(|key| blocks(body.get(key)))
+        .flat_map(|entry| blocks(entry.get("content")).chain(blocks(entry.get("output"))))
+        .any(|block| {
+            is_image(block)
+                || (kind(block) == Some("tool_result")
+                    && blocks(block.get("content")).any(is_image))
+        })
+}
+
 /// Whether a `system` message appears after the conversation has started.
 ///
 /// The leading run is skipped, and the distinction is not pedantry: a *leading*
@@ -470,6 +513,10 @@ impl Capabilities {
             unmet.push(Unmet::HostedSearch);
         } else if demands.web_search_max_uses && declines(self.supports_web_search_max_uses) {
             unmet.push(Unmet::WebSearchMaxUses);
+        }
+
+        if demands.image_input && declines(self.supports_vision) {
+            unmet.push(Unmet::ImageInput);
         }
 
         // The window, with the answer reserved out of it. `max_input_tokens` is
@@ -633,6 +680,9 @@ impl Capabilities {
                 // a chat-completions model, where the tool has no equivalent.
                 Unmet::HostedSearch => remedies.push(Remedy::DropHostedSearch),
                 Unmet::WebSearchMaxUses => remedies.push(Remedy::DropWebSearchMaxUses),
+                // The image is the question. Sent anyway, the model answers one
+                // it never saw, and there is no text to put in its place.
+                Unmet::ImageInput => return None,
                 // The schema is the request. There is no smaller version of it
                 // to send, and inlining it into the prompt as LiteLLM does on
                 // Bedrock Invoke is unenforced -- a caller that asked for a
@@ -1011,9 +1061,73 @@ mod tests {
             effort: Some(Effort::Max),
             structured_output: true,
             mid_conversation_system: true,
+            image_input: true,
             ..Demands::default()
         };
         assert!(Capabilities::default().serves(&demanding));
+    }
+
+    /// Where each wire puts an image, which is where Claude Code and Codex put
+    /// a screenshot: in a turn, or in what a tool sent back.
+    #[test]
+    fn an_image_is_read_wherever_either_wire_puts_one() {
+        let png = json!({"type": "base64", "media_type": "image/png", "data": "AA=="});
+        let bodies = [
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "image", "source": png},
+                {"type": "text", "text": "What is this?"},
+            ]}]}),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "image", "source": png},
+                ]},
+            ]}]}),
+            json!({"input": [{"role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+            ]}]}),
+            json!({"input": [{"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+            ]}]}),
+        ];
+        for body in bodies {
+            assert!(Demands::of(&body).image_input, "{body}");
+        }
+    }
+
+    /// Read only where a wire puts content. A tool call's arguments are
+    /// whatever JSON the model wrote, and text about an image is text.
+    #[test]
+    fn an_image_named_anywhere_else_is_not_one() {
+        let bodies = [
+            json!({"messages": [{"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "draw", "input": {"type": "image"}},
+            ]}]}),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "a PNG, 8x8"},
+            ]}]}),
+            json!({"messages": [{"role": "user", "content": "type: image"}]}),
+            json!({"input": "describe an image"}),
+            json!({"input": [{"type": "function_call", "call_id": "c1", "name": "draw",
+                "arguments": "{\"type\":\"image\"}"}]}),
+        ];
+        for body in bodies {
+            assert!(!Demands::of(&body).image_input, "{body}");
+        }
+    }
+
+    #[test]
+    fn an_image_for_a_model_that_cannot_see_has_no_remedy() {
+        let text_only = Capabilities {
+            supports_vision: Some(false),
+            ..Capabilities::default()
+        };
+        let image = Demands {
+            image_input: true,
+            ..Demands::default()
+        };
+        assert_eq!(text_only.unmet(&image), vec![Unmet::ImageInput]);
+        assert!(text_only.plan(&image).is_none());
+        assert!(text_only.serves(&Demands::default()));
     }
 
     #[test]

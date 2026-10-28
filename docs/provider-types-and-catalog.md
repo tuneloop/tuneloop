@@ -106,7 +106,7 @@ Some hosts serve the *same* model over more than one format, from one base URL a
 }
 ```
 
-DeepSeek has the same layout, at `api.deepseek.com/v1/responses` and `api.deepseek.com/anthropic/v1/messages`.
+DeepSeek has the same layout, at `api.deepseek.com/v1/responses` and `api.deepseek.com/anthropic/v1/messages`. So does z.ai, under an `/api` root: `api.z.ai/api/v1/responses` and `api.z.ai/api/anthropic/v1/messages`, so its `base_url` is `https://api.z.ai/api`.
 
 A caller relayed over one of `other_wires` goes to that entry's address, or to the model's if the entry is bare; every other request, a translated one included, goes to the model's `base_url`. The client's path is appended to either as sent, so neither address ends in `/v1`, and `strip_path_prefix` stays unset: it is the provider's, so it would take `/v1` off the Messages path too. An entry carries its own address and nothing else's, and a model that names a list of its own brings that list's addresses with it (`[]` opts out of all). The two forms mix in one list, and every snapshot written before the object form existed is all bare.
 

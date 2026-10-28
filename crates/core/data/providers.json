@@ -32,6 +32,9 @@
     "qwen3.8-max": {
       "supports_mid_conversation_system": false
     },
+    "glm-5.3": {
+      "supports_vision": false
+    },
     "gpt-6.1-sol": {
       "context_1m": true
     },
@@ -1175,6 +1178,42 @@
           },
           "reasoning_effort_levels": [
             "none",
+            "low",
+            "high",
+            "max"
+          ],
+          "supports_native_structured_output": false,
+          "verifies_thinking_signatures": false
+        }
+      ]
+    },
+    "zai": {
+      "wire": "openai_responses",
+      "other_wires": [
+        {
+          "wire": "anthropic_messages",
+          "base_url": "https://api.z.ai/api/anthropic"
+        }
+      ],
+      "base_url": "https://api.z.ai/api",
+      "billing": "metered",
+      "price_list": "zai",
+      "models": [
+        {
+          "id": "glm-5.3",
+          "context_1m": true,
+          "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+          ],
+          "supports_native_structured_output": false,
+          "verifies_thinking_signatures": false
+        },
+        {
+          "id": "glm-5.3-flash",
+          "context_1m": true,
+          "reasoning_effort_levels": [
             "low",
             "high",
             "max"

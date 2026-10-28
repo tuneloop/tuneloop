@@ -21,7 +21,9 @@ declaration or "measured, nothing to declare", and the PR says which.
   `{"wire": "anthropic_messages", "base_url": "https://api.moonshot.ai/anthropic"}`.
   Probe each path unauthenticated first, since a 404 and a 401 tell them apart.
   Some hosts check the key before the path (DeepSeek 401s on a made-up path),
-  so if every path 401s, probe again with a key.
+  so if every path 401s, probe again with a key. Some put the status in the
+  body: z.ai's Responses endpoint answers a missing key, and a made-up path,
+  with HTTP 200 and `"success": false`, so read the body too.
   The type's list covers every model, and a model served over fewer names its
   own (`[]` opts out). Each format is its own set of measurements: run §2 and §3
   over every one the model is served over.
@@ -54,9 +56,10 @@ for a drop.
 | `reasoning_effort_levels` | Which rungs the model takes. A rung outside the list is clamped down to the highest one under it (`clamp_effort`), never up. With none under it, routing passes the model over. | Send each rung: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `supports_native_structured_output` | `output_config.format`, which Claude Code's title calls use. Orthogonal to `effort`. No remedy: routing passes the model over. | Send `format` alone. Haiku 4.5 takes it and refuses `effort`. A silent drop answers in prose with the same prompt tokens as without the schema: DeepSeek's Messages endpoint does this while its Responses endpoint follows `text.format`. |
 | `supports_mid_conversation_system` | A `role: "system"` message after the conversation starts, which Claude Code and agent harnesses send every turn. Declining it triggers `system_as_user_turn`, which sends the message as a `<system-reminder>` user turn. | Refusal: Claude Code's shape (top-level `system`, a `system` message after the first `user`) 400s. Silent drop: compare `prompt_tokens` for `[sysA, user]`, `[sysB, user]`, `[sysA, sysB, user]` and `[sysA, user, sysB]`. They should add up; Gemini's last three were all equal. Or tell the model a secret word in a later `system` message and ask for it. Either failure means `false`. |
-| `verifies_thinking_signatures` | Anthropic-format hosts only: whether a `thinking` block the host did not sign is refused. Absent strips such blocks. | Send a conversation with another model's thinking block. `false` only for a host measured to accept it (OpenCode Go, Fireworks, Meta, Moonshot, DeepSeek). On such a host the strip would drop the model's own reasoning. |
+| `verifies_thinking_signatures` | Anthropic-format hosts only: whether a `thinking` block the host did not sign is refused. Absent strips such blocks. | Send a conversation with another model's thinking block. `false` only for a host measured to accept it (OpenCode Go, Fireworks, Meta, Moonshot, DeepSeek, z.ai). On such a host the strip would drop the model's own reasoning. |
 | `supports_hosted_search` | A search the provider runs: Anthropic's `web_search_<date>` server tool, Responses' `web_search`. Declining it drops the tool, on every wire. Absent, a translated request carries it across as the target wire's own search. | Send Claude Code's WebSearch request through the gateway, on every wire the model is reached over, translated ones included. Send it with Claude Code's `User-Agent` and `x-app`: Fireworks runs the search only for a caller that looks like Claude Code. A 400 naming the tool means `false`. A `web_search_tool_result_error` is the account, not the model. |
 | `supports_web_search_max_uses` | The `max_uses` cap Claude Code puts on its search (8). Declining it takes the cap off and keeps the search. | The same request with and without `max_uses`. Meta refuses the cap and runs the search. |
+| `supports_vision` | An image in the conversation: a Messages `image` block, in a turn or a `tool_result` (Claude Code's Read tool returns screenshots there), or a Responses `input_image`. No remedy: routing passes the model over. | Send a small image of one solid colour and ask what colour it is, or to say if there is no image, on every wire. A refusal is `false`, and so is a wrong colour or "no image": z.ai's GLM 5.3 takes the image without an error and answers as if blind. The host's model list may say (`input_modalities`). A text-only model is text-only on every host, so the declaration is shared. |
 | `serves_traffic`, `decisions` | Decision-only models (the classifier's). | Only if the model has no chat endpoint, or answers a decision API. |
 
 ## 3. What the wire has to get right
