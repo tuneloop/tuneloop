@@ -51,6 +51,9 @@ struct Placed {
     /// What a later copy of it is found by: its [`identity`], hashed.
     key: Option<u64>,
     at_ms: u64,
+    /// The request it was placed from: the first to carry it, or the one it
+    /// is the reply to.
+    request_id: String,
     served: Option<Served>,
     /// A reply the client did not keep: it sent the same history again.
     dropped: bool,
@@ -257,6 +260,7 @@ impl Thread {
         &mut self,
         item: Item,
         at_ms: u64,
+        request_id: &str,
         served: Option<Served>,
         parent: Option<usize>,
     ) -> usize {
@@ -264,6 +268,7 @@ impl Thread {
             key: key(&item),
             item,
             at_ms,
+            request_id: request_id.to_string(),
             served,
             dropped: false,
             parent,
@@ -368,11 +373,12 @@ impl Thread {
         }
         // Each new item follows the one before it, and the reply the last.
         for item in sent.into_iter().skip(from) {
-            parent = Some(self.push(item, at_ms, None, parent));
+            parent = Some(self.push(item, at_ms, &turn.id, None, parent));
         }
         self.push(
             reply.item,
             turn.received_at_ms + turn.duration_ms,
+            &turn.id,
             Some(Served {
                 id: reply.id,
                 model: reply.model,
@@ -666,6 +672,7 @@ fn event_of(
             ts,
             is_sidechain,
             agent_id,
+            request_id: Some(placed.request_id.clone()),
             text: text_of(&blocks),
             blocks,
         }),
@@ -874,6 +881,7 @@ mod tests {
 
     fn turn(at: u64, messages: Value, response: &str) -> Turn {
         Turn {
+            id: format!("r{at}"),
             received_at_ms: T0 + at,
             duration_ms: 500,
             status: 200,
@@ -1097,6 +1105,26 @@ mod tests {
         assert_eq!(content, &json!("fn a() {}"));
     }
 
+    /// A turn's labels are on the request that opened it, and that is the
+    /// request that placed its message. Every later request re-sends the
+    /// message, and none of them is the turn's.
+    #[test]
+    fn a_user_message_names_the_request_that_first_carried_it() {
+        let mut turns = two_turns();
+        let reply_copy =
+            json!({"role": "assistant", "content": [{"type": "text", "text": "Fixed."}]});
+        turns.push(turn(
+            4_000,
+            json!([ask(), reading_copy(), tool_result(), reply_copy, {"role": "user", "content": "thanks"}]),
+            &reply(json!([{"type": "text", "text": "Welcome."}])),
+        ));
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        let named: Vec<Option<&str>> = (0..3)
+            .map(|n| user(&session, n).request_id.as_deref())
+            .collect();
+        assert_eq!(named, [Some("r0"), Some("r2000"), Some("r4000")]);
+    }
+
     #[test]
     fn side_calls_are_not_the_conversation() {
         let mut turns = two_turns();
@@ -1178,6 +1206,11 @@ mod tests {
             })
             .collect();
         assert_eq!(sidechain, [(true, Some("ag_1")), (true, Some("ag_1"))]);
+        assert_eq!(
+            user(&session, 2).request_id.as_deref(),
+            Some("r500"),
+            "a subagent's task names its first request, which its label is on"
+        );
         assert_eq!(
             session.tokens.input, 207,
             "a subagent's tokens are the session's"
@@ -2395,6 +2428,7 @@ mod tests {
         assert_eq!(doc["sessionId"], "s1");
         assert_eq!(doc["events"][0]["kind"], "user");
         assert_eq!(doc["events"][0]["isSidechain"], false);
+        assert_eq!(doc["events"][0]["requestId"], "r0");
         assert_eq!(doc["events"][1]["usage"]["cacheCreate1h"], 50);
         assert_eq!(doc["events"][1]["costUsd"], 0.01);
         assert_eq!(doc["events"][1]["blocks"][2]["type"], "tool_use");
