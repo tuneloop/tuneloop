@@ -318,6 +318,18 @@ describe('the repos the App reaches', () => {
   })
 })
 
+describe('an install by someone with no session here', () => {
+  // The GitHub owner a link was sent to: GitHub sends their browser to the
+  // setup URL, and they have no account in this control plane.
+  it('lands on a page saying it worked, and records nothing', async () => {
+    await register()
+    const res = await h.app.inject({ method: 'GET', url: `/api/github/installed?installation_id=${REAL_INSTALLATION}` })
+    expect(res.statusCode).toBe(302)
+    expect(res.headers.location).toBe('/github/installed')
+    expect((await connection(owner)).github).toMatchObject({ installed: false })
+  })
+})
+
 describe('who may', () => {
   it('a member can neither connect, see, nor disconnect the App', async () => {
     expect((await start(member)).statusCode).toBe(403)

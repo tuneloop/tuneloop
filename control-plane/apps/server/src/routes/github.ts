@@ -14,7 +14,9 @@
  *    private, so any installation it can see is on its owner.
  *
  * Steps 2 and 3 are top-level navigations from GitHub, so they answer with a
- * redirect, to Settings with what happened. Owners and admins only
+ * redirect, to Settings with what happened. Step 3 can come from a GitHub owner
+ * with no session here, sent the install link; they land on a public page
+ * saying it worked. Owners and admins only
  * (`canEditConfig`), and nothing here returns a secret.
  */
 import type { FastifyInstance, FastifyRequest } from 'fastify'
@@ -114,6 +116,11 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
   })
 
   app.get<{ Querystring: { installation_id?: string } }>('/api/github/installed', async (request, reply) => {
+    // Public (`PUBLIC_API`): someone else may have installed it, a GitHub owner
+    // a link was sent to, with no session here. They are told it worked, and
+    // nothing is recorded: whoever connected GitHub sees it on their next
+    // check, which looks the installation up as the App.
+    if (!request.viewer) return reply.redirect('/github/installed')
     const v = viewer(request)
     if (!canEditConfig(v)) return reply.redirect(settings('forbidden'))
     if (!deps.configKey) return reply.redirect(settings('failed'))
