@@ -1016,7 +1016,7 @@ mod tests {
     ///   the user supplied. `/v1/models` lists `low`, `high` and `max`. Every
     ///   rung from `none` to `max` answers 200 on Responses, and `low` to `max`
     ///   on Messages, so the list narrows what DeepSeek accepts and refuses
-    ///   nothing. `medium` clamps to `low`.
+    ///   nothing. `medium` rounds up to `high`.
     /// - `supports_native_structured_output: false`. Messages answers 200 to
     ///   `output_config.format` and drops it: "Name a fruit." came back as
     ///   `Apple.` with 8 prompt tokens, schema or no schema. Responses follows
@@ -1139,7 +1139,8 @@ mod tests {
     /// - `reasoning_effort_levels`: `low`, `high` and `max`. Every other rung,
     ///   `none` and `minimal` included, 400s on both wires: "This model always
     ///   engages in thinking and cannot be disabled; please use low, high, or
-    ///   max". So `medium` clamps to `low` and `xhigh` to `high`.
+    ///   max". So `medium` rounds up to `high`, `xhigh` to `max` and `minimal`
+    ///   to `low`. `none` is not rounded.
     /// - `supports_native_structured_output: false`. Messages answers 200 to
     ///   `output_config.format` and drops it: "Name a fruit." came back as
     ///   prose with 16 prompt tokens, schema or no schema. Responses follows

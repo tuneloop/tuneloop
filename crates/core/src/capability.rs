@@ -582,16 +582,19 @@ impl Capabilities {
                 && memchr::memmem::find(body, b"\"max_uses\"").is_some())
     }
 
-    /// Lower an OpenAI-shaped effort to a rung this model declares, on a body
-    /// translated into `wire`. Returns the remedy's record entry when it moved.
+    /// Move an OpenAI-shaped effort to a rung this model declares, on a body
+    /// in `wire`. Returns the remedy's record entry when it moved.
     ///
-    /// The Anthropic remedies above read Anthropic's vocabulary, and run on the
-    /// client's bytes. A body translated onto an OpenAI wire states its effort
-    /// only once translated -- pi's thinking budget becomes `reasoning_effort:
-    /// xhigh`, which Gemini refuses with "Valid values are: high, low, medium,
-    /// minimal, none" -- so the ladder is applied here, to the bytes that go.
-    /// That list is the API's, not the model's: Flash takes no `minimal` and
-    /// Pro no `none`, which is why each declares its own ladder.
+    /// The Anthropic remedies above read only Anthropic's vocabulary. So the
+    /// ladder is applied here to a body on an OpenAI wire: Codex's own, relayed
+    /// natively (z.ai's GLM 400s on its default `medium`), and one translated
+    /// onto it, which states its effort only once translated (pi's thinking
+    /// budget becomes `reasoning_effort: xhigh`, which Gemini refuses with
+    /// "Valid values are: high, low, medium, minimal, none"). That list is the
+    /// API's, not the model's: Flash takes no `minimal` and Pro no `none`,
+    /// which is why each declares its own ladder. The rung is written as the
+    /// list names it, `max` included, since that list is the host's vocabulary
+    /// and not OpenAI's.
     pub fn clamp_openai_effort(&self, body: &mut Value, wire: Wire) -> Option<String> {
         let levels = self.reasoning_effort_levels.as_ref()?;
         let slot = match wire {
@@ -603,7 +606,7 @@ impl Capabilities {
         if levels.contains(&wanted) {
             return None;
         }
-        let label = self.highest_rung_under(wanted)?.openai_label();
+        let label = self.rung_for(wanted)?.as_str();
         *slot = Value::String(label.to_string());
         Some(format!("clamp_effort:{label}"))
     }
@@ -663,11 +666,11 @@ impl Capabilities {
             match gap {
                 Unmet::AdaptiveThinking | Unmet::EffortUnsupported => restate_reasoning = true,
                 Unmet::EffortLevel(wanted) => {
-                    // Lower the rung rather than abandon the vocabulary. This
+                    // Move the rung rather than abandon the vocabulary. This
                     // keeps adaptive thinking *and* `output_config.format`,
                     // which the fold below gives up -- so it is tried first
                     // wherever the model takes the slot at all.
-                    remedies.push(Remedy::ClampEffort(self.highest_rung_under(wanted)?));
+                    remedies.push(Remedy::ClampEffort(self.rung_for(wanted)?));
                 }
                 Unmet::MidConversationSystem => {
                     if demands.system_splits_a_tool_pair {
@@ -704,14 +707,20 @@ impl Capabilities {
         Some(Plan { remedies })
     }
 
-    /// The dearest rung this model declares that is no dearer than `wanted`.
-    fn highest_rung_under(&self, wanted: Effort) -> Option<Effort> {
-        self.reasoning_effort_levels
-            .as_ref()?
-            .iter()
-            .copied()
-            .filter(|rung| *rung <= wanted)
-            .max()
+    /// The rung this model runs `wanted` at: the cheapest declared rung at or
+    /// over it, or the dearest under it when none is over. `none` is never
+    /// rounded, since it asks for no reasoning rather than less of it. See
+    /// `an_undeclared_rung_rounds_up_to_the_cheapest_declared_one_over_it`.
+    fn rung_for(&self, wanted: Effort) -> Option<Effort> {
+        let levels = self.reasoning_effort_levels.as_ref()?;
+        if wanted == Effort::None {
+            return levels.contains(&wanted).then_some(wanted);
+        }
+        let rungs = || levels.iter().copied();
+        rungs()
+            .filter(|rung| *rung >= wanted)
+            .min()
+            .or_else(|| rungs().filter(|rung| *rung <= wanted).max())
     }
 
     /// The reasoning request restated in the vocabulary this model does speak.
@@ -754,7 +763,7 @@ pub enum Remedy {
     LegacyThinking(u64),
     /// The same move for `effort: none`, which legacy says as a type.
     DisableThinking,
-    /// Lower `output_config.effort` to a rung this model accepts, touching that
+    /// Move `output_config.effort` to a rung this model accepts, touching that
     /// one key.
     ClampEffort(Effort),
     /// Convert each mid-conversation `system` entry to a `user` turn, in place.
@@ -1170,14 +1179,20 @@ mod tests {
         );
     }
 
-    /// An undeclared rung clamps **down**, never up: the applied effort never
-    /// exceeds what was asked. On Together's Qwen (low, medium, xhigh) Claude
-    /// Code's default `high` runs at `medium`. A client that wants more asks
-    /// for `xhigh`; a tier that wants more is R12's effort floor, not a rounding
-    /// rule here. With nothing at or below the ask there is no clamp to make,
-    /// so the model is ineligible and routing steps around it.
+    /// An undeclared rung rounds **up**, to the cheapest declared rung over it,
+    /// and down only when none is declared over it. It used to round down, so
+    /// the applied effort never exceeded the ask, and a tier that wanted more
+    /// was to get R12's effort floor. R12 was withdrawn (2026-10-19), and on
+    /// z.ai, Moonshot and DeepSeek (low, high, max) rounding down put Codex's
+    /// default `medium` on the lightest rung of every turn. A rung over the
+    /// ask costs more, and the record shows it. A rung under it thinks less,
+    /// and nothing does. The user chose up (2026-10-28).
+    ///
+    /// `none` is not rounded. It asks for no reasoning at all, which is a
+    /// different request rather than less of the same, so a model that cannot
+    /// stop thinking is ineligible and routing steps around it.
     #[test]
-    fn an_undeclared_rung_clamps_down_to_the_dearest_declared_one_under_it() {
+    fn an_undeclared_rung_rounds_up_to_the_cheapest_declared_one_over_it() {
         let qwen = Capabilities {
             supports_effort: Some(true),
             reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::XHigh]),
@@ -1192,14 +1207,19 @@ mod tests {
         };
         assert_eq!(
             clamp(Effort::High),
-            Some(vec![Remedy::ClampEffort(Effort::Medium)])
+            Some(vec![Remedy::ClampEffort(Effort::XHigh)])
         );
         assert_eq!(
             clamp(Effort::Max),
-            Some(vec![Remedy::ClampEffort(Effort::XHigh)])
+            Some(vec![Remedy::ClampEffort(Effort::XHigh)]),
+            "nothing over it, so down"
         );
         assert_eq!(clamp(Effort::Medium), Some(vec![]));
-        assert_eq!(clamp(Effort::Minimal), None);
+        assert_eq!(
+            clamp(Effort::Minimal),
+            Some(vec![Remedy::ClampEffort(Effort::Low)])
+        );
+        assert_eq!(clamp(Effort::None), None, "`none` is not rounded");
     }
 
     // --- context windows ---------------------------------------------------

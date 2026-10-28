@@ -223,7 +223,7 @@ A declared restriction is acted on by remedies, which rewrite the body for the m
 |---|---|
 | `supports_adaptive_thinking: false` | adaptive thinking becomes a thinking budget (Haiku) |
 | `supports_effort: false` | `output_config.effort` becomes a thinking budget, including one translated from a Responses `reasoning.effort` |
-| `reasoning_effort_levels` | an effort moves to the nearest declared rung, on Anthropic's `output_config.effort` and on a translated `reasoning_effort` / `reasoning.effort` (Gemini stops at `high`) |
+| `reasoning_effort_levels` | an undeclared effort rounds up to the cheapest declared rung over it, or down when none is over (Gemini stops at `high`), and `none` is never rounded. On Anthropic's `output_config.effort`, and on `reasoning_effort` / `reasoning.effort` whether relayed natively or translated |
 | `supports_mid_conversation_system: false` | a mid-conversation system turn becomes a user turn |
 | `supports_hosted_search: false` | a provider-run search tool is taken out of the request: Responses' `web_search`, and Anthropic's `web_search_<date>` server tool before translation. Every Bedrock model declares it: no wire there searches. Absent, a translated request carries the search across as the target wire's own, and its calls and results come back in the client's shape, so a host on the translated path that cannot search must declare it |
 | `supports_web_search_max_uses: false` | the `max_uses` cap comes off Anthropic's search tool and the search stays (Meta: "web_search field `max_uses` is not supported"; Claude Code sends `max_uses: 8`) |

@@ -1177,7 +1177,7 @@ async fn proxy(
     // remedied for a stranger. `Bytes` is refcounted, so keeping it is a clone
     // of a pointer.
     let client_body = body.clone();
-    let (body, remedies) = reshape(&resolved.capabilities, body);
+    let (body, remedies) = reshape(&resolved.capabilities, wire, body);
     in_flight.remedies_applied = remedies;
 
     in_flight.record_route(route.clone());
@@ -1319,7 +1319,7 @@ async fn proxy(
     // Reshaped afresh for the sibling, from the client's bytes, and recorded
     // over whatever the refused attempt needed: the row describes the attempt
     // that served.
-    let (body, remedies) = reshape(&resolved.capabilities, client_body);
+    let (body, remedies) = reshape(&resolved.capabilities, wire, client_body);
     in_flight.remedies_applied = remedies;
 
     // One hop, not a walk (§4.4). A second refusal is recorded and returned: if
@@ -1461,7 +1461,7 @@ async fn alias_failover(
     let mut timings = refused.timings;
     timings.redispatched();
     in_flight.failover_status = Some(refused.status);
-    let (body, remedies) = reshape(&resolved.capabilities, client_body);
+    let (body, remedies) = reshape(&resolved.capabilities, protocol, client_body);
     in_flight.remedies_applied = remedies;
 
     match relay(
@@ -1746,8 +1746,10 @@ async fn route_auto(
 /// only a body carrying a word some remediable demand cannot be spelled without
 /// is parsed. A model that declares nothing never even scans.
 ///
+/// `wire` is the client's, which is the vocabulary `body` is in.
+///
 /// Returns the original bytes unless a remedy actually fired.
-fn reshape(capabilities: &Capabilities, body: Bytes) -> (Bytes, Vec<String>) {
+fn reshape(capabilities: &Capabilities, wire: Wire, body: Bytes) -> (Bytes, Vec<String>) {
     if !capabilities.may_need_remedy(&body) {
         return (body, Vec::new());
     }
@@ -1762,10 +1764,12 @@ fn reshape(capabilities: &Capabilities, body: Bytes) -> (Bytes, Vec<String>) {
         // answer every other unreadable-body path gives.
         return (body, Vec::new());
     };
-    if plan.is_empty() {
-        return (body, Vec::new());
-    }
-    let applied = plan.apply(&mut parsed);
+    let mut applied = plan.apply(&mut parsed);
+    // Codex states its effort as `reasoning.effort`, and `Demands` reads only
+    // Anthropic's `output_config`. So a body on an OpenAI wire takes the
+    // ladder here, as a translated one does in `reshape_translated`. On
+    // Anthropic's wire this does nothing.
+    applied.extend(capabilities.clamp_openai_effort(&mut parsed, wire));
     match serde_json::to_vec(&parsed) {
         Ok(rewritten) if !applied.is_empty() => (Bytes::from(rewritten), applied),
         _ => (body, Vec::new()),
@@ -1786,7 +1790,7 @@ fn reshape_translated(
     body: Vec<u8>,
 ) -> (Bytes, Vec<String>) {
     if wire == Wire::AnthropicMessages {
-        return reshape(capabilities, Bytes::from(body));
+        return reshape(capabilities, wire, Bytes::from(body));
     }
     if capabilities.reasoning_effort_levels.is_none()
         || !body
@@ -4317,6 +4321,46 @@ mod tests {
         );
         assert_eq!(json(&out.body)["reasoning_effort"], "high");
         assert_eq!(in_flight.remedies_applied, vec!["clamp_effort:high"]);
+    }
+
+    /// Codex's `reasoning.effort` on a native Responses relay, which used to go
+    /// upstream as sent: `Demands` reads only Anthropic's `output_config`, and
+    /// the OpenAI ladder ran on translated bodies alone. z.ai's GLM takes
+    /// `low`, `high` and `max`, and 400s on Codex's default `medium` (PR #88
+    /// review). `max` is written as `max`, since the ladder is the host's
+    /// vocabulary and OpenAI's own stops at `xhigh`.
+    #[test]
+    fn a_native_responses_effort_is_rounded_onto_the_models_ladder() {
+        use tuneloop_core::translate::Effort;
+        let glm = Capabilities {
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::High, Effort::Max]),
+            ..Capabilities::default()
+        };
+        let sent = |effort: &str| {
+            let body = Bytes::from(format!(
+                r#"{{"model":"glm-5.3","input":"hi","reasoning":{{"effort":"{effort}"}}}}"#
+            ));
+            let (out, applied) = reshape(&glm, Wire::OpenaiResponses, body.clone());
+            let effort = json(&out)["reasoning"]["effort"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (effort, applied, out == body)
+        };
+        assert_eq!(
+            sent("medium"),
+            ("high".into(), vec!["clamp_effort:high".into()], false)
+        );
+        assert_eq!(
+            sent("xhigh"),
+            ("max".into(), vec!["clamp_effort:max".into()], false)
+        );
+        assert_eq!(sent("high"), ("high".into(), vec![], true), "as sent");
+        assert_eq!(
+            sent("none"),
+            ("none".into(), vec![], true),
+            "nothing to round `none` to, so the upstream answers it"
+        );
     }
 
     /// Codex's `reasoning.effort` becomes `output_config.effort` on the way to
