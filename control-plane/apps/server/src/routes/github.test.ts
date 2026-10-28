@@ -21,11 +21,54 @@ const { privateKey, publicKey } = generateKeyPairSync('rsa', {
 
 const REAL_INSTALLATION = 9001
 
+/** The App's JWT, as GitHub checks it: signed by its key, issued by its client id. */
+function verifyJwt(jwt: string): void {
+  const [header, claims, signature] = jwt.split('.')
+  const ok = createVerify('RSA-SHA256')
+    .update(`${header}.${claims}`)
+    .verify(publicKey, Buffer.from(signature!, 'base64url'))
+  if (!ok) throw new Error('GitHub refused the JWT (401)')
+  const iss = JSON.parse(Buffer.from(claims!, 'base64url').toString()).iss
+  if (iss !== 'Iv23liFake') throw new Error('GitHub refused the JWT (401)')
+}
+
+const INSTALLATION_TOKEN = 'ghs_fake_installation'
+
 /** GitHub, as far as the flow sees it. */
-function fakeGithub(): GithubClient & { codes: string[]; lookedUp: number[] } {
+function fakeGithub(): GithubClient & {
+  codes: string[]
+  lookedUp: number[]
+  /** The App's installations, as GitHub would list them; set per test. */
+  installedOn: Array<{ id: number; account: { login: string } }>
+  /** Make every call fail, as GitHub being down would. */
+  down: boolean
+} {
   const fake = {
     codes: [] as string[],
     lookedUp: [] as number[],
+    installedOn: [] as Array<{ id: number; account: { login: string } }>,
+    down: false,
+    async installations(jwt: string) {
+      if (fake.down) throw new Error('GitHub could not be reached')
+      verifyJwt(jwt)
+      return fake.installedOn
+    },
+    async installationToken(jwt: string, installationId: number) {
+      if (fake.down) throw new Error('GitHub could not be reached')
+      verifyJwt(jwt)
+      if (!fake.installedOn.some((i) => i.id === installationId)) throw new Error('GitHub has no such installation (404)')
+      return INSTALLATION_TOKEN
+    },
+    async repositories(token: string) {
+      if (token !== INSTALLATION_TOKEN) throw new Error('GitHub refused the token (401)')
+      const repos = Array.from({ length: 3 }, (_, i) => ({
+        fullName: `acme/repo-${i}`,
+        private: i !== 0,
+        archived: i === 2,
+        defaultBranch: 'main',
+      }))
+      return { repos, total: 3 }
+    },
     async convertManifest(code: string): Promise<RegisteredApp> {
       fake.codes.push(code)
       if (code !== 'good-code') throw new Error('GitHub refused the registration code (404)')
@@ -183,12 +226,106 @@ describe('the state binds a flow to whoever began it', () => {
   })
 })
 
+/** Register an App for the owner's organization, as the flow does; not installed yet. */
+async function register() {
+  const state = new URL((await start(owner)).json().action).searchParams.get('state')!
+  expect((await created(owner, 'good-code', state)).statusCode).toBe(302)
+}
+
+const check = (who: Session) => as(h.app, who, { method: 'POST', url: '/api/github/check' })
+const repos = (who: Session) => as(h.app, who, { method: 'GET', url: '/api/github/repos' })
+
+describe('finding the installation without its redirect', () => {
+  beforeEach(() => {
+    github.installedOn = []
+    github.down = false
+  })
+
+  // The case it exists for: an owner approved an install someone requested,
+  // and GitHub's redirect went to the owner's browser, not ours.
+  it('finds the App’s installation on its owner by asking GitHub as the App', async () => {
+    await register()
+    github.installedOn = [{ id: REAL_INSTALLATION, account: { login: 'Acme' } }]
+    const res = await check(owner)
+    expect(res.statusCode).toBe(200)
+    expect(res.json().github).toMatchObject({ installed: true })
+    const row = await h.db.get<{ installation_id: string }>(`SELECT installation_id FROM org_github WHERE org_id = $1`, [owner.orgId])
+    expect(Number(row!.installation_id)).toBe(REAL_INSTALLATION)
+  })
+
+  it('while nothing is installed yet, it stays not installed', async () => {
+    await register()
+    expect((await check(admin)).json().github).toMatchObject({ installed: false })
+  })
+
+  it('an App uninstalled on GitHub is no longer installed here', async () => {
+    await register()
+    github.installedOn = [{ id: REAL_INSTALLATION, account: { login: 'acme' } }]
+    await check(owner)
+    github.installedOn = []
+    expect((await check(owner)).json().github).toMatchObject({ installed: false })
+  })
+
+  it('an installation on another account is not its owner’s, and is not taken', async () => {
+    await register()
+    github.installedOn = [{ id: 4242, account: { login: 'someone-else' } }]
+    expect((await check(owner)).json().github).toMatchObject({ installed: false })
+  })
+
+  it('GitHub being down changes nothing and says so', async () => {
+    await register()
+    github.installedOn = [{ id: REAL_INSTALLATION, account: { login: 'acme' } }]
+    await check(owner)
+    github.down = true
+    const res = await check(owner)
+    expect(res.statusCode).toBe(502)
+    expect((await connection(owner)).github).toMatchObject({ installed: true })
+  })
+
+  it('there is nothing to check before an App is registered', async () => {
+    const res = await check(owner)
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({ github: null })
+  })
+})
+
+describe('the repos the App reaches', () => {
+  beforeEach(() => {
+    github.installedOn = []
+    github.down = false
+  })
+
+  it('are listed through an installation token, with which are private or archived', async () => {
+    await register()
+    github.installedOn = [{ id: REAL_INSTALLATION, account: { login: 'acme' } }]
+    await check(owner)
+    const res = await repos(owner)
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toEqual({
+      total: 3,
+      repos: [
+        { fullName: 'acme/repo-0', private: false, archived: false, defaultBranch: 'main' },
+        { fullName: 'acme/repo-1', private: true, archived: false, defaultBranch: 'main' },
+        { fullName: 'acme/repo-2', private: true, archived: true, defaultBranch: 'main' },
+      ],
+    })
+    expect(res.body).not.toContain(INSTALLATION_TOKEN)
+  })
+
+  it('there are none to list before the App is installed', async () => {
+    await register()
+    expect((await repos(owner)).statusCode).toBe(409)
+  })
+})
+
 describe('who may', () => {
   it('a member can neither connect, see, nor disconnect the App', async () => {
     expect((await start(member)).statusCode).toBe(403)
     expect((await as(h.app, member, { method: 'GET', url: '/api/github' })).statusCode).toBe(403)
     expect((await installed(member, REAL_INSTALLATION)).headers.location).toBe('/settings?github=forbidden')
     expect((await as(h.app, member, { method: 'POST', url: '/api/github/disconnect' })).statusCode).toBe(403)
+    expect((await check(member)).statusCode).toBe(403)
+    expect((await repos(member)).statusCode).toBe(403)
   })
 
   it('another organization sees none, and cannot install or disconnect ours', async () => {
@@ -198,6 +335,8 @@ describe('who may', () => {
     expect((await installed(rival, REAL_INSTALLATION)).headers.location).toBe('/settings?github=not-connected')
     await as(h.app, rival, { method: 'POST', url: '/api/github/disconnect' })
     expect((await connection(owner)).github).not.toBeNull()
+    expect((await check(rival)).json()).toEqual({ github: null })
+    expect((await repos(rival)).statusCode).toBe(409)
   })
 
   it('an owner disconnects, and the row is gone', async () => {

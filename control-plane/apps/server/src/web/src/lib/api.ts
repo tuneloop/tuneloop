@@ -764,8 +764,20 @@ export interface GithubConnection {
   createdAt: string
 }
 
+/** A repo the App's installation reaches. */
+export interface GithubRepo {
+  fullName: string
+  private: boolean
+  archived: boolean
+  defaultBranch: string
+}
+
 export const github = {
   get: () => api.get<{ github: GithubConnection | null }>('/api/github'),
+  /** Look the installation up as the App, rather than wait for GitHub's redirect. */
+  check: () => api.post<{ github: GithubConnection | null }>('/api/github/check'),
+  /** The repos the installation reaches, and how many in all. */
+  repos: () => api.get<{ repos: GithubRepo[]; total: number }>('/api/github/repos'),
   /** The manifest to post to GitHub, and where. */
   setup: (githubOrg: string | null) =>
     api.post<{ action: string; manifest: Record<string, unknown> }>('/api/github/setup', { githubOrg }),

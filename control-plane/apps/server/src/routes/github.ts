@@ -26,12 +26,14 @@ import {
   disconnectGithub,
   githubAppKey,
   githubConnection,
+  githubRepos,
   installUrl,
   manifest,
   manifestTarget,
   saveGithubApp,
   saveGithubInstallation,
   startGithubSetup,
+  syncGithubInstallation,
   takeGithubSetup,
   type DB,
   type GithubClient,
@@ -129,6 +131,36 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
     if (!found || found.id !== id) return reply.redirect(settings('not-installed'))
     await saveGithubInstallation(deps.db, v.orgId, id)
     return reply.redirect(settings('connected'))
+  })
+
+  // The installation, looked up as the App rather than taken from GitHub's
+  // setup redirect, which goes to whoever approved the install.
+  app.post('/api/github/check', async (request, reply) => {
+    const v = viewer(request)
+    if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    if (!deps.configKey) return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the App’s key cannot be opened' })
+    try {
+      await syncGithubInstallation(deps.db, deps.configKey, v.orgId, deps.github)
+    } catch (error) {
+      request.log.warn({ err: error }, 'GitHub would not list the App’s installations')
+      return reply.code(502).send({ error: 'GitHub could not be reached, or refused the App. Try again.' })
+    }
+    return reply.send({ github: await githubConnection(deps.db, v.orgId) })
+  })
+
+  app.get('/api/github/repos', async (request, reply) => {
+    const v = viewer(request)
+    if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
+    if (!deps.configKey) return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the App’s key cannot be opened' })
+    let listed
+    try {
+      listed = await githubRepos(deps.db, deps.configKey, v.orgId, deps.github)
+    } catch (error) {
+      request.log.warn({ err: error }, 'GitHub would not list the App’s repos')
+      return reply.code(502).send({ error: 'GitHub could not be reached, or refused the App. Try again.' })
+    }
+    if (!listed) return reply.code(409).send({ error: 'the GitHub App is not installed' })
+    return reply.send(listed)
   })
 
   app.post('/api/github/disconnect', async (request, reply) => {

@@ -7,9 +7,13 @@
  * brings them back here (`?github=…` says how it went). The App is the
  * organization's own, read-only and private; disconnecting forgets it here,
  * and it stays on GitHub until someone deletes it there.
+ *
+ * An App registered and not installed is looked up as the App on every visit
+ * (and on Check again): when an owner approves an install someone requested,
+ * GitHub's redirect goes to the owner's browser, not here.
  */
 import { useEffect, useState } from 'react'
-import { github as githubApi, type GithubConnection } from '@/lib/api'
+import { github as githubApi, type GithubConnection, type GithubRepo } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -30,12 +34,29 @@ export function GithubPanel() {
   const [githubOrg, setGithubOrg] = useState('')
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
+  const [checking, setChecking] = useState(false)
   const [outcome] = useState(() => new URLSearchParams(window.location.search).get('github'))
+
+  async function check() {
+    setChecking(true)
+    setError(null)
+    try {
+      setConnection((await githubApi.check()).github)
+    } catch (e) {
+      setError(e as Error)
+    } finally {
+      setChecking(false)
+    }
+  }
 
   useEffect(() => {
     githubApi
       .get()
-      .then((res) => setConnection(res.github))
+      .then((res) => {
+        setConnection(res.github)
+        // Registered and not installed: perhaps installed since, by someone else.
+        if (res.github && !res.github.installed) void check()
+      })
       .catch((e) => setError(e as Error))
     // Shown once; a reload should not repeat it.
     if (outcome) window.history.replaceState({}, '', window.location.pathname)
@@ -92,33 +113,48 @@ export function GithubPanel() {
         {connection === undefined ? (
           error ? null : <div className="text-sm text-muted-fg">Loading…</div>
         ) : connection ? (
-          <div className="flex flex-wrap items-center gap-3">
-            <a
-              className="font-mono text-[14px] text-primary hover:underline"
-              href={`https://github.com/apps/${connection.appSlug}`}
-              target="_blank"
-              rel="noopener"
-            >
-              {connection.appSlug}
-            </a>
-            <span className="text-[13px] text-muted-fg">on {connection.ownerLogin}</span>
+          <>
+            <div className="flex flex-wrap items-center gap-3">
+              <a
+                className="font-mono text-[14px] text-primary hover:underline"
+                href={`https://github.com/apps/${connection.appSlug}`}
+                target="_blank"
+                rel="noopener"
+              >
+                {connection.appSlug}
+              </a>
+              <span className="text-[13px] text-muted-fg">on {connection.ownerLogin}</span>
+              {connection.installed ? <Badge tone="primary">installed</Badge> : <Badge tone="warn">not installed</Badge>}
+              <Button className="ml-auto" size="sm" variant="danger" onClick={() => void disconnect()} disabled={busy}>
+                Disconnect
+              </Button>
+            </div>
             {connection.installed ? (
-              <Badge tone="primary">installed</Badge>
+              <RepoList />
             ) : (
-              <>
-                <Badge tone="warn">not installed</Badge>
-                <a
-                  className="text-[13px] text-primary hover:underline"
-                  href={`https://github.com/apps/${connection.appSlug}/installations/new`}
-                >
-                  Install it
-                </a>
-              </>
+              <div className="flex flex-col gap-2 text-[13px] text-muted-fg">
+                <p>
+                  Registered, not installed yet.{' '}
+                  <a
+                    className="text-primary hover:underline"
+                    href={`https://github.com/apps/${connection.appSlug}/installations/new`}
+                  >
+                    Install it
+                  </a>{' '}
+                  on {connection.ownerLogin}. If you asked a GitHub owner of {connection.ownerLogin} to approve the
+                  install, check again once they have.
+                </p>
+                <div>
+                  <Button size="sm" variant="outline" onClick={() => void check()} disabled={checking}>
+                    {checking ? 'Checking…' : 'Check again'}
+                  </Button>
+                </div>
+              </div>
             )}
-            <Button className="ml-auto" size="sm" variant="danger" onClick={() => void disconnect()} disabled={busy}>
-              Disconnect
-            </Button>
-          </div>
+            <p className="text-[12.5px] text-muted-fg">
+              Disconnecting forgets the App here. Delete it on GitHub too, under the account’s Developer settings.
+            </p>
+          </>
         ) : (
           <div className="flex flex-col gap-4 sm:flex-row sm:items-end">
             <div className="flex-1">
@@ -134,12 +170,59 @@ export function GithubPanel() {
             </Button>
           </div>
         )}
-        {connection ? (
-          <p className="text-[12.5px] text-muted-fg">
-            Disconnecting forgets the App here. Delete it on GitHub too, under the account’s Developer settings.
-          </p>
-        ) : null}
       </CardBody>
     </Card>
+  )
+}
+
+/** The repos the installation reaches, in a box of bounded height that scrolls. */
+function RepoList() {
+  const [listed, setListed] = useState<{ repos: GithubRepo[]; total: number } | null>(null)
+  const [error, setError] = useState<Error | null>(null)
+
+  useEffect(() => {
+    githubApi
+      .repos()
+      .then(setListed)
+      .catch((e) => setError(e as Error))
+  }, [])
+
+  if (error) return <Alert>{error.message}</Alert>
+  if (!listed) return <div className="text-sm text-muted-fg">Loading its repos…</div>
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">
+        Reaches {listed.total} repo{listed.total === 1 ? '' : 's'}
+        {listed.repos.length < listed.total ? ` · showing the first ${listed.repos.length}` : ''}
+      </div>
+      {listed.repos.length ? (
+        <ul className="max-h-64 overflow-y-auto rounded-control border border-border bg-surface">
+          {listed.repos.map((r) => (
+            <li
+              key={r.fullName}
+              className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-[13px] last:border-b-0"
+            >
+              <a
+                className="truncate font-mono text-primary hover:underline"
+                href={`https://github.com/${r.fullName}`}
+                target="_blank"
+                rel="noopener"
+              >
+                {r.fullName}
+              </a>
+              <span className="text-[12px] text-muted-fg">{r.defaultBranch}</span>
+              <span className="ml-auto flex gap-1.5">
+                {r.private ? <Badge>private</Badge> : null}
+                {r.archived ? <Badge tone="warn">archived</Badge> : null}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-[13px] italic text-muted-fg">
+          None. Add repos to the installation on GitHub, in the App’s Configure page.
+        </p>
+      )}
+    </div>
   )
 }

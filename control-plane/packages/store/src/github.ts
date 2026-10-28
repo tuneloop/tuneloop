@@ -45,13 +45,36 @@ export interface RegisteredApp {
   owner: { login: string; type: string }
 }
 
-/** The GitHub calls the setup flow makes, behind an interface so tests use a fake. */
+/** An App installation, as the App sees it. */
+export interface Installation {
+  id: number
+  account: { login: string }
+}
+
+/** A repo the App's installation reaches, as Settings lists it. */
+export interface GithubRepo {
+  fullName: string
+  private: boolean
+  archived: boolean
+  defaultBranch: string
+}
+
+/** The GitHub calls Settings makes, behind an interface so tests use a fake. */
 export interface GithubClient {
   /** Exchange a manifest flow's code for the App it registered. */
   convertManifest(code: string): Promise<RegisteredApp>
-  /** One of the App's installations, as the App sees it; null when it has none by that id. */
-  installation(jwt: string, installationId: number): Promise<{ id: number; account: { login: string } } | null>
+  /** One of the App's installations; null when it has none by that id. */
+  installation(jwt: string, installationId: number): Promise<Installation | null>
+  /** Every installation of the App. */
+  installations(jwt: string): Promise<Installation[]>
+  /** A token for one installation, good for an hour. */
+  installationToken(jwt: string, installationId: number): Promise<string>
+  /** The repos an installation token reaches, and how many there are in all. */
+  repositories(token: string): Promise<{ repos: GithubRepo[]; total: number }>
 }
+
+/** Pages of repos read for Settings, at GitHub's 100 a page. Beyond this the list says how many it left out. */
+const REPO_PAGES = 20
 
 /**
  * The manifest for a new App: private, read-only, and no events. No webhook
@@ -118,7 +141,41 @@ export function githubClient(api = GITHUB_API): GithubClient {
       const res = await fetch(`${api}/app/installations/${installationId}`, { headers: headers(jwt) })
       if (res.status === 404) return null
       if (!res.ok) throw new Error(`GitHub refused to look up the installation (${res.status})`)
-      return (await res.json()) as { id: number; account: { login: string } }
+      return (await res.json()) as Installation
+    },
+    async installations(jwt) {
+      // A private App installs only on its owner, so one page is all of them.
+      const res = await fetch(`${api}/app/installations?per_page=100`, { headers: headers(jwt) })
+      if (!res.ok) throw new Error(`GitHub refused to list the App's installations (${res.status})`)
+      return (await res.json()) as Installation[]
+    },
+    async installationToken(jwt, installationId) {
+      const res = await fetch(`${api}/app/installations/${installationId}/access_tokens`, {
+        method: 'POST',
+        headers: headers(jwt),
+      })
+      if (!res.ok) throw new Error(`GitHub refused an installation token (${res.status})`)
+      return ((await res.json()) as { token: string }).token
+    },
+    async repositories(token) {
+      const repos: GithubRepo[] = []
+      let total = 0
+      for (let page = 1; page <= REPO_PAGES; page++) {
+        const res = await fetch(`${api}/installation/repositories?per_page=100&page=${page}`, {
+          headers: headers(token),
+        })
+        if (!res.ok) throw new Error(`GitHub refused to list the App's repos (${res.status})`)
+        const body = (await res.json()) as {
+          total_count: number
+          repositories: Array<{ full_name: string; private: boolean; archived: boolean; default_branch: string }>
+        }
+        total = body.total_count
+        for (const r of body.repositories) {
+          repos.push({ fullName: r.full_name, private: r.private, archived: r.archived, defaultBranch: r.default_branch })
+        }
+        if (repos.length >= total || body.repositories.length === 0) break
+      }
+      return { repos, total }
     },
   }
 }
@@ -183,21 +240,68 @@ export async function githubAppKey(
   db: DB,
   key: MasterKey,
   orgId: string,
-): Promise<{ clientId: string; pem: string; appSlug: string; ownerLogin: string } | null> {
-  const row = await db.get<{ client_id: string; private_key: Sealed; app_slug: string; owner_login: string }>(
-    `SELECT client_id, private_key, app_slug, owner_login FROM org_github WHERE org_id = $1`,
-    [orgId],
-  )
+): Promise<{ clientId: string; pem: string; appSlug: string; ownerLogin: string; installationId: number | null } | null> {
+  const row = await db.get<{
+    client_id: string
+    private_key: Sealed
+    app_slug: string
+    owner_login: string
+    installation_id: string | null
+  }>(`SELECT client_id, private_key, app_slug, owner_login, installation_id FROM org_github WHERE org_id = $1`, [orgId])
   if (!row) return null
-  return { clientId: row.client_id, pem: key.open(row.private_key, orgId), appSlug: row.app_slug, ownerLogin: row.owner_login }
+  return {
+    clientId: row.client_id,
+    pem: key.open(row.private_key, orgId),
+    appSlug: row.app_slug,
+    ownerLogin: row.owner_login,
+    installationId: row.installation_id === null ? null : Number(row.installation_id),
+  }
 }
 
-/** Record the App's installation, once GitHub has confirmed it is this App's. */
-export async function saveGithubInstallation(db: DB, orgId: string, installationId: number): Promise<void> {
-  await db.run(`UPDATE org_github SET installation_id = $2, installed_at = now() WHERE org_id = $1`, [
-    orgId,
-    installationId,
-  ])
+/**
+ * Record the App's installation, once GitHub has confirmed it is this App's;
+ * null for none, as after it was uninstalled. An unchanged one keeps when it
+ * was first seen.
+ */
+export async function saveGithubInstallation(db: DB, orgId: string, installationId: number | null): Promise<void> {
+  await db.run(
+    `UPDATE org_github SET installation_id = $2,
+            installed_at = CASE WHEN $2::bigint IS NULL THEN NULL
+                                WHEN installation_id IS NOT DISTINCT FROM $2::bigint THEN installed_at
+                                ELSE now() END
+      WHERE org_id = $1`,
+    [orgId, installationId],
+  )
+}
+
+/**
+ * The App's installation on its owner, looked up as the App. A private App
+ * installs only on the account that owns it, so this is the one GitHub's
+ * setup redirect would have named: found this way when that redirect went to
+ * someone else's browser, an owner approving an install another person asked
+ * for. Records what it finds, an uninstalled App included.
+ */
+export async function syncGithubInstallation(db: DB, key: MasterKey, orgId: string, github: GithubClient): Promise<void> {
+  const app = await githubAppKey(db, key, orgId)
+  if (!app) return
+  const owner = app.ownerLogin.toLowerCase()
+  const found = (await github.installations(appJwt(app.clientId, app.pem))).find(
+    (i) => i.account.login.toLowerCase() === owner,
+  )
+  await saveGithubInstallation(db, orgId, found?.id ?? null)
+}
+
+/** The repos the App's installation reaches. Null when it is not installed. */
+export async function githubRepos(
+  db: DB,
+  key: MasterKey,
+  orgId: string,
+  github: GithubClient,
+): Promise<{ repos: GithubRepo[]; total: number } | null> {
+  const app = await githubAppKey(db, key, orgId)
+  if (!app?.installationId) return null
+  const token = await github.installationToken(appJwt(app.clientId, app.pem), app.installationId)
+  return github.repositories(token)
 }
 
 /** What Settings shows. Null when the organization has connected no App. */
