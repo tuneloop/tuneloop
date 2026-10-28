@@ -28,6 +28,14 @@
 //! the window is a bound on the claim itself: the queue is every unlabelled
 //! turn ever captured, and an unbounded run would start on the oldest.
 //!
+//! **Or the sessions task mining picked** (`--sessions`), however old. Mining
+//! segments on the labels this question gives, so that a task's slice is the
+//! one live routing would put that turn in. A turn answered under another
+//! question (the org has republished its signals since) or under none (a live
+//! timeout) is asked again. Its row keeps what routing was told, and the new
+//! answer is recorded in `classifications` alone (`Store::turn_labels` reads
+//! both).
+//!
 //! **One worker per organization.** The model that answers a classification is
 //! the one that organization published, reached on the credential it sealed, and
 //! priced against its own provider's list. So the organization is not a filter
@@ -47,7 +55,7 @@ use tuneloop_core::config::Wire;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
 use tuneloop_core::signal::Labels;
-use tuneloop_core::store::{ClaimedTurn, Store};
+use tuneloop_core::store::{ClaimedTurn, ClassifyScope, Store};
 
 /// Rows claimed per pass. Small, because a smaller batch means an interrupted
 /// run leaves less claimed and unfinished.
@@ -273,7 +281,9 @@ impl<B: BlobStore> Worker<B> {
     ///
     /// The `classifier_status = 'running'` predicate is what makes a duplicate
     /// classification harmless: two workers racing the same row both call the
-    /// model, and the second write lands on nothing.
+    /// model, and the second write lands on nothing. It is also what keeps a
+    /// turn asked again under this question from rewriting its row: it was
+    /// never claimed, so only the evidence is written.
     async fn record(&self, id: &str, outcome: &Outcome, evidence: &Evidence) -> Result<()> {
         let (signals, input, output, cost, ms) = match outcome {
             Outcome::Ok {
@@ -315,17 +325,12 @@ impl<B: BlobStore> Worker<B> {
             .await
             .with_context(|| format!("recording the classification of {id}"))?;
 
-        // Append the evidence, unconditionally: the summary above is the latest
-        // answer, this is every answer. A re-run after an extractor change is
-        // only interpretable if the previous prompt and response survive it.
+        // Unconditionally: the summary above is the latest answer, this is
+        // every answer.
         self.store
             .client()
             .execute(
-                "insert into classifications (
-                     request_id, model, signals, fingerprint, status, error,
-                     prompt_system, prompt_user, response,
-                     input_tokens, output_tokens, cost_usd, took_ms
-                 ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                tuneloop_core::store::RECORD_EVIDENCE,
                 &[
                     &id,
                     &self.model_id.as_str(),
@@ -347,14 +352,29 @@ impl<B: BlobStore> Worker<B> {
         Ok(())
     }
 
-    /// Claim a batch of this organization's turns received since `since`,
-    /// classify them, record them. Returns what it did.
-    pub async fn run_once(&self, since: SystemTime) -> Result<Pass> {
-        let claimed = self
+    /// Take a batch of this organization's turns in `scope`, classify them,
+    /// record them. Returns what it did.
+    ///
+    /// Over sessions, the unlabelled turns are claimed first, then the turns
+    /// another question answered are asked again.
+    pub async fn run_once(&self, scope: ClassifyScope<'_>) -> Result<Pass> {
+        let mut claimed = self
             .store
-            .claim_for_classification(&self.org_id, since, BATCH)
+            .claim_for_classification(&self.org_id, scope, BATCH)
             .await
             .context("claiming a batch of rows to classify")?;
+        if let (true, ClassifyScope::Sessions(sessions)) = (claimed.is_empty(), scope) {
+            claimed = self
+                .store
+                .answered_under_another_question(
+                    &self.org_id,
+                    sessions,
+                    self.question.fingerprint(),
+                    BATCH,
+                )
+                .await
+                .context("selecting turns another question answered")?;
+        }
         let mut pass = Pass {
             claimed: claimed.len(),
             ..Default::default()

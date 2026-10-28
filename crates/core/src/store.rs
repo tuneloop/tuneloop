@@ -153,6 +153,19 @@ pub const RECORD_CLASSIFICATION: &str = "update requests set
      classifier_ms = $10
  where id = $1 and classifier_status = 'running'";
 
+/// Append what a classification asked and got back: the summary above is the
+/// latest answer, this is every answer. A re-run after an extractor change is
+/// only interpretable if the previous prompt and response survive it.
+///
+/// `$1` request id, `$2` model, `$3` signals, `$4` fingerprint, `$5` status,
+/// `$6` error, `$7`/`$8` the prompt's system and user halves, `$9` the
+/// response, `$10`/`$11` tokens, `$12` cost, `$13` ms.
+pub const RECORD_EVIDENCE: &str = "insert into classifications (
+     request_id, model, signals, fingerprint, status, error,
+     prompt_system, prompt_user, response,
+     input_tokens, output_tokens, cost_usd, took_ms
+ ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("connecting to postgres: {0}")]
@@ -171,6 +184,12 @@ pub enum StoreError {
     },
     #[error("serialising request {id}: {source}")]
     Serialise {
+        id: String,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("reading the labels of request {id}: {source}")]
+    Labels {
         id: String,
         #[source]
         source: serde_json::Error,
@@ -213,6 +232,51 @@ pub struct ClaimedTurn {
     pub blob: Option<String>,
     pub path: String,
     pub headers: serde_json::Value,
+}
+
+/// Whether the request `requests` names is part of the session it names: a
+/// session belongs to the person whose key opened it, so a request on another
+/// person's key that names it is not. The same person on a rotated key is, and
+/// so is a request from before keys were recorded (027), which carries none.
+///
+/// One definition for everything that reads a session's requests, so that
+/// what is labelled for a session is what its transcript holds.
+fn part_of_its_session(requests: &str) -> String {
+    format!(
+        "({requests}.key_id is null
+          or exists (select 1
+                       from sessions s
+                       left join api_keys ours
+                              on ours.id = s.key_id and ours.org_id = s.org_id
+                       left join api_keys theirs
+                              on theirs.id = {requests}.key_id and theirs.org_id = s.org_id
+                      where s.org_id = {requests}.org_id
+                        and s.session_id = {requests}.session_id
+                        and (s.key_id is null
+                             or s.key_id = {requests}.key_id
+                             or theirs.user_id = ours.user_id)))"
+    )
+}
+
+fn claimed_turn(row: &tokio_postgres::Row) -> ClaimedTurn {
+    ClaimedTurn {
+        id: row.get(0),
+        blob: row.get(1),
+        path: row.get(2),
+        headers: row
+            .get::<_, Option<serde_json::Value>>(3)
+            .unwrap_or(serde_json::Value::Null),
+    }
+}
+
+/// Which turns a classification run reaches.
+#[derive(Debug, Clone, Copy)]
+pub enum ClassifyScope<'a> {
+    /// Those received since then: the occasional run over recent traffic.
+    Since(std::time::SystemTime),
+    /// Those of these sessions, however old: what task mining labels before
+    /// it segments them.
+    Sessions(&'a [String]),
 }
 
 /// A session a worker has claimed (`Store::claim_sessions`).
@@ -517,48 +581,145 @@ impl Store {
     /// the ordinary Postgres-as-queue idiom: a restart resumes where it stopped
     /// and a second consumer can join without coordination.
     ///
-    /// **Bounded below by `since`.** The queue is every unlabelled turn ever
+    /// **Bounded by its scope.** The queue is every unlabelled turn ever
     /// captured, and with no worker draining it continuously that is most of
-    /// the table, so a run says how far back it means to pay for. Rows before
-    /// `since` are left null rather than marked, so a wider run can still
-    /// reach them.
+    /// the table, so a run says what it means to pay for: a window, or the
+    /// sessions a dataset picked. Rows outside it are left null rather than
+    /// marked, so a wider run can still reach them.
     pub async fn claim_for_classification(
         &self,
         org_id: &str,
-        since: std::time::SystemTime,
+        scope: ClassifyScope<'_>,
+        limit: i64,
+    ) -> Result<Vec<ClaimedTurn>, StoreError> {
+        let claim = |bound: &str| {
+            format!(
+                "update requests set classifier_status = 'running'
+                 where id in (
+                     select q.id from requests q
+                     where q.classifier_status is null
+                       and q.turn_kind in ('user', 'subagent')
+                       and q.org_id = $1
+                       and {bound}
+                     order by q.received_at
+                     limit $2
+                     for update skip locked
+                 )
+                 returning id, request_blob, path, record -> 'request_headers'"
+            )
+        };
+        let rows = match scope {
+            ClassifyScope::Since(since) => {
+                self.client
+                    .query(&claim("q.received_at >= $3"), &[&org_id, &limit, &since])
+                    .await
+            }
+            ClassifyScope::Sessions(sessions) => {
+                let bound = format!("q.session_id = any($3) and {}", part_of_its_session("q"));
+                self.client
+                    .query(&claim(&bound), &[&org_id, &limit, &sessions])
+                    .await
+            }
+        }
+        .map_err(StoreError::Query)?;
+        Ok(rows.iter().map(claimed_turn).collect())
+    }
+
+    /// Turns of these sessions that a question other than `fingerprint`'s
+    /// answered, or that were asked and got no answer that names one: a live
+    /// timeout, a body the gateway could not read.
+    ///
+    /// **Not claimed, because the row is not this run's to write.** On a
+    /// routed turn the row records what routing was told and acted on, so it
+    /// keeps that answer. What this question says is recorded as evidence
+    /// alone (`RECORD_EVIDENCE`), and `RECORD_CLASSIFICATION` lands on
+    /// nothing for a row with no `running` claim. Once a row is recorded under
+    /// `fingerprint`, ok or not, it is not offered again, so a run ends. Two
+    /// runs at once may each ask about the same turn; that costs a call and
+    /// writes a second row of evidence, nothing more.
+    pub async fn answered_under_another_question(
+        &self,
+        org_id: &str,
+        sessions: &[String],
+        fingerprint: &str,
         limit: i64,
     ) -> Result<Vec<ClaimedTurn>, StoreError> {
         let rows = self
             .client
             .query(
-                "update requests set classifier_status = 'running'
-                 where id in (
-                     select id from requests
-                     where classifier_status is null
-                       and turn_kind in ('user', 'subagent')
-                       and org_id = $1
-                       and received_at >= $3
-                     order by received_at
-                     limit $2
-                     for update skip locked
-                 )
-                 returning id, request_blob, path, record -> 'request_headers'",
-                &[&org_id, &limit, &since],
+                &format!(
+                    "select r.id, r.request_blob, r.path, r.record -> 'request_headers'
+                       from requests r
+                      where r.org_id = $1
+                        and r.session_id = any($2)
+                        and {}
+                        and r.turn_kind in ('user', 'subagent')
+                        and r.classifier_status is not null
+                        and r.classifier_status <> 'running'
+                        and r.classifier_fingerprint is distinct from $3
+                        and not exists (select 1 from classifications c
+                                         where c.request_id = r.id and c.fingerprint = $3)
+                      order by r.received_at
+                      limit $4",
+                    part_of_its_session("r")
+                ),
+                &[&org_id, &sessions, &fingerprint, &limit],
             )
             .await
             .map_err(StoreError::Query)?;
+        Ok(rows.iter().map(claimed_turn).collect())
+    }
 
-        Ok(rows
-            .iter()
-            .map(|row| ClaimedTurn {
+    /// The labels this question gave each turn of a session, by request id:
+    /// what task mining segments on.
+    ///
+    /// The row's own when it was answered under `fingerprint`, which is what
+    /// routing saw. Otherwise the latest answer recorded as evidence under
+    /// it. A turn with neither has no label under this question and is
+    /// absent.
+    pub async fn turn_labels(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        fingerprint: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::signal::Labels>, StoreError> {
+        let rows = self
+            .client
+            .query(
+                &format!(
+                    "select r.id,
+                            coalesce(
+                                case when r.classifier_fingerprint = $3
+                                          and r.classifier_status = 'ok'
+                                     then r.signals end,
+                                (select c.signals from classifications c
+                                  where c.request_id = r.id and c.fingerprint = $3
+                                    and c.status = 'ok'
+                                  order by c.created_at desc, c.id desc
+                                  limit 1))
+                       from requests r
+                      where r.org_id = $1
+                        and r.session_id = $2
+                        and {}
+                        and r.turn_kind in ('user', 'subagent')",
+                    part_of_its_session("r")
+                ),
+                &[&org_id, &session_id, &fingerprint],
+            )
+            .await
+            .map_err(StoreError::Query)?;
+        let mut labels = std::collections::BTreeMap::new();
+        for row in &rows {
+            let Some(signals) = row.get::<_, Option<serde_json::Value>>(1) else {
+                continue;
+            };
+            let signals = serde_json::from_value(signals).map_err(|source| StoreError::Labels {
                 id: row.get(0),
-                blob: row.get(1),
-                path: row.get(2),
-                headers: row
-                    .get::<_, Option<serde_json::Value>>(3)
-                    .unwrap_or(serde_json::Value::Null),
-            })
-            .collect())
+                source,
+            })?;
+            labels.insert(row.get(0), signals);
+        }
+        Ok(labels)
     }
 
     /// Hand back rows a previous run of *this organization's* worker claimed
@@ -851,7 +1012,7 @@ impl Store {
     ///
     /// Only the session owner's requests, by the rule `touch_session` keeps: a
     /// request on another person's key that names this session is not part of
-    /// it. Requests from before keys were recorded (027) carry none and count.
+    /// it (`part_of_its_session`).
     pub async fn session_turns(
         &self,
         org_id: &str,
@@ -861,27 +1022,20 @@ impl Store {
         let rows = self
             .client
             .query(
-                "select received_at, duration_ms, status,
-                        record ->> 'inbound_protocol', record ->> 'wire', upstream,
-                        agent_id, turn_kind, model_upstream,
-                        input_tokens, output_tokens, cache_read_tokens,
-                        cache_creation_tokens, cache_creation_5m, cache_creation_1h,
-                        cost_usd, request_blob, response_blob, provider_id,
-                        record -> 'request_headers', harness_prompt_kind, path, id
-                   from requests
-                  where org_id = $1 and session_id = $2 and received_at <= $3
-                    and (key_id is null
-                         or exists (select 1
-                                      from sessions s
-                                      left join api_keys ours
-                                             on ours.id = s.key_id and ours.org_id = s.org_id
-                                      left join api_keys theirs
-                                             on theirs.id = requests.key_id and theirs.org_id = s.org_id
-                                     where s.org_id = $1 and s.session_id = $2
-                                       and (s.key_id is null
-                                            or s.key_id = requests.key_id
-                                            or theirs.user_id = ours.user_id)))
-                  order by received_at, id",
+                &format!(
+                    "select received_at, duration_ms, status,
+                            record ->> 'inbound_protocol', record ->> 'wire', upstream,
+                            agent_id, turn_kind, model_upstream,
+                            input_tokens, output_tokens, cache_read_tokens,
+                            cache_creation_tokens, cache_creation_5m, cache_creation_1h,
+                            cost_usd, request_blob, response_blob, provider_id,
+                            record -> 'request_headers', harness_prompt_kind, path, id
+                       from requests
+                      where org_id = $1 and session_id = $2 and received_at <= $3
+                        and {}
+                      order by received_at, id",
+                    part_of_its_session("requests")
+                ),
                 &[&org_id, &session_id, &through],
             )
             .await
@@ -1866,31 +2020,7 @@ mod postgres_backed {
     #[ignore = "needs a postgres; see the module doc"]
     async fn a_request_on_another_persons_key_neither_takes_a_session_nor_joins_it() {
         let (store, _schema) = migrated().await;
-        org(&store, "org_test").await;
-        for (id, user) in [
-            ("k_alice", "u_alice"),
-            ("k_alice2", "u_alice"),
-            ("k_bob", "u_bob"),
-        ] {
-            store
-                .client
-                .execute(
-                    "insert into api_keys (id, org_id, user_id, name, prefix, hash)
-                     values ($1, 'org_test', $2, $1, $1, $1)",
-                    &[&id, &user],
-                )
-                .await
-                .unwrap();
-        }
-        let on = |id: &str, age_s: u64, key: &str| {
-            let mut record = in_session(id, "s1", age_s);
-            record.key_id = Some(key.to_string());
-            record
-        };
-        insert(&store, on("r1", 7200, "k_alice")).await;
-        insert(&store, on("r2", 7100, "k_alice2")).await;
-        // The newest request, from someone else.
-        insert(&store, on("r3", 7000, "k_bob")).await;
+        alice_rotates_and_bob_names_her_session(&store).await;
 
         let row = store
             .client
@@ -1916,6 +2046,75 @@ mod postgres_backed {
             .unwrap();
         let ids: Vec<&str> = turns.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["r1", "r2"]);
+    }
+
+    /// Labelling a session reads the session `session_turns` reads. Bob's
+    /// request names Alice's session and is not part of it, so it is not
+    /// labelled on her session's account nor read back as one of its turns.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn labelling_a_session_reaches_only_the_requests_that_are_part_of_it() {
+        let (store, _schema) = migrated().await;
+        alice_rotates_and_bob_names_her_session(&store).await;
+        let sessions = ["s1".to_string()];
+
+        let mut claimed = ids(store
+            .claim_for_classification("org_test", ClassifyScope::Sessions(&sessions), 20)
+            .await
+            .expect("claiming"));
+        claimed.sort();
+        assert_eq!(claimed, ["r1", "r2"]);
+        assert_eq!(status_of(&store, "r3").await, None);
+
+        let plan = serde_json::json!({"task_type": "coding:plan"});
+        for id in ["r1", "r2", "r3"] {
+            answered(&store, id, "ok", Some("fp_before"), Some(plan.clone())).await;
+        }
+        let offered = store
+            .answered_under_another_question("org_test", &sessions, "fp_now", 20)
+            .await
+            .expect("selecting");
+        assert_eq!(ids(offered), ["r1", "r2"]);
+
+        for id in ["r1", "r2", "r3"] {
+            evidence(&store, id, "fp_now", "ok", Some(plan.clone())).await;
+        }
+        let labels = store
+            .turn_labels("org_test", "s1", "fp_now")
+            .await
+            .expect("reading labels");
+        assert_eq!(labels.keys().collect::<Vec<_>>(), ["r1", "r2"]);
+    }
+
+    /// Alice opens `s1` on one key and goes on with it on a second, and Bob's
+    /// newest request names it: `r1`, `r2` and `r3`, each a developer's turn.
+    async fn alice_rotates_and_bob_names_her_session(store: &Store) {
+        org(store, "org_test").await;
+        for (id, user) in [
+            ("k_alice", "u_alice"),
+            ("k_alice2", "u_alice"),
+            ("k_bob", "u_bob"),
+        ] {
+            store
+                .client
+                .execute(
+                    "insert into api_keys (id, org_id, user_id, name, prefix, hash)
+                     values ($1, 'org_test', $2, $1, $1, $1)",
+                    &[&id, &user],
+                )
+                .await
+                .unwrap();
+        }
+        let on = |id: &str, age_s: u64, key: &str| {
+            let mut record = in_session(id, "s1", age_s);
+            record.key_id = Some(key.to_string());
+            record.turn_kind = Some("user".into());
+            record
+        };
+        insert(store, on("r1", 7200, "k_alice")).await;
+        insert(store, on("r2", 7100, "k_alice2")).await;
+        // The newest request, from someone else.
+        insert(store, on("r3", 7000, "k_bob")).await;
     }
 
     /// A request written after its session was rebuilt, though received before
@@ -2123,7 +2322,7 @@ mod postgres_backed {
         queued(&store, "req_beta", "org_beta", 3600).await;
 
         let claimed = store
-            .claim_for_classification("org_alpha", std::time::UNIX_EPOCH, 20)
+            .claim_for_classification("org_alpha", ClassifyScope::Since(std::time::UNIX_EPOCH), 20)
             .await
             .expect("claiming");
         assert_eq!(
@@ -2145,7 +2344,7 @@ mod postgres_backed {
         // Claimed rows leave the queue, which is what stops a second pass
         // re-classifying what the first one is still working on.
         assert!(store
-            .claim_for_classification("org_alpha", std::time::UNIX_EPOCH, 20)
+            .claim_for_classification("org_alpha", ClassifyScope::Since(std::time::UNIX_EPOCH), 20)
             .await
             .expect("claiming")
             .is_empty());
@@ -2164,11 +2363,11 @@ mod postgres_backed {
         queued(&store, "req_alpha", "org_alpha", 60).await;
         queued(&store, "req_beta", "org_beta", 3600).await;
         store
-            .claim_for_classification("org_alpha", std::time::UNIX_EPOCH, 20)
+            .claim_for_classification("org_alpha", ClassifyScope::Since(std::time::UNIX_EPOCH), 20)
             .await
             .unwrap();
         store
-            .claim_for_classification("org_beta", std::time::UNIX_EPOCH, 20)
+            .claim_for_classification("org_beta", ClassifyScope::Since(std::time::UNIX_EPOCH), 20)
             .await
             .unwrap();
 
@@ -2199,7 +2398,7 @@ mod postgres_backed {
 
         let since = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
         let claimed = store
-            .claim_for_classification("org_alpha", since, 20)
+            .claim_for_classification("org_alpha", ClassifyScope::Since(since), 20)
             .await
             .expect("claiming");
         assert_eq!(
@@ -2212,6 +2411,300 @@ mod postgres_backed {
             None,
             "left on the queue, not marked: a wider run later can still reach it"
         );
+    }
+
+    /// A turn of `session` on the queue, `age_s` seconds old.
+    async fn queued_in(store: &Store, id: &str, org_id: &str, session: &str, age_s: i64) {
+        queued(store, id, org_id, age_s).await;
+        store
+            .client
+            .execute(
+                "update requests set session_id = $2 where id = $1",
+                &[&id, &session],
+            )
+            .await
+            .expect("into its session");
+    }
+
+    /// What a question left on a turn's row.
+    async fn answered(
+        store: &Store,
+        id: &str,
+        status: &str,
+        fingerprint: Option<&str>,
+        signals: Option<serde_json::Value>,
+    ) {
+        store
+            .client
+            .execute(
+                "update requests set classifier_status = $2, classifier_fingerprint = $3,
+                     signals = $4
+                 where id = $1",
+                &[&id, &status, &fingerprint, &signals],
+            )
+            .await
+            .expect("answering");
+    }
+
+    /// An answer recorded as evidence, the way the worker records one.
+    async fn evidence(
+        store: &Store,
+        id: &str,
+        fingerprint: &str,
+        status: &str,
+        signals: Option<serde_json::Value>,
+    ) {
+        let none = (
+            None::<&str>,
+            None::<String>,
+            None::<serde_json::Value>,
+            None::<i64>,
+            None::<f64>,
+        );
+        store
+            .client
+            .execute(
+                RECORD_EVIDENCE,
+                &[
+                    &id,
+                    &"haiku",
+                    &signals,
+                    &fingerprint,
+                    &status,
+                    &none.0,
+                    &none.1,
+                    &none.1,
+                    &none.2,
+                    &none.3,
+                    &none.3,
+                    &none.4,
+                    &none.3,
+                ],
+            )
+            .await
+            .expect("recording evidence");
+    }
+
+    fn ids(turns: Vec<ClaimedTurn>) -> Vec<String> {
+        turns.into_iter().map(|t| t.id).collect()
+    }
+
+    /// Task mining labels the sessions a dataset picked, however long ago they
+    /// ran: the sessions bound the claim, not a window. Still one
+    /// organization's, whose classifier is the one spending.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_session_claim_reaches_its_sessions_turns_at_any_age_and_no_others() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        queued_in(&store, "req_old", "org_alpha", "s1", 30 * 86_400).await;
+        queued_in(&store, "req_elsewhere", "org_alpha", "s2", 120).await;
+        queued_in(&store, "req_new", "org_alpha", "s1", 60).await;
+        queued_in(&store, "req_beta", "org_beta", "s1", 90).await;
+
+        let sessions = ["s1".to_string()];
+        let claimed = store
+            .claim_for_classification("org_alpha", ClassifyScope::Sessions(&sessions), 20)
+            .await
+            .expect("claiming");
+        // An update returns its rows in no particular order.
+        let mut claimed = ids(claimed);
+        claimed.sort();
+        assert_eq!(claimed, ["req_new", "req_old"]);
+        assert_eq!(status_of(&store, "req_elsewhere").await, None);
+        assert_eq!(
+            status_of(&store, "req_beta").await,
+            None,
+            "another organization's session with the same id"
+        );
+    }
+
+    /// A turn another question answered keeps that answer on its row: on a
+    /// routed turn, routing acted on it. It is asked again, and the answer
+    /// goes to `classifications` alone.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_turn_answered_under_another_question_is_asked_again_without_rewriting_its_row() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        let plan = serde_json::json!({"task_type": "coding:plan"});
+        for (id, age) in [
+            ("same", 600),
+            ("stale", 500),
+            ("timed_out", 400),
+            ("unasked", 300),
+            ("running", 200),
+            ("tool_loop", 100),
+        ] {
+            queued_in(&store, id, "org_alpha", "s1", age).await;
+        }
+        queued_in(&store, "beta_stale", "org_beta", "s1", 700).await;
+        answered(&store, "same", "ok", Some("fp_now"), Some(plan.clone())).await;
+        answered(&store, "stale", "ok", Some("fp_before"), Some(plan.clone())).await;
+        answered(
+            &store,
+            "beta_stale",
+            "ok",
+            Some("fp_before"),
+            Some(plan.clone()),
+        )
+        .await;
+        // A live timeout names no question.
+        answered(&store, "timed_out", "timeout", None, None).await;
+        answered(&store, "running", "running", None, None).await;
+        answered(
+            &store,
+            "tool_loop",
+            "ok",
+            Some("fp_before"),
+            Some(plan.clone()),
+        )
+        .await;
+        store
+            .client
+            .execute(
+                "update requests set turn_kind = 'continuation' where id = 'tool_loop'",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let sessions = ["s1".to_string()];
+        let offered = store
+            .answered_under_another_question("org_alpha", &sessions, "fp_now", 20)
+            .await
+            .expect("selecting");
+        assert_eq!(ids(offered), ["stale", "timed_out"]);
+
+        // Recorded the way the worker records it: the row stays as routing
+        // left it, and the answer is evidence.
+        let doc = serde_json::json!({"task_type": "writing:doc"});
+        let updated = store
+            .client
+            .execute(
+                RECORD_CLASSIFICATION,
+                &[
+                    &"stale",
+                    &Some(doc.clone()),
+                    &"fp_now",
+                    &"ok",
+                    &None::<&str>,
+                    &"haiku",
+                    &Some(10i64),
+                    &Some(2i64),
+                    &Some(0.001f64),
+                    &Some(5i64),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            updated, 0,
+            "no claim on the row, so the summary lands on nothing"
+        );
+        let row = store
+            .client
+            .query_one(
+                "select signals, classifier_fingerprint from requests where id = 'stale'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, Option<serde_json::Value>>(0), Some(plan));
+        assert_eq!(
+            row.get::<_, Option<String>>(1).as_deref(),
+            Some("fp_before")
+        );
+        evidence(&store, "stale", "fp_now", "ok", Some(doc)).await;
+
+        // Asked once under this question, answered or not, so a run ends.
+        evidence(&store, "timed_out", "fp_now", "upstream", None).await;
+        assert!(store
+            .answered_under_another_question("org_alpha", &sessions, "fp_now", 20)
+            .await
+            .expect("selecting")
+            .is_empty());
+    }
+
+    /// A turn's label is what this question answered: on its row when routing
+    /// or a claim asked it, else the latest answer recorded for it. A turn no
+    /// answer under this question covers has no label, rather than another
+    /// question's.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_turns_label_is_what_this_question_answered() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        org(&store, "org_beta").await;
+        let label = |task_type: &str| serde_json::json!({ "task_type": task_type });
+        for (id, age) in [
+            ("routed", 500),
+            ("asked_again", 400),
+            ("failed_again", 300),
+            ("not_asked_again", 200),
+            ("tool_loop", 100),
+        ] {
+            queued_in(&store, id, "org_alpha", "s1", age).await;
+        }
+        queued_in(&store, "elsewhere", "org_alpha", "s2", 50).await;
+        queued_in(&store, "beta_s1", "org_beta", "s1", 50).await;
+        answered(
+            &store,
+            "routed",
+            "ok",
+            Some("fp_now"),
+            Some(label("coding:plan")),
+        )
+        .await;
+        for id in ["asked_again", "failed_again", "not_asked_again"] {
+            answered(&store, id, "ok", Some("fp_before"), Some(label("other"))).await;
+        }
+        evidence(
+            &store,
+            "asked_again",
+            "fp_now",
+            "ok",
+            Some(label("coding:explore")),
+        )
+        .await;
+        evidence(
+            &store,
+            "asked_again",
+            "fp_now",
+            "ok",
+            Some(label("coding:debug")),
+        )
+        .await;
+        evidence(&store, "failed_again", "fp_now", "parse", None).await;
+        for id in ["tool_loop", "elsewhere", "beta_s1"] {
+            answered(&store, id, "ok", Some("fp_now"), Some(label("coding:plan"))).await;
+        }
+        store
+            .client
+            .execute(
+                "update requests set turn_kind = 'continuation' where id = 'tool_loop'",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let labels = store
+            .turn_labels("org_alpha", "s1", "fp_now")
+            .await
+            .expect("reading labels");
+        let expected: std::collections::BTreeMap<String, crate::signal::Labels> =
+            [("routed", "coding:plan"), ("asked_again", "coding:debug")]
+                .into_iter()
+                .map(|(id, task_type)| {
+                    (
+                        id.to_string(),
+                        [("task_type".to_string(), task_type.to_string())].into(),
+                    )
+                })
+                .collect();
+        assert_eq!(labels, expected);
     }
 
     /// The distribution the typed columns answered, and the one `signals`

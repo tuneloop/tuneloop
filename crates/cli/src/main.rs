@@ -15,7 +15,7 @@ use tuneloop_core::config::{self, Opener};
 use tuneloop_core::record::CaptureRecord;
 use tuneloop_core::sealed::{ConfigKey, CONFIG_KEY_ENV};
 use tuneloop_core::spool::{Frame, Spool, SpoolReader};
-use tuneloop_core::store::{Snapshot, Store};
+use tuneloop_core::store::{ClassifyScope, Snapshot, Store};
 use tuneloop_core::Config;
 
 mod classify;
@@ -166,6 +166,11 @@ enum Command {
         /// one classifier call.
         #[arg(long, default_value_t = 24)]
         hours: u64,
+        /// Label these sessions instead, however old, comma-separated: what
+        /// task mining segments on. A turn another question answered is asked
+        /// again, and its row keeps what routing was told.
+        #[arg(long, value_delimiter = ',', conflicts_with = "hours")]
+        sessions: Vec<String>,
     },
     /// Rebuild sessions from capture once they go quiet, and keep doing it.
     ///
@@ -286,9 +291,10 @@ async fn main() -> Result<()> {
         database_url,
         blobs,
         hours,
+        sessions,
     } = &cli.command
     {
-        return run_classifier(database_url, blobs, *hours).await;
+        return run_classifier(database_url, blobs, *hours, sessions).await;
     }
 
     if let Command::Sessions {
@@ -978,7 +984,12 @@ fn print_json_or_raw(bytes: &[u8]) {
 /// carry on, because nothing is being served and the only cost of skipping is
 /// that its turns stay unlabelled. Not being able to read the organizations at
 /// all is an error: a one-off that labels nothing should say so.
-async fn run_classifier(database_url: &str, blobs: &PathBuf, hours: u64) -> Result<()> {
+async fn run_classifier(
+    database_url: &str,
+    blobs: &PathBuf,
+    hours: u64,
+    sessions: &[String],
+) -> Result<()> {
     // Required, exactly as it is for the gateway: every published credential is
     // sealed with it, so a run without it could open nothing and would find
     // every organization unbuildable.
@@ -989,6 +1000,14 @@ async fn run_classifier(database_url: &str, blobs: &PathBuf, hours: u64) -> Resu
     // Fixed once, so every organization is labelled over the same window
     // however long the ones before it took.
     let since = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+    let (scope, over) = if sessions.is_empty() {
+        (ClassifyScope::Since(since), format!("the last {hours}h"))
+    } else {
+        (
+            ClassifyScope::Sessions(sessions),
+            format!("{} session(s)", sessions.len()),
+        )
+    };
 
     let store = Arc::new(Store::connect(database_url).await?);
     let blob_store = Arc::new(open_blobs(blobs).await?);
@@ -1025,13 +1044,13 @@ async fn run_classifier(database_url: &str, blobs: &PathBuf, hours: u64) -> Resu
             }
         };
         println!(
-            "{}  classifying the last {hours}h with {} (version {})",
+            "{}  classifying {over} with {} (version {})",
             snapshot.org_id,
             worker.model_id(),
             snapshot.version
         );
         // Rows an interrupted run claimed and never finished. Back on the
-        // queue first, so the window below can reach them.
+        // queue first, so this run can reach them.
         match worker.requeue_running().await {
             Ok(n) if n > 0 => println!("{}  requeued {n} row(s) left running", snapshot.org_id),
             Ok(_) => {}
@@ -1042,7 +1061,7 @@ async fn run_classifier(database_url: &str, blobs: &PathBuf, hours: u64) -> Resu
         // failures included, so nothing is claimed twice and this ends.
         let mut org = classify::Pass::default();
         loop {
-            match worker.run_once(since).await {
+            match worker.run_once(scope).await {
                 Ok(pass) if pass.claimed == 0 => break,
                 Ok(pass) => {
                     org.claimed += pass.claimed;

@@ -504,9 +504,14 @@ Notes:
 4. **Task Replay sandboxes.** Modal, or containers on our own infrastructure?
    This depends on whether replay ships in the open-source repo or is a hosted
    service (`oss_plan.md` §5).
-5. **One turn classifier.** Enterprise's `classify-turns.ts` copies the
-   router's classifier by hand and hardcodes the seed signals, so an org's own
-   signals cannot be replayed. After E3, one definition should feed both.
+5. ~~**One turn classifier.**~~ Decided 2026-10-28: `classify-turns.ts` is not
+   ported. Task mining labels turns with the router's own classifier, the org's
+   published question and model, over the sessions it picks (`router classify
+   --sessions`), so a task's slice is the one live routing would put it in. A
+   turn answered under another question (a republish) or none (a live timeout)
+   is asked again into `classifications` alone, and its `requests` row keeps
+   what routing was told; `Store::turn_labels` reads both. Tasks split only
+   where `task_type` changes: no `new_task` signal.
 6. **opencode and pi start state.** Use the default branch at session start,
    or write a small plugin or extension for each?
 7. **Capture durability.** The 1024-entry capture queue drops records when it
