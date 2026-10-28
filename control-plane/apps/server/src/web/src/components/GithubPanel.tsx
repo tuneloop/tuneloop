@@ -8,9 +8,10 @@
  * organization's own, read-only and private; disconnecting forgets it here,
  * and it stays on GitHub until someone deletes it there.
  *
- * An App registered and not installed is looked up as the App on every visit
- * (and on Check again): when an owner approves an install someone requested,
- * GitHub's redirect goes to the owner's browser, not here.
+ * The installation is looked up as the App on every visit, installed or not,
+ * and on Check again: GitHub's redirect goes to whoever installed it, and with
+ * no webhook nothing here hears of an uninstall or a reinstall (a new id).
+ * Repos are listed only once that is done, so never for an id gone stale.
  */
 import { useEffect, useRef, useState } from 'react'
 import { github as githubApi, type GithubConnection, type GithubLinkOut, type GithubRepo } from '@/lib/api'
@@ -53,6 +54,10 @@ export function GithubPanel() {
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
   const [checking, setChecking] = useState(false)
+  /** The installation has been looked up as the App since the page loaded (or it was tried). */
+  const [checked, setChecked] = useState(false)
+  /** Bumped by every check, so the repo list reads them again. */
+  const [round, setRound] = useState(0)
   const [outcome] = useState(() => new URLSearchParams(window.location.search).get('github'))
 
   async function check() {
@@ -66,6 +71,8 @@ export function GithubPanel() {
       setError(e as Error)
     } finally {
       setChecking(false)
+      setChecked(true)
+      setRound((n) => n + 1)
     }
   }
 
@@ -75,8 +82,8 @@ export function GithubPanel() {
       .then((res) => {
         setConnection(res.github)
         setLinkOut(res.link)
-        // Registered and not installed: perhaps installed since, by someone else.
-        if (res.github && !res.github.installed) void check()
+        // Installed, uninstalled or reinstalled since, by someone else.
+        if (res.github) void check()
       })
       .catch((e) => setError(e as Error))
     // Shown once; a reload should not repeat it.
@@ -141,7 +148,11 @@ export function GithubPanel() {
               </Button>
             </div>
             {connection.installed ? (
-              <RepoList />
+              checked ? (
+                <RepoList key={round} onCheck={() => void check()} checking={checking} />
+              ) : (
+                <div className="text-sm text-muted-fg">Checking the installation…</div>
+              )
             ) : (
               <div className="flex flex-col gap-2 text-[13px] text-muted-fg">
                 <p>
@@ -293,7 +304,7 @@ function CopyLink({ url }: { url: string }) {
 }
 
 /** The repos the installation reaches, in a box of bounded height that scrolls. */
-function RepoList() {
+function RepoList({ onCheck, checking }: { onCheck: () => void; checking: boolean }) {
   const [listed, setListed] = useState<{ repos: GithubRepo[]; total: number } | null>(null)
   const [error, setError] = useState<Error | null>(null)
 
@@ -304,7 +315,18 @@ function RepoList() {
       .catch((e) => setError(e as Error))
   }, [])
 
-  if (error) return <Alert>{error.message}</Alert>
+  if (error) {
+    return (
+      <div className="flex flex-col gap-2">
+        <Alert>{error.message}</Alert>
+        <div>
+          <Button size="sm" variant="outline" onClick={onCheck} disabled={checking}>
+            {checking ? 'Checking…' : 'Check again'}
+          </Button>
+        </div>
+      </div>
+    )
+  }
   if (!listed) return <div className="text-sm text-muted-fg">Loading its repos…</div>
   return (
     <div className="flex flex-col gap-2">
