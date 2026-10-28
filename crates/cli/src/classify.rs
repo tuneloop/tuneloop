@@ -178,6 +178,11 @@ impl<B: BlobStore> Worker<B> {
         &self.model_id
     }
 
+    /// Which question this worker asks: what its labels are read back under.
+    pub fn fingerprint(&self) -> &str {
+        self.question.fingerprint()
+    }
+
     /// Hand back rows a previous run of this organization's worker claimed and
     /// did not finish.
     ///

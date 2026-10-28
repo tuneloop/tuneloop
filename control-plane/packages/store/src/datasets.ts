@@ -1,0 +1,185 @@
+/**
+ * Task mining's datasets, queued into and read from the gateway's `datasets`,
+ * `dataset_sessions` and `tr_candidates` (repo-root migrations/029_datasets.sql).
+ *
+ * Creating one queues it. `router mine` claims it, picks sessions from its
+ * window, labels them with the organization's own classifier and segments them
+ * into candidate tasks (crates/cli/src/mine.rs). Everything else here reads
+ * what that wrote. Every query is scoped by organization as well as by id.
+ */
+import type { DB } from './db'
+import { newDatasetId } from './ids'
+
+export type DatasetStatus = 'queued' | 'running' | 'ready' | 'failed'
+
+export interface DatasetPerson {
+  id: string
+  name: string | null
+  email: string
+}
+
+export interface DatasetListItem {
+  id: string
+  name: string
+  /** Tasks asked for. Mining stops once its sessions hold 2.5 times as many candidates. */
+  size: number
+  status: DatasetStatus
+  /** Why the last attempt failed, while it is retried and once it has given up. */
+  error: string | null
+  /** What labelling its sessions cost, on the organization's classifier. */
+  spentUsd: number
+  createdAt: string
+  finishedAt: string | null
+  createdBy: DatasetPerson | null
+  /** Its sessions' window, and whose sessions; null owners is everyone's. */
+  since: string | null
+  until: string | null
+  owners: string[] | null
+  /** Sessions picked, and those labelled and segmented. */
+  sessions: number
+  segmented: number
+  candidates: number
+}
+
+/** A candidate task: a run of one thread's turns with one `task_type`. */
+export interface DatasetCandidate {
+  sessionId: string
+  /** `main`, or the subagent whose run it is. */
+  agentId: string
+  firstRequestId: string
+  lastRequestId: string
+  turns: number
+  taskType: string
+  /** Every signal's value for the task, `task_type` included. */
+  labels: Record<string, string>
+  firstPrompt: string | null
+}
+
+export interface NewDataset {
+  name: string
+  size: number
+  since: Date | null
+  until: Date | null
+  owners: string[] | null
+  createdBy: string
+}
+
+const COLUMNS = `d.id, d.name, d.size, d.status, d.error, d.spent_usd AS "spentUsd",
+                 d.created_at AS "createdAt", d.finished_at AS "finishedAt",
+                 d.since, d.until, d.owners,
+                 u.id AS "creatorId", u.name AS "creatorName", u.email AS "creatorEmail",
+                 (SELECT count(*) FROM dataset_sessions x
+                   WHERE x.org_id = d.org_id AND x.dataset_id = d.id)::int AS sessions,
+                 (SELECT count(*) FROM dataset_sessions x
+                   WHERE x.org_id = d.org_id AND x.dataset_id = d.id
+                     AND x.segmented_at IS NOT NULL)::int AS segmented,
+                 (SELECT count(*) FROM dataset_sessions x
+                    JOIN tr_candidates c ON c.org_id = x.org_id AND c.session_id = x.session_id
+                                        AND c.fingerprint = d.fingerprint
+                                        AND c.segmenter_version = d.segmenter_version
+                   WHERE x.org_id = d.org_id AND x.dataset_id = d.id)::int AS candidates`
+
+const CREATOR = `LEFT JOIN users u ON u.id = d.created_by AND u.org_id = d.org_id`
+
+interface Row {
+  id: string
+  name: string
+  size: number
+  status: DatasetStatus
+  error: string | null
+  spentUsd: number
+  createdAt: Date
+  finishedAt: Date | null
+  since: Date | null
+  until: Date | null
+  owners: string[] | null
+  creatorId: string | null
+  creatorName: string | null
+  creatorEmail: string | null
+  sessions: number
+  segmented: number
+  candidates: number
+}
+
+const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
+
+function item(row: Row): DatasetListItem {
+  return {
+    id: row.id,
+    name: row.name,
+    size: row.size,
+    status: row.status,
+    error: row.error,
+    spentUsd: Number(row.spentUsd),
+    createdAt: new Date(row.createdAt).toISOString(),
+    finishedAt: iso(row.finishedAt),
+    createdBy:
+      row.creatorId && row.creatorEmail ? { id: row.creatorId, name: row.creatorName, email: row.creatorEmail } : null,
+    since: iso(row.since),
+    until: iso(row.until),
+    owners: row.owners,
+    sessions: row.sessions,
+    segmented: row.segmented,
+    candidates: row.candidates,
+  }
+}
+
+/** Queue a dataset for mining. Returns its id. */
+export async function createDataset(db: DB, orgId: string, input: NewDataset): Promise<string> {
+  const id = newDatasetId()
+  await db.run(
+    `INSERT INTO datasets (org_id, id, name, created_by, size, since, until, owners)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [orgId, id, input.name, input.createdBy, input.size, input.since, input.until, input.owners],
+  )
+  return id
+}
+
+/** An organization's datasets, newest first. */
+export async function listDatasets(db: DB, orgId: string): Promise<DatasetListItem[]> {
+  const rows = await db.all<Row>(
+    `SELECT ${COLUMNS} FROM datasets d ${CREATOR} WHERE d.org_id = $1 ORDER BY d.created_at DESC, d.id`,
+    [orgId],
+  )
+  return rows.map(item)
+}
+
+/**
+ * One dataset and its candidates: those of its sessions under the question it
+ * was labelled with and the segmenter that cut them. Null when there is none.
+ */
+export async function loadDataset(
+  db: DB,
+  orgId: string,
+  id: string,
+): Promise<{ dataset: DatasetListItem; candidates: DatasetCandidate[] } | null> {
+  const row = await db.get<Row>(`SELECT ${COLUMNS} FROM datasets d ${CREATOR} WHERE d.org_id = $1 AND d.id = $2`, [
+    orgId,
+    id,
+  ])
+  if (!row) return null
+  const candidates = await db.all<DatasetCandidate>(
+    `SELECT c.session_id AS "sessionId", c.agent_id AS "agentId",
+            c.first_request_id AS "firstRequestId", c.last_request_id AS "lastRequestId",
+            c.turns, c.task_type AS "taskType", c.labels, c.first_prompt AS "firstPrompt"
+       FROM datasets d
+       JOIN dataset_sessions x ON x.org_id = d.org_id AND x.dataset_id = d.id
+       JOIN tr_candidates c ON c.org_id = x.org_id AND c.session_id = x.session_id
+                           AND c.fingerprint = d.fingerprint
+                           AND c.segmenter_version = d.segmenter_version
+       LEFT JOIN sessions s ON s.org_id = c.org_id AND s.session_id = c.session_id
+      WHERE d.org_id = $1 AND d.id = $2
+      ORDER BY s.started_at DESC NULLS LAST, c.session_id, c.agent_id <> 'main', c.first_request_id`,
+    [orgId, id],
+  )
+  return { dataset: item(row), candidates }
+}
+
+/** The ids among `userIds` that are people in the organization. */
+export async function peopleIn(db: DB, orgId: string, userIds: string[]): Promise<string[]> {
+  const rows = await db.all<{ id: string }>(`SELECT id FROM users WHERE org_id = $1 AND id = ANY($2)`, [
+    orgId,
+    userIds,
+  ])
+  return rows.map((r) => r.id)
+}

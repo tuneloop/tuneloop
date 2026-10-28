@@ -16,6 +16,7 @@ import { Keys } from '@/pages/Keys'
 import { Providers } from '@/pages/Providers'
 import { Publish } from '@/pages/Publish'
 import { Routing } from '@/pages/Routing'
+import { Benchmarks } from '@/pages/Benchmarks'
 import { Sessions } from '@/pages/Sessions'
 import { Settings } from '@/pages/Settings'
 import { Usage } from '@/pages/Usage'
@@ -31,6 +32,9 @@ const TABS = [
   { path: '/publish', label: 'Publish' },
   { path: '/usage', label: 'Usage' },
   { path: '/sessions', label: 'Sessions' },
+  // Owners and admins only, as the server decides: a dataset is mined from
+  // everyone's sessions.
+  { path: '/benchmarks', label: 'Benchmarks', admins: true },
   { path: '/keys', label: 'Keys' },
   { path: '/settings', label: 'Settings' },
 ]
@@ -110,7 +114,7 @@ export function App() {
       </header>
       <nav className="border-b border-border bg-surface">
         <div className={cn(MEASURE, 'flex gap-0.5')}>
-          {TABS.map(({ path: to, label }) => (
+          {TABS.filter((t) => !t.admins || me.user.role !== 'member').map(({ path: to, label }) => (
             <button
               key={to}
               onClick={() => navigate(to)}
@@ -136,6 +140,8 @@ export function App() {
           <Usage />
         ) : tab === '/sessions' ? (
           <Sessions />
+        ) : tab === '/benchmarks' ? (
+          <Benchmarks />
         ) : tab === '/keys' ? (
           <Keys />
         ) : (

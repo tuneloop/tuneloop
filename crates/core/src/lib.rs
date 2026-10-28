@@ -14,6 +14,7 @@ pub mod fold;
 pub mod health;
 pub mod keys;
 pub mod lineage;
+pub mod mine;
 pub mod openai;
 pub mod peek;
 pub mod pin;

@@ -64,6 +64,15 @@ export function canReadAllSessions(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'admin')
 }
 
+/**
+ * Create task-mining datasets and read them. A dataset is mined from every
+ * session in its window, and its candidates show what each person asked, so
+ * this is the right to read every session, no wider.
+ */
+export function canMineDatasets(viewer: Viewer): boolean {
+  return canReadAllSessions(viewer)
+}
+
 /** Edit providers, models, routing, and publish. */
 export function canEditConfig(viewer: Viewer): boolean {
   return atLeast(viewer.role, 'admin')

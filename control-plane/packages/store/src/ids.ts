@@ -37,6 +37,10 @@ export function newInviteId(): string {
   return `inv_${token32(16)}`
 }
 
+export function newDatasetId(): string {
+  return `ds_${token32(16)}`
+}
+
 /**
  * A configuration row's id. The prefix names the table it belongs to, which is
  * the whole reason these are strings: a `prv_` in a log line or an error is

@@ -699,3 +699,54 @@ export const sessions = {
   get: (id: string) => api.get<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`),
   files: (id: string) => api.get<{ edits: FileEdit[] }>(`/api/sessions/${encodeURIComponent(id)}/files`),
 }
+
+// ---- Datasets ---------------------------------------------------------------
+
+export type DatasetStatus = 'queued' | 'running' | 'ready' | 'failed'
+
+export interface DatasetListItem {
+  id: string
+  name: string
+  /** Tasks asked for. Mining stops once its sessions hold 2.5 times as many candidates. */
+  size: number
+  status: DatasetStatus
+  error: string | null
+  spentUsd: number
+  createdAt: string
+  finishedAt: string | null
+  createdBy: { id: string; name: string | null; email: string } | null
+  since: string | null
+  until: string | null
+  owners: string[] | null
+  sessions: number
+  segmented: number
+  candidates: number
+}
+
+/** A candidate task: a run of one thread's turns with one `task_type`. */
+export interface DatasetCandidate {
+  sessionId: string
+  agentId: string
+  firstRequestId: string
+  lastRequestId: string
+  turns: number
+  taskType: string
+  labels: Record<string, string>
+  firstPrompt: string | null
+}
+
+export interface NewDataset {
+  name: string
+  size: number
+  /** Sessions started in the last this many days; all of them when absent. */
+  days?: number
+  /** Only sessions run on these people's keys; everyone's when absent. */
+  owners?: string[]
+}
+
+export const datasets = {
+  list: () => api.get<{ datasets: DatasetListItem[] }>('/api/datasets'),
+  get: (id: string) =>
+    api.get<{ dataset: DatasetListItem; candidates: DatasetCandidate[] }>(`/api/datasets/${encodeURIComponent(id)}`),
+  create: (input: NewDataset) => api.post<{ dataset: DatasetListItem }>('/api/datasets', input),
+}
