@@ -1114,6 +1114,34 @@ mod tests {
         );
     }
 
+    /// Codex's auto-review reviewer asks for `codex-auto-review` when signed in
+    /// with ChatGPT, and for `gpt-5.6-luna` when signed in with an API key
+    /// (openai/codex `model-provider/src/provider.rs`, read 2026-10-28). So the
+    /// id is the ChatGPT backend's, served on the subscription alone. OpenAI
+    /// publishes no rate for it (developers.openai.com/api/docs/pricing, read
+    /// the same day), and it is priced at nothing: the plan pays.
+    #[test]
+    fn codex_auto_review_is_served_on_the_openai_subscription_at_no_cost() {
+        let subscription = ProviderType::OpenaiSubscription.spec();
+        assert!(subscription.model("codex-auto-review").is_some());
+        assert!(ProviderType::OpenaiPlatform
+            .spec()
+            .model("codex-auto-review")
+            .is_none());
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row: Vec<Option<f64>> = [
+            "input",
+            "output",
+            "cache_read",
+            "cache_write_5m",
+            "cache_write_1h",
+        ]
+        .iter()
+        .map(|field| prices["openai"]["codex-auto-review"][*field].as_f64())
+        .collect();
+        assert_eq!(row, [Some(0.0); 5]);
+    }
+
     /// `Capabilities` is flattened into each entry, and a flatten cannot deny
     /// unknown fields -- so a misspelled capability here would parse, declare
     /// nothing, and fail open. This walks the raw file instead. The known keys

@@ -340,23 +340,28 @@ pub fn cost_of(
 mod tests {
     use super::*;
 
-    /// No row in the table rebuilds a prefix for free. A `0.0` cache-write rate
-    /// is recorded for hosts that bill no cache creation (Fireworks, the `-`
-    /// rows of `opencode-go`), and those hosts bill the uncached prefix as
-    /// input -- so the rebuild falls back to the input rate, while a host that
-    /// does charge for writes keeps its own write rate.
+    /// Only a model free outright rebuilds a prefix for free. A `0.0`
+    /// cache-write rate is recorded for hosts that bill no cache creation
+    /// (Fireworks, the `-` rows of `opencode-go`), and those hosts bill the
+    /// uncached prefix as input -- so the rebuild falls back to the input rate,
+    /// while a host that does charge for writes keeps its own write rate.
     #[test]
-    fn no_catalog_model_rebuilds_a_prefix_for_free() {
+    fn only_a_free_model_rebuilds_a_prefix_for_free() {
         for (list, models) in table() {
             for (model, price) in models {
                 for ttl in [CacheTtl::FiveMinutes, CacheTtl::OneHour] {
-                    assert!(
-                        price.write_at(ttl) > 0.0,
-                        "{list}/{model} would price a {ttl:?} rebuild at nothing: {price:?}"
+                    assert_eq!(
+                        price.write_at(ttl) == 0.0,
+                        price.input == 0.0,
+                        "{list}/{model} prices a {ttl:?} rebuild at {}: {price:?}",
+                        price.write_at(ttl)
                     );
                 }
             }
         }
+
+        let free = price_for("openai", "codex-auto-review").expect("catalogued");
+        assert_eq!(free.write_at(CacheTtl::FiveMinutes), 0.0);
 
         let fireworks = price_for("fireworks", "qwen3.8-max").expect("catalogued");
         assert_eq!(fireworks.cache_write_5m, 0.0, "the premise of this test");
