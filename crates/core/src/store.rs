@@ -234,6 +234,30 @@ pub struct ClaimedTurn {
     pub headers: serde_json::Value,
 }
 
+/// Whether the request `requests` names is part of the session it names: a
+/// session belongs to the person whose key opened it, so a request on another
+/// person's key that names it is not. The same person on a rotated key is, and
+/// so is a request from before keys were recorded (027), which carries none.
+///
+/// One definition for everything that reads a session's requests, so that
+/// what is labelled for a session is what its transcript holds.
+fn part_of_its_session(requests: &str) -> String {
+    format!(
+        "({requests}.key_id is null
+          or exists (select 1
+                       from sessions s
+                       left join api_keys ours
+                              on ours.id = s.key_id and ours.org_id = s.org_id
+                       left join api_keys theirs
+                              on theirs.id = {requests}.key_id and theirs.org_id = s.org_id
+                      where s.org_id = {requests}.org_id
+                        and s.session_id = {requests}.session_id
+                        and (s.key_id is null
+                             or s.key_id = {requests}.key_id
+                             or theirs.user_id = ours.user_id)))"
+    )
+}
+
 fn claimed_turn(row: &tokio_postgres::Row) -> ClaimedTurn {
     ClaimedTurn {
         id: row.get(0),
@@ -572,12 +596,12 @@ impl Store {
             format!(
                 "update requests set classifier_status = 'running'
                  where id in (
-                     select id from requests
-                     where classifier_status is null
-                       and turn_kind in ('user', 'subagent')
-                       and org_id = $1
+                     select q.id from requests q
+                     where q.classifier_status is null
+                       and q.turn_kind in ('user', 'subagent')
+                       and q.org_id = $1
                        and {bound}
-                     order by received_at
+                     order by q.received_at
                      limit $2
                      for update skip locked
                  )
@@ -587,15 +611,13 @@ impl Store {
         let rows = match scope {
             ClassifyScope::Since(since) => {
                 self.client
-                    .query(&claim("received_at >= $3"), &[&org_id, &limit, &since])
+                    .query(&claim("q.received_at >= $3"), &[&org_id, &limit, &since])
                     .await
             }
             ClassifyScope::Sessions(sessions) => {
+                let bound = format!("q.session_id = any($3) and {}", part_of_its_session("q"));
                 self.client
-                    .query(
-                        &claim("session_id = any($3)"),
-                        &[&org_id, &limit, &sessions],
-                    )
+                    .query(&claim(&bound), &[&org_id, &limit, &sessions])
                     .await
             }
         }
@@ -625,18 +647,22 @@ impl Store {
         let rows = self
             .client
             .query(
-                "select r.id, r.request_blob, r.path, r.record -> 'request_headers'
-                   from requests r
-                  where r.org_id = $1
-                    and r.session_id = any($2)
-                    and r.turn_kind in ('user', 'subagent')
-                    and r.classifier_status is not null
-                    and r.classifier_status <> 'running'
-                    and r.classifier_fingerprint is distinct from $3
-                    and not exists (select 1 from classifications c
-                                     where c.request_id = r.id and c.fingerprint = $3)
-                  order by r.received_at
-                  limit $4",
+                &format!(
+                    "select r.id, r.request_blob, r.path, r.record -> 'request_headers'
+                       from requests r
+                      where r.org_id = $1
+                        and r.session_id = any($2)
+                        and {}
+                        and r.turn_kind in ('user', 'subagent')
+                        and r.classifier_status is not null
+                        and r.classifier_status <> 'running'
+                        and r.classifier_fingerprint is distinct from $3
+                        and not exists (select 1 from classifications c
+                                         where c.request_id = r.id and c.fingerprint = $3)
+                      order by r.received_at
+                      limit $4",
+                    part_of_its_session("r")
+                ),
                 &[&org_id, &sessions, &fingerprint, &limit],
             )
             .await
@@ -660,20 +686,24 @@ impl Store {
         let rows = self
             .client
             .query(
-                "select r.id,
-                        coalesce(
-                            case when r.classifier_fingerprint = $3
-                                      and r.classifier_status = 'ok'
-                                 then r.signals end,
-                            (select c.signals from classifications c
-                              where c.request_id = r.id and c.fingerprint = $3
-                                and c.status = 'ok'
-                              order by c.created_at desc, c.id desc
-                              limit 1))
-                   from requests r
-                  where r.org_id = $1
-                    and r.session_id = $2
-                    and r.turn_kind in ('user', 'subagent')",
+                &format!(
+                    "select r.id,
+                            coalesce(
+                                case when r.classifier_fingerprint = $3
+                                          and r.classifier_status = 'ok'
+                                     then r.signals end,
+                                (select c.signals from classifications c
+                                  where c.request_id = r.id and c.fingerprint = $3
+                                    and c.status = 'ok'
+                                  order by c.created_at desc, c.id desc
+                                  limit 1))
+                       from requests r
+                      where r.org_id = $1
+                        and r.session_id = $2
+                        and {}
+                        and r.turn_kind in ('user', 'subagent')",
+                    part_of_its_session("r")
+                ),
                 &[&org_id, &session_id, &fingerprint],
             )
             .await
@@ -982,7 +1012,7 @@ impl Store {
     ///
     /// Only the session owner's requests, by the rule `touch_session` keeps: a
     /// request on another person's key that names this session is not part of
-    /// it. Requests from before keys were recorded (027) carry none and count.
+    /// it (`part_of_its_session`).
     pub async fn session_turns(
         &self,
         org_id: &str,
@@ -992,27 +1022,20 @@ impl Store {
         let rows = self
             .client
             .query(
-                "select received_at, duration_ms, status,
-                        record ->> 'inbound_protocol', record ->> 'wire', upstream,
-                        agent_id, turn_kind, model_upstream,
-                        input_tokens, output_tokens, cache_read_tokens,
-                        cache_creation_tokens, cache_creation_5m, cache_creation_1h,
-                        cost_usd, request_blob, response_blob, provider_id,
-                        record -> 'request_headers', harness_prompt_kind, path, id
-                   from requests
-                  where org_id = $1 and session_id = $2 and received_at <= $3
-                    and (key_id is null
-                         or exists (select 1
-                                      from sessions s
-                                      left join api_keys ours
-                                             on ours.id = s.key_id and ours.org_id = s.org_id
-                                      left join api_keys theirs
-                                             on theirs.id = requests.key_id and theirs.org_id = s.org_id
-                                     where s.org_id = $1 and s.session_id = $2
-                                       and (s.key_id is null
-                                            or s.key_id = requests.key_id
-                                            or theirs.user_id = ours.user_id)))
-                  order by received_at, id",
+                &format!(
+                    "select received_at, duration_ms, status,
+                            record ->> 'inbound_protocol', record ->> 'wire', upstream,
+                            agent_id, turn_kind, model_upstream,
+                            input_tokens, output_tokens, cache_read_tokens,
+                            cache_creation_tokens, cache_creation_5m, cache_creation_1h,
+                            cost_usd, request_blob, response_blob, provider_id,
+                            record -> 'request_headers', harness_prompt_kind, path, id
+                       from requests
+                      where org_id = $1 and session_id = $2 and received_at <= $3
+                        and {}
+                      order by received_at, id",
+                    part_of_its_session("requests")
+                ),
                 &[&org_id, &session_id, &through],
             )
             .await
@@ -1997,31 +2020,7 @@ mod postgres_backed {
     #[ignore = "needs a postgres; see the module doc"]
     async fn a_request_on_another_persons_key_neither_takes_a_session_nor_joins_it() {
         let (store, _schema) = migrated().await;
-        org(&store, "org_test").await;
-        for (id, user) in [
-            ("k_alice", "u_alice"),
-            ("k_alice2", "u_alice"),
-            ("k_bob", "u_bob"),
-        ] {
-            store
-                .client
-                .execute(
-                    "insert into api_keys (id, org_id, user_id, name, prefix, hash)
-                     values ($1, 'org_test', $2, $1, $1, $1)",
-                    &[&id, &user],
-                )
-                .await
-                .unwrap();
-        }
-        let on = |id: &str, age_s: u64, key: &str| {
-            let mut record = in_session(id, "s1", age_s);
-            record.key_id = Some(key.to_string());
-            record
-        };
-        insert(&store, on("r1", 7200, "k_alice")).await;
-        insert(&store, on("r2", 7100, "k_alice2")).await;
-        // The newest request, from someone else.
-        insert(&store, on("r3", 7000, "k_bob")).await;
+        alice_rotates_and_bob_names_her_session(&store).await;
 
         let row = store
             .client
@@ -2047,6 +2046,75 @@ mod postgres_backed {
             .unwrap();
         let ids: Vec<&str> = turns.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["r1", "r2"]);
+    }
+
+    /// Labelling a session reads the session `session_turns` reads. Bob's
+    /// request names Alice's session and is not part of it, so it is not
+    /// labelled on her session's account nor read back as one of its turns.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn labelling_a_session_reaches_only_the_requests_that_are_part_of_it() {
+        let (store, _schema) = migrated().await;
+        alice_rotates_and_bob_names_her_session(&store).await;
+        let sessions = ["s1".to_string()];
+
+        let mut claimed = ids(store
+            .claim_for_classification("org_test", ClassifyScope::Sessions(&sessions), 20)
+            .await
+            .expect("claiming"));
+        claimed.sort();
+        assert_eq!(claimed, ["r1", "r2"]);
+        assert_eq!(status_of(&store, "r3").await, None);
+
+        let plan = serde_json::json!({"task_type": "coding:plan"});
+        for id in ["r1", "r2", "r3"] {
+            answered(&store, id, "ok", Some("fp_before"), Some(plan.clone())).await;
+        }
+        let offered = store
+            .answered_under_another_question("org_test", &sessions, "fp_now", 20)
+            .await
+            .expect("selecting");
+        assert_eq!(ids(offered), ["r1", "r2"]);
+
+        for id in ["r1", "r2", "r3"] {
+            evidence(&store, id, "fp_now", "ok", Some(plan.clone())).await;
+        }
+        let labels = store
+            .turn_labels("org_test", "s1", "fp_now")
+            .await
+            .expect("reading labels");
+        assert_eq!(labels.keys().collect::<Vec<_>>(), ["r1", "r2"]);
+    }
+
+    /// Alice opens `s1` on one key and goes on with it on a second, and Bob's
+    /// newest request names it: `r1`, `r2` and `r3`, each a developer's turn.
+    async fn alice_rotates_and_bob_names_her_session(store: &Store) {
+        org(store, "org_test").await;
+        for (id, user) in [
+            ("k_alice", "u_alice"),
+            ("k_alice2", "u_alice"),
+            ("k_bob", "u_bob"),
+        ] {
+            store
+                .client
+                .execute(
+                    "insert into api_keys (id, org_id, user_id, name, prefix, hash)
+                     values ($1, 'org_test', $2, $1, $1, $1)",
+                    &[&id, &user],
+                )
+                .await
+                .unwrap();
+        }
+        let on = |id: &str, age_s: u64, key: &str| {
+            let mut record = in_session(id, "s1", age_s);
+            record.key_id = Some(key.to_string());
+            record.turn_kind = Some("user".into());
+            record
+        };
+        insert(store, on("r1", 7200, "k_alice")).await;
+        insert(store, on("r2", 7100, "k_alice2")).await;
+        // The newest request, from someone else.
+        insert(store, on("r3", 7000, "k_bob")).await;
     }
 
     /// A request written after its session was rebuilt, though received before
