@@ -12,7 +12,7 @@
  * (and on Check again): when an owner approves an install someone requested,
  * GitHub's redirect goes to the owner's browser, not here.
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { github as githubApi, type GithubConnection, type GithubRepo } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -135,15 +135,13 @@ export function GithubPanel() {
               <div className="flex flex-col gap-2 text-[13px] text-muted-fg">
                 <p>
                   Registered, not installed yet.{' '}
-                  <a
-                    className="text-primary hover:underline"
-                    href={`https://github.com/apps/${connection.appSlug}/installations/new`}
-                  >
+                  <a className="text-primary hover:underline" href={installUrl(connection.appSlug)}>
                     Install it
                   </a>{' '}
-                  on {connection.ownerLogin}. If you asked a GitHub owner of {connection.ownerLogin} to approve the
-                  install, check again once they have.
+                  on {connection.ownerLogin}, or send this link to a GitHub owner of {connection.ownerLogin} who can.
+                  Check again once it is installed.
                 </p>
+                <CopyLink url={installUrl(connection.appSlug)} />
                 <div>
                   <Button size="sm" variant="outline" onClick={() => void check()} disabled={checking}>
                     {checking ? 'Checking…' : 'Check again'}
@@ -172,6 +170,38 @@ export function GithubPanel() {
         )}
       </CardBody>
     </Card>
+  )
+}
+
+/** Where an App is installed: GitHub's page for it, for anyone who can. */
+const installUrl = (slug: string) => `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`
+
+/**
+ * A link to copy, in a read-only field. The clipboard needs a secure context
+ * (https, or localhost); elsewhere Copy selects the text instead, for the
+ * keyboard to copy.
+ */
+function CopyLink({ url }: { url: string }) {
+  const [copied, setCopied] = useState(false)
+  const field = useRef<HTMLInputElement>(null)
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 2000)
+    } catch {
+      field.current?.select()
+    }
+  }
+
+  return (
+    <div className="flex max-w-[560px] items-center gap-2">
+      <Input ref={field} readOnly value={url} className="font-mono text-[12.5px]" onFocus={(e) => e.currentTarget.select()} />
+      <Button size="sm" variant="outline" onClick={() => void copy()}>
+        {copied ? 'Copied' : 'Copy'}
+      </Button>
+    </div>
   )
 }
 
