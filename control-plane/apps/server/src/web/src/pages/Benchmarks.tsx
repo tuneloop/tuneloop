@@ -51,6 +51,18 @@ const td = 'border-b border-border px-2.5 py-2.5 align-middle'
 
 const mining = (status: DatasetStatus) => status === 'queued' || status === 'running'
 
+/**
+ * A failure worth trying again: the server unreachable or failing, as across a
+ * deploy, rather than refusing. A refusal (signed out, not permitted) will say
+ * the same thing next time.
+ */
+const transient = (e: unknown) => !(e instanceof ApiError) || e.status >= 500
+
+/** Shown beside what the page last read while it tries again. */
+function Reconnecting() {
+  return <span className="text-[12px] italic text-muted-fg">reconnecting…</span>
+}
+
 function StatusBadge({ status }: { status: DatasetStatus }) {
   const tone = { queued: 'muted', running: 'warn', ready: 'primary', failed: 'danger' } as const
   return <Badge tone={tone[status]}>{status}</Badge>
@@ -99,7 +111,11 @@ function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
           setError(null)
           if (res.datasets.some((d) => mining(d.status))) timer = window.setTimeout(load, POLL_MS)
         })
-        .catch((e) => live && setError(e as Error))
+        .catch((e) => {
+          if (!live) return
+          setError(e as Error)
+          if (transient(e)) timer = window.setTimeout(load, POLL_MS)
+        })
     void load()
     return () => {
       live = false
@@ -111,6 +127,11 @@ function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
     <div className="flex flex-col gap-4">
       <div className="flex items-center">
         <h2 className="font-heading text-[19px] font-semibold">Benchmarks</h2>
+        {rows && error && transient(error) ? (
+          <span className="ml-3">
+            <Reconnecting />
+          </span>
+        ) : null}
         {!creating ? (
           <Button className="ml-auto" size="sm" onClick={() => setCreating(true)}>
             New dataset
@@ -118,7 +139,12 @@ function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
         ) : null}
       </div>
       {creating ? <NewDataset onCancel={() => setCreating(false)} onCreated={onOpen} /> : null}
-      {error ? <Alert>{error.message}</Alert> : null}
+      {error && !(rows && transient(error)) ? (
+        <Alert>
+          {error.message}
+          {transient(error) ? ' — trying again…' : ''}
+        </Alert>
+      ) : null}
       {!rows ? (
         error ? null : <div className="text-sm text-muted-fg">Loading…</div>
       ) : !rows.length ? (
@@ -231,21 +257,29 @@ function NewDataset({ onCancel, onCreated }: { onCancel: () => void; onCreated: 
 function DatasetPage({ id, onBack }: { id: string; onBack: () => void }) {
   const [detail, setDetail] = useState<{ dataset: DatasetListItem; candidates: DatasetCandidate[] } | null>(null)
   const [missing, setMissing] = useState(false)
+  const [failure, setFailure] = useState<Error | null>(null)
 
   useEffect(() => {
     let live = true
     let timer: number | undefined
     setDetail(null)
     setMissing(false)
+    setFailure(null)
     const load = () =>
       datasetsApi
         .get(id)
         .then((d) => {
           if (!live) return
           setDetail(d)
+          setFailure(null)
           if (mining(d.dataset.status)) timer = window.setTimeout(load, POLL_MS)
         })
-        .catch(() => live && setMissing(true))
+        .catch((e) => {
+          if (!live) return
+          if (e instanceof ApiError && e.status === 404) return setMissing(true)
+          setFailure(e as Error)
+          if (transient(e)) timer = window.setTimeout(load, POLL_MS)
+        })
     void load()
     return () => {
       live = false
@@ -258,11 +292,20 @@ function DatasetPage({ id, onBack }: { id: string; onBack: () => void }) {
       ← Datasets
     </button>
   )
-  if (!detail) {
+  if (missing || !detail) {
     return (
       <div className="flex flex-col gap-4">
         {head}
-        <div className="text-sm text-muted-fg">{missing ? 'No such dataset.' : 'Loading…'}</div>
+        {missing ? (
+          <div className="text-sm text-muted-fg">No such dataset.</div>
+        ) : failure ? (
+          <Alert>
+            {failure.message}
+            {transient(failure) ? ' — trying again…' : ''}
+          </Alert>
+        ) : (
+          <div className="text-sm text-muted-fg">Loading…</div>
+        )}
       </div>
     )
   }
@@ -276,7 +319,9 @@ function DatasetPage({ id, onBack }: { id: string; onBack: () => void }) {
         <span className="text-[13px] text-muted-fg">
           {d.size} tasks · {progress(d)} · ${d.spentUsd.toFixed(2)} labelling
         </span>
+        {failure && transient(failure) ? <Reconnecting /> : null}
       </div>
+      {failure && !transient(failure) ? <Alert>{failure.message}</Alert> : null}
       {d.error ? <Alert>{d.status === 'failed' ? d.error : `Retrying after: ${d.error}`}</Alert> : null}
       {candidates.length ? (
         <>
