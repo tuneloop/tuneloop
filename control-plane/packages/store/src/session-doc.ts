@@ -34,6 +34,12 @@ interface BaseEvent {
    * context, which `parentUuid` alone follows, does not.
    */
   logicalParentUuid?: string
+  /**
+   * Part of a branch a rewind left, which the conversation did not go on
+   * with: decided by the rebuild (`mark_abandoned` in
+   * crates/core/src/session/assemble.rs) and absent otherwise.
+   */
+  abandoned?: boolean
 }
 
 export type SessionEvent =
@@ -240,8 +246,6 @@ function buildTranscriptCore(session: SessionDoc): {
   // which after a rewind is the branch it left. Each thread's mark waits for
   // the message after it.
   const turnAt = new Map<string, number>()
-  // The turn each event shows as, a mark's included.
-  const shownAs = new Map<string, number>()
   const waiting = new Map<string, TranscriptTurn>()
   let emitted: number | undefined
   const emit = (turn: TranscriptTurn) => {
@@ -258,14 +262,8 @@ function buildTranscriptCore(session: SessionDoc): {
     emitted = undefined
     const before = turns.length
     place(ev)
-    if (ev.uuid) {
-      turnAt.set(ev.uuid, emitted ?? (ev.parentUuid ? (turnAt.get(ev.parentUuid) ?? -1) : -1))
-      if (turns.length > before) shownAs.set(ev.uuid, turns.length - 1)
-    }
-  }
-  for (const uuid of leftBehind(session.events)) {
-    const at = shownAs.get(uuid)
-    if (at !== undefined) turns[at]!.abandoned = true
+    if (ev.abandoned && turns.length > before) turns[turns.length - 1]!.abandoned = true
+    if (ev.uuid) turnAt.set(ev.uuid, emitted ?? (ev.parentUuid ? (turnAt.get(ev.parentUuid) ?? -1) : -1))
   }
   return { turns, toolTurn }
 
@@ -352,55 +350,6 @@ function buildTranscriptCore(session: SessionDoc): {
       if (ev.subtype === 'history_branch') waiting.set(ev.agentId ?? 'main', turn)
     }
   }
-}
-
-/**
- * The events of each branch a rewind left. What the conversation as it ended
- * went through -- each thread's latest message's ancestry, crossing a
- * compaction by its logical parent -- is never left, so a branch the
- * developer returned to (pi's /tree) shows again, and what a compaction on
- * that path summarised stays. Of the rest, what lies between a rewind's fork
- * and its mark was left: both halves of a branch that had its own compaction.
- */
-function leftBehind(events: SessionEvent[]): Set<string> {
-  const byId = new Map<string, SessionEvent>()
-  const threads = new Map<string, SessionEvent[]>()
-  for (const ev of events) {
-    if (ev.uuid) byId.set(ev.uuid, ev)
-    const key = ev.agentId ?? 'main'
-    const thread = threads.get(key) ?? []
-    thread.push(ev)
-    threads.set(key, thread)
-  }
-  const isMark = (ev: SessionEvent) => ev.kind === 'system' && ev.subtype !== undefined && MARKS.has(ev.subtype)
-  const left = new Set<string>()
-  for (const thread of threads.values()) {
-    // Every link back, a compaction mark's to what it kept and to where the
-    // conversation was alike.
-    const path = new Set<string>()
-    const latest = [...thread].reverse().find((ev) => ev.uuid && !isMark(ev))
-    const todo = latest?.uuid ? [latest.uuid] : []
-    for (let id = todo.pop(); id !== undefined; id = todo.pop()) {
-      if (path.has(id)) continue
-      path.add(id)
-      const ev = byId.get(id)
-      if (ev?.parentUuid) todo.push(ev.parentUuid)
-      if (ev?.logicalParentUuid) todo.push(ev.logicalParentUuid)
-    }
-    const index = new Map(thread.map((ev, j) => [ev.uuid, j]))
-    thread.forEach((mark, i) => {
-      if (mark.kind !== 'system' || mark.subtype !== 'history_branch') return
-      // The fork is the resumed message's nearest ancestor from before the
-      // mark: its parent may be a context note the new branch opened with.
-      const resumed = thread.slice(i + 1).find((ev) => ev.kind !== 'system')
-      let fork = resumed?.parentUuid
-      while (fork !== undefined && (index.get(fork) ?? -1) > i) fork = byId.get(fork)?.parentUuid
-      const at = fork === undefined ? -1 : (index.get(fork) ?? -1)
-      if (at < 0) return
-      for (const ev of thread.slice(at + 1, i)) if (ev.uuid && !path.has(ev.uuid)) left.add(ev.uuid)
-    })
-  }
-  return left
 }
 
 // Claude Code's own "user" messages: slash-command echoes and output, the

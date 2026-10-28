@@ -156,109 +156,26 @@ describe('rewinds', () => {
     ])
   })
 
-  // What a branch left is what the conversation as it ended does not go
-  // through: the latest message's ancestry, across compactions by their
-  // logical parents, decides it -- not the order things were placed in.
-  const ids = (e: SessionEvent, uuid: string, parentUuid?: string, logicalParentUuid?: string) =>
-    ({ ...e, uuid, ...(parentUuid ? { parentUuid } : {}), ...(logicalParentUuid ? { logicalParentUuid } : {}) }) as SessionEvent
-  const branch = (uuid: string) => ids({ kind: 'system', ts: at(9), isSidechain: false, subtype: 'history_branch' }, uuid)
-  const compaction = (uuid: string, logical: string) =>
-    ids({ kind: 'system', ts: at(9), isSidechain: false, subtype: 'compact_boundary' }, uuid, undefined, logical)
+  // Which events a rewind left is the rebuild's decision, made once for every
+  // reader (`mark_abandoned` in crates/core/src/session/assemble.rs, where its
+  // cases are tested). The viewer shows what the document says.
   const left = (t: { turns: { role: string; text: string; mark?: string; abandoned?: boolean }[] }) =>
     t.turns.filter((x) => x.abandoned).map((x) => x.mark ?? x.text)
 
-  it('a branch the developer returns to is shown again; the one in between is what was left', () => {
-    // pi's /tree: rewind to P, work on B, then switch back to A and go on.
+  it('what the document marks abandoned is shown as abandoned, a mark included', () => {
+    const gone = { abandoned: true }
     const t = buildTranscript(
       doc([
-        ids(user('P', 0), 'main.0'),
-        ids(assistant([{ type: 'text', text: 'p' }], 1), 'main.1', 'main.0'),
-        ids(user('A', 2), 'main.2', 'main.1'),
-        ids(assistant([{ type: 'text', text: 'a' }], 3), 'main.3', 'main.2'),
-        branch('main.4'),
-        ids(user('B', 4), 'main.5', 'main.1'),
-        ids(assistant([{ type: 'text', text: 'b' }], 5), 'main.6', 'main.5'),
-        branch('main.7'),
-        ids(user('A again', 6), 'main.8', 'main.3'),
-        ids(assistant([{ type: 'text', text: 'a2' }], 7), 'main.9', 'main.8'),
+        user('P', 0),
+        user('A', 1, gone),
+        assistant([{ type: 'text', text: 'a' }], 2, gone),
+        { kind: 'system', ts: at(3), isSidechain: false, subtype: 'history_branch', abandoned: true },
+        // A note no turn shows adds nothing, abandoned or not.
+        { kind: 'system', ts: at(3), isSidechain: false, subtype: 'context', text: 'AGENTS.md: be terse', abandoned: true },
+        user('B', 4),
       ]),
     )
-    expect(left(t)).toEqual(['history_branch', 'B', 'b'])
-  })
-
-  it('a rewind across a compaction leaves both halves of the branch it left', () => {
-    const t = buildTranscript(
-      doc([
-        ids(user('P', 0), 'main.0'),
-        ids(assistant([{ type: 'text', text: 'p' }], 1), 'main.1', 'main.0'),
-        ids(user('A1', 2), 'main.2', 'main.1'),
-        ids(assistant([{ type: 'text', text: 'a1' }], 3), 'main.3', 'main.2'),
-        compaction('main.4', 'main.3'),
-        ids(user('summary of A1', 4), 'main.5', 'main.4'),
-        ids(assistant([{ type: 'text', text: 'a2' }], 5), 'main.6', 'main.5'),
-        branch('main.7'),
-        ids(user('B', 6), 'main.8', 'main.1'),
-        ids(assistant([{ type: 'text', text: 'b' }], 7), 'main.9', 'main.8'),
-      ]),
-    )
-    expect(left(t)).toEqual(['A1', 'a1', 'compact_boundary', 'summary of A1', 'a2'])
-  })
-
-  it('a compaction on the branch the conversation ended on keeps everything before it', () => {
-    const t = buildTranscript(
-      doc([
-        ids(user('P', 0), 'main.0'),
-        ids(assistant([{ type: 'text', text: 'p' }], 1), 'main.1', 'main.0'),
-        ids(user('A', 2), 'main.2', 'main.1'),
-        ids(assistant([{ type: 'text', text: 'a' }], 3), 'main.3', 'main.2'),
-        branch('main.4'),
-        ids(user('B', 4), 'main.5', 'main.1'),
-        ids(assistant([{ type: 'text', text: 'b' }], 5), 'main.6', 'main.5'),
-        compaction('main.7', 'main.6'),
-        ids(user('summary of B', 6), 'main.8', 'main.7'),
-        ids(assistant([{ type: 'text', text: 'c' }], 7), 'main.9', 'main.8'),
-      ]),
-    )
-    expect(left(t)).toEqual(['A', 'a'])
-  })
-
-  it('a new branch that opens with a context note still leaves the branch before it', () => {
-    const t = buildTranscript(
-      doc([
-        ids(user('P', 0), 'main.0'),
-        ids(assistant([{ type: 'text', text: 'p' }], 1), 'main.1', 'main.0'),
-        ids(user('A', 2), 'main.2', 'main.1'),
-        ids(assistant([{ type: 'text', text: 'a' }], 3), 'main.3', 'main.2'),
-        branch('main.4'),
-        ids({ kind: 'system', ts: at(4), isSidechain: false, subtype: 'context', text: 'AGENTS.md: be terse' }, 'main.5', 'main.1'),
-        ids(user('B', 5), 'main.6', 'main.5'),
-      ]),
-    )
-    expect(left(t)).toEqual(['A', 'a'])
-  })
-
-  it('a compaction that keeps an old message does not leave the branch the developer returned to', () => {
-    // Back to A after B, then a compaction that keeps P's message: it hangs
-    // under what it kept, and names where the conversation was as its
-    // logical parent.
-    const t = buildTranscript(
-      doc([
-        ids(user('P', 0), 'main.0'),
-        ids(assistant([{ type: 'text', text: 'p' }], 1), 'main.1', 'main.0'),
-        ids(user('A', 2), 'main.2', 'main.1'),
-        ids(assistant([{ type: 'text', text: 'a' }], 3), 'main.3', 'main.2'),
-        branch('main.4'),
-        ids(user('B', 4), 'main.5', 'main.1'),
-        ids(assistant([{ type: 'text', text: 'b' }], 5), 'main.6', 'main.5'),
-        branch('main.7'),
-        ids(user('A again', 6), 'main.8', 'main.3'),
-        ids(assistant([{ type: 'text', text: 'a2' }], 7), 'main.9', 'main.8'),
-        ids({ kind: 'system', ts: at(8), isSidechain: false, subtype: 'compact_boundary' }, 'main.10', 'main.0', 'main.9'),
-        ids(user('summary', 8), 'main.11', 'main.10'),
-        ids(assistant([{ type: 'text', text: 'c' }], 9), 'main.12', 'main.11'),
-      ]),
-    )
-    expect(left(t)).toEqual(['history_branch', 'B', 'b'])
+    expect(left(t)).toEqual(['A', 'a', 'history_branch'])
   })
 
   it('a hidden message at the start of the new branch leads back to its parent’s turn, not the latest one', () => {

@@ -348,7 +348,9 @@ unchanged.
     ancestry, not placement: what the thread's latest message goes back
     through (across compactions by their logical parents) is never left, so
     a branch returned to (pi's `/tree`) shows again, and a branch that had a
-    compaction of its own is left whole.
+    compaction of its own is left whole. The rebuild decides it and marks
+    each such event `abandoned` in the document (`mark_abandoned`), so the
+    viewer and task mining read one answer.
   - **Who sees what:** owners and admins every session; a member only those
     run on their own keys. Others' sessions are a 404. Enterprise's teams,
     shares and access requests are not ported.
