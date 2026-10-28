@@ -5,10 +5,12 @@
 # Idle until someone creates a dataset: a dataset is a `queued` row it claims,
 # and it spends classifier calls only on the sessions a dataset picks.
 #
-# One replica. Each dataset is claimed with a lease, so a second would be safe,
-# but every claim starts by handing back classifier rows an interrupted run
-# left `running` (as `router classify` does), and a second replica would hand
-# back the first's in flight: a duplicate call each, nothing worse.
+# One worker, and never two: `strategy: Recreate` stops the old pod before a
+# deploy starts the new one, where a rolling update would run both for a
+# while. Two are not safe yet (TBD.md, "`router mine` runs one worker"): the
+# lease is renewed only between batches, so another worker could take a
+# dataset over mid-batch, and every claim starts by handing back classifier
+# rows left `running`, which would include another worker's in flight.
 #
 # No init container: its tables are the gateway's migrations, run by the
 # gateway's init container, and deploy.sh rolls this out after the gateway.
@@ -22,6 +24,8 @@ metadata:
   namespace: tuneloop
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: mine
