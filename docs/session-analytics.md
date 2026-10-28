@@ -174,9 +174,11 @@ unchanged.
   - Whose a session is: the person whose key opened it, fixed then. A request
     on another person's key that names it is not part of it.
   - `first_prompt`, by enterprise's `firstUserPrompt` rule, applied per text
-    block. Not yet: `title`, `repo`, `branch`, `cwd`. They are added when
-    there is a decision on how to fill them; nothing special-cases the
-    agent's title-generation call.
+    block. Not yet: `title`; nothing special-cases the agent's
+    title-generation call.
+  - `cwd`, `repo`, `branch`, `start_commit`, `start_source` (migration 032,
+    2026-10-28): where the session started, the summary of the document's
+    `git` section. See "Where a session started" below.
   - Dropped: `analyzed_at` (E3 adds it), `bench_attempt_id`,
     `price_table_version` (per request here; a session can span two).
 - **Three layers, because capture stores the two sides of an exchange
@@ -524,8 +526,29 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     carried over: they were tuned to one team's corpus, and the verifier
     judges such tasks. "No edits" stays a verifier check on the replayed
     diff, not on edit-tool calls, because shell edits are common.
-  - **Not yet:** drafting, which needs each session's repo and commit (E1)
-    and a repo mirror (E4), then verifying, freezing and replay.
+  - **Where a session started** (`crates/core/src/session/git.rs`, built
+    2026-10-28). The rebuild reads it off the wire into the document's `git`
+    section and `project`, and the session row's summary columns. It is
+    evidence, not resolution: a short hash stays short and a remote stays a
+    URL, because resolving them needs the repo mirror, which only mining has.
+    The opt-in `SessionStart` hook (E1) becomes one more source.
+    - The start, best first: `x-tuneloop-repo/commit/branch` (documented for
+      any client); Codex's `x-codex-turn-metadata.workspaces`; Claude Code's
+      git status block; HEAD read before anything moved it (`git log` of the
+      current branch, `git rev-parse HEAD`); the session's first commit,
+      whose parent the start is; the working directory alone (opencode, pi).
+    - The events: everything that pins or moves a checkout's state, in order
+      and each with its checkout's path, so worktree work stays apart:
+      Codex's header on every user turn, commits made, branches switched,
+      HEAD moved, files restored, remotes shown, worktrees added or removed.
+      Codex's commands are not read: they arrive inside its `exec` envelope,
+      and its header gives HEAD on every turn.
+    - Next: per task, resolve these against the mirror and replay the
+      session's edits from its start, resetting at each point the evidence
+      pins exactly; a git move it cannot resolve flags the tasks after it.
+      Claude Code's `EnterWorktree` shapes are to be read from prod.
+  - **Not yet:** drafting, which needs each task's repo and commit (above)
+    and the repo mirror (E4, built), then verifying, freezing and replay.
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.

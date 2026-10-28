@@ -247,6 +247,7 @@ mod tests {
             events,
             tool_calls: vec![],
             subagents: None,
+            git: None,
             raw: Raw {
                 path: "gateway".into(),
                 content_hash: "h".into(),

@@ -139,6 +139,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "031_github_links",
         include_str!("../../../migrations/031_github_links.sql"),
     ),
+    (
+        "032_session_start",
+        include_str!("../../../migrations/032_session_start.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -335,7 +339,8 @@ pub struct SessionClaim {
 /// What a rebuild came to.
 #[derive(Debug, Clone)]
 pub enum SessionOutcome {
-    Rebuilt(RebuiltSession),
+    /// Boxed: the summary and the gzipped document are most of its size.
+    Rebuilt(Box<RebuiltSession>),
     /// Will fail the same way until the code changes: a wire not decoded yet,
     /// a body that is not a request. Not retried until a new parse version or
     /// new requests.
@@ -403,8 +408,24 @@ pub struct RebuiltSession {
     /// The developer's first real prompt on the main thread: what the list
     /// shows a session by until it has a title.
     pub first_prompt: Option<String>,
+    /// Where it started, as the wire showed it: the document's `git` start
+    /// and `project`.
+    pub start: SessionStart,
     /// The session document, gzipped.
     pub gz: Vec<u8>,
+}
+
+/// Where a session started, as its summary row keeps it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionStart {
+    pub cwd: Option<String>,
+    /// `owner/name` when its remote parses as one, else the remote as given.
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    /// As the evidence gave it: short for Claude Code.
+    pub commit: Option<String>,
+    /// What it was read from (a `GitSource`, snake case).
+    pub source: Option<String>,
 }
 
 pub struct Store {
@@ -1185,7 +1206,7 @@ impl Store {
             SessionOutcome::Rebuilt(rebuilt) => {
                 let tokens = |n: u64| n as i64;
                 let t = &rebuilt.tokens;
-                let rest: [&(dyn ToSql + Sync); 17] = [
+                let rest: [&(dyn ToSql + Sync); 22] = [
                     &rebuilt.provider,
                     &rebuilt.started_at,
                     &rebuilt.ended_at,
@@ -1203,6 +1224,11 @@ impl Store {
                     &rebuilt.gz,
                     &rebuilt.first_prompt,
                     &claimed.captures,
+                    &rebuilt.start.cwd,
+                    &rebuilt.start.repo,
+                    &rebuilt.start.branch,
+                    &rebuilt.start.commit,
+                    &rebuilt.start.source,
                 ];
                 let params: Vec<&(dyn ToSql + Sync)> = key.iter().chain(&rest).copied().collect();
                 self.client
@@ -1216,7 +1242,10 @@ impl Store {
                                  tok_cache_read = $13, cost_usd = $14,
                                  content_hash = $15, parse_version = $16,
                                  rebuilt_through = $17, first_prompt = $19,
-                                 rebuilt_captures = $20, claimed_at = null,
+                                 rebuilt_captures = $20,
+                                 cwd = $21, repo = $22, branch = $23,
+                                 start_commit = $24, start_source = $25,
+                                 claimed_at = null,
                                  rebuild_attempts = 0, rebuild_error = null
                              where org_id = $1 and session_id = $2 and claimed_at = $3
                              returning org_id, session_id
@@ -2384,7 +2413,7 @@ mod postgres_backed {
     }
 
     fn rebuilt() -> SessionOutcome {
-        SessionOutcome::Rebuilt(RebuiltSession {
+        SessionOutcome::Rebuilt(Box::new(RebuiltSession {
             provider: "anthropic".into(),
             started_at: None,
             ended_at: None,
@@ -2394,8 +2423,15 @@ mod postgres_backed {
             cost_usd: Some(0.5),
             content_hash: "hash".into(),
             first_prompt: Some("fix the flaky test".into()),
+            start: SessionStart {
+                cwd: Some("/Users/b/router".into()),
+                repo: Some("tuneloop/router".into()),
+                branch: Some("main".into()),
+                commit: Some("6c66040".into()),
+                source: Some("claude_code_git_status".into()),
+            },
             gz: vec![1, 2, 3],
-        })
+        }))
     }
 
     async fn insert(store: &Store, record: CaptureRecord) {
@@ -2680,6 +2716,25 @@ mod postgres_backed {
             .unwrap()
             .get(0);
         assert_eq!(first_prompt.as_deref(), Some("fix the flaky test"));
+        let start = store
+            .client
+            .query_one(
+                "select cwd, repo, branch, start_commit, start_source from sessions where session_id = 's1'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let column = |i: usize| start.get::<_, Option<String>>(i);
+        assert_eq!(
+            (column(0), column(1), column(2), column(3), column(4)),
+            (
+                Some("/Users/b/router".into()),
+                Some("tuneloop/router".into()),
+                Some("main".into()),
+                Some("6c66040".into()),
+                Some("claude_code_git_status".into())
+            )
+        );
         assert!(claimed_ids(&store).await.is_empty(), "rebuilt and quiet");
 
         // Resumed, but still active: not yet.
@@ -3578,6 +3633,7 @@ mod postgres_backed {
             events: vec![],
             tool_calls: vec![],
             subagents: None,
+            git: None,
             raw: crate::session::model::Raw {
                 path: "gateway".into(),
                 content_hash: "h".into(),

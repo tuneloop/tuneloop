@@ -228,6 +228,107 @@ pub struct SubagentMeta {
     pub tool_use_id: Option<String>,
 }
 
+/// What a session said about its git state, as the wire showed it: where it
+/// started, and each point along the way that fixed or moved a checkout's
+/// state. The gateway's own; a transcript has none. Read by task mining, which
+/// resolves it against the organization's repo mirror and replays the
+/// session's edits between the points it can pin.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<GitStart>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<GitEvent>,
+}
+
+/// Where a session's evidence for its starting state came from, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitSource {
+    /// `x-tuneloop-repo`, `x-tuneloop-commit`, `x-tuneloop-branch`: declared
+    /// by the client.
+    TuneloopHeader,
+    /// Codex's `x-codex-turn-metadata.workspaces`, on every user turn.
+    CodexHeader,
+    /// The git status block Claude Code puts in its first user message.
+    ClaudeCodeGitStatus,
+    /// A `git log` of the current branch, its top line.
+    GitLog,
+    /// `git rev-parse HEAD`.
+    GitRevParse,
+    /// A commit's output: `[branch abc1234] …`.
+    GitCommit,
+    /// `Switched to branch 'x'`, or `git branch --show-current`.
+    GitBranch,
+    /// A command that moved HEAD: pull, merge, rebase, reset, stash, cherry-pick, revert.
+    GitMove,
+    /// `git remote -v`, or a push's `To <url>`.
+    GitRemote,
+    /// `git restore` / `git checkout -- <paths>`: files put back to HEAD.
+    GitRestore,
+    /// `git worktree add <path>` or `remove <path>`: another checkout.
+    GitWorktree,
+    /// The working directory alone, from the agent's system prompt.
+    WorkingDirectory,
+}
+
+/// Where a session started: its checkout, as well as the wire says.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStart {
+    pub source: GitSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// A remote URL, as the client gave it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit, as given: full, or short as Claude Code shows it. With
+    /// `source` `git_commit` it is the session's own first commit, and the
+    /// start is its parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Uncommitted work in the checkout, when the evidence says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_files: Vec<String>,
+}
+
+/// A point in the session that fixed or moved a checkout's state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitEvent {
+    pub source: GitSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
+    /// The request it was read from, for a header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// The tool call it was read from, for a command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    /// The checkout it is about, when the evidence names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+    /// For a move or a restore: the command, as run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// For a restore: the files put back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Raw {
@@ -254,5 +355,8 @@ pub struct Session {
     pub tool_calls: Vec<ToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagents: Option<Vec<SubagentMeta>>,
+    /// What it said about its git state (`GitState`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitState>,
     pub raw: Raw,
 }
