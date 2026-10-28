@@ -52,6 +52,13 @@ const PUBLIC_API = new Set([
   '/api/auth/me',
   '/api/invites/preview',
   '/api/invites/accept',
+  // A GitHub owner sent a setup link may have no account in this control
+  // plane. The link is the credential for the first three; the redirect after
+  // an install records nothing without a session (`routes/github.ts`).
+  '/api/github/links/preview',
+  '/api/github/links/setup',
+  '/api/github/created',
+  '/api/github/installed',
 ])
 
 /** Whether a route must carry a valid session to proceed. */

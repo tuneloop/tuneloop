@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
+import { GithubPanel } from '@/components/GithubPanel'
 import { Members } from '@/pages/Members'
 import { useSession } from '@/session'
 
@@ -106,7 +107,8 @@ export function Settings() {
         </CardBody>
       </Card>
 
-      {/* The organization, then the people in it, then you. */}
+      {/* The organization, its GitHub, then the people in it, then you. */}
+      {me.user.role !== 'member' ? <GithubPanel /> : null}
       <Members />
 
       <Card>

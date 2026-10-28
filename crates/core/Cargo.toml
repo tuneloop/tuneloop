@@ -20,6 +20,8 @@ zstd = "0.13"
 sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
+# RS256 for the GitHub App's JWT. Already in the tree through rustls, so no new version.
+ring = "0.17"
 crc32fast = "1"
 getrandom = { version = "0.2", features = ["std"] }
 aws-sdk-s3 = "1"

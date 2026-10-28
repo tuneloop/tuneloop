@@ -4,7 +4,7 @@
  * Focus moves the border to emerald instead of drawing a ring: a 2px ring over
  * the paper ground reads as a second border at these radii.
  */
-import type { InputHTMLAttributes, SelectHTMLAttributes, TextareaHTMLAttributes } from 'react'
+import type { ComponentProps, SelectHTMLAttributes, TextareaHTMLAttributes } from 'react'
 import { cn } from '@/lib/utils'
 
 const base =
@@ -12,7 +12,8 @@ const base =
   'placeholder:text-subtle focus-visible:outline-none focus-visible:border-primary ' +
   'disabled:cursor-not-allowed disabled:opacity-50'
 
-export function Input({ className, ...props }: InputHTMLAttributes<HTMLInputElement>) {
+/** Takes a `ref` like the element itself: a prop of its own since React 19. */
+export function Input({ className, ...props }: ComponentProps<'input'>) {
   return <input className={cn(base, 'h-9', className)} {...props} />
 }
 

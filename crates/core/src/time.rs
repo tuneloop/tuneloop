@@ -37,6 +37,32 @@ pub fn iso8601_of(millis: u64) -> String {
     )
 }
 
+/// Unix seconds from `YYYY-MM-DDTHH:MM:SSZ`, with optional fractional seconds
+/// (dropped): the UTC timestamps GitHub's API writes. `None` for any other
+/// shape, an offset included.
+pub fn unix_of_iso8601(text: &str) -> Option<u64> {
+    let text = text.strip_suffix('Z')?;
+    let (date, time) = text.split_once('T')?;
+    let time = time.split('.').next()?;
+    let number = |part: &str, len: usize| (part.len() == len).then(|| part.parse::<i64>().ok())?;
+    let [y, m, d] = <[&str; 3]>::try_from(date.split('-').collect::<Vec<_>>()).ok()?;
+    let [hh, mm, ss] = <[&str; 3]>::try_from(time.split(':').collect::<Vec<_>>()).ok()?;
+    let (y, m, d) = (number(y, 4)?, number(m, 2)?, number(d, 2)?);
+    let (hh, mm, ss) = (number(hh, 2)?, number(mm, 2)?, number(ss, 2)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days from civil: `civil_from_days`, the other way.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
 /// `YYYYMMDD` — SigV4's credential-scope date.
 pub fn basic_date(secs: u64) -> String {
     let (y, m, d) = civil_from_days((secs / 86_400) as i64);
@@ -78,6 +104,26 @@ mod tests {
     fn handles_a_leap_day() {
         assert_eq!(date_of(1_709_164_800_000), "2024-02-29");
         assert_eq!(basic_date(1_709_164_800), "20240229");
+    }
+
+    #[test]
+    fn reads_back_the_utc_timestamps_it_and_github_write() {
+        assert_eq!(unix_of_iso8601("2015-08-30T12:36:00Z"), Some(1_440_938_160));
+        assert_eq!(
+            unix_of_iso8601("2015-08-30T12:36:00.123Z"),
+            Some(1_440_938_160)
+        );
+        assert_eq!(unix_of_iso8601("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+        assert_eq!(unix_of_iso8601("1970-01-01T00:00:00Z"), Some(0));
+        for bad in [
+            "",
+            "2015-08-30",
+            "2015-08-30T12:36:00+02:00",
+            "2015-13-01T00:00:00Z",
+            "yesterday",
+        ] {
+            assert_eq!(unix_of_iso8601(bad), None, "{bad}");
+        }
     }
 
     #[test]

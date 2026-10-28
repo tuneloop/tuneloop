@@ -17,6 +17,8 @@ import { Providers } from '@/pages/Providers'
 import { Publish } from '@/pages/Publish'
 import { Routing } from '@/pages/Routing'
 import { Benchmarks } from '@/pages/Benchmarks'
+import { GithubInstalled } from '@/pages/GithubInstalled'
+import { GithubSetup } from '@/pages/GithubSetup'
 import { Sessions } from '@/pages/Sessions'
 import { Settings } from '@/pages/Settings'
 import { Usage } from '@/pages/Usage'
@@ -83,6 +85,9 @@ export function App() {
   const { me, loading, signOut } = useSession()
 
   if (path === '/invite') return <AcceptInvite />
+  // Public: a GitHub owner sent a setup or install link may have no account here.
+  if (path === '/github/setup') return <GithubSetup />
+  if (path === '/github/installed' || path === '/github/done') return <GithubInstalled />
   if (loading) {
     return <div className="flex min-h-full items-center justify-center text-sm text-muted-fg">Loading…</div>
   }

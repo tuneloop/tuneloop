@@ -1,4 +1,5 @@
-//! A minimal HTTPS client, for the one call the CLI makes.
+//! A minimal HTTPS client, for the few calls the CLI makes: the classifier's,
+//! and GitHub's for the repo mirror.
 //!
 //! Not `gateway::client`. That one is tuned for the data plane — pooling per
 //! upstream host, `SO_KEEPALIVE` against NAT reaping, prewarmed connections,
@@ -60,18 +61,31 @@ impl Client {
     /// classification would arrive as a captured request that satisfies the
     /// queue's own predicate and schedules another.
     pub async fn post(&self, call: &tuneloop_core::classify::Call) -> Result<serde_json::Value> {
-        let url = call.url.as_str();
-        let mut request = http::Request::builder().method(http::Method::POST).uri(url);
-        for (name, value) in &call.headers {
-            let mut value = http::HeaderValue::from_str(value).with_context(|| {
-                format!("the classifier's `{name}` is not a valid header value")
-            })?;
+        let headers: Vec<(&str, &str)> =
+            call.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        self.send(http::Method::POST, &call.url, &headers, call.body.clone())
+            .await
+    }
+
+    /// Any method, with these headers, and the JSON answer. `authorization`
+    /// and `x-api-key` are marked sensitive, so they never reach a log line.
+    pub async fn send(
+        &self,
+        method: http::Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+    ) -> Result<serde_json::Value> {
+        let mut request = http::Request::builder().method(method).uri(url);
+        for (name, value) in headers {
+            let mut value = http::HeaderValue::from_str(value)
+                .with_context(|| format!("`{name}` is not a valid header value"))?;
             if matches!(*name, "authorization" | "x-api-key") {
                 value.set_sensitive(true);
             }
             request = request.header(*name, value);
         }
-        let request = request.body(Full::new(bytes::Bytes::from(call.body.clone())))?;
+        let request = request.body(Full::new(bytes::Bytes::from(body)))?;
 
         let response = tokio::time::timeout(TIMEOUT, self.inner.request(request))
             .await

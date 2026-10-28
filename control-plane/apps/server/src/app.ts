@@ -12,11 +12,12 @@ import Fastify, { type FastifyError, type FastifyInstance } from 'fastify'
 import fastifyCookie from '@fastify/cookie'
 import fastifyStatic from '@fastify/static'
 import type { MasterKey, Validator } from '@tuneloop/cp-config'
-import type { PgHandle } from '@tuneloop/cp-store'
+import { githubClient, type GithubClient, type PgHandle } from '@tuneloop/cp-store'
 import { registerGuards } from './auth-hook'
 import { registerAuthRoutes } from './routes/auth'
 import { registerConfigRoutes } from './routes/config'
 import { registerDatasetRoutes } from './routes/datasets'
+import { registerGithubRoutes } from './routes/github'
 import { registerInviteRoutes } from './routes/invites'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
@@ -41,6 +42,8 @@ export interface AppDeps {
    * a 503 -- see `routes/config.ts`.
    */
   configKey?: MasterKey | null
+  /** GitHub's API, for connecting an organization's App. A fake in tests. */
+  github?: GithubClient
   logLevel?: string
 }
 
@@ -81,6 +84,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
   registerDatasetRoutes(app, { db: deps.db })
+  registerGithubRoutes(app, {
+    db: deps.db,
+    configKey: deps.configKey ?? null,
+    github: deps.github ?? githubClient(),
+    publicOrigin,
+  })
   registerConfigRoutes(app, {
     db: deps.db,
     validator: deps.validator ?? null,

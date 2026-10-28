@@ -2972,6 +2972,7 @@ name = "tuneloop-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "bytes",
  "clap",
  "http 1.5.0",
@@ -3005,6 +3006,7 @@ dependencies = [
  "memchr",
  "redis",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "serde_path_to_error",
