@@ -162,6 +162,29 @@ pub async fn holding<'m>(mirrors: &'m [Mirror], rev: &str) -> Result<Option<(&'m
     Ok(None)
 }
 
+/// Bring an organization's mirrors up to date: each repo the installation
+/// reaches cloned if it is new here, fetched if not. One repo that will not
+/// clone does not stop the others; each says how it went.
+///
+/// `token` is the installation token, which each mirror keeps for the fetches
+/// a partial clone makes later. It lapses after an hour, so a mirror used for
+/// longer is opened again with a fresh one.
+pub async fn sync(
+    mirrors: &Mirrors,
+    org_id: &str,
+    repos: &[crate::github::Repo],
+    token: Option<&str>,
+) -> Vec<(crate::github::Repo, Result<Mirror>)> {
+    let mut synced = Vec::with_capacity(repos.len());
+    for repo in repos {
+        let mirror = mirrors
+            .open(org_id, &repo.full_name, &repo.clone_url, token)
+            .await;
+        synced.push((repo.clone(), mirror));
+    }
+    synced
+}
+
 /// `git` with the token as an `Authorization` header, set through the
 /// environment (`GIT_CONFIG_*`, git 2.31 and later).
 fn git(token: Option<&str>) -> tokio::process::Command {
@@ -431,6 +454,54 @@ mod tests {
         assert!(mirror.has_path(&second, "src/b.rs").await.unwrap());
         assert!(!mirror.has_path(&first, "src/b.rs").await.unwrap());
         assert_eq!(missing(), 2, "still none fetched");
+    }
+
+    #[tokio::test]
+    async fn syncing_mirrors_every_repo_and_says_which_would_not_clone() {
+        let scratch = Scratch::new("sync");
+        let router = Upstream::new(&scratch, "router");
+        let tip = router.commit("src/a.rs", 1_790_000_000);
+        let web = Upstream::new(&scratch, "web");
+        web.commit("app.ts", 1_790_000_000);
+        let repo = |name: &str, url: String| crate::github::Repo {
+            full_name: format!("acme/{name}"),
+            default_branch: "main".into(),
+            clone_url: url,
+            archived: false,
+        };
+        let repos = vec![
+            repo("router", router.url()),
+            repo("gone", format!("file://{}/nowhere", scratch.0.display())),
+            repo("web", web.url()),
+        ];
+        let mirrors = Mirrors::new(scratch.0.join("mirrors"));
+
+        let synced = sync(&mirrors, "org_alpha", &repos, None).await;
+        let names: Vec<(&str, bool)> = synced
+            .iter()
+            .map(|(r, m)| (r.full_name.as_str(), m.is_ok()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("acme/router", true),
+                ("acme/gone", false),
+                ("acme/web", true)
+            ]
+        );
+
+        // Again, after the repo moved on: fetched, not cloned afresh.
+        let later = router.commit("src/b.rs", 1_790_001_000);
+        let synced = sync(&mirrors, "org_alpha", &repos[..1], None).await;
+        let mirror = synced[0].1.as_ref().unwrap();
+        assert_eq!(mirror.commit("main").await.unwrap(), Some(later));
+        assert_eq!(
+            mirror
+                .parents(&mirror.commit("main").await.unwrap().unwrap())
+                .await
+                .unwrap(),
+            [tip]
+        );
     }
 
     #[tokio::test]

@@ -10,3 +10,4 @@ deploy/k8s/secrets.yaml
 .claude
 .DS_Store
 __pycache__/
+/mirrors
