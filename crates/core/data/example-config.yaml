@@ -274,6 +274,7 @@ providers:
       - gpt-5.4
       - gpt-5.3-codex
       - gpt-5.2
+      - codex-auto-review
 
   # The platform API on the org's key: reachable as `openai-platform/<model>`.
   - id: openai-platform

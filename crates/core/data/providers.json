@@ -194,6 +194,9 @@
         },
         {
           "id": "gpt-5.2"
+        },
+        {
+          "id": "codex-auto-review"
         }
       ]
     },
