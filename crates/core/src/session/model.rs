@@ -82,6 +82,10 @@ pub struct UserMessage {
     pub is_sidechain: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Part of a branch a rewind left, which the conversation did not go on
+    /// with. Written only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abandoned: bool,
     /// The captured request that first carried it (`requests.id`). On a
     /// message that opens a turn, that request is where the classifier's
     /// labels for the turn are. The gateway's own: a transcript has none.
@@ -107,6 +111,10 @@ pub struct AssistantMessage {
     pub is_sidechain: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Part of a branch a rewind left, which the conversation did not go on
+    /// with. Written only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abandoned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub blocks: Vec<ContentBlock>,
@@ -139,6 +147,10 @@ pub struct SystemEvent {
     /// The subagent whose thread it is in, as on its messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Part of a branch a rewind left, which the conversation did not go on
+    /// with. Written only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abandoned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subtype: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -179,6 +179,7 @@ impl Thread {
                     ts: Some(iso8601_of(*at_ms)),
                     is_sidechain: agent.is_some(),
                     agent_id: agent.map(str::to_string),
+                    abandoned: false,
                     subtype: Some(subtype.to_string()),
                     text: None,
                 })),
@@ -518,6 +519,7 @@ impl Rebuilder {
         for (id, thread) in self.subagents {
             events.extend(thread.events(Some(&id)));
         }
+        mark_abandoned(&mut events);
         if !events.iter().any(|e| matches!(e, Event::Assistant(_))) {
             return Err(RebuildError::NeverAnswered);
         }
@@ -593,6 +595,140 @@ impl Rebuilder {
             gz,
         })
     }
+}
+
+/// Mark each event of a branch a rewind left, which the conversation did not
+/// go on with.
+///
+/// What the conversation as it ended went through -- each thread's latest
+/// message's ancestry, crossing a compaction by its logical parent -- is never
+/// left, so a branch the developer returned to (pi's `/tree`) is kept, and
+/// what a compaction on that path summarised stays. Of the rest, what lies
+/// between a rewind's fork and its mark was left: both halves of a branch
+/// that had its own compaction.
+///
+/// Decided here, once, rather than by each reader, so that the viewer and task
+/// mining agree on which turns the conversation went on with.
+fn mark_abandoned(events: &mut [Event]) {
+    for at in abandoned(events) {
+        match &mut events[at] {
+            Event::User(u) => u.abandoned = true,
+            Event::Assistant(a) => a.abandoned = true,
+            Event::System(s) => s.abandoned = true,
+        }
+    }
+}
+
+/// An event's id, the one it follows on its branch, and for a mark that starts
+/// a history again, where the conversation was before it.
+fn links(e: &Event) -> (Option<&str>, Option<&str>, Option<&str>) {
+    match e {
+        Event::User(u) => (u.uuid.as_deref(), u.parent_uuid.as_deref(), None),
+        Event::Assistant(a) => (a.uuid.as_deref(), a.parent_uuid.as_deref(), None),
+        Event::System(s) => (
+            s.uuid.as_deref(),
+            s.parent_uuid.as_deref(),
+            s.logical_parent_uuid.as_deref(),
+        ),
+    }
+}
+
+fn subtype(e: &Event) -> Option<&str> {
+    match e {
+        Event::System(s) => s.subtype.as_deref(),
+        _ => None,
+    }
+}
+
+fn thread_of(e: &Event) -> Option<&str> {
+    match e {
+        Event::User(u) => u.agent_id.as_deref(),
+        Event::Assistant(a) => a.agent_id.as_deref(),
+        Event::System(s) => s.agent_id.as_deref(),
+    }
+}
+
+/// [`mark_abandoned`]'s rule: the positions of the events it marks.
+fn abandoned(events: &[Event]) -> Vec<usize> {
+    let is_mark = |e: &Event| {
+        matches!(
+            subtype(e),
+            Some("history_branch" | "compact_boundary" | "history_break" | "history_gap")
+        )
+    };
+
+    let by_id: HashMap<&str, usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(at, e)| links(e).0.map(|id| (id, at)))
+        .collect();
+    let mut threads: Vec<(Option<&str>, Vec<usize>)> = Vec::new();
+    for (at, e) in events.iter().enumerate() {
+        match threads.iter_mut().find(|(agent, _)| *agent == thread_of(e)) {
+            Some((_, thread)) => thread.push(at),
+            None => threads.push((thread_of(e), vec![at])),
+        }
+    }
+
+    let mut left = Vec::new();
+    for (_, thread) in &threads {
+        // Every link back, a compaction mark's to what it kept and to where
+        // the conversation was alike.
+        let mut path: std::collections::HashSet<&str> = Default::default();
+        let latest = thread
+            .iter()
+            .rev()
+            .find(|&&at| links(&events[at]).0.is_some() && !is_mark(&events[at]));
+        let mut todo: Vec<&str> = latest
+            .and_then(|&at| links(&events[at]).0)
+            .into_iter()
+            .collect();
+        while let Some(id) = todo.pop() {
+            if !path.insert(id) {
+                continue;
+            }
+            if let Some(&at) = by_id.get(id) {
+                let (_, parent, logical) = links(&events[at]);
+                todo.extend(parent);
+                todo.extend(logical);
+            }
+        }
+
+        let index: HashMap<&str, usize> = thread
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &at)| links(&events[at]).0.map(|id| (id, j)))
+            .collect();
+        for (mark, &at) in thread.iter().enumerate() {
+            if subtype(&events[at]) != Some("history_branch") {
+                continue;
+            }
+            // The fork is the resumed message's nearest ancestor from before
+            // the mark: its parent may be a context note the new branch
+            // opened with.
+            let resumed = thread[mark + 1..]
+                .iter()
+                .find(|&&at| !matches!(events[at], Event::System(_)));
+            let mut fork = resumed.and_then(|&at| links(&events[at]).1);
+            while let Some(id) = fork {
+                match index.get(id) {
+                    Some(&j) if j > mark => {
+                        fork = by_id.get(id).and_then(|&at| links(&events[at]).1)
+                    }
+                    _ => break,
+                }
+            }
+            let Some(&from) = fork.and_then(|id| index.get(id)) else {
+                continue;
+            };
+            for &at in thread.get(from + 1..mark).unwrap_or_default() {
+                if links(&events[at]).0.is_some_and(|id| !path.contains(id)) {
+                    left.push(at);
+                }
+            }
+        }
+    }
+    left
 }
 
 /// The developer's first real prompt on the main thread, on one line: by
@@ -672,6 +808,7 @@ fn event_of(
             ts,
             is_sidechain,
             agent_id,
+            abandoned: false,
             request_id: Some(placed.request_id.clone()),
             text: text_of(&blocks),
             blocks,
@@ -683,6 +820,7 @@ fn event_of(
             ts,
             is_sidechain,
             agent_id,
+            abandoned: false,
             subtype: Some("context".into()),
             text: Some(text_of(&blocks)),
         }),
@@ -694,6 +832,7 @@ fn event_of(
                 ts,
                 is_sidechain,
                 agent_id,
+                abandoned: false,
                 model: served.and_then(|s| s.model.clone()),
                 blocks,
                 usage: served.map(|s| s.usage).unwrap_or_default(),
@@ -1929,6 +2068,178 @@ mod tests {
         };
         assert_eq!(subtype.as_deref(), Some("history_branch"));
         assert_eq!(user(&session, 3).text, "now the docs");
+
+        // What the rewind left is the branch between where it went back to
+        // and its mark; the mark and the new branch are the conversation.
+        assert_eq!(left(&session.events), ["now the tests", "Tests pass."]);
+        let doc = serde_json::to_value(&session).unwrap();
+        assert_eq!(doc["events"][4]["abandoned"], true);
+        assert!(
+            doc["events"][7].get("abandoned").is_none(),
+            "written only when true"
+        );
+    }
+
+    /// An event with its links, for the rule that decides what a rewind left:
+    /// a `user` or `assistant` message saying `text`, or a system event of
+    /// that subtype.
+    fn linked(kind: &str, uuid: &str, parent: Option<&str>, logical: Option<&str>) -> Event {
+        let (uuid, parent_uuid) = (Some(uuid.to_string()), parent.map(str::to_string));
+        match kind.split_once(':') {
+            Some(("user", text)) => Event::User(UserMessage {
+                uuid,
+                parent_uuid,
+                ts: None,
+                is_sidechain: false,
+                agent_id: None,
+                abandoned: false,
+                request_id: None,
+                text: text.into(),
+                blocks: vec![],
+            }),
+            Some(("assistant", text)) => Event::Assistant(AssistantMessage {
+                uuid,
+                parent_uuid,
+                ts: None,
+                is_sidechain: false,
+                agent_id: None,
+                abandoned: false,
+                model: None,
+                blocks: vec![ContentBlock::Text { text: text.into() }],
+                usage: TokenUsage::default(),
+                cost_usd: None,
+            }),
+            _ => Event::System(SystemEvent {
+                logical_parent_uuid: logical.map(str::to_string),
+                uuid,
+                parent_uuid,
+                ts: None,
+                is_sidechain: false,
+                agent_id: None,
+                abandoned: false,
+                subtype: Some(kind.into()),
+                text: None,
+            }),
+        }
+    }
+
+    /// What a rewind left, in order: each message's text, each mark's subtype.
+    fn left(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::User(u) if u.abandoned => Some(u.text.clone()),
+                Event::Assistant(a) if a.abandoned => Some(text_of(&a.blocks)),
+                Event::System(s) if s.abandoned => s.subtype.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn abandoned_in(mut events: Vec<Event>) -> Vec<String> {
+        mark_abandoned(&mut events);
+        left(&events)
+    }
+
+    // What a branch left is what the conversation as it ended does not go
+    // through: the latest message's ancestry, across compactions by their
+    // logical parents, decides it -- not the order things were placed in.
+
+    #[test]
+    fn a_branch_the_developer_returns_to_is_kept_and_the_one_in_between_is_left() {
+        // pi's /tree: rewind to P, work on B, then switch back to A and go on.
+        let events = vec![
+            linked("user:P", "main.0", None, None),
+            linked("assistant:p", "main.1", Some("main.0"), None),
+            linked("user:A", "main.2", Some("main.1"), None),
+            linked("assistant:a", "main.3", Some("main.2"), None),
+            linked("history_branch", "main.4", None, None),
+            linked("user:B", "main.5", Some("main.1"), None),
+            linked("assistant:b", "main.6", Some("main.5"), None),
+            linked("history_branch", "main.7", None, None),
+            linked("user:A again", "main.8", Some("main.3"), None),
+            linked("assistant:a2", "main.9", Some("main.8"), None),
+        ];
+        assert_eq!(abandoned_in(events), ["history_branch", "B", "b"]);
+    }
+
+    #[test]
+    fn a_rewind_across_a_compaction_leaves_both_halves_of_the_branch_it_left() {
+        let events = vec![
+            linked("user:P", "main.0", None, None),
+            linked("assistant:p", "main.1", Some("main.0"), None),
+            linked("user:A1", "main.2", Some("main.1"), None),
+            linked("assistant:a1", "main.3", Some("main.2"), None),
+            linked("compact_boundary", "main.4", None, Some("main.3")),
+            linked("user:summary of A1", "main.5", Some("main.4"), None),
+            linked("assistant:a2", "main.6", Some("main.5"), None),
+            linked("history_branch", "main.7", None, None),
+            linked("user:B", "main.8", Some("main.1"), None),
+            linked("assistant:b", "main.9", Some("main.8"), None),
+        ];
+        assert_eq!(
+            abandoned_in(events),
+            ["A1", "a1", "compact_boundary", "summary of A1", "a2"]
+        );
+    }
+
+    #[test]
+    fn a_compaction_on_the_branch_the_conversation_ended_on_keeps_everything_before_it() {
+        let events = vec![
+            linked("user:P", "main.0", None, None),
+            linked("assistant:p", "main.1", Some("main.0"), None),
+            linked("user:A", "main.2", Some("main.1"), None),
+            linked("assistant:a", "main.3", Some("main.2"), None),
+            linked("history_branch", "main.4", None, None),
+            linked("user:B", "main.5", Some("main.1"), None),
+            linked("assistant:b", "main.6", Some("main.5"), None),
+            linked("compact_boundary", "main.7", None, Some("main.6")),
+            linked("user:summary of B", "main.8", Some("main.7"), None),
+            linked("assistant:c", "main.9", Some("main.8"), None),
+        ];
+        assert_eq!(abandoned_in(events), ["A", "a"]);
+    }
+
+    #[test]
+    fn a_new_branch_that_opens_with_a_context_note_still_leaves_the_branch_before_it() {
+        let events = vec![
+            linked("user:P", "main.0", None, None),
+            linked("assistant:p", "main.1", Some("main.0"), None),
+            linked("user:A", "main.2", Some("main.1"), None),
+            linked("assistant:a", "main.3", Some("main.2"), None),
+            linked("history_branch", "main.4", None, None),
+            linked("context", "main.5", Some("main.1"), None),
+            linked("user:B", "main.6", Some("main.5"), None),
+        ];
+        assert_eq!(abandoned_in(events), ["A", "a"]);
+    }
+
+    #[test]
+    fn a_compaction_that_keeps_an_old_message_does_not_leave_the_branch_returned_to() {
+        // Back to A after B, then a compaction that keeps P's message: it
+        // hangs under what it kept, and names where the conversation was as
+        // its logical parent.
+        let events = vec![
+            linked("user:P", "main.0", None, None),
+            linked("assistant:p", "main.1", Some("main.0"), None),
+            linked("user:A", "main.2", Some("main.1"), None),
+            linked("assistant:a", "main.3", Some("main.2"), None),
+            linked("history_branch", "main.4", None, None),
+            linked("user:B", "main.5", Some("main.1"), None),
+            linked("assistant:b", "main.6", Some("main.5"), None),
+            linked("history_branch", "main.7", None, None),
+            linked("user:A again", "main.8", Some("main.3"), None),
+            linked("assistant:a2", "main.9", Some("main.8"), None),
+            linked(
+                "compact_boundary",
+                "main.10",
+                Some("main.0"),
+                Some("main.9"),
+            ),
+            linked("user:summary", "main.11", Some("main.10"), None),
+            linked("assistant:c", "main.12", Some("main.11"), None),
+        ];
+        assert_eq!(abandoned_in(events), ["history_branch", "B", "b"]);
     }
 
     /// A mark in a subagent's thread says whose thread it is, as its
