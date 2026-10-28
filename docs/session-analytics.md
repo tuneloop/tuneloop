@@ -245,6 +245,12 @@ unchanged.
         order is what the model read, which is what replay needs.
       - Not knowable from the wire: a rewind not followed by a request, and
         whether a rewind also restored the files (E5's concern).
+    - Each user message names the request that first carried it
+      (`requestId`). For a message that opens a turn, that is the request the
+      router's classifier labels (`requests.signals`), so turn labels for
+      mining (E7) are a join, not a second classifier. On the local dev
+      database (2026-10-28), every prompt in the 7 rebuilt sessions resolved
+      to a `turn_kind = 'user'` request, and every such request to its prompt.
   - **Subagents:** each lineage (`agent_id`: Claude Code's agent id, Codex's
     thread, opencode's own session id) is its own thread, emitted as sidechain
     events after the main thread's, and linked to its spawning call: the spawn

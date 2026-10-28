@@ -7,8 +7,9 @@
 //! readers learning a second spelling.
 //!
 //! Only what an adapter here fills in is declared. The transcript-only fields
-//! (`uuid`, `parentUuid`, `isMeta`, `seq`) are absent because nothing on the
-//! wire carries them; `seq` is assigned downstream.
+//! (`isMeta`, `seq`) are absent because nothing on the wire carries them;
+//! `seq` is assigned downstream. `uuid` and `parentUuid` are the rebuild's
+//! own, from where it placed each message, and `requestId` is the gateway's.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,6 +82,11 @@ pub struct UserMessage {
     pub is_sidechain: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// The captured request that first carried it (`requests.id`). On a
+    /// message that opens a turn, that request is where the classifier's
+    /// labels for the turn are. The gateway's own: a transcript has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub text: String,
     pub blocks: Vec<ContentBlock>,
 }
