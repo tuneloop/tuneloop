@@ -18,6 +18,10 @@ the answer as a tool call whose input is the result. A tool rather than
 translates to. The tool is offered with `tool_choice` auto, since Opus thinks
 and refuses a forced tool, and a reply without it is asked again once.
 
+And one turn of an agent's conversation, `converse`, for the verifier's loop
+(`verify_agent.py`): the reply comes back whole, thinking and its signature
+included, to be sent back with the next turn.
+
 Requests stream, so a long reference is not cut off by a non-streaming limit,
 and the stream is read here (`requests`, which the service already uses): the
 one call mining makes needs no SDK.
@@ -103,16 +107,8 @@ class Model:
         }
         used, missed, grown = Usage(), 0, False
         while True:
-            try:
-                reply = self._ask(body)
-            except Refused as e:
-                if e.status == 400 and "effort" in str(e) and "output_config" in body:  # a model without effort
-                    body.pop("output_config")
-                    continue
-                raise
+            reply = self._turn(body)
             used = used.add(reply.usage)
-            if reply.stop_reason == "refusal":
-                raise Declined(f"{self.model} declined the request")
             call = next((b for b in reply.blocks if b["type"] == "tool_use" and b.get("name") == tool["name"]
                          and not b.get("cut")), None)
             if call is not None:
@@ -123,6 +119,37 @@ class Model:
             missed += 1
             if missed == 2:
                 raise ModelError(f"{self.model} answered without calling {tool['name']}, twice")
+
+    def converse(self, system: str, messages: list[dict], tools: list[dict], *, effort: str = "medium",
+                 max_tokens: int = 32000) -> Reply:
+        """One turn of an agent's conversation: the reply as it came, so it
+        can be sent back with the next turn (thinking keeps its signature).
+        The caller keeps the messages, and marks where they cache."""
+        body = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": {"type": "auto"},
+            "output_config": {"effort": effort},
+            "stream": True,
+        }
+        return self._turn(body)
+
+    def _turn(self, body: dict) -> Reply:
+        """A reply, asked again without effort for a model that takes none."""
+        while True:
+            try:
+                reply = self._ask(body)
+            except Refused as e:
+                if e.status == 400 and "effort" in str(e) and "output_config" in body:  # a model without effort
+                    body.pop("output_config")
+                    continue
+                raise
+            if reply.stop_reason == "refusal":
+                raise Declined(f"{self.model} declined the request")
+            return reply
 
     def ping(self) -> None:
         """One small call: that the key works and the gateway serves the model."""
@@ -178,6 +205,10 @@ def _read(lines) -> Reply:
                 partial.setdefault(event["index"], []).append(d["partial_json"])
             elif d["type"] == "text_delta":
                 b["text"] = b.get("text", "") + d["text"]
+            elif d["type"] == "thinking_delta":
+                b["thinking"] = b.get("thinking", "") + d["thinking"]
+            elif d["type"] == "signature_delta":
+                b["signature"] = d["signature"]
         elif kind == "content_block_stop":
             if event["index"] in partial:
                 blocks[event["index"]]["partial_json"] = "".join(partial.pop(event["index"]))

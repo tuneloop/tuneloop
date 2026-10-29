@@ -1,0 +1,124 @@
+"""Drafted tasks through verify and freeze in the worker: real Postgres and git;
+a scripted model and a recorded sandbox."""
+
+import json
+
+import pytest
+
+from test_curate import CLAIMS
+from test_db import URL, conn  # noqa: F401  (the schema fixture)
+from test_outside import Scripted
+from test_verify_agent import VERDICT, Talking, reply
+from test_worker import KEY_HEX, mirrors, ready_session, with_mining_model  # noqa: F401  (fixtures)
+from tuneloop_mining import db, snapshot, worker
+from tuneloop_mining.blobs import LocalBlobs
+from tuneloop_mining.sandbox.base import Exec, Recorded
+from tuneloop_mining.sealed import ConfigKey
+
+pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
+ROOT = "/Users/b/router"
+
+
+class Mining(Talking, Scripted):
+    """The mining model: drafts and titles ask it for structured answers, the verifier converses."""
+
+    def __init__(self, turns=(), answers=()):
+        Talking.__init__(self, *turns)
+        Scripted.__init__(self, *answers)
+
+
+class Provider:
+    def __init__(self, box=None):
+        self.box, self.started = box or Recorded(), []
+
+    def start(self, image, *, network=False, limits=None, labels=None):
+        self.started.append((image, network))
+        return self.box
+
+
+def snapshotted(conn, commit, rid, task_type, reference=None):  # noqa: F811
+    conn.execute("update tr_candidates set task_type = %s where first_request_id = %s", (task_type, rid))
+    key = db.snapshot_key("s1", "main", rid, rid, task_type, "docker", None, snapshot.VERSION)
+    conn.execute("insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, "
+                 "provider, status, version, ref, state, reference, ended, summary) values ('o1', %s, 's1', 'main', %s, %s, "
+                 "%s, 'docker', 'ok', %s, 'task-img', %s, %s, '{}', %s)",
+                 (key, rid, rid, task_type, snapshot.VERSION,
+                  json.dumps({"checkouts": {ROOT: {"files": {}, "deleted": [], "base": commit}}, "outside": {}, "cwd": ROOT}),
+                  json.dumps(reference) if reference else None,
+                  json.dumps({"started": 1.0, "start": {"repo": "acme/router", "path": ROOT, "commit": commit,
+                                                        "dirty": [], "guessed": False}, "uncertain_files": []})))
+
+
+def run(conn, model, provider, tmp_path, root, stage):  # noqa: F811
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), gateway_url="http://gateway")
+    key, blobs = ConfigKey.from_hex(KEY_HEX), LocalBlobs(tmp_path / "blobs")
+    model_of = lambda setup, k, s, dataset: model
+    if stage == "draft":
+        job = db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
+        return worker.draft_one(conn, job, settings, blobs, key, model_of=model_of)
+    job = db.claim_verify(conn, verify_version=worker.VERIFY_VERSION, draft_version=worker.DRAFT_VERSION,
+                          snapshot_version=snapshot.VERSION)
+    assert job is not None, "nothing to verify"
+    return worker.verify_one(conn, job, settings, blobs, key, model_of=model_of, provider_of=lambda s, k: provider)
+
+
+def test_a_sound_task_is_verified_in_its_own_sandbox_frozen_and_fills_its_dataset(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    ready_session(conn, commit)
+    conn.execute("delete from tr_candidates where first_request_id = 's1-r1'")
+    snapshotted(conn, commit, "s1-r2", "coding:explore")
+    with_mining_model(conn, minutes_ago=2)
+    model = Mining(turns=[reply(("bash", "cat TASK.md")), reply(("verdict", VERDICT))],
+                   answers=[CLAIMS, {"title": "how auth checks keys."}])
+    assert "ok" in run(conn, model, None, tmp_path, root, "draft")
+    box = Recorded(answers=[("ls-files", Exec(0, "src/api.ts\n", "")), ("src/api.ts", Exec(0, "check(key)\n", ""))])
+    provider = Provider(box)
+    line = run(conn, model, provider, tmp_path, root, "verify")
+    assert "pass" in line, line
+    assert provider.started == [("task-img", False)] and box.closed, "the task's own snapshot, offline, and let go"
+    assert "/tr/verify/TASK.md" in box.files and "cd /tr/verify && cat TASK.md" in box.commands
+    status, verdict, checks, findings, session = conn.execute(
+        "select status, verdict, checks, findings, session from tr_verifications").fetchone()
+    assert (status, verdict, findings["verify_version"]) == ("ok", "pass", worker.VERIFY_VERSION)
+    assert {c["name"]: c["ok"] for c in checks}["citations_resolve"] is True
+    assert LocalBlobs(tmp_path / "blobs").get(session["blob"]), "the verifier's conversation is kept"
+    task_id, sandbox, host = conn.execute("select id, sandbox, host from tr_tasks").fetchone()
+    assert sandbox["snapshot"]["ref"] == "task-img" and host["verification"]["verdict"] == "pass"
+    assert conn.execute("select title from tr_task_titles").fetchone()[0] == "How auth checks keys"
+    assert conn.execute("select task_id from dataset_tasks").fetchone()[0] == task_id
+    assert conn.execute("select status from datasets").fetchone()[0] == "done", "it asked for one task"
+
+
+def test_a_code_task_that_changed_nothing_is_dropped_without_a_sandbox_or_a_curation(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    ready_session(conn, commit)
+    conn.execute("delete from tr_candidates where first_request_id = 's1-r1'")
+    snapshotted(conn, commit, "s1-r2", "coding:implement")
+    with_mining_model(conn, minutes_ago=2)
+    model, provider = Mining(), Provider()
+    assert "ok" in run(conn, model, None, tmp_path, root, "draft"), "verify drops it: curating it is spend for nothing"
+    line = run(conn, model, provider, tmp_path, root, "verify")
+    assert "drop" in line, line
+    assert provider.started == [] and model.asked == [] and model.sent == []
+    checks = conn.execute("select checks from tr_verifications").fetchone()[0]
+    assert {c["name"]: c["ok"] for c in checks}["reference_has_patch"] is False
+
+
+def test_a_pass_whose_freeze_failed_is_frozen_on_the_next_try_without_asking_again(conn, mirrors, tmp_path, monkeypatch):  # noqa: F811
+    root, commit = mirrors
+    ready_session(conn, commit)
+    conn.execute("delete from tr_candidates where first_request_id = 's1-r1'")
+    snapshotted(conn, commit, "s1-r2", "coding:explore")
+    with_mining_model(conn, minutes_ago=2)
+    model = Mining(turns=[reply(("verdict", VERDICT))], answers=[CLAIMS, {"title": "auth"}])
+    run(conn, model, None, tmp_path, root, "draft")
+    real = db.save_task
+    monkeypatch.setattr(db, "save_task", lambda *a: (_ for _ in ()).throw(RuntimeError("the database went away")))
+    assert "failed" in run(conn, model, Provider(), tmp_path, root, "verify")
+    monkeypatch.setattr(db, "save_task", real)
+    provider = Provider()
+    assert "pass" in run(conn, model, provider, tmp_path, root, "verify")
+    assert provider.started == [], "judged already: only the freeze was left"
+    assert conn.execute("select count(*) from tr_tasks").fetchone()[0] == 1
+    checks = conn.execute("select checks from tr_verifications").fetchone()[0]
+    assert checks, "the first try's checks are kept"

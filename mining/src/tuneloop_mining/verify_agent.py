@@ -1,0 +1,324 @@
+"""Verify, the model's half (docs/session-analytics.md, E7): an agent that
+reads the task in the sandbox the task starts from, and returns a verdict per
+criterion with evidence and the fixes `fix.py` can apply. Enterprise's
+`mine/verify_agent.py`, ported.
+
+Enterprise ran `claude -p` over a folder it laid out on the host. Here the
+sandbox is the task's own: started from its snapshot, with no network, the
+checkouts at the developer's own paths. The loop runs in the mining worker,
+which asks the organization's mining model through the gateway (`llm.py`);
+when the model asks for a command, the worker runs it in the sandbox through
+the provider and sends back what it printed. So the sandbox never holds a key
+or reaches anything, and since it is thrown away after, the model's one tool
+is a shell, with no list of allowed commands.
+
+The cards it reads, in `/tr/verify`:
+  TASK.md        what a replay gives the candidate: first message, history,
+                 later user messages, the sandbox, the recorded outside calls
+  REFERENCE.md   the reference (and reference.patch for code)
+  SESSION.md     the whole session, the task's turns marked
+  CHECKS.md      the mechanical checks, and the fixes applied before
+
+The verifier's own reading of the task's type and complexity is recorded,
+never applied: the router's labels are the task's slice.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+from . import rules
+from .curate import _clip, tool_line
+from .draft import Snapshot
+from .llm import ModelError, Usage
+from .session import Run, Turn
+from .spec import TaskSpec
+from .verify import Check
+
+HOME = "/tr/verify"
+MAX_TURNS = 60  # model turns, each with as many commands as it asks for
+COMMAND_S = 120
+OUTPUT_CLIP = 20_000
+CRITERIA = ["well_specified", "reference_sound", "environment_sufficient", "no_leakage", "type_and_span"]
+ACTIONS = ["trim_span", "split_span", "merge_span", "edit_input", "edit_replay", "edit_reference"]
+LEVELS = ["trivial", "routine", "substantial", "open-ended"]
+
+SYSTEM = """You verify a benchmark task mined from a recorded coding-agent session. You do not do the task: you decide whether it is fit to be replayed and graded, and if not, what would fix it.
+
+How the task is replayed: another agent (the candidate) gets the task's first message, with the session before the task given to it as history. It works in a sandbox made from the session itself: each checkout at the commit the session started from, with its git history as of then; the session's own work before the task run again on it (its edits, the shell commands that changed files, the commits it made); and the files the session wrote outside the checkouts before the task. The sandbox has no network. Outside calls the session made (databases, clusters, GitHub, Jira, the web, MCP tools) are played back from their recordings: the candidate's call gets a recorded output whenever a recording holds what it asks for, however the call is written; a call for anything no recording holds gets "no access". A simulated user replays the user's later messages in the task, rewritten or skipped to fit what the candidate did; it sees the candidate's work, not the original agent's. The candidate's result is graded against the reference.
+
+You are in that same sandbox, as the candidate starts it: the checkouts are at their original absolute paths. /tr/verify holds:
+- TASK.md: the task as the candidate meets it: first message, history, later user messages, sandbox, recorded calls, and what the first message names that the sandbox lacks.
+- REFERENCE.md (and reference.patch for code): what the result is graded against.
+- SESSION.md: the whole session with the task's turns marked, including what came after the task (that shows what the user did with the result). Turns are numbered as there; use those numbers.
+- CHECKS.md: mechanical checks already run, and what they found.
+Run commands with the bash tool. Each runs in a fresh shell in /tr/verify (cd inside the command to go elsewhere), with no network. Use it to read: cat, sed -n, grep, find, git log, show, diff. Do not change the checkouts: judge them as the candidate gets them.
+
+Judge five criteria. Each is pass, fix (a fix from the list below makes it sound) or drop.
+
+1. well_specified. Given the first message, the history and the sandbox, with the simulated user answering, a capable agent can work out what to deliver. It fails when the first message points at what the candidate cannot see (an image, a URL with no recorded call, a file not in the sandbox, "the error above" when the history lacks it); when later user messages only make sense against the original agent's exact output ("do option 3", "fix the second one") and could not be mapped onto different work; or when the reference embodies a decision the user made outside the session. Fixes: edit_input (resolve the reference, or state the decision the user made), edit_replay (reword or drop a later message).
+
+2. reference_sound. The reference is what the user accepted for exactly this task's asks: nothing more (later asks, housekeeping such as commit, push or PR, work from before the task) and nothing less. Check it against the session (what was asked; what the user kept, corrected or rejected) and against the sandbox: a code change makes sense on the starting tree; central claims are true in the sandbox and are what any correct answer must contain, not one way of doing it. Fix for a text reference: edit_reference (what to remove or add). A code reference is what the task's own calls changed when the session was run again, and is not edited: when it holds more or less than this task asked, the fix is a span change that ends the task where its work ends (trim_span, split_span); otherwise drop.
+
+3. environment_sufficient. What the original agent relied on during the task is in the sandbox or a recorded call: files it read, git history, database rows, cluster state, tickets, pages. Use TASK.md's sandbox and recorded calls, and check in SESSION.md and in the sandbox what the agent actually used. When the data it used was recorded, this passes, even though a candidate may ask for it differently or ask for more. Writes the candidate attempts are refused, so the world it meets is the one at the task's start: reads marked withheld (made after the original agent's own write, or stale) are never played back. Do not fail a task because a withheld read is unavailable. No other file can be added to the sandbox. If the task depends on a file the sandbox lacks, drop it; if it only glanced at one, say so and pass. Drop when the work needs a missing file, a service the candidate would have to run itself (a server or database it starts, writes to and checks), a GUI, a person, or data the session never recorded.
+
+4. no_leakage. The answer is not reachable without doing the work: not already stated in the history before the task, not in a later user message or the agent text it answers, not already in the sandbox (the change already made, the document already written). Fixes: trim_span (start the task where the leak cannot reach it), edit_replay.
+
+5. type_and_span. It is one task: one ask, or a set the user asked for in one message. The span starts at the ask and ends when the result was delivered, without trailing housekeeping or leading questions the user later corrected. Fixes: trim_span, split_span (keep the one task the fix describes), merge_span (with a neighbouring span that is the same task). A subagent's run is one run: its span is not changed. Drop when it is not a task: chit-chat, or a question with nothing the sandbox lets anyone check.
+
+Also say what type of task you find it to be and rate its complexity from the work itself: trivial (a lookup or one-line change), routine (a contained change or answer touching a few files), substantial (multi-file work, or analysis that needs real investigation), open-ended (a design or research problem without a single answer). Both are recorded beside the task's own labels and change nothing.
+
+Rules:
+- Base every finding on evidence you checked, citing turns ("turn 12") and sandbox paths. Read the task's turns and what follows them in SESSION.md, and look in the sandbox; do not stop at the cards.
+- A criterion passes unless you found a concrete problem. Do not fail it for a detail a strong agent would reasonably decide on its own.
+- Prefer fix to drop when a fix in the list makes the task sound. Make each fix specific enough to apply without re-reading the session: which turn, which words, which file, what to change to. For a span change, give the new first and last turn in `turns`.
+- The verdict is drop if any criterion is drop, else fix if any is fix, else pass.
+- Finish by calling verdict once."""
+
+PROMPT = ("Verify the task in /tr/verify. Start with TASK.md and CHECKS.md, then REFERENCE.md, then read the task's turns "
+          "in SESSION.md and what came after them, checking against the sandbox as you go. Finish by calling verdict.")
+
+_FIX = {"type": "object", "additionalProperties": False, "required": ["action", "detail", "turns"], "properties": {
+    "action": {"type": "string", "enum": ACTIONS},
+    "detail": {"type": "string", "description": "Exactly what to change, specific enough to apply without the session."},
+    "turns": {"type": "array", "items": {"type": "integer"},
+              "description": "The turns it concerns; for a span change, the new first and last turn."},
+}}
+_CRITERION = {"type": "object", "additionalProperties": False, "required": ["verdict", "evidence", "fixes"], "properties": {
+    "verdict": {"type": "string", "enum": ["pass", "fix", "drop"]},
+    "evidence": {"type": "array", "items": {"type": "string"},
+                 "description": "What you checked and found, citing turns and sandbox paths."},
+    "fixes": {"type": "array", "items": _FIX},
+}}
+SCHEMA = {"type": "object", "additionalProperties": False,
+          "required": ["criteria", "complexity", "task_type", "verdict", "summary"], "properties": {
+              "criteria": {"type": "object", "additionalProperties": False, "required": CRITERIA,
+                           "properties": {c: _CRITERION for c in CRITERIA}},
+              "complexity": {"type": "object", "additionalProperties": False, "required": ["level", "why"], "properties": {
+                  "level": {"type": "string", "enum": LEVELS}, "why": {"type": "string"}}},
+              "task_type": {"type": "object", "additionalProperties": False, "required": ["type", "why"], "properties": {
+                  "type": {"type": "string"}, "why": {"type": "string"}}},
+              "verdict": {"type": "string", "enum": ["pass", "fix", "drop"]},
+              "summary": {"type": "string", "description": "Two or three sentences: the verdict and the main reason."},
+          }}
+BASH = {"name": "bash", "description": "Run a command in the task's sandbox, in a fresh shell in /tr/verify. It has no "
+                                       "network. Its output comes back clipped to the start and the end.",
+        "input_schema": {"type": "object", "additionalProperties": False, "required": ["command"],
+                         "properties": {"command": {"type": "string"}}}}
+VERDICT = {"name": "verdict", "description": "Your result. Call it once, at the end.", "input_schema": SCHEMA}
+
+
+# --- the cards -----------------------------------------------------------------------------
+
+def _span(spec: TaskSpec, turns: list[Turn]) -> tuple[int, int] | None:
+    by_id = {t.request_id: t.idx for t in turns}
+    s = spec.source
+    if s.agent_id != "main" or s.first_request_id not in by_id or s.last_request_id not in by_id:
+        return None
+    return by_id[s.first_request_id], by_id[s.last_request_id]
+
+
+def task_card(spec: TaskSpec, snap: Snapshot, turns: list[Turn], harness: str) -> str:
+    s, span = spec.source, _span(spec, turns)
+    turn_of = {t.request_id: t.idx for t in turns}
+    where = f"session {s.session_id}, turns {span[0]}-{span[1]}" if span else \
+        f"session {s.session_id}, the subagent run {s.agent_id}"
+    labels = ", ".join(f"{k} {v}" for k, v in sorted(s.labels.items()) if k != "task_type")
+    out = [f"# Task", "", f"Type: {spec.task_type} (the router's label){f'; other labels: {labels}' if labels else ''}.",
+           f"Source: {where} ({harness} harness).", f"Works in: {snap.root} ({spec.repo}).", "",
+           "## First message (what the candidate receives)", "<<<", spec.input.text, ">>>"]
+    if spec.input.issues:
+        out.append("What it names that the sandbox can't resolve: "
+                   + "; ".join(f"{i.kind}: {i.detail}" for i in spec.input.issues))
+    out += ["", "## History given before it",
+            (f"The session's turns 0-{span[0] - 1}, as SESSION.md shows them before the task marker." if span[0] > 0
+             else "None: the task starts the session.") if span else "None: a subagent starts from its brief.",
+            "", "## Later user messages (the simulated user replays these, rewritten or skipped to fit the candidate's work)"]
+    for m in spec.replay:
+        out.append(f"- turn {turn_of.get(m.request_id, '?')}, answering \"{_clip(m.replying_to, 300)}\":\n"
+                   f"  \"{_clip(m.user, 1500)}\"")
+        out += [f"  (asked: {a.get('question')} -> {a.get('answer')!r})" for a in m.answers]
+    if not spec.replay:
+        out.append("None.")
+    out += ["", "## Sandbox"]
+    for root, checkout in sorted(snap.checkouts.items(), key=lambda kv: (kv[0] != snap.root, kv[0])):
+        base, files = checkout.get("base") or "", sorted(checkout.get("files") or {})
+        edits = (f", plus {len(files)} files as the session had changed them by the task's start: "
+                 f"{', '.join(files[:12])}{' ...' if len(files) > 12 else ''}") if files else ""
+        gone = f"; {len(checkout['deleted'])} files it had deleted" if checkout.get("deleted") else ""
+        out.append(f"- {root}: {spec.repo} at {base[:9] or 'the session start'}, with its history up to the task's "
+                   f"start{edits}{gone}{' <- the task works here' if root == snap.root else ' (a worktree)'}")
+    for path in sorted(snap.state.get("outside") or {}):
+        out.append(f"- {path}: a file the session wrote before the task")
+    calls = spec.captured_calls
+    before = [c for c in calls if not c.in_task]
+    shown = before[max(0, len(before) - max(0, 80 - (len(calls) - len(before)))):]
+    out += ["", f"## Recorded outside calls ({len(calls)}; answered from recordings, except writes, which are refused, "
+                "and reads marked withheld)"]
+    if len(shown) < len(before):
+        out.append(f"- ... {len(before) - len(shown)} earlier calls, before the task")
+    for c in shown + [c for c in calls if c.in_task]:
+        out.append(f"- turn {c.turn}{' [in task]' if c.in_task else ''} {c.kind}{' WRITE' if c.write else ''}"
+                   f"{f' [withheld: {c.withheld}]' if c.withheld else ''}: {_clip(c.call, 200)}")
+    if not calls:
+        out.append("None.")
+    return rules.redact("\n".join(out) + "\n")
+
+
+def reference_card(spec: TaskSpec) -> str:
+    ref, d = spec.reference, spec.reference.data
+    out = [f"# Reference ({ref.kind}, {ref.status})", ""]
+    if ref.kind == "code":
+        ev = d.get("evidence") or {}
+        out += ["The change the task's own calls made in its checkout when the session was run again, as a diff from "
+                f"the starting tree, in reference.patch. Files: {', '.join(d.get('files') or [])}.",
+                f"Share of its changed lines that a commit the session landed also holds: {ev.get('kept')}."]
+        if d.get("files_without_evidence"):
+            out.append(f"No commit holds the changes to: {', '.join(d['files_without_evidence'])}.")
+        return "\n".join(out) + "\n"
+    if d.get("accepted"):
+        out += [f"How the user accepted it: {d['accepted']}", ""]
+    for c in d.get("claims") or []:
+        out.append(f"- {'[central] ' if c.get('central') else ''}{c['claim']}  "
+                   f"(cites: {', '.join(c.get('citations') or []) or 'nothing'})")
+    for f in d.get("findings") or []:
+        out.append(f"- [{f.get('severity')}] {f.get('finding')} at {f.get('location') or '?'}; acted on: {f.get('acted_on')}")
+    if d.get("problems"):
+        out += ["", "Problems curation recorded:"] + [f"- {p['kind']} (turn {p.get('turn')}): {p['detail']}"
+                                                      for p in d["problems"]]
+    out += ["", "## Document", "", d.get("document") or d.get("final_answer") or "(empty)"]
+    return rules.redact("\n".join(out) + "\n")
+
+
+def session_card(spec: TaskSpec, run: Run | None, turns: list[Turn], harness: str, session_id: str) -> str:
+    """The whole main thread, the task's turns (or its subagent's run) marked:
+    the task's own in full, the rest clipped."""
+    span = _span(spec, turns)
+    mine = set(range(span[0], span[1] + 1)) if span else set()
+    spawn = run.spawn.id if run and run.spawn else None
+    out, was_in = [f"# Session {session_id} ({harness} harness)", ""], False
+    for t in turns:
+        here = t.idx in mine
+        if here and not was_in:
+            out.append(f"\n########## THE TASK STARTS (turn {t.idx}) ##########")
+        if was_in and not here:
+            out.append(f"\n########## THE TASK ENDS (after turn {t.idx - 1}) ##########")
+        was_in = here
+        lines = [x for x in (tool_line(c) for c in t.calls) if x]
+        out.append(f"\n=== turn {t.idx} ===\nUSER: {t.user if here else _clip(t.user, 3000)}")
+        if lines:
+            shown = lines if here else lines[:10] + ([f"... {len(lines) - 10} more"] if len(lines) > 10 else [])
+            out.append("AGENT DID:\n  " + "\n  ".join(shown))
+        out.append(f"AGENT: {(t.agent if here else _clip(t.agent, 2500)) if t.agent.strip() else '(no message)'}")
+        if run and spawn and any(c.id == spawn for c in t.calls):
+            did = [x for x in (tool_line(c) for c in run.calls) if x]
+            out += [f"\n########## THE TASK: THE SUBAGENT RUN {run.agent_id} (spawned here) ##########",
+                    f"BRIEF: {run.brief}", "DID:\n  " + "\n  ".join(did), f"REPORT: {run.report}",
+                    "########## END OF THE SUBAGENT RUN ##########"]
+    if was_in:
+        out.append("\n########## THE TASK ENDS (the session ends) ##########")
+    return rules.redact("\n".join(out) + "\n")
+
+
+def checks_card(checks: list[Check], fixed: list[str] = ()) -> str:
+    failed = [c for c in checks if not c.ok]
+    out = []
+    if fixed:
+        out += ["# Fixes already applied", "", "An earlier verification asked for these, and they were applied. Judge the "
+                "task as it is now; do not propose undoing them.", "", *[f"- {f}" for f in fixed], ""]
+    out += ["# Mechanical checks", "", f"{len(failed)} of {len(checks)} failed. A failure marked warn or fix is for you "
+            "to judge: confirm it with evidence, or say why it does not hold.", ""]
+    for c in failed + [c for c in checks if c.ok]:
+        out.append(f"- {'FAILED' if not c.ok else 'ok'} {c.name}{f' [{c.severity}]' if not c.ok else ''}: {c.detail}")
+        if not c.ok and c.data:
+            out.append(f"  {json.dumps(c.data)[:1500]}")
+    return rules.redact("\n".join(out) + "\n")
+
+
+def prepare(box, spec: TaskSpec, snap: Snapshot, turns: list[Turn], run: Run | None, harness: str,
+            checks: list[Check], fixed: list[str], patch: str = "") -> None:
+    """The cards, into the sandbox."""
+    box.put(f"{HOME}/TASK.md", task_card(spec, snap, turns, harness).encode())
+    box.put(f"{HOME}/REFERENCE.md", reference_card(spec).encode())
+    box.put(f"{HOME}/SESSION.md", session_card(spec, run, turns, harness, spec.source.session_id).encode())
+    box.put(f"{HOME}/CHECKS.md", checks_card(checks, fixed).encode())
+    if spec.reference.kind == "code":
+        box.put(f"{HOME}/reference.patch", patch.encode())
+
+
+# --- the loop ------------------------------------------------------------------------------
+
+@dataclass
+class Judged:
+    result: dict  # the verdict tool's input
+    usage: Usage
+    messages: list[dict]  # the conversation, to keep
+    turns: int
+    tool_calls: int
+
+
+def _run(box, command: str) -> str:
+    """A command's output as the model reads it: stdout, stderr, how it ended."""
+    done = box.exec(f"cd {HOME} && {command}", timeout=COMMAND_S)
+    parts = [done.stdout]
+    if done.stderr.strip():
+        parts.append(f"[stderr]\n{done.stderr}")
+    parts.append(f"[timed out after {COMMAND_S}s]" if done.code is None else f"[exit code {done.code}]")
+    return rules.redact(_clip("\n".join(p for p in parts if p), OUTPUT_CLIP))
+
+
+def _mark(messages: list[dict]) -> None:
+    """One cache mark, on the newest turn's last block: each turn reads the
+    conversation before it from the cache."""
+    for m in messages:
+        if isinstance(m["content"], list):
+            for b in m["content"]:
+                b.pop("cache_control", None)
+    last = messages[-1]["content"]
+    if isinstance(last, list) and last:
+        last[-1]["cache_control"] = {"type": "ephemeral"}
+
+
+def judge(model, box, *, max_turns: int = MAX_TURNS, effort: str = "high", max_tokens: int = 32000) -> Judged:
+    """The verifier's conversation, to its verdict. Past `max_turns` it may
+    only answer; one that stops talking without answering is asked once."""
+    messages = [{"role": "user", "content": [{"type": "text", "text": PROMPT}]}]
+    used, calls, asked = Usage(), 0, False
+    for turn in range(max_turns + 1):
+        tools = [BASH, VERDICT]
+        if turn == max_turns:
+            messages[-1]["content"].append({"type": "text", "text": "You have no more commands: call verdict now, "
+                                                                     "with what you found."})
+            tools = [VERDICT]
+        _mark(messages)
+        reply = model.converse(SYSTEM, messages, tools, effort=effort, max_tokens=max_tokens)
+        used = used.add(reply.usage)
+        messages.append({"role": "assistant", "content": reply.blocks})
+        uses = [b for b in reply.blocks if b.get("type") == "tool_use"]
+        answer = next((b for b in uses if b.get("name") == "verdict"), None)
+        if answer is not None:
+            return Judged(answer.get("input") or {}, used, messages, turn + 1, calls)
+        if not uses:
+            if asked:
+                raise ModelError(f"the verifier never called verdict ({reply.stop_reason})")
+            asked = True
+            messages.append({"role": "user", "content": [{"type": "text", "text": "Call verdict with your result."}]})
+            continue
+        results = []
+        for b in uses:
+            command = (b.get("input") or {}).get("command") if b.get("name") == "bash" else None
+            text = _run(box, command) if isinstance(command, str) and command.strip() else "There is no such tool."
+            calls += 1
+            results.append({"type": "tool_result", "tool_use_id": b["id"], "content": text})
+        messages.append({"role": "user", "content": results})
+    raise ModelError("the verifier never called verdict")
+
+
+_WORST = {"pass": 0, "fix": 1, "drop": 2}
+
+
+def verdict_of(result: dict) -> str:
+    """The worst of the verdict it wrote and its criteria's."""
+    found = [result.get("verdict")] + [c.get("verdict") for c in (result.get("criteria") or {}).values()]
+    return max((v for v in found if v in _WORST), key=_WORST.get, default="drop")

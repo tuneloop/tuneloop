@@ -25,6 +25,15 @@ organization that has chosen its mining model, and takes it through:
   curate    a text task's reference (`curate.py`), written again only when
             its draft changed
 
+Then it claims a drafted task's latest spec to verify (`db.claim_verify`):
+
+  checks    the mechanical checks (`verify.py`); a drop ends it there
+  verifier  the model's judgement (`verify_agent.py`), in a sandbox started
+            from the task's snapshot with no network: the loop runs here, and
+            the sandbox only runs its commands
+  freeze    a task that passed, into its immutable row (`freeze.py`), with a
+            title (`titles.py`), and into the ready datasets that hold it
+
 Model calls go through the gateway (`llm.py`), on the organization's Mining
 key, each tagged with the dataset the claim came from.
 """
@@ -37,9 +46,9 @@ import os
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
-from . import db, image, outside, sandbox, snapshot
+from . import db, freeze, image, outside, sandbox, snapshot, titles, verify, verify_agent
 from .blobs import Blobs
 from .curate import CURATE_VERSION, curate
 from .draft import DRAFT_VERSION, Candidate, Snapshot, draft
@@ -48,10 +57,12 @@ from .mirror import Mirrors
 from .plan import build_plan
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
-from .spec import Provenance
+from .spec import SPEC_VERSION, Provenance, load_spec
 from .start import StartError, home_of, resolve
 
 VERSION = snapshot.VERSION
+VERIFY_VERSION = verify.VERSION
+MAX_FILE = 256 * 1024  # a starting file read for the leakage scan, at most
 
 
 @dataclass
@@ -258,13 +269,10 @@ def draft_one(conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: Con
         if raw is None or row is None:
             return finish("dropped", ["the session's document or the task's snapshot is gone"])
         doc = Document(raw)
-        ids = [e["requestId"] for e in doc.events if e.get("kind") == "user" and e.get("requestId")]
-        openings = db.openings(conn, job.org_id, ids)
-        start, state = (row["summary"] or {}).get("start") or {}, row["state"] or {}
-        root = start["path"]
-        cwd = (doc.git.get("start") or {}).get("cwd") or doc.project.get("cwd") or root
-        snap = Snapshot(job.snapshot_key, start["repo"], root, cwd, state, row["reference"], row["ended"])
-        mirror = Mirrors(settings.mirror_dir, job.org_id).named(start["repo"])
+        openings = _openings(conn, job.org_id, doc)
+        snap = _snapshot_of(doc, row, job.snapshot_key)
+        root = snap.root
+        mirror = Mirrors(settings.mirror_dir, job.org_id).named(snap.repo)
         # Trees only, which a partial clone holds whole: nothing is fetched.
         present = lambda base, rel: bool(mirror and mirror.git("ls-tree", base, "--", rel).strip())
         setup = db.setup(conn, job.org_id)
@@ -272,7 +280,7 @@ def draft_one(conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: Con
 
         with db.session_lock(conn, job.org_id, job.session_id):
             have = db.findings(conn, job.org_id, job.session_id)
-            found = outside.classify(model, outside.Project(sorted(snap.checkouts), home_of(root), cwd, start["repo"]),
+            found = outside.classify(model, outside.Project(sorted(snap.checkouts), home_of(root), snap.cwd, snap.repo),
                                      doc.calls, have.classified, have.judged)
             db.save_findings(conn, job.org_id, job.session_id, setup.mining_model, found)
         used = used.add(found.usage)
@@ -285,7 +293,8 @@ def draft_one(conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: Con
         spec = draft(doc, cand, snap, openings, present, have.classes, have.writes)
         db.save_draft(conn, job.org_id, job.task_key, spec)
         drafted = db.latest_draft(conn, job.org_id, job.task_key, stage="draft")
-        if spec.reference.kind == "text":
+        # A code task its own calls changed nothing for has no reference: verify drops it, so it isn't curated.
+        if spec.reference.kind == "text" and spec.task_type not in snapshot.CODE_TYPES:
             done = db.latest_draft(conn, job.org_id, job.task_key, stage="curated")
             if not done or done.parent_version != drafted.version:
                 spec.reference, cost = curate(model, spec, doc, doc.turns(openings), snap, blobs)
@@ -297,6 +306,121 @@ def draft_one(conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: Con
         return finish("dropped", [str(e)])
     except Exception as e:  # one task's failure is reported, not the end of the others; tried again up to its cap
         return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
+
+
+def _openings(conn, org_id: str, doc: Document) -> set[str]:
+    ids = [e["requestId"] for e in doc.events if e.get("kind") == "user" and e.get("requestId")]
+    return db.openings(conn, org_id, ids)
+
+
+def _snapshot_of(doc: Document, row: dict, key: str) -> Snapshot:
+    """The snapshot row as drafting and verifying read it."""
+    start, state = (row["summary"] or {}).get("start") or {}, row["state"] or {}
+    root = start["path"]
+    cwd = (doc.git.get("start") or {}).get("cwd") or doc.project.get("cwd") or root
+    return Snapshot(key, start["repo"], root, cwd, state, row["reference"], row["ended"])
+
+
+def verify_one(conn, job: db.VerifyJob, settings: Settings, blobs: Blobs, key: ConfigKey | None,
+               model_of=model_for_setup, provider_of=provider_for_setup) -> str:
+    """Take one claimed spec version through the checks, the verifier and, if
+    it passed, freezing. A log line."""
+    name = f"{job.org_id} {job.task_key} v{job.version}"
+    t0, used = time.time(), Usage()
+    out = {"verdict": job.verdict, "checks": None, "findings": None, "model": None, "session": None, "ref": None}
+
+    def finish(status: str, reasons: list[str]) -> str:
+        db.finish_verify(conn, job, status=status, verdict=out["verdict"], checks=out["checks"], findings=out["findings"],
+                         model=out["model"], session=out["session"], reasons=reasons,
+                         input_tokens=used.input + used.cache_read + used.cache_write, output_tokens=used.output,
+                         seconds=round(time.time() - t0, 1), snapshot_ref=out["ref"])
+        return f"{name}: verify {status} {out['verdict'] or ''}".rstrip() + (f" ({'; '.join(reasons)[:200]})" if reasons else "")
+
+    try:
+        held = db.draft_version(conn, job.org_id, job.task_key, job.version)
+        row = db.snapshot_row(conn, job.org_id, job.snapshot_key)
+        spec = load_spec(held.spec) if held else None
+        raw = db.document(conn, job.org_id, spec.source.session_id) if spec else None
+        if raw is None or row is None:
+            out["verdict"] = "drop"
+            return finish("ok", ["the task's spec, its snapshot or its session's document is gone"])
+        if spec.content_hash() != job.spec_hash:
+            raise RuntimeError("the spec version no longer hashes to what was claimed")
+        doc = Document(raw)
+        openings = _openings(conn, job.org_id, doc)
+        snap = _snapshot_of(doc, row, job.snapshot_key)
+        setup = db.setup(conn, job.org_id)
+        model = model_of(setup, key, settings, job.dataset_id)
+        out["ref"], out["model"] = row["ref"], setup.mining_model
+        if job.verdict != "pass":
+            used = used.add(_judge(conn, job, spec, doc, openings, snap, row, blobs, provider_of(setup, key), model, out))
+        if out["verdict"] == "pass":
+            findings = out["findings"] or db.verification(conn, job).get("findings") or {}
+            used = used.add(_freeze(conn, job, spec, raw, openings, row, findings, setup.mining_model, blobs, model))
+        return finish("ok", [])
+    except SpanError as e:
+        out["verdict"] = "drop"
+        return finish("ok", [str(e)])
+    except Exception as e:  # one task's failure is reported, not the end of the others; tried again up to its cap
+        return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
+
+
+def _judge(conn, job, spec, doc, openings, snap, row, blobs, provider, model, out) -> Usage:
+    """The checks, then the verifier in the task's sandbox; what they found, into `out`."""
+    turns = doc.turns(openings)
+    data = spec.reference.data
+    patch = blobs.get(data["patch_blob"]).decode("utf-8", "replace") \
+        if spec.reference.kind == "code" and data.get("patch_blob") else ""
+    starting = {}
+    if spec.reference.kind != "code":  # what the leakage scan reads: the files changed before the task
+        for root, checkout in snap.checkouts.items():
+            for rel, ref in (checkout.get("files") or {}).items():
+                text = blobs.get(ref)
+                if len(text) <= MAX_FILE:
+                    starting[f"{root.rstrip('/')}/{rel}"] = text.decode("utf-8", "replace")
+    facts = verify.Facts(turns, row["summary"] or {}, [snap.root, *sorted(r for r in snap.checkouts if r != snap.root)],
+                         sorted(snap.state.get("outside") or {}), starting, patch)
+    checks = verify.checks(spec, facts)
+    out["checks"], out["findings"] = [asdict(c) for c in checks], {}
+    if verify.verdict(checks) == "drop":
+        out["verdict"] = "drop"
+        return Usage()
+    box = provider.start(row["ref"], network=False, labels={"tuneloop.dev/org": job.org_id})
+    try:
+        if verify.needs_files(spec):
+            checks += verify.citation_checks(spec, verify.SandboxFiles(box), facts)
+            out["checks"] = [asdict(c) for c in checks]
+        run = doc.run(spec.source.agent_id) if spec.source.agent_id != "main" else None
+        fixed = db.fix_history(conn, job.org_id, db.root_of(conn, job.org_id, job.task_key))
+        verify_agent.prepare(box, spec, snap, turns, run, doc.source, checks, fixed, patch)
+        judged = verify_agent.judge(model, box)
+    finally:
+        box.close()
+    out["findings"] = {**judged.result, "verify_version": VERIFY_VERSION}
+    out["verdict"] = verify_agent.verdict_of(judged.result)
+    out["session"] = {"blob": blobs.put(json.dumps(judged.messages).encode()), "turns": judged.turns,
+                      "tool_calls": judged.tool_calls}
+    return judged.usage
+
+
+def _freeze(conn, job, spec, raw, openings, row, findings, model_id, blobs, model) -> Usage:
+    """A passed spec version, frozen and titled, and into its datasets."""
+    task_id = freeze.task_id(job.task_key, job.spec_hash, row["ref"])
+    verification = {"verdict": "pass", "findings": findings, "model": model_id, "verify_version": VERIFY_VERSION}
+    sandbox_half, host = freeze.halves(spec, job.version, raw, openings, row, verification, blobs)
+    db.save_task(conn, db.Frozen(job.org_id, task_id, job.task_key, job.version, job.spec_hash, spec.source.session_id,
+                                 spec.task_type, spec.source.labels, spec.repo, SPEC_VERSION, sandbox_half, host,
+                                 f"freeze v{freeze.VERSION}"))
+    used = Usage()
+    if not db.has_title(conn, job.org_id, task_id):
+        try:  # a title for lists; the first message's first line when the model gives none
+            title, used = titles.write(model, sandbox_half, host)
+        except ModelError:
+            title = ""
+        db.save_title(conn, job.org_id, task_id, title or freeze.title_of(spec), f"titles v{titles.VERSION}", model_id,
+                      used.input + used.cache_read + used.cache_write, used.output)
+    db.add_to_datasets(conn, job.org_id, task_id, job.task_key)
+    return used
 
 
 def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = False, parallel: int = 1,
@@ -314,7 +438,11 @@ def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = Fa
                 if settings.gateway_url else None
             if job is not None:
                 print(draft_one(conn, job, settings, blobs, key), flush=True)
-            if task is None and job is None:
+            judged = db.claim_verify(conn, verify_version=VERIFY_VERSION, draft_version=DRAFT_VERSION,
+                                     snapshot_version=VERSION) if settings.gateway_url else None
+            if judged is not None:
+                print(verify_one(conn, judged, settings, blobs, key), flush=True)
+            if task is None and job is None and judged is None:
                 if once:
                     return
                 time.sleep(interval)
