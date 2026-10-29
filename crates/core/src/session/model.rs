@@ -228,11 +228,11 @@ pub struct SubagentMeta {
     pub tool_use_id: Option<String>,
 }
 
-/// What a session said about its git state, as the wire showed it: where it
-/// started, and each point along the way that fixed or moved a checkout's
-/// state. The gateway's own; a transcript has none. Read by task mining, which
-/// resolves it against the organization's repo mirror and replays the
-/// session's edits between the points it can pin.
+/// What a session declared about its git state, as the wire showed it: where
+/// it started, and each opening request's headers. The gateway's own; a
+/// transcript has none. Read by task mining (`mining/`), which resolves the
+/// start against the organization's repo mirror. What the session's commands
+/// did is in its calls, which mining reads itself.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitState {
@@ -253,22 +253,6 @@ pub enum GitSource {
     CodexHeader,
     /// The git status block Claude Code puts in its first user message.
     ClaudeCodeGitStatus,
-    /// `git rev-parse HEAD`, printing that hash and nothing else.
-    GitRevParse,
-    /// A commit's output: `[branch abc1234] …`.
-    GitCommit,
-    /// `Switched to branch 'x'`: a switch.
-    GitBranch,
-    /// A command that moved HEAD: pull, merge, rebase, reset, stash,
-    /// cherry-pick, revert, a detached checkout; or a commit or switch whose
-    /// output can't be told from another command's in the same call.
-    GitMove,
-    /// `git remote -v`, or a push's `To <url>`.
-    GitRemote,
-    /// `git restore` / `git checkout -- <paths>`: files put back to HEAD.
-    GitRestore,
-    /// `git worktree add <path>` or `remove <path>`: another checkout.
-    GitWorktree,
     /// The working directory alone, from the agent's system prompt.
     WorkingDirectory,
 }
@@ -304,14 +288,10 @@ pub struct GitEvent {
     pub source: GitSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
-    /// The request it was read from, for a header.
+    /// The request whose headers it was read from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-    /// The tool call it was read from, for a command.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_use_id: Option<String>,
-    /// The subagent whose thread it was in; absent on the main thread. A
-    /// subagent may work in a worktree of its own.
+    /// The subagent whose thread it was in; absent on the main thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     /// The checkout it is about, when the evidence names one.
@@ -325,12 +305,6 @@ pub struct GitEvent {
     pub commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dirty: Option<bool>,
-    /// For a move or a restore: the command, as run.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    /// For a restore: the files put back.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

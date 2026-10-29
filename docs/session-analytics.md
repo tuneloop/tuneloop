@@ -607,31 +607,11 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
       What commands showed is never the start, since it may be another
       checkout's or another thread's (decided in PR #89's review). Inferring
       a start from it is mining's, where the mirror can check it.
-    - The events: everything that pins or moves a checkout's state, in order
-      and each with its checkout's path, so worktree work stays apart:
-      Codex's header on every user turn, commits made, branches switched,
-      HEAD moved, files restored, remotes shown, worktrees added or removed.
-      A line of output counts for a command only when no other command in
-      the call could have printed one like it. A commit or switch whose line
-      can't be placed is a move to an unknown commit. HEAD reads are left
-      out (`git log`, branch names), except `git rev-parse HEAD` when its
-      whole output is the full hash. Codex's commands are not read: they
-      arrive inside its `exec` envelope, and its header gives HEAD on every
-      turn.
-    - Worktrees, as each agent makes them: Claude Code's `EnterWorktree` and
-      `ExitWorktree` results, and its "Primary working directory: X (was Y)"
-      updates (in tool results and user messages, after those tools or a
-      Bash `cd`); `git worktree add` with its path resolved against a
-      leading `cd`, `-C` or opencode's `workdir`, counted only when git's
-      output shows it made one. Each event carries the subagent that made it.
-      Checked on 30 days of prod (2026-10-28, 1,925 edits inside
-      `.claude/worktrees/`): 503 follow an event for their worktree, and
-      1,178 come from 2 sessions that started there, which the system
-      prompt's working directory places. About 127 are by subagents spawned
-      with `isolation: "worktree"`, whose prompt names no directory. The
-      spawning `Agent` call says so, and mining is to leave those edits off
-      the session's checkout. The other ~95, in 3 sessions, have no event.
-      `examples/session-git.rs` reads stored documents again for this.
+    - Commands are not read here. Parsing their output in the rebuild gave
+      evidence that was easy to misattribute (several commands in one call,
+      fallbacks with `||`) and that nothing read, so it was taken out in PR
+      #89's review. The calls stay in the document, and mining reads them
+      itself, as steps to replay.
     - Capture kept header values to 1 KiB, which cut Codex's
       `x-codex-turn-metadata` on long sessions (6 of 79 in prod, up to 1,115
       characters). PR #89 raises the cap to 16 KiB. Rows captured before keep
@@ -658,7 +638,6 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     4. **The rest of draft:** input issues, prefix, replay script, captured
        calls; then `curate`, verify, fix and freeze, then the agent replay
        runtime.
-
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.

@@ -508,15 +508,12 @@ impl Rebuilder {
             source,
             ts: Some(iso8601_of(turn.received_at_ms)),
             request_id: Some(turn.id.clone()),
-            tool_use_id: None,
             agent_id: turn.agent_id.clone(),
             path: checkout.path,
             remote: checkout.remote,
             branch: checkout.branch,
             commit: checkout.commit,
             dirty: checkout.dirty,
-            command: None,
-            paths: Vec::new(),
         };
         let at = turn.received_at_ms;
         for checkout in git::codex_workspaces(&turn.request_headers) {
@@ -588,13 +585,7 @@ impl Rebuilder {
         let vocabulary = Vocabulary::of(&self.source);
         let tool_calls = tool_calls(vocabulary, &events);
         let subagents = linked(&ids, &firsts, &tool_calls);
-        let git = git_state(
-            &self.source,
-            &events,
-            &tool_calls,
-            self.git_headers,
-            self.cwd.as_deref(),
-        );
+        let git = git_state(&events, self.git_headers, self.cwd.as_deref());
         let project = git
             .as_ref()
             .and_then(|g| g.start.as_ref())
@@ -819,128 +810,16 @@ fn abandoned(events: &[Event]) -> Vec<usize> {
     left
 }
 
-/// What a stored document's own events say about its git state: everything
-/// but the request headers and system prompt, which only a rebuild sees. For
-/// reading evidence again from documents already stored
-/// (`examples/session-git.rs`).
-pub fn document_git_state(session: &Session) -> Option<GitState> {
-    git_state(
-        &session.source,
-        &session.events,
-        &session.tool_calls,
-        Vec::new(),
-        session.project.cwd.as_deref(),
-    )
-}
-
-/// What the session said about its git state: the headers' evidence, and
-/// what its commands showed, in order, with where it started.
+/// What the session declared about its git state: the headers' evidence on
+/// each opening request, and where it started. What its commands did is in
+/// the calls themselves, which task mining reads and checks against the repo
+/// mirror (`mining/`).
 fn git_state(
-    source: &str,
     events: &[Event],
-    tool_calls: &[ToolCall],
     headers: Vec<(u64, GitEvent)>,
     cwd: Option<&str>,
 ) -> Option<GitState> {
-    let mut found: Vec<GitEvent> = headers.into_iter().map(|(_, event)| event).collect();
-    // Which subagent made each call: a subagent may work in a worktree of its own.
-    let agent_of: HashMap<&str, &str> = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Assistant(reply) => reply.agent_id.as_deref().map(|agent| (reply, agent)),
-            _ => None,
-        })
-        .flat_map(|(reply, agent)| {
-            reply.blocks.iter().filter_map(move |block| match block {
-                ContentBlock::ToolUse { id, .. } => Some((id.as_str(), agent)),
-                _ => None,
-            })
-        })
-        .collect();
-    let working = |path: String, ts: Option<String>, agent: Option<String>| GitEvent {
-        source: GitSource::WorkingDirectory,
-        ts,
-        request_id: None,
-        tool_use_id: None,
-        agent_id: agent,
-        path: Some(path),
-        remote: None,
-        branch: None,
-        commit: None,
-        dirty: None,
-        command: None,
-        paths: Vec::new(),
-    };
-    for call in tool_calls {
-        let output = call
-            .result
-            .raw
-            .as_ref()
-            .map(output_text)
-            .unwrap_or_default();
-        let agent = agent_of.get(call.id.as_str()).map(|a| a.to_string());
-        let mut from_call = Vec::new();
-        // Claude Code's own worktree tools.
-        if call.result.ok {
-            from_call.extend(git::claude_code_worktree(&call.name, &output));
-        }
-        // Codex's commands come wrapped in its `exec` envelope; its header
-        // gives HEAD on every turn instead.
-        if call.action == CanonicalAction::Shell && source != "codex" {
-            let command = call.target.command.clone().or_else(|| {
-                call.input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-            if let Some(command) = command {
-                let workdir = call.input.get("workdir").and_then(Value::as_str);
-                from_call.extend(git::command_events(&command, &output, workdir));
-            }
-        }
-        for event in from_call {
-            found.push(GitEvent {
-                ts: call.ts.clone(),
-                tool_use_id: Some(call.id.clone()),
-                agent_id: agent.clone(),
-                ..event
-            });
-        }
-        // Claude Code says where it is now, after a worktree tool or a `cd`.
-        for path in git::working_directory_updates(&output) {
-            found.push(GitEvent {
-                tool_use_id: Some(call.id.clone()),
-                ..working(path, call.ts.clone(), agent.clone())
-            });
-        }
-    }
-    // And in a user message: a subagent's, for where it was started.
-    for event in events {
-        let Event::User(user) = event else { continue };
-        for block in &user.blocks {
-            if let ContentBlock::Text { text } = block {
-                for path in git::working_directory_updates(text) {
-                    found.push(working(path, user.ts.clone(), user.agent_id.clone()));
-                }
-            }
-        }
-    }
-    // In time order: ISO timestamps sort as text, and one without a time goes last.
-    found.sort_by(|a, b| match (&a.ts, &b.ts) {
-        (Some(a), Some(b)) => a.cmp(b),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    // A working directory said again, unchanged, in the same thread: once.
-    let mut here: HashMap<Option<String>, String> = HashMap::new();
-    found.retain(|event| {
-        if event.source != GitSource::WorkingDirectory {
-            return true;
-        }
-        let path = event.path.clone().unwrap_or_default();
-        here.insert(event.agent_id.clone(), path.clone()).as_deref() != Some(path.as_str())
-    });
+    let found: Vec<GitEvent> = headers.into_iter().map(|(_, event)| event).collect();
     // Claude Code's block is in its first user message, which every request re-sends.
     let block = events.iter().find_map(|event| match event {
         Event::User(user) if !user.is_sidechain => {
@@ -956,32 +835,6 @@ fn git_state(
         start,
         events: found,
     })
-}
-
-/// A tool's output as text: a string, the `stdout` and `stderr` of a shell
-/// result, or the text parts of a list.
-fn output_text(raw: &Value) -> String {
-    match raw {
-        Value::String(text) => text.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .map(|part| match part {
-                Value::String(text) => text.clone(),
-                other => other
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Value::Object(map) => ["stdout", "stderr", "output"]
-            .iter()
-            .filter_map(|key| map.get(*key).and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
 }
 
 /// The developer's first real prompt on the main thread, on one line: by
@@ -2927,7 +2780,7 @@ mod tests {
     /// working directory from its system prompt; what it did after is read off
     /// its commands.
     #[test]
-    fn a_claude_code_sessions_git_state_is_its_status_block_and_its_commands() {
+    fn a_claude_code_sessions_git_state_is_its_status_block_not_its_commands() {
         let status = "<system-reminder>\n# gitStatus\nCurrent branch: main\n\nMain branch (you will usually use this for PRs): main\n\nStatus:\nM src/a.rs\n\nRecent commits:\n6c66040 Merge pull request #77\n</system-reminder>";
         let ask = json!({"role": "user", "content": [{"type": "text", "text": status}, {"type": "text", "text": "fix the bug"}]});
         let commit = json!({"type": "tool_use", "id": "tu_c", "name": "Bash", "input": {"command": "git commit -am 'Fix it'"}});
@@ -2962,88 +2815,15 @@ mod tests {
                 dirty_files: vec!["src/a.rs".into()],
             })
         );
-        let made: Vec<(GitSource, Option<&str>, Option<&str>)> = git
-            .events
-            .iter()
-            .map(|e| (e.source, e.commit.as_deref(), e.tool_use_id.as_deref()))
-            .collect();
-        assert_eq!(
-            made,
-            [(GitSource::GitCommit, Some("1a2b3c4"), Some("tu_c"))]
-        );
+        // The commit its Bash call made is in the call itself: task mining
+        // reads the calls, and checks what they say against the mirror.
+        assert!(git.events.is_empty(), "{:?}", git.events);
         assert_eq!(
             (
                 session.project.cwd.as_deref(),
                 session.project.branch.as_deref()
             ),
             (Some("/Users/b/router"), Some("main"))
-        );
-    }
-
-    /// Claude Code in a worktree: `EnterWorktree` says where, its working
-    /// directory moves there, and a subagent's own announcement is its own.
-    #[test]
-    fn a_claude_code_worktree_and_each_working_directory_are_events() {
-        let enter = json!({"type": "tool_use", "id": "tu_w", "name": "EnterWorktree", "input": {"name": "pr-69"}});
-        let entered = "Created worktree at /Users/b/aivue/.claude/worktrees/pr-69 on branch worktree-pr-69. The session is now working in the worktree.\n\n<system-reminder>\n# Environment update\n - Primary working directory: /Users/b/aivue/.claude/worktrees/pr-69 (was /Users/b/aivue)\n</system-reminder>";
-        let spawn = json!({"type": "tool_use", "id": "tu_a", "name": "Agent", "input": {"prompt": "Review it.", "isolation": "worktree"}});
-        let mut sub = turn(
-            3_000,
-            json!([{"role": "user", "content": [
-                {"type": "text", "text": "<system-reminder>\n# Environment update\n - Primary working directory: /Users/b/aivue/.claude/worktrees/agent-a1 (was /Users/b/aivue)\n</system-reminder>"},
-                {"type": "text", "text": "Review it."}]}]),
-            &reply(json!([{"type": "text", "text": "Looks fine."}])),
-        );
-        sub.agent_id = Some("ag_1".into());
-        sub.turn_kind = Some("subagent".into());
-        let turns = vec![
-            turn(0, json!([ask()]), &reply(json!([enter.clone()]))),
-            turn(
-                2_000,
-                json!([ask(), {"role": "assistant", "content": [enter]},
-                       {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_w", "content": entered}]}]),
-                &reply(json!([spawn])),
-            ),
-            sub,
-        ];
-        let session = rebuild("claude-code", "s1", &turns).unwrap();
-        let events: Vec<_> = session
-            .git
-            .as_ref()
-            .expect("a git section")
-            .events
-            .iter()
-            .map(|e| {
-                (
-                    e.source,
-                    e.path.as_deref(),
-                    e.command.as_deref(),
-                    e.agent_id.as_deref(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            events,
-            [
-                (
-                    GitSource::GitWorktree,
-                    Some("/Users/b/aivue/.claude/worktrees/pr-69"),
-                    Some("EnterWorktree"),
-                    None
-                ),
-                (
-                    GitSource::WorkingDirectory,
-                    Some("/Users/b/aivue/.claude/worktrees/pr-69"),
-                    None,
-                    None
-                ),
-                (
-                    GitSource::WorkingDirectory,
-                    Some("/Users/b/aivue/.claude/worktrees/agent-a1"),
-                    None,
-                    Some("ag_1")
-                ),
-            ]
         );
     }
 
