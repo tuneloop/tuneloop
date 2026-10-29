@@ -1,6 +1,7 @@
 //! What stored session documents say about their git state, read again with
-//! this build's rules: how many sessions, events by source, and whether the
-//! worktrees sessions edited in are ones an earlier event put them in.
+//! this build's rules: how many sessions, events by source, and whether each
+//! edit into a worktree is where the session started or an earlier event put
+//! it.
 //!
 //! Reads `session_id<TAB>base64(gzipped document)` lines on stdin and prints
 //! counts only. Documents stay in memory.
@@ -66,17 +67,23 @@ fn main() {
             };
             *by_source.entry(detail).or_default() += 1;
         }
-        // Where each worktree is, from the events: created, entered, or moved into.
-        let known: Vec<(&str, String)> = git
-            .events
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.source,
-                    GitSource::GitWorktree | GitSource::WorkingDirectory
-                )
-            })
-            .filter_map(|e| Some((e.ts.as_deref().unwrap_or(""), e.path.clone()?)))
+        // Where each worktree is: where the session started (a document
+        // rebuilt at version 4 or later says), and the events that created,
+        // entered or moved into one.
+        let started = session.project.cwd.clone().map(|cwd| ("", cwd));
+        let known: Vec<(&str, String)> = started
+            .into_iter()
+            .chain(
+                git.events
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e.source,
+                            GitSource::GitWorktree | GitSource::WorkingDirectory
+                        )
+                    })
+                    .filter_map(|e| Some((e.ts.as_deref().unwrap_or(""), e.path.clone()?))),
+            )
             .collect();
         let subagent_calls: Vec<&str> = session
             .events
