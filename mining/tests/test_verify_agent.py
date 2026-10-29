@@ -116,14 +116,20 @@ def test_the_verifier_runs_its_commands_in_the_sandbox_and_answers_with_its_verd
     assert model.sent[0]["tools"] == ["bash", "verdict"]
 
 
-def test_a_verifier_out_of_turns_is_asked_for_its_verdict_with_only_that_tool():
+def test_a_verifier_out_of_turns_is_asked_for_its_verdict_and_runs_nothing_more():
+    """The tools stay as they were, so the conversation keeps reading from the cache."""
     box = Recorded()
-    model = Talking(reply(("bash", "ls")), reply(("bash", "ls")), reply(("verdict", VERDICT)))
+    model = Talking(reply(("bash", "ls")), reply(("bash", "ls")), reply(("bash", "pwd")), reply(("verdict", VERDICT)))
     got = verify_agent.judge(model, box, max_turns=2)
     assert got.result == VERDICT
-    assert model.sent[2]["tools"] == ["verdict"]
+    assert all(s["tools"] == ["bash", "verdict"] for s in model.sent)
     assert "no more commands" in model.sent[2]["messages"][-1]["content"][-1]["text"]
-    assert len(box.commands) == 2
+    assert box.commands == ["cd /tr/verify && ls", "cd /tr/verify && ls"]
+    refused = model.sent[3]["messages"][-1]["content"][0]
+    assert refused["tool_use_id"] == "b0" and "call verdict" in refused["content"]
+    model = Talking(*[reply(("bash", "ls"))] * 4)
+    with pytest.raises(ModelError, match="never called verdict"):
+        verify_agent.judge(model, Recorded(), max_turns=2)
 
 
 def test_a_verifier_that_stops_talking_without_a_verdict_is_asked_once():

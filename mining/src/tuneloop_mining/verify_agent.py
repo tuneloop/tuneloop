@@ -281,18 +281,19 @@ def _mark(messages: list[dict]) -> None:
 
 
 def judge(model, box, *, max_turns: int = MAX_TURNS, effort: str = "high", max_tokens: int = 32000) -> Judged:
-    """The verifier's conversation, to its verdict. Past `max_turns` it may
-    only answer; one that stops talking without answering is asked once."""
+    """The verifier's conversation, to its verdict. Past `max_turns` it is told
+    to answer, and a command it still asks for is not run; the tools stay as
+    they were, so every turn reads the conversation before it from the cache.
+    One that stops talking without answering is asked once."""
     messages = [{"role": "user", "content": [{"type": "text", "text": PROMPT}]}]
     used, calls, asked = Usage(), 0, False
-    for turn in range(max_turns + 1):
-        tools = [BASH, VERDICT]
+    for turn in range(max_turns + 2):
+        over = turn >= max_turns
         if turn == max_turns:
             messages[-1]["content"].append({"type": "text", "text": "You have no more commands: call verdict now, "
                                                                      "with what you found."})
-            tools = [VERDICT]
         _mark(messages)
-        reply = model.converse(SYSTEM, messages, tools, effort=effort, max_tokens=max_tokens)
+        reply = model.converse(SYSTEM, messages, [BASH, VERDICT], effort=effort, max_tokens=max_tokens)
         used = used.add(reply.usage)
         messages.append({"role": "assistant", "content": reply.blocks})
         uses = [b for b in reply.blocks if b.get("type") == "tool_use"]
@@ -308,8 +309,12 @@ def judge(model, box, *, max_turns: int = MAX_TURNS, effort: str = "high", max_t
         results = []
         for b in uses:
             command = (b.get("input") or {}).get("command") if b.get("name") == "bash" else None
-            text = _run(box, command) if isinstance(command, str) and command.strip() else "There is no such tool."
-            calls += 1
+            if over:
+                text = "No more commands: call verdict with what you found."
+            elif isinstance(command, str) and command.strip():
+                text, calls = _run(box, command), calls + 1
+            else:
+                text = "There is no such tool."
             results.append({"type": "tool_result", "tool_use_id": b["id"], "content": text})
         messages.append({"role": "user", "content": results})
     raise ModelError("the verifier never called verdict")
