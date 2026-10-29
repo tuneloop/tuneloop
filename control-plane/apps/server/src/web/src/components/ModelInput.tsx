@@ -43,10 +43,17 @@ export function ModelInput({
   const entry = entryAt(value, caret)
   const shown = open ? suggest(choices, open === 'filter' ? entry.text : '', entry.others) : []
   // The highlighted row: the one the keys or the mouse moved to; failing that,
-  // the top match for what is typed, or the model already there.
+  // the top match for what is typed, or the model already there. None when
+  // nothing matches, so Enter leaves what was typed alone.
   const moved = shown.findIndex((c) => c.ref === active)
   const index =
-    moved >= 0 ? moved : open === 'filter' && entry.text ? 0 : shown.findIndex((c) => c.ref === entry.text)
+    shown.length === 0
+      ? -1
+      : moved >= 0
+        ? moved
+        : open === 'filter' && entry.text
+          ? 0
+          : shown.findIndex((c) => c.ref === entry.text)
   const optionId = (i: number) => `${listId}-${i}`
   // Nothing matching is worth saying only of what was typed.
   const listed = open !== null && (shown.length > 0 || (open === 'filter' && entry.text !== ''))
