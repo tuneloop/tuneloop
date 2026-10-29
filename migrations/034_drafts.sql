@@ -29,8 +29,9 @@ alter table tr_snapshots add column if not exists ended jsonb;
 -- are in `tr_task_drafts`.
 create table if not exists tr_draft_jobs (
     org_id           text        not null,
-    -- The task, hashed from its span: the same for every snapshot and draft
-    -- version of it.
+    -- The task, hashed from its span and type (another classifier question
+    -- can type the same span otherwise, and that is another task): the same
+    -- for every snapshot and draft version of it.
     task_key         text        not null,
     -- The drafting code's version: a new one drafts every task again.
     draft_version    integer     not null,

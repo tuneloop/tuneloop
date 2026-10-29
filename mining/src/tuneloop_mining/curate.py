@@ -22,13 +22,12 @@ never curated.
 from __future__ import annotations
 
 import json
-import os
 
 from . import rules
-from .draft import Snapshot, answers
+from .draft import Snapshot, answers, loose_writes
 from .llm import Usage
 from .outside import command_of
-from .session import Call, Document, Run, Turn
+from .session import Call, Document, Run, Turn, applied
 from .spec import Reference, TaskSpec
 
 CURATE_VERSION = 1
@@ -213,18 +212,9 @@ def written_files(snap: Snapshot, task_calls: list[Call], blobs) -> dict[str, st
     the snapshot's (relative to it); outside every checkout (a plan in a temp
     folder), rebuilt from the task's own writes and edits (absolute)."""
     out = {rel: blobs.get(blob).decode("utf-8", "replace") for rel, blob in (snap.ended or {}).items()} if blobs else {}
-    for c in task_calls:
-        i = c.input if isinstance(c.input, dict) else {}
-        path = i.get("file_path") or i.get("filePath") or i.get("path")
-        if c.action != "file_write" or c.is_error or not isinstance(path, str) or not path.startswith("/") \
-                or snap.holding(os.path.normpath(path)):
-            continue
-        path = os.path.normpath(path)
-        if isinstance(i.get("content"), str):
-            out[path] = i["content"]
-        old, new = i.get("old_string") or i.get("oldString"), i.get("new_string") or i.get("newString")
-        if path in out and isinstance(old, str) and isinstance(new, str) and old in out[path]:
-            out[path] = out[path].replace(old, new, 1)
+    for path, c in loose_writes(task_calls, snap):
+        if (text := applied(out.get(path), c)) is not None:
+            out[path] = text
     return out
 
 

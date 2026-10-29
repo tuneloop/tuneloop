@@ -31,9 +31,9 @@ from dataclasses import dataclass
 from typing import Callable
 
 from . import rules
-from .outside import command_of, handles_credentials
+from .outside import command_of, handles_credentials, write_settled
 from .reach import External
-from .session import Call, Document, Turn
+from .session import Call, Document, Turn, path_of
 from .snapshot import CODE_TYPES
 from .spec import (SPEC_VERSION, CapturedCall, Input, Issue, Prefix, Provenance, Reference, ReplayMessage, Source,
                    TaskSpec)
@@ -215,7 +215,10 @@ def captured(calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict
             ext = External(f["kind"], f.get("what") or f["kind"], bool(f.get("write")))
         if ext is None or handles_credentials(call):
             continue  # not outside; or a recording that would carry credentials, which no task ships
-        write = writes.get(call.id, ext.write)
+        # The model's judgment; else the rules', where they settle it (and so never
+        # asked the model); else what the call's kind suggests.
+        settled = write_settled(call, ext)
+        write = writes[call.id] if call.id in writes else settled if settled is not None else ext.write
         rows.append((turn, in_task, call, ext, write, _scope(ext, call)))
     changed: dict[str, list] = {}  # system -> the writes that changed it: (index, in_task, scope)
     for i, (_, in_task, call, _, write, scope) in enumerate(rows):
@@ -242,15 +245,15 @@ def captured(calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict
 
 # --- the spec ---------------------------------------------------------------------------
 
-def _loose_writes(calls: list[Call], snap: Snapshot) -> list[str]:
-    """Files the task wrote outside every checkout (a plan in a temp folder)."""
+def loose_writes(calls: list[Call], snap: Snapshot) -> list[tuple[str, Call]]:
+    """The task's writes and edits of files outside every checkout (a plan in
+    a temp folder), each with the file's absolute path."""
     out = []
     for c in calls:
-        i = c.input if isinstance(c.input, dict) else {}
-        path = i.get("file_path") or i.get("filePath") or i.get("path")
-        if c.action == "file_write" and not c.is_error and isinstance(path, str) and path.startswith("/") \
+        path = path_of(c)
+        if c.action == "file_write" and not c.is_error and path and path.startswith("/") \
                 and not snap.holding(os.path.normpath(path)):
-            out.append(os.path.normpath(path))
+            out.append((os.path.normpath(path), c))
     return out
 
 
@@ -283,7 +286,7 @@ def draft(doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], pr
     if cand.task_type in CODE_TYPES and snap.reference:
         reference = Reference("code", "snapshot", snap.reference)
     else:
-        files = sorted({*(snap.ended or {}), *_loose_writes(task_calls, snap)})
+        files = sorted({*(snap.ended or {}), *(path for path, _ in loose_writes(task_calls, snap))})
         reference = Reference("text", "raw", {"final_answer": rules.redact(final), "final_answer_chars": len(final),
                                               "files": files})
     return TaskSpec(

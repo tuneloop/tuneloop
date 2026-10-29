@@ -108,3 +108,22 @@ def test_a_batch_the_model_declines_is_asked_one_call_at_a_time():
     got = classify(model, PROJECT, calls, set(), set())
     assert [(f["tool_id"], f["outside"], f["why"]) for f in got.classes] == [
         ("a", False, "edits"), ("b", False, "the model declined to classify it")]
+
+
+def test_a_call_the_answer_leaves_out_is_a_failure_to_ask_again_not_a_silence():
+    calls = [shell("python3 a.py", tid="a"), shell("python3 b.py", tid="b"),
+             shell("kubectl exec db-0 -- sh -c './fix.sh'", "fixed", tid="k")]
+    model = Scripted({"calls": [{"id": "a", "outside": False, "kind": "none", "write": False, "what": "", "why": "edits"}]},
+                     {"calls": []})
+    got = classify(model, PROJECT, calls, set(), set())
+    assert [f["tool_id"] for f in got.classes] == ["a"]
+    assert got.writes == []
+    assert len(got.failed) == 2 and "b" in got.failed[0] and "k" in got.failed[1]
+
+
+def test_a_script_the_session_trimmed_is_read_as_trimmed():
+    files = Files()
+    files.see(write("/tmp/s/probe.py", "import sqlite3\nprint(1)\n"), "/x")
+    files.see(Call("e", "Edit", "file_write", {"file_path": "/tmp/s/probe.py", "old_string": "import sqlite3\n",
+                                                "new_string": ""}, "", False, 0.0, None, 0), "/x")
+    assert files.scripts(shell("python3 /tmp/s/probe.py"), "/x") == {"/tmp/s/probe.py": "print(1)\n"}

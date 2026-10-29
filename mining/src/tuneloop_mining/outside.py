@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from . import rules
 from .llm import Declined, ModelError, Usage
 from .reach import External, runs_code
-from .session import Call
+from .session import Call, applied, path_of
 
 VERSION = 1
 WRITE_VERSION = 1
@@ -151,17 +151,13 @@ class Files:
         return w if isinstance(w, str) and w else cwd or "/"
 
     def see(self, call: Call, cwd: str) -> None:
-        here, i = self._here(call, cwd), call.input if isinstance(call.input, dict) else {}
+        here = self._here(call, cwd)
         if call.action == "file_write" and not call.is_error:
-            raw = i.get("file_path") or i.get("filePath") or i.get("path")
-            if not isinstance(raw, str):
+            if (raw := path_of(call)) is None:
                 return
             path = os.path.normpath(os.path.join(here, raw))
-            if isinstance(i.get("content"), str):
-                self.content[path] = i["content"]
-            old, new = i.get("old_string") or i.get("oldString"), i.get("new_string") or i.get("newString")
-            if isinstance(old, str) and isinstance(new, str) and path in self.content:
-                self.content[path] = self.content[path].replace(old, new, 1)
+            if (text := applied(self.content.get(path), call)) is not None:
+                self.content[path] = text
         elif call.action == "shell":
             for path, content, append in heredoc_writes(command_of(call), here):
                 self.content[path] = (self.content.get(path, "") + content) if append else content
@@ -322,12 +318,17 @@ def _class_row(call_id: str, f: dict) -> dict:
             "write": bool(f.get("write")), "what": f.get("what") or "", "why": f.get("why") or ""}
 
 
+LEFT_OUT = "the model's answer left it out"
+
+
 def _ask_batches(found: Found, batches: list[list], ask, decline_row) -> list[dict]:
     """Each batch's answers; a batch the model declines is asked one call at a
     time, and a call it still declines gets `decline_row`, so it is not asked
-    again. A batch with no answer is left for next time."""
+    again. A batch with no answer, or a call its answer leaves out, is a
+    failure: asked again next time."""
     rows = []
     for batch in batches:
+        errors: dict[str, str] = {}  # a call asked alone that got no answer, and why
         try:
             answers = ask(batch)
         except Declined:
@@ -338,11 +339,12 @@ def _ask_batches(found: Found, batches: list[list], ask, decline_row) -> list[di
                 except Declined:
                     answers[_id(one)] = decline_row(one)
                 except ModelError as e:
-                    found.failed.append(f"{_id(one)}: {e}"[:300])
+                    errors[_id(one)] = str(e)
         except ModelError as e:
             found.failed.append(f"{len(batch)} calls: {e}"[:300])
             continue
         rows += [answers[_id(x)] for x in batch if _id(x) in answers]
+        found.failed += [f"{_id(x)}: {errors.get(_id(x), LEFT_OUT)}"[:300] for x in batch if _id(x) not in answers]
     return rows
 
 

@@ -135,7 +135,10 @@ class Model:
                                        timeout=(30, self.timeout)) as r:
                     if r.status_code != 200:
                         raise Refused(r.status_code, _message(r))
-                    return _read(r.iter_lines(decode_unicode=True))
+                    # UTF-8 whatever the headers say: `requests` takes a bare
+                    # `text/event-stream` for ISO-8859-1. No newline byte occurs
+                    # inside a UTF-8 character, so lines split safely as bytes.
+                    return _read(line.decode("utf-8") for line in r.iter_lines())
             except (Refused, requests.ConnectionError, requests.Timeout) as e:
                 if attempt == self.retries or (isinstance(e, Refused) and e.status not in RETRIED):
                     if isinstance(e, Refused):

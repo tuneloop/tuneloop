@@ -67,3 +67,9 @@ def test_a_subagents_task_is_curated_from_its_run():
     assert "The task is the subagent run ag1" in model.asked[0]["prompt"]
     assert "REPORT (in full):\nThe docs say X." in model.asked[0]["context"][1]
     assert TOOLS["text"]["name"] == "write_reference"
+
+
+def test_a_deletion_is_kept_when_a_file_is_rebuilt():
+    calls = [call("Write", "file_write", file_path="/tmp/plan.md", content="keep\nremove\n"),
+             call("Edit", "file_write", file_path="/tmp/plan.md", old_string="remove\n", new_string="")]
+    assert written_files(Snapshot(**{**SNAP.__dict__, "ended": {}}), calls, None) == {"/tmp/plan.md": "keep\n"}

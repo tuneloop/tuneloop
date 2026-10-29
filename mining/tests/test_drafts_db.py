@@ -1,5 +1,6 @@
 """Claiming and keeping drafts, against a real Postgres (TUNELOOP_TEST_DATABASE_URL)."""
 
+import hashlib
 import json
 
 import pytest
@@ -106,3 +107,21 @@ def test_what_classify_calls_found_comes_back_per_session(conn):  # noqa: F811
     assert got.classes == {"a": {"outside": True, "kind": "local-db-read", "write": False, "what": "db"}}
     assert got.writes == {"k": True}
     assert db.findings(conn, "o2", "s1").classified == set(), "another organization's are not here"
+
+
+def test_the_drafted_task_is_the_datasets_own_candidate_not_an_older_questions(conn):  # noqa: F811
+    seed(conn)
+    with_model(conn)
+    # The older question's candidate is stored first, as it would have been.
+    conn.execute("delete from tr_candidates where first_request_id = 's1-r1'")
+    candidate = ("insert into tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns, "
+                 "task_type, labels, fingerprint, segmenter_version) values ('o1', 's1', 'main', 's1-r1', 's1-r1', %s, "
+                 "%s, %s, %s, 1)")
+    conn.execute(candidate, (3, "coding:explore", '{"task_type": "coding:explore"}', "fa_old"))  # sorts first
+    conn.execute(candidate, (1, "coding:implement", "{}", "fp"))
+    snapshotted(conn, n=1)
+    job = db.claim_draft(conn, draft_version=1, snapshot_version=SNAPSHOT_VERSION)
+    assert (job.task_type, job.turns, job.labels) == ("coding:implement", 1, {})
+    # A task is its span and its type: another question's type for the span is another task.
+    span_and_type = "|".join(["s1", "main", "s1-r1", "s1-r1", "coding:implement"])
+    assert job.task_key == hashlib.sha256(span_and_type.encode()).hexdigest()[:24]

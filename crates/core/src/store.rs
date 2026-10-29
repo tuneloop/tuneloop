@@ -700,10 +700,6 @@ impl Store {
                        and q.turn_kind in ('user', 'subagent')
                        and q.org_id = $1
                        and {bound}
-                       -- The mining model's own calls, on the organization's
-                       -- Mining key: mining's questions, not a developer's.
-                       and not exists (select 1 from org_sandbox m
-                                        where m.org_id = q.org_id and m.mining_key_id = q.key_id)
                      order by q.received_at
                      limit $2
                      for update skip locked
@@ -2940,38 +2936,6 @@ mod postgres_backed {
             "beta's worker is mid-flight on this row; sweeping it would pay for a \
              second classification of it"
         );
-    }
-
-    /// The mining model's own calls (classify-calls, curate) come through the
-    /// gateway on the organization's Mining key and look like turns. They are
-    /// mining's questions, not a developer's, so labelling them would spend
-    /// the classifier on traffic no routing rule is about.
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn the_mining_models_own_calls_are_not_labelled() {
-        let (store, _schema) = migrated().await;
-        org(&store, "org_alpha").await;
-        queued(&store, "req_developer", "org_alpha", 60).await;
-        queued(&store, "req_mining", "org_alpha", 60).await;
-        store
-            .client
-            .batch_execute(
-                "update requests set key_id = 'k_mining' where id = 'req_mining';
-                 update requests set key_id = 'k_developer' where id = 'req_developer';
-                 insert into org_sandbox (org_id, provider, mining_model, mining_key_id, updated_by)
-                 values ('org_alpha', 'docker', 'bedrock/claude-opus-5-5', 'k_mining', 'u');",
-            )
-            .await
-            .expect("seeding");
-        let claimed = store
-            .claim_for_classification("org_alpha", ClassifyScope::Since(std::time::UNIX_EPOCH), 20)
-            .await
-            .expect("claiming");
-        assert_eq!(
-            claimed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
-            ["req_developer"]
-        );
-        assert_eq!(status_of(&store, "req_mining").await, None);
     }
 
     /// The claim reaches back only as far as it is told to. The queue is every

@@ -119,3 +119,16 @@ def test_a_subagents_run_is_its_brief_its_calls_and_its_report():
                            "blocks": [{"type": "text", "text": "looks fine"}]})
     run = Document(d).run("ag1")
     assert (run.brief, run.report, ids(run.calls), run.spawn.id) == ("review", "looks fine", ["c4"], "c3")
+
+
+def test_a_write_sets_a_file_and_an_edit_changes_it_even_to_nothing():
+    from tuneloop_mining.session import Call, applied, path_of
+    c = lambda **inp: Call("x", "Edit", "file_write", inp, "", False, 1.0, None, 0)
+    assert applied(None, c(file_path="/p", content="keep\nremove\n")) == "keep\nremove\n"
+    assert applied("keep\nremove\n", c(file_path="/p", old_string="remove\n", new_string="")) == "keep\n"
+    assert applied("a a", c(filePath="/p", oldString="a", newString="b")) == "b a", "opencode's names"
+    assert applied("a a", c(file_path="/p", old_string="a", new_string="b", replace_all=True)) == "b b"
+    assert applied(None, c(file_path="/p", old_string="a", new_string="b")) is None, "an edit of a file never seen"
+    assert applied("x", c(file_path="/p", old_string="a", new_string="b")) == "x", "an edit that doesn't fit"
+    assert [path_of(c(file_path="/a")), path_of(c(filePath="/b")), path_of(c(path="/c")), path_of(c(path=3))] == \
+        ["/a", "/b", "/c", None]

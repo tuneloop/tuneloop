@@ -22,8 +22,8 @@ def stream(*blocks, stop="tool_use", usage=(100, 20, 60, 10)):
     for i, b in enumerate(blocks):
         if b[0] == "tool":
             start, delta = {"type": "tool_use", "id": f"t{i}", "name": b[1], "input": {}}, \
-                [{"type": "input_json_delta", "partial_json": json.dumps(b[2])[:5]},
-                 {"type": "input_json_delta", "partial_json": json.dumps(b[2])[5:]}]
+                [{"type": "input_json_delta", "partial_json": json.dumps(b[2], ensure_ascii=False)[:5]},
+                 {"type": "input_json_delta", "partial_json": json.dumps(b[2], ensure_ascii=False)[5:]}]
         elif b[0] == "thinking":
             start, delta = {"type": "thinking", "thinking": ""}, [{"type": "thinking_delta", "thinking": b[1]}]
         else:
@@ -33,7 +33,8 @@ def stream(*blocks, stop="tool_use", usage=(100, 20, 60, 10)):
         events.append(("content_block_stop", {"type": "content_block_stop", "index": i}))
     events += [("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": out}}),
                ("message_stop", {"type": "message_stop"})]
-    return 200, "".join(f"event: {e}\ndata: {json.dumps(d)}\n\n" for e, d in events)
+    # Raw UTF-8, as a model's text arrives, under a bare `text/event-stream`.
+    return 200, "".join(f"event: {e}\ndata: {json.dumps(d, ensure_ascii=False)}\n\n" for e, d in events)
 
 
 def refused(message, status=400):
@@ -147,3 +148,10 @@ def test_the_setup_check_asks_once_with_no_dataset(gateway):
     model(url, dataset=None).ping()
     assert "x-tuneloop-dataset" not in sent[0]["headers"]
     assert sent[0]["body"]["max_tokens"] <= 16
+
+
+def test_text_beyond_ascii_comes_through_whole(gateway):
+    url, replies, _ = gateway
+    said = "café — 日本語 · naïve"
+    replies.append(stream(("text", said), ("tool", "answer", {"x": said})))
+    assert model(url).structured("sys", [], "p", TOOL).data == {"x": said}

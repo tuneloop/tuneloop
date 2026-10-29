@@ -648,7 +648,6 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     **through the gateway** on a "Mining" key minted for the admin who saved
     it, each call tagged with its dataset (`x-tuneloop-dataset`). So the
     gateway prices it, and a dataset's model spend is summed from `requests`.
-    `router classify` leaves those calls unlabelled.
   - **Next steps (from 2026-10-29), in order:**
     1. **Deploy #89's rebuild** (every prod session at version 4); then read
        the starts back from `sessions`, and how many start dirty.

@@ -221,7 +221,7 @@ with next as (
     select c.org_id, c.session_id, c.agent_id, c.first_request_id, c.last_request_id, s.key as snapshot_key,
            d.id as dataset_id,
            left(encode(sha256(convert_to(concat_ws('|', c.session_id, c.agent_id, c.first_request_id,
-                                                   c.last_request_id), 'UTF8')), 'hex'), 24) as task_key
+                                                   c.last_request_id, c.task_type), 'UTF8')), 'hex'), 24) as task_key
     from datasets d
     join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
     join tr_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
@@ -265,9 +265,14 @@ def claim_draft(conn: psycopg.Connection, draft_version: int, snapshot_version: 
     if not row:
         return None
     job = DraftJob(*row)
-    cand = conn.execute("select task_type, turns, labels from tr_candidates where org_id = %s and session_id = %s "
-                        "and agent_id = %s and first_request_id = %s and last_request_id = %s limit 1",
-                        (job.org_id, job.session_id, job.agent_id, job.first_request_id, job.last_request_id)).fetchone()
+    # The candidate under the dataset's question: an older question's for the same span is another task.
+    cand = conn.execute(
+        "select c.task_type, c.turns, c.labels from tr_candidates c "
+        "join datasets d on d.org_id = c.org_id and d.id = %s "
+        "and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version "
+        "where c.org_id = %s and c.session_id = %s and c.agent_id = %s and c.first_request_id = %s "
+        "and c.last_request_id = %s",
+        (job.dataset_id, job.org_id, job.session_id, job.agent_id, job.first_request_id, job.last_request_id)).fetchone()
     if cand:
         job.task_type, job.turns, job.labels = cand
     return job

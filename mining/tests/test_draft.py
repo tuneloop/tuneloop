@@ -175,3 +175,15 @@ def test_a_worktree_the_replay_found_is_a_checkout_at_its_own_commit():
     present = lambda base, rel: (base, rel) in {("c0", "src/api.ts"), ("c1", "lib.ts")}
     issues = [i.detail for i in input_issues(f"see @{wt}/lib.ts @{wt}/made.ts @{wt}/src/api.ts @src/api.ts", snap, present)]
     assert issues == [".claude/worktrees/fix/src/api.ts"], "the worktree's own commit, not the main checkout's"
+
+
+def test_a_write_the_rules_settle_is_a_write_in_the_playback_windows():
+    """`gh api -f` sends: the rules settle it as a write (so classify-calls never
+    asks), though the shell rule alone calls it a read."""
+    shell_call = lambda tid, cmd: Call(tid, "Bash", "shell", {"command": cmd}, "{}", False, 1.0, None, 0)
+    calls = [(1, True, shell_call("w", "gh api repos/o/r/issues -f title=bug")),
+             (1, True, shell_call("r", "gh api repos/o/r/issues"))]
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {})}
+    assert got == {"w": (True, ""), "r": (False, "after the task's own write to github")}
+    # The model's judgment, where there is one, still decides.
+    assert captured(calls, {}, {"w": False})[1].withheld == ""

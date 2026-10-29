@@ -86,6 +86,32 @@ def text_of(event: dict) -> str:
     return "\n".join(b.get("text") or "" for b in event.get("blocks") or [] if b.get("type") == "text")
 
 
+def _given(i: dict, *names):
+    """The first of these fields an input has, even an empty one: an edit's
+    new text is `""` when it deletes."""
+    return next((i[n] for n in names if n in i), None)
+
+
+def path_of(call: Call) -> str | None:
+    """The file a call names: `file_path` (Claude Code), `filePath` (opencode), `path`."""
+    raw = _given(call.input if isinstance(call.input, dict) else {}, "file_path", "filePath", "path")
+    return raw if isinstance(raw, str) and raw else None
+
+
+def applied(text: str | None, call: Call) -> str | None:
+    """A file's text after a Write or an Edit call: a Write's content; an
+    Edit's old text replaced, every match with `replace_all`, by its new text,
+    which is empty for a deletion. An Edit of a file not seen yet is None, and
+    one whose old text isn't there leaves it as it was."""
+    i = call.input if isinstance(call.input, dict) else {}
+    if isinstance(i.get("content"), str):
+        return i["content"]
+    old, new = _given(i, "old_string", "oldString"), _given(i, "new_string", "newString")
+    if text is None or not isinstance(old, str) or not old or not isinstance(new, str):
+        return text
+    return text.replace(old, new, -1 if i.get("replace_all") or i.get("replaceAll") else 1)
+
+
 def result_text(raw) -> str:
     """A tool result as the model saw it: a string, content blocks, or an
     agent's own object (stdout and stderr)."""
