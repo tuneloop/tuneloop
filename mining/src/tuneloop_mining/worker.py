@@ -52,7 +52,6 @@ from .spec import Provenance
 from .start import StartError, home_of, resolve
 
 VERSION = snapshot.VERSION
-SETTLE_S = 60  # a key the control plane minted reaches the gateway on its next reconcile pass, every 30s
 
 
 @dataclass
@@ -226,7 +225,7 @@ def check_setups(conn, key: ConfigKey | None, settings: Settings, provider_of=pr
                  model_of=model_for_setup) -> None:
     """Each setup saved since the last check, once its key can be live: does
     its provider answer, and does its mining model?"""
-    for setup in db.unchecked(conn, settle_s=SETTLE_S):
+    for setup in db.unchecked(conn, settle_s=db.SETTLE_S):
         problems = []
         try:
             provider_of(setup, key).check()

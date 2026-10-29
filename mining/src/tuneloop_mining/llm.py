@@ -113,7 +113,8 @@ class Model:
             used = used.add(reply.usage)
             if reply.stop_reason == "refusal":
                 raise Declined(f"{self.model} declined the request")
-            call = next((b for b in reply.blocks if b["type"] == "tool_use" and b.get("name") == tool["name"]), None)
+            call = next((b for b in reply.blocks if b["type"] == "tool_use" and b.get("name") == tool["name"]
+                         and not b.get("cut")), None)
             if call is not None:
                 return Answer(call["input"], used)
             if reply.stop_reason == "max_tokens" and not grown:  # thinking counts against the limit
@@ -179,8 +180,7 @@ def _read(lines) -> Reply:
                 b["text"] = b.get("text", "") + d["text"]
         elif kind == "content_block_stop":
             if event["index"] in partial:
-                text = "".join(partial.pop(event["index"]))
-                blocks[event["index"]]["input"] = json.loads(text) if text else {}
+                blocks[event["index"]]["partial_json"] = "".join(partial.pop(event["index"]))
         elif kind == "message_delta":
             stop = event["delta"].get("stop_reason") or stop
             # The final count, as Anthropic reports it; a translated stream may restate the input too.
@@ -190,4 +190,17 @@ def _read(lines) -> Reply:
                           u.get("cache_creation_input_tokens") or usage.cache_write)
         elif kind == "error":
             raise ModelError(f"the stream ended in an error: {event['error'].get('message')}")
+    # A tool call's input is read once the reply says why it stopped: one cut
+    # off at the token limit stops part way through its JSON.
+    for b in blocks.values():
+        raw = b.pop("partial_json", None)
+        if raw is None:
+            continue
+        if stop == "max_tokens":
+            b["cut"] = True
+            continue
+        try:
+            b["input"] = json.loads(raw) if raw else {}
+        except ValueError:
+            raise ModelError(f"a tool call's input is not JSON: {raw[:200]}") from None
     return Reply([blocks[i] for i in sorted(blocks)], stop, usage)

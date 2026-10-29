@@ -529,6 +529,18 @@ def test_the_task_phase_keeps_the_text_files_it_changed_as_they_ended(drv, tmp_p
     assert json.loads(out["ended.json"]) == {"a.md": "# A, written\n", "docs/new.md": "new\n"}
 
 
+def test_files_named_beyond_plain_ascii_are_kept_as_they_ended(drv, tmp_path):
+    """git quotes such names in its default listing: read unquoted, they are found."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    make_repo(app, {"résumé.md": "old\n", "notes with space.md": "old\n"})
+    task = numbered(
+        {"kind": "write", "tool": "Write", "path": str(app / "résumé.md"), "content": "new\n"},
+        {"kind": "write", "tool": "Write", "path": str(app / "notes with space.md"), "content": "new\n"},
+    )
+    out = drive(root, {**plan(app, task, [checkout(app)], phase="task"), "task_checkout": str(app)})
+    assert json.loads(out["ended.json"]) == {"résumé.md": "new\n", "notes with space.md": "new\n"}
+
+
 def test_the_phase_before_the_task_then_the_task_itself_end_to_end(drv, tmp_path):
     root, app, notes = tmp_path / "rerun", tmp_path / "app", tmp_path / "home" / "notes.md"
     first = make_repo(app, {"a.py": "x = 1\n", "b.py": "b = 1\n"})

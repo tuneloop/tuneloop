@@ -127,3 +127,11 @@ def test_a_script_the_session_trimmed_is_read_as_trimmed():
     files.see(Call("e", "Edit", "file_write", {"file_path": "/tmp/s/probe.py", "old_string": "import sqlite3\n",
                                                 "new_string": ""}, "", False, 0.0, None, 0), "/x")
     assert files.scripts(shell("python3 /tmp/s/probe.py"), "/x") == {"/tmp/s/probe.py": "print(1)\n"}
+
+
+def test_a_shell_line_is_settled_by_every_part_of_it_not_its_first():
+    cases = {"kubectl get deployments && kubectl apply -f deploy.yaml": True,
+             "kubectl get pods && kubectl describe pod web-0": False,
+             "kubectl get pods; kubectl exec db-0 -- sh -c './fix.sh'": None}
+    got = {c: write_settled(shell(c), rules.outside("Bash", "shell", c)) for c in cases}
+    assert got == cases

@@ -238,7 +238,7 @@ def test_a_snapshotted_task_is_drafted_and_its_text_reference_curated(conn, mirr
     root, commit = mirrors
     ready_session(conn, commit)
     conn.execute("update tr_candidates set task_type = 'coding:explore' where first_request_id = 's1-r2'")
-    with_mining_model(conn)
+    with_mining_model(conn, minutes_ago=2)
     key = db.snapshot_key("s1", "main", "s1-r2", "s1-r2", "coding:explore", "docker", None, snapshot.VERSION)
     conn.execute("insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, "
                  "provider, status, version, state, ended, summary) values ('o1', %s, 's1', 'main', 's1-r2', 's1-r2', "

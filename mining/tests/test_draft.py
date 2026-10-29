@@ -187,3 +187,21 @@ def test_a_write_the_rules_settle_is_a_write_in_the_playback_windows():
     assert got == {"w": (True, ""), "r": (False, "after the task's own write to github")}
     # The model's judgment, where there is one, still decides.
     assert captured(calls, {}, {"w": False})[1].withheld == ""
+
+
+def test_a_task_opened_by_a_request_that_placed_two_messages_starts_with_both():
+    d = document()
+    at = next(i for i, e in enumerate(d["events"]) if e.get("requestId") == "r2")
+    d["events"].insert(at + 1, user("r2", 10, "and keep it backwards compatible"))
+    spec = draft(Document(d), MAIN, SNAP, OPENINGS, lambda base, rel: True, {}, {})
+    assert spec.input.text.startswith("add the endpoint in @src/api.ts")
+    assert spec.input.text.endswith("and keep it backwards compatible")
+    assert (spec.prefix.turns, [m.request_id for m in spec.replay]) == (1, ["r3"])
+
+
+def test_a_read_after_a_shell_line_that_also_wrote_is_withheld():
+    shell_call = lambda tid, cmd: Call(tid, "Bash", "shell", {"command": cmd}, "ok", False, 1.0, None, 0)
+    calls = [(1, True, shell_call("d", "kubectl get deployments && kubectl apply -f deploy.yaml")),
+             (1, True, shell_call("g", "kubectl get deployments"))]
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {})}
+    assert got == {"d": (True, ""), "g": (False, "after the task's own write to infra")}

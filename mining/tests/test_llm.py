@@ -20,7 +20,10 @@ def stream(*blocks, stop="tool_use", usage=(100, 20, 60, 10)):
         "usage": {"input_tokens": inp, "output_tokens": 1, "cache_read_input_tokens": read,
                   "cache_creation_input_tokens": wrote}}}), ("ping", {"type": "ping"})]
     for i, b in enumerate(blocks):
-        if b[0] == "tool":
+        if b[0] == "cut":  # a tool call the reply ran out of room in: its JSON stops part way
+            start, delta = {"type": "tool_use", "id": f"t{i}", "name": b[1], "input": {}}, \
+                [{"type": "input_json_delta", "partial_json": b[2]}]
+        elif b[0] == "tool":
             start, delta = {"type": "tool_use", "id": f"t{i}", "name": b[1], "input": {}}, \
                 [{"type": "input_json_delta", "partial_json": json.dumps(b[2], ensure_ascii=False)[:5]},
                  {"type": "input_json_delta", "partial_json": json.dumps(b[2], ensure_ascii=False)[5:]}]
@@ -109,6 +112,21 @@ def test_a_reply_cut_off_at_its_limit_gets_twice_the_room(gateway):
     replies += [stream(("text", "long"), stop="max_tokens"), stream(("tool", "answer", {"x": 2}))]
     assert model(url).structured("sys", [], "p", TOOL, max_tokens=1000).data == {"x": 2}
     assert sent[1]["body"]["max_tokens"] == 2000
+
+
+def test_a_tool_call_cut_off_at_the_limit_is_asked_again_with_twice_the_room(gateway):
+    url, replies, sent = gateway
+    replies += [stream(("cut", "answer", '{"x": "a long refer'), stop="max_tokens"),
+                stream(("tool", "answer", {"x": "a long reference"}))]
+    assert model(url).structured("sys", [], "p", TOOL, max_tokens=1000).data == {"x": "a long reference"}
+    assert [r["body"]["max_tokens"] for r in sent] == [1000, 2000]
+
+
+def test_a_tool_call_whose_input_is_not_json_is_an_error_not_a_crash(gateway):
+    url, replies, _ = gateway
+    replies.append(stream(("cut", "answer", '{"x": '), stop="tool_use"))
+    with pytest.raises(ModelError, match="not JSON"):
+        model(url).structured("sys", [], "p", TOOL)
 
 
 def test_a_refusal_is_an_error_not_an_answer(gateway):

@@ -198,6 +198,9 @@ def finish_session_snapshot(conn: psycopg.Connection, org_id: str, key: str, *, 
 # --- drafts (migration 034) ----------------------------------------------------------
 
 MAX_DRAFTS = 4  # draft runs at once per organization: each asks its model, and none needs a sandbox
+# How long after a setup is saved before its Mining key is used: a key the
+# control plane minted reaches the gateway on its next reconcile pass, every 30s.
+SETTLE_S = 60
 
 
 @dataclass
@@ -227,6 +230,7 @@ with next as (
     join tr_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
                         and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
     join org_sandbox o on o.org_id = d.org_id and o.mining_model is not null and o.mining_key is not null
+                      and o.updated_at <= now() - make_interval(secs => %(settle)s)
     -- The snapshot the snapshot claim makes for it now: with this provider, at this version.
     join tr_snapshots s on s.org_id = c.org_id and s.key = """ + _SNAPSHOT_KEY.format(version="snapshots") + """
                        and s.status = 'ok'
@@ -257,11 +261,13 @@ returning org_id, task_key, draft_version, session_id, agent_id, first_request_i
 
 
 def claim_draft(conn: psycopg.Connection, draft_version: int, snapshot_version: int, lease_s: int = 3600,
-                cap_attempts: int = MAX_ATTEMPTS, per_org: int = MAX_DRAFTS) -> DraftJob | None:
+                cap_attempts: int = MAX_ATTEMPTS, per_org: int = MAX_DRAFTS,
+                settle_s: int = SETTLE_S) -> DraftJob | None:
     """The next task to draft, claimed: one of a ready dataset whose snapshot
-    is ok, in an organization that has chosen its mining model."""
+    is ok, in an organization that has chosen its mining model, saved long
+    enough ago for its key to work."""
     row = conn.execute(_CLAIM_DRAFT, {"version": draft_version, "snapshots": snapshot_version, "lease": lease_s,
-                                      "cap": cap_attempts, "per_org": per_org}).fetchone()
+                                      "cap": cap_attempts, "per_org": per_org, "settle": settle_s}).fetchone()
     if not row:
         return None
     job = DraftJob(*row)

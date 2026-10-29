@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from . import rules
 from .mirror import Mirror
 from .reach import segments
-from .session import Call, unix
+from .session import Call, edit_pairs, unix
 
 _COMMIT_LINE = re.compile(r"^\[([^\]\s]+)(?: \(root-commit\))? ([0-9a-f]{7,40})\]", re.M)
 _PULL = re.compile(r"^\s*(?:cd\s+(\"[^\"]+\"|'[^']+'|\S+)\s*&&\s*)?git\s+pull\b[^;&|\n]*$")
@@ -153,19 +153,13 @@ def _edit(call: Call, ctx: Context) -> dict:
     if isinstance(i.get("content"), str):
         return {"kind": "write", "path": path, "content": i["content"]}
 
-    def pair(e: dict) -> tuple:
-        old = e.get("old_string", e.get("oldString", e.get("oldText")))
-        new = e.get("new_string", e.get("newString", e.get("newText")))
-        return old, new, bool(e.get("replace_all") or e.get("replaceAll"))
-
+    pairs = edit_pairs(i)
+    if pairs is None:
+        return {"kind": "skip", "why": f"an edit the replay can't read ({call.name})"}
     if isinstance(i.get("edits"), list):
-        edits = [dict(zip(("old", "new", "replace_all"), pair(e))) for e in i["edits"] if isinstance(e, dict)]
-        if all(isinstance(e["old"], str) and isinstance(e["new"], str) for e in edits):
-            return {"kind": "edit", "path": path, "edits": edits}
-    old, new, every = pair(i)
-    if isinstance(old, str) and isinstance(new, str):
-        return {"kind": "edit", "path": path, "old": old, "new": new, "replace_all": every}
-    return {"kind": "skip", "why": f"an edit the replay can't read ({call.name})"}
+        return {"kind": "edit", "path": path, "edits": [dict(zip(("old", "new", "replace_all"), p)) for p in pairs]}
+    (old, new, every), = pairs
+    return {"kind": "edit", "path": path, "old": old, "new": new, "replace_all": every}
 
 
 def _read(call: Call, ctx: Context) -> dict:

@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 
 from . import rules
 from .llm import Declined, ModelError, Usage
-from .reach import External, runs_code
+from .reach import External, each, runs_code
 from .session import Call, applied, path_of
 
 VERSION = 1
@@ -221,7 +221,10 @@ _GH_API_SENDS = re.compile(r"\s(-X|--method)\s*(POST|PUT|PATCH|DELETE)|\s-(f|F)\
 
 
 def write_settled(call: Call, ext: External) -> bool | None:
-    """Whether a recorded call wrote, when rules can tell; None leaves it to the model."""
+    """Whether a recorded call wrote, when rules can tell; None leaves it to
+    the model. A shell line is judged by every part of it that reaches
+    outside: any that writes makes it a write, and only when every one is a
+    settled read is it a read."""
     if ext.kind in ("registry", "web"):
         return False  # a package lookup, a web fetch or search: reads
     if ext.kind.startswith("mcp:"):
@@ -229,7 +232,18 @@ def write_settled(call: Call, ext: External) -> bool | None:
         return False if verb in _READ_VERBS else True if verb in _WRITE_VERBS else None
     if call.action != "shell":
         return None
-    cmd = command_of(call)
+    parts = [_settled_part(seg, part) for part, seg in each(command_of(call))] or [_settled_part(command_of(call), ext)]
+    return True if True in parts else False if all(p is False for p in parts) else None
+
+
+def write_guess(call: Call, ext: External) -> bool:
+    """The rules' guess when nothing settles it: whether any part reaching
+    outside looks like a write."""
+    return any(part.write for part, _ in each(command_of(call))) if call.action == "shell" else ext.write
+
+
+def _settled_part(cmd: str, ext: External) -> bool | None:
+    """One simple command that reaches outside, as `write_settled` judges it."""
     if ext.kind in ("local-db-read", "local-db-write", "db") and not ext.write and re.search(r"\b(select|\\d|explain|show)\b", cmd, re.I):
         return False  # a query the SQL write pattern did not flag
     if ext.kind == "http" and re.search(r"\b(curl|wget|http)\b", cmd) and not _CURL_SENDS.search(cmd):
@@ -384,5 +398,5 @@ def classify(model, project: Project, calls: list[Call], classified: set[str], j
     found.writes = _ask_batches(
         found, [unclear[i: i + BATCH * 2] for i in range(0, len(unclear), BATCH * 2)], ask_writes,
         lambda c: {"tool_id": c.id, "why": "the model declined to judge it: the rules' guess",
-                   "write": bool(rules.outside(c.name, c.action, command_of(c)).write)})
+                   "write": write_guess(c, rules.outside(c.name, c.action, command_of(c)))})
     return found

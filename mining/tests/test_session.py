@@ -132,3 +132,23 @@ def test_a_write_sets_a_file_and_an_edit_changes_it_even_to_nothing():
     assert applied("x", c(file_path="/p", old_string="a", new_string="b")) == "x", "an edit that doesn't fit"
     assert [path_of(c(file_path="/a")), path_of(c(filePath="/b")), path_of(c(path="/c")), path_of(c(path=3))] == \
         ["/a", "/b", "/c", None]
+
+
+def test_messages_one_request_placed_are_one_turn_as_the_segmenter_counts_them():
+    d = document()
+    d["events"].insert(1, {"kind": "user", "requestId": "r1", "ts": ts(1), "isSidechain": False,
+                           "blocks": [{"type": "text", "text": "additional context"}]})
+    turns = Document(d).turns(OPENINGS)
+    assert [t.request_id for t in turns] == ["r1", "r2", "r3"]
+    assert turns[0].user == "look\n\nadditional context"
+    assert [c.id for c in turns[0].calls] == ["c1"]
+
+
+def test_every_edit_shape_the_replay_reads_rebuilds_a_file():
+    from tuneloop_mining.session import Call, applied
+    c = lambda **inp: Call("x", "Edit", "file_write", inp, "", False, 1.0, None, 0)
+    multi = c(file_path="/p", edits=[{"old_string": "a", "new_string": "b"},
+                                     {"old_string": "b", "new_string": "c", "replace_all": True}])
+    assert applied("a b", multi) == "c c", "a MultiEdit's edits, in order"
+    assert applied("a", c(path="/p", oldText="a", newText="b")) == "b", "pi's names"
+    assert applied("a", c(file_path="/p", edits=[{"old_string": "a"}])) == "a", "an edit missing its new text"

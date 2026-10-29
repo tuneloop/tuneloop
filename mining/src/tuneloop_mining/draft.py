@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from . import rules
-from .outside import command_of, handles_credentials, write_settled
+from .outside import command_of, handles_credentials, write_guess, write_settled
 from .reach import External
 from .session import Call, Document, Turn, path_of
 from .snapshot import CODE_TYPES
@@ -218,7 +218,7 @@ def captured(calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict
         # The model's judgment; else the rules', where they settle it (and so never
         # asked the model); else what the call's kind suggests.
         settled = write_settled(call, ext)
-        write = writes[call.id] if call.id in writes else settled if settled is not None else ext.write
+        write = writes[call.id] if call.id in writes else settled if settled is not None else write_guess(call, ext)
         rows.append((turn, in_task, call, ext, write, _scope(ext, call)))
     changed: dict[str, list] = {}  # system -> the writes that changed it: (index, in_task, scope)
     for i, (_, in_task, call, _, write, scope) in enumerate(rows):

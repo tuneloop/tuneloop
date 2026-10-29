@@ -25,9 +25,12 @@ def snapshotted(c, org="o1", session="s1", n=1, status="ok", version=SNAPSHOT_VE
     return key
 
 
-def with_model(c, org="o1"):
+def with_model(c, org="o1", seconds_ago=120):
+    """The org's mining model and key, saved `seconds_ago`: long enough by
+    default for its key to have reached the gateway."""
     c.execute("update org_sandbox set mining_model = 'bedrock/claude-opus-5-5', mining_key_id = 'k1', "
-              "mining_key = '{\"nonce\": \"n\"}' where org_id = %s", (org,))
+              "mining_key = '{\"nonce\": \"n\"}', updated_at = now() - make_interval(secs => %s) "
+              "where org_id = %s", (seconds_ago, org))
 
 
 def test_a_task_whose_snapshot_is_ok_is_claimed_once_for_drafting(conn):  # noqa: F811
@@ -66,6 +69,17 @@ def test_the_snapshot_key_in_python_is_the_claims(conn):  # noqa: F811
     conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = '{}'")
     t = db.claim_task(conn, version=SNAPSHOT_VERSION)
     assert t.key == db.snapshot_key("s1", "main", "s1-r1", "s1-r1", "coding:implement", "modal", "ak-1", SNAPSHOT_VERSION)
+
+
+def test_no_draft_is_claimed_until_a_new_key_can_have_reached_the_gateway(conn):  # noqa: F811
+    """The gateway takes up to 30s to learn a key the control plane minted; a
+    draft asking before then gets a 401 and spends its attempts on nothing."""
+    seed(conn)
+    with_model(conn, seconds_ago=5)
+    snapshotted(conn, n=1)
+    assert db.claim_draft(conn, draft_version=1, snapshot_version=SNAPSHOT_VERSION) is None
+    with_model(conn, seconds_ago=db.SETTLE_S + 1)
+    assert db.claim_draft(conn, draft_version=1, snapshot_version=SNAPSHOT_VERSION) is not None
 
 
 def test_a_failed_draft_is_tried_again_up_to_its_cap(conn):  # noqa: F811
