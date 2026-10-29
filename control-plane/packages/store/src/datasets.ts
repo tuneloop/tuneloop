@@ -45,6 +45,15 @@ export interface DatasetListItem {
   sessions: number
   segmented: number
   candidates: number
+  /** Candidates whose task snapshot was made, and whose draft was. */
+  snapshotted: number
+  drafted: number
+  /**
+   * A ready dataset whose candidates are still being snapshotted or drafted:
+   * one has no snapshot or draft yet, or one is running, or failed with
+   * attempts left.
+   */
+  working: boolean
 }
 
 /** A candidate task: a run of one thread's turns with one `task_type`. */
@@ -87,9 +96,43 @@ const COLUMNS = `d.id, d.name, d.size, d.status, d.error, d.spent_usd AS "spentU
                     JOIN tr_candidates c ON c.org_id = x.org_id AND c.session_id = x.session_id
                                         AND c.fingerprint = d.fingerprint
                                         AND c.segmenter_version = d.segmenter_version
-                   WHERE x.org_id = d.org_id AND x.dataset_id = d.id)::int AS candidates`
+                   WHERE x.org_id = d.org_id AND x.dataset_id = d.id)::int AS candidates,
+                 p.snapshotted, p.drafted, (d.status = 'ready' AND p.working) AS working`
 
 const CREATOR = `LEFT JOIN users u ON u.id = d.created_by AND u.org_id = d.org_id`
+
+/**
+ * What the mining service made of a dataset's candidates: each one's latest
+ * task snapshot (`tr_snapshots`, 033) and latest draft (`tr_draft_jobs`, 034,
+ * whose task key is the mining service's: the span and type, hashed). A
+ * snapshot or draft is finished once it is ok or dropped, or failed with its
+ * attempts spent (the mining service's `MAX_ATTEMPTS`, 3).
+ */
+const PROGRESS = `LEFT JOIN LATERAL (
+    SELECT count(*) FILTER (WHERE s.status = 'ok')::int AS snapshotted,
+           count(*) FILTER (WHERE s.status = 'ok' AND j.status = 'ok')::int AS drafted,
+           coalesce(bool_or(CASE
+             WHEN s.status IS NULL OR s.status = 'running' OR (s.status = 'failed' AND s.attempts < 3) THEN true
+             WHEN s.status = 'ok' THEN
+               j.status IS NULL OR j.status = 'running' OR (j.status = 'failed' AND j.attempts < 3)
+             ELSE false END), false) AS working
+      FROM dataset_sessions x
+      JOIN tr_candidates c ON c.org_id = x.org_id AND c.session_id = x.session_id
+                          AND c.fingerprint = d.fingerprint AND c.segmenter_version = d.segmenter_version
+      LEFT JOIN LATERAL (
+        SELECT s.status, s.attempts FROM tr_snapshots s
+         WHERE s.org_id = c.org_id AND s.session_id = c.session_id AND s.agent_id = c.agent_id
+           AND s.first_request_id = c.first_request_id AND s.last_request_id = c.last_request_id
+           AND s.task_type = c.task_type
+         ORDER BY s.created_at DESC LIMIT 1) s ON true
+      LEFT JOIN LATERAL (
+        SELECT j.status, j.attempts FROM tr_draft_jobs j
+         WHERE j.org_id = c.org_id
+           AND j.task_key = left(encode(sha256(convert_to(
+                 concat_ws('|', c.session_id, c.agent_id, c.first_request_id, c.last_request_id, c.task_type),
+                 'UTF8')), 'hex'), 24)
+         ORDER BY j.created_at DESC LIMIT 1) j ON true
+     WHERE x.org_id = d.org_id AND x.dataset_id = d.id) p ON true`
 
 interface Row {
   id: string
@@ -110,6 +153,9 @@ interface Row {
   sessions: number
   segmented: number
   candidates: number
+  snapshotted: number
+  drafted: number
+  working: boolean
 }
 
 const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
@@ -133,6 +179,9 @@ function item(row: Row): DatasetListItem {
     sessions: row.sessions,
     segmented: row.segmented,
     candidates: row.candidates,
+    snapshotted: row.snapshotted,
+    drafted: row.drafted,
+    working: row.working,
   }
 }
 
@@ -150,7 +199,7 @@ export async function createDataset(db: DB, orgId: string, input: NewDataset): P
 /** An organization's datasets, newest first. */
 export async function listDatasets(db: DB, orgId: string): Promise<DatasetListItem[]> {
   const rows = await db.all<Row>(
-    `SELECT ${COLUMNS} FROM datasets d ${CREATOR} WHERE d.org_id = $1 ORDER BY d.created_at DESC, d.id`,
+    `SELECT ${COLUMNS} FROM datasets d ${CREATOR} ${PROGRESS} WHERE d.org_id = $1 ORDER BY d.created_at DESC, d.id`,
     [orgId],
   )
   return rows.map(item)
@@ -165,10 +214,10 @@ export async function loadDataset(
   orgId: string,
   id: string,
 ): Promise<{ dataset: DatasetListItem; candidates: DatasetCandidate[] } | null> {
-  const row = await db.get<Row>(`SELECT ${COLUMNS} FROM datasets d ${CREATOR} WHERE d.org_id = $1 AND d.id = $2`, [
-    orgId,
-    id,
-  ])
+  const row = await db.get<Row>(
+    `SELECT ${COLUMNS} FROM datasets d ${CREATOR} ${PROGRESS} WHERE d.org_id = $1 AND d.id = $2`,
+    [orgId, id],
+  )
   if (!row) return null
   const candidates = await db.all<DatasetCandidate>(
     `SELECT c.session_id AS "sessionId", c.agent_id AS "agentId",

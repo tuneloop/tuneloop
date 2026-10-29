@@ -11,6 +11,7 @@
  * the other. The App is inserted directly, as GitHub's flow would leave it;
  * the sandbox is chosen through its route.
  */
+import { createHash } from 'node:crypto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { publishSnapshot } from '@tuneloop/cp-store'
 import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
@@ -209,6 +210,71 @@ describe('reading a dataset', () => {
     expect(list.statusCode).toBe(200)
     const listed = list.json().datasets.find((d: { id: string }) => d.id === id)
     expect(listed).toMatchObject({ name: 'Mined', candidates: 2 })
+  })
+})
+
+describe('what mining made after candidates', () => {
+  it('counts the tasks snapshotted and drafted, and says while either is still being made', async () => {
+    const id = (await create(owner, { name: 'Downstream', size: 2 })).json().dataset.id
+    await h.db.run(
+      `UPDATE datasets SET status = 'ready', fingerprint = 'fp_down', segmenter_version = 1 WHERE id = $1`,
+      [id],
+    )
+    await h.db.run(
+      `INSERT INTO dataset_sessions (org_id, dataset_id, session_id, segmented_at)
+       VALUES ($1, $2, 's_down', now())`,
+      [owner.orgId, id],
+    )
+    for (const [first, type] of [
+      ['d1', 'coding:implement'],
+      ['d2', 'coding:explore'],
+    ]) {
+      await h.db.run(
+        `INSERT INTO tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns, task_type,
+                                    labels, fingerprint, segmenter_version)
+         VALUES ($1, 's_down', 'main', $2, $2, 1, $3, '{}', 'fp_down', 1)`,
+        [owner.orgId, first, type],
+      )
+    }
+    const snapshot = (first: string, type: string, status: string, attempts = 1) =>
+      h.db.run(
+        `INSERT INTO tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type,
+                                   provider, status, version, attempts)
+         VALUES ($1, $2, 's_down', 'main', $3, $3, $4, 'docker', $5, 2, $6)
+         ON CONFLICT (org_id, key) DO UPDATE SET status = excluded.status, attempts = excluded.attempts`,
+        [owner.orgId, `snap-${first}`, first, type, status, attempts],
+      )
+    // The mining service's task key: the span and the type, hashed.
+    const taskKey = (first: string, type: string) =>
+      createHash('sha256').update(['s_down', 'main', first, first, type].join('|')).digest('hex').slice(0, 24)
+    const draft = (first: string, type: string, status: string, attempts = 1) =>
+      h.db.run(
+        `INSERT INTO tr_draft_jobs (org_id, task_key, draft_version, session_id, agent_id, first_request_id,
+                                    last_request_id, snapshot_key, dataset_id, status, attempts)
+         VALUES ($1, $2, 1, 's_down', 'main', $3, $3, $4, $5, $6, $7)
+         ON CONFLICT (org_id, task_key, draft_version)
+           DO UPDATE SET status = excluded.status, attempts = excluded.attempts`,
+        [owner.orgId, taskKey(first, type), first, `snap-${first}`, id, status, attempts],
+      )
+    const shown = async () => {
+      const listed = (await as(h.app, owner, { method: 'GET', url: '/api/datasets' })).json()
+      const d = listed.datasets.find((x: { id: string }) => x.id === id)
+      return [d.snapshotted, d.drafted, d.working]
+    }
+
+    expect(await shown()).toEqual([0, 0, true]) // nothing made yet
+    await snapshot('d1', 'coding:implement', 'ok')
+    await snapshot('d2', 'coding:explore', 'running')
+    expect(await shown()).toEqual([1, 0, true]) // d1 waits on its draft, d2 on its snapshot
+    await draft('d1', 'coding:implement', 'ok')
+    await snapshot('d2', 'coding:explore', 'failed', 1)
+    expect(await shown()).toEqual([1, 1, true]) // d2 will be tried again
+    await snapshot('d2', 'coding:explore', 'failed', 3)
+    expect(await shown()).toEqual([1, 1, false]) // its attempts are spent: nothing is left to make
+    await snapshot('d2', 'coding:explore', 'ok') // made again, as after a new snapshot version
+    expect(await shown()).toEqual([2, 1, true]) // its draft is still to come
+    await draft('d2', 'coding:explore', 'failed', 3)
+    expect(await shown()).toEqual([2, 1, false])
   })
 })
 

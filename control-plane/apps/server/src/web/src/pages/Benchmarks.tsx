@@ -60,6 +60,8 @@ const th = 'border-b border-border px-2.5 py-2 text-[12px] font-medium uppercase
 const td = 'border-b border-border px-2.5 py-2.5 align-middle'
 
 const mining = (status: DatasetStatus) => status === 'queued' || status === 'running'
+/** Anything still being made: mining, or a ready dataset's snapshots and drafts, and with them its model spend. */
+const busy = (d: DatasetListItem) => mining(d.status) || d.working
 
 /**
  * A failure worth trying again: the server unreachable or failing, as across a
@@ -79,7 +81,9 @@ function StatusBadge({ status }: { status: DatasetStatus }) {
 }
 
 function progress(d: DatasetListItem): string {
-  return `${d.segmented}/${d.sessions} sessions · ${d.candidates} of ${Math.ceil(d.size * OVERSAMPLE)} candidates`
+  const asked = Math.ceil(d.size * OVERSAMPLE)
+  const mined = `${d.segmented}/${d.sessions} sessions · ${d.candidates} of ${asked} candidates`
+  return d.status === 'ready' ? `${mined} · ${d.snapshotted} snapshotted · ${d.drafted} drafted` : mined
 }
 
 /**
@@ -163,7 +167,7 @@ function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
           if (!live) return
           setRows(res.datasets)
           setError(null)
-          if (res.datasets.some((d) => mining(d.status))) timer = window.setTimeout(load, POLL_MS)
+          if (res.datasets.some(busy)) timer = window.setTimeout(load, POLL_MS)
         })
         .catch((e) => {
           if (!live) return
@@ -336,7 +340,7 @@ function DatasetPage({ id, onBack }: { id: string; onBack: () => void }) {
           if (!live) return
           setDetail(d)
           setFailure(null)
-          if (mining(d.dataset.status)) timer = window.setTimeout(load, POLL_MS)
+          if (busy(d.dataset)) timer = window.setTimeout(load, POLL_MS)
         })
         .catch((e) => {
           if (!live) return

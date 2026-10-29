@@ -220,30 +220,47 @@ _CURL_SENDS = re.compile(r"(\s-d\b|\s--data|\s-X\s*(POST|PUT|PATCH|DELETE)|--req
 _GH_API_SENDS = re.compile(r"\s(-X|--method)\s*(POST|PUT|PATCH|DELETE)|\s-(f|F)\s|--field|--raw-field|--input")
 
 
-def write_settled(call: Call, ext: External) -> bool | None:
-    """Whether a recorded call wrote, when rules can tell; None leaves it to
-    the model. A shell line is judged by every part of it that reaches
-    outside: any that writes makes it a write, and only when every one is a
-    settled read is it a read."""
-    if ext.kind in ("registry", "web"):
-        return False  # a package lookup, a web fetch or search: reads
+def reached(call: Call, ext: External) -> list[tuple[External, bool | None]]:
+    """What a call reached outside, part by part, each with whether the rules
+    settle it as a write (None: they can't). A shell line's parts are the
+    simple commands the rules see reaching out; any other call, or a line only
+    the model saw reach out (`ext` is then its finding), is one part."""
+    if call.action == "shell":
+        parts = [(part, _settled_part(seg, part)) for part, seg in each(command_of(call))]
+        return parts or [(ext, None)]
+    if ext.kind == "web":
+        return [(ext, False)]  # a web fetch or search: a read
     if ext.kind.startswith("mcp:"):
         verb = re.split(r"(?<=[a-z0-9])(?=[A-Z])|[_\-]", ext.detail)[0].lower()
-        return False if verb in _READ_VERBS else True if verb in _WRITE_VERBS else None
-    if call.action != "shell":
-        return None
-    parts = [_settled_part(seg, part) for part, seg in each(command_of(call))] or [_settled_part(command_of(call), ext)]
-    return True if True in parts else False if all(p is False for p in parts) else None
+        return [(ext, False if verb in _READ_VERBS else True if verb in _WRITE_VERBS else None)]
+    return [(ext, None)]
+
+
+def write_settled(call: Call, ext: External) -> bool | None:
+    """Whether a recorded call wrote, when rules can tell; None leaves it to
+    the model. Any part that writes makes it a write, and only when every
+    part is a settled read is it a read."""
+    verdicts = [v for _, v in reached(call, ext)]
+    return True if True in verdicts else False if all(v is False for v in verdicts) else None
 
 
 def write_guess(call: Call, ext: External) -> bool:
-    """The rules' guess when nothing settles it: whether any part reaching
-    outside looks like a write."""
-    return any(part.write for part, _ in each(command_of(call))) if call.action == "shell" else ext.write
+    """The rules' guess when nothing settles it: whether any part looks like
+    a write (for a line only the model saw reach out, what it said)."""
+    return any(part.write for part, _ in reached(call, ext))
+
+
+def written(call: Call, ext: External) -> list[External]:
+    """The parts a call that wrote wrote to: those settled or guessed as
+    writes; every part when none is (the model said it wrote)."""
+    parts = reached(call, ext)
+    return [p for p, v in parts if v is True or (v is None and p.write)] or [p for p, _ in parts]
 
 
 def _settled_part(cmd: str, ext: External) -> bool | None:
     """One simple command that reaches outside, as `write_settled` judges it."""
+    if ext.kind == "registry":
+        return False  # a package lookup
     if ext.kind in ("local-db-read", "local-db-write", "db") and not ext.write and re.search(r"\b(select|\\d|explain|show)\b", cmd, re.I):
         return False  # a query the SQL write pattern did not flag
     if ext.kind == "http" and re.search(r"\b(curl|wget|http)\b", cmd) and not _CURL_SENDS.search(cmd):

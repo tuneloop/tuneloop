@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from . import rules
-from .outside import command_of, handles_credentials, write_guess, write_settled
+from .outside import command_of, handles_credentials, reached, write_guess, write_settled, written
 from .reach import External
 from .session import Call, Document, Turn, path_of
 from .snapshot import CODE_TYPES
@@ -206,7 +206,9 @@ def captured(calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict
     shows that world: after the session's last write to it before the task, and
     before the task's own first write to it. Outside that window it is kept but
     `withheld`. A write that failed changed nothing; writes themselves are never
-    played back (their inputs can carry the original's work)."""
+    played back (their inputs can carry the original's work). A shell line
+    that reaches several systems reads all of them, and writes each that one
+    of its writing parts reaches."""
     rows = []
     for turn, in_task, call in calls:
         cmd = command_of(call)
@@ -219,18 +221,21 @@ def captured(calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict
         # asked the model); else what the call's kind suggests.
         settled = write_settled(call, ext)
         write = writes[call.id] if call.id in writes else settled if settled is not None else write_guess(call, ext)
-        rows.append((turn, in_task, call, ext, write, _scope(ext, call)))
+        parts = written(call, ext) if write else [part for part, _ in reached(call, ext)]
+        rows.append((turn, in_task, call, parts[0], write, [_scope(part, call) for part in parts]))
     changed: dict[str, list] = {}  # system -> the writes that changed it: (index, in_task, scope)
-    for i, (_, in_task, call, _, write, scope) in enumerate(rows):
+    for i, (_, in_task, call, _, write, scopes) in enumerate(rows):
         if write and not call.is_error:
-            changed.setdefault(scope[0], []).append((i, in_task, scope))
+            for scope in scopes:
+                changed.setdefault(scope[0], []).append((i, in_task, scope))
     out = []
-    for i, (turn, in_task, call, ext, write, scope) in enumerate(rows):
+    for i, (turn, in_task, call, ext, write, scopes) in enumerate(rows):
         withheld = ""
         if not write:
-            mine = changed.get(scope[0], ())
-            after = next((w for w in mine if w[1] and w[0] < i and _overlap(w[2], scope)), None)
-            before = next((w for w in mine if not w[1] and w[0] > i and _overlap(w[2], scope)), None)
+            mine = sorted((w for scope in scopes for w in changed.get(scope[0], ()) if _overlap(w[2], scope)),
+                          key=lambda w: w[0])
+            after = next((w for w in mine if w[1] and w[0] < i), None)
+            before = next((w for w in mine if not w[1] and w[0] > i), None)
             if after:
                 withheld = f"after the task's own write to {_label(after[2])}"
             elif before:

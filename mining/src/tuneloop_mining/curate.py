@@ -210,10 +210,12 @@ def render_subagent(run: Run, spawn_turn: int | None) -> str:
 def written_files(snap: Snapshot, task_calls: list[Call], blobs) -> dict[str, str]:
     """The files the task wrote, as they ended: in the checkout it worked in,
     the snapshot's (relative to it); outside every checkout (a plan in a temp
-    folder), rebuilt from the task's own writes and edits (absolute)."""
-    out = {rel: blobs.get(blob).decode("utf-8", "replace") for rel, blob in (snap.ended or {}).items()} if blobs else {}
+    folder), rebuilt from the task's own writes and edits (absolute). A file
+    named like a credential is never read: the model is sent none."""
+    out = {rel: blobs.get(blob).decode("utf-8", "replace") for rel, blob in (snap.ended or {}).items()
+           if not rules.SECRET_NAME.search(rel)} if blobs else {}
     for path, c in loose_writes(task_calls, snap):
-        if (text := applied(out.get(path), c)) is not None:
+        if not rules.SECRET_NAME.search(path) and (text := applied(out.get(path), c)) is not None:
             out[path] = text
     return out
 

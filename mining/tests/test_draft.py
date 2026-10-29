@@ -205,3 +205,21 @@ def test_a_read_after_a_shell_line_that_also_wrote_is_withheld():
              (1, True, shell_call("g", "kubectl get deployments"))]
     got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {})}
     assert got == {"d": (True, ""), "g": (False, "after the task's own write to infra")}
+
+
+def test_a_write_only_the_model_saw_withholds_the_reads_after_it():
+    shell_call = lambda tid, cmd: Call(tid, "Bash", "shell", {"command": cmd}, "ok", False, 1.0, None, 0)
+    calls = [(1, True, shell_call("u", "python3 update_db.py")), (1, True, shell_call("r", "python3 read_db.py"))]
+    classes = {"u": {"outside": True, "kind": "local-db-write", "write": True, "what": "~/.app/app.sqlite"},
+               "r": {"outside": True, "kind": "local-db-read", "write": False, "what": "~/.app/app.sqlite"}}
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, classes, {})}
+    assert got == {"u": (True, ""), "r": (False, "after the task's own write to local-db")}
+
+
+def test_a_shell_line_writes_every_system_one_of_its_writing_parts_reaches():
+    shell_call = lambda tid, cmd: Call(tid, "Bash", "shell", {"command": cmd}, "ok", False, 1.0, None, 0)
+    calls = [(1, True, shell_call("m", "kubectl get deployments && gh pr merge 1")),
+             (1, True, shell_call("v", "gh pr view 1")), (1, True, shell_call("k", "kubectl get pods"))]
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {})}
+    assert got == {"m": (True, ""), "v": (False, "after the task's own write to github"),
+                   "k": (False, ""), }, "the cluster was only read"

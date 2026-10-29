@@ -160,3 +160,9 @@ def test_the_files_a_task_changed_are_kept_as_they_ended_whatever_its_type(tmp_p
     got = snapshot.ended_of(ran, LocalBlobs(tmp_path))
     assert LocalBlobs(tmp_path).get(got["docs/a.md"]) == b"# A\n"
     assert snapshot.ended_of({"before": {}, "task": {}}, LocalBlobs(tmp_path)) == {}
+
+
+def test_a_credentials_file_the_task_left_is_never_kept(tmp_path):
+    ran = {"before": {}, "task": {"ended.json": json.dumps({".env": "DB_PASSWORD=hunter2\n", "app/key.pem": "x",
+                                                            "docs/a.md": "# A\n"}).encode()}}
+    assert list(snapshot.ended_of(ran, LocalBlobs(tmp_path))) == ["docs/a.md"]

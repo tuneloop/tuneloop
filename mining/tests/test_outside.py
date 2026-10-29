@@ -135,3 +135,8 @@ def test_a_shell_line_is_settled_by_every_part_of_it_not_its_first():
              "kubectl get pods; kubectl exec db-0 -- sh -c './fix.sh'": None}
     got = {c: write_settled(shell(c), rules.outside("Bash", "shell", c)) for c in cases}
     assert got == cases
+
+
+def test_a_lookup_first_doesnt_settle_the_rest_of_a_line():
+    c = "npm view react version && gh pr merge 1"
+    assert write_settled(shell(c), rules.outside("Bash", "shell", c)) is True

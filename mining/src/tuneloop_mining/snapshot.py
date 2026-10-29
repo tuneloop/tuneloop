@@ -25,6 +25,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from . import rules
 from .blobs import Blobs
 from .sandbox.base import Exec, Limits, Provider
 from .shims import SHIMS
@@ -281,5 +282,8 @@ def state_of(ran: dict, blobs: Blobs) -> dict:
 
 def ended_of(ran: dict, blobs: Blobs) -> dict[str, str]:
     """{rel: blob} of the files the task's own calls changed in its checkout,
-    as they ended: what a text task's reference is written from."""
-    return {rel: blobs.put(text.encode()) for rel, text in json.loads(ran["task"].get("ended.json", b"{}")).items()}
+    as they ended: what a text task's reference is written from. A file named
+    like a credential is never kept, as the planner never replays a write of
+    one."""
+    return {rel: blobs.put(text.encode()) for rel, text in json.loads(ran["task"].get("ended.json", b"{}")).items()
+            if not rules.SECRET_NAME.search(rel)}

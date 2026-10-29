@@ -73,3 +73,28 @@ def test_a_deletion_is_kept_when_a_file_is_rebuilt():
     calls = [call("Write", "file_write", file_path="/tmp/plan.md", content="keep\nremove\n"),
              call("Edit", "file_write", file_path="/tmp/plan.md", old_string="remove\n", new_string="")]
     assert written_files(Snapshot(**{**SNAP.__dict__, "ended": {}}), calls, None) == {"/tmp/plan.md": "keep\n"}
+
+
+def test_a_credentials_file_is_never_rebuilt_or_sent(tmp_path):
+    calls = [call("Write", "file_write", file_path="/tmp/.env", content="DB_PASSWORD=my-database-password\n"),
+             call("Write", "file_write", file_path="/tmp/plan.md", content="the plan\n")]
+    snap = Snapshot(**{**SNAP.__dict__, "ended": {}})
+    assert written_files(snap, calls, None) == {"/tmp/plan.md": "the plan\n"}
+    blobs = LocalBlobs(tmp_path)
+    stored = Snapshot(**{**SNAP.__dict__, "ended": {".env": blobs.put(b"DB_PASSWORD=x\n")}})  # kept before this rule
+    assert written_files(stored, [], blobs) == {}
+
+
+def test_curation_never_sends_a_password_the_task_wrote():
+    d = document()
+    d["toolCalls"].append({"id": "env", "name": "Write", "action": "file_write", "ts": "2026-10-29T10:00:31.500Z",
+                           "input": {"file_path": "/tmp/.env", "content": "DB_PASSWORD=my-database-password\n"},
+                           "result": {"isError": False, "raw": "ok"}})
+    d["events"][-4]["blocks"].append({"type": "tool_use", "id": "env", "name": "Write", "input": {}})
+    doc = Document(d)
+    explore = Candidate("s1", "main", "r2", "r3", "coding:explore", 2, {"task_type": "coding:explore"})
+    snap = Snapshot(**{**SNAP.__dict__, "ended": {}})
+    spec = draft(doc, explore, snap, OPENINGS, lambda base, rel: True, {}, {})
+    model = Scripted(CLAIMS)
+    curate(model, spec, doc, doc.turns(OPENINGS), snap, None)
+    assert "my-database-password" not in model.asked[0]["prompt"] + "".join(model.asked[0]["context"])
