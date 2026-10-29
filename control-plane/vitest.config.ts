@@ -15,7 +15,7 @@ export default defineConfig({
     ],
   },
   test: {
-    exclude: ['**/node_modules/**', '**/dist/**', '**/web/**'],
+    exclude: ['**/node_modules/**', '**/dist/**'],
     // Each test file builds its own schema and drops it, but argon2 hashing and
     // a real Postgres make these slower than a unit suite; the default 5s
     // timeout trips on the first signup of a cold run.
