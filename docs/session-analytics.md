@@ -648,8 +648,43 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     **through the gateway** on a "Mining" key minted for the admin who saved
     it, each call tagged with its dataset (`x-tuneloop-dataset`). So the
     gateway prices it, and a dataset's model spend is summed from `requests`.
-    For a ready dataset, the Benchmarks tab shows how many candidates have
-    their snapshot and their draft, and refreshes until none is unfinished.
+    A dataset never picks the Mining key's own sessions. For a ready dataset,
+    the Benchmarks tab shows how many candidates have their snapshot and their
+    draft and how many tasks are frozen, and refreshes until it is done.
+  - **Verify, fix and freeze** (`mining/`, built 2026-10-29; migration 035).
+    Enterprise's S3–S5, as its code stands since its own snapshot stage.
+    - *Verify* judges a task's latest spec version (`tr_verifications`). The
+      mechanical checks (`verify.py`) leave out what the snapshot gates
+      already settled (placement, the overlay, a reference that holds earlier
+      work) and enterprise's approval regex, and add a start from a dirty
+      tree or a guessed commit. "No edits" is a code task whose snapshot
+      changed nothing in its checkout: dropped, and never curated. The
+      verifier (`verify_agent.py`) is the mining model in a loop the worker
+      runs. Its one tool is a shell in a sandbox started from the task's
+      snapshot, with no network: the worker asks the model through the
+      gateway, and the sandbox only runs the commands, so no key enters it.
+      Its reading of the task's type and complexity is recorded, never
+      applied.
+    - *Fix* (`fix.py`): one model call returns only what changes. Edits to the
+      first message, later messages and a text reference make the task's next
+      version, and the messages' edits are applied again on a re-draft
+      (`tr_task_edits`). A trim, split or merge is a task of its own in
+      `tr_fix_spans`, with the type, labels and question of the task it came
+      from, which it replaces; every claim reads `tr_mining_candidates`, the
+      segmenter's candidates and the spans, less what a span replaced. Not
+      columns on `tr_candidates`: the segmenter writes those again when it cuts
+      a session. A code reference is never edited, a subagent's span never
+      moves, and a line of fixes gets two rounds.
+    - *Freeze* (`freeze.py`): a version that passed becomes an immutable
+      `tr_tasks` row. Its `sandbox` half is the snapshot to start from, the
+      first message, the history before the task (the session document cut
+      there, rendered and cut to budget where it is read) and the start
+      folder; its `host` half the replay script, the session through the task,
+      the recorded calls with their outputs, the reference and the
+      verification. A title is written beside it (`tr_task_titles`).
+    - *Datasets:* a frozen task fills the ready datasets that hold it
+      (`dataset_tasks`), and a dataset is `done` at its size, or short of it
+      once every one of its tasks has come to an end.
   - **Next steps (from 2026-10-29), in order:**
     1. **Deploy #89's rebuild** (every prod session at version 4); then read
        the starts back from `sessions`, and how many start dirty.
@@ -660,9 +695,12 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        (`mining/sandbox-image/`). Measure what E5's exit asks: how often a
        replay's later reads fit.
     3. **Unpack Codex's `exec` envelope in the rebuild,** so Codex tasks replay.
-    4. **Verify, fix and freeze,** then the agent replay runtime. The LLM
-       verifier runs an agent harness, which needs its own way to the mining
-       model.
+    4. **The agent replay runtime and grading,** on the frozen halves: the
+       candidate in a sandbox from the task's snapshot, the user simulator, the
+       environment agent and the grader. The candidate needs a model inside its
+       sandbox, so egress to the gateway on a key of its own. Then a
+       seeded-defect run of the verifier (enterprise's "Evaluating the
+       pipeline").
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.

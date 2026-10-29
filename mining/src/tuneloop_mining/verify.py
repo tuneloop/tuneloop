@@ -93,12 +93,6 @@ def verdict(checks: list[Check]) -> str:
     return "drop" if any(not c.ok and c.severity == "drop" for c in checks) else "pending"
 
 
-def worst(checks: list[Check]) -> str:
-    """The worst failure's severity, or pass."""
-    failed = {c.severity for c in checks if not c.ok}
-    return next((s for s in ("drop", "fix", "warn") if s in failed), "pass")
-
-
 def needs_files(spec: TaskSpec) -> bool:
     return spec.reference.kind in ("claims", "review")
 
