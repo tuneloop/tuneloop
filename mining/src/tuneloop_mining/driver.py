@@ -626,6 +626,36 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
     return outside
 
 
+ENDED_MAX = 256 * 1024
+
+
+def changed_names(root, a, b, *flags):
+    """The paths that differ between two trees, as they are: NUL-separated,
+    since git's line listing quotes and escapes a name beyond plain ASCII."""
+    out = git(root, "diff", "--name-only", "-z", "--no-renames", *flags, a, b).stdout
+    return [n for n in out.split("\0") if n]
+
+
+def ended(home, names):
+    """{rel: text} of the files the task changed, as they ended: what a text
+    task's reference is written from. Text files only, each at most
+    ENDED_MAX bytes."""
+    out = {}
+    for rel in names:
+        try:
+            with open(os.path.join(home, rel), "rb") as f:
+                data = f.read(ENDED_MAX + 1)
+        except OSError:
+            continue
+        if len(data) > ENDED_MAX or b"\0" in data:
+            continue
+        try:
+            out[rel] = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return out
+
+
 def main():
     # the checkouts sit at the developer's own paths: outside a sandbox (whose image carries MARKER) they could be
     # real repos, which `prepare` would reset
@@ -670,7 +700,9 @@ def main():
     if start.get(home) and end.get(home):
         with open(os.path.join(OUT, "reference.patch"), "w") as f:
             f.write(git(home, "diff", "--binary", "--no-color", "--no-renames", start[home], end[home]).stdout)
-    others = {root: git(root, "diff", "--name-only", "--no-renames", start[root], end[root]).stdout.split()
+        names = changed_names(home, start[home], end[home], "--diff-filter=d")
+        json.dump(ended(home, names), open(os.path.join(OUT, "ended.json"), "w"))
+    others = {root: changed_names(root, start[root], end[root])
               for root in end if root != home and start.get(root) and start[root] != end[root]}
     json.dump({"cwd": state["cwd"], "checkout": home, "made": made, "start": start, "end": end,
                "other_checkouts_changed": others}, open(os.path.join(OUT, "task.json"), "w"), indent=1)
@@ -683,7 +715,7 @@ def task_checkout(plan, start, end):
     changed = {}
     for root, tree in end.items():
         if start.get(root) and tree and start[root] != tree:
-            changed[root] = len(git(root, "diff", "--name-only", "--no-renames", start[root], tree).stdout.split())
+            changed[root] = len(changed_names(root, start[root], tree))
     return max(changed, key=lambda r: (changed[r], len(r))) if changed else plan["task_checkout"]
 
 if __name__ == "__main__":

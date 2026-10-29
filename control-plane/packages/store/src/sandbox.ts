@@ -8,9 +8,18 @@
  * Modal's token secret is sealed under the organization's id, as the GitHub
  * App's key is, and **never read back to a caller**: what is shown says only
  * whether one is stored.
+ *
+ * The setup also names the **mining model** (E7): the gateway model every
+ * mining step asks, one the organization's published configuration serves on
+ * a credential of its own. The mining service asks it through the gateway, on
+ * a key minted here for the admin who saved the setup, named "Mining", so its
+ * spend shows on Usage beside everyone else's. The key is sealed like Modal's
+ * secret and never shown; it is kept across saves while it works, replaced
+ * once it is revoked or expired, and revoked with the setup.
  */
 import type { MasterKey, Sealed } from '@tuneloop/cp-config'
 import type { DB } from './db'
+import { createKey } from './keys'
 
 /** Every provider `org_sandbox.provider` admits. */
 export const SANDBOX_PROVIDERS = ['kubernetes', 'docker', 'modal'] as const
@@ -38,6 +47,10 @@ export interface SandboxSetup {
   /** An image of the organization's own; null is the deployment's. */
   baseImage: string | null
   maxSandboxes: number
+  /** The gateway model id mining asks; null for a setup saved before there was one. */
+  miningModel: string | null
+  /** Whether a Mining key is stored; never the key. */
+  hasMiningKey: boolean
   /** The mining service's last check: when, and what failed (null when it worked). */
   checkedAt: string | null
   checkError: string | null
@@ -53,13 +66,15 @@ export interface SandboxInput {
   modalTokenSecret: string | null
   baseImage: string | null
   maxSandboxes: number
+  /** One of `miningModels`: checked here, against the published configuration. */
+  miningModel: string
   updatedBy: string
 }
 
 /** Why a setup could not be kept, for the field to blame. */
 export class SandboxRefused extends Error {
   constructor(
-    readonly field: 'modalTokenId' | 'modalTokenSecret',
+    readonly field: 'modalTokenId' | 'modalTokenSecret' | 'miningModel',
     message: string,
   ) {
     super(message)
@@ -73,13 +88,16 @@ interface Row {
   hasModalSecret: boolean
   baseImage: string | null
   maxSandboxes: number
+  miningModel: string | null
+  hasMiningKey: boolean
   checkedAt: Date | null
   checkError: string | null
   updatedAt: Date
 }
 
 const COLUMNS = `provider, modal_token_id AS "modalTokenId", modal_token_secret IS NOT NULL AS "hasModalSecret",
-                 base_image AS "baseImage", max_sandboxes AS "maxSandboxes",
+                 base_image AS "baseImage", max_sandboxes AS "maxSandboxes", mining_model AS "miningModel",
+                 mining_key IS NOT NULL AS "hasMiningKey",
                  checked_at AS "checkedAt", check_error AS "checkError", updated_at AS "updatedAt"`
 
 function shown(row: Row): SandboxSetup {
@@ -89,10 +107,38 @@ function shown(row: Row): SandboxSetup {
     hasModalSecret: row.hasModalSecret,
     baseImage: row.baseImage,
     maxSandboxes: row.maxSandboxes,
+    miningModel: row.miningModel,
+    hasMiningKey: row.hasMiningKey,
     checkedAt: row.checkedAt ? new Date(row.checkedAt).toISOString() : null,
     checkError: row.checkError,
     updatedAt: new Date(row.updatedAt).toISOString(),
   }
+}
+
+/**
+ * The models mining may ask: every model of each provider the organization's
+ * published configuration (the one the gateway serves it from) gives a
+ * credential of its own. A provider that only forwards each caller's has none
+ * to give mining, which calls with no credential but its key.
+ */
+export async function miningModels(db: DB, orgId: string): Promise<string[]> {
+  const row = await db.get<{ compiled: { providers?: unknown } | null }>(
+    `SELECT v.compiled FROM organizations o
+       JOIN org_config_versions v ON v.org_id = o.id AND v.version = o.active_config_version
+      WHERE o.id = $1`,
+    [orgId],
+  )
+  const providers = Array.isArray(row?.compiled?.providers) ? row!.compiled!.providers : []
+  const out: string[] = []
+  for (const p of providers as { id?: unknown; credential?: unknown; models?: unknown }[]) {
+    if (typeof p?.id !== 'string' || !p.credential || !Array.isArray(p.models)) continue
+    for (const m of p.models as unknown[]) {
+      // A model is its catalog id, or `{id, upstream_id}` where the account names it otherwise.
+      const id = typeof m === 'string' ? m : (m as { id?: unknown } | null)?.id
+      if (typeof id === 'string') out.push(`${p.id}/${id}`)
+    }
+  }
+  return [...new Set(out)].sort()
 }
 
 /** The organization's setup; null when it has chosen none. */
@@ -107,8 +153,11 @@ export async function sandboxSetup(db: DB, orgId: string): Promise<SandboxSetup 
  * secret. Any other provider keeps no Modal token, so switching away forgets
  * it. Every save clears the last check: the mining service checks again.
  *
- * Throws `SandboxRefused` for a Modal setup missing either half. `key` is
- * needed only to seal a new secret.
+ * The mining model must be one of `miningModels`. A Mining key is minted for
+ * `updatedBy` when no working one is stored, and sealed.
+ *
+ * Throws `SandboxRefused` for a Modal setup missing either half, or a model
+ * mining can't ask. `key` seals a new secret and a new Mining key.
  */
 export async function saveSandboxSetup(
   db: DB,
@@ -118,10 +167,22 @@ export async function saveSandboxSetup(
 ): Promise<SandboxSetup> {
   const modal = input.provider === 'modal'
   return db.tx(async (tx) => {
+    if (!(await miningModels(tx, orgId)).includes(input.miningModel)) {
+      throw new SandboxRefused(
+        'miningModel',
+        'not a model this organization’s published configuration serves on a credential of its own',
+      )
+    }
     // Locked, so a concurrent save cannot leave this one keeping a secret it
-    // has just replaced or removed.
-    const stored = await tx.get<{ modalTokenId: string | null; secret: Sealed | null }>(
-      `SELECT modal_token_id AS "modalTokenId", modal_token_secret AS secret
+    // has just replaced or removed, or mint a second Mining key.
+    const stored = await tx.get<{
+      modalTokenId: string | null
+      secret: Sealed | null
+      miningKeyId: string | null
+      miningKey: Sealed | null
+    }>(
+      `SELECT modal_token_id AS "modalTokenId", modal_token_secret AS secret,
+              mining_key_id AS "miningKeyId", mining_key AS "miningKey"
          FROM org_sandbox WHERE org_id = $1 FOR UPDATE`,
       [orgId],
     )
@@ -142,15 +203,34 @@ export async function saveSandboxSetup(
         )
       }
     }
+    // The stored key while it works; a new one, for whoever saves, once it doesn't.
+    let miningKeyId = stored?.miningKeyId ?? null
+    let miningKey = stored?.miningKey ?? null
+    const working = miningKeyId
+      ? await tx.get(
+          `SELECT 1 FROM api_keys WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > now())`,
+          [miningKeyId, orgId],
+        )
+      : undefined
+    if (!working || !miningKey) {
+      if (!key) throw new Error('no master key to seal the Mining key under')
+      const minted = await createKey(tx, { orgId, userId: input.updatedBy, name: 'Mining', expiresInDays: null })
+      if (!minted) throw new Error('the admin saving the setup is not an active member of the organization')
+      miningKeyId = minted.id
+      miningKey = key.seal(minted.raw, orgId)
+    }
     const row = await tx.get<Row>(
       `INSERT INTO org_sandbox (org_id, provider, modal_token_id, modal_token_secret, base_image,
-                                max_sandboxes, updated_by, updated_at, checked_at, check_error)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, now(), NULL, NULL)
+                                max_sandboxes, mining_model, mining_key_id, mining_key, updated_by, updated_at,
+                                checked_at, check_error)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), NULL, NULL)
        ON CONFLICT (org_id) DO UPDATE SET
          provider = excluded.provider, modal_token_id = excluded.modal_token_id,
          modal_token_secret = excluded.modal_token_secret, base_image = excluded.base_image,
-         max_sandboxes = excluded.max_sandboxes, updated_by = excluded.updated_by,
-         updated_at = now(), checked_at = NULL, check_error = NULL
+         max_sandboxes = excluded.max_sandboxes, mining_model = excluded.mining_model,
+         mining_key_id = excluded.mining_key_id, mining_key = excluded.mining_key,
+         updated_by = excluded.updated_by, updated_at = now(), checked_at = NULL, check_error = NULL
        RETURNING ${COLUMNS}`,
       [
         orgId,
@@ -159,6 +239,9 @@ export async function saveSandboxSetup(
         secret ? JSON.stringify(secret) : null,
         input.baseImage,
         input.maxSandboxes,
+        input.miningModel,
+        miningKeyId,
+        JSON.stringify(miningKey),
         input.updatedBy,
       ],
     )
@@ -166,7 +249,22 @@ export async function saveSandboxSetup(
   })
 }
 
-/** Forget the setup. Datasets cannot be created again until one is chosen. */
+/**
+ * Forget the setup, and revoke its Mining key: nothing else uses it.
+ * Datasets cannot be created again until one is chosen.
+ */
 export async function deleteSandboxSetup(db: DB, orgId: string): Promise<boolean> {
-  return (await db.run(`DELETE FROM org_sandbox WHERE org_id = $1`, [orgId])) > 0
+  return db.tx(async (tx) => {
+    const gone = await tx.get<{ miningKeyId: string | null }>(
+      `DELETE FROM org_sandbox WHERE org_id = $1 RETURNING mining_key_id AS "miningKeyId"`,
+      [orgId],
+    )
+    if (gone?.miningKeyId) {
+      await tx.run(`UPDATE api_keys SET revoked_at = now() WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL`, [
+        gone.miningKeyId,
+        orgId,
+      ])
+    }
+    return gone !== undefined
+  })
 }

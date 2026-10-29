@@ -9,8 +9,12 @@ candidate task's span: the calls before it and its own.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from datetime import datetime
+
+_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S | re.I)
+_TRAILING = re.compile(r"[ \t]+\n")
 
 
 class SpanError(Exception):
@@ -32,6 +36,27 @@ class Call:
 
 
 @dataclass
+class Turn:
+    """A main-thread turn: a developer's message, and what the agent did with it."""
+    idx: int  # its place among the session's turns, from 0
+    request_id: str
+    ts: float | None
+    user: str  # what the developer wrote, reminders taken out
+    agent: str = ""  # the agent's last words in the turn
+    calls: list[Call] = field(default_factory=list)  # the main thread's own
+
+
+@dataclass
+class Run:
+    """A subagent's run: its own conversation, from the brief it was given."""
+    agent_id: str
+    brief: str
+    report: str  # its last words: what the main thread read back
+    calls: list[Call]
+    spawn: Call | None
+
+
+@dataclass
 class Span:
     start: float | None
     before: list[Call]
@@ -48,6 +73,59 @@ def unix(ts: str | None) -> float | None:
         return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+def strip_reminders(text: str) -> str:
+    """`crates/core/src/turn.rs`'s: what a person wrote, with the harness's
+    reminders taken out."""
+    return _TRAILING.sub("\n", _REMINDER.sub(" ", text)).strip()
+
+
+def text_of(event: dict) -> str:
+    """An event's text blocks, as the rebuild joins them."""
+    return "\n".join(b.get("text") or "" for b in event.get("blocks") or [] if b.get("type") == "text")
+
+
+def _given(i: dict, *names):
+    """The first of these fields an input has, even an empty one: an edit's
+    new text is `""` when it deletes."""
+    return next((i[n] for n in names if n in i), None)
+
+
+def path_of(call: Call) -> str | None:
+    """The file a call names: `file_path` (Claude Code), `filePath` (opencode), `path`."""
+    raw = _given(call.input if isinstance(call.input, dict) else {}, "file_path", "filePath", "path")
+    return raw if isinstance(raw, str) and raw else None
+
+
+def edit_pairs(i: dict) -> list[tuple[str, str, bool]] | None:
+    """An edit's (old, new, replace_all) pairs, in order, as each agent names
+    them: Claude Code's `old_string`/`new_string` (MultiEdit: a list of them,
+    `edits`), opencode's `oldString`/`newString`/`replaceAll`, pi's
+    `oldText`/`newText`. None when one names no old or new text."""
+    def pair(e: dict) -> tuple:
+        return (_given(e, "old_string", "oldString", "oldText"), _given(e, "new_string", "newString", "newText"),
+                bool(e.get("replace_all") or e.get("replaceAll")))
+
+    pairs = [pair(e) for e in i["edits"] if isinstance(e, dict)] if isinstance(i.get("edits"), list) else [pair(i)]
+    return pairs if all(isinstance(old, str) and isinstance(new, str) for old, new, _ in pairs) else None
+
+
+def applied(text: str | None, call: Call) -> str | None:
+    """A file's text after a Write or an Edit call: a Write's content; each of
+    an Edit's old texts replaced in turn, every match with `replace_all`, by
+    its new text, which is empty for a deletion. An Edit of a file not seen yet
+    is None, and one whose old text isn't there leaves it as it was."""
+    i = call.input if isinstance(call.input, dict) else {}
+    if isinstance(i.get("content"), str):
+        return i["content"]
+    pairs = edit_pairs(i)
+    if text is None or pairs is None:
+        return text
+    for old, new, every in pairs:
+        if old:
+            text = text.replace(old, new, -1 if every else 1)
+    return text
 
 
 def result_text(raw) -> str:
@@ -93,6 +171,46 @@ class Document:
         # In the order they ran: the rebuild writes the main thread's first, then
         # each subagent's, so time decides and the document breaks ties.
         self.calls = sorted(calls, key=lambda c: (c.ts if c.ts is not None else float("inf"), c.order))
+
+    def turns(self, openings: set[str]) -> list[Turn]:
+        """The main thread's turns. One opens at a developer's message: a
+        user message whose request opened a turn (`openings`, the router's
+        own reading, as the segmenter's is). A request that placed several
+        messages opened one turn, at the first (`crates/core/src/mine.rs`),
+        and the turn's text is all of them, as the agent read them. What a
+        rewind left is not one."""
+        by_id = {c.id: c for c in self.calls}
+        out: list[Turn] = []
+        for e in self.events:
+            if e.get("agentId") or e.get("abandoned"):
+                continue
+            if e.get("kind") == "user" and e.get("requestId") in openings:
+                text = strip_reminders(text_of(e))
+                if out and out[-1].request_id == e["requestId"]:
+                    out[-1].user = "\n\n".join(t for t in (out[-1].user, text) if t)
+                elif all(t.request_id != e["requestId"] for t in out):
+                    out.append(Turn(len(out), e["requestId"], unix(e.get("ts")), text))
+            elif e.get("kind") == "assistant" and out:
+                if said := text_of(e).strip():
+                    out[-1].agent = said
+                out[-1].calls += [by_id[b["id"]] for b in e.get("blocks") or []
+                                  if b.get("type") == "tool_use" and b.get("id") in by_id]
+        return out
+
+    def run(self, agent_id: str) -> Run:
+        """A subagent's run."""
+        brief, report = None, ""
+        for e in self.events:
+            if e.get("agentId") != agent_id or e.get("abandoned"):
+                continue
+            if e.get("kind") == "user" and brief is None:
+                brief = strip_reminders(text_of(e))
+            elif e.get("kind") == "assistant" and (said := text_of(e).strip()):
+                report = said
+        meta = next((s for s in self.subagents if s.get("agentId") == agent_id), {})
+        spawn = next((c for c in self.calls if meta and c.id == meta.get("toolUseId")), None)
+        return Run(agent_id, brief or meta.get("description") or "", report,
+                   [c for c in self.calls if c.agent == agent_id], spawn)
 
     def _opening(self, agent: str | None, request_id: str) -> dict | None:
         return next((e for e in self.events if e.get("kind") == "user" and e.get("requestId") == request_id

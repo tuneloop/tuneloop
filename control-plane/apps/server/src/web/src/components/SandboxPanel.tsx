@@ -7,13 +7,17 @@
  * mining service's last check of it went, with an Edit that opens the same
  * form. Modal's token secret is never sent back: the form's secret field
  * starts empty, and empty keeps the one stored.
+ *
+ * The setup also names the mining model (E7): the model every mining step
+ * asks, from those the published configuration serves on a credential of its
+ * own. Saving mints a "Mining" key for whoever saves, shown on the Keys page.
  */
 import { useState, type ReactNode } from 'react'
 import { ApiError, sandbox as sandboxApi, type SandboxProvider, type SandboxSetup, type SandboxShown } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConfirmButton } from '@/components/ui/confirm-button'
-import { Input } from '@/components/ui/input'
+import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 
@@ -31,7 +35,7 @@ const when = (iso: string) =>
 
 export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChange: (next: SandboxShown) => void }) {
   const [editing, setEditing] = useState(false)
-  const { offered, setup } = shown
+  const { offered, setup, miningModels } = shown
 
   if (!setup) {
     return (
@@ -44,7 +48,7 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
           </CardDescription>
         </CardHeader>
         <CardBody>
-          <SandboxForm offered={offered} setup={null} onSaved={onChange} />
+          <SandboxForm offered={offered} miningModels={miningModels} setup={null} onSaved={onChange} />
         </CardBody>
       </Card>
     )
@@ -57,6 +61,7 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
           <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Sandbox</div>
           <SandboxForm
             offered={offered}
+            miningModels={miningModels}
             setup={setup}
             onSaved={(next) => {
               onChange(next)
@@ -70,7 +75,7 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
           offered={offered}
           setup={setup}
           onEdit={() => setEditing(true)}
-          onRemoved={() => onChange({ offered, setup: null })}
+          onRemoved={() => onChange({ offered, setup: null, miningModels })}
         />
       )}
     </div>
@@ -114,6 +119,13 @@ function SandboxSummary({
       'our image'
     ),
     `up to ${setup.maxSandboxes} at once`,
+    setup.miningModel ? (
+      <span title="Mining model">
+        mining asks <span className="font-mono text-[12px] text-fg">{setup.miningModel}</span>
+      </span>
+    ) : (
+      'no mining model chosen'
+    ),
   ]
 
   return (
@@ -166,11 +178,13 @@ function SandboxSummary({
  */
 function SandboxForm({
   offered,
+  miningModels,
   setup,
   onSaved,
   onCancel,
 }: {
   offered: SandboxProvider[]
+  miningModels: string[]
   setup: SandboxSetup | null
   onSaved: (next: SandboxShown) => void
   onCancel?: () => void
@@ -180,6 +194,7 @@ function SandboxForm({
   const [secret, setSecret] = useState('')
   const [baseImage, setBaseImage] = useState(setup?.baseImage ?? '')
   const [max, setMax] = useState(String(setup?.maxSandboxes ?? 4))
+  const [miningModel, setMiningModel] = useState(setup?.miningModel ?? miningModels[0] ?? '')
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -196,6 +211,7 @@ function SandboxForm({
         ...(modal ? { modalTokenId: tokenId.trim(), ...(secret.trim() ? { modalTokenSecret: secret.trim() } : {}) } : {}),
         ...(baseImage.trim() ? { baseImage: baseImage.trim() } : {}),
         maxSandboxes: Number(max),
+        miningModel,
       })
       onSaved(next)
     } catch (e) {
@@ -266,9 +282,29 @@ function SandboxForm({
           />
         </Field>
       </div>
+      <Field
+        label="Mining model"
+        error={fieldError('miningModel')}
+        hint={
+          miningModels.length
+            ? 'Asked through the gateway for every mining step: which calls reached outside, and the references of text tasks. Its spend shows on Usage under a Mining key.'
+            : 'None to pick: publish a configuration with a provider that has a credential of its own.'
+        }
+      >
+        <Select value={miningModel} onChange={(e) => setMiningModel(e.target.value)} disabled={!miningModels.length}>
+          {miningModel && !miningModels.includes(miningModel) ? (
+            <option value={miningModel}>{miningModel} (no longer served)</option>
+          ) : null}
+          {miningModels.map((m) => (
+            <option key={m} value={m}>
+              {m}
+            </option>
+          ))}
+        </Select>
+      </Field>
       {error && !(error instanceof ApiError && error.fields.length) ? <Alert>{error.message}</Alert> : null}
       <div className="flex gap-2">
-        <Button size="sm" onClick={() => void save()} disabled={busy}>
+        <Button size="sm" onClick={() => void save()} disabled={busy || !miningModel}>
           {setup ? 'Save' : 'Save sandbox setup'}
         </Button>
         {onCancel ? (
