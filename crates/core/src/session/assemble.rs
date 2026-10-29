@@ -35,11 +35,11 @@ use sha2::{Digest, Sha256};
 
 use super::claude_code::{self, MappedAction};
 use super::model::{
-    AssistantMessage, CanonicalAction, ContentBlock, Event, Project, Raw, Session, SubagentMeta,
-    SystemEvent, TokenUsage, ToolCall, ToolResult, UserMessage,
+    AssistantMessage, CanonicalAction, ContentBlock, Event, GitEvent, GitSource, GitState, Project,
+    Raw, Session, SubagentMeta, SystemEvent, TokenUsage, ToolCall, ToolResult, UserMessage,
 };
 use super::responses::Continues;
-use super::{codex, opencode, pi};
+use super::{codex, git, opencode, pi};
 use super::{decode, read, Item, RebuildError, Role, Turn, PARSE_VERSION};
 use crate::store::{RebuiltSession, SessionOutcome};
 use crate::time::iso8601_of;
@@ -421,6 +421,12 @@ pub struct Rebuilder {
     span: Option<(u64, u64)>,
     /// Every turn's, side calls and subagents included.
     cost_usd: Option<f64>,
+    /// What the turns' opening requests' headers said about the repo's state,
+    /// each at the request it came from.
+    git_headers: Vec<(u64, GitEvent)>,
+    /// The working directory the agent's system prompt names, from the first
+    /// request that names one.
+    cwd: Option<String>,
 }
 
 /// What a rebuild knows that the document does not carry.
@@ -443,6 +449,8 @@ impl Rebuilder {
             hash,
             span: None,
             cost_usd: None,
+            git_headers: Vec::new(),
+            cwd: None,
         }
     }
 
@@ -458,6 +466,7 @@ impl Rebuilder {
         if !turn.is_read() {
             return Ok(());
         }
+        self.read_git(turn);
 
         let request = match read::request(turn) {
             Ok(request) => request,
@@ -486,6 +495,42 @@ impl Rebuilder {
         };
         self.thread(&turn.agent_id).place(turn, request, reply);
         Ok(())
+    }
+
+    /// What a turn's opening request says about the repo: its headers, and the
+    /// working directory in the agent's system prompt (which the document,
+    /// holding messages only, does not keep).
+    fn read_git(&mut self, turn: &Turn) {
+        if !matches!(turn.turn_kind.as_deref(), Some("user" | "subagent")) {
+            return;
+        }
+        let event = |source: GitSource, checkout: git::Checkout| GitEvent {
+            source,
+            ts: Some(iso8601_of(turn.received_at_ms)),
+            request_id: Some(turn.id.clone()),
+            agent_id: turn.agent_id.clone(),
+            path: checkout.path,
+            remote: checkout.remote,
+            branch: checkout.branch,
+            commit: checkout.commit,
+            dirty: checkout.dirty,
+        };
+        let at = turn.received_at_ms;
+        for checkout in git::codex_workspaces(&turn.request_headers) {
+            self.git_headers
+                .push((at, event(GitSource::CodexHeader, checkout)));
+        }
+        if let Some(checkout) = git::declared(&turn.request_headers) {
+            self.git_headers
+                .push((at, event(GitSource::TuneloopHeader, checkout)));
+        }
+        // The main thread's prompt names where the session runs. Read once:
+        // a body is the whole history, and parsing it again costs.
+        if self.cwd.is_none() && turn.agent_id.is_none() && !turn.request_body.is_empty() {
+            if let Ok(body) = serde_json::from_slice::<Value>(&turn.request_body) {
+                self.cwd = git::prompt_working_directory(&body);
+            }
+        }
     }
 
     /// The thread a lineage's turns go to: the main thread's, or a subagent's.
@@ -540,12 +585,25 @@ impl Rebuilder {
         let vocabulary = Vocabulary::of(&self.source);
         let tool_calls = tool_calls(vocabulary, &events);
         let subagents = linked(&ids, &firsts, &tool_calls);
+        let git = git_state(&events, self.git_headers, self.cwd.as_deref());
+        let project = git
+            .as_ref()
+            .and_then(|g| g.start.as_ref())
+            .map(|start| Project {
+                cwd: start.cwd.clone(),
+                repo: start.remote.as_deref().map(|remote| {
+                    crate::github::repo_of_remote(remote)
+                        .map_or_else(|| remote.to_string(), |r| r.full_name)
+                }),
+                branch: start.branch.clone(),
+            })
+            .unwrap_or_default();
         let session = Session {
             id: format!("{}:{}", self.source, self.session_id),
             session_id: self.session_id.clone(),
             provider: provider_of(&self.source).to_string(),
             source: self.source,
-            project: Project::default(),
+            project,
             started_at: Some(iso8601_of(started_ms)),
             ended_at: Some(iso8601_of(ended_ms)),
             models,
@@ -553,6 +611,7 @@ impl Rebuilder {
             tool_calls,
             events,
             subagents: (!subagents.is_empty()).then_some(subagents),
+            git,
             raw: Raw {
                 path: "gateway".into(),
                 content_hash: hex::encode(self.hash.finalize()),
@@ -582,7 +641,7 @@ impl Rebuilder {
         serde_json::to_writer(&mut gz, &session).expect("a session serializes");
         let gz = gz.finish().expect("gzip into memory");
 
-        SessionOutcome::Rebuilt(RebuiltSession {
+        SessionOutcome::Rebuilt(Box::new(RebuiltSession {
             provider: session.provider.clone(),
             started_at: Some(at(totals.started_ms)),
             ended_at: Some(at(totals.ended_ms)),
@@ -592,8 +651,28 @@ impl Rebuilder {
             cost_usd: totals.cost_usd,
             content_hash: session.raw.content_hash.clone(),
             first_prompt: totals.first_prompt,
+            start: crate::store::SessionStart {
+                cwd: session.project.cwd.clone(),
+                repo: session.project.repo.clone(),
+                branch: session.project.branch.clone(),
+                commit: session
+                    .git
+                    .as_ref()
+                    .and_then(|g| g.start.as_ref())
+                    .and_then(|s| s.commit.clone()),
+                source: session
+                    .git
+                    .as_ref()
+                    .and_then(|g| g.start.as_ref())
+                    .map(|s| {
+                        serde_json::to_value(s.source)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .unwrap_or_default()
+                    }),
+            },
             gz,
-        })
+        }))
     }
 }
 
@@ -729,6 +808,33 @@ fn abandoned(events: &[Event]) -> Vec<usize> {
         }
     }
     left
+}
+
+/// What the session declared about its git state: the headers' evidence on
+/// each opening request, and where it started. What its commands did is in
+/// the calls themselves, which task mining reads and checks against the repo
+/// mirror (`mining/`).
+fn git_state(
+    events: &[Event],
+    headers: Vec<(u64, GitEvent)>,
+    cwd: Option<&str>,
+) -> Option<GitState> {
+    let found: Vec<GitEvent> = headers.into_iter().map(|(_, event)| event).collect();
+    // Claude Code's block is in its first user message, which every request re-sends.
+    let block = events.iter().find_map(|event| match event {
+        Event::User(user) if !user.is_sidechain => {
+            user.blocks.iter().find_map(|block| match block {
+                ContentBlock::Text { text } => git::git_status_block(text),
+                _ => None,
+            })
+        }
+        _ => None,
+    });
+    let start = git::start_of(&found, block.as_ref(), cwd);
+    (start.is_some() || !found.is_empty()).then_some(GitState {
+        start,
+        events: found,
+    })
 }
 
 /// The developer's first real prompt on the main thread, on one line: by
@@ -1010,7 +1116,8 @@ fn tool_calls(vocabulary: Vocabulary, events: &[Event]) -> Vec<ToolCall> {
 mod tests {
     use super::*;
     use crate::session::model::{
-        AssistantMessage, CanonicalAction, ContentBlock, Event, SystemEvent, UserMessage,
+        AssistantMessage, CanonicalAction, ContentBlock, Event, GitSource, GitStart, SystemEvent,
+        UserMessage,
     };
     use crate::session::{RebuildError, Turn};
     use bytes::Bytes;
@@ -2606,7 +2713,7 @@ mod tests {
 
     fn rebuilt(outcome: crate::store::SessionOutcome) -> crate::store::RebuiltSession {
         match outcome {
-            crate::store::SessionOutcome::Rebuilt(rebuilt) => rebuilt,
+            crate::store::SessionOutcome::Rebuilt(rebuilt) => *rebuilt,
             other => panic!("expected a rebuild, got {other:?}"),
         }
     }
@@ -2667,6 +2774,141 @@ mod tests {
             stored.first_prompt.as_deref(),
             Some("We have a few bug reports from the gateway.")
         );
+    }
+
+    /// Claude Code: where it started is its git status block, with the
+    /// working directory from its system prompt; what it did after is read off
+    /// its commands.
+    #[test]
+    fn a_claude_code_sessions_git_state_is_its_status_block_not_its_commands() {
+        let status = "<system-reminder>\n# gitStatus\nCurrent branch: main\n\nMain branch (you will usually use this for PRs): main\n\nStatus:\nM src/a.rs\n\nRecent commits:\n6c66040 Merge pull request #77\n</system-reminder>";
+        let ask = json!({"role": "user", "content": [{"type": "text", "text": status}, {"type": "text", "text": "fix the bug"}]});
+        let commit = json!({"type": "tool_use", "id": "tu_c", "name": "Bash", "input": {"command": "git commit -am 'Fix it'"}});
+        let mut first = turn(0, json!([ask.clone()]), &reply(json!([commit.clone()])));
+        let body: Value = serde_json::from_slice(&first.request_body).unwrap();
+        let mut body = body.as_object().unwrap().clone();
+        body.insert(
+            "system".into(),
+            json!([{"type": "text", "text": " - Primary working directory: /Users/b/router\n"}]),
+        );
+        first.request_body = Bytes::from(Value::Object(body).to_string());
+        let turns = vec![
+            first,
+            turn(
+                2_000,
+                json!([ask, {"role": "assistant", "content": [commit]},
+                       {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_c", "content": "[main 1a2b3c4] Fix it\n 1 file changed"}]}]),
+                &reply(json!([{"type": "text", "text": "Committed."}])),
+            ),
+        ];
+        let session = rebuild("claude-code", "s1", &turns).unwrap();
+        let git = session.git.as_ref().expect("a git section");
+        assert_eq!(
+            git.start,
+            Some(GitStart {
+                source: GitSource::ClaudeCodeGitStatus,
+                cwd: Some("/Users/b/router".into()),
+                remote: None,
+                branch: Some("main".into()),
+                commit: Some("6c66040".into()),
+                dirty: Some(true),
+                dirty_files: vec!["src/a.rs".into()],
+            })
+        );
+        // The commit its Bash call made is in the call itself: task mining
+        // reads the calls, and checks what they say against the mirror.
+        assert!(git.events.is_empty(), "{:?}", git.events);
+        assert_eq!(
+            (
+                session.project.cwd.as_deref(),
+                session.project.branch.as_deref()
+            ),
+            (Some("/Users/b/router"), Some("main"))
+        );
+    }
+
+    /// Codex in a worktree: its header lists the repo and the worktree, and
+    /// its environment context says which one the session runs in.
+    #[test]
+    fn a_codex_session_starts_in_the_checkout_its_environment_names() {
+        let workspace = |hash: &str| {
+            json!({"associated_remote_urls": {"origin": "git@github.com:tuneloop/router.git"},
+                   "latest_git_commit_hash": hash, "has_changes": false})
+        };
+        let environment = json!({"type": "message", "role": "user", "content": [{"type": "input_text",
+            "text": "<environment_context>\n  <cwd>/Users/b/router/.claude/worktrees/fix</cwd>\n  <shell>zsh</shell>\n</environment_context>"}]});
+        let mut first = codex(0, json!([environment, codex_ask()]), &[done()], "resp_1");
+        first.turn_kind = Some("user".into());
+        first.request_headers = json!({"x-codex-turn-metadata": json!({"workspaces": {
+            "/Users/b/router": workspace("6c660405a4abadca6c6f4a9f5a77c6bad620b8e0"),
+            "/Users/b/router/.claude/worktrees/fix": workspace("f1c79c6ee3be07b24e04cf4ecf698f28e179d187"),
+        }}).to_string()});
+        let session = rebuild("codex", "s1", &[first]).unwrap();
+        let start = session.git.as_ref().and_then(|g| g.start.as_ref()).unwrap();
+        assert_eq!(
+            (start.cwd.as_deref(), start.commit.as_deref()),
+            (
+                Some("/Users/b/router/.claude/worktrees/fix"),
+                Some("f1c79c6ee3be07b24e04cf4ecf698f28e179d187")
+            )
+        );
+    }
+
+    /// Codex: its header on each user turn, which is where it started and,
+    /// turn by turn, where each turn did.
+    #[test]
+    fn a_codex_sessions_git_state_is_its_header_on_each_turn() {
+        let header = |hash: &str| {
+            json!({"x-codex-turn-metadata": json!({"workspaces": {"/Users/b/router": {
+                "associated_remote_urls": {"origin": "git@github.com:tuneloop/router.git"},
+                "latest_git_commit_hash": hash, "has_changes": false}}}).to_string()})
+        };
+        let mut first = codex(0, json!([codex_ask()]), &[done()], "resp_1");
+        first.id = "r0".into();
+        first.turn_kind = Some("user".into());
+        first.request_headers = header("6c660405a4abadca6c6f4a9f5a77c6bad620b8e0");
+        let mut second = codex(
+            5_000,
+            json!([codex_ask(), done(), {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "now the docs"}]}]),
+            &[done()],
+            "resp_2",
+        );
+        second.id = "r5000".into();
+        second.turn_kind = Some("user".into());
+        second.request_headers = header("f1c79c6ee3be07b24e04cf4ecf698f28e179d187");
+        let session = rebuild("codex", "s1", &[first, second]).unwrap();
+        let git = session.git.as_ref().expect("a git section");
+        let start = git.start.as_ref().unwrap();
+        assert_eq!(
+            (
+                start.source,
+                start.cwd.as_deref(),
+                start.commit.as_deref(),
+                start.dirty
+            ),
+            (
+                GitSource::CodexHeader,
+                Some("/Users/b/router"),
+                Some("6c660405a4abadca6c6f4a9f5a77c6bad620b8e0"),
+                Some(false)
+            )
+        );
+        let per_turn: Vec<(Option<&str>, Option<&str>)> = git
+            .events
+            .iter()
+            .map(|e| (e.request_id.as_deref(), e.commit.as_deref()))
+            .collect();
+        assert_eq!(
+            per_turn,
+            [
+                (Some("r0"), Some("6c660405a4abadca6c6f4a9f5a77c6bad620b8e0")),
+                (
+                    Some("r5000"),
+                    Some("f1c79c6ee3be07b24e04cf4ecf698f28e179d187")
+                ),
+            ]
+        );
+        assert_eq!(session.project.repo.as_deref(), Some("tuneloop/router"));
     }
 
     /// What is stored: the summary the list reads, and the document gzipped.

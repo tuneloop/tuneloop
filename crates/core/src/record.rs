@@ -251,9 +251,12 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "x-tuneloop-key",
 ];
 
-/// Longer than this and a header value is truncated. Nothing legitimate is
-/// close; a client that sends more is not owed unbounded storage.
-const MAX_HEADER_VALUE: usize = 1024;
+/// Longer than this and a header value is truncated: a client that sends more
+/// is not owed unbounded storage. It was 1024, which Codex's own
+/// `x-codex-turn-metadata` passes (1,115 characters measured in prod on
+/// 2026-10-28, and longer with each workspace it lists), and that header is
+/// where a Codex session's repo and HEAD come from.
+const MAX_HEADER_VALUE: usize = 16 * 1024;
 
 pub fn is_sensitive_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -264,11 +267,12 @@ pub fn is_sensitive_header(name: &str) -> bool {
 fn redact_value(name: &str, value: &str) -> String {
     if !is_sensitive_header(name) {
         return if value.len() > MAX_HEADER_VALUE {
-            format!(
-                "{}… [truncated, {} chars]",
-                &value[..MAX_HEADER_VALUE],
-                value.len()
-            )
+            // On a character: a byte offset inside one would panic.
+            let mut cut = MAX_HEADER_VALUE;
+            while !value.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!("{}… [truncated, {} chars]", &value[..cut], value.len())
         } else {
             value.to_string()
         };
@@ -1304,11 +1308,38 @@ mod tests {
 
     #[test]
     fn an_absurd_header_value_is_truncated() {
-        let huge = "x".repeat(5000);
+        let huge = "x".repeat(50_000);
         let headers = redact_headers([("x-something", huge.as_str())]);
         let stored = &headers["x-something"];
-        assert!(stored.len() < 1200, "{}", stored.len());
-        assert!(stored.contains("truncated, 5000 chars"));
+        assert!(stored.len() < 17_000, "{}", stored.len());
+        assert!(stored.contains("truncated, 50000 chars"));
+    }
+
+    /// Codex's turn metadata ran to 1,115 characters in prod (2026-10-28),
+    /// more with several workspaces: it is evidence of where a session was,
+    /// and must survive capture whole.
+    #[test]
+    fn a_codex_turn_header_is_kept_whole() {
+        let workspace = |i: usize| {
+            format!(
+                r#""/Users/b/router/.claude/worktrees/wt-{i}":{{"associated_remote_urls":{{"origin":"git@github.com:tuneloop/router.git"}},"latest_git_commit_hash":"926701f464689e54b79900bfa8db8951769fbc30","has_changes":false}}"#
+            )
+        };
+        let all: Vec<String> = (0..12).map(workspace).collect();
+        let metadata = format!(r#"{{"session_id":"s","workspaces":{{{}}}}}"#, all.join(","));
+        assert!(metadata.len() > 2_000, "{}", metadata.len());
+        let headers = redact_headers([("x-codex-turn-metadata", metadata.as_str())]);
+        assert_eq!(headers["x-codex-turn-metadata"], metadata);
+    }
+
+    /// The cut lands on a character, not inside one: a path in another
+    /// script is several bytes a character.
+    #[test]
+    fn a_value_cut_inside_a_character_is_cut_before_it() {
+        // The cap falls on the second byte of the first `é`.
+        let value = format!("{}{}", "x".repeat(MAX_HEADER_VALUE - 1), "é".repeat(100));
+        let headers = redact_headers([("x-something", value.as_str())]);
+        assert!(headers["x-something"].contains("truncated"));
     }
 
     #[test]

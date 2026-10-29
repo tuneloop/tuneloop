@@ -6,7 +6,13 @@ Background, measurements and the reasoning behind each decision are in
 `~/projects/newCo-X/docs/oss_plan.md` and the discussion of 2026-10-22. This
 document is the plan of record.
 
-Status: E0 and E2 built; the rest planned.
+Status (2026-10-28):
+- **Built:** E0; E2; E3's Sessions tab, without the analysis; E4's GitHub App
+  and repo mirror, ahead of the rest of E4.
+- **E7, under way:** datasets are mined on demand up to candidate tasks. Each
+  session's starting-state evidence is in review (PR #89).
+- **Deferred:** E1 (§5). **Not started:** E5, E6, the rest of E3 and E4.
+- **Next:** E7's "Next steps".
 
 ## 1. What this is
 
@@ -52,9 +58,9 @@ Here, the gateway already sees every model call. So:
 |---|---|---|
 | Server | Fastify, `pg` (`control-plane/apps/server`) | Fastify, `pg` (`apps/server`) |
 | UI | React 19 + Vite (`control-plane/apps/server/src/web`) | Vanilla TS single-page app (`apps/server/src/client`) |
-| Jobs | None (`router classify` is a one-off Job) | `pg-boss` in Postgres (`apps/worker`) |
+| Jobs | No queue: workers claim rows with a lease (`router sessions`, `router mine`); `router classify` is a one-off Job | `pg-boss` in Postgres (`apps/worker`) |
 | Tenancy | Multi-org: `org_id` on users, keys and requests | **Single-tenant: no `org_id` in any migration** |
-| Migrations | Gateway ledger `migrations/` (001–025); control-plane ledger `packages/store/migrations` (001–012) | `packages/store/migrations` (001–045) |
+| Migrations | Gateway ledger `migrations/` (001–032); control-plane ledger `packages/store/migrations` (001–012) | `packages/store/migrations` (001–045) |
 
 Three consequences shape every milestone:
 
@@ -174,9 +180,11 @@ unchanged.
   - Whose a session is: the person whose key opened it, fixed then. A request
     on another person's key that names it is not part of it.
   - `first_prompt`, by enterprise's `firstUserPrompt` rule, applied per text
-    block. Not yet: `title`, `repo`, `branch`, `cwd`. They are added when
-    there is a decision on how to fill them; nothing special-cases the
-    agent's title-generation call.
+    block. Not yet: `title`; nothing special-cases the agent's
+    title-generation call.
+  - `cwd`, `repo`, `branch`, `start_commit`, `start_source` (migration 032,
+    2026-10-28): where the session started, the summary of the document's
+    `git` section. See "Where a session started" below.
   - Dropped: `analyzed_at` (E3 adds it), `bench_attempt_id`,
     `price_table_version` (per request here; a session can span two).
 - **Three layers, because capture stores the two sides of an exchange
@@ -412,14 +420,20 @@ unchanged.
     key signs a 10-minute JWT (RS256, `iss` its client ID), which buys an
     hour's installation token, minted where it is used: Node's crypto in the
     control plane, `ring` in Rust.
-  - **The mirror** (`router mine`). The organization's repos come from
+  - **The mirror** (`crates/cli/src/mirror.rs`, run by hand as `router
+    mirror --org`). The organization's repos come from
     `GET /installation/repositories`. Each is a bare partial clone
     (`--filter=blob:none`, plus `refs/pull/*`) in the pod's scratch space,
-    fetched per dataset, through the `git` command, with the token passed per
-    command and never written down. Its queries are the ones resolving a
-    starting commit needs: whether a commit exists (and the full hash of a
-    short one), its parents, a branch's tip at a time, whether a file exists
-    at a commit, and which repo holds a commit.
+    through the `git` command, with the token passed per command and never
+    written down. Its queries are the ones resolving a starting commit needs:
+    whether a commit exists (and the full hash of a short one), its parents,
+    a branch's tip at a time, whether a file exists at a commit, and which
+    repo holds a commit.
+  - **Status (2026-10-28): built (PR #87).** Connecting, the setup link,
+    installing, and recovering from a stale installation id were run live
+    against a real GitHub organization. The Rust side (`router mirror`: token,
+    repo list, clones) has only run against local `file://` repos. `router
+    mine` doesn't call it yet; it is to fetch per dataset.
   - **When the admin is not a GitHub owner.** GitHub lets an organization's
     owners (and App managers) register an App, and only owners (or repo admins,
     on their own repos) install one; anyone else gets *Request*, which an owner
@@ -524,8 +538,62 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     carried over: they were tuned to one team's corpus, and the verifier
     judges such tasks. "No edits" stays a verifier check on the replayed
     diff, not on edit-tool calls, because shell edits are common.
-  - **Not yet:** drafting, which needs each session's repo and commit (E1)
-    and a repo mirror (E4), then verifying, freezing and replay.
+  - **Where a session started** (`crates/core/src/session/git.rs`, PR #89,
+    in review on 2026-10-28). The rebuild reads it off the wire into the
+    document's `git` section and `project`, and the session row's summary
+    columns. It is
+    evidence, not resolution: a short hash stays short and a remote stays a
+    URL, because resolving them needs the repo mirror, which only mining has.
+    The opt-in `SessionStart` hook (E1) becomes one more source.
+    - The start is only what the agent declares, best first:
+      `x-tuneloop-repo/commit/branch` (documented for any client); Codex's
+      `x-codex-turn-metadata.workspaces`, at the checkout its
+      `<environment_context>` cwd is in; Claude Code's git status block; the
+      working directory alone (opencode, pi). opencode and pi were 6 of the
+      1,302 prod sessions in the 30 days to 2026-10-29.
+      What commands showed is never the start, since it may be another
+      checkout's or another thread's (decided in PR #89's review). Inferring
+      a start from it is mining's, where the mirror can check it.
+    - Commands are not read here. Parsing their output in the rebuild gave
+      evidence that was easy to misattribute (several commands in one call,
+      fallbacks with `||`) and that nothing read, so it was taken out in PR
+      #89's review. The calls stay in the document, and mining reads them
+      itself, as steps to replay.
+    - Capture kept header values to 1 KiB, which cut Codex's
+      `x-codex-turn-metadata` on long sessions (6 of 79 in prod, up to 1,115
+      characters). PR #89 raises the cap to 16 KiB. Rows captured before keep
+      the cut, and the reader takes such a header as far as it goes.
+  - **Next steps (from 2026-10-29), in order:**
+    1. **Review and merge PR #89**, comment by comment. Deploying it rebuilds
+       every prod session once, at version 4. Then:
+       - read the starts back from `sessions` (`start_source` by agent, and
+         how many have none).
+    2. **Run the mirror live:** `router mirror --org org_r1gwwtgfsrrkjhs4`
+       on the local clone `tuneloop_gh`, with the user's config key. It is
+       the first run of the Rust side against a real App.
+    3. **Resolve each candidate's start against the mirror**, in `router
+       mine`, stored on the candidate (`tr_candidates`):
+       - the repo, from the remote (`owner/name`), else the mirror that holds
+         the commit;
+       - the commit, from a short hash to the full one, and from the
+         session's first commit to its parent;
+       - a working directory alone (opencode, pi): the default branch's tip at
+         session start, until open decision 6 says otherwise;
+       - anything unresolved, kept with its reason;
+       - when minting a token fails, the installation looked up again, as
+         Settings does.
+    4. **Each task's base: replay the session from its start.** Its edits
+       are applied in order up to the task's first turn, resetting to a known
+       state at each point the evidence pins: a Codex header with
+       `has_changes: false`, a commit or a move the mirror resolves. A move it
+       cannot resolve flags every task after it.
+       - Subagents spawned with `isolation: "worktree"` stay off the session's
+         checkout.
+       - Claude Code's Bash calls carry no path, so a command runs in its
+         thread's last working directory.
+       - This is where E5's driver (`snapshot_driver.py`) comes in. How much
+         of it to port for this is the step's first question.
+    5. **Then drafting**, verifying, freezing and replay.
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.
