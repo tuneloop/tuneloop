@@ -3,9 +3,10 @@
 
 A draft is a spec version in `tr_task_drafts`. Each stage reads a task's
 latest version and writes the next: `draft` (rules: input, prefix, replay
-script, captured calls, the reference's material) and `curated` (a text
-reference, written by the organization's mining model). Verify will judge a
-version by its content hash, and freeze will take only one that passed.
+script, captured calls, the reference's material), `curated` (a text
+reference, written by the organization's mining model) and `fixed` (what the
+verifier asked to change, `fix.py`). Verify judges a version by its content
+hash, and freeze takes only one that passed.
 
 Enterprise's workspace is not here: a task starts from its snapshot
 (`tr_snapshots`, `source.snapshot`), which holds its checkout, its starting
@@ -106,9 +107,10 @@ class Reference:
 
 @dataclass
 class Provenance:
-    stage: str  # draft | curated
-    produced_by: str  # 'draft v1', 'curate v1'
+    stage: str  # draft | curated | fixed
+    produced_by: str  # 'draft v1', 'curate v1', 'fix v1'
     model: str | None = None  # the gateway model id, where one wrote it
+    notes: str = ""  # what a fix changed, or which of its edits a re-draft left out as stale
 
 
 @dataclass

@@ -122,3 +122,13 @@ def test_a_pass_whose_freeze_failed_is_frozen_on_the_next_try_without_asking_aga
     assert conn.execute("select count(*) from tr_tasks").fetchone()[0] == 1
     checks = conn.execute("select checks from tr_verifications").fetchone()[0]
     assert checks, "the first try's checks are kept"
+
+
+def test_a_worker_with_nothing_to_claim_closes_the_datasets_whose_tasks_all_ended(conn, tmp_path):  # noqa: F811
+    from test_db import seed
+    seed(conn)
+    conn.execute("delete from tr_candidates")  # its sessions gave no task
+    schema = conn.execute("show search_path").fetchone()[0]
+    url = f"{URL}{'&' if '?' in URL else '?'}options=-csearch_path%3D{schema}"
+    worker.run(worker.Settings(database_url=url, mirror_dir=str(tmp_path)), LocalBlobs(tmp_path), None, once=True)
+    assert conn.execute("select status from datasets").fetchone()[0] == "done"

@@ -34,6 +34,11 @@ Then it claims a drafted task's latest spec to verify (`db.claim_verify`):
   freeze    a task that passed, into its immutable row (`freeze.py`), with a
             title (`titles.py`), and into the ready datasets that hold it
 
+and a task judged fix (`db.claim_fix`), through what the verifier asked for
+(`fix.py`): a new spec version, or a new span that is a task of its own. A
+dataset is done once it holds the tasks it asked for, or when nothing is left
+to claim and every one of its tasks has come to an end.
+
 Model calls go through the gateway (`llm.py`), on the organization's Mining
 key, each tagged with the dataset the claim came from.
 """
@@ -48,16 +53,16 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 
-from . import db, freeze, image, outside, sandbox, snapshot, titles, verify, verify_agent
+from . import db, fix, freeze, image, outside, sandbox, snapshot, titles, verify, verify_agent
 from .blobs import Blobs
-from .curate import CURATE_VERSION, curate
+from .curate import CURATE_VERSION, curate, reference_kind
 from .draft import DRAFT_VERSION, Candidate, Snapshot, draft
 from .llm import Model, ModelError, Usage
 from .mirror import Mirrors
 from .plan import build_plan
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
-from .spec import SPEC_VERSION, Provenance, load_spec
+from .spec import SPEC_VERSION, Provenance, Reference, load_spec
 from .start import StartError, home_of, resolve
 
 VERSION = snapshot.VERSION
@@ -291,15 +296,25 @@ def draft_one(conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: Con
         cand = Candidate(job.session_id, job.agent_id, job.first_request_id, job.last_request_id, job.task_type,
                          job.turns, job.labels)
         spec = draft(doc, cand, snap, openings, present, have.classes, have.writes)
+        # What fixes changed in the messages holds while what they changed is as drafted.
+        edits = [e for e in db.edits(conn, job.org_id, job.task_key) if e.field != "reference"]
+        if stale := fix.apply_edits(spec, edits):
+            spec.provenance.notes = f"edits left out as stale: {', '.join(stale)}"
         db.save_draft(conn, job.org_id, job.task_key, spec)
         drafted = db.latest_draft(conn, job.org_id, job.task_key, stage="draft")
         # A code task its own calls changed nothing for has no reference: verify drops it, so it isn't curated.
         if spec.reference.kind == "text" and spec.task_type not in snapshot.CODE_TYPES:
             done = db.latest_draft(conn, job.org_id, job.task_key, stage="curated")
             if not done or done.parent_version != drafted.version:
-                spec.reference, cost = curate(model, spec, doc, doc.turns(openings), snap, blobs)
-                used = used.add(cost)
-                spec.provenance = Provenance("curated", f"curate v{CURATE_VERSION}", setup.mining_model)
+                if carried := db.carried_reference(conn, job.org_id, job.task_key):
+                    data, came_from = carried
+                    spec.reference = Reference(reference_kind(spec.task_type), "curated",
+                                               {**data, "raw": spec.reference.data})
+                    spec.provenance = Provenance("curated", f"fix v{fix.VERSION}: kept from {came_from}")
+                else:
+                    spec.reference, cost = curate(model, spec, doc, doc.turns(openings), snap, blobs)
+                    used = used.add(cost)
+                    spec.provenance = Provenance("curated", f"curate v{CURATE_VERSION}", setup.mining_model)
                 db.save_draft(conn, job.org_id, job.task_key, spec, parent=drafted.version)
         return finish("ok", [])
     except SpanError as e:
@@ -423,6 +438,54 @@ def _freeze(conn, job, spec, raw, openings, row, findings, model_id, blobs, mode
     return used
 
 
+def fix_one(conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigKey | None,
+            model_of=model_for_setup) -> str:
+    """Apply what the verifier asked of a task judged fix (`fix.py`). A log line."""
+    name = f"{job.org_id} {job.task_key} v{job.version}"
+    t0, used = time.time(), Usage()
+
+    def finish(status: str, reasons: list[str], actions=(), result=None, model=None) -> str:
+        db.finish_fix(conn, job, status=status, actions=list(actions), result=result or {}, model=model, reasons=reasons,
+                      input_tokens=used.input + used.cache_read + used.cache_write, output_tokens=used.output,
+                      seconds=round(time.time() - t0, 1))
+        what = (result or {}).get("derived") or ", ".join((result or {}).get("edits") or []) or "nothing applied"
+        return f"{name}: fix {status} ({what})" + (f" ({'; '.join(reasons)[:200]})" if reasons else "")
+
+    try:
+        held = db.draft_version(conn, job.org_id, job.task_key, job.version)
+        findings = db.findings_at(conn, job.org_id, job.task_key, job.version, VERIFY_VERSION)
+        fixes = fix.asked(findings)
+        cand = db.mining_candidate(conn, job.org_id, job.task_key)
+        if not fixes or held is None or cand is None:
+            return finish("ok", [], fixes, {"edits": [], "skipped": [{"action": "all", "why": "nothing to apply"}]})
+        spec = load_spec(held.spec)
+        raw = db.document(conn, job.org_id, spec.source.session_id)
+        if raw is None:
+            return finish("ok", ["the session's document is gone"], fixes)
+        doc = Document(raw)
+        turns = doc.turns(_openings(conn, job.org_id, doc))
+        setup = db.setup(conn, job.org_id)
+        model = model_of(setup, key, settings, job.dataset_id)
+        answer, cost = fix.ask(model, spec, fixes, turns, doc)
+        used = used.add(cost)
+        drafted = db.latest_draft(conn, job.org_id, job.task_key, stage="draft")
+        curated = db.latest_draft(conn, job.org_id, job.task_key, stage="curated")
+        base = fix.originals(load_spec(drafted.spec), load_spec(curated.spec) if curated else None)
+        live = db.session_tasks(conn, job.org_id, cand["session_id"], cand["fingerprint"], cand["segmenter_version"])
+        frozen = db.frozen_keys(conn, job.org_id, [c["task_key"] for c in live])
+        done = fix.apply(spec, job.version, answer, fixes, turns, cand, base, live, frozen, job.org_id)
+        with conn.transaction():  # all of a fix or none of it: a half-written one would count as a round
+            if done.span:
+                db.save_fix_span(conn, done.span)
+            db.save_edits(conn, job.org_id, done.edits, fix_key=job.task_key, fix_version=job.version)
+            if done.spec:
+                done.spec.provenance.model = setup.mining_model
+                db.save_draft(conn, job.org_id, job.task_key, done.spec, parent=job.version)
+            return finish("ok", [], fixes, done.result, setup.mining_model)
+    except Exception as e:  # one task's failure is reported, not the end of the others; tried again up to its cap
+        return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
+
+
 def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = False, parallel: int = 1,
         interval: float = 30.0) -> None:
     github = GitHub(settings)
@@ -442,7 +505,15 @@ def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = Fa
                                      snapshot_version=VERSION) if settings.gateway_url else None
             if judged is not None:
                 print(verify_one(conn, judged, settings, blobs, key), flush=True)
-            if task is None and job is None and judged is None:
+            fixing = db.claim_fix(conn, verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS) \
+                if settings.gateway_url else None
+            if fixing is not None:
+                print(fix_one(conn, fixing, settings, blobs, key), flush=True)
+            if task is None and job is None and judged is None and fixing is None:
+                # Nothing left to claim: a dataset whose tasks have all ended is done short of its size.
+                for dataset in db.close_datasets(conn, snapshot_version=VERSION, draft_version=DRAFT_VERSION,
+                                                 verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS):
+                    print(f"dataset {dataset}: done", flush=True)
                 if once:
                     return
                 time.sleep(interval)
