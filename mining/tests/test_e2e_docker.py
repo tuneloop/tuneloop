@@ -66,7 +66,7 @@ def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path
     (tmp_path / "m" / "o1" / "acme").mkdir(parents=True)
     git(tmp_path, "clone", "-q", "--bare", str(work), str(tmp_path / "m" / "o1" / "acme" / "router.git"))
 
-    script = "python3 - <<'PY'\nimport re\np='a.py'\nopen(p,'w').write(open(p).read().replace('x = 1','x = 10'))\nPY"
+    script = "python3 - <<'PY'\np = 'a.py'\ntext = open(p).read()\nopen(p, 'w').write(text.replace('x = 1', 'x = 10'))\nPY"
     doc = Document({
         "source": "claude-code", "sessionId": "s1", "startedAt": at(0), "project": {"cwd": "/home/dev/router"},
         "git": {"start": {"source": "claude_code_git_status", "cwd": "/home/dev/router", "branch": "main",
