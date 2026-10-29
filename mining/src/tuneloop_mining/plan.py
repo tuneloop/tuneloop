@@ -1,0 +1,418 @@
+"""The driver's plan for a task: each recorded call as a step, and where each
+checkout stood (`driver.py` documents the format).
+
+Ported from enterprise's `mine/snapshot.py`, with the calls read off the wire
+rather than from a transcript:
+
+  read     the numbered lines the model saw (Claude Code `N\\t…`, opencode
+           `N: …` inside `<content>`), so a read checks the lines it shows; only
+           opencode says when it reached the end of the file (`total`)
+  edit     old and new text as each agent names them; the wire carries no
+           original file and no hunks
+  shell    run at its recorded time, its exit status to match; checks,
+           outside systems, background commands and credential reads skipped
+  worktree Claude Code's EnterWorktree and ExitWorktree
+
+Anchors are enterprise's too: the commit a checkout stood on is the one whose
+files the session's own reads fit, before the session wrote them. The first
+is where it started; a later one is where the tree moved (a pull in the
+developer's own terminal), and becomes a `move` step before the read that
+shows it.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from . import rules
+from .mirror import Mirror
+from .reach import segments
+from .session import Call, unix
+
+_COMMIT_LINE = re.compile(r"^\[([^\]\s]+)(?: \(root-commit\))? ([0-9a-f]{7,40})\]", re.M)
+_PULL = re.compile(r"^\s*(?:cd\s+(\"[^\"]+\"|'[^']+'|\S+)\s*&&\s*)?git\s+pull\b[^;&|\n]*$")
+_UPDATING = re.compile(r"^Updating ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})$", re.M)
+_CWD_RESET = re.compile(r"Shell cwd was reset to (\S+)")
+_CREATED = re.compile(r"Created worktree at (\S+?) on branch (\S+?)\.(?:\s|$)")
+_REMINDER = re.compile(r"\n*<system-reminder>.*?</system-reminder>\s*", re.S)
+_NUMBERED = re.compile(r"^\s*(\d+)(?:\t|→)(.*)$")
+_OPENCODE_LINE = re.compile(r"^(\d+): ?(.*)$")
+_OPENCODE_END = re.compile(r"\(End of file - total (\d+) lines\)")
+# The harness does not call a line failed when it ends in one of these with exit 1 (no match, a difference, false).
+_NO_MATCH_IS_OK = {"grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "test", "["}
+_NO_FILES = {"TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "WebFetch", "WebSearch", "AskUserQuestion",
+             "EnterPlanMode", "ExitPlanMode", "Skill", "Glob", "Grep", "LS", "BashOutput", "KillShell", "KillBash",
+             "ToolSearch", "ListMcpResourcesTool", "ReadMcpResourceTool", "SlashCommand", "Monitor", "ScheduleWakeup"}
+# Agents whose shell doesn't keep a `cd` from one command to the next.
+_FRESH_SHELL = {"opencode", "Anthropic"}
+
+ANCHOR_DAYS = 120  # how far before the session a checkout's commit is looked for
+SKEW = 3600  # a commit written later than this after a read can't be what the read saw
+MAX_COMMITS = 4000
+
+
+@dataclass
+class Context:
+    source: str  # the session's agent, as the gateway names it (`claude-code`, `opencode`, `Anthropic` for pi)
+    cwd: str  # where the session ran: relative paths resolve against it
+    repo: Mirror | None = None  # the task checkout's mirror, for a commit's tree
+
+
+def when(ts: float | None) -> str | None:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if ts is not None else None
+
+
+def unix_of(text: str | None) -> int | None:
+    return int(datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()) if text else None
+
+
+def _abs(path: str, ctx: Context, call: Call) -> str:
+    base = _workdir(call) or ctx.cwd
+    return os.path.normpath(path if path.startswith("/") else os.path.join(base, path))
+
+
+def _workdir(call: Call) -> str | None:
+    w = call.input.get("workdir") if isinstance(call.input, dict) else None
+    return w if isinstance(w, str) and w else None
+
+
+def _command(call: Call) -> str:
+    c = call.input.get("command") if isinstance(call.input, dict) else None
+    return c if isinstance(c, str) else ""
+
+
+def _path(call: Call) -> str | None:
+    i = call.input if isinstance(call.input, dict) else {}
+    raw = i.get("file_path") or i.get("filePath") or i.get("path") or i.get("notebook_path")
+    return raw if isinstance(raw, str) else None
+
+
+def step_of(call: Call, ctx: Context, checks: bool = False) -> dict:
+    """A recorded call as a step for the driver (without n, turn, agent), with
+    credentials redacted. `checks`: run the commands that only test, type-check,
+    lint or build too."""
+    if not checks and call.action == "shell" and not _background(call) and rules.only_checks(_command(call)):
+        return {"kind": "skip", "why": "a check: tests, types, lint or build"}
+    step = _step_of(call, ctx)
+    if not checks and step["kind"] == "shell" and not step["error"]:
+        lighter = rules.without_checks(step["command"])
+        if lighter != step["command"]:
+            step.update(command=lighter, checks_removed=True)
+    out = rules.redact(step)
+    if out != step:
+        out["redacted"] = True  # the driver compares it with the file redacted the same way, and never puts a file back from it
+    return out
+
+
+def _background(call: Call) -> bool:
+    return isinstance(call.input, dict) and bool(call.input.get("run_in_background"))
+
+
+def _step_of(call: Call, ctx: Context) -> dict:
+    text = _command(call) if call.action == "shell" else rules.as_json(call.input)
+    if rules.reads_secrets(text, _path(call) or ""):
+        return {"kind": "skip", "why": "reads credentials"}
+    if call.name == "EnterWorktree":
+        m = _CREATED.search(call.result) if not call.is_error else None
+        return {"kind": "worktree", "path": m.group(1), "branch": m.group(2), "created": True} if m \
+            else {"kind": "skip", "why": "failed"}
+    if call.name == "ExitWorktree":
+        ok = not call.is_error and call.result.startswith("Exited")
+        remove = isinstance(call.input, dict) and call.input.get("action") == "remove"
+        return {"kind": "exit_worktree", "remove": remove} if ok else {"kind": "skip", "why": "failed"}
+    if call.action == "file_write":
+        return _edit(call, ctx)
+    if call.action == "file_read":
+        return _read(call, ctx)
+    if call.action == "shell":
+        return _shell(call, ctx)
+    if call.name in _NO_FILES or call.action in ("search", "task_spawn", "web", "todo", "mcp_call") \
+            or call.name.startswith("mcp__"):
+        return {"kind": "skip", "why": call.name}
+    return {"kind": "skip", "why": f"not rerun: {call.name or call.action}"}
+
+
+def _edit(call: Call, ctx: Context) -> dict:
+    if call.is_error:
+        return {"kind": "skip", "why": "the edit failed or was refused"}
+    i = call.input if isinstance(call.input, dict) else {}
+    if isinstance(call.input, str) or isinstance(i.get("patchText"), str):  # a Codex-style patch envelope
+        return {"kind": "patch", "text": call.input if isinstance(call.input, str) else i["patchText"],
+                "cwd": _workdir(call) or ctx.cwd}
+    raw = _path(call)
+    if raw is None:
+        return {"kind": "skip", "why": "no path"}
+    if call.name == "NotebookEdit":
+        return {"kind": "skip", "why": "notebook edits are not rerun"}
+    path = _abs(raw, ctx, call)
+    if isinstance(i.get("content"), str):
+        return {"kind": "write", "path": path, "content": i["content"]}
+
+    def pair(e: dict) -> tuple:
+        old = e.get("old_string", e.get("oldString", e.get("oldText")))
+        new = e.get("new_string", e.get("newString", e.get("newText")))
+        return old, new, bool(e.get("replace_all") or e.get("replaceAll"))
+
+    if isinstance(i.get("edits"), list):
+        edits = [dict(zip(("old", "new", "replace_all"), pair(e))) for e in i["edits"] if isinstance(e, dict)]
+        if all(isinstance(e["old"], str) and isinstance(e["new"], str) for e in edits):
+            return {"kind": "edit", "path": path, "edits": edits}
+    old, new, every = pair(i)
+    if isinstance(old, str) and isinstance(new, str):
+        return {"kind": "edit", "path": path, "old": old, "new": new, "replace_all": every}
+    return {"kind": "skip", "why": f"an edit the replay can't read ({call.name})"}
+
+
+def _read(call: Call, ctx: Context) -> dict:
+    raw = _path(call)
+    if call.is_error or raw is None:
+        return {"kind": "skip", "why": "not a text read"}
+    lines, total = _numbered(call.result, ctx.source)
+    if not lines:
+        return {"kind": "skip", "why": "not a text read"}
+    step = {"kind": "read", "path": _abs(raw, ctx, call), "content": "\n".join(t for _, t in lines),
+            "start": lines[0][0], "lines": len(lines)}
+    if total is not None:
+        step["total"] = total
+    return step
+
+
+def _numbered(text: str, source: str) -> tuple[list[tuple[int, str]], int | None]:
+    """The lines a read showed, with their numbers, and the file's length when
+    the agent said it reached the end. Numbers must run on, or it isn't one."""
+    total = None
+    if source == "opencode":
+        if "<type>file</type>" not in text or "<content>" not in text:
+            return [], None
+        body = text.split("<content>", 1)[1].split("</content>", 1)[0]
+        if m := _OPENCODE_END.search(body):
+            total = int(m.group(1))
+        pattern, rows = _OPENCODE_LINE, body.strip("\n").split("\n")
+    else:
+        pattern, rows = _NUMBERED, _REMINDER.sub("\n", text).rstrip("\n").split("\n")
+    out = []
+    for row in rows:
+        m = pattern.match(row)
+        if not m:
+            if out:
+                break  # what follows the lines: opencode's end marker, a note
+            continue
+        n = int(m.group(1))
+        if out and n != out[-1][0] + 1:
+            break
+        out.append((n, m.group(2)))
+    return out, total
+
+
+def _shell(call: Call, ctx: Context) -> dict:
+    cmd = _command(call)
+    if not cmd.strip():
+        return {"kind": "skip", "why": "no command"}
+    pull, updating = _PULL.match(cmd), _UPDATING.search(call.result or "")
+    if pull and updating:  # no network: the fast-forward its output shows, from the history the sandbox has
+        where = f"cd {pull.group(1)} && " if pull.group(1) else ""
+        return {"kind": "shell", "command": f"{where}git merge -q --ff-only {updating.group(2)}", "error": False,
+                "time": when(call.ts), "timeout": 120, "result": call.result[-2000:], "fast_forward": updating.group(2)}
+    ext = rules.outside(call.name, call.action, cmd)
+    if ext:
+        return {"kind": "skip", "why": f"outside: {ext.kind}"}
+    if _background(call):
+        return {"kind": "skip", "why": "left running in the background"}
+    ms = call.input.get("timeout") if isinstance(call.input, dict) else None
+    timeout = min(int(ms / 1000 * 2) if isinstance(ms, (int, float)) and ms > 0 else 360, 1800)
+    workdir = _workdir(call)
+    command = f"cd {shlex.quote(workdir)} && {cmd}" if workdir else cmd
+    step = {"kind": "shell", "command": command, "error": call.is_error, "time": when(call.ts), "timeout": max(timeout, 120),
+            "result": (call.result or "")[-2000:]}
+    last = rules.words((segments(cmd) or [""])[-1])
+    if last and last[0] in _NO_MATCH_IS_OK:
+        step["ok_codes"] = [0, 1]
+    if ctx.source in _FRESH_SHELL:
+        step["cwd_after"] = ctx.cwd
+    elif reset := _CWD_RESET.search(call.result or ""):
+        step["cwd_after"] = reset.group(1)
+    sha = next((s for _, s in _COMMIT_LINE.findall(call.result or "")), None) if "commit" in cmd else None
+    full = ctx.repo.full_sha(sha) if sha and ctx.repo else None
+    if full:
+        step.update(expect_commit=full, expect_tree=ctx.repo.git("rev-parse", f"{full}^{{tree}}").strip())
+    return step
+
+
+def cap_timeouts(steps: list[dict]) -> None:
+    """A shell step's timeout from how long it took when recorded: at most 3x
+    (plus 30s, at least 60s) the time to its agent's next later call. A command
+    that waits on the network the sandbox lacks gives up in a minute."""
+    times: dict[str | None, list[int]] = {}
+    for st in steps:
+        if (t := unix_of(st.get("time"))) is not None:
+            times.setdefault(st.get("agent"), []).append(t)
+    for st in steps:
+        t = unix_of(st.get("time"))
+        later = [x for x in times.get(st.get("agent"), []) if t is not None and x > t]
+        if st.get("kind") == "shell" and later:
+            st["timeout"] = min(st["timeout"], max(60, 3 * (min(later) - t) + 30))
+
+
+# --- where the tree stood ---------------------------------------------------------
+
+def probes(steps: list[dict], root: str, roots: list[str]) -> list[dict]:
+    """{step, rel, start, lines, content, time} for each read in checkout
+    `root` (the deepest holding the path) of a file the session hasn't
+    written before it, and no command before it named."""
+    deeper = [x for x in roots if x != root and x.startswith(root.rstrip("/") + "/")]
+    written, out, shell = set(), [], []
+    for i, st in enumerate(steps):
+        if st["kind"] == "shell":
+            shell.append(st["command"])
+        path = st.get("path") or ""
+        if not path.startswith(root.rstrip("/") + "/") or any(path.startswith(d.rstrip("/") + "/") for d in deeper):
+            continue
+        rel = path[len(root.rstrip("/")) + 1:]
+        if rel not in written and not st.get("redacted") and not any(os.path.basename(rel) in cmd for cmd in shell):
+            if st["kind"] == "read" and st.get("lines"):
+                out.append({"step": i, "rel": rel, "start": st["start"], "lines": st["lines"], "content": st["content"],
+                            "time": unix_of(st.get("time"))})
+        if st["kind"] in ("edit", "write"):
+            written.add(rel)
+    return out
+
+
+def fits(text: str | None, probe: dict) -> bool:
+    if text is None:
+        return False
+    at = probe["start"] - 1
+    return "\n".join(text.split("\n")[at: at + probe["lines"]]).rstrip("\n") == probe["content"].rstrip("\n")
+
+
+def _states(repo, extra: list[str], since: int, until: int, rels: list[str]) -> dict[str, tuple[int, dict]]:
+    """{commit: (author time, {rel: blob or None})} for the repo's commits in
+    [since, until] on any branch (and `extra`), from one `cat-file
+    --batch-check`. Trees only: a partial clone has them all."""
+    out: dict[str, tuple[int, dict]] = {}
+    for d in repo.dirs:
+        log = repo.git("log", "--all", "--format=%H %at", f"--since={since}", f"--until={until}", "-n", str(MAX_COMMITS), cwd=d)
+        commits = [(line.split()[0], int(line.split()[1])) for line in log.splitlines() if len(line.split()) == 2]
+        for sha in extra:
+            t = repo.git("show", "-s", "--format=%at", sha, cwd=d).strip()
+            if t.isdigit():
+                commits.append((sha, int(t)))
+        commits = [(c, t) for c, t in dict(commits).items() if c not in out]
+        if not commits:
+            continue
+        query = "".join(f"{c}:{rel}\n" for c, _ in commits for rel in rels)
+        res = subprocess.run(["git", "-C", str(d), "cat-file", "--batch-check=%(objectname) %(objecttype)"], input=query,
+                             capture_output=True, text=True, env=repo.env() if hasattr(repo, "env") else None).stdout.splitlines()
+        k = 0
+        for c, t in commits:
+            blobs = {}
+            for rel in rels:
+                line = res[k] if k < len(res) else ""
+                k += 1
+                blobs[rel] = line.split()[0] if line.endswith(" blob") else None
+            out[c] = (t, blobs)
+    return out
+
+
+def anchors(repo, probes_: list[dict], c0: str | None, started: float | None) -> list[tuple[int, str]]:
+    """[(step, commit)]: the commit the checkout stood on from that step on.
+    The first is where the session started; a later one, where the tree moved.
+    Of the commits that fit the most reads in a row from a point, `c0` (the
+    start the evidence gave) wins a tie, then the newest written by then. A
+    read no commit fits (a file a command rewrote) is passed over."""
+    if not probes_ or not repo or not started:
+        return []
+    started = int(started)
+    rels = sorted({p["rel"] for p in probes_})
+    until = max([p["time"] or started for p in probes_] + [started]) + SKEW
+    states = _states(repo, [c0] if c0 else [], started - ANCHOR_DAYS * 86400, until, rels)
+    if not states:
+        return []
+    blobs: dict[str, str | None] = {}
+
+    def text(blob):
+        if blob not in blobs:
+            blobs[blob] = next((repo.git("cat-file", "-p", blob, cwd=d) or None for d in repo.dirs), None)
+        return blobs[blob]
+
+    fit = []
+    for pr in probes_:
+        good = {b for b in {st[1].get(pr["rel"]) for st in states.values()} if b and fits(text(b), pr)}
+        fit.append({c for c, st in states.items() if st[1].get(pr["rel"]) in good})
+
+    def run(c, pos):
+        n = 0
+        for j in range(pos, len(probes_)):
+            if not fit[j]:
+                continue
+            if c not in fit[j]:
+                break
+            n += 1
+        return n
+
+    out, cur, pos = [], None, 0
+    while pos < len(probes_):
+        if not fit[pos] or (cur and cur in fit[pos]):
+            pos += 1
+            continue
+        at = probes_[pos]["time"] or started
+        allowed = [c for c in fit[pos] if states[c][0] <= at + SKEW]
+        if not allowed:  # only commits written later fit: the developer's own work, not yet committed
+            pos += 1
+            continue
+        best = max(allowed, key=lambda c: (run(c, pos), c == c0 and cur is None, states[c][0]))
+        out.append((probes_[pos]["step"], best))
+        cur = best
+        pos += 1
+    return out
+
+
+def build_plan(doc, span, start, checks: bool = False) -> dict:
+    """The driver's plans for a task (`session.Span`) from where its session
+    started (`start.Checkout`): the checkout, the steps before the task and
+    the task's own, and the commits the sandbox needs beyond the session
+    snapshot's history (`needs`). `{"drop": why}` when it can't be replayed."""
+    if doc.source == "codex":
+        return {"drop": "Codex's calls arrive inside its exec envelope, which the rebuild doesn't unpack yet"}
+    if span.isolated:
+        return {"drop": "a subagent in a worktree of its own, which the wire doesn't place"}
+    # Subagents in worktrees of their own: their edits never touched the session's checkout.
+    isolated = {s.get("agentId") for s in doc.subagents
+                for c in doc.calls if c.id == s.get("toolUseId")
+                and isinstance(c.input, dict) and c.input.get("isolation") == "worktree"}
+    ctx = Context(source=doc.source, cwd=start.cwd, repo=start.mirror)
+    openings = sorted(t for e in doc.events if e.get("kind") == "user" and not e.get("agentId")
+                      and e.get("requestId") and (t := unix(e.get("ts"))) is not None)
+    turn = lambda ts: sum(1 for t in openings if ts is not None and t <= ts)
+
+    def steps(calls, first):
+        return [{"n": first + i, "turn": turn(c.ts), "agent": c.agent or "main", "tool": c.name, "time": when(c.ts),
+                 **step_of(c, ctx, checks)} for i, c in enumerate(calls)]
+
+    before = steps([c for c in span.before if c.agent not in isolated], 0)
+    task = steps(span.task, len(before))
+    cap_timeouts(before)
+    cap_timeouts(task)
+
+    entry = {"path": start.path, "repo": start.repo, "remove": False, "reset_to": start.commit, "empty": False}
+    started = unix(doc.doc.get("startedAt")) or span.start
+    found = anchors(start.mirror, probes(before, start.path, [start.path]), start.commit, started)
+    if found:
+        entry["anchors"] = [{"step": st, "commit": sha} for st, sha in found]
+        if found[0][1] != start.commit:
+            entry["assumed"], entry["reset_to"] = start.commit, found[0][1]
+    for st, sha in sorted(found[1:], reverse=True):  # a move goes in just before the read that shows it
+        before.insert(st, {"n": f"move-{st}", "turn": before[st]["turn"], "agent": "snapshot", "tool": "move",
+                           "kind": "move", "checkout": start.path, "to": sha})
+    needs = {entry["reset_to"], *(sha for _, sha in found)}
+    for st in before:
+        if st.get("fast_forward") and start.mirror and (full := start.mirror.full_sha(st["fast_forward"])):
+            needs.add(full)
+    return {"checkouts": [entry], "before": before, "task": task, "cwd": start.cwd, "home": start.cwd,
+            "task_checkout": start.path, "base": start.commit, "repo": start.repo,
+            "started": int(span.start) if span.start else None, "faketime": True,
+            "redact": rules.SECRET_TEXT.pattern, "user_home": start.home, "needs": sorted(needs)}

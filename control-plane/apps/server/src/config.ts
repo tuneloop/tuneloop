@@ -9,6 +9,8 @@
  * plane, so the temptation to add "just one" runtime setting here is the
  * temptation to rebuild `router.config.yaml` in a different file format.
  */
+import { DEPLOYMENT_SANDBOX_PROVIDERS, type DeploymentSandboxProvider } from '@tuneloop/cp-store'
+
 export interface ServerConfig {
   databaseUrl: string
   host: string
@@ -41,6 +43,15 @@ export interface ServerConfig {
    * with credentials the gateway cannot open thirty seconds later.
    */
   configKeyHex: string | null
+  /**
+   * The sandbox providers this deployment offers for task replay
+   * (docs/session-analytics.md, E5 "Setup"), from `SANDBOX_PROVIDERS`: a comma
+   * list of `kubernetes` and `docker`, none when unset. Each needs the
+   * deployment's own setup (a gVisor node group and its namespace; a Docker
+   * host), so only an operator can say it is there. Modal needs only an
+   * organization's own token, and is offered on top of these everywhere.
+   */
+  sandboxProviders: DeploymentSandboxProvider[]
 
   /**
    * Whether to set `Secure` on the session cookie. On behind TLS, off for
@@ -62,7 +73,29 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     publicOrigin: env.CONTROL_PLANE_ORIGIN?.replace(/\/+$/, '') || null,
     gatewayUrl: env.TUNELOOP_GATEWAY_URL?.replace(/\/+$/, '') || null,
     configKeyHex: env.TUNELOOP_CONFIG_KEY || null,
+    sandboxProviders: parseSandboxProviders(env.SANDBOX_PROVIDERS),
     cookieSecure: env.CONTROL_PLANE_COOKIE_INSECURE !== '1',
     logLevel: env.LOG_LEVEL ?? 'info',
   }
+}
+
+/**
+ * `SANDBOX_PROVIDERS`, each once, in its order. Anything else is refused at
+ * boot rather than dropped: a misspelt provider would otherwise offer less
+ * than the operator meant, with nothing to say why.
+ */
+function parseSandboxProviders(raw: string | undefined): DeploymentSandboxProvider[] {
+  const offered: DeploymentSandboxProvider[] = []
+  for (const part of (raw ?? '').split(',')) {
+    const name = part.trim().toLowerCase()
+    if (!name) continue
+    if (name === 'modal') {
+      throw new Error('SANDBOX_PROVIDERS names modal: Modal is always offered, so list only kubernetes and docker')
+    }
+    if (!(DEPLOYMENT_SANDBOX_PROVIDERS as readonly string[]).includes(name)) {
+      throw new Error(`SANDBOX_PROVIDERS names ${JSON.stringify(part.trim())}: it takes kubernetes and docker`)
+    }
+    if (!offered.includes(name as DeploymentSandboxProvider)) offered.push(name as DeploymentSandboxProvider)
+  }
+  return offered
 }

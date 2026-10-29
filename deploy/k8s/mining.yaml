@@ -1,0 +1,92 @@
+# The mining service (`mining/`, docs/session-analytics.md, E5): each task of
+# a `ready` dataset snapshotted in a sandbox, after `router mine` segments it.
+#
+# **Not in deploy.sh yet.** It needs what `SANDBOXES.md` sets up first: the
+# sandbox node group, `sandboxes.yaml` (namespace, policies, the `mining`
+# service account and its RBAC), the snapshot registry, and this image built:
+#
+#   docker buildx build --build-arg ROUTER_IMAGE=<the router's image> \
+#     -t <account>.dkr.ecr.<region>.amazonaws.com/tuneloop-mining:latest --push mining/
+#   kubectl apply -f deploy/k8s/sandboxes.yaml -f deploy/k8s/mining.yaml
+#
+# Any number of replicas can run: a snapshot row is its own claim, with a
+# lease. Each runs `--parallel` tasks at once, within each organization's cap.
+#
+# No init container: its tables are the gateway's migrations (033), run by the
+# gateway's init container.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mining
+  namespace: tuneloop
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mining
+  template:
+    metadata:
+      labels:
+        app: mining
+    spec:
+      # Creates sandbox pods in their namespace (sandboxes.yaml), and through
+      # its IAM role reads and writes the blob store and the snapshot registry.
+      serviceAccountName: mining
+      containers:
+        - name: mining
+          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining:latest
+          args: ["snapshot", "--parallel", "2"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: DATABASE_URL
+            # Opens an organization's sealed Modal token, and lets `router`
+            # open its GitHub App's key.
+            - name: TUNELOOP_CONFIG_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: TUNELOOP_CONFIG_KEY
+            - name: BLOB_S3_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: tuneloop-secrets
+                  key: BLOB_S3_BUCKET
+                  optional: true
+            - name: BLOB_S3_PREFIX
+              value: blobs
+            - name: ROUTER_MIRROR_DIR
+              value: /var/lib/mirrors
+            - name: ROUTER_BIN
+              value: /usr/local/bin/router
+            # The image sessions start from when an organization names none:
+            # mining/sandbox-image, published.
+            - name: SANDBOX_BASE_IMAGE
+              value: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-sandbox:1
+            # The in-cluster provider (sandbox/__init__.py).
+            - name: SNAPSHOT_REGISTRY
+              value: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-snapshots
+            - name: SANDBOX_NAMESPACE
+              value: tuneloop-sandboxes
+            - name: SANDBOX_RUNTIME_CLASS
+              value: gvisor
+          # The repo mirrors: bare partial clones, plus each session's
+          # checkout while its snapshot is made. Lost with the pod, which
+          # costs one clone per repo.
+          volumeMounts:
+            - name: mirrors
+              mountPath: /var/lib/mirrors
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            # A session's document, a checkout's tar and a snapshot layer in
+            # memory at once, per task in flight.
+            limits:
+              memory: 2Gi
+      volumes:
+        - name: mirrors
+          emptyDir:
+            sizeLimit: 20Gi

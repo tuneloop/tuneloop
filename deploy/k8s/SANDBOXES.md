@@ -1,0 +1,126 @@
+# Sandboxes on EKS
+
+What the mining service's Kubernetes provider needs
+(`mining/src/tuneloop_mining/sandbox/kubernetes.py`; design in
+`docs/session-analytics.md`, E5). The in-cluster objects are in
+[`sandboxes.yaml`](sandboxes.yaml); this is what sits outside it, in order.
+
+## 1. A gVisor node group
+
+A managed node group on the Amazon Linux 2023 EKS AMI, with a launch template
+whose user data installs gVisor and registers its containerd handler. Give it
+the label `tuneloop.dev/sandboxes=true` and the taint
+`tuneloop.dev/sandboxes=true:NoSchedule`. The `gvisor` RuntimeClass schedules
+its pods onto that label and tolerates that taint; the taint keeps everything
+else off.
+
+```
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+--BOUNDARY
+Content-Type: application/node.eks.aws
+
+apiVersion: node.eks.aws/v1alpha1
+kind: NodeConfig
+spec:
+  containerd:
+    config: |
+      [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runsc]
+        runtime_type = "io.containerd.runsc.v1"
+
+--BOUNDARY
+Content-Type: text/x-shellscript; charset="us-ascii"
+
+#!/bin/bash
+set -euo pipefail
+dnf install -y zstd
+# A dated release (releases/release/<yyyymmdd>) rather than latest keeps nodes alike.
+URL=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+cd /tmp
+curl -fsSL -O "$URL/gvisor.tar.zstd" -O "$URL/gvisor.tar.zstd.sha512"
+sha512sum -c gvisor.tar.zstd.sha512
+# runsc, containerd-shim-runsc-v1, and the gvisor-bin/ runsc expects beside it
+tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
+rm -f gvisor.tar.zstd gvisor.tar.zstd.sha512
+
+--BOUNDARY--
+```
+
+- **The containerd key.** Current AL2023 AMIs run containerd 2.x, and nodeadm
+  writes its config as version 3, where CRI runtimes live under
+  `io.containerd.cri.v1.runtime`. The containerd 1.x key
+  (`io.containerd.grpc.v1.cri`, in most gVisor guides) is ignored there without
+  an error. On a node, `containerd config dump | grep -A2 runsc` shows whether
+  it took.
+- **Ordering.** containerd looks the shim up when a pod starts, not when it
+  starts, so the script only has to finish before the first sandbox lands.
+
+## 2. NetworkPolicy enforcement
+
+NetworkPolicy needs the VPC CNI at 1.21 or later, with policies enabled, and
+in strict mode, so a new pod is shut until its policies are in place rather
+than open:
+
+```bash
+aws eks update-addon --cluster-name <cluster> --addon-name vpc-cni \
+  --configuration-values '{"enableNetworkPolicy":"true","env":{"NETWORK_POLICY_ENFORCING_MODE":"strict"}}'
+```
+
+Then fill in the placeholders in `sandboxes.yaml`'s `egress-to-internet`
+policy (the VPC, pod and service CIDRs; the VPC defaults to 192.168.0.0/16)
+and apply the file.
+
+## 3. ECR and IAM
+
+```bash
+aws ecr create-repository --repository-name tuneloop-snapshots --region <region>
+```
+
+Snapshots, and base images copied in, are tagged with their own digest
+(`sha256-<hex>`), so a lifecycle rule that expires untagged images leaves them
+alone. Don't add one that expires tagged images: a task snapshot is a dataset's
+benchmark. Leave tags mutable; two copies of the same base image push the same
+tag.
+
+**The mining service** (ServiceAccount `tuneloop/mining`, through IRSA): its
+role's trust policy names `system:serviceaccount:tuneloop:mining`, and its
+policy allows
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Action": "ecr:GetAuthorizationToken", "Resource": "*"},
+    {"Effect": "Allow",
+     "Action": ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
+                "ecr:ListImages", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart",
+                "ecr:CompleteLayerUpload", "ecr:PutImage"],
+     "Resource": "arn:aws:ecr:<region>:<account>:repository/tuneloop-snapshots"}
+  ]
+}
+```
+
+plus the first three actions on any other ECR repository a base image comes
+from (our published base image, an organization's own). Public base images are
+pulled anonymously, so the service needs egress to them; it copies each one
+into `tuneloop-snapshots` once, before its first pod.
+
+**The nodes** pull sandbox images from `tuneloop-snapshots` with the node
+role. A managed node group's role has `AmazonEC2ContainerRegistryPullOnly` (or
+`ReadOnly`) by default; keep it on the gVisor group's role. A repository in
+another account needs a repository policy allowing that role too.
+
+**The mining Deployment** runs as `serviceAccountName: mining`, with
+`SNAPSHOT_REGISTRY=<account>.dkr.ecr.<region>.amazonaws.com/tuneloop-snapshots`.
+The other settings have working defaults; all are listed in
+`mining/src/tuneloop_mining/sandbox/__init__.py`.
+
+## 4. Where sandboxes run
+
+On the gVisor node group, never the gateway's. Only those nodes have runsc;
+sandboxes run untrusted code and whole dependency installs, and their noisy
+neighbour must not be the gateway. The RuntimeClass's node selector and the
+taint enforce it both ways. Size the group by the organizations' concurrent
+sandbox caps times `Limits` (2 CPU and 8 GiB each by default, requested and
+limited alike).

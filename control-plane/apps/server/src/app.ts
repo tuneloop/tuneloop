@@ -12,7 +12,7 @@ import Fastify, { type FastifyError, type FastifyInstance } from 'fastify'
 import fastifyCookie from '@fastify/cookie'
 import fastifyStatic from '@fastify/static'
 import type { MasterKey, Validator } from '@tuneloop/cp-config'
-import { githubClient, type GithubClient, type PgHandle } from '@tuneloop/cp-store'
+import { githubClient, type DeploymentSandboxProvider, type GithubClient, type PgHandle } from '@tuneloop/cp-store'
 import { registerGuards } from './auth-hook'
 import { registerAuthRoutes } from './routes/auth'
 import { registerConfigRoutes } from './routes/config'
@@ -22,6 +22,7 @@ import { registerInviteRoutes } from './routes/invites'
 import { registerKeyRoutes } from './routes/keys'
 import { registerMemberRoutes } from './routes/members'
 import { registerOrgRoutes } from './routes/org'
+import { registerSandboxRoutes } from './routes/sandbox'
 import { registerSessionRoutes } from './routes/sessions'
 import { registerUsageRoutes } from './routes/usage'
 
@@ -44,6 +45,11 @@ export interface AppDeps {
   configKey?: MasterKey | null
   /** GitHub's API, for connecting an organization's App. A fake in tests. */
   github?: GithubClient
+  /**
+   * The sandbox providers this deployment offers for task replay, from
+   * `SANDBOX_PROVIDERS`; none when absent. Modal is offered on top.
+   */
+  sandboxProviders?: readonly DeploymentSandboxProvider[]
   logLevel?: string
 }
 
@@ -84,6 +90,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
   registerDatasetRoutes(app, { db: deps.db })
+  registerSandboxRoutes(app, {
+    db: deps.db,
+    configKey: deps.configKey ?? null,
+    sandboxProviders: deps.sandboxProviders ?? [],
+  })
   registerGithubRoutes(app, {
     db: deps.db,
     configKey: deps.configKey ?? null,

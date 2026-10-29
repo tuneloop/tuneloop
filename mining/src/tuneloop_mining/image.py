@@ -1,0 +1,139 @@
+"""A session's snapshot: its repo at the commit it started from, with the
+repo's history as it stood then and its dependencies installed. Every task of
+the session starts from it (docs/session-analytics.md, E5).
+
+The checkout is built here, from the organization's mirror, and goes into the
+sandbox as a tar, so no GitHub token ever enters a sandbox. Its history holds
+the start commit and every branch where it stood when the session started, as
+`origin/<branch>`, and nothing later: a task must not find its own future in
+`git log`. Commits a replay needs from after that (a pull the session made, a
+commit its reads show it moved to) go in for each task as a pack
+(`needs_pack`), never later than the task.
+
+Then the repo's own install commands run (`toolchain.py`), the one step with
+network, and the tree they leave is tagged `start` over `base` (the commit),
+as enterprise's recipe tags it.
+"""
+
+from __future__ import annotations
+
+import io
+import shlex
+import subprocess
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+from . import toolchain
+from .mirror import Mirror
+from .sandbox.base import Limits, Provider
+from .start import Checkout
+
+RECIPE_VERSION = 1
+INSTALL_TIMEOUT = 3600
+
+
+def _git(repo: Path, *args: str, env: dict | None = None, check: bool = True) -> str:
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, env=env)
+    if check and r.returncode:
+        raise RuntimeError(f"git {args[0]} failed: {r.stderr.strip()[:300]}")
+    return r.stdout.strip()
+
+
+def tips_at(mirror: Mirror, started: float) -> dict[str, str]:
+    """Each branch where it stood when the session started; a branch made
+    later is left out."""
+    out = {}
+    for branch in mirror.git("for-each-ref", "--format=%(refname:short)", "refs/heads").split():
+        tip = mirror.git("rev-list", "-1", "--first-parent", f"--before={int(started)}", branch).strip()
+        if tip:
+            out[branch] = tip
+    return out
+
+
+def build_checkout(start: Checkout, started: float, into: Path) -> dict[str, str]:
+    """The checkout at `into`: the start commit checked out on its branch,
+    `base` tagged there, the other branches as they stood. Returns the tips."""
+    mirror = start.mirror
+    tips = tips_at(mirror, started)
+    branch = start.branch or mirror.git("symbolic-ref", "--short", "HEAD").strip() or "main"
+    into.mkdir(parents=True, exist_ok=True)
+    _git(into, "init", "-q", "-b", branch)
+    # Any commit by hash, from a mirror that only advertises its branches.
+    upload = "git -c uploadpack.allowAnySHA1InWant=true upload-pack"
+    _git(into, "fetch", "-q", "--no-tags", f"--upload-pack={upload}", str(mirror.path), start.commit,
+         *sorted(set(tips.values())), env=mirror.env())
+    for name, tip in tips.items():
+        _git(into, "update-ref", f"refs/remotes/origin/{name}", tip)
+    _git(into, "checkout", "-q", "-B", branch, start.commit)
+    _git(into, "tag", "-f", "base", start.commit)
+    return tips
+
+
+def _tar(directory: Path) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for path in sorted(directory.iterdir()):
+            tar.add(path, arcname=path.name)
+    return buf.getvalue()
+
+
+def checkout_tar(start: Checkout, started: float) -> bytes:
+    with tempfile.TemporaryDirectory() as tmp:
+        build_checkout(start, started, Path(tmp) / "repo")
+        return _tar(Path(tmp) / "repo")
+
+
+def needs_pack(mirror: Mirror, needs: list[str], have: list[str]) -> bytes:
+    """The objects of `needs` that `have` doesn't reach, as a pack for the
+    sandbox's `git index-pack`. Empty when there are none."""
+    objects = subprocess.run(["git", "-C", str(mirror.path), "rev-list", "--objects", *needs, "--not", *have],
+                             capture_output=True, text=True, env=mirror.env())
+    if objects.returncode or not objects.stdout.strip():
+        return b""
+    pack = subprocess.run(["git", "-C", str(mirror.path), "pack-objects", "--stdout", "-q"],
+                          input=objects.stdout.encode(), capture_output=True, env=mirror.env())
+    if pack.returncode:
+        raise RuntimeError(f"git pack-objects failed: {pack.stderr.decode(errors='replace')[:300]}")
+    return pack.stdout
+
+
+def install_script(path: str, steps: list[str], started: float) -> str:
+    """The installs, each allowed to fail on its own, then `start` tagged at
+    the tree they leave (a lockfile an install rewrote is part of the start,
+    not of a task's work), the index put back at `base`."""
+    q = shlex.quote
+    lines = [f"cd {q(path)} || exit 97"]
+    for i, step in enumerate(steps):
+        lines.append(f"( {step} ) > /tmp/install-{i}.log 2>&1 || echo \"[install] step {i} failed: $(tail -c 400 /tmp/install-{i}.log)\"")
+    when = int(started)
+    lines.append(f"cd {q(path)} && git add -A && GIT_AUTHOR_DATE='{when} +0000' GIT_COMMITTER_DATE='{when} +0000' "
+                 "git -c user.email=replay@tuneloop -c user.name=replay commit -qm start --allow-empty --no-verify "
+                 "&& git tag -f start && git reset -q base")
+    return "\n".join(lines)
+
+
+def session_snapshot(provider: Provider, base_image: str, start: Checkout, started: float,
+                     labels: dict[str, str] | None = None) -> tuple[str, dict]:
+    """Make the session's snapshot; (its reference, what was installed)."""
+    t0 = time.time()
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        build_checkout(start, started, repo)
+        steps = toolchain.installs(repo)
+        data = _tar(repo)
+    box = provider.start(base_image, network=True, limits=Limits(), labels=labels)
+    try:
+        if start.home:
+            box.exec(f"mkdir -p {shlex.quote(start.home)}", timeout=60)
+        box.put_tar(start.path, data)
+        env = {"HOME": start.home} if start.home else None
+        ran = box.exec(install_script(start.path, steps, started), timeout=INSTALL_TIMEOUT, env=env)
+        if ran.code != 0:
+            raise RuntimeError(f"the session snapshot's setup failed: {(ran.stderr or ran.stdout)[-400:]}")
+        ref = box.snapshot()
+    finally:
+        box.close()
+    failed = [line for line in ran.stdout.splitlines() if line.startswith("[install] step")]
+    return ref, {"installs": steps, "failed": failed, "seconds": round(time.time() - t0, 1), "recipe": RECIPE_VERSION}

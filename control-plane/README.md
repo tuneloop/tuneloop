@@ -54,6 +54,7 @@ dev:web` runs Vite with hot reload, proxying `/api` to the API.
 | `CONTROL_PLANE_COOKIE_INSECURE` | no | `1` for plain-HTTP localhost. A `Secure` cookie is never sent over `http://`, so login silently fails without this in development |
 | `TUNELOOP_GATEWAY_URL` | for editing | The gateway, for the configuration validator |
 | `TUNELOOP_CONFIG_KEY` | for editing and credentials | The same master key the gateway holds, 64 hex characters. It seals provider credentials under the organization's id, and it derives the validator's bearer token. Without it the surface works and the two credential routes answer 503 |
+| `SANDBOX_PROVIDERS` | no | The sandbox providers this deployment offers for task replay: a comma list of `kubernetes` and `docker`, none when unset. Each needs the deployment's own setup (docs/session-analytics.md, E5 "Setup"). Modal is always offered on top, on an organization's own token; anything else in the list stops the server at boot |
 | `LOG_LEVEL` | no | Default `info` |
 
 ## The gateway decides what is valid

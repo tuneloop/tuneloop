@@ -1,0 +1,33 @@
+[project]
+name = "tuneloop-mining"
+version = "0.1.0"
+description = "Task mining after candidates: snapshots now, then drafting, verifying and replay (docs/session-analytics.md, E5)."
+requires-python = ">=3.12"
+dependencies = [
+    "boto3>=1.35",
+    "cryptography>=43",
+    "docker>=7.1",
+    "kubernetes>=31",
+    "modal>=1.5",
+    "psycopg[binary]>=3.2",
+    "requests>=2.32",
+    "zstandard>=0.23",
+]
+
+[project.scripts]
+tuneloop-mining = "tuneloop_mining.__main__:main"
+
+[build-system]
+requires = ["uv_build>=0.8.4,<0.9.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "docker: needs a Docker daemon that answers; skipped when none does",
+]

@@ -1,0 +1,204 @@
+"""One claimed task through the whole service: document, start, session
+snapshot, plan, run, gates, rows. Real Postgres and git; a scripted sandbox."""
+
+import gzip
+import json
+import os
+import subprocess
+
+import pytest
+
+from test_db import URL, conn, seed  # noqa: F401  (the schema fixture)
+from test_snapshot import Scripted
+from tuneloop_mining import db, worker
+from tuneloop_mining.blobs import LocalBlobs
+from tuneloop_mining.sandbox.base import Exec, Recorded
+
+pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
+
+
+def git(d, *a):
+    env = {**os.environ, "GIT_AUTHOR_DATE": "1761700000 +0000", "GIT_COMMITTER_DATE": "1761700000 +0000"}
+    return subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+
+def at(second):
+    return f"2025-10-29T10:00:{second:02d}.000Z"  # after the repo's one commit
+
+
+@pytest.fixture
+def mirrors(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    (work / "a.py").write_text("x = 1\n")
+    git(work, "add", "-A")
+    git(work, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "one")
+    (tmp_path / "mirrors" / "o1" / "acme").mkdir(parents=True)
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(tmp_path / "mirrors" / "o1" / "acme" / "router.git"))
+    return tmp_path / "mirrors", git(work, "rev-parse", "HEAD")
+
+
+def document(commit):
+    return {"source": "claude-code", "sessionId": "s1", "startedAt": at(0), "project": {"cwd": "/Users/b/router"},
+            "git": {"start": {"source": "claude_code_git_status", "cwd": "/Users/b/router", "branch": "main",
+                              "commit": commit[:7]}},
+            "events": [{"kind": "user", "requestId": "s1-r1", "ts": at(1), "blocks": []},
+                       {"kind": "assistant", "ts": at(2), "blocks": [{"type": "tool_use", "id": "c1"}]},
+                       {"kind": "user", "requestId": "s1-r2", "ts": at(10), "blocks": []},
+                       {"kind": "assistant", "ts": at(11), "blocks": [{"type": "tool_use", "id": "c2"}]}],
+            "toolCalls": [{"id": "c1", "name": "Read", "action": "file_read", "input": {"file_path": "/Users/b/router/a.py"},
+                           "result": {"raw": "1\tx = 1\n"}, "ts": at(2)},
+                          {"id": "c2", "name": "Edit", "action": "file_write",
+                           "input": {"file_path": "/Users/b/router/a.py", "old_string": "x = 1", "new_string": "x = 2"},
+                           "result": {"raw": "ok"}, "ts": at(11)}]}
+
+
+def stored(conn, doc):  # noqa: F811
+    conn.execute("insert into sessions (org_id, session_id, source, first_request_at, last_request_at) "
+                 "values ('o1', 's1', 'claude-code', now(), now())")
+    conn.execute("insert into session_blobs (org_id, session_id, gz) values ('o1', 's1', %s)",
+                 (gzip.compress(json.dumps(doc).encode()),))
+
+
+class GitHub:
+    def sync(self, org):
+        pass
+
+    def token(self, org):
+        return None
+
+
+def test_a_claimed_task_ends_as_a_snapshot_row(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    seed(conn, sessions=("s1",))
+    stored(conn, document(commit))
+    for rid in ("s1-r1", "s1-r2"):
+        conn.execute("insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+                     "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+                     "record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', false, 200, 1, "
+                     "'gateway', 1, 1, '{}')", (rid,))
+
+    before = {"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
+              "before.json": json.dumps({"cwd": "/Users/b/router"}),
+              "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []})}
+    task = {"log-task.jsonl": json.dumps({"phase": "task"}) + "\n", "task.json": "{}",
+            "reference.patch": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"}
+    session_box, task_boxes = Recorded(), []
+
+    class Provider:
+        name = "docker"
+
+        def start(self, image, *, network=False, limits=None, labels=None):
+            if network:
+                return session_box
+            task_boxes.append(Scripted([before, task]))
+            return task_boxes[-1]
+
+        def check(self):
+            pass
+
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1")
+    t = db.claim_task(conn, version=worker.VERSION)
+    line = worker.snapshot_one(conn, t, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), key=None,
+                               provider_of=lambda setup, key: Provider())
+    assert "ok" in line, line
+    status, ref, reference, session_key = conn.execute(
+        "select status, ref, reference, session_key from tr_snapshots where key = %s", (t.key,)).fetchone()
+    assert (status, ref) == ("ok", "task-image")
+    assert reference["files"] == ["a.py"]
+    assert conn.execute("select status, ref from tr_session_snapshots where key = %s", (session_key,)).fetchone() \
+        == ("ok", "recorded-1")
+
+    # The session's next task reuses its snapshot: one session sandbox, ever.
+    t2 = db.claim_task(conn, version=worker.VERSION)
+    worker.snapshot_one(conn, t2, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), key=None,
+                        provider_of=lambda setup, key: Provider())
+    assert session_box.snapshots == 1 and len(task_boxes) == 2
+
+
+def test_a_task_whose_session_cant_be_placed_is_dropped_with_why(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    seed(conn, sessions=("s1",))
+    doc = document(commit)
+    doc["git"]["start"]["cwd"] = doc["project"]["cwd"] = "/Users/b/elsewhere"
+    doc["git"]["start"].pop("commit")
+    stored(conn, doc)
+    t = db.claim_task(conn, version=worker.VERSION)
+    line = worker.snapshot_one(conn, t, worker.Settings(database_url=URL, mirror_dir=str(root), base_image="b"), GitHub(),
+                               LocalBlobs(tmp_path), key=None, provider_of=lambda setup, key: None)
+    assert "dropped" in line
+    status, reasons = conn.execute("select status, reasons from tr_snapshots where key = %s", (t.key,)).fetchone()
+    assert status == "dropped" and "no mirrored repo" in reasons[0]
+
+
+def ready_session(conn, commit):
+    seed(conn, sessions=("s1",))
+    stored(conn, document(commit))
+    for rid in ("s1-r1", "s1-r2"):
+        conn.execute("insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+                     "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+                     "record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', false, 200, 1, "
+                     "'gateway', 1, 1, '{}')", (rid,))
+
+
+def scripted_provider(session_box, task_boxes):
+    before = {"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
+              "before.json": json.dumps({"cwd": "/Users/b/router"}),
+              "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []})}
+    task = {"log-task.jsonl": json.dumps({"phase": "task"}) + "\n", "task.json": "{}", "reference.patch": ""}
+
+    class Provider:
+        def start(self, image, *, network=False, limits=None, labels=None):
+            if network:
+                return session_box
+            task_boxes.append(Scripted([before, task]))
+            return task_boxes[-1]
+
+    return Provider()
+
+
+def test_a_task_whose_session_snapshot_another_worker_is_making_is_handed_back(conn, mirrors, tmp_path, monkeypatch):  # noqa: F811
+    root, commit = mirrors
+    ready_session(conn, commit)
+    monkeypatch.setattr(db, "claim_session_snapshot", lambda *a, **k: False)
+    monkeypatch.setattr(db, "session_snapshot", lambda *a, **k: ("running", None, []))
+    t = db.claim_task(conn, version=worker.VERSION)
+    line = worker.snapshot_one(conn, t, worker.Settings(database_url=URL, mirror_dir=str(root), base_image="b"), GitHub(),
+                               LocalBlobs(tmp_path), key=None, provider_of=lambda setup, key: scripted_provider(Recorded(), []))
+    assert "waiting" in line
+    assert conn.execute("select attempts from tr_snapshots where key = %s", (t.key,)).fetchone()[0] == 0
+
+
+def test_a_provider_switch_makes_the_session_snapshot_again(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    ready_session(conn, commit)
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1")
+    session_box = Recorded()
+    run = lambda: worker.snapshot_one(conn, db.claim_task(conn, version=worker.VERSION), settings, GitHub(),
+                                      LocalBlobs(tmp_path), key=None,
+                                      provider_of=lambda setup, key: scripted_provider(session_box, []))
+    run()
+    conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = '{}'")
+    run()
+    assert session_box.snapshots == 2, "the Docker image is nothing to Modal"
+    assert conn.execute("select count(distinct key) from tr_session_snapshots").fetchone()[0] == 2
+
+
+def test_tasks_whose_session_snapshot_cant_be_made_fail_rather_than_wait_forever(conn, mirrors, tmp_path):  # noqa: F811
+    """A session snapshot out of attempts is no one's to make: waiting on it
+    would hand its tasks back, and claim them again, without end."""
+    root, commit = mirrors
+    ready_session(conn, commit)
+    broken = Recorded(answers=[("git tag -f start", Exec(1, "", "the install broke"))])
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="b")
+    for _ in range(12):
+        t = db.claim_task(conn, version=worker.VERSION)
+        if t is None:
+            break
+        worker.snapshot_one(conn, t, settings, GitHub(), LocalBlobs(tmp_path), key=None,
+                            provider_of=lambda setup, key: scripted_provider(broken, []))
+    else:
+        pytest.fail("the claims never ended")
+    rows = conn.execute("select first_request_id, status, attempts from tr_snapshots order by 1").fetchall()
+    assert rows == [("s1-r1", "failed", 3), ("s1-r2", "failed", 3)]

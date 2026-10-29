@@ -1,0 +1,282 @@
+/**
+ * Benchmarks → Sandbox: where the organization's mined tasks are replayed
+ * (docs/session-analytics.md, E5 "Setup").
+ *
+ * Until a setup is chosen this is a panel asking for one, and dataset creation
+ * waits on it. After, it is a compact line saying what was chosen and how the
+ * mining service's last check of it went, with an Edit that opens the same
+ * form. Modal's token secret is never sent back: the form's secret field
+ * starts empty, and empty keeps the one stored.
+ */
+import { useState, type ReactNode } from 'react'
+import { ApiError, sandbox as sandboxApi, type SandboxProvider, type SandboxSetup, type SandboxShown } from '@/lib/api'
+import { Button } from '@/components/ui/button'
+import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { ConfirmButton } from '@/components/ui/confirm-button'
+import { Input } from '@/components/ui/input'
+import { Alert, Badge, Field } from '@/components/ui/misc'
+import { Seg } from '@/components/ui/seg'
+
+const NAMES: Record<SandboxProvider, string> = { kubernetes: 'Kubernetes', docker: 'Docker', modal: 'Modal' }
+
+/** What each choice means, in a line. */
+const ABOUT: Record<SandboxProvider, string> = {
+  kubernetes: 'A pod per sandbox in this deployment’s cluster, isolated by gVisor, with no network while tasks replay.',
+  docker: 'Containers on this deployment’s Docker host. For development and single-host installs.',
+  modal: 'Sandboxes in your own Modal workspace, run on your token. Their snapshots are kept there.',
+}
+
+const when = (iso: string) =>
+  new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+
+export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChange: (next: SandboxShown) => void }) {
+  const [editing, setEditing] = useState(false)
+  const { offered, setup } = shown
+
+  if (!setup) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle>Sandboxes</CardTitle>
+          <CardDescription>
+            Mined tasks are replayed in sandboxes, each started from a snapshot of its session’s repos. Choose where
+            they run before creating a dataset; you can change it later.
+          </CardDescription>
+        </CardHeader>
+        <CardBody>
+          <SandboxForm offered={offered} setup={null} onSaved={onChange} />
+        </CardBody>
+      </Card>
+    )
+  }
+
+  return (
+    <div className="flex flex-col gap-3 rounded-control border border-border bg-surface p-4">
+      {editing ? (
+        <>
+          <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Sandbox</div>
+          <SandboxForm
+            offered={offered}
+            setup={setup}
+            onSaved={(next) => {
+              onChange(next)
+              setEditing(false)
+            }}
+            onCancel={() => setEditing(false)}
+          />
+        </>
+      ) : (
+        <SandboxSummary
+          offered={offered}
+          setup={setup}
+          onEdit={() => setEditing(true)}
+          onRemoved={() => onChange({ offered, setup: null })}
+        />
+      )}
+    </div>
+  )
+}
+
+/** The setup in a line, its last check, and Edit and Remove. */
+function SandboxSummary({
+  offered,
+  setup,
+  onEdit,
+  onRemoved,
+}: {
+  offered: SandboxProvider[]
+  setup: SandboxSetup
+  onEdit: () => void
+  onRemoved: () => void
+}) {
+  const [error, setError] = useState<Error | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  async function remove() {
+    setBusy(true)
+    setError(null)
+    try {
+      await sandboxApi.remove()
+      onRemoved()
+    } catch (e) {
+      setError(e as Error)
+      setBusy(false)
+    }
+  }
+
+  const details: ReactNode[] = [
+    ...(setup.provider === 'modal' && setup.modalTokenId ? [`token ${setup.modalTokenId}`] : []),
+    setup.baseImage ? (
+      <span className="break-all font-mono text-[12px] text-fg" title="Base image">
+        {setup.baseImage}
+      </span>
+    ) : (
+      'our image'
+    ),
+    `up to ${setup.maxSandboxes} at once`,
+  ]
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <span className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Sandbox</span>
+        <span className="text-[14px] font-medium">{NAMES[setup.provider]}</span>
+        <span className="min-w-0 text-[13px] text-muted-fg">
+          {details.map((part, i) => (
+            <span key={i}>
+              {i ? ' · ' : ''}
+              {part}
+            </span>
+          ))}
+        </span>
+        {!offered.includes(setup.provider) ? (
+          <Badge tone="warn">no longer offered here</Badge>
+        ) : setup.checkError ? (
+          <Badge tone="danger">check failed</Badge>
+        ) : setup.checkedAt ? (
+          <Badge tone="primary" title={`Checked ${when(setup.checkedAt)}`}>
+            working
+          </Badge>
+        ) : (
+          <Badge>not checked yet</Badge>
+        )}
+        {setup.checkedAt && !setup.checkError ? (
+          <span className="text-[12px] text-muted-fg">checked {when(setup.checkedAt)}</span>
+        ) : null}
+        <span className="ml-auto flex gap-1">
+          <Button size="sm" variant="outline" onClick={onEdit} disabled={busy}>
+            Edit
+          </Button>
+          <ConfirmButton idle="Remove" armed="Remove?" onConfirm={() => void remove()} disabled={busy} />
+        </span>
+      </div>
+      {setup.checkError ? (
+        <Alert>
+          The last check{setup.checkedAt ? `, ${when(setup.checkedAt)},` : ''} failed: {setup.checkError}
+        </Alert>
+      ) : null}
+      {error ? <Alert>{error.message}</Alert> : null}
+    </>
+  )
+}
+
+/**
+ * Choose or change the setup. For a setup already kept, the fields start from
+ * it, except Modal's secret, which is never sent back: empty keeps it.
+ */
+function SandboxForm({
+  offered,
+  setup,
+  onSaved,
+  onCancel,
+}: {
+  offered: SandboxProvider[]
+  setup: SandboxSetup | null
+  onSaved: (next: SandboxShown) => void
+  onCancel?: () => void
+}) {
+  const [provider, setProvider] = useState<SandboxProvider>(setup?.provider ?? offered[0] ?? 'modal')
+  const [tokenId, setTokenId] = useState(setup?.modalTokenId ?? '')
+  const [secret, setSecret] = useState('')
+  const [baseImage, setBaseImage] = useState(setup?.baseImage ?? '')
+  const [max, setMax] = useState(String(setup?.maxSandboxes ?? 4))
+  const [error, setError] = useState<Error | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const modal = provider === 'modal'
+  /** A secret is stored for this token id: empty keeps it. A new id needs its own. */
+  const keeps = Boolean(setup?.hasModalSecret && setup.modalTokenId === tokenId.trim())
+
+  async function save() {
+    setBusy(true)
+    setError(null)
+    try {
+      const next = await sandboxApi.save({
+        provider,
+        ...(modal ? { modalTokenId: tokenId.trim(), ...(secret.trim() ? { modalTokenSecret: secret.trim() } : {}) } : {}),
+        ...(baseImage.trim() ? { baseImage: baseImage.trim() } : {}),
+        maxSandboxes: Number(max),
+      })
+      onSaved(next)
+    } catch (e) {
+      setError(e as Error)
+      setBusy(false)
+    }
+  }
+
+  const fieldError = (path: string) => (error instanceof ApiError ? error.field(path) : undefined)
+  return (
+    <div className="flex flex-col gap-4">
+      <Field label="Run sandboxes on" error={fieldError('provider')} hint={ABOUT[provider]}>
+        <div>
+          <Seg options={offered.map((p) => ({ value: p, label: NAMES[p] }))} value={provider} onChange={setProvider} />
+        </div>
+      </Field>
+      {offered.length === 1 ? (
+        <p className="-mt-2 text-[12.5px] text-muted-fg">
+          This deployment runs no sandboxes of its own, so Modal, on your own token, is the way here.
+        </p>
+      ) : null}
+      {modal ? (
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Modal token ID" error={fieldError('modalTokenId')} hint="From your Modal workspace’s API tokens.">
+            <Input value={tokenId} onChange={(e) => setTokenId(e.target.value)} placeholder="ak-…" autoComplete="off" />
+          </Field>
+          <Field
+            label="Modal token secret"
+            error={fieldError('modalTokenSecret')}
+            hint={
+              keeps
+                ? 'Stored, and never shown again. Leave it empty to keep it.'
+                : 'Sealed for your organization once saved, and never shown again.'
+            }
+          >
+            <Input
+              type="password"
+              value={secret}
+              onChange={(e) => setSecret(e.target.value)}
+              placeholder={keeps ? 'Leave empty to keep the stored secret' : 'as-…'}
+              autoComplete="new-password"
+            />
+          </Field>
+        </div>
+      ) : null}
+      <div className="grid gap-4 sm:grid-cols-[1fr_auto]">
+        <Field
+          label="Base image (optional)"
+          error={fieldError('baseImage')}
+          hint="An image of your own to start sandboxes from, with git, Python, Node, zsh and faketime, as ours has."
+        >
+          <Input
+            value={baseImage}
+            onChange={(e) => setBaseImage(e.target.value)}
+            placeholder="Leave empty for ours"
+            className="font-mono text-[13px]"
+          />
+        </Field>
+        <Field label="Sandboxes at once" error={fieldError('maxSandboxes')} hint="1 to 100.">
+          <Input
+            type="number"
+            min={1}
+            max={100}
+            step={1}
+            className="w-[120px]"
+            value={max}
+            onChange={(e) => setMax(e.target.value)}
+          />
+        </Field>
+      </div>
+      {error && !(error instanceof ApiError && error.fields.length) ? <Alert>{error.message}</Alert> : null}
+      <div className="flex gap-2">
+        <Button size="sm" onClick={() => void save()} disabled={busy}>
+          {setup ? 'Save' : 'Save sandbox setup'}
+        </Button>
+        {onCancel ? (
+          <Button size="sm" variant="ghost" onClick={onCancel}>
+            Cancel
+          </Button>
+        ) : null}
+      </div>
+    </div>
+  )
+}

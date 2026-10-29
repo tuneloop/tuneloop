@@ -10,17 +10,27 @@
  * Owners and admins only, which the server decides: a dataset is mined from
  * everyone's sessions. The URL carries the open dataset (`?dataset=`), and
  * opening one pushes a history entry, so Back returns to the list.
+ *
+ * A dataset needs the organization's GitHub App installed and its sandboxes
+ * set up (E5 "Setup"), as the server also insists. Until a sandbox setup is
+ * chosen the list leads with the panel for it; after, it is a line above the
+ * list, to edit. GitHub is connected in Settings.
  */
 import { useEffect, useState } from 'react'
 import {
   ApiError,
   datasets as datasetsApi,
+  github as githubApi,
   members as membersApi,
+  sandbox as sandboxApi,
   type DatasetCandidate,
   type DatasetListItem,
   type DatasetStatus,
+  type GithubConnection,
   type Member,
+  type SandboxShown,
 } from '@/lib/api'
+import { SandboxPanel } from '@/components/SandboxPanel'
 import { Button } from '@/components/ui/button'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
@@ -72,6 +82,32 @@ function progress(d: DatasetListItem): string {
   return `${d.segmented}/${d.sessions} sessions · ${d.candidates} of ${Math.ceil(d.size * OVERSAMPLE)} candidates`
 }
 
+/**
+ * What still stands between the organization and a dataset, as the server
+ * judges it: GitHub counts once the App is installed. Null while either is
+ * still loading.
+ */
+function stillNeeded(github: GithubConnection | null | undefined, sandbox: SandboxShown | undefined) {
+  if (github === undefined || sandbox === undefined) return null
+  return { github: !github?.installed, githubRegistered: Boolean(github), sandbox: !sandbox.setup }
+}
+
+/** Why a dataset cannot be created yet, with the way to each fix. */
+function NotReady({ need }: { need: NonNullable<ReturnType<typeof stillNeeded>> }) {
+  const settings = (
+    <button type="button" className="text-primary hover:underline" onClick={() => navigate('/settings')}>
+      {need.githubRegistered ? 'install your GitHub App' : 'connect GitHub'}
+    </button>
+  )
+  return (
+    <span className="text-right text-[12.5px] text-muted-fg">
+      To create a dataset, {need.github ? <>{settings} in Settings</> : null}
+      {need.github && need.sandbox ? ' and ' : null}
+      {need.sandbox ? 'choose how sandboxes run below' : null}.
+    </span>
+  )
+}
+
 export function Benchmarks() {
   const [open, setOpen] = useState<string | null>(() => queryParam('dataset'))
 
@@ -98,6 +134,24 @@ function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
   const [rows, setRows] = useState<DatasetListItem[] | null>(null)
   const [error, setError] = useState<Error | null>(null)
   const [creating, setCreating] = useState(false)
+  /** Undefined while loading; GitHub's null is no App connected. */
+  const [github, setGithub] = useState<GithubConnection | null | undefined>(undefined)
+  const [sandbox, setSandbox] = useState<SandboxShown | undefined>(undefined)
+  const [setupError, setSetupError] = useState<Error | null>(null)
+
+  useEffect(() => {
+    githubApi
+      .get()
+      .then((res) => setGithub(res.github))
+      .catch((e) => setSetupError(e as Error))
+    sandboxApi
+      .get()
+      .then(setSandbox)
+      .catch((e) => setSetupError(e as Error))
+  }, [])
+
+  const need = stillNeeded(github, sandbox)
+  const ready = need !== null && !need.github && !need.sandbox
 
   useEffect(() => {
     let live = true
@@ -125,20 +179,25 @@ function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-center">
+      <div className="flex flex-wrap items-center gap-y-2">
         <h2 className="font-heading text-[19px] font-semibold">Benchmarks</h2>
         {rows && error && transient(error) ? (
           <span className="ml-3">
             <Reconnecting />
           </span>
         ) : null}
-        {!creating ? (
-          <Button className="ml-auto" size="sm" onClick={() => setCreating(true)}>
-            New dataset
-          </Button>
+        {!(creating && ready) ? (
+          <div className="ml-auto flex items-center gap-3">
+            {need && !ready ? <NotReady need={need} /> : null}
+            <Button size="sm" onClick={() => setCreating(true)} disabled={!ready}>
+              New dataset
+            </Button>
+          </div>
         ) : null}
       </div>
-      {creating ? <NewDataset onCancel={() => setCreating(false)} onCreated={onOpen} /> : null}
+      {setupError ? <Alert>{setupError.message}</Alert> : null}
+      {sandbox ? <SandboxPanel shown={sandbox} onChange={setSandbox} /> : null}
+      {creating && ready ? <NewDataset onCancel={() => setCreating(false)} onCreated={onOpen} /> : null}
       {error && !(rows && transient(error)) ? (
         <Alert>
           {error.message}

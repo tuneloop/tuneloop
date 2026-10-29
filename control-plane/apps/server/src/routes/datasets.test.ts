@@ -4,8 +4,14 @@
  * Owners and admins create and read them; a member does neither, and another
  * organization's dataset is a 404. What mining wrote is inserted directly, as
  * the worker writes it, and read back through the routes.
+ *
+ * A dataset can be created only once the organization's GitHub App is
+ * installed and its sandboxes are set up (docs/session-analytics.md, E5
+ * "Setup"): mining reads repo history through the one and replays tasks in
+ * the other. The App is inserted directly, as GitHub's flow would leave it;
+ * the sandbox is chosen through its route.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
 
 let h: Harness
@@ -13,6 +19,29 @@ let owner: Session
 let admin: Session
 let member: Session
 let rival: Session
+let gated: Session
+
+/** The organization's GitHub App, as the manifest flow leaves it; installed or not yet. */
+async function connectGithub(orgId: string, installed: boolean) {
+  const seal = (plain: string) => JSON.stringify(h.configKey.seal(plain, orgId))
+  await h.db.run(
+    `INSERT INTO org_github (org_id, app_id, app_slug, client_id, owner_login, owner_type,
+                             private_key, client_secret, installation_id, installed_at, created_by)
+     VALUES ($1, 123, 'tuneloop-acme', 'Iv23liFake', 'acme', 'Organization', $2, $3, $4, $5, 'u_test')
+     ON CONFLICT (org_id) DO UPDATE SET installation_id = excluded.installation_id, installed_at = excluded.installed_at`,
+    [orgId, seal('pem'), seal('client-secret'), installed ? 9001 : null, installed ? new Date() : null],
+  )
+}
+
+/** Choose Modal, the one provider every deployment offers. */
+async function chooseSandbox(who: Session) {
+  const res = await as(h.app, who, {
+    method: 'PUT',
+    url: '/api/sandbox',
+    payload: { provider: 'modal', modalTokenId: 'ak-test', modalTokenSecret: 'as-test' },
+  })
+  if (res.statusCode !== 200) throw new Error(`choosing a sandbox failed: ${res.statusCode} ${res.body}`)
+}
 
 function create(who: Session, payload: Record<string, unknown>) {
   return as(h.app, who, { method: 'POST', url: '/api/datasets', payload })
@@ -24,6 +53,9 @@ beforeAll(async () => {
   admin = await inviteAndAccept(h.app, owner, { email: 'admin@datasets.test', role: 'admin' })
   member = await inviteAndAccept(h.app, owner, { email: 'member@datasets.test', role: 'member' })
   rival = await signup(h.app, { email: 'owner@rival-datasets.test', orgName: 'Rival Datasets Co' })
+  gated = await signup(h.app, { email: 'owner@gated-datasets.test', orgName: 'Gated Datasets Co' })
+  await connectGithub(owner.orgId, true)
+  await chooseSandbox(owner)
 }, 120_000)
 
 afterAll(async () => {
@@ -63,6 +95,66 @@ describe('creating a dataset', () => {
     expect((await create(owner, { name: 'x', size: 30, owners: [rival.userId] })).statusCode).toBe(400)
     expect((await create(owner, { name: 'x', size: 0 })).statusCode).toBe(400)
     expect((await create(owner, { name: '', size: 30 })).statusCode).toBe(400)
+  })
+})
+
+describe('what a dataset needs first', () => {
+  beforeEach(async () => {
+    await h.db.run(`DELETE FROM org_github WHERE org_id = $1`, [gated.orgId])
+    await h.db.run(`DELETE FROM org_sandbox WHERE org_id = $1`, [gated.orgId])
+  })
+
+  const datasetsOf = async (orgId: string) =>
+    Number((await h.db.get<{ n: string }>(`SELECT count(*) AS n FROM datasets WHERE org_id = $1`, [orgId]))!.n)
+
+  it('with neither GitHub nor a sandbox, it is refused, saying both', async () => {
+    const res = await create(gated, { name: 'Too soon', size: 30 })
+    expect(res.statusCode).toBe(409)
+    expect(res.json()).toMatchObject({ missing: ['github', 'sandbox'] })
+    expect(res.json().error).toMatch(/GitHub/)
+    expect(res.json().error).toMatch(/sandbox/)
+    expect(await datasetsOf(gated.orgId)).toBe(0)
+  })
+
+  it('with a sandbox and no GitHub App, it is refused, saying to connect GitHub', async () => {
+    await chooseSandbox(gated)
+    const res = await create(gated, { name: 'Too soon', size: 30 })
+    expect(res.statusCode).toBe(409)
+    expect(res.json()).toMatchObject({ missing: ['github'] })
+    expect(res.json().error).toMatch(/Connect GitHub in Settings/)
+    expect(await datasetsOf(gated.orgId)).toBe(0)
+  })
+
+  it('with an App registered but not installed, it is refused, saying to install it', async () => {
+    await chooseSandbox(gated)
+    await connectGithub(gated.orgId, false)
+    const res = await create(gated, { name: 'Too soon', size: 30 })
+    expect(res.statusCode).toBe(409)
+    expect(res.json()).toMatchObject({ missing: ['github'] })
+    expect(res.json().error).toMatch(/Install/)
+    expect(await datasetsOf(gated.orgId)).toBe(0)
+  })
+
+  it('with GitHub and no sandbox, it is refused, saying to choose how sandboxes run', async () => {
+    await connectGithub(gated.orgId, true)
+    const res = await create(gated, { name: 'Too soon', size: 30 })
+    expect(res.statusCode).toBe(409)
+    expect(res.json()).toMatchObject({ missing: ['sandbox'] })
+    expect(res.json().error).toMatch(/sandboxes run/)
+    expect(await datasetsOf(gated.orgId)).toBe(0)
+  })
+
+  it('with both, it is created', async () => {
+    await connectGithub(gated.orgId, true)
+    await chooseSandbox(gated)
+    const res = await create(gated, { name: 'Ready', size: 30 })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().dataset).toMatchObject({ name: 'Ready', status: 'queued' })
+  })
+
+  it('another organization’s setup does not count for this one', async () => {
+    // The owner's organization has both; this one has neither.
+    expect((await create(gated, { name: 'Borrowed', size: 30 })).statusCode).toBe(409)
   })
 })
 

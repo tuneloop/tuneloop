@@ -1,0 +1,126 @@
+# Sandboxes for the mining service's Kubernetes provider (docs/
+# session-analytics.md, E5; mining/src/tuneloop_mining/sandbox/kubernetes.py).
+# Setup notes, and what this file assumes of the cluster, in SANDBOXES.md.
+#
+# Each sandbox is a Pod in `tuneloop-sandboxes`, under gVisor, with no
+# service-account token. Its network is its label,
+# `tuneloop.dev/sandbox-network`:
+#
+#   none    nothing in or out (a task snapshot, replaying a session)
+#   egress  the internet, for installing a repo's dependencies, but not the
+#           instance metadata service, the cluster or the VPC
+#
+# Every pod in the namespace is denied first, labelled or not, and `egress`
+# pods are then allowed out. NetworkPolicies only add allowances, so a pod
+# without the label stays shut. With the VPC CNI in strict mode a pod is
+# shut from the moment it starts, before any policy is applied to it.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tuneloop-sandboxes
+---
+# Pods naming this class land only on nodes labelled for it, and tolerate
+# the taint that keeps everything else off those nodes.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+scheduling:
+  nodeSelector:
+    tuneloop.dev/sandboxes: "true"
+  tolerations:
+    - key: tuneloop.dev/sandboxes
+      operator: Exists
+      effect: NoSchedule
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all
+  namespace: tuneloop-sandboxes
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-to-internet
+  namespace: tuneloop-sandboxes
+spec:
+  podSelector:
+    matchLabels:
+      tuneloop.dev/sandbox-network: egress
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32  # instance metadata: the node's IAM role
+              # PLACEHOLDER: the VPC's CIDR (and any secondary CIDRs).
+              #   aws ec2 describe-vpcs --vpc-ids <vpc> --query 'Vpcs[].CidrBlockAssociationSet[].CidrBlock'
+              - 192.168.0.0/16
+              # PLACEHOLDER: the pod CIDR. With the VPC CNI pods take VPC
+              # addresses, so this is the VPC's, unless custom networking
+              # puts them on a secondary CIDR, often in 100.64.0.0/10.
+              - 100.64.0.0/10
+              # PLACEHOLDER: the service CIDR.
+              #   aws eks describe-cluster --name <cluster> \
+              #     --query cluster.kubernetesNetworkConfig.serviceIpv4Cidr
+              - 10.100.0.0/16
+              # Add peered VPCs, VPNs and Transit Gateway routes here too.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+# The mining service. For IRSA, annotate with the role that may push to and
+# pull from the snapshot repository (SANDBOXES.md, "ECR and IAM").
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mining
+  namespace: tuneloop
+  # annotations:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/tuneloop-mining
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mining-sandboxes
+  namespace: tuneloop-sandboxes
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, get, list, watch, delete]
+  # An exec over a websocket is a GET; newer API servers also authorize the
+  # upgrade as create. Both, so either works.
+  - apiGroups: [""]
+    resources: [pods/exec]
+    verbs: [create, get]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mining-sandboxes
+  namespace: tuneloop-sandboxes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mining-sandboxes
+subjects:
+  - kind: ServiceAccount
+    name: mining
+    namespace: tuneloop

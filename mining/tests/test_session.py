@@ -1,0 +1,88 @@
+import pytest
+
+from tuneloop_mining.session import Document, SpanError, result_text, unix
+
+
+def ts(second: int) -> str:
+    return f"2026-10-29T10:00:{second:02d}.000Z"
+
+
+def tool_use(id, name, input):
+    return {"type": "tool_use", "id": id, "name": name, "input": input}
+
+
+def call(id, name, action, input, raw="", second=0, error=False):
+    return {"id": id, "name": name, "action": action, "input": input, "target": {},
+            "result": {"ok": not error, "isError": error, "raw": raw}, "isSidechain": False, "ts": ts(second)}
+
+
+def document():
+    """A main thread of three turns; the second spawns an isolated subagent."""
+    return {
+        "source": "claude-code", "sessionId": "s1", "git": {"start": {"source": "claude_code_git_status"}},
+        "project": {"cwd": "/r"},
+        "events": [
+            {"kind": "user", "requestId": "r1", "ts": ts(1), "isSidechain": False, "blocks": [{"type": "text", "text": "look"}]},
+            {"kind": "assistant", "ts": ts(2), "isSidechain": False,
+             "blocks": [tool_use("c1", "Read", {"file_path": "/r/a.py"})]},
+            {"kind": "user", "requestId": "r2", "ts": ts(10), "isSidechain": False, "blocks": [{"type": "text", "text": "fix it"}]},
+            {"kind": "assistant", "ts": ts(11), "isSidechain": False,
+             "blocks": [tool_use("c2", "Edit", {}), tool_use("c3", "Agent", {"isolation": "worktree"})]},
+            {"kind": "user", "requestId": "rs", "agentId": "ag1", "ts": ts(12), "isSidechain": True,
+             "blocks": [{"type": "text", "text": "review"}]},
+            {"kind": "assistant", "agentId": "ag1", "ts": ts(13), "isSidechain": True,
+             "blocks": [tool_use("c4", "Bash", {"command": "ls"})]},
+            {"kind": "user", "requestId": "r3", "ts": ts(20), "isSidechain": False, "blocks": [{"type": "text", "text": "docs"}]},
+            {"kind": "assistant", "ts": ts(21), "isSidechain": False, "blocks": [tool_use("c5", "Write", {})]},
+        ],
+        # As the rebuild writes them: the main thread's calls, then each subagent's.
+        "toolCalls": [
+            call("c1", "Read", "file_read", {"file_path": "/r/a.py"}, "1\tx = 1\n", 2),
+            call("c2", "Edit", "file_write", {"file_path": "/r/a.py"}, "ok", 11),
+            call("c3", "Agent", "task_spawn", {"isolation": "worktree"}, "done", 11),
+            call("c5", "Write", "file_write", {"file_path": "/r/b.md"}, "ok", 21),
+            call("c4", "Bash", "shell", {"command": "ls"}, "a.py", 13),
+        ],
+        "subagents": [{"agentId": "ag1", "toolUseId": "c3", "agentType": "general-purpose"}],
+    }
+
+
+OPENINGS = {"r1", "r2", "r3", "rs"}
+
+
+def ids(calls):
+    return [c.id for c in calls]
+
+
+def test_calls_are_in_time_order_each_with_its_thread():
+    doc = Document(document())
+    assert ids(doc.calls) == ["c1", "c2", "c3", "c4", "c5"]
+    assert [c.agent for c in doc.calls] == [None, None, None, "ag1", None]
+
+
+def test_a_main_thread_task_runs_from_its_first_turn_to_the_next_one_after_its_last():
+    span = Document(document()).span("main", "r2", "r2", OPENINGS)
+    assert ids(span.before) == ["c1"]
+    assert ids(span.task) == ["c2", "c3", "c4"], "a subagent it spawned is part of it"
+    assert span.start == unix(ts(10))
+    assert span.spawn is None
+
+
+def test_a_subagents_task_is_its_own_calls_after_everything_before_its_spawn():
+    span = Document(document()).span("ag1", "rs", "rs", OPENINGS)
+    assert ids(span.before) == ["c1"], "the spawning turn's calls made at the same moment are not before it"
+    assert ids(span.task) == ["c4"]
+    assert span.spawn.id == "c3"
+    assert span.isolated
+
+
+def test_a_task_whose_first_request_is_missing_is_an_error():
+    with pytest.raises(SpanError):
+        Document(document()).span("main", "nope", "nope", OPENINGS)
+
+
+def test_a_result_is_the_text_the_model_saw():
+    assert result_text("plain") == "plain"
+    assert result_text([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]) == "a\nb"
+    assert result_text({"stdout": "out", "stderr": "err"}) == "out\nerr"
+    assert result_text(None) == ""

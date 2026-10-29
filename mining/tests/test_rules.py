@@ -1,0 +1,56 @@
+"""Enterprise's checks and credential rules, as its `mine/test_snapshot.py` pins them."""
+
+import json
+
+from tuneloop_mining import rules
+
+FAKE_KEY = "sk-ant-" + "a1B2c3D4e5F6g7H8i9J0kLmN"  # a made-up key shape, built so no scanner takes this file for one
+
+
+def test_tests_types_lint_and_builds_are_checks():
+    for cmd in ("npx vitest run 2>&1 | tail -25 && npm run typecheck 2>&1 | tail -15",
+                'source "$HOME/.cargo/env" && cargo clippy --workspace --all-targets 2>&1 | tail -30',
+                "cd crates/core && cargo test -p tuneloop-core 2>&1 | grep -E 'test result|FAILED'",
+                "pnpm run build:web && git status --short", "uv run pytest -q tests/ > /tmp/out.txt"):
+        assert rules.only_checks(cmd), cmd
+
+
+def test_anything_that_writes_or_runs_other_code_is_not():
+    for cmd in ("cargo fmt", "npx eslint --fix src", "npx vitest run -u", "cargo test > results.txt",
+                "sed -i '' 's/a/b/' x.rs && cargo test", "python3 scripts/gen.py && cargo build",
+                "ls src", "git checkout -- x.rs && cargo test", "npx tsx src/cli.ts analyze"):
+        assert not rules.only_checks(cmd), cmd
+
+
+def test_a_formatter_with_check_is_a_check_and_without_it_writes():
+    assert rules.only_checks("cargo fmt --all -- --check 2>&1 | head -5; echo \"fmt: $?\"")
+    assert not rules.only_checks("cargo fmt --all && cargo clippy --all-targets")
+
+
+def test_checks_in_a_line_that_also_writes_become_true():
+    assert rules.without_checks("chmod +x s.sh && cargo build --release 2>&1 | tail -3 && echo done") == \
+        "chmod +x s.sh && true | tail -3 && echo done"
+    assert rules.without_checks("cargo fmt --all && cargo clippy --all-targets 2>&1 | head") == "cargo fmt --all && true | head"
+
+
+def test_credential_stores_and_files_named_like_keys_are_read_as_secrets():
+    assert rules.reads_secrets("cat ~/.aws/credentials")
+    assert rules.reads_secrets("gh auth token")
+    assert rules.reads_secrets("{}", "/r/.env")
+    assert not rules.reads_secrets("source .env && psql -c 'select 1'")
+
+
+def test_a_key_like_string_is_redacted_wherever_it_is():
+    step = {"command": f"echo {FAKE_KEY}", "nested": [{"text": FAKE_KEY}]}
+    out = rules.redact(step)
+    assert FAKE_KEY not in json.dumps(out)
+    assert "sk--REDACTED" in out["command"]
+
+
+def test_outside_systems_are_mcp_tools_the_web_and_network_commands():
+    assert rules.outside("mcp__linear__createIssue", "mcp_call", None).write
+    assert rules.outside("WebFetch", "web", None).kind == "web"
+    assert rules.outside("Bash", "shell", "curl -s https://api.example.com/x").kind == "http"
+    assert rules.outside("Bash", "shell", "git push origin main").kind == "github"
+    assert rules.outside("Bash", "shell", "ls && git status") is None
+    assert rules.outside("Read", "file_read", None) is None
