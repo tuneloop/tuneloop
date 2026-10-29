@@ -1,0 +1,116 @@
+"""A session's snapshot: its repo at the start commit, history as of then, dependencies installed."""
+
+import io
+import json
+import os
+import subprocess
+import tarfile
+
+from tuneloop_mining import image, toolchain
+from tuneloop_mining.mirror import Mirror
+from tuneloop_mining.sandbox.base import Exec, Recorded
+from tuneloop_mining.start import Checkout
+
+DAY = lambda n: 1_700_000_000 + n * 86400
+
+
+def git(d, *a, when=None):
+    env = {**os.environ, **({"GIT_AUTHOR_DATE": f"{when} +0000", "GIT_COMMITTER_DATE": f"{when} +0000"} if when else {})}
+    return subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+
+def mirror(tmp_path):
+    """main at day 1 and day 5, and a branch `fix` at day 2 and day 6."""
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    git(work, "config", "user.email", "t@t")
+    git(work, "config", "user.name", "t")
+    commits = {}
+    for name, day, branch in (("m1", 1, "main"), ("f1", 2, "fix"), ("m5", 5, "main"), ("f6", 6, "fix")):
+        if name == "f1":
+            git(work, "checkout", "-q", "-b", "fix")
+        elif name != "m1":
+            git(work, "checkout", "-q", branch)
+        (work / f"{name}.txt").write_text(name)
+        (work / "package-lock.json").write_text("{}")
+        git(work, "add", "-A")
+        git(work, "commit", "-qm", name, when=DAY(day))
+        commits[name] = git(work, "rev-parse", "HEAD")
+    bare = tmp_path / "acme" / "r.git"
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(bare))
+    return Mirror(bare, "acme/r"), commits
+
+
+def start(m, commit):
+    return Checkout(path="/Users/b/r", cwd="/Users/b/r", repo="acme/r", commit=commit, branch="main",
+                    home="/Users/b", how="test", guessed=False, mirror=m)
+
+
+def untar(data, into):
+    tarfile.open(fileobj=io.BytesIO(data)).extractall(into, filter="tar")
+
+
+def test_the_checkout_is_the_start_commit_with_history_only_as_of_the_session(tmp_path):
+    m, c = mirror(tmp_path)
+    data = image.checkout_tar(start(m, c["m1"]), started=DAY(3))
+    untar(data, tmp_path / "out")
+    repo = tmp_path / "out"
+    assert git(repo, "rev-parse", "HEAD") == c["m1"]
+    assert git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+    assert git(repo, "rev-parse", "refs/tags/base") == c["m1"]
+    assert git(repo, "rev-parse", "refs/remotes/origin/fix") == c["f1"], "the branch where it stood then"
+    assert subprocess.run(["git", "-C", str(repo), "cat-file", "-e", c["m5"]], capture_output=True).returncode != 0, \
+        "nothing from after the session started"
+    assert (repo / "m1.txt").read_text() == "m1" and not (repo / "f1.txt").exists()
+    assert not git(repo, "status", "--porcelain"), "a clean tree at the commit"
+
+
+def test_commits_a_replay_needs_later_go_in_as_a_pack(tmp_path):
+    m, c = mirror(tmp_path)
+    untar(image.checkout_tar(start(m, c["m1"]), started=DAY(3)), tmp_path / "out")
+    pack = image.needs_pack(m, [c["m5"], c["m1"]], have=[c["m1"]])
+    subprocess.run(["git", "-C", str(tmp_path / "out"), "index-pack", "--stdin"], input=pack, check=True, capture_output=True)
+    assert git(tmp_path / "out", "cat-file", "-t", c["m5"]) == "commit"
+    assert image.needs_pack(m, [c["m1"]], have=[c["m1"]]) == b"", "nothing it already has"
+
+
+def test_install_commands_come_from_the_repos_own_files(tmp_path):
+    (tmp_path / "package-lock.json").write_text("{}")
+    (tmp_path / "Cargo.toml").write_text("[package]\n")
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.85"\ncomponents = ["clippy"]\n')
+    (tmp_path / ".nvmrc").write_text("20\n")
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "pnpm-lock.yaml").write_text("")
+    (tmp_path / "node_modules" / "x").mkdir(parents=True)
+    (tmp_path / "node_modules" / "x" / "yarn.lock").write_text("")
+    steps = toolchain.installs(tmp_path)
+    text = "\n".join(steps)
+    assert "npm ci" in text and "npm install" in text, "frozen, falling back to resolving"
+    assert "cd web" in text and "pnpm install --frozen-lockfile" in text
+    assert "node_modules" not in text
+    assert "rustup toolchain install 1.85" in text and "-c clippy" in text and "cargo fetch" in text
+    assert "cargo test" not in text, "no build output in a session snapshot"
+    assert toolchain.node_major(tmp_path) == 20
+
+
+def test_a_session_snapshot_lays_the_checkout_in_installs_and_snapshots(tmp_path):
+    m, c = mirror(tmp_path)
+    box = Recorded(answers=[("ls-files", Exec(0, "package-lock.json\n", ""))])
+
+    class Provider:
+        name = "recorded"
+        started = []
+
+        def start(self, image_ref, *, network=False, limits=None, labels=None):
+            self.started.append((image_ref, network))
+            return box
+
+    ref, summary = image.session_snapshot(Provider(), "base:1", start(m, c["m1"]), started=DAY(3))
+    assert ref == "recorded-1"
+    assert Provider.started == [("base:1", True)], "network for the installs only"
+    assert "/Users/b/r/<tar>" in box.files
+    script = next(cmd for cmd in box.commands if "npm ci" in cmd)
+    assert "git tag -f start" in script and "git reset -q base" in script
+    assert box.closed
+    assert json.loads(json.dumps(summary))["installs"]

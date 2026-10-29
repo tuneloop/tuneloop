@@ -9,9 +9,10 @@ document is the plan of record.
 Status (2026-10-28):
 - **Built:** E0; E2; E3's Sessions tab, without the analysis; E4's GitHub App
   and repo mirror, ahead of the rest of E4.
-- **E7, under way:** datasets are mined on demand up to candidate tasks. Each
-  session's starting-state evidence is in review (PR #89).
-- **Deferred:** E1 (§5). **Not started:** E5, E6, the rest of E3 and E4.
+- **E7, under way:** datasets are mined on demand up to candidate tasks, and
+  each task's snapshot is made in a sandbox (E5's driver, the `mining/`
+  service). Each session's starting-state evidence is in review (PR #89).
+- **Deferred:** E1 (§5). **Not started:** E6, the rest of E3 and E4.
 - **Next:** E7's "Next steps".
 
 ## 1. What this is
@@ -452,31 +453,83 @@ unchanged.
 
 ### E5 — The replay driver, as a shared engine
 
-Port `eval/taskreplay/mine/snapshot_driver.py` and the planner it depends on.
-It is the engine for both shell-aware attribution (E6b) and Task Replay (E7).
+Port `eval/taskreplay/mine/snapshot.py` and `snapshot_driver.py`. They are the
+engine for Task Replay (E7) and, later, shell-aware attribution (E6b).
+Designed 2026-10-29.
 
-- **Inputs:**
-  - a rebuilt session (E2);
-  - its start context (E1), or the default branch at session start when
-    there is none;
-  - a repo mirror fetched through the GitHub App, including `refs/pull/*`.
-- **Runtime:**
-  - one container per session, with no network, from a small image: bash,
-    coreutils, git, Python, sed/perl, Node;
-  - real isolation in the hosted version (a sandboxed runtime such as gVisor),
-    because it runs commands taken from people's sessions;
-  - off the gateway's nodes.
-- **Output:** a diff after every file-changing step, so each changed line
-  keeps the time and block of the step that made it.
+- **A Python service, `mining/`,** for everything after candidates: snapshot
+  now, then draft's other parts, verify, freeze and agent replay. Enterprise's
+  mining and replay code is Python (about 17,000 lines with tests), and our
+  session documents are a port of its `Session` model, so its code reads them
+  with small changes. Modal's first-class SDK is Python too. Rust keeps what is
+  already Rust and belongs to the gateway: the rebuild (documents and their
+  `git` section), labelling with the router's classifier, and segmenting into
+  `tr_candidates`. The boundary is Postgres plus the blob store. The service
+  gets installation tokens from `router github token`, and mirrors from
+  `router mirror`, rather than holding a third copy of the App's signing.
+- **Snapshots, in three steps.**
+  1. *Base image:* system dependencies only (git, Python, Node, zsh,
+     faketime). Ours is published like the router's image; an organization may
+     name its own.
+  2. *Session snapshot:* a sandbox from the base image, with network for this
+     step only. The repos go in at the session's start commit, from the mirror
+     (with their history as of then), so no GitHub token enters the sandbox.
+     Then the repos' own install commands run, and the sandbox is snapshotted.
+     No session command runs here.
+  3. *Task snapshot:* a sandbox from the session snapshot, with no network.
+     The driver replays every call before the task, resetting where the
+     evidence pins the tree (snap points, below), and the sandbox is
+     snapshotted. The task's own calls then run in the same sandbox; what they
+     changed is a code task's reference. Benchmarks start from the task
+     snapshot.
+- **Snapshots are each provider's own,** behind one interface (`start(ref)`,
+  `exec`, files in and out, `snapshot() -> ref`). An organization uses one
+  provider, and rerunning its snapshots elsewhere is possible since they are
+  reproducible.
+  - *Kubernetes:* a Pod per sandbox on a gVisor `RuntimeClass`, in a namespace
+    with a deny-all NetworkPolicy (VPC CNI in strict mode), with no
+    service-account token. A snapshot is an OCI image: what changed inside the
+    sandbox, tarred there with deletions as OCI whiteouts, appended as a layer
+    on the image it started from and pushed to ECR through the registry API.
+    No image builder. That is the native format: containerd starts pods only
+    from registry images.
+  - *Modal:* `snapshot_filesystem`, kept with no expiry. Its ids are tracked
+    in Postgres, since Modal has no listing.
+  - *Docker,* for development and single-host installs: `docker commit`.
+  - Layers are shared by digest, so a session's tasks differ by one small
+    layer, and a node that has started one pulls only that layer for the next.
+    The session layer is the one that costs, so it carries dependencies, not
+    build output.
+- **Snap points.** The tree is reset where the evidence pins it: a commit the
+  session made (its tree checked), a fast-forward its output shows (`Updating
+  a..b`, replayed as `git merge --ff-only b`), and the commit the session's own
+  reads fit (enterprise's `anchors`: the commit whose files match a file read
+  before the session wrote it). Commits a reset needs after the session's start
+  go in as a bundle, never past the task's start, so a task's history holds
+  nothing from its own future.
+- **What runs and what is skipped,** as enterprise does: checks (tests, types,
+  lint, builds) unless asked for, outside systems, background commands and
+  credential reads are skipped. Key-like strings are redacted before anything
+  reaches the sandbox.
 - **Reads from the wire.** A Read's start line and line count are parsed from
   the numbered text the model saw. Nothing on the wire says whether a read
-  covered the whole file, so a read cannot restore a file until something
-  does (open decision).
+  covered the whole file, so a read checks the tree but never restores a file.
+- **Setup.** The deployment declares which providers it offers:
+  `kubernetes` needs a gVisor node group, the sandbox namespace and its
+  policies, RBAC for the mining service and an ECR repository, all set when
+  the deployment is installed; `docker` is for development. Modal needs only
+  an organization's own credentials. On the Benchmarks tab, an owner or admin
+  picks one of those (`org_sandbox`), with Modal's token sealed under the
+  organization, a base image other than ours if they have one, and a cap on
+  concurrent sandboxes. A dataset can be created once GitHub is connected and
+  a mode is chosen.
 - **Exit:**
-  - Replaying a session from its start context reproduces the content of its
-    later reads at a measured rate, and the rate is recorded.
-  - A session whose edits were made by `python3 - <<EOF` scripts yields those
-    edits in its diffs.
+  - A task snapshot started again gives the tree the driver left: the same
+    files, the same `start` tag.
+  - Replaying a session reproduces the content of its later reads at a
+    measured rate, and the rate is recorded.
+  - A session whose edits were made by `python3 - <<EOF` scripts has those
+    edits in its task snapshots.
 
 ### E6 — Line attribution, churn, defect rate
 
@@ -583,42 +636,29 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
       `x-codex-turn-metadata` on long sessions (6 of 79 in prod, up to 1,115
       characters). PR #89 raises the cap to 16 KiB. Rows captured before keep
       the cut, and the reader takes such a header as far as it goes.
+  - **Task snapshots** (`mining/`, built 2026-10-29, E5). For each candidate
+    of a `ready` dataset, the mining service resolves its session's start
+    against the mirror (`mining/src/tuneloop_mining/start.py`), makes the
+    session's snapshot once, replays the session up to the task, and keeps the
+    task's snapshot, starting state and code reference (`tr_snapshots`). Not
+    yet: Codex tasks are dropped until the rebuild unpacks Codex's `exec`
+    envelope (E2's gaps), and so are tasks of a subagent in a worktree of its
+    own.
   - **Next steps (from 2026-10-29), in order:**
-    1. **Review and merge PR #89**, comment by comment. Deploying it rebuilds
-       every prod session once, at version 4. Then:
-       - read the starts back from `sessions` (`start_source` by agent, and
-         how many have none);
-       - run `examples/session-git.rs` over prod again. It now counts where
-         a session started, so the 1,178 edits from sessions that started in
-         a worktree should be placed.
-    2. **Run the mirror live:** `router mirror --org org_r1gwwtgfsrrkjhs4`
-       on the local clone `tuneloop_gh`, with the user's config key. It is
-       the first run of the Rust side against a real App.
-    3. **Resolve each candidate's start against the mirror**, in `router
-       mine`, stored on the candidate (`tr_candidates`):
-       - the repo, from the remote (`owner/name`), else the mirror that holds
-         the commit;
-       - the commit, from a short hash to the full one, and from the
-         session's first commit to its parent;
-       - a working directory alone (opencode, pi): from the events, the first
-         commit's parent or a `rev-parse HEAD` before anything moved, if the
-         mirror confirms it is that checkout's; else the default branch's tip
-         at session start, until open decision 6 says otherwise;
-       - anything unresolved, kept with its reason;
-       - when minting a token fails, the installation looked up again, as
-         Settings does.
-    4. **Each task's base: replay the session from its start.** Its edits
-       are applied in order up to the task's first turn, resetting to a known
-       state at each point the evidence pins: a Codex header with
-       `has_changes: false`, a commit or a move the mirror resolves. A move it
-       cannot resolve flags every task after it.
-       - Subagents spawned with `isolation: "worktree"` stay off the session's
-         checkout.
-       - Claude Code's Bash calls carry no path, so a command runs in its
-         thread's last working directory.
-       - This is where E5's driver (`snapshot_driver.py`) comes in. How much
-         of it to port for this is the step's first question.
-    5. **Then drafting**, verifying, freezing and replay.
+    1. **Review and merge PR #89** and this one. Deploying #89 rebuilds every
+       prod session at version 4; then read the starts back from `sessions`,
+       and how many start dirty.
+    2. **Run it for real, once per provider:** Docker locally (the
+       `@pytest.mark.docker` tests), Modal with a token, and the cluster after
+       its sandbox node group, namespace and ECR repository are set up
+       (`deploy/k8s/SANDBOXES.md`). Publish the base image
+       (`mining/sandbox-image/`). Measure what E5's exit asks: how often a
+       replay's later reads fit.
+    3. **Unpack Codex's `exec` envelope in the rebuild,** so Codex tasks replay.
+    4. **The rest of draft:** input issues, prefix, replay script, captured
+       calls; then `curate`, verify, fix and freeze, then the agent replay
+       runtime.
+
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.
@@ -669,9 +709,9 @@ Notes:
    days?
 3. **Untracked files in the start context.** A list only, or the contents of
    small text files too?
-4. **Task Replay sandboxes.** Modal, or containers on our own infrastructure?
-   This depends on whether replay ships in the open-source repo or is a hosted
-   service (`oss_plan.md` §5).
+4. ~~**Task Replay sandboxes.**~~ Decided 2026-10-29: both, behind one
+   interface, each provider's own snapshots (E5). Open within it: who pays for
+   in-cluster sandboxes when one deployment hosts many organizations.
 5. ~~**One turn classifier.**~~ Decided 2026-10-28: `classify-turns.ts` is not
    ported. Task mining labels turns with the router's own classifier, the org's
    published question and model, over the sessions it picks (`router classify

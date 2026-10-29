@@ -61,6 +61,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 export const api = {
   get: <T>(path: string) => request<T>('GET', path),
   post: <T>(path: string, body?: unknown) => request<T>('POST', path, body ?? {}),
+  put: <T>(path: string, body?: unknown) => request<T>('PUT', path, body ?? {}),
+  /** No body, so no content type: Fastify refuses an empty JSON body. */
+  del: <T>(path: string) => request<T>('DELETE', path),
 }
 
 export type OrgRole = 'owner' | 'admin' | 'member'
@@ -803,4 +806,47 @@ export const github = {
   setup: (githubOrg: string | null) =>
     api.post<{ action: string; manifest: Record<string, unknown> }>('/api/github/setup', { githubOrg }),
   disconnect: () => api.post<{ disconnected: boolean }>('/api/github/disconnect'),
+}
+
+// ---- Sandboxes --------------------------------------------------------------
+
+/** Where an organization's sandboxes run (docs/session-analytics.md, E5 "Setup"). */
+export type SandboxProvider = 'kubernetes' | 'docker' | 'modal'
+
+/** The organization's sandbox setup, as the Benchmarks tab shows it. */
+export interface SandboxSetup {
+  provider: SandboxProvider
+  modalTokenId: string | null
+  /** Whether a Modal token secret is stored. The secret itself is never sent back. */
+  hasModalSecret: boolean
+  /** An image of the organization's own; null starts sandboxes from ours. */
+  baseImage: string | null
+  maxSandboxes: number
+  /** The mining service's last check that the provider answers, and what failed. */
+  checkedAt: string | null
+  checkError: string | null
+  updatedAt: string
+}
+
+export interface SandboxShown {
+  /** What this deployment offers, then Modal, which every deployment does. */
+  offered: SandboxProvider[]
+  setup: SandboxSetup | null
+}
+
+export interface SandboxInput {
+  provider: SandboxProvider
+  modalTokenId?: string
+  /** Left out, the stored secret is kept. */
+  modalTokenSecret?: string
+  /** Left out, sandboxes start from ours. */
+  baseImage?: string
+  maxSandboxes?: number
+}
+
+export const sandbox = {
+  get: () => api.get<SandboxShown>('/api/sandbox'),
+  /** Choose or change the setup. Every save clears the last check: the mining service checks again. */
+  save: (input: SandboxInput) => api.put<SandboxShown>('/api/sandbox', input),
+  remove: () => api.del<{ deleted: boolean }>('/api/sandbox'),
 }

@@ -1,0 +1,219 @@
+"""The Docker provider, against a fake Docker client; and, when a daemon
+answers, a round trip against the real one (`-m docker`)."""
+
+import io
+import tarfile
+from types import SimpleNamespace
+
+import docker
+import pytest
+
+from test_sandbox_fakes import docker_answers, tar_of
+from tuneloop_mining.sandbox.base import Exec, Limits, SandboxError
+from tuneloop_mining.sandbox.docker import DockerProvider
+
+
+class FakeContainer:
+    id = "c0ffee"
+
+    def __init__(self, fake):
+        self.fake = fake
+        self.image = SimpleNamespace(attrs={"Config": {"Entrypoint": None, "Cmd": ["bash"]}})
+        self.execs, self.archives, self.commits, self.removes = [], [], [], 0
+
+    def exec_run(self, cmd, **kw):
+        self.execs.append((cmd, kw))
+        self.fake.now += self.fake.exec_takes
+        return SimpleNamespace(exit_code=self.fake.exit_code, output=self.fake.output)
+
+    def put_archive(self, path, data):
+        self.archives.append((path, data))
+        return True
+
+    def get_archive(self, path):
+        return iter([self.fake.archive[:100], self.fake.archive[100:]]), {"name": path.rsplit("/", 1)[-1]}
+
+    def commit(self, **kw):
+        self.commits.append(kw)
+        return SimpleNamespace(id="sha256:5a9")
+
+    def remove(self, force=False):
+        assert force
+        self.removes += 1
+        if self.removes > 1 or self.fake.auto_removed:
+            raise docker.errors.NotFound("no such container")
+
+
+class FakeDocker:
+    """One fake client; `connect(timeout)` hands it out and records the
+    read timeout each caller asked for."""
+
+    def __init__(self):
+        self.container = FakeContainer(self)
+        self.runs, self.timeouts, self.closed = [], [], 0
+        self.now, self.exec_takes = 100.0, 1.0
+        self.exit_code, self.output = 0, (b"hi\n", None)
+        self.archive, self.auto_removed, self.down = b"", False, False
+        self.containers = SimpleNamespace(run=self._run, get=lambda cid: self.container)
+
+    def connect(self, timeout):
+        if self.down:
+            raise docker.errors.DockerException("Error while fetching server API version")
+        self.timeouts.append(timeout)
+        return self
+
+    def _run(self, image, **kw):
+        self.runs.append((image, kw))
+        if image == "nope":
+            raise docker.errors.ImageNotFound("pull access denied")
+        return self.container
+
+    def ping(self):
+        return True
+
+    def close(self):
+        self.closed += 1
+
+
+@pytest.fixture
+def fake():
+    return FakeDocker()
+
+
+@pytest.fixture
+def provider(fake):
+    return DockerProvider(connect=fake.connect, clock=lambda: fake.now)
+
+
+def test_start_runs_an_idle_container(provider, fake):
+    provider.start("debian:12", limits=Limits(cpu=1.5, memory_mb=1024, timeout_s=600), labels={"tuneloop.dev/org": "o"})
+    provider.start("debian:12", network=True)
+
+    (image, kw), (_, kw_net) = fake.runs
+    assert image == "debian:12"
+    assert kw == {
+        # Its whole life is the limit's: when sleep ends, the container is removed.
+        "entrypoint": ["sleep"], "command": ["600"], "detach": True, "auto_remove": True,
+        "network_mode": "none", "nano_cpus": 1_500_000_000, "mem_limit": "1024m",
+        "labels": {"tuneloop.dev/org": "o"},
+    }
+    assert "network_mode" not in kw_net  # the default bridge
+
+
+def test_exec_runs_bash_under_a_deadline(provider, fake):
+    sb = provider.start("debian:12")
+    result = sb.exec("echo hi", timeout=30, env={"A": "1 2"})
+
+    assert result == Exec(0, "hi\n", "")
+    cmd, kw = fake.container.execs[-1]
+    assert cmd == ["timeout", "-s", "KILL", "30", "env", "A=1 2", "bash", "-c", "echo hi"]
+    assert kw == {"demux": True, "workdir": "/", "user": "0"}
+    # exec_run has no timeout of its own and reads under the client's, so
+    # the exec's client must outlast the command.
+    assert fake.timeouts[-1] > 30
+
+
+def test_a_killed_command_is_a_timeout_only_once_its_time_is_up(provider, fake):
+    sb = provider.start("debian:12")
+    fake.exit_code, fake.output = 137, (None, b"Killed")
+
+    fake.exec_takes = 31
+    assert sb.exec("sleep 99", timeout=30) == Exec(None, "", "Killed")
+    fake.exec_takes = 2  # killed early: the OOM killer, not the deadline
+    assert sb.exec("grow", timeout=30) == Exec(137, "", "Killed")
+
+
+def test_put_makes_folders_and_writes_one_file(provider, fake):
+    sb = provider.start("debian:12")
+    sb.put("/srv/a/b.txt", b"data", mode=0o755)
+
+    assert fake.container.execs[-1][0][-1] == "mkdir -p /srv/a"
+    path, data = fake.container.archives[-1]
+    assert path == "/srv/a"
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        (m,) = t.getmembers()
+        assert (m.name, m.mode, m.uid, m.gid, t.extractfile(m).read()) == ("b.txt", 0o755, 0, 0, b"data")
+
+
+def test_put_tar_unpacks_into_the_directory(provider, fake):
+    sb = provider.start("debian:12")
+    tar = tar_of({"a.py": b"1"})
+    sb.put_tar("/srv/my repo", tar)
+
+    assert fake.container.execs[-1][0][-1] == "mkdir -p '/srv/my repo'"
+    assert fake.container.archives[-1] == ("/srv/my repo", tar)
+
+
+def test_get_tar_is_relative_to_the_directory(provider, fake):
+    # Docker's archive is rooted at the directory's own name.
+    fake.archive = tar_of({"repo": None, "repo/a.py": b"1", "repo/sub": None, "repo/sub/b": b"2"})
+    sb = provider.start("debian:12")
+
+    with tarfile.open(fileobj=io.BytesIO(sb.get_tar("/srv/repo/"))) as t:
+        assert t.getnames() == [".", "./a.py", "./sub", "./sub/b"]
+        assert t.extractfile("./sub/b").read() == b"2"
+
+
+def test_snapshot_commits_with_the_image_own_command(provider, fake):
+    sb = provider.start("debian:12")
+    assert sb.snapshot() == "sha256:5a9"
+    # Not sleep: a snapshot run elsewhere starts as its base image would.
+    assert fake.container.commits == [{"conf": {"Entrypoint": None, "Cmd": ["bash"]}}]
+    assert fake.container.removes == 0
+
+
+def test_close_is_safe_twice_and_after_auto_removal(provider, fake):
+    sb = provider.start("debian:12")
+    sb.close()
+    sb.close()
+    assert fake.container.removes == 1
+
+    fake.auto_removed = True
+    provider.start("debian:12").close()
+
+
+def test_failures_are_sandbox_errors(provider, fake):
+    with pytest.raises(SandboxError, match="pull access denied"):
+        provider.start("nope")
+    fake.down = True
+    with pytest.raises(SandboxError, match="Docker"):
+        provider.check()
+
+
+def test_check_does_not_wait_long(provider, fake):
+    provider.check()
+    assert fake.timeouts == [5]
+
+
+# Against a real daemon.
+
+
+@pytest.fixture(scope="module")
+def real():
+    if not docker_answers():
+        pytest.skip("`docker version` did not answer within 5 seconds")
+    return DockerProvider()
+
+
+@pytest.mark.docker
+def test_round_trip_on_a_real_daemon(real):
+    sb = real.start("debian:bookworm-slim", limits=Limits(cpu=1, memory_mb=512, timeout_s=300))
+    again = None
+    try:
+        assert sb.exec("echo $A; echo err >&2; exit 3", timeout=10, env={"A": "a"}) == Exec(3, "a\n", "err\n")
+        assert sb.exec("sleep 5", timeout=1).code is None
+        assert sb.exec("curl -s https://example.com || getent hosts example.com", timeout=10).code != 0
+        sb.put("/srv/repo/a.txt", b"hello\n", mode=0o600)
+        sb.put_tar("/srv/repo", tar_of({"sub": None, "sub/b.txt": b"b\n"}))
+        assert sb.exec("stat -c %a /srv/repo/a.txt; cat /srv/repo/sub/b.txt", timeout=10).stdout == "600\nb\n"
+        with tarfile.open(fileobj=io.BytesIO(sb.get_tar("/srv/repo"))) as t:
+            assert {"./a.txt", "./sub/b.txt"} <= set(t.getnames())
+
+        image = sb.snapshot()
+        again = real.start(image)
+        assert again.exec("cat /srv/repo/a.txt", timeout=10).stdout == "hello\n"
+    finally:
+        sb.close()
+        if again:
+            again.close()
+            docker.from_env().images.remove(image, force=True)

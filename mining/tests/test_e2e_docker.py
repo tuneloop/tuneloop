@@ -1,0 +1,101 @@
+"""The whole snapshot on a real Docker daemon: a session's snapshot, a task
+replayed onto it with the real driver, and the task's image started again.
+
+E5's exit, in small: an edit made by a `python3 - <<PY` script is in the
+task's snapshot, and starting the snapshot gives the tree the driver left.
+Skipped unless a Docker daemon answers; it builds a small base image (network
+for its first build)."""
+
+import subprocess
+import textwrap
+
+import pytest
+
+from tuneloop_mining import image, snapshot
+from tuneloop_mining.mirror import Mirrors
+from tuneloop_mining.plan import build_plan
+from tuneloop_mining.session import Document
+from tuneloop_mining.start import resolve
+
+
+def docker_answers() -> bool:
+    try:
+        return subprocess.run(["docker", "version"], capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+pytestmark = [pytest.mark.docker, pytest.mark.skipif(not docker_answers(), reason="no Docker daemon answers")]
+
+BASE = "tuneloop-mining-test-base:1"
+DOCKERFILE = textwrap.dedent("""\
+    FROM debian:bookworm-slim
+    RUN apt-get update && apt-get install -y --no-install-recommends git python3 ca-certificates \\
+        && rm -rf /var/lib/apt/lists/* \\
+        && git config --system user.email replay@tuneloop && git config --system user.name replay \\
+        && git config --system --add safe.directory '*' && touch /etc/tuneloop-sandbox
+""")
+
+
+@pytest.fixture(scope="module")
+def base_image():
+    subprocess.run(["docker", "build", "-q", "-t", BASE, "-"], input=DOCKERFILE.encode(), check=True, capture_output=True)
+    return BASE
+
+
+def git(d, *a):
+    env = {"GIT_AUTHOR_DATE": "1761700000 +0000", "GIT_COMMITTER_DATE": "1761700000 +0000", "HOME": str(d),
+           "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
+    return subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+
+def at(second):
+    return f"2025-10-29T10:00:{second:02d}.000Z"
+
+
+def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path, base_image):
+    from tuneloop_mining.sandbox import provider_for
+
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    (work / "a.py").write_text("x = 1\n")
+    git(work, "add", "-A")
+    git(work, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "one")
+    commit = git(work, "rev-parse", "HEAD")
+    (tmp_path / "m" / "o1" / "acme").mkdir(parents=True)
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(tmp_path / "m" / "o1" / "acme" / "router.git"))
+
+    script = "python3 - <<'PY'\nimport re\np='a.py'\nopen(p,'w').write(open(p).read().replace('x = 1','x = 10'))\nPY"
+    doc = Document({
+        "source": "claude-code", "sessionId": "s1", "startedAt": at(0), "project": {"cwd": "/home/dev/router"},
+        "git": {"start": {"source": "claude_code_git_status", "cwd": "/home/dev/router", "branch": "main",
+                          "commit": commit[:7]}},
+        "events": [{"kind": "user", "requestId": "r1", "ts": at(1), "blocks": []},
+                   {"kind": "assistant", "ts": at(2), "blocks": [{"type": "tool_use", "id": "c1"}]},
+                   {"kind": "user", "requestId": "r2", "ts": at(10), "blocks": []},
+                   {"kind": "assistant", "ts": at(11), "blocks": [{"type": "tool_use", "id": "c2"}]}],
+        "toolCalls": [
+            {"id": "c1", "name": "Bash", "action": "shell", "input": {"command": f"cd /home/dev/router && {script}"},
+             "result": {"raw": ""}, "ts": at(2)},
+            {"id": "c2", "name": "Edit", "action": "file_write",
+             "input": {"file_path": "/home/dev/router/a.py", "old_string": "x = 10", "new_string": "x = 11"},
+             "result": {"raw": "ok"}, "ts": at(11)}]})
+    span = doc.span("main", "r2", "r2", {"r1", "r2"})
+    start = resolve(doc, Mirrors(tmp_path / "m", "o1"), started=1761730000)
+    p = build_plan(doc, span, start)
+    provider = provider_for("docker")
+
+    session_ref, _ = image.session_snapshot(provider, base_image, start, started=1761730000)
+    ran = snapshot.run(provider, session_ref, p, image.needs_pack(start.mirror, p["needs"], have=[start.commit]))
+    v = snapshot.verdict(p, ran, "coding:implement", evidence_of=lambda files: {"kept": 1.0, "lines": 2})
+    assert v["reference"]["patch"].count("+x = 11") == 1, v
+
+    box = provider.start(ran["ref"])
+    try:
+        assert box.exec("cat /home/dev/router/a.py", timeout=30).stdout == "x = 10\n", "the script's edit, before the task's"
+        tagged = box.exec("cd /home/dev/router && git rev-parse -q --verify refs/tags/start", timeout=30)
+        assert tagged.code == 0 and tagged.stdout.strip()
+        assert box.exec("test -e /rerun", timeout=30).code != 0, "nothing of the replay's own"
+    finally:
+        box.close()

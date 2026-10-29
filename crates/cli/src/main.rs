@@ -217,6 +217,16 @@ enum Command {
         #[arg(long)]
         commit: Option<String>,
     },
+    /// Print an installation token for one organization's GitHub App, as
+    /// JSON (`{token, expires_at}`): for the mining service, whose git calls
+    /// fetch from the mirrors. See `github.rs`.
+    GithubToken {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        /// The organization whose GitHub App to use.
+        #[arg(long)]
+        org: String,
+    },
     /// Mine the datasets the control plane queues: label their sessions with
     /// each organization's classifier and segment them into candidate tasks.
     /// See `mine.rs`.
@@ -365,6 +375,10 @@ async fn main() -> Result<()> {
         return run_mirror(database_url, org, mirrors, commit.as_deref()).await;
     }
 
+    if let Command::GithubToken { database_url, org } = &cli.command {
+        return run_github_token(database_url, org).await;
+    }
+
     if let Command::Mine {
         database_url,
         blobs,
@@ -460,7 +474,8 @@ async fn main() -> Result<()> {
         | Command::Classify { .. }
         | Command::Sessions { .. }
         | Command::Mine { .. }
-        | Command::Mirror { .. } => {
+        | Command::Mirror { .. }
+        | Command::GithubToken { .. } => {
             unreachable!("handled above")
         }
     }
@@ -1110,6 +1125,23 @@ async fn run_mirror(
             None => println!("{rev}: no mirrored repo holds it"),
         }
     }
+    Ok(())
+}
+
+async fn run_github_token(database_url: &str, org_id: &str) -> Result<()> {
+    let config_key = ConfigKey::from_env().with_context(|| {
+        format!("{CONFIG_KEY_ENV} is required: the GitHub App's key is sealed with it")
+    })?;
+    let store = Store::connect(database_url).await?;
+    let app = store
+        .github_app(org_id)
+        .await?
+        .with_context(|| format!("{org_id} has not connected GitHub (Settings → GitHub)"))?;
+    let client = http::Client::new();
+    let token = github::Github::new(&client, &app, &config_key, org_id)?
+        .token()
+        .await?;
+    println!("{}", github::token_json(&token));
     Ok(())
 }
 

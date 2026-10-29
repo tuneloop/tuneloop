@@ -17,7 +17,7 @@ import {
   type Validator,
   type Vocabulary,
 } from '@tuneloop/cp-config'
-import type { GithubClient } from '@tuneloop/cp-store'
+import type { DeploymentSandboxProvider, GithubClient } from '@tuneloop/cp-store'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
 import { buildApp } from '../app'
 
@@ -199,7 +199,13 @@ export interface Harness {
 }
 
 export async function createHarness(
-  options: { validator?: FakeValidator | null; configKey?: MasterKey | null; github?: GithubClient } = {},
+  options: {
+    validator?: FakeValidator | null
+    configKey?: MasterKey | null
+    github?: GithubClient
+    /** What the deployment offers for sandboxes; none when absent, as with `SANDBOX_PROVIDERS` unset. */
+    sandboxProviders?: DeploymentSandboxProvider[]
+  } = {},
 ): Promise<Harness> {
   const test = await createTestDb()
   // `null` is a distinct case from "a validator that is down": it is a control
@@ -220,6 +226,7 @@ export async function createHarness(
     publicOrigin: 'https://cp.example',
     logLevel: 'silent',
     ...(options.github ? { github: options.github } : {}),
+    ...(options.sandboxProviders ? { sandboxProviders: options.sandboxProviders } : {}),
   })
   return {
     app,

@@ -1,0 +1,175 @@
+"""The Docker provider: for development and single-host installs
+(docs/session-analytics.md, E5).
+
+A sandbox is a container idling in `sleep`, with no network unless asked
+(`network_mode="none"`), and the limits' CPU and memory. Its whole life is
+`Limits.timeout_s`: that is how long it sleeps, and it is started with
+`auto_remove`, so when the sleep ends the container is gone even if nobody
+closed it. A snapshot is `docker commit`, and its reference is the image id.
+
+Two things the SDK doesn't do for us:
+
+  - `exec_run` has no timeout, and reads its output under the client's
+    socket timeout (60 seconds by default), so a command quiet for a minute
+    would fail. Each exec opens a client whose timeout outlasts the
+    command, and the command runs under `timeout` (deadline.py).
+  - `commit` keeps the container's command, which is our `sleep`. It is
+    given the base image's own entrypoint and command instead, so a snapshot
+    run anywhere else starts the way its base image would.
+
+Settings are the Docker SDK's own: `DOCKER_HOST`, `DOCKER_TLS_VERIFY`,
+`DOCKER_CERT_PATH`, read by `docker.from_env()`.
+"""
+
+from __future__ import annotations
+
+import io
+import posixpath
+import shlex
+import tarfile
+import time
+from contextlib import closing
+from typing import Callable
+
+import docker
+import docker.errors
+
+from . import deadline
+from .base import Exec, Limits, SandboxError
+
+CONTROL_TIMEOUT = 60     # everything but exec and commit
+COMMIT_TIMEOUT = 1800    # writing a large container's layer
+CHECK_TIMEOUT = 5
+GRACE = 60               # beyond a command's own deadline, for the reply to arrive
+
+
+class DockerProvider:
+    name = "docker"
+
+    def __init__(self, *, connect: Callable[[float], docker.DockerClient] | None = None,
+                 clock: Callable[[], float] = time.monotonic):
+        # Opening a client asks the daemon its API version, so nothing
+        # connects until a sandbox is wanted.
+        self._connect = connect or (lambda timeout: docker.from_env(timeout=timeout))
+        self._clock = clock
+        self._client: docker.DockerClient | None = None
+
+    def client(self) -> docker.DockerClient:
+        if self._client is None:
+            self._client = self._connect(CONTROL_TIMEOUT)
+        return self._client
+
+    def start(self, image: str, *, network: bool = False, limits: Limits = Limits(),
+              labels: dict[str, str] | None = None) -> DockerSandbox:
+        kw = {}
+        if not network:
+            kw["network_mode"] = "none"
+        try:
+            container = self.client().containers.run(
+                image,
+                entrypoint=["sleep"], command=[str(limits.timeout_s)],
+                detach=True, auto_remove=True, **kw,
+                nano_cpus=int(limits.cpu * 1e9), mem_limit=f"{limits.memory_mb}m",
+                labels=labels or {},
+            )
+            config = container.image.attrs.get("Config") or {}
+        except docker.errors.DockerException as e:
+            raise SandboxError(f"docker could not start {image}: {e}") from e
+        return DockerSandbox(self, container, {"Entrypoint": config.get("Entrypoint"), "Cmd": config.get("Cmd")})
+
+    def check(self) -> None:
+        try:
+            with closing(self._connect(CHECK_TIMEOUT)) as client:
+                client.ping()
+        except Exception as e:  # the daemon down, refusing, or not answering
+            raise SandboxError(f"Docker is not answering (DOCKER_HOST, or the local socket): {e}") from e
+
+
+class DockerSandbox:
+    def __init__(self, provider: DockerProvider, container, base_command: dict):
+        self._provider, self._container, self._base_command = provider, container, base_command
+        self._closed = False
+
+    def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None) -> Exec:
+        started = self._provider._clock()
+        try:
+            with closing(self._provider._connect(timeout + GRACE)) as client:
+                result = client.containers.get(self._container.id).exec_run(
+                    deadline.argv(command, timeout, env), demux=True, workdir="/", user="0")
+        except docker.errors.DockerException as e:
+            raise SandboxError(f"docker exec failed: {e}") from e
+        out, err = result.output or (None, None)
+        code = None if deadline.timed_out(result.exit_code, self._provider._clock() - started, timeout) \
+            else result.exit_code
+        return Exec(code, _text(out), _text(err))
+
+    def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
+        directory, name = posixpath.split(path)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as t:
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(data), mode, int(time.time())
+            t.addfile(info, io.BytesIO(data))
+        self.put_tar(directory, buf.getvalue())
+
+    def put_tar(self, directory: str, tar: bytes) -> None:
+        self._must(f"mkdir -p {shlex.quote(directory)}")
+        try:
+            if not self._container.put_archive(directory, tar):
+                raise SandboxError(f"docker refused the archive for {directory}")
+        except docker.errors.DockerException as e:
+            raise SandboxError(f"docker put_archive {directory}: {e}") from e
+
+    def get_tar(self, directory: str) -> bytes:
+        directory = directory.rstrip("/") or "/"
+        try:
+            stream, _ = self._container.get_archive(directory)
+            raw = b"".join(stream)
+        except docker.errors.DockerException as e:
+            raise SandboxError(f"docker get_archive {directory}: {e}") from e
+        return _rebase(raw)
+
+    def snapshot(self) -> str:
+        try:
+            with closing(self._provider._connect(COMMIT_TIMEOUT)) as client:
+                image = client.containers.get(self._container.id).commit(conf=self._base_command)
+        except docker.errors.DockerException as e:
+            raise SandboxError(f"docker commit failed: {e}") from e
+        return image.id
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._container.remove(force=True)
+        except docker.errors.NotFound:
+            pass  # its sleep ended, and auto_remove took it
+        except docker.errors.APIError as e:
+            if e.status_code != 409:  # already being removed
+                raise SandboxError(f"docker could not remove the sandbox: {e}") from e
+
+    def _must(self, script: str) -> None:
+        result = self.exec(script, timeout=CONTROL_TIMEOUT)
+        if result.code != 0:
+            raise SandboxError(f"{script!r} failed in the sandbox: {result.code} {result.stderr.strip()}")
+
+
+def _text(data: bytes | None) -> str:
+    return (data or b"").decode("utf-8", "replace")
+
+
+def _rebase(raw: bytes) -> bytes:
+    """Docker's archive of `/a/b` is rooted at `b`; ours, like `tar -C /a/b .`,
+    at `.`."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(raw)) as src, tarfile.open(fileobj=out, mode="w",
+                                                                      format=tarfile.PAX_FORMAT) as dst:
+        for m in src:
+            _, _, rest = m.name.partition("/")
+            m.name = "./" + rest if rest else "."
+            if m.islnk():  # hard links name a path in the same archive
+                _, _, target = m.linkname.partition("/")
+                m.linkname = "./" + target
+            dst.addfile(m, src.extractfile(m) if m.isfile() else None)
+    return out.getvalue()

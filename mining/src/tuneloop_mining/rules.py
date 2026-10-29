@@ -1,0 +1,145 @@
+"""Which recorded calls replay skips, and what it never ships: enterprise's
+rules (`mine/snapshot.py`, `overlay.py`, `draft.py`, `external.py`), ported.
+
+  checks       tests, type checks, lint and builds: they write nothing a commit
+               tracks, and rerunning them is most of a replay's time
+  outside      calls to systems the sandbox can't reach (`reach.py`), and MCP
+               and web tools
+  credentials  a call that reads a credential store or works on a file named
+               like one is skipped; a key-like string anywhere else is redacted
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+from . import reach
+from .reach import External, segments
+
+# Checks: commands that test, type-check, lint or build. A flag that writes makes
+# one a command again; a formatter is a check only with --check.
+_CHECK = re.compile(
+    r"^(cargo\s+(test|nextest|check|clippy|build|doc|bench|tree|metadata)"
+    r"|(npm|pnpm|yarn|bun)\s+(test|run\s+(test|typecheck|type-check|lint|build|check|tsc)[\w:-]*|exec\s+(tsc|vitest|jest|eslint))"
+    r"|tsc|vitest|jest|mocha|eslint|mypy|pyright|pytest|ruff\s+check|go\s+(test|vet|build)|make\s+(test|check|lint)"
+    r"|python3?\s+-m\s+(pytest|unittest|mypy|pyright))\b")
+_WRITES = re.compile(r"(--fix\b|--write\b|\s-u\b|--update|--accept|\bbless\b|INSTA_UPDATE|INSTA_FORCE_PASS)")
+_FORMAT = re.compile(r"^(cargo\s+fmt|prettier|black|ruff\s+format|gofmt|go\s+fmt|rustfmt)\b")
+_RUNNERS = re.compile(r"^(npx|bunx|pnpm\s+exec|pnpm\s+dlx|yarn\s+dlx|uv\s+run|poetry\s+run|timeout\s+\d+[smh]?|time|nice)\s+")
+_QUIET = {"ls", "cat", "head", "tail", "grep", "egrep", "rg", "wc", "echo", "printf", "pwd", "which", "type", "tree", "stat",
+          "file", "du", "df", "sort", "uniq", "cut", "tr", "jq", "diff", "test", "[", "true", "false", "env", "printenv",
+          "date", "whoami", "sleep", "basename", "dirname", "realpath", "readlink", "column", "nl", "less", "more", "cd",
+          "source", ".", "export", "set", "awk", "sed"}
+_QUIET_GIT = {"status", "log", "diff", "show", "rev-parse", "remote", "ls-files", "blame", "grep", "describe", "reflog",
+              "shortlog", "branch"}
+
+SECRET_NAME = re.compile(r"(^|/)(\.env(\.[^/]*)?|\.npmrc|\.netrc|\.pypirc|\.pgpass|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa)"
+                         r"|credentials(\.json)?|secrets?(\.[^/]*)?)$", re.I)
+SECRET_TEXT = re.compile(r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{30,}"
+                         r"|\bgithub_pat_[A-Za-z0-9_]{30,}|\bsk-(ant-)?[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+                         r"|\bABSK[A-Za-z0-9+/=]{20,}|\bAIza[0-9A-Za-z_-]{35}")
+# Reading a credential file (not merely using one: `source .env && psql` is fine), or asking for a token outright.
+_CREDENTIAL_FILE = (r"((~|\$HOME|/(?:Users|home)/[^/\s]+)/\.(aws|ssh|gnupg|docker/config\.json|kube/config|netrc|npmrc|pgpass)\b"
+                    r"|[^\s'\"]*\.pem\b|\bid_(rsa|ed25519|ecdsa)\b|(^|[\s/'\"])\.env(\.[\w.-]+)?\b)")
+_READS_CREDENTIALS = re.compile(r"\b(cat|head|tail|less|more|bat|grep|egrep|rg|jq|cp|base64|xxd|od|strings|ls|find|stat|mdfind)"
+                                r"\b[^|;&\n]*" + _CREDENTIAL_FILE)
+_ASKS_FOR_TOKENS = re.compile(r"\b(gh auth token|aws sts get-session-token|aws configure (get|list|export-credentials)|"
+                              r"aws sso get-role-credentials|security find-(generic|internet)-password|printenv)\b|"
+                              r"(^|[;&|]\s*)env\s*($|[|;&])", re.M)
+_MCP_LOCAL = ("mcp__node_repl__",)
+
+
+def words(segment: str) -> list[str]:
+    """A simple command's words, quotes removed; an unbalanced quote keeps the rest."""
+    out, cur, quote, started = [], [], None, False
+    for ch in segment:
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                cur.append(ch)
+        elif ch in "'\"":
+            quote, started = ch, True
+        elif ch.isspace():
+            if cur or started:
+                out.append("".join(cur))
+                cur, started = [], False
+        else:
+            cur.append(ch)
+    if cur or started:
+        out.append("".join(cur))
+    return out
+
+
+def _part(seg: str) -> str:
+    """One part of a shell line: `check`, `quiet` (reads only) or `other`
+    (anything that may write: a redirect other than to /dev or /tmp, `sed -i`,
+    a fixing or updating flag)."""
+    if _WRITES.search(seg) or re.search(r"(?<![0-9&])>>?\s*(?!/dev/|/tmp/|&)\S", seg) or re.search(r"\bsed\s+-i|\btee\b", seg):
+        return "other"
+    ws = words(seg)
+    if not ws:
+        return "quiet"
+    text = " ".join(ws)
+    while _RUNNERS.match(text):
+        text = _RUNNERS.sub("", text, count=1)
+    if _CHECK.match(text) or (_FORMAT.match(text) and "--check" in ws):
+        return "check"
+    if ws[0] == "git" and len(ws) > 1 and ws[1] in _QUIET_GIT \
+            and not (ws[1] == "branch" and len(ws) > 2 and not ws[2].startswith("-")):
+        return "quiet"
+    return "quiet" if ws[0] in _QUIET else "other"
+
+
+def only_checks(cmd: str) -> bool:
+    """Every part of a shell line is a check or reads only, and one is a check."""
+    parts = [_part(seg) for seg in segments(cmd)]
+    return "check" in parts and "other" not in parts
+
+
+def without_checks(cmd: str) -> str:
+    """A line with its checks made `true`: `chmod +x s.sh && cargo build` runs
+    the chmod only. Only for a line that succeeded, when every check in it
+    passed or its status didn't decide the line's."""
+    out = cmd
+    for seg in segments(cmd):
+        if _part(seg) == "check" and seg.strip() in out:
+            out = out.replace(seg.strip(), "true", 1)
+    return out
+
+
+def reads_secrets(text: str, path: str = "") -> bool:
+    """A command or input that reads a credential store or asks for a token,
+    or a file named like a credential."""
+    return bool(_READS_CREDENTIALS.search(text) or _ASKS_FOR_TOKENS.search(text) or (path and SECRET_NAME.search(path)))
+
+
+def redact(value):
+    """Every string with what looks like a key or token replaced, so no
+    credential reaches a sandbox or comes back from one."""
+    if isinstance(value, str):
+        return SECRET_TEXT.sub(lambda m: m.group(0)[:3] + "-REDACTED", value)
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    if isinstance(value, dict):
+        return {k: redact(v) for k, v in value.items()}
+    return value
+
+
+def outside(name: str, action: str, command: str | None) -> External | None:
+    """A call to a system the sandbox can't reach: an MCP server's tool, the
+    web, or a shell command `reach.py` says goes out."""
+    if name.startswith("mcp__") and not name.startswith(_MCP_LOCAL):
+        server, _, tool = name[5:].partition("__")
+        spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|_", " ", tool)
+        return External(f"mcp:{server}", tool, bool(reach.WRITE_HINT.search(spaced)) or tool.startswith(("create", "add")))
+    if name in ("WebFetch", "WebSearch", "webfetch", "websearch", "web__run") or action == "web":
+        return External("web", name, False)
+    if action != "shell" or not command:
+        return None
+    return reach.shell(command)
+
+
+def as_json(value) -> str:
+    return value if isinstance(value, str) else json.dumps(value)

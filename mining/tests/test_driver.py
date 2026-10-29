@@ -1,0 +1,571 @@
+"""The replay driver (tuneloop_mining.driver) against real git repos in a temporary folder.
+
+The driver runs inside a sandbox as `python3 /rerun/driver.py`. Here TUNELOOP_DRIVER_ROOT moves its files into a
+temporary folder and TUNELOOP_SANDBOX_MARKER names a marker file the test makes, so it runs on the developer's
+machine against repos the test makes. This machine is a Mac: BSD tools and no libfaketime, so a test that needs GNU
+behaviour is skipped with the reason.
+"""
+
+import importlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from tuneloop_mining import driver
+from tuneloop_mining.shims import SHIMS
+
+
+@pytest.fixture
+def drv(tmp_path, monkeypatch):
+    """The driver module with its root in tmp_path/rerun and a marker that says it is inside a sandbox."""
+    root = tmp_path / "rerun"
+    root.mkdir()
+    marker = tmp_path / "tuneloop-sandbox"
+    marker.write_text("")
+    gitconfig = tmp_path / "gitconfig"  # the developer's own git config (signing, hooks) stays out of it
+    gitconfig.write_text("")
+    monkeypatch.setenv("TUNELOOP_DRIVER_ROOT", str(root))
+    monkeypatch.setenv("TUNELOOP_SANDBOX_MARKER", str(marker))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    importlib.reload(driver)
+    yield driver
+    driver.REDACT = None
+
+
+STARTED = 1761739200  # 2025-10-29 12:00:00 UTC
+TIME = "2025-10-29 12:00:00"
+
+
+def git(cwd, *args):
+    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.strip()
+
+
+def commit(repo, files, message):
+    """`files` ({path in the repo: text}) committed in `repo`; the commit."""
+    for rel, text in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def make_repo(repo, files):
+    """A repo at `repo` with one commit of `files`; the commit."""
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "test")
+    git(repo, "config", "user.email", "test@example.com")
+    return commit(repo, files, "first")
+
+
+def checkout(path, reset_to=None, remove=False, empty=False):
+    return {"path": str(path), "repo": "acme/" + path.name, "remove": remove, "reset_to": reset_to, "empty": empty}
+
+
+def plan(cwd, steps=(), checkouts=(), phase="before"):
+    return {"phase": phase, "checkouts": list(checkouts), "steps": list(steps), "cwd": str(cwd), "home": str(cwd),
+            "task_checkout": str(cwd), "base": None, "started": STARTED, "faketime": True, "redact": None}
+
+
+def numbered(*steps):
+    """Steps with the fields every step has, in order."""
+    return [{"n": n, "turn": 0, "agent": "main", "tool": None, "time": TIME, **step} for n, step in enumerate(steps)]
+
+
+def sh(command, **more):
+    return {"kind": "shell", "tool": "Bash", "command": command, "error": False, "timeout": 30, "result": "", **more}
+
+
+def run(drv, steps, cwd, checkouts=(), shell="/bin/bash", phase="before"):
+    """`steps` taken by run_steps from `cwd`, as main() takes them: (a log line per step, the shell's state after)."""
+    p = plan(cwd, numbered(*steps), checkouts, phase)
+    state = {"cwd": p["cwd"], "home": p["home"], "shell": shell}
+    trees = drv.Trees([c["path"] for c in p["checkouts"] if not c.get("remove")])
+    trees.changed()
+    log = io.StringIO()
+    drv.run_steps(p, p["steps"], state, trees, log, phase, p["faketime"])
+    return [json.loads(line) for line in log.getvalue().splitlines()], state
+
+
+@pytest.fixture(params=[s for s in ("/bin/bash", "/bin/zsh") if os.path.exists(s)])
+def shell(request):
+    """The shells the driver runs commands in (zsh where the image has it, else bash)."""
+    return request.param
+
+
+def test_every_file_of_the_drivers_own_is_under_its_root(drv, tmp_path):
+    root = str(tmp_path / "rerun")
+    assert drv.WORK == root
+    assert {name: getattr(drv, name) for name in ("PLAN", "OUT", "IDX", "CWD_FILE", "SCRIPT", "SHIMS", "ASIDE", "STDOUT")} == {
+        "PLAN": f"{root}/plan.json", "OUT": f"{root}/out", "IDX": f"{root}/idx", "CWD_FILE": f"{root}/cwd",
+        "SCRIPT": f"{root}/cmd.sh", "SHIMS": f"{root}/shims", "ASIDE": f"{root}/aside", "STDOUT": f"{root}/stdout"}
+
+
+def test_it_refuses_to_run_outside_a_sandbox_and_touches_nothing(drv, tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    second = commit(app, {"a.py": "x = 2\n"}, "second")
+    (tmp_path / "rerun" / "plan.json").write_text(json.dumps(plan(app, checkouts=[checkout(app, reset_to=first)])))
+    monkeypatch.setenv("TUNELOOP_SANDBOX_MARKER", str(tmp_path / "no-marker"))
+    importlib.reload(drv)
+    with pytest.raises(SystemExit) as refused:
+        drv.main()
+    assert str(tmp_path / "no-marker") in str(refused.value.code)
+    assert git(app, "rev-parse", "HEAD") == second
+
+
+# --- file edits -----------------------------------------------------------------------------
+
+
+def test_an_edit_replaces_its_old_text_once(drv, tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("x = 1\nx = 1\n")
+    assert drv.edit({"path": str(path), "old": "x = 1", "new": "x = 2"}) == ("ok", "")
+    assert path.read_text() == "x = 2\nx = 1\n"
+
+
+def test_an_edit_with_replace_all_replaces_every_match(drv, tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("x = 1\nx = 1\n")
+    assert drv.edit({"path": str(path), "old": "x = 1", "new": "x = 2", "replace_all": True}) == ("ok", "")
+    assert path.read_text() == "x = 2\nx = 2\n"
+
+
+def test_an_edit_whose_old_text_is_missing_diverges_and_leaves_the_file(drv, tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("x = 1\n")
+    assert drv.edit({"path": str(path), "old": "y = 1", "new": "y = 2"}) == ("diverged", "old text not found")
+    assert path.read_text() == "x = 1\n"
+
+
+def test_an_edit_already_in_the_file_is_taken_as_done(drv, tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("x = 2\n")  # the commit the tree moved to holds it
+    assert drv.edit({"path": str(path), "old": "x = 1", "new": "x = 2"}) == ("ok", "already in")
+    assert path.read_text() == "x = 2\n"
+
+
+def test_a_codex_patch_adds_updates_deletes_and_moves_relative_to_its_cwd(drv, tmp_path):
+    (tmp_path / "keep.py").write_text("a = 1\nb = 2\n")
+    (tmp_path / "old.py").write_text("x = 1\n")
+    (tmp_path / "gone.py").write_text("bye\n")
+    text = "\n".join([
+        "*** Begin Patch",
+        "*** Add File: pkg/new.py",
+        "+print('new')",
+        "*** Update File: keep.py",
+        "@@",
+        " a = 1",
+        "-b = 2",
+        "+b = 3",
+        "*** Update File: old.py",
+        "*** Move to: renamed.py",
+        "@@",
+        "-x = 1",
+        "+x = 2",
+        "*** Delete File: gone.py",
+        "*** End Patch",
+    ])
+    assert drv.patch({"text": text, "cwd": str(tmp_path)}) == ("ok", "")
+    assert (tmp_path / "pkg" / "new.py").read_text() == "print('new')\n"
+    assert (tmp_path / "keep.py").read_text() == "a = 1\nb = 3\n"
+    assert not (tmp_path / "old.py").exists()
+    assert (tmp_path / "renamed.py").read_text() == "x = 2\n"
+    assert not (tmp_path / "gone.py").exists()
+
+
+# --- reads ----------------------------------------------------------------------------------
+
+
+def test_a_read_that_matches_the_file_is_ok(drv, tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("one\ntwo\nthree\n")
+    assert drv.check_read({"path": str(path), "content": "two\nthree", "start": 2, "lines": 2}) == ("ok", "")
+
+
+def test_a_read_that_differs_from_the_file_diverges_and_leaves_it(drv, tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("one\ntwo\nthree\n")
+    step = {"path": str(path), "content": "two\nTHREE", "start": 2, "lines": 2, "total": 3}
+    assert drv.check_read(step) == ("diverged", "the lines read differ")
+    assert path.read_text() == "one\ntwo\nthree\n"
+
+
+def test_a_read_known_to_cover_the_whole_file_puts_it_back(drv, tmp_path):
+    path = tmp_path / "a.py"
+    path.write_text("one\ntwo\n")
+    step = {"path": str(path), "content": "uno\ntwo", "start": 1, "lines": 2, "total": 2}
+    assert drv.check_read(step) == ("resynced", "the file differed from what the read showed")
+    assert path.read_text() == "uno\ntwo\n"
+
+
+# a read from the wire may not know the file's length (no `total`), so it can never show it covered the whole file
+@pytest.mark.parametrize("counted", [{"lines": 2}, {}], ids=["lines-known", "lines-unknown"])
+def test_a_read_without_the_files_length_never_puts_the_file_back(drv, tmp_path, counted):
+    path = tmp_path / "a.py"
+    path.write_text("one\ntwo\n")
+    assert drv.check_read({"path": str(path), "content": "uno\ntwo", "start": 1, **counted}) == ("diverged", "the lines read differ")
+    assert path.read_text() == "one\ntwo\n"
+
+
+@pytest.mark.parametrize("counted", [{"lines": 2}, {}], ids=["lines-known", "lines-unknown"])
+def test_a_read_without_the_files_length_never_makes_a_missing_file(drv, tmp_path, counted):
+    path = tmp_path / "a.py"
+    assert drv.check_read({"path": str(path), "content": "uno\ntwo", "start": 1, **counted}) == ("diverged", "missing file")
+    assert not path.exists()
+
+
+def test_a_redacted_read_is_compared_redacted_and_never_puts_the_file_back(drv, tmp_path):
+    drv.REDACT = re.compile(r"sk-[A-Za-z0-9]{8,}")
+    path = tmp_path / "a.py"
+    path.write_text('key = "sk-abcdefgh1234"\n')
+    step = {"path": str(path), "content": 'key = "sk--REDACTED"', "start": 1, "lines": 1, "total": 1, "redacted": True}
+    assert drv.check_read(step) == ("ok", "")
+    path.write_text('key = "other"\n')
+    assert drv.check_read(step) == ("diverged", "the lines read differ")
+    assert path.read_text() == 'key = "other"\n'
+
+
+# --- shell ----------------------------------------------------------------------------------
+# libfaketime is not on this machine: every step carries a recorded time, and runs at the real one.
+
+
+@pytest.mark.parametrize("command, error, rc", [("true", False, 0), ("exit 3", True, 3)])
+def test_a_command_that_exits_as_the_recording_did_is_ok(drv, tmp_path, shell, command, error, rc):
+    (rec,), _ = run(drv, [sh(command, error=error)], tmp_path, shell=shell)
+    assert (rec["status"], rec["why"], rec["rc"]) == ("ok", "", rc)
+
+
+@pytest.mark.parametrize("command, error, why", [("echo out; exit 3", False, "exit 3; the recording succeeded"),
+                                                 ("true", True, "exit 0; the recording failed")])
+def test_a_command_that_exits_unlike_the_recording_diverges(drv, tmp_path, shell, command, error, why):
+    (rec,), _ = run(drv, [sh(command, error=error, result="recorded output")], tmp_path, shell=shell)
+    assert (rec["status"], rec["why"]) == ("diverged", why)
+    assert (rec["command"], rec["recorded"]) == (command, "recorded output")
+    assert rec["out"] == ("out\n" if "echo" in command else "")
+
+
+def test_ok_codes_name_the_exits_that_count_as_success(drv, tmp_path, shell):
+    recs, _ = run(drv, [sh("test -e missing", ok_codes=[0, 1]), sh("test -e missing")], tmp_path, shell=shell)
+    assert [(r["status"], r["rc"]) for r in recs] == [("ok", 1), ("diverged", 1)]
+
+
+def test_the_shells_folder_carries_to_the_next_command_until_the_harness_resets_it(drv, tmp_path, shell):
+    deeper = tmp_path / "sub" / "deeper"
+    recs, state = run(drv, [sh("mkdir -p sub/deeper && cd sub/deeper"), sh("pwd > here.txt", cwd_after=str(tmp_path)),
+                            sh("pwd > here.txt")], tmp_path, shell=shell)
+    assert [r["cwd"] for r in recs] == [str(deeper), str(tmp_path), str(tmp_path)]
+    assert (deeper / "here.txt").read_text() == f"{deeper}\n"
+    assert (tmp_path / "here.txt").read_text() == f"{tmp_path}\n"
+    assert state["cwd"] == str(tmp_path)
+
+
+def test_a_command_that_outlives_its_timeout_is_killed_and_diverges(drv, tmp_path, shell):
+    t0 = time.time()
+    (rec,), _ = run(drv, [sh("sleep 20", timeout=1)], tmp_path, shell=shell)
+    assert (rec["status"], rec["why"], rec["rc"]) == ("diverged", "timed out", None)
+    assert time.time() - t0 < 10
+
+
+def test_what_a_command_leaves_running_is_killed(drv, tmp_path, shell):
+    (rec,), _ = run(drv, [sh("sleep 30 & echo $! > pid.txt")], tmp_path, shell=shell)
+    pid = int((tmp_path / "pid.txt").read_text())
+    try:
+        assert rec["status"] == "ok"
+        assert gone(pid)
+    finally:
+        if not gone(pid, wait=0):
+            os.kill(pid, 9)
+
+
+def gone(pid, wait=3.0):
+    """The process has ended within `wait` seconds."""
+    deadline = time.time() + wait
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def put_shims(drv):
+    """The shims where the host puts them."""
+    os.makedirs(drv.SHIMS)
+    for name, body in SHIMS.items():
+        with open(os.path.join(drv.SHIMS, name), "w") as f:
+            f.write(body)
+        os.chmod(os.path.join(drv.SHIMS, name), 0o755)
+
+
+def gnu(tool):
+    """The system's own `tool` (the one a shim hands over to) is GNU's."""
+    real = next((p for p in (f"/usr/bin/{tool}", f"/bin/{tool}") if os.path.exists(p)), None)
+    return real is not None and subprocess.run([real, "--version"], capture_output=True).returncode == 0
+
+
+def test_the_shims_come_first_on_the_commands_path(drv, tmp_path, shell):
+    put_shims(drv)
+    # `open` is a no-op (on a Mac the real one fails on a missing file); `python` is python3
+    (rec,), _ = run(drv, [sh("open /nonexistent/tuneloop-test && python -c 'import sys; sys.exit(0)'")], tmp_path, shell=shell)
+    assert (rec["status"], rec["rc"]) == ("ok", 0)
+
+
+@pytest.mark.skipif(not gnu("sed"), reason="the sed shim turns BSD arguments into GNU sed's; this machine's sed is BSD")
+def test_the_sed_shim_takes_bsds_in_place_suffix(drv, tmp_path, shell):
+    put_shims(drv)
+    (tmp_path / "a.txt").write_text("x\n")
+    (rec,), _ = run(drv, [sh("sed -i '' 's/x/y/' a.txt && sed -i .bak 's/y/z/' a.txt")], tmp_path, shell=shell)
+    assert rec["status"] == "ok"
+    assert ((tmp_path / "a.txt").read_text(), (tmp_path / "a.txt.bak").read_text()) == ("z\n", "y\n")
+
+
+# --- worktrees and moves --------------------------------------------------------------------
+
+
+def test_a_worktree_the_harness_made_is_made_at_head_and_the_shell_works_there_until_it_exits(drv, tmp_path, shell):
+    app, wt = tmp_path / "app", tmp_path / "wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    steps = [{"kind": "worktree", "tool": "EnterWorktree", "path": str(wt), "branch": "feature", "created": True},
+             sh("pwd > here.txt"),
+             {"kind": "exit_worktree", "tool": "ExitWorktree", "remove": True},
+             sh("pwd > here.txt")]
+    recs, state = run(drv, steps, app, checkouts=[checkout(app)], shell=shell)
+    assert [r["status"] for r in recs] == ["ok"] * 4
+    assert [recs[1]["cwd"], recs[3]["cwd"], state["cwd"]] == [str(wt), str(app), str(app)]
+    assert git(app, "rev-parse", "feature") == first
+    assert not wt.exists()
+    assert (app / "here.txt").read_text() == f"{app}\n"
+
+
+def move(app, to):
+    return {"kind": "move", "agent": "snapshot", "tool": "move", "checkout": str(app), "to": to}
+
+
+def test_a_move_puts_the_checkout_on_the_commit_with_its_uncommitted_work_on_top(drv, tmp_path):
+    app = tmp_path / "app"
+    first = make_repo(app, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
+    pulled = commit(app, {"b.py": "b = 2\n"}, "a pull the session shows nowhere")
+    git(app, "reset", "-q", "--hard", first)
+    (app / "a.py").write_text("a = 3\n")  # the session's own work, uncommitted
+    (app / "new.txt").write_text("mine\n")
+    (rec,), _ = run(drv, [move(app, pulled)], app, checkouts=[checkout(app)])
+    assert (rec["status"], rec["why"], rec["moved"]) == ("ok", f"moved to {pulled[:9]}",
+                                                         {"files": 2, "how": "applied", "rejected": []})
+    assert git(app, "rev-parse", "HEAD") == pulled
+    assert [(app / f).read_text() for f in ("a.py", "b.py", "new.txt")] == ["a = 3\n", "b = 2\n", "mine\n"]
+    assert git(app, "status", "--porcelain") == "M a.py\n?? new.txt"
+
+
+def test_a_move_to_a_commit_the_sandbox_lacks_diverges_and_leaves_the_checkout(drv, tmp_path):
+    app = tmp_path / "app"
+    first = make_repo(app, {"a.py": "a = 1\n"})
+    (app / "a.py").write_text("a = 3\n")
+    (rec,), _ = run(drv, [move(app, "0" * 40)], app, checkouts=[checkout(app)])
+    assert (rec["status"], rec["why"]) == ("diverged", "commit not here")
+    assert (git(app, "rev-parse", "HEAD"), (app / "a.py").read_text()) == (first, "a = 3\n")
+
+
+def test_a_carry_names_the_files_that_fail_whole_as_well_as_rejected_hunks(drv, tmp_path):
+    root = tmp_path / "repo"
+    make_repo(root, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
+    base = commit(root, {"new.md": "base has it too\n", "b.py": "b = 2\n"}, "base")
+    git(root, "reset", "-q", "--hard", "HEAD~1")
+    (root / "a.py").write_text("a = 3\n")  # carries
+    (root / "b.py").write_text("b = 3\n")  # a hunk that does not fit
+    (root / "new.md").write_text("the session's\n")  # already at the base
+    rec = drv.carry(str(root), base, drv.Trees([str(root)]))
+    assert (rec["how"], rec["rejected"]) == ("applied in part", ["b.py", "new.md"])
+    assert (root / "a.py").read_text() == "a = 3\n"
+
+
+# --- before the replay, and after it ----------------------------------------------------------
+
+
+def test_prepare_resets_each_checkout_to_where_it_stood_and_removes_the_ones_made_later(drv, tmp_path):
+    app, later = tmp_path / "app", tmp_path / "later-worktree"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    commit(app, {"a.py": "x = 2\n", "b.py": "later\n"}, "later")
+    (app / "a.py").write_text("x = 3\n")  # what the image laid on top
+    (app / "junk.txt").write_text("junk\n")
+    later.mkdir()
+    notes = drv.prepare(plan(app, checkouts=[checkout(app, reset_to=first), checkout(later, remove=True)]))
+    assert notes == [f"removed {later} (made during the session)", f"{app}: reset to {first[:9]}"]
+    assert (git(app, "rev-parse", "HEAD"), git(app, "status", "--porcelain")) == (first, "")
+    assert (app / "a.py").read_text() == "x = 1\n"
+    assert not later.exists()
+
+
+def test_prepare_leaves_a_checkout_whose_commit_the_sandbox_lacks(drv, tmp_path):
+    app = tmp_path / "app"
+    head = make_repo(app, {"a.py": "x = 1\n"})
+    (app / "a.py").write_text("x = 3\n")
+    notes = drv.prepare(plan(app, checkouts=[checkout(app, reset_to="0" * 40)]))
+    assert notes == [f"{app}: 000000000 is not in the sandbox's history; left as the image has it"]
+    assert (git(app, "rev-parse", "HEAD"), (app / "a.py").read_text()) == (head, "x = 3\n")
+
+
+def test_a_repo_the_session_made_starts_empty_and_comes_back_with_what_the_session_left_uncommitted(drv, tmp_path, shell):
+    made = tmp_path / "made"
+    real = make_repo(made, {"README": "real\n", "lib.py": "x = 1\n"})  # its real history, as the image has it
+    p = plan(made, checkouts=[checkout(made, empty=True)])
+    assert drv.prepare(p) == [f"{made}: made by the session; started empty"]
+    assert os.listdir(made) == []
+    (rec,), _ = run(drv, [sh("git init -q && echo replayed > README && git add README"
+                             " && git -c user.name=t -c user.email=t@t commit -qm init && echo 'own work' > new.txt")],
+                    made, checkouts=p["checkouts"], shell=shell)
+    assert rec["status"] == "ok"
+    out = drv.restore_made(p, drv.Trees([str(made)]))
+    assert out == {str(made): {"how": "its uncommitted work carried onto the repo as the image has it", "files": 1,
+                               "applied": True}}
+    assert git(made, "rev-parse", "HEAD") == real
+    # what the session committed comes from the real history; what it left uncommitted is laid over it
+    assert [(made / f).read_text() for f in ("README", "lib.py", "new.txt")] == ["real\n", "x = 1\n", "own work\n"]
+    assert not (tmp_path / "made.replayed").exists()
+
+
+def test_mark_start_tags_the_tree_as_it_stands_on_top_of_head_without_touching_the_index(drv, tmp_path):
+    app = tmp_path / "app"
+    head = make_repo(app, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
+    (app / "a.py").write_text("a = 2\n")
+    (app / "b.py").unlink()
+    (app / "c.py").write_text("c = 1\n")
+    git(app, "add", "a.py")  # staged, and stays staged
+    status = git(app, "status", "--porcelain")
+    marks = drv.mark_start(plan(app, checkouts=[checkout(app)]), drv.Trees([str(app)]))
+    start = marks[str(app)]["start"]
+    assert marks[str(app)]["head"] == head
+    assert (git(app, "rev-parse", "start"), git(app, "rev-parse", "base")) == (start, head)
+    assert git(app, "rev-parse", f"{start}^") == head
+    assert git(app, "ls-tree", "-r", "--name-only", start).split() == ["a.py", "c.py"]
+    assert git(app, "show", f"{start}:a.py") == "a = 2"
+    assert git(app, "log", "-1", "--format=%at %ct", start) == f"{STARTED} {STARTED}"
+    assert (git(app, "rev-parse", "HEAD"), git(app, "status", "--porcelain")) == (head, status)
+
+
+def test_export_state_copies_what_differs_from_base_names_deletions_and_keeps_files_outside_every_checkout(drv, tmp_path):
+    app = tmp_path / "app"
+    head = make_repo(app, {"a.py": "a = 1\n", "b.py": "b = 1\n", "same.py": "s = 1\n"})
+    (app / "a.py").write_text("a = 2\n")
+    (app / "b.py").unlink()
+    (app / "sub").mkdir()
+    (app / "sub" / "c.py").write_text("c = 1\n")
+    outside = tmp_path / "home" / ".config" / "tool.json"  # the session wrote it outside every checkout
+    outside.parent.mkdir(parents=True)
+    outside.write_text("{}\n")
+    p = plan(app, checkouts=[checkout(app)])
+    os.makedirs(drv.OUT)
+    marks = drv.mark_start(p, drv.Trees([str(app)]))
+    written = [str(outside), str(app / "a.py"), str(tmp_path / "since-removed.txt"), str(outside)]
+    state = drv.export_state(p, marks, written)
+    assert state == {"checkouts": {str(app): {"files": ["a.py", "sub/c.py"], "deleted": ["b.py"], "base": head}},
+                     "outside": [str(outside)], "skipped": []}
+    assert json.loads(Path(drv.OUT, "state.json").read_text()) == state
+    copied = Path(drv.OUT, "state")
+    in_app = copied / "checkouts" / str(app).lstrip("/")
+    assert {str(f.relative_to(copied)): f.read_text() for f in copied.rglob("*") if f.is_file()} == {
+        str((in_app / "a.py").relative_to(copied)): "a = 2\n",
+        str((in_app / "sub" / "c.py").relative_to(copied)): "c = 1\n",
+        "outside/" + str(outside).lstrip("/"): "{}\n"}
+
+
+# --- main(), as the host runs it ---------------------------------------------------------------
+
+
+def tree_of(repo, commit_, files):
+    """The tree of `commit_` with `files` changed, made without touching the repo's index or working tree."""
+    env = {**os.environ, "GIT_INDEX_FILE": str(repo.parent / "expected-index")}
+    subprocess.run(["git", "-C", str(repo), "read-tree", commit_], env=env, check=True)
+    for rel, text in files.items():
+        blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=text, capture_output=True,
+                              text=True, check=True).stdout.strip()
+        subprocess.run(["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}"], env=env, check=True)
+    return subprocess.run(["git", "-C", str(repo), "write-tree"], env=env, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def drive(root, the_plan):
+    """One phase as the host runs it: a fresh root with the driver and the plan, then `python3 <root>/driver.py`;
+    what it wrote to out/, by name."""
+    shutil.rmtree(root)  # the host clears its files before the snapshot, and puts them back for the next phase
+    root.mkdir()
+    shutil.copyfile(driver.__file__, root / "driver.py")  # the standard library only: it runs outside the package
+    (root / "plan.json").write_text(json.dumps(the_plan))
+    r = subprocess.run([sys.executable, str(root / "driver.py")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return {f.name: f.read_text() for f in (root / "out").iterdir() if f.is_file()}
+
+
+def lines(jsonl):
+    return [json.loads(line) for line in jsonl.splitlines()]
+
+
+def test_the_phase_before_the_task_then_the_task_itself_end_to_end(drv, tmp_path):
+    root, app, notes = tmp_path / "rerun", tmp_path / "app", tmp_path / "home" / "notes.md"
+    first = make_repo(app, {"a.py": "x = 1\n", "b.py": "b = 1\n"})
+    commit(app, {"a.py": "x = 2\n"}, "later than the session's start")
+    (app / "junk.txt").write_text("the image's, not the session's\n")
+    ten = tree_of(app, first, {"a.py": "x = 10\n"})
+    checkouts = [checkout(app, reset_to=first)]
+    before = numbered(
+        {"kind": "read", "tool": "Read", "path": str(app / "a.py"), "content": "x = 1", "start": 1, "lines": 1, "total": 1},
+        {"kind": "edit", "tool": "Edit", "path": str(app / "a.py"), "old": "x = 1", "new": "x = 10", "replace_all": False},
+        sh("git add a.py && git commit -qm ten", expect_commit="f" * 40, expect_tree=ten),
+        {"kind": "write", "tool": "Write", "path": str(app / "c.py"), "content": "print('c')\n"},
+        {"kind": "write", "tool": "Write", "path": str(notes), "content": "outside every checkout\n"},
+        {"kind": "skip", "tool": "Bash", "why": "a check: tests, types, lint or build"},
+    )
+    out = drive(root, plan(app, before, checkouts))
+
+    log = lines(out["log-before.jsonl"])
+    assert {k: log[0][k] for k in ("phase", "prepare", "faketime")} == {
+        "phase": "before", "prepare": [f"{app}: reset to {first[:9]}"], "faketime": False}  # no libfaketime here
+    assert [(r["n"], r["kind"], r["status"]) for r in log[1:]] == [
+        (0, "read", "ok"), (1, "edit", "ok"), (2, "shell", "ok"), (3, "write", "ok"), (4, "write", "ok"), (5, "skip", "skipped")]
+    assert log[3]["commit_tree"] == "same"
+    after = json.loads(out["before.json"])
+    assert set(after) == {"cwd", "made", "marks"}
+    head = git(app, "rev-parse", "HEAD")
+    assert (after["cwd"], after["made"]) == (str(app), {})
+    assert {k: after["marks"][str(app)][k] for k in ("head", "start")} == {"head": head, "start": git(app, "rev-parse", "start")}
+    assert git(app, "rev-parse", "base") == head
+    assert json.loads(out["state.json"]) == {"checkouts": {str(app): {"files": ["c.py"], "deleted": [], "base": head}},
+                                             "outside": [str(notes)], "skipped": []}
+
+    task = numbered(
+        {"kind": "edit", "tool": "Edit", "path": str(app / "c.py"), "old": "print('c')", "new": "print('C')"},
+        sh("rm b.py"),
+        {"kind": "write", "tool": "Write", "path": str(app / "d.py"), "content": "d = 1\n"},
+    )
+    out = drive(root, {**plan(after["cwd"], task, checkouts, phase="task"), "task_checkout": str(app)})
+
+    log = lines(out["log-task.jsonl"])
+    assert (log[0]["phase"], log[0]["prepare"]) == ("task", [])
+    assert [(r["status"], r["in_task"]) for r in log[1:]] == [("ok", True)] * 3
+    assert git(app, "rev-parse", "HEAD") == head  # no reset in the task's phase
+    reference = out["reference.patch"]
+    assert re.findall(r"^diff --git a/(\S+)", reference, re.M) == ["b.py", "c.py", "d.py"]
+    assert "-print('c')\n+print('C')\n" in reference
+    done = json.loads(out["task.json"])
+    assert done["start"] == {str(app): git(app, "rev-parse", "start^{tree}")}
+    assert done["other_checkouts_changed"] == {}
+    # the reference is what the task's calls changed: on the starting tree, it gives the tree they left
+    check = tmp_path / "check"
+    git(app, "worktree", "add", "-q", "--detach", str(check), "start")
+    (tmp_path / "reference.patch").write_text(reference)
+    git(check, "apply", str(tmp_path / "reference.patch"))
+    assert [(check / f).read_text() for f in ("c.py", "d.py")] == ["print('C')\n", "d = 1\n"]
+    assert not (check / "b.py").exists()

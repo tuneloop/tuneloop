@@ -193,10 +193,37 @@ pub fn fresh(token: &Token, margin: Duration) -> bool {
         .is_ok_and(|left| left > margin)
 }
 
+/// A token as `router github-token` prints it, for a process that runs git
+/// itself (the mining service): the token and when it lapses.
+pub fn token_json(token: &Token) -> String {
+    let millis = token
+        .expires_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    serde_json::json!({
+        "token": token.token,
+        "expires_at": tuneloop_core::time::iso8601_of(millis),
+    })
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_token_prints_as_json_with_its_expiry() {
+        let token = Token {
+            token: "ghs_abc".into(),
+            expires_at: std::time::UNIX_EPOCH + Duration::from_secs(1_793_217_600),
+        };
+        let printed: Value = serde_json::from_str(&token_json(&token)).unwrap();
+        assert_eq!(
+            printed,
+            json!({"token": "ghs_abc", "expires_at": "2026-10-28T20:00:00.000Z"})
+        );
+    }
 
     #[test]
     fn a_token_is_asked_for_the_installation_and_read_with_its_expiry() {
