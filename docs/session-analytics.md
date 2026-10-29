@@ -545,17 +545,26 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     evidence, not resolution: a short hash stays short and a remote stays a
     URL, because resolving them needs the repo mirror, which only mining has.
     The opt-in `SessionStart` hook (E1) becomes one more source.
-    - The start, best first: `x-tuneloop-repo/commit/branch` (documented for
-      any client); Codex's `x-codex-turn-metadata.workspaces`; Claude Code's
-      git status block; HEAD read before anything moved it (`git log` of the
-      current branch, `git rev-parse HEAD`); the session's first commit,
-      whose parent the start is; the working directory alone (opencode, pi).
+    - The start is only what the agent declares, best first:
+      `x-tuneloop-repo/commit/branch` (documented for any client); Codex's
+      `x-codex-turn-metadata.workspaces`, at the checkout its
+      `<environment_context>` cwd is in; Claude Code's git status block; the
+      working directory alone (opencode, pi). opencode and pi were 6 of the
+      1,302 prod sessions in the 30 days to 2026-10-29.
+      What commands showed is never the start, since it may be another
+      checkout's or another thread's (decided in PR #89's review). Inferring
+      a start from it is mining's, where the mirror can check it.
     - The events: everything that pins or moves a checkout's state, in order
       and each with its checkout's path, so worktree work stays apart:
       Codex's header on every user turn, commits made, branches switched,
       HEAD moved, files restored, remotes shown, worktrees added or removed.
-      Codex's commands are not read: they arrive inside its `exec` envelope,
-      and its header gives HEAD on every turn.
+      A line of output counts for a command only when no other command in
+      the call could have printed one like it. A commit or switch whose line
+      can't be placed is a move to an unknown commit. HEAD reads are left
+      out (`git log`, branch names), except `git rev-parse HEAD` when its
+      whole output is the full hash. Codex's commands are not read: they
+      arrive inside its `exec` envelope, and its header gives HEAD on every
+      turn.
     - Worktrees, as each agent makes them: Claude Code's `EnterWorktree` and
       `ExitWorktree` results, and its "Primary working directory: X (was Y)"
       updates (in tool results and user messages, after those tools or a
@@ -591,8 +600,10 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
          the commit;
        - the commit, from a short hash to the full one, and from the
          session's first commit to its parent;
-       - a working directory alone (opencode, pi): the default branch's tip at
-         session start, until open decision 6 says otherwise;
+       - a working directory alone (opencode, pi): from the events, the first
+         commit's parent or a `rev-parse HEAD` before anything moved, if the
+         mirror confirms it is that checkout's; else the default branch's tip
+         at session start, until open decision 6 says otherwise;
        - anything unresolved, kept with its reason;
        - when minting a token fails, the installation looked up again, as
          Settings does.

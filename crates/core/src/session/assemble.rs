@@ -3047,6 +3047,33 @@ mod tests {
         );
     }
 
+    /// Codex in a worktree: its header lists the repo and the worktree, and
+    /// its environment context says which one the session runs in.
+    #[test]
+    fn a_codex_session_starts_in_the_checkout_its_environment_names() {
+        let workspace = |hash: &str| {
+            json!({"associated_remote_urls": {"origin": "git@github.com:tuneloop/router.git"},
+                   "latest_git_commit_hash": hash, "has_changes": false})
+        };
+        let environment = json!({"type": "message", "role": "user", "content": [{"type": "input_text",
+            "text": "<environment_context>\n  <cwd>/Users/b/router/.claude/worktrees/fix</cwd>\n  <shell>zsh</shell>\n</environment_context>"}]});
+        let mut first = codex(0, json!([environment, codex_ask()]), &[done()], "resp_1");
+        first.turn_kind = Some("user".into());
+        first.request_headers = json!({"x-codex-turn-metadata": json!({"workspaces": {
+            "/Users/b/router": workspace("6c660405a4abadca6c6f4a9f5a77c6bad620b8e0"),
+            "/Users/b/router/.claude/worktrees/fix": workspace("f1c79c6ee3be07b24e04cf4ecf698f28e179d187"),
+        }}).to_string()});
+        let session = rebuild("codex", "s1", &[first]).unwrap();
+        let start = session.git.as_ref().and_then(|g| g.start.as_ref()).unwrap();
+        assert_eq!(
+            (start.cwd.as_deref(), start.commit.as_deref()),
+            (
+                Some("/Users/b/router/.claude/worktrees/fix"),
+                Some("f1c79c6ee3be07b24e04cf4ecf698f28e179d187")
+            )
+        );
+    }
+
     /// Codex: its header on each user turn, which is where it started and,
     /// turn by turn, where each turn did.
     #[test]

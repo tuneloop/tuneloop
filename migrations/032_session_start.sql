@@ -4,12 +4,13 @@
 -- deferred `repo`, `branch` and `cwd` "until there is a decision on how to
 -- fill them"; this is it.
 --
--- Evidence, not resolution. `repo` is `owner/name` when the remote parses as
--- one, else the remote as given; `start_commit` is as the evidence gave it,
--- short for Claude Code. Resolving either against the organization's repos is
--- task mining's, through the repo mirror. `start_source` says what the start
--- was read from (a `GitSource`: `codex_header`, `claude_code_git_status`,
--- `git_log`, `working_directory`, ...).
+-- Evidence, not resolution, and only what the agent declared. `repo` is
+-- `owner/name` when a header's remote parses as one, else the remote as
+-- given; `start_commit` is as the evidence gave it, short for Claude Code.
+-- Resolving either against the organization's repos is task mining's,
+-- through the repo mirror. `start_source` says what the start was read from
+-- (a `GitSource`: `tuneloop_header`, `codex_header`, `claude_code_git_status`
+-- or `working_directory`).
 
 alter table sessions add column if not exists cwd text;
 alter table sessions add column if not exists repo text;

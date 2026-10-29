@@ -11,18 +11,18 @@
 //!   `x-codex-turn-metadata.workspaces` (each checkout's path, remote, full
 //!   HEAD and whether it has changes) and the documented `x-tuneloop-repo`,
 //!   `x-tuneloop-commit` and `x-tuneloop-branch` any client may send.
-//! - **The system prompt**, for the working directory: Claude Code's `Primary
+//! - **The prompt**, for the working directory: Claude Code's `Primary
 //!   working directory:`, opencode's `Working directory:`, pi's `Current
-//!   working directory:`.
+//!   working directory:`, Codex's `<environment_context>`.
 //! - **Claude Code's git status block**, in its first user message, which
 //!   every request re-sends: branch, main branch, dirty files, recent commits.
-//! - **Shell commands and their output**: a commit made, a branch switched to,
-//!   HEAD moved (pull, merge, rebase, reset, stash, cherry-pick, revert),
-//!   HEAD read (`git log` of the current branch, `git rev-parse HEAD`), a
-//!   remote shown or pushed to, files restored, a worktree added or removed.
-//!   Where a command ran comes from a leading `cd <path> &&` or `git -C
-//!   <path>`. Codex's commands arrive wrapped in its `exec` envelope and are
-//!   not read: its header gives HEAD on every turn.
+//! - **Shell commands and their output**, as events only, never the start: a
+//!   commit made, a branch switched to, HEAD moved (pull, merge, rebase,
+//!   reset, stash, cherry-pick, revert), HEAD read (`git rev-parse HEAD`
+//!   alone), a remote shown or pushed to, files restored, a worktree added or
+//!   removed. Where a command ran comes from a leading `cd <path> &&`, `git -C
+//!   <path>` or the agent's `workdir`. Codex's commands arrive wrapped in its
+//!   `exec` envelope and are not read: its header gives HEAD on every turn.
 
 use std::sync::OnceLock;
 
@@ -138,8 +138,9 @@ pub fn working_directory(text: &str) -> Option<String> {
     .map(|c| c[1].to_string())
 }
 
-/// The working directory a request's system prompt names: Messages' `system`,
-/// Responses' `instructions`, or a system or developer message in its history.
+/// The working directory a request's prompt names: Messages' `system`,
+/// Responses' `instructions`, a system or developer message in its history,
+/// or Codex's `<environment_context>`, which comes as a user-role message.
 pub fn prompt_working_directory(body: &Value) -> Option<String> {
     fn texts<'a>(value: Option<&'a Value>, out: &mut Vec<&'a str>) {
         match value {
@@ -156,6 +157,7 @@ pub fn prompt_working_directory(body: &Value) -> Option<String> {
         }
     }
     let mut prompt = Vec::new();
+    let mut asked = Vec::new();
     texts(body.get("system"), &mut prompt);
     texts(body.get("instructions"), &mut prompt);
     for list in ["messages", "input"] {
@@ -165,39 +167,48 @@ pub fn prompt_working_directory(body: &Value) -> Option<String> {
             .into_iter()
             .flatten()
         {
-            if matches!(
-                item.get("role").and_then(Value::as_str),
-                Some("system" | "developer")
-            ) {
-                texts(item.get("content"), &mut prompt);
+            match item.get("role").and_then(Value::as_str) {
+                Some("system" | "developer") => texts(item.get("content"), &mut prompt),
+                Some("user") => texts(item.get("content"), &mut asked),
+                _ => {}
             }
         }
     }
-    prompt.into_iter().find_map(working_directory)
+    prompt
+        .into_iter()
+        .find_map(working_directory)
+        .or_else(|| asked.into_iter().find_map(codex_environment_cwd))
 }
 
-/// Where the session started, from the evidence, best first: a client's own
-/// declaration; Codex's header; Claude Code's git status block; HEAD read
-/// before anything moved it; the session's first commit, whose parent the
-/// start is; the working directory alone. `events` are in order.
+/// The `<cwd>` in Codex's `<environment_context>`: a user-role message of its
+/// own, which a person's text is not.
+fn codex_environment_cwd(text: &str) -> Option<String> {
+    static CWD: OnceLock<Regex> = OnceLock::new();
+    if !text.trim_start().starts_with("<environment_context>") {
+        return None;
+    }
+    pattern(&CWD, r"<cwd>([^<\n]+)</cwd>")
+        .captures(text)
+        .map(|c| c[1].trim().to_string())
+}
+
+/// Where the session started, from what the agent declared, best first: a
+/// client's own headers; Codex's header, at the checkout the session runs
+/// in; Claude Code's git status block; the working directory alone. What its
+/// commands showed is not used: it may be another checkout's or another
+/// thread's, and mining resolves it against the repo mirror, where it can be
+/// checked.
 pub fn start_of(
     events: &[GitEvent],
     block: Option<&GitStatusBlock>,
     cwd: Option<&str>,
 ) -> Option<GitStart> {
-    // A remote names the repo whenever it was shown.
-    let remote = events
-        .iter()
-        .find(|e| e.source == GitSource::GitRemote)
-        .and_then(|e| e.remote.clone());
     let start = |source: GitSource, event: Option<&GitEvent>| GitStart {
         source,
         cwd: event
             .and_then(|e| e.path.clone())
             .or_else(|| cwd.map(str::to_string)),
-        remote: event
-            .and_then(|e| e.remote.clone())
-            .or_else(|| remote.clone()),
+        remote: event.and_then(|e| e.remote.clone()),
         branch: event.and_then(|e| e.branch.clone()),
         commit: event.and_then(|e| e.commit.clone()),
         dirty: event.and_then(|e| e.dirty),
@@ -210,7 +221,8 @@ pub fn start_of(
     {
         return Some(start(GitSource::TuneloopHeader, Some(declared)));
     }
-    // The checkout it was started in, when the first header names several.
+    // Of the first header's checkouts, the one the working directory is in:
+    // the deepest, when one holds another (a worktree inside its repo).
     let codex: Vec<&GitEvent> = events
         .iter()
         .filter(|e| e.source == GitSource::CodexHeader)
@@ -219,7 +231,11 @@ pub fn start_of(
         let home = codex
             .iter()
             .take_while(|e| e.request_id == first.request_id)
-            .find(|e| cwd.is_some() && e.path.as_deref() == cwd)
+            .filter(|e| match (cwd, e.path.as_deref()) {
+                (Some(cwd), Some(path)) => inside(cwd, path),
+                _ => false,
+            })
+            .max_by_key(|e| e.path.as_ref().map_or(0, String::len))
             .unwrap_or(first);
         return Some(start(GitSource::CodexHeader, Some(home)));
     }
@@ -232,29 +248,16 @@ pub fn start_of(
             ..start(GitSource::ClaudeCodeGitStatus, None)
         });
     }
-    for event in events {
-        match event.source {
-            GitSource::GitLog | GitSource::GitRevParse
-                if event.path.is_none() || event.path.as_deref() == cwd =>
-            {
-                return Some(GitStart {
-                    cwd: cwd.map(str::to_string),
-                    ..start(event.source, Some(event))
-                });
-            }
-            GitSource::GitCommit => {
-                return Some(GitStart {
-                    cwd: cwd.map(str::to_string),
-                    ..start(GitSource::GitCommit, Some(event))
-                })
-            }
-            // HEAD moved, to somewhere the evidence may not say: what is read
-            // after it is not where the session began.
-            GitSource::GitBranch | GitSource::GitMove | GitSource::GitWorktree => break,
-            _ => {}
-        }
-    }
     cwd.map(|_| start(GitSource::WorkingDirectory, None))
+}
+
+/// Whether `path` is `dir` or inside it.
+fn inside(path: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('/');
+    path == dir
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Claude Code's git status block, as it shows it.
@@ -314,14 +317,268 @@ pub fn git_status_block(text: &str) -> Option<GitStatusBlock> {
     })
 }
 
-/// What a shell command and its output say about the repo's state. `workdir`
-/// is where the agent says the command runs, when it says (opencode's and
-/// Codex's `workdir`); a `cd` or `git -C` in the command moves it, and a
-/// relative path is resolved against it. The caller fills in when and in
-/// which call.
+/// What a shell command and its output say about the repo's state: what
+/// changed it (a commit, a switch, a move, files restored, a worktree), and
+/// the remote. `workdir` is where the agent says the command runs, when it
+/// says (opencode's and Codex's `workdir`); a `cd` or `git -C` in the command
+/// moves it, and a relative path is resolved against it. The caller fills in
+/// when and in which call.
+///
+/// A line of output is read for a command only when no other command in the
+/// line may have printed one like it: the output is one text, and which
+/// command printed what is not known. A commit or move whose line can't be
+/// placed is still a move, to a commit not known.
 pub fn command_events(command: &str, output: &str, workdir: Option<&str>) -> Vec<GitEvent> {
+    let calls = git_calls(command, workdir);
     let mut events = Vec::new();
-    // Where the commands run: the agent's workdir, then wherever a `cd` went.
+    for (i, call) in calls.iter().enumerate() {
+        // `add … || add …` of one worktree makes it once: one printer.
+        let target = |c: &GitCall| c.worktree().map(|w| w.target);
+        let alone = |line: Line| {
+            !calls.iter().enumerate().any(|(j, other)| {
+                j != i
+                    && !(target(call).is_some() && target(call) == target(other))
+                    && other.prints().contains(&line)
+            })
+        };
+        let read = |line: Line| alone(line).then_some(output);
+        let event = |source: GitSource| GitEvent {
+            source,
+            ts: None,
+            request_id: None,
+            tool_use_id: None,
+            agent_id: None,
+            path: call.path.clone(),
+            remote: None,
+            branch: None,
+            commit: None,
+            dirty: None,
+            command: None,
+            paths: Vec::new(),
+        };
+        // HEAD moved, to where `commit` says when it can.
+        let moved = |commit: Option<String>| GitEvent {
+            commit,
+            command: Some(call.text.clone()),
+            ..event(GitSource::GitMove)
+        };
+        let args = &call.args;
+        match call.sub.as_str() {
+            "commit" => match read(Line::Commit) {
+                Some(output) => {
+                    if let Some((branch, commit)) = made_commit(output) {
+                        events.push(GitEvent {
+                            branch: Some(branch),
+                            commit: Some(commit),
+                            ..event(GitSource::GitCommit)
+                        });
+                    }
+                }
+                None if made_commit(output).is_some() => events.push(moved(None)),
+                None => {}
+            },
+            "checkout" | "switch" => {
+                if let Some(at) = args.iter().position(|a| a == "--") {
+                    events.push(GitEvent {
+                        command: Some(call.text.clone()),
+                        paths: args[at + 1..].to_vec(),
+                        ..event(GitSource::GitRestore)
+                    });
+                } else if let Some(branch) = read(Line::Switched).and_then(switched_to) {
+                    events.push(GitEvent {
+                        branch: Some(branch),
+                        ..event(GitSource::GitBranch)
+                    });
+                } else if let Some(commit) = read(Line::HeadAt).and_then(head_is_now_at) {
+                    events.push(moved(Some(commit)));
+                } else if switched_to(output).is_some() || head_is_now_at(output).is_some() {
+                    events.push(moved(None));
+                }
+            }
+            "restore" => {
+                // Only unstaging leaves the files as they were.
+                let staged_only = args.iter().any(|a| a == "--staged" || a == "-S")
+                    && !args.iter().any(|a| a == "--worktree" || a == "-W");
+                let paths: Vec<String> = args
+                    .iter()
+                    .filter(|a| !a.starts_with('-'))
+                    .cloned()
+                    .collect();
+                if !staged_only && !paths.is_empty() {
+                    events.push(GitEvent {
+                        command: Some(call.text.clone()),
+                        paths,
+                        ..event(GitSource::GitRestore)
+                    });
+                }
+            }
+            // HEAD read: only as the whole output, a full hash and nothing
+            // else, which no other command printed.
+            "rev-parse" if matches!(&args[..], [head] if head == "HEAD") => {
+                let hash = output.trim();
+                if hash.len() == 40 && is_hash(hash) {
+                    events.push(GitEvent {
+                        commit: Some(hash.to_string()),
+                        ..event(GitSource::GitRevParse)
+                    });
+                }
+            }
+            "pull" | "merge" | "rebase" | "reset" | "stash" | "cherry-pick" | "revert" | "am" => {
+                if read(Line::UpToDate).is_some_and(up_to_date) {
+                    continue;
+                }
+                let commit = read(Line::Updating)
+                    .and_then(updated_to)
+                    .or_else(|| read(Line::HeadAt).and_then(head_is_now_at));
+                events.push(moved(commit));
+            }
+            "remote" => {
+                if let Some(remote) = read(Line::Remote).and_then(listed_remote) {
+                    events.push(GitEvent {
+                        remote: Some(remote),
+                        ..event(GitSource::GitRemote)
+                    });
+                }
+            }
+            "push" => {
+                if let Some(remote) = read(Line::Pushed).and_then(pushed_to) {
+                    events.push(GitEvent {
+                        remote: Some(remote),
+                        ..event(GitSource::GitRemote)
+                    });
+                }
+            }
+            "worktree" => {
+                let Some(worktree) = call.worktree() else {
+                    continue;
+                };
+                let mut branch = worktree.branch;
+                let mut commit = None;
+                if worktree.add {
+                    // Made only once git checked it out: it prints that it is
+                    // preparing one before it looks at the destination.
+                    let Some(at) = read(Line::HeadAt).and_then(head_is_now_at) else {
+                        continue;
+                    };
+                    let again = events.iter().any(|e| {
+                        e.source == GitSource::GitWorktree
+                            && e.path.as_deref() == Some(worktree.target.as_str())
+                    });
+                    if again {
+                        continue;
+                    }
+                    branch = read(Line::Prepared).and_then(prepared_branch).or(branch);
+                    commit = Some(at);
+                }
+                events.push(GitEvent {
+                    path: Some(worktree.target),
+                    branch,
+                    commit,
+                    command: Some(call.text.clone()),
+                    ..event(GitSource::GitWorktree)
+                });
+            }
+            _ => {}
+        }
+    }
+    events
+}
+
+/// A git command in a command line, and where it ran.
+struct GitCall {
+    path: Option<String>,
+    sub: String,
+    args: Vec<String>,
+    /// The command as written.
+    text: String,
+}
+
+/// `git worktree add` or `remove`: its path, resolved, and a new branch's name.
+struct WorktreeArgs {
+    add: bool,
+    target: String,
+    branch: Option<String>,
+}
+
+impl GitCall {
+    fn worktree(&self) -> Option<WorktreeArgs> {
+        if self.sub != "worktree" {
+            return None;
+        }
+        let (action, args) = self.args.split_first()?;
+        if action != "add" && action != "remove" {
+            return None;
+        }
+        let mut branch = None;
+        let mut positional = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "-b" | "-B" => {
+                    branch = args.get(i + 1).cloned();
+                    i += 2;
+                }
+                a if a.starts_with('-') => i += 1,
+                a => {
+                    positional.push(a);
+                    i += 1;
+                }
+            }
+        }
+        let target = positional.first()?;
+        // Relative to where the command ran, when that is known.
+        Some(WorktreeArgs {
+            add: action == "add",
+            target: resolve(self.path.as_deref(), target).unwrap_or_else(|| target.to_string()),
+            branch,
+        })
+    }
+
+    /// The lines read for evidence that this command may print. Generous:
+    /// counting one it never prints loses another command's evidence, and
+    /// missing one misplaces it.
+    fn prints(&self) -> &'static [Line] {
+        use Line::*;
+        match self.sub.as_str() {
+            "commit" => &[Commit],
+            "checkout" | "switch" if !self.args.iter().any(|a| a == "--") => &[Switched, HeadAt],
+            "worktree" if self.args.first().map(String::as_str) == Some("add") => {
+                &[Prepared, HeadAt]
+            }
+            "pull" | "merge" | "rebase" => &[Commit, Switched, HeadAt, Updating, UpToDate],
+            "reset" | "stash" | "cherry-pick" | "revert" | "am" => &[Commit, HeadAt],
+            "remote" => &[Remote],
+            "push" => &[Pushed],
+            _ => &[],
+        }
+    }
+}
+
+/// The kinds of line read from git's output.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    /// `[branch abc1234] message`: a commit made.
+    Commit,
+    /// `Switched to branch 'x'`.
+    Switched,
+    /// `HEAD is now at abc1234 …`.
+    HeadAt,
+    /// A fast-forward's `Updating abc1234..def5678`.
+    Updating,
+    /// `Already up to date`.
+    UpToDate,
+    /// `Preparing worktree (new branch 'x')`.
+    Prepared,
+    /// A remote's listing or URL.
+    Remote,
+    /// A push's `To <url>`.
+    Pushed,
+}
+
+/// Each git command a command line runs, and where: the agent's workdir,
+/// moved by a `cd` before it or its own `-C`.
+fn git_calls(command: &str, workdir: Option<&str>) -> Vec<GitCall> {
+    let mut calls = Vec::new();
     let mut dir: Option<String> = workdir.map(str::to_string);
     for segment in segments(command) {
         let words = words(&segment);
@@ -354,185 +611,14 @@ pub fn command_events(command: &str, output: &str, workdir: Option<&str>) -> Vec
         let Some((sub, args)) = rest.split_first() else {
             continue;
         };
-        let event = |source: GitSource| GitEvent {
-            source,
-            ts: None,
-            request_id: None,
-            tool_use_id: None,
-            agent_id: None,
-            path: path.clone(),
-            remote: None,
-            branch: None,
-            commit: None,
-            dirty: None,
-            command: None,
-            paths: Vec::new(),
-        };
-        let segment = segment.trim().to_string();
-        match sub.as_str() {
-            "commit" => {
-                if let Some(c) = made_commit(output) {
-                    events.push(GitEvent {
-                        branch: Some(c.0),
-                        commit: Some(c.1),
-                        ..event(GitSource::GitCommit)
-                    });
-                }
-            }
-            "checkout" | "switch" => {
-                if let Some(branch) = switched_to(output) {
-                    events.push(GitEvent {
-                        branch: Some(branch),
-                        ..event(GitSource::GitBranch)
-                    });
-                } else if let Some(commit) = head_is_now_at(output) {
-                    events.push(GitEvent {
-                        commit: Some(commit),
-                        command: Some(segment),
-                        ..event(GitSource::GitMove)
-                    });
-                } else if let Some(at) = args.iter().position(|a| a == "--") {
-                    events.push(GitEvent {
-                        command: Some(segment),
-                        paths: args[at + 1..].to_vec(),
-                        ..event(GitSource::GitRestore)
-                    });
-                }
-            }
-            "restore" => {
-                // Only unstaging leaves the files as they were.
-                let staged_only = args.iter().any(|a| a == "--staged" || a == "-S")
-                    && !args.iter().any(|a| a == "--worktree" || a == "-W");
-                let paths: Vec<String> = args
-                    .iter()
-                    .filter(|a| !a.starts_with('-'))
-                    .cloned()
-                    .collect();
-                if !staged_only && !paths.is_empty() {
-                    events.push(GitEvent {
-                        command: Some(segment),
-                        paths,
-                        ..event(GitSource::GitRestore)
-                    });
-                }
-            }
-            "branch" if args.first().map(String::as_str) == Some("--show-current") => {
-                if let Some(branch) = first_line(output).filter(|b| !b.contains(' ')) {
-                    events.push(GitEvent {
-                        branch: Some(branch),
-                        ..event(GitSource::GitBranch)
-                    });
-                }
-            }
-            "rev-parse" => match args {
-                [head] if head == "HEAD" => {
-                    if let Some(commit) = first_line(output).filter(|c| is_hash(c)) {
-                        events.push(GitEvent {
-                            commit: Some(commit),
-                            ..event(GitSource::GitRevParse)
-                        });
-                    }
-                }
-                [flag, head] if flag == "--abbrev-ref" && head == "HEAD" => {
-                    if let Some(branch) = first_line(output).filter(|b| b != "HEAD") {
-                        events.push(GitEvent {
-                            branch: Some(branch),
-                            ..event(GitSource::GitBranch)
-                        });
-                    }
-                }
-                _ => {}
-            },
-            "log" => {
-                if let Some(commit) = logged_head(args, output) {
-                    events.push(GitEvent {
-                        commit: Some(commit),
-                        ..event(GitSource::GitLog)
-                    });
-                }
-            }
-            "pull" | "merge" | "rebase" | "reset" | "stash" | "cherry-pick" | "revert" | "am" => {
-                if output.contains("Already up to date")
-                    || (output.contains("Current branch") && output.contains("is up to date"))
-                {
-                    continue;
-                }
-                events.push(GitEvent {
-                    commit: updated_to(output).or_else(|| head_is_now_at(output)),
-                    command: Some(segment),
-                    ..event(GitSource::GitMove)
-                });
-            }
-            "remote" => {
-                if let Some(remote) = listed_remote(output) {
-                    events.push(GitEvent {
-                        remote: Some(remote),
-                        ..event(GitSource::GitRemote)
-                    });
-                }
-            }
-            "push" => {
-                if let Some(remote) = pushed_to(output) {
-                    events.push(GitEvent {
-                        remote: Some(remote),
-                        ..event(GitSource::GitRemote)
-                    });
-                }
-            }
-            "worktree" => {
-                let Some((action, args)) = args.split_first() else {
-                    continue;
-                };
-                if action != "add" && action != "remove" {
-                    continue;
-                }
-                let mut branch = None;
-                let mut positional = Vec::new();
-                let mut i = 0;
-                while i < args.len() {
-                    match args[i].as_str() {
-                        "-b" | "-B" => {
-                            branch = args.get(i + 1).cloned();
-                            i += 2;
-                        }
-                        a if a.starts_with('-') => i += 1,
-                        a => {
-                            positional.push(a.to_string());
-                            i += 1;
-                        }
-                    }
-                }
-                let Some(target) = positional.first() else {
-                    continue;
-                };
-                // Relative to where the command ran, when that is known.
-                let target = resolve(path.as_deref(), target).unwrap_or_else(|| target.clone());
-                if action == "add" {
-                    // Only when it worked, and once: a fallback (`add … || add …`)
-                    // makes one worktree at most, on the branch its output names.
-                    let made =
-                        output.contains("Preparing worktree") || head_is_now_at(output).is_some();
-                    let again = events.iter().any(|e| {
-                        e.source == GitSource::GitWorktree
-                            && e.path.as_deref() == Some(target.as_str())
-                    });
-                    if !made || again {
-                        continue;
-                    }
-                    branch = prepared_branch(output).or(branch);
-                }
-                events.push(GitEvent {
-                    path: Some(target),
-                    branch,
-                    commit: (action == "add").then(|| head_is_now_at(output)).flatten(),
-                    command: Some(segment),
-                    ..event(GitSource::GitWorktree)
-                });
-            }
-            _ => {}
-        }
+        calls.push(GitCall {
+            path,
+            sub: sub.clone(),
+            args: args.to_vec(),
+            text: segment.trim().to_string(),
+        });
     }
-    events
+    calls
 }
 
 /// A Claude Code worktree tool's result: `EnterWorktree` creating one, or
@@ -654,6 +740,12 @@ fn switched_to(output: &str) -> Option<String> {
         .map(|c| c[1].to_string())
 }
 
+/// A pull or merge that changed nothing.
+fn up_to_date(output: &str) -> bool {
+    output.contains("Already up to date")
+        || (output.contains("Current branch") && output.contains("is up to date"))
+}
+
 fn head_is_now_at(output: &str) -> Option<String> {
     static AT: OnceLock<Regex> = OnceLock::new();
     pattern(&AT, r"HEAD is now at ([0-9a-f]{7,40})\b")
@@ -672,27 +764,23 @@ fn updated_to(output: &str) -> Option<String> {
     .map(|c| c[1].to_string())
 }
 
-/// `origin\t<url> (fetch)` from `git remote -v`, or a bare URL from `get-url`.
+/// `<name>\t<url> (fetch)` from `git remote -v`, origin's first, or the URL
+/// alone that `git remote get-url` prints.
 fn listed_remote(output: &str) -> Option<String> {
     let lines: Vec<&str> = output
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let fetch = |name: &str| {
+    let fetch = |name: Option<&str>| {
         lines.iter().find_map(|line| {
             let mut parts = line.split_whitespace();
-            (parts.next() == Some(name))
-                .then(|| parts.next().map(str::to_string))
-                .flatten()
+            let (remote, url, kind) = (parts.next()?, parts.next()?, parts.next()?);
+            (kind == "(fetch)" && name.is_none_or(|n| n == remote)).then(|| url.to_string())
         })
     };
-    fetch("origin")
-        .or_else(|| {
-            lines
-                .first()
-                .and_then(|l| l.split_whitespace().nth(1).map(str::to_string))
-        })
+    fetch(Some("origin"))
+        .or_else(|| fetch(None))
         .or_else(|| match lines[..] {
             [only] if !only.contains(char::is_whitespace) => Some(only.to_string()),
             _ => None,
@@ -705,75 +793,6 @@ fn pushed_to(output: &str) -> Option<String> {
     pattern(&TO, r"(?m)^To (\S+)")
         .captures(output)
         .map(|c| c[1].to_string())
-}
-
-fn first_line(output: &str) -> Option<String> {
-    output
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(str::to_string)
-}
-
-/// HEAD, from a `git log` of the current branch: only one that lists from
-/// HEAD down, whose top line names a commit. Another branch, a range, a path
-/// or a filter lists something else first.
-fn logged_head(args: &[String], output: &str) -> Option<String> {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "--oneline" | "--decorate" | "--no-decorate" | "--abbrev-commit" | "--stat"
-            | "--name-only" | "--name-status" | "-p" | "--patch" | "--graph" | "--no-color"
-            | "--color" => i += 1,
-            "-n" => i += 2,
-            a if a.starts_with("--max-count=")
-                || a.starts_with("--date=")
-                || a.starts_with("--decorate=") =>
-            {
-                i += 1
-            }
-            a if a.len() > 1
-                && a.starts_with('-')
-                && a[1..].bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                i += 1
-            }
-            a if a.starts_with("-n")
-                && a[2..].bytes().all(|b| b.is_ascii_digit())
-                && a.len() > 2 =>
-            {
-                i += 1
-            }
-            a if a.starts_with("--format=") || a.starts_with("--pretty=") => {
-                // A format that leads with the hash, or a built-in that does.
-                let value = a
-                    .split_once('=')
-                    .map_or("", |(_, v)| v)
-                    .trim_matches(['\'', '"']);
-                let value = value
-                    .strip_prefix("format:")
-                    .or_else(|| value.strip_prefix("tformat:"))
-                    .unwrap_or(value);
-                let leads = value.starts_with("%h")
-                    || value.starts_with("%H")
-                    || matches!(value, "oneline" | "short" | "medium" | "full" | "fuller");
-                if !leads {
-                    return None;
-                }
-                i += 1;
-            }
-            _ => return None,
-        }
-    }
-    let line = first_line(output)?;
-    let line = line.trim_start_matches(['*', '|', ' ']);
-    let token = line
-        .strip_prefix("commit ")
-        .unwrap_or(line)
-        .split_whitespace()
-        .next()?;
-    is_hash(token).then(|| token.to_string())
 }
 
 /// A command line split into the commands it runs: at `&&`, `||`, `;`, `|`
@@ -977,7 +996,10 @@ mod tests {
         let in_history = json!({"messages": [{"role": "system", "content": "  Working directory: /Users/b/router"}]});
         let responses = json!({"instructions": "x", "input": [{"role": "developer",
                                "content": [{"type": "input_text", "text": "Current working directory: /Users/b/router"}]}]});
-        for body in [messages, plain, in_history, responses] {
+        // Codex 0.163: a user-role item of its own, as captured.
+        let codex = json!({"instructions": "You are Codex.", "input": [{"type": "message", "role": "user",
+                           "content": [{"type": "input_text", "text": "<environment_context>\n  <cwd>/Users/b/router</cwd>\n  <shell>zsh</shell>\n</environment_context>"}]}]});
+        for body in [messages, plain, in_history, responses, codex] {
             assert_eq!(prompt_working_directory(&body), dir, "{body}");
         }
         let asked =
@@ -1065,47 +1087,86 @@ mod tests {
         );
     }
 
+    /// Codex lists every checkout it knows: the session's is the one its
+    /// working directory is in.
     #[test]
-    fn without_a_header_or_block_head_is_what_was_read_before_anything_moved_it() {
-        let log = at(GitSource::GitLog, Some("f1c79c6"));
-        let commit = GitEvent {
-            branch: s("main"),
+    fn codexs_header_starts_the_session_in_the_checkout_it_runs_in() {
+        let checkout = |path: &str, hash: &str| GitEvent {
+            path: s(path),
+            request_id: s("r0"),
+            ..at(GitSource::CodexHeader, Some(hash))
+        };
+        let events = [
+            checkout(
+                "/Users/b/router",
+                "6c660405a4abadca6c6f4a9f5a77c6bad620b8e0",
+            ),
+            checkout(
+                "/Users/b/router/.claude/worktrees/fix",
+                "f1c79c6ee3be07b24e04cf4ecf698f28e179d187",
+            ),
+        ];
+        let commit = |cwd: &str| start_of(&events, None, Some(cwd)).and_then(|s| s.commit);
+        assert_eq!(
+            commit("/Users/b/router/.claude/worktrees/fix/crates"),
+            s("f1c79c6ee3be07b24e04cf4ecf698f28e179d187")
+        );
+        assert_eq!(
+            commit("/Users/b/router/crates"),
+            s("6c660405a4abadca6c6f4a9f5a77c6bad620b8e0")
+        );
+        assert_eq!(
+            commit("/Users/b/router/.claude/worktrees/fix-2"),
+            s("6c660405a4abadca6c6f4a9f5a77c6bad620b8e0"),
+            "a sibling whose name starts the same is not inside it"
+        );
+    }
+
+    /// The start is what an agent declares. What its commands showed may be
+    /// another checkout's or another thread's, so resolving it is mining's,
+    /// against the mirror.
+    #[test]
+    fn only_what_an_agent_declares_starts_a_session() {
+        let elsewhere = GitEvent {
+            path: s("/Users/b/other"),
+            branch: s("fix"),
             ..at(GitSource::GitCommit, Some("1a2b3c4"))
         };
-        let moved = at(GitSource::GitMove, None);
+        let read = at(
+            GitSource::GitRevParse,
+            Some("f1c79c6ee3be07b24e04cf4ecf698f28e179d187"),
+        );
         let remote = GitEvent {
-            remote: s("git@github.com:tuneloop/router.git"),
+            path: s("/Users/b/other"),
+            remote: s("git@github.com:tuneloop/other.git"),
             ..at(GitSource::GitRemote, None)
         };
-        let start = |events: &[GitEvent]| start_of(events, None, Some("/Users/b/router"));
-
-        let read = start(&[remote.clone(), log.clone(), commit.clone()]).unwrap();
+        let events = [remote, elsewhere, read];
+        let start = start_of(&events, None, Some("/Users/b/router")).unwrap();
         assert_eq!(
-            (read.source, read.commit.as_deref()),
-            (GitSource::GitLog, Some("f1c79c6"))
+            start,
+            GitStart {
+                source: GitSource::WorkingDirectory,
+                cwd: s("/Users/b/router"),
+                remote: None,
+                branch: None,
+                commit: None,
+                dirty: None,
+                dirty_files: Vec::new(),
+            }
         );
+        let block = GitStatusBlock {
+            branch: s("main"),
+            main_branch: s("main"),
+            commit: s("6c66040"),
+            dirty_files: Vec::new(),
+        };
         assert_eq!(
-            read.remote.as_deref(),
-            Some("git@github.com:tuneloop/router.git"),
-            "the remote, wherever it was shown"
-        );
-
-        // A log read after the session's own commit shows that commit: the
-        // commit, whose parent is the start, comes first.
-        let first = start(&[commit.clone(), log.clone()]).unwrap();
-        assert_eq!(
-            (
-                first.source,
-                first.commit.as_deref(),
-                first.branch.as_deref()
-            ),
-            (GitSource::GitCommit, Some("1a2b3c4"), Some("main"))
-        );
-
-        // Once HEAD moved somewhere unknown, nothing later says where it began.
-        assert_eq!(
-            start(&[moved.clone(), log.clone()]).unwrap().source,
-            GitSource::WorkingDirectory
+            start_of(&events, Some(&block), Some("/Users/b/router"))
+                .unwrap()
+                .remote,
+            None,
+            "a remote a command showed is not the block's"
         );
         assert_eq!(start_of(&[], None, None), None);
     }
@@ -1158,11 +1219,17 @@ mod tests {
             (made[0].path.as_deref(), made[0].branch.as_deref()),
             (Some("/Users/b/test-pi-worktree"), Some("test-pi-worktree"))
         );
-        // Refused: nothing made.
+        // Refused: nothing made, though git says it was preparing one first.
         assert!(command_events(
             "git worktree add ../x main",
             "fatal: '../x' already exists\n",
             Some("/Users/b/router")
+        )
+        .is_empty());
+        assert!(command_events(
+            "git worktree add -b review /existing",
+            "Preparing worktree (new branch 'review')\nfatal: '/existing' already exists\n",
+            None
         )
         .is_empty());
         // Then working in it.
@@ -1331,10 +1398,6 @@ mod tests {
             seen("git checkout HEAD~1", detached),
             [(GitSource::GitMove, None, s("8db1616"), None, None)]
         );
-        assert_eq!(
-            seen("git branch --show-current", "main\n"),
-            [(GitSource::GitBranch, s("main"), None, None, None)]
-        );
     }
 
     #[test]
@@ -1368,45 +1431,53 @@ mod tests {
         );
     }
 
+    /// A command that only reads the state is evidence only where its output
+    /// can be nothing else: `git rev-parse HEAD` printing that hash alone.
     #[test]
-    fn head_is_read_only_from_a_log_of_the_current_branch() {
+    fn head_is_read_only_from_rev_parse_alone() {
+        let full = "f1c79c6ee3be07b24e04cf4ecf698f28e179d187";
         assert_eq!(
-            seen("git log --oneline -2", "f1c79c6 Second\n8db1616 First\n"),
-            [(GitSource::GitLog, None, s("f1c79c6"), None, None)]
+            seen("git rev-parse HEAD", &format!("{full}\n")),
+            [(GitSource::GitRevParse, None, s(full), None, None)]
         );
-        let full = "commit f1c79c6ee3be07b24e04cf4ecf698f28e179d187\nAuthor: t <t@t>\nDate:   Mon Sep 21 14:13:20 2026 +0000\n\n    Second\n";
-        assert_eq!(
-            seen("git log -1", full),
-            [(
-                GitSource::GitLog,
-                None,
-                s("f1c79c6ee3be07b24e04cf4ecf698f28e179d187"),
-                None,
-                None
-            )]
-        );
-        // Another branch, a path, a range, a filter: its top line is not HEAD.
-        for cmd in [
-            "git log origin/main --oneline -3",
-            "git log --oneline -- src/a.rs",
-            "git log main..fix --oneline",
-            "git log --author=t --oneline",
-            "git log --all --oneline",
+        // A log's first line, a branch's name: not read. A pipe after a log
+        // can reorder or cut what it lists.
+        for (cmd, out) in [
+            ("git log --oneline -2", "f1c79c6 Second\n8db1616 First\n"),
+            ("git log --oneline | tail -1", "8db1616 First\n"),
+            ("git branch --show-current", "main\n"),
+            ("git rev-parse --abbrev-ref HEAD", "main\n"),
         ] {
-            assert!(seen(cmd, "f1c79c6 Second\n").is_empty(), "{cmd}");
+            assert!(seen(cmd, out).is_empty(), "{cmd}");
         }
+        // Several commands printed it: whose line is whose is not known.
+        assert!(seen(
+            "git -C /repo rev-parse HEAD && git -C /other rev-parse HEAD",
+            "1111111111111111111111111111111111111111\n2222222222222222222222222222222222222222\n"
+        )
+        .is_empty());
+        assert!(seen("git rev-parse HEAD && echo ok", &format!("{full}\nok\n")).is_empty());
+    }
+
+    /// Two commands that print the same kind of line: neither line is
+    /// attributed. A commit or move among them still says HEAD moved.
+    #[test]
+    fn output_two_commands_could_have_printed_is_not_read_as_either() {
+        let out = "[main 1a2b3c4] One\n 1 file changed\n[main 5d6e7f8] Two\n 1 file changed\n";
         assert_eq!(
-            seen(
-                "git rev-parse HEAD",
-                "f1c79c6ee3be07b24e04cf4ecf698f28e179d187\n"
-            ),
-            [(
-                GitSource::GitRevParse,
-                None,
-                s("f1c79c6ee3be07b24e04cf4ecf698f28e179d187"),
-                None,
-                None
-            )]
+            seen("git commit -m One a.rs && git commit -m Two b.rs", out),
+            [
+                (GitSource::GitMove, None, None, None, None),
+                (GitSource::GitMove, None, None, None, None)
+            ]
+        );
+        let out = "Saved working directory and index state WIP on main: f1c79c6 Second\nHEAD is now at 8db1616 First\n";
+        assert_eq!(
+            seen("git stash && git reset --hard HEAD~1", out),
+            [
+                (GitSource::GitMove, None, None, None, None),
+                (GitSource::GitMove, None, None, None, None)
+            ]
         );
     }
 
@@ -1435,6 +1506,12 @@ mod tests {
                 None
             )]
         );
+        // No remotes listed: what another command printed is not one.
+        assert!(seen(
+            "git remote -v && git status",
+            "On branch main\nnothing to commit\n"
+        )
+        .is_empty());
     }
 
     #[test]

@@ -253,15 +253,15 @@ pub enum GitSource {
     CodexHeader,
     /// The git status block Claude Code puts in its first user message.
     ClaudeCodeGitStatus,
-    /// A `git log` of the current branch, its top line.
-    GitLog,
-    /// `git rev-parse HEAD`.
+    /// `git rev-parse HEAD`, printing that hash and nothing else.
     GitRevParse,
     /// A commit's output: `[branch abc1234] …`.
     GitCommit,
-    /// `Switched to branch 'x'`, or `git branch --show-current`.
+    /// `Switched to branch 'x'`: a switch.
     GitBranch,
-    /// A command that moved HEAD: pull, merge, rebase, reset, stash, cherry-pick, revert.
+    /// A command that moved HEAD: pull, merge, rebase, reset, stash,
+    /// cherry-pick, revert, a detached checkout; or a commit or switch whose
+    /// output can't be told from another command's in the same call.
     GitMove,
     /// `git remote -v`, or a push's `To <url>`.
     GitRemote,
