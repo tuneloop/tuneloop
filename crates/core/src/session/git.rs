@@ -63,12 +63,23 @@ pub struct Checkout {
 
 /// Each checkout in Codex's turn header.
 pub fn codex_workspaces(headers: &Value) -> Vec<Checkout> {
-    let Some(metadata) = header(headers, "x-codex-turn-metadata")
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-    else {
+    let Some(raw) = header(headers, "x-codex-turn-metadata") else {
         return Vec::new();
     };
-    let Some(workspaces) = metadata.get("workspaces").and_then(Value::as_object) else {
+    // Capture once cut header values at 1024 characters, and Codex's runs
+    // longer: such a header does not parse, but the workspaces object comes
+    // early and is often whole before the cut.
+    let workspaces = match serde_json::from_str::<Value>(raw) {
+        Ok(metadata) => metadata.get("workspaces").cloned(),
+        Err(_) => raw.find("\"workspaces\":").and_then(|at| {
+            let rest = &raw[at + "\"workspaces\":".len()..];
+            serde_json::Deserializer::from_str(rest)
+                .into_iter::<Value>()
+                .next()
+                .and_then(Result::ok)
+        }),
+    };
+    let Some(workspaces) = workspaces.as_ref().and_then(Value::as_object) else {
         return Vec::new();
     };
     workspaces
@@ -303,17 +314,20 @@ pub fn git_status_block(text: &str) -> Option<GitStatusBlock> {
     })
 }
 
-/// What a shell command and its output say about the repo's state. The
-/// caller fills in when and in which call.
-pub fn command_events(command: &str, output: &str) -> Vec<GitEvent> {
+/// What a shell command and its output say about the repo's state. `workdir`
+/// is where the agent says the command runs, when it says (opencode's and
+/// Codex's `workdir`); a `cd` or `git -C` in the command moves it, and a
+/// relative path is resolved against it. The caller fills in when and in
+/// which call.
+pub fn command_events(command: &str, output: &str, workdir: Option<&str>) -> Vec<GitEvent> {
     let mut events = Vec::new();
-    // Where the commands after a `cd` run.
-    let mut dir: Option<String> = None;
+    // Where the commands run: the agent's workdir, then wherever a `cd` went.
+    let mut dir: Option<String> = workdir.map(str::to_string);
     for segment in segments(command) {
         let words = words(&segment);
         let Some(first) = words.first() else { continue };
         if first == "cd" {
-            dir = words.get(1).cloned();
+            dir = words.get(1).and_then(|to| resolve(dir.as_deref(), to));
             continue;
         }
         // `VAR=value git …`
@@ -329,7 +343,7 @@ pub fn command_events(command: &str, output: &str) -> Vec<GitEvent> {
         while let Some(option) = rest.first() {
             match option.as_str() {
                 "-C" => {
-                    path = rest.get(1).cloned();
+                    path = rest.get(1).and_then(|to| resolve(path.as_deref(), to));
                     rest = rest.get(2..).unwrap_or_default();
                 }
                 "-c" => rest = rest.get(2..).unwrap_or_default(),
@@ -345,6 +359,7 @@ pub fn command_events(command: &str, output: &str) -> Vec<GitEvent> {
             ts: None,
             request_id: None,
             tool_use_id: None,
+            agent_id: None,
             path: path.clone(),
             remote: None,
             branch: None,
@@ -487,9 +502,25 @@ pub fn command_events(command: &str, output: &str) -> Vec<GitEvent> {
                         }
                     }
                 }
-                let Some(target) = positional.first().cloned() else {
+                let Some(target) = positional.first() else {
                     continue;
                 };
+                // Relative to where the command ran, when that is known.
+                let target = resolve(path.as_deref(), target).unwrap_or_else(|| target.clone());
+                if action == "add" {
+                    // Only when it worked, and once: a fallback (`add … || add …`)
+                    // makes one worktree at most, on the branch its output names.
+                    let made =
+                        output.contains("Preparing worktree") || head_is_now_at(output).is_some();
+                    let again = events.iter().any(|e| {
+                        e.source == GitSource::GitWorktree
+                            && e.path.as_deref() == Some(target.as_str())
+                    });
+                    if !made || again {
+                        continue;
+                    }
+                    branch = prepared_branch(output).or(branch);
+                }
                 events.push(GitEvent {
                     path: Some(target),
                     branch,
@@ -502,6 +533,107 @@ pub fn command_events(command: &str, output: &str) -> Vec<GitEvent> {
         }
     }
     events
+}
+
+/// A Claude Code worktree tool's result: `EnterWorktree` creating one, or
+/// `ExitWorktree` leaving one.
+pub fn claude_code_worktree(tool: &str, output: &str) -> Option<GitEvent> {
+    static CREATED: OnceLock<Regex> = OnceLock::new();
+    static EXITED: OnceLock<Regex> = OnceLock::new();
+    let (path, branch, command) = match tool {
+        "EnterWorktree" => {
+            let found = pattern(
+                &CREATED,
+                r"Created worktree at (\S+?) on branch (\S+?)\.(?:\s|$)",
+            )
+            .captures(output)?;
+            (
+                found[1].to_string(),
+                Some(found[2].to_string()),
+                "EnterWorktree",
+            )
+        }
+        "ExitWorktree" => {
+            let found = pattern(
+                &EXITED,
+                r"Exited (and removed )?worktree at (\S+?)\.(?:\s|$)",
+            )
+            .captures(output)?;
+            let command = if found.get(1).is_some() {
+                "ExitWorktree remove"
+            } else {
+                "ExitWorktree"
+            };
+            (found[2].to_string(), None, command)
+        }
+        _ => return None,
+    };
+    Some(GitEvent {
+        source: GitSource::GitWorktree,
+        ts: None,
+        request_id: None,
+        tool_use_id: None,
+        agent_id: None,
+        path: Some(path),
+        remote: None,
+        branch,
+        commit: None,
+        dirty: None,
+        command: Some(command.to_string()),
+        paths: Vec::new(),
+    })
+}
+
+/// Each working directory Claude Code announces in a text: its `#
+/// Environment update` after a worktree was entered or left, or after `cd`.
+pub fn working_directory_updates(text: &str) -> Vec<String> {
+    static UPDATE: OnceLock<Regex> = OnceLock::new();
+    if !text.contains("# Environment update") {
+        return Vec::new();
+    }
+    pattern(
+        &UPDATE,
+        r"(?m)^[ \t]*-[ \t]*Primary working directory:[ \t]*(\S+)",
+    )
+    .captures_iter(text)
+    .map(|c| c[1].to_string())
+    .collect()
+}
+
+/// The branch `git worktree add` says it checked out: `Preparing worktree (new
+/// branch 'x')` or `(checking out 'x')`.
+fn prepared_branch(output: &str) -> Option<String> {
+    static PREPARED: OnceLock<Regex> = OnceLock::new();
+    pattern(
+        &PREPARED,
+        r"Preparing worktree \((?:new branch|checking out) '([^']+)'\)",
+    )
+    .captures(output)
+    .map(|c| c[1].to_string())
+}
+
+/// `to` from `from`: as it is when absolute, joined and tidied when relative
+/// to a directory that is known, and unknown otherwise (`cd -`, `cd ~`, a
+/// relative path with nothing to resolve it against).
+fn resolve(from: Option<&str>, to: &str) -> Option<String> {
+    let joined = if to.starts_with('/') {
+        to.to_string()
+    } else if to == "-" || to.starts_with('~') || to.starts_with('$') {
+        return None;
+    } else {
+        format!("{}/{to}", from?)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
 }
 
 /// `[branch abc1234] message`, or `[branch (root-commit) abc1234]`.
@@ -863,6 +995,7 @@ mod tests {
             ts: None,
             request_id: None,
             tool_use_id: None,
+            agent_id: None,
             path: None,
             remote: None,
             branch: None,
@@ -977,6 +1110,152 @@ mod tests {
         assert_eq!(start_of(&[], None, None), None);
     }
 
+    // Worktrees, as prod sessions made them (2026-10-28).
+
+    /// opencode's bash takes a `workdir`, and its worktree path was relative
+    /// to it.
+    #[test]
+    fn a_relative_worktree_resolves_against_the_commands_workdir() {
+        let out = "Preparing worktree (new branch 'opencode-test-worktree')\nHEAD is now at 0d90536 Merge pull request #87 from tuneloop/github-app\n/Users/b/router  e530e54 [mining-start-state]\n";
+        let made = command_events(
+            "git worktree add -b opencode-test-worktree .claude/worktrees/opencode-test-worktree main && git worktree list",
+            out,
+            Some("/Users/b/router"),
+        );
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(
+            (
+                made[0].source,
+                made[0].path.as_deref(),
+                made[0].branch.as_deref(),
+                made[0].commit.as_deref()
+            ),
+            (
+                GitSource::GitWorktree,
+                Some("/Users/b/router/.claude/worktrees/opencode-test-worktree"),
+                Some("opencode-test-worktree"),
+                Some("0d90536")
+            )
+        );
+        // A command the workdir names, with nothing of its own.
+        let made = command_events(
+            "git checkout -b fix",
+            "Switched to a new branch 'fix'\n",
+            Some("/Users/b/router"),
+        );
+        assert_eq!(made[0].path.as_deref(), Some("/Users/b/router"));
+    }
+
+    /// pi `cd`s into place on every call, and fell back to a second add: only
+    /// one worktree was made, on the branch its output names.
+    #[test]
+    fn a_worktree_is_made_once_and_only_when_its_output_says_so() {
+        let cmd = "cd /Users/b/router && git rev-parse --verify main && git worktree list && git worktree add -b test-pi-worktree ../test-pi-worktree main 2>&1 || git worktree add ../test-pi-worktree main 2>&1";
+        let out = "0d905360aa54847411ac9af6bad37622c3916611\n/Users/b/router  e530e54 [mining-start-state]\nPreparing worktree (new branch 'test-pi-worktree')\nHEAD is now at 0d90536 Merge pull request #87\n";
+        let made = command_events(cmd, out, None);
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(
+            (made[0].path.as_deref(), made[0].branch.as_deref()),
+            (Some("/Users/b/test-pi-worktree"), Some("test-pi-worktree"))
+        );
+        // Refused: nothing made.
+        assert!(command_events(
+            "git worktree add ../x main",
+            "fatal: '../x' already exists\n",
+            Some("/Users/b/router")
+        )
+        .is_empty());
+        // Then working in it.
+        let there = command_events(
+            "cd /Users/b/test-pi-worktree && git checkout -b test-pi-worktree && git branch --show-current",
+            "Switched to a new branch 'test-pi-worktree'\ntest-pi-worktree\n",
+            None,
+        );
+        assert!(
+            there
+                .iter()
+                .all(|e| e.path.as_deref() == Some("/Users/b/test-pi-worktree")),
+            "{there:?}"
+        );
+    }
+
+    /// Claude Code's own worktree tools, as prod sessions saw them answer.
+    #[test]
+    fn claude_codes_worktree_tools_say_where_they_went() {
+        let entered = claude_code_worktree(
+            "EnterWorktree",
+            "Created worktree at /Users/b/aivue/.claude/worktrees/pr-69-review on branch worktree-pr-69-review. The session is now working in the worktree. Use ExitWorktree to leave mid-session, or exit the session to be prompted.",
+        )
+        .expect("entered");
+        assert_eq!(
+            (
+                entered.source,
+                entered.path.as_deref(),
+                entered.branch.as_deref(),
+                entered.command.as_deref()
+            ),
+            (
+                GitSource::GitWorktree,
+                Some("/Users/b/aivue/.claude/worktrees/pr-69-review"),
+                Some("worktree-pr-69-review"),
+                Some("EnterWorktree")
+            )
+        );
+        let left = claude_code_worktree(
+            "ExitWorktree",
+            "Exited and removed worktree at /Users/b/aivue/.claude/worktrees/pr-69-review. Session is now back in /Users/b/aivue.",
+        )
+        .expect("left");
+        assert_eq!(
+            (left.path.as_deref(), left.command.as_deref()),
+            (
+                Some("/Users/b/aivue/.claude/worktrees/pr-69-review"),
+                Some("ExitWorktree remove")
+            )
+        );
+        assert_eq!(
+            claude_code_worktree("ExitWorktree", "<tool_use_error>No-op: there is no active EnterWorktree session to exit.</tool_use_error>"),
+            None
+        );
+        assert_eq!(
+            claude_code_worktree("Read", "Created worktree at /x on branch y."),
+            None
+        );
+    }
+
+    /// Claude Code says where it is now whenever that changes: after a
+    /// worktree tool, and after a `cd` in Bash.
+    #[test]
+    fn claude_code_announces_each_new_working_directory() {
+        let after_enter = "Created worktree at /Users/b/aivue/.claude/worktrees/pr-69-review on branch worktree-pr-69-review.\n\n<system-reminder>\n# Environment update\n - Primary working directory: /Users/b/aivue/.claude/worktrees/pr-69-review (was /Users/b/aivue)\n - This is a git worktree \u{2014} an isolated copy of the repository.\n</system-reminder>";
+        assert_eq!(
+            working_directory_updates(after_enter),
+            ["/Users/b/aivue/.claude/worktrees/pr-69-review"]
+        );
+        let after_cd = "<system-reminder>\n# Environment update\n - Primary working directory: /Users/b/router/control-plane (was /Users/b/router)\n</system-reminder>";
+        assert_eq!(
+            working_directory_updates(after_cd),
+            ["/Users/b/router/control-plane"]
+        );
+        assert!(working_directory_updates("Read the file at /Users/b/router/README.md").is_empty());
+    }
+
+    /// Capture cut Codex's header at 1024 characters: its JSON does not
+    /// parse, but the workspaces it names come before the cut.
+    #[test]
+    fn a_codex_header_cut_short_still_names_its_workspaces() {
+        let cut = r#"{"session_id":"s","request_kind":"turn","workspaces":{"/Users/b/router":{"associated_remote_urls":{"origin":"git@github.com:tuneloop/router.git"},"latest_git_commit_hash":"926701f464689e54b79900bfa8db8951769fbc30","has_changes":false}},"turn_started_at_unix_ms… [truncated, 1115 chars]"#;
+        let got = codex_workspaces(&json!({ "x-codex-turn-metadata": cut }));
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].commit.as_deref(),
+            Some("926701f464689e54b79900bfa8db8951769fbc30")
+        );
+        // Cut inside the workspaces themselves: nothing to trust.
+        let inside = r#"{"workspaces":{"/Users/b/router":{"latest_git_commit_hash":"9267… [truncated, 4000 chars]"#;
+        assert!(codex_workspaces(&json!({ "x-codex-turn-metadata": inside })).is_empty());
+    }
+
     /// An event as `(source, branch, commit, remote, path)`.
     type Seen = (
         GitSource,
@@ -988,7 +1267,7 @@ mod tests {
 
     /// The events a command gives.
     fn seen(command: &str, output: &str) -> Vec<Seen> {
-        command_events(command, output)
+        command_events(command, output, None)
             .into_iter()
             .map(|e| (e.source, e.branch, e.commit, e.remote, e.path))
             .collect()
@@ -1080,7 +1359,8 @@ mod tests {
         assert_eq!(
             command_events(
                 "git stash",
-                "Saved working directory and index state WIP on main: f1c79c6 Second\n"
+                "Saved working directory and index state WIP on main: f1c79c6 Second\n",
+                None
             )[0]
             .command
             .as_deref(),
@@ -1159,17 +1439,18 @@ mod tests {
 
     #[test]
     fn files_put_back_and_worktrees_made_are_events_too() {
-        let restored = command_events("git restore src/a.rs src/b.rs", "");
+        let restored = command_events("git restore src/a.rs src/b.rs", "", None);
         assert_eq!(restored[0].source, GitSource::GitRestore);
         assert_eq!(restored[0].paths, ["src/a.rs", "src/b.rs"]);
         assert_eq!(
-            command_events("git checkout -- src/a.rs", "")[0].paths,
+            command_events("git checkout -- src/a.rs", "", None)[0].paths,
             ["src/a.rs"]
         );
 
         let made = command_events(
             "git worktree add ../repo-fix -b fix main",
             "Preparing worktree (new branch 'fix')\nHEAD is now at f1c79c6 Second\n",
+            None,
         );
         assert_eq!(made.len(), 1);
         assert_eq!(made[0].source, GitSource::GitWorktree);
@@ -1181,12 +1462,15 @@ mod tests {
     #[test]
     fn several_git_commands_in_one_line_are_each_read() {
         let out = "[main 1a2b3c4] Wrap up\n 2 files changed\nTo github.com:tuneloop/tuneloop-router.git\n   f1c79c6..1a2b3c4  main -> main\n";
-        let got: Vec<GitSource> =
-            command_events("git add -A && git commit -m 'Wrap up' && git push", out)
-                .into_iter()
-                .map(|e| e.source)
-                .collect();
+        let got: Vec<GitSource> = command_events(
+            "git add -A && git commit -m 'Wrap up' && git push",
+            out,
+            None,
+        )
+        .into_iter()
+        .map(|e| e.source)
+        .collect();
         assert_eq!(got, [GitSource::GitCommit, GitSource::GitRemote]);
-        assert!(command_events("ls -la && cat README.md", "README.md\n").is_empty());
+        assert!(command_events("ls -la && cat README.md", "README.md\n", None).is_empty());
     }
 }

@@ -310,6 +310,10 @@ pub struct GitEvent {
     /// The tool call it was read from, for a command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
+    /// The subagent whose thread it was in; absent on the main thread. A
+    /// subagent may work in a worktree of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     /// The checkout it is about, when the evidence names one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,

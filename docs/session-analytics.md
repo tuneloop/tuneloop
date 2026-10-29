@@ -543,10 +543,25 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
       HEAD moved, files restored, remotes shown, worktrees added or removed.
       Codex's commands are not read: they arrive inside its `exec` envelope,
       and its header gives HEAD on every turn.
+    - Worktrees, as each agent makes them: Claude Code's `EnterWorktree` and
+      `ExitWorktree` results, and its "Primary working directory: X (was Y)"
+      updates (in tool results and user messages, after those tools or a
+      Bash `cd`); `git worktree add` with its path resolved against a
+      leading `cd`, `-C` or opencode's `workdir`, counted only when git's
+      output shows it made one. Each event carries the subagent that made it.
+      Checked on 30 days of prod (2026-10-28, 1,925 edits inside
+      `.claude/worktrees/`): 503 follow an event for their worktree, and
+      1,178 come from 2 sessions that started there, which the system
+      prompt's working directory places. About 127 are by subagents spawned
+      with `isolation: "worktree"`, whose prompt names no directory. The
+      spawning `Agent` call says so, and mining is to leave those edits off
+      the session's checkout. The other ~95, in 3 sessions, have no event.
+      `examples/session-git.rs` reads stored documents again for this.
     - Next: per task, resolve these against the mirror and replay the
       session's edits from its start, resetting at each point the evidence
       pins exactly; a git move it cannot resolve flags the tasks after it.
-      Claude Code's `EnterWorktree` shapes are to be read from prod.
+      Claude Code's Bash calls carry no path: replay takes the thread's last
+      working directory.
   - **Not yet:** drafting, which needs each task's repo and commit (above)
     and the repo mirror (E4, built), then verifying, freezing and replay.
 - **Exit:**

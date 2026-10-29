@@ -34,7 +34,7 @@ mod responses;
 
 use bytes::Bytes;
 
-pub use assemble::{rebuild, Rebuilder, Totals};
+pub use assemble::{document_git_state, rebuild, Rebuilder, Totals};
 use model::{ContentBlock, TokenUsage};
 
 use crate::config::Wire;
