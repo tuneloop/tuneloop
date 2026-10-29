@@ -31,9 +31,9 @@ from dataclasses import dataclass
 from typing import Callable
 
 from . import rules
-from .outside import command_of, handles_credentials, reached, write_guess, write_settled, written
+from .outside import Files, command_of, handles_credentials, reached, write_guess, write_settled, written
 from .reach import External
-from .session import Call, Document, Turn, path_of
+from .session import Call, Document, Turn
 from .snapshot import CODE_TYPES
 from .spec import (SPEC_VERSION, CapturedCall, Input, Issue, Prefix, Provenance, Reference, ReplayMessage, Source,
                    TaskSpec)
@@ -250,16 +250,20 @@ def captured(calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict
 
 # --- the spec ---------------------------------------------------------------------------
 
-def loose_writes(calls: list[Call], snap: Snapshot) -> list[tuple[str, Call]]:
-    """The task's writes and edits of files outside every checkout (a plan in
-    a temp folder), each with the file's absolute path."""
-    out = []
+def outside_files(snap: Snapshot, calls: list[Call], blobs=None) -> dict[str, str | None]:
+    """The files the task wrote outside every checkout (a plan in a temp
+    folder), by a Write, an Edit or a shell heredoc, as they ended: rebuilt
+    from its own calls, on top of what the session had left there before it
+    (the starting state's, when `blobs` can read it). None where the text
+    can't be rebuilt. A file named like a credential is left out."""
+    files = Files()
+    if blobs:
+        for path, blob in (snap.state.get("outside") or {}).items():
+            files.content[path] = blobs.get(blob).decode("utf-8", "replace")
     for c in calls:
-        path = path_of(c)
-        if c.action == "file_write" and not c.is_error and path and path.startswith("/") \
-                and not snap.holding(os.path.normpath(path)):
-            out.append((os.path.normpath(path), c))
-    return out
+        files.see(c, snap.cwd)
+    return {p: files.content.get(p) for p in sorted(files.touched)
+            if p.startswith("/") and not snap.holding(p) and not rules.SECRET_NAME.search(p)}
 
 
 def draft(doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], present: Callable[[str, str], bool],
@@ -291,7 +295,7 @@ def draft(doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], pr
     if cand.task_type in CODE_TYPES and snap.reference:
         reference = Reference("code", "snapshot", snap.reference)
     else:
-        files = sorted({*(snap.ended or {}), *(path for path, _ in loose_writes(task_calls, snap))})
+        files = sorted({*(snap.ended or {}), *outside_files(snap, task_calls)})
         reference = Reference("text", "raw", {"final_answer": rules.redact(final), "final_answer_chars": len(final),
                                               "files": files})
     return TaskSpec(

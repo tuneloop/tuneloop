@@ -144,6 +144,7 @@ class Files:
 
     def __init__(self):
         self.content: dict[str, str] = {}
+        self.touched: set[str] = set()  # every path a call wrote or edited, whether or not its text could be rebuilt
 
     @staticmethod
     def _here(call: Call, cwd: str) -> str:
@@ -156,10 +157,12 @@ class Files:
             if (raw := path_of(call)) is None:
                 return
             path = os.path.normpath(os.path.join(here, raw))
+            self.touched.add(path)
             if (text := applied(self.content.get(path), call)) is not None:
                 self.content[path] = text
         elif call.action == "shell":
             for path, content, append in heredoc_writes(command_of(call), here):
+                self.touched.add(path)
                 self.content[path] = (self.content.get(path, "") + content) if append else content
 
     def scripts(self, call: Call, cwd: str) -> dict[str, str]:
@@ -251,10 +254,11 @@ def write_guess(call: Call, ext: External) -> bool:
 
 
 def written(call: Call, ext: External) -> list[External]:
-    """The parts a call that wrote wrote to: those settled or guessed as
-    writes; every part when none is (the model said it wrote)."""
+    """The parts a call that wrote may have written to: every part not
+    settled as a read (an unsettled one beside a settled write may have
+    written too); every part when all are (the model said it wrote)."""
     parts = reached(call, ext)
-    return [p for p, v in parts if v is True or (v is None and p.write)] or [p for p, _ in parts]
+    return [p for p, v in parts if v is not False] or [p for p, _ in parts]
 
 
 def _settled_part(cmd: str, ext: External) -> bool | None:

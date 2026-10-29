@@ -223,3 +223,11 @@ def test_a_shell_line_writes_every_system_one_of_its_writing_parts_reaches():
     got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {})}
     assert got == {"m": (True, ""), "v": (False, "after the task's own write to github"),
                    "k": (False, ""), }, "the cluster was only read"
+
+
+def test_an_unsettled_part_beside_a_settled_write_counts_as_written():
+    shell_call = lambda tid, cmd: Call(tid, "Bash", "shell", {"command": cmd}, "ok", False, 1.0, None, 0)
+    calls = [(1, True, shell_call("w", "gh pr merge 1 && helm upgrade app ./chart")),
+             (1, True, shell_call("r", "helm get values app"))]
+    got = {c.tool_id: (c.write, c.withheld) for c in captured(calls, {}, {})}
+    assert got == {"w": (True, ""), "r": (False, "after the task's own write to infra")}

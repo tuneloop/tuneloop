@@ -98,3 +98,18 @@ def test_curation_never_sends_a_password_the_task_wrote():
     model = Scripted(CLAIMS)
     curate(model, spec, doc, doc.turns(OPENINGS), snap, None)
     assert "my-database-password" not in model.asked[0]["prompt"] + "".join(model.asked[0]["context"])
+
+
+def test_a_plan_a_shell_heredoc_wrote_outside_the_checkout_is_curated_from(tmp_path):
+    cmd = "cat > /tmp/launch-plan.md <<'EOF'\n# Launch\nFriday\nEOF"
+    calls = [Call("h", "Bash", "shell", {"command": cmd}, "", False, 1.0, None, 0)]
+    snap = Snapshot(**{**SNAP.__dict__, "ended": {}})
+    assert written_files(snap, calls, None) == {"/tmp/launch-plan.md": "# Launch\nFriday\n"}
+
+
+def test_an_outside_file_the_task_only_edits_starts_from_the_starting_state(tmp_path):
+    blobs = LocalBlobs(tmp_path)
+    state = {**SNAP.state, "outside": {"/tmp/launch-plan.md": blobs.put(b"Launch Friday\nOwner Alice\n")}}
+    snap = Snapshot(**{**SNAP.__dict__, "state": state, "ended": {}})
+    calls = [call("Edit", "file_write", file_path="/tmp/launch-plan.md", old_string="Friday", new_string="Monday")]
+    assert written_files(snap, calls, blobs) == {"/tmp/launch-plan.md": "Launch Monday\nOwner Alice\n"}

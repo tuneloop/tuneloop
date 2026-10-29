@@ -24,10 +24,10 @@ from __future__ import annotations
 import json
 
 from . import rules
-from .draft import Snapshot, answers, loose_writes
+from .draft import Snapshot, answers, outside_files
 from .llm import Usage
 from .outside import command_of
-from .session import Call, Document, Run, Turn, applied
+from .session import Call, Document, Run, Turn
 from .spec import Reference, TaskSpec
 
 CURATE_VERSION = 1
@@ -210,13 +210,11 @@ def render_subagent(run: Run, spawn_turn: int | None) -> str:
 def written_files(snap: Snapshot, task_calls: list[Call], blobs) -> dict[str, str]:
     """The files the task wrote, as they ended: in the checkout it worked in,
     the snapshot's (relative to it); outside every checkout (a plan in a temp
-    folder), rebuilt from the task's own writes and edits (absolute). A file
-    named like a credential is never read: the model is sent none."""
+    folder), rebuilt by `draft.outside_files` (absolute). A file named like a
+    credential is never read: the model is sent none."""
     out = {rel: blobs.get(blob).decode("utf-8", "replace") for rel, blob in (snap.ended or {}).items()
            if not rules.SECRET_NAME.search(rel)} if blobs else {}
-    for path, c in loose_writes(task_calls, snap):
-        if not rules.SECRET_NAME.search(path) and (text := applied(out.get(path), c)) is not None:
-            out[path] = text
+    out.update({p: text for p, text in outside_files(snap, task_calls, blobs).items() if text is not None})
     return out
 
 
