@@ -25,9 +25,11 @@ import { Chip } from '@/components/ui/chip'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select, Textarea } from '@/components/ui/input'
 import { Alert, Field } from '@/components/ui/misc'
+import { ModelInput } from '@/components/ModelInput'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
 import { groupModels } from '@/lib/model-families'
+import type { ModelChoice } from '@/lib/model-suggest'
 import { isReady, typeOf } from '@/lib/providers'
 import { cn } from '@/lib/utils'
 
@@ -171,6 +173,7 @@ export function Routing() {
             routing={routing}
             defaults={vocabulary?.classifier_defaults ?? null}
             choices={classifierChoices(draft.rows.providers, vocabulary)}
+            reach={reach}
             canEdit={canEdit}
             busy={busy}
             onDone={() => setEditing(null)}
@@ -207,13 +210,18 @@ export function Routing() {
               <TierEditor
                 key={tier.id}
                 tier={tier}
+                choices={tierChoices(draft.rows.providers, vocabulary, draft.rows.tiers, tier.id)}
                 canEdit={canEdit}
                 busy={busy}
                 onSave={(body) => void run(() => config.updateTier(tier.id, body))}
                 onDelete={() => void run(() => config.deleteTier(tier.id))}
               />
             ))}
-            <NewTier busy={busy} onCreate={(body) => run(() => config.createTier(body))} />
+            <NewTier
+              choices={tierChoices(draft.rows.providers, vocabulary, draft.rows.tiers, null)}
+              busy={busy}
+              onCreate={(body) => run(() => config.createTier(body))}
+            />
           </div>
         ) : (
           <TiersView tiers={draft.rows.tiers} defaultTier={routing.defaultTier} reach={reach} />
@@ -1009,33 +1017,71 @@ const TIER_ROW =
 /** Buttons are shorter than inputs; this centres them on the input, not the label. */
 const TIER_ACTIONS = 'flex h-9 items-center gap-1'
 
+/** A tier's models field, as the ids it names. */
+function modelList(models: string): string[] {
+  return models
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean)
+}
+
 function tierBody(name: string, models: string) {
-  return {
-    tierId: name.trim(),
-    options: models
-      .split(',')
-      .map((m) => m.trim())
-      .filter(Boolean)
-      .map((model) => ({ model })),
+  return { tierId: name.trim(), options: modelList(models).map((model) => ({ model })) }
+}
+
+/**
+ * What a tier's models field offers: every model enabled here that serves
+ * traffic, each marked with the tier that already lists it -- a model belongs
+ * to one tier, and naming it in a second is refused. `own` is the tier being
+ * edited, null for a new one. Empty until the catalog loads, as the
+ * classifier's choices are.
+ */
+function tierChoices(
+  providers: ProviderRow[],
+  vocabulary: Vocabulary | null,
+  tiers: TierRow[],
+  own: string | null,
+): ModelChoice[] {
+  if (!vocabulary) return []
+  const listedIn = new Map(
+    tiers.filter((t) => t.id !== own).flatMap((t) => t.options.map((o) => [o.model, t.tierId] as const)),
+  )
+  const choices: ModelChoice[] = []
+  for (const provider of providers) {
+    const type = typeOf(vocabulary, provider.providerType)
+    if (!type) continue
+    const ready = isReady(provider, type)
+    for (const { modelId } of provider.models) {
+      if (type.decision_only_models.includes(modelId)) continue
+      const ref = `${provider.providerKey}/${modelId}`
+      const tier = listedIn.get(ref)
+      choices.push({ ref, note: tier && `in ${tier}`, blocked: !ready })
+    }
   }
+  return choices
 }
 
 function TierEditor({
   tier,
+  choices,
   canEdit,
   busy,
   onSave,
   onDelete,
 }: {
   tier: TierRow
+  choices: ModelChoice[]
   canEdit: boolean
   busy: boolean
   onSave: (body: unknown) => void
   onDelete: () => void
 }) {
+  const saved = tier.options.map((o) => o.model)
   const [name, setName] = useState(tier.tierId)
-  const [models, setModels] = useState(tier.options.map((o) => o.model).join(', '))
-  const dirty = name !== tier.tierId || models !== tier.options.map((o) => o.model).join(', ')
+  const [models, setModels] = useState(saved.join(', '))
+  // By the ids named, not the text: spacing, or the separator a pick leaves,
+  // changes nothing that would be saved.
+  const dirty = name !== tier.tierId || modelList(models).join() !== saved.join()
 
   return (
     <div className={TIER_ROW}>
@@ -1043,7 +1089,7 @@ function TierEditor({
         <Input value={name} onChange={(e) => setName(e.target.value)} disabled={!canEdit} />
       </Field>
       <Field label="Models">
-        <Input value={models} onChange={(e) => setModels(e.target.value)} disabled={!canEdit} />
+        <ModelInput list value={models} onChange={setModels} choices={choices} disabled={!canEdit} />
       </Field>
       {canEdit && (
         <div className={TIER_ACTIONS}>
@@ -1063,7 +1109,15 @@ function TierEditor({
  * Closed, a button; open, a row in the list's columns. It closes only once the
  * tier is created, so a refused one keeps what was typed.
  */
-function NewTier({ busy, onCreate }: { busy: boolean; onCreate: (body: unknown) => Promise<boolean> }) {
+function NewTier({
+  choices,
+  busy,
+  onCreate,
+}: {
+  choices: ModelChoice[]
+  busy: boolean
+  onCreate: (body: unknown) => Promise<boolean>
+}) {
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('')
   const [models, setModels] = useState('')
@@ -1089,12 +1143,18 @@ function NewTier({ busy, onCreate }: { busy: boolean; onCreate: (body: unknown) 
         <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="t4" />
       </Field>
       <Field label="Models">
-        <Input value={models} onChange={(e) => setModels(e.target.value)} placeholder="anthropic/claude-opus-5" />
+        <ModelInput
+          list
+          value={models}
+          onChange={setModels}
+          choices={choices}
+          placeholder="anthropic/claude-opus-5"
+        />
       </Field>
       <div className={TIER_ACTIONS}>
         <Button
           size="sm"
-          disabled={busy || !name.trim() || !models.trim()}
+          disabled={busy || !name.trim() || modelList(models).length === 0}
           onClick={() =>
             void onCreate(tierBody(name, models)).then((created) => {
               if (created) close()
@@ -1630,6 +1690,7 @@ function Classifier({
   routing,
   defaults,
   choices,
+  reach,
   canEdit,
   busy,
   onSave,
@@ -1640,6 +1701,7 @@ function Classifier({
   defaults: Vocabulary['classifier_defaults'] | null
   /** What each kind can name, from the providers enabled here. */
   choices: ClassifierChoices
+  reach: Reach
   canEdit: boolean
   busy: boolean
   onSave: (changes: { settings?: unknown; prompt?: ClassifierPromptBody }) => void
@@ -1649,10 +1711,12 @@ function Classifier({
   const [kind, setKind] = useState<ClassifierKind>(routing.classifierKind)
   const [model, setModel] = useState(routing.classifierModel ?? '')
   const [timeoutMs, setTimeoutMs] = useState(String(routing.classifierTimeoutMs))
-  // The saved model stays offered even if it is no longer enabled anywhere,
-  // so opening the form never silently changes it.
-  const offered = [...choices[kind]]
-  if (model && kind === routing.classifierKind && !offered.includes(model)) offered.unshift(model)
+  // A saved model no longer enabled anywhere stays in the field as typed, and
+  // the list says nothing enabled matches it.
+  const offered: ModelChoice[] = choices[kind].map((ref) => ({
+    ref,
+    blocked: reach ? !reach(splitModel(ref).provider) : undefined,
+  }))
   const [system, setSystem] = useState(systemPrompt ?? defaults?.system_prompt ?? '')
   const [user, setUser] = useState(userTemplate ?? defaults?.user_template ?? '')
 
@@ -1704,17 +1768,10 @@ function Classifier({
                 ? kind === 'decision'
                   ? 'No decision model is enabled. Add an OpenAI provider with gpt-6-luna, or a TypeSafe provider with Jev, on Providers.'
                   : 'No model is enabled. Add a provider on Providers.'
-                : 'None publishes no classifier and leaves turns unlabelled.'
+                : 'Left empty, no classifier is published and turns go unlabelled.'
             }
           >
-            <Select value={model} onChange={(e) => setModel(e.target.value)} disabled={!canEdit}>
-              <option value="">None</option>
-              {offered.map((ref) => (
-                <option key={ref} value={ref}>
-                  {ref}
-                </option>
-              ))}
-            </Select>
+            <ModelInput value={model} onChange={setModel} choices={offered} disabled={!canEdit} placeholder="None" />
           </Field>
           <Field label="Timeout (ms)">
             <Input
