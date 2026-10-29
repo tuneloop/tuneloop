@@ -3,12 +3,15 @@
  * mined tasks (docs/session-analytics.md, E5 "Setup").
  *
  * - `GET /api/sandbox`: what can be picked (the deployment's providers, then
- *   Modal) and the setup chosen, if any. Never Modal's secret, only whether
- *   one is stored.
+ *   Modal, and the models mining may ask) and the setup chosen, if any. Never
+ *   Modal's secret or the Mining key, only whether one is stored.
  * - `PUT /api/sandbox`: choose, or change, the setup. Modal's secret is sealed
- *   under the organization; left out, the stored one is kept. Every save
- *   clears the mining service's last check, so it checks again.
- * - `DELETE /api/sandbox`: forget it.
+ *   under the organization; left out, the stored one is kept. The mining model
+ *   is one the published configuration serves on a credential of its own, and
+ *   the first save mints a "Mining" key for whoever saves it (`sandbox.ts` in
+ *   the store). Every save clears the mining service's last check, so it
+ *   checks again.
+ * - `DELETE /api/sandbox`: forget it, and revoke its Mining key.
  *
  * Owners and admins only (`canEditConfig`), as GitHub is: a member's request
  * is a 403, and another organization's setup is never in reach, since every
@@ -22,6 +25,7 @@ import {
   SandboxRefused,
   canEditConfig,
   deleteSandboxSetup,
+  miningModels,
   offeredSandboxProviders,
   sandboxSetup,
   saveSandboxSetup,
@@ -50,6 +54,7 @@ const optional = <T extends z.ZodTypeAny>(schema: T) =>
 const IMAGE_REFERENCE = /^[A-Za-z0-9][A-Za-z0-9._\-/:@]*$/
 const IMAGE_HINT = 'an image reference, such as ghcr.io/acme/base:1.2'
 const WHOLE = 'a whole number from 1 to 100'
+const MODEL_HINT = 'a gateway model id, such as bedrock/claude-opus-5-5'
 
 function saveSchema(offered: readonly string[]) {
   return z.object({
@@ -69,6 +74,12 @@ function saveSchema(offered: readonly string[]) {
       .min(1, WHOLE)
       .max(100, WHOLE)
       .default(4),
+    miningModel: z
+      .string({ required_error: 'choose the model mining asks' })
+      .trim()
+      .min(1, 'choose the model mining asks')
+      .max(256, MODEL_HINT)
+      .regex(/^\S+$/, MODEL_HINT),
   })
 }
 
@@ -84,7 +95,11 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
   app.get('/api/sandbox', async (request, reply) => {
     const v = viewer(request)
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
-    return reply.send({ offered, setup: await sandboxSetup(deps.db, v.orgId) })
+    return reply.send({
+      offered,
+      setup: await sandboxSetup(deps.db, v.orgId),
+      miningModels: await miningModels(deps.db, v.orgId),
+    })
   })
 
   app.put('/api/sandbox', async (request, reply) => {
@@ -93,8 +108,10 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
     const body = parseOr400(schema, request.body, reply)
     if (!body) return
     const modal = body.provider === 'modal'
-    if (modal && body.modalTokenSecret && !deps.configKey) {
-      return reply.code(503).send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the Modal token cannot be kept' })
+    if (!deps.configKey) {
+      return reply
+        .code(503)
+        .send({ error: 'TUNELOOP_CONFIG_KEY is not set, so the Mining key and the Modal token cannot be kept' })
     }
     try {
       const setup = await saveSandboxSetup(deps.db, deps.configKey, v.orgId, {
@@ -103,9 +120,10 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
         modalTokenSecret: modal ? (body.modalTokenSecret ?? null) : null,
         baseImage: body.baseImage ?? null,
         maxSandboxes: body.maxSandboxes,
+        miningModel: body.miningModel,
         updatedBy: v.userId,
       })
-      return reply.send({ offered, setup })
+      return reply.send({ offered, setup, miningModels: await miningModels(deps.db, v.orgId) })
     } catch (error) {
       if (!(error instanceof SandboxRefused)) throw error
       return reply.code(400).send({ error: error.message, fields: [{ path: error.field, message: error.message }] })

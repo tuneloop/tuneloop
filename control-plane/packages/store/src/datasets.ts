@@ -28,6 +28,12 @@ export interface DatasetListItem {
   error: string | null
   /** What labelling its sessions cost, on the organization's classifier. */
   spentUsd: number
+  /**
+   * What its mining model's calls cost (classifying calls, curating
+   * references): the gateway's own price for each, summed from `requests`
+   * over the calls on a Mining key that name this dataset.
+   */
+  modelSpentUsd: number
   createdAt: string
   finishedAt: string | null
   createdBy: DatasetPerson | null
@@ -65,6 +71,10 @@ export interface NewDataset {
 }
 
 const COLUMNS = `d.id, d.name, d.size, d.status, d.error, d.spent_usd AS "spentUsd",
+                 (SELECT coalesce(sum(r.cost_usd), 0) FROM requests r
+                    JOIN api_keys k ON k.id = r.key_id AND k.org_id = r.org_id AND k.name = 'Mining'
+                   WHERE r.org_id = d.org_id AND r.received_at >= d.created_at
+                     AND r.record -> 'request_headers' ->> 'x-tuneloop-dataset' = d.id) AS "modelSpentUsd",
                  d.created_at AS "createdAt", d.finished_at AS "finishedAt",
                  d.since, d.until, d.owners,
                  u.id AS "creatorId", u.name AS "creatorName", u.email AS "creatorEmail",
@@ -88,6 +98,7 @@ interface Row {
   status: DatasetStatus
   error: string | null
   spentUsd: number
+  modelSpentUsd: number
   createdAt: Date
   finishedAt: Date | null
   since: Date | null
@@ -111,6 +122,7 @@ function item(row: Row): DatasetListItem {
     status: row.status,
     error: row.error,
     spentUsd: Number(row.spentUsd),
+    modelSpentUsd: Number(row.modelSpentUsd),
     createdAt: new Date(row.createdAt).toISOString(),
     finishedAt: iso(row.finishedAt),
     createdBy:

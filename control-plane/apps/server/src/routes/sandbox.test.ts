@@ -8,9 +8,12 @@
  * one the deployment does not offer is refused, Modal's secret is sealed under
  * the organization and never returned, an update that leaves it out keeps it,
  * a save clears the mining service's last check, and nobody outside owners and
- * admins of the organization can reach any of it.
+ * admins of the organization can reach any of it. With it, the mining model:
+ * one the organization's published configuration serves on a credential of
+ * its own, asked on a "Mining" key minted for the admin who saved it.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { hashKey, publishSnapshot } from '@tuneloop/cp-store'
 import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
 
 let h: Harness
@@ -24,10 +27,27 @@ let bareOwner: Session
 
 const TOKEN_ID = 'ak-acme0001'
 const TOKEN_SECRET = 'as-acme-secret-0001'
+const MODEL = 'bedrock/claude-opus-5-5'
+
+/** A published configuration: Bedrock on a credential of its own, and a
+ * subscription that forwards each caller's, which mining has none of. */
+const COMPILED = {
+  providers: [
+    {
+      id: 'bedrock',
+      type: 'bedrock',
+      region: 'us-east-1',
+      credential: { kind: 'bedrock_bearer', token: { nonce: '00', ciphertext: '00', key_version: 1 } },
+      models: ['claude-opus-5-5', 'claude-haiku-4-5'],
+    },
+    { id: 'anthropic', type: 'anthropic-subscription', models: ['claude-opus-5'] },
+  ],
+}
 
 const shown = (who: Session, on = h) => as(on.app, who, { method: 'GET', url: '/api/sandbox' })
+/** A save names the mining model unless the payload says otherwise. */
 const save = (who: Session, payload: Record<string, unknown>, on = h) =>
-  as(on.app, who, { method: 'PUT', url: '/api/sandbox', payload })
+  as(on.app, who, { method: 'PUT', url: '/api/sandbox', payload: { miningModel: MODEL, ...payload } })
 const remove = (who: Session, on = h) => as(on.app, who, { method: 'DELETE', url: '/api/sandbox' })
 
 /** The row as the mining service reads it. */
@@ -47,6 +67,9 @@ beforeAll(async () => {
   admin = await inviteAndAccept(h.app, owner, { email: 'admin@sandbox.test', role: 'admin' })
   member = await inviteAndAccept(h.app, owner, { email: 'member@sandbox.test', role: 'member' })
   rival = await signup(h.app, { email: 'owner@rival-sandbox.test', orgName: 'Rival Sandbox Co' })
+  for (const who of [owner, rival]) {
+    await publishSnapshot(h.db, { orgId: who.orgId, compiled: COMPILED, publishedBy: who.userId, label: null })
+  }
 
   bare = await createHarness({ sandboxProviders: [], configKey: null })
   bareOwner = await signup(bare.app, { email: 'owner@bare-sandbox.test', orgName: 'Bare Co' })
@@ -66,8 +89,12 @@ describe('reading', () => {
   it('with nothing chosen: what the deployment offers, Modal last, and no setup', async () => {
     const res = await shown(owner)
     expect(res.statusCode).toBe(200)
-    expect(res.json()).toEqual({ offered: ['kubernetes', 'docker', 'modal'], setup: null })
-    expect((await shown(bareOwner, bare)).json()).toEqual({ offered: ['modal'], setup: null })
+    expect(res.json()).toEqual({
+      offered: ['kubernetes', 'docker', 'modal'],
+      setup: null,
+      miningModels: ['bedrock/claude-haiku-4-5', MODEL],
+    })
+    expect((await shown(bareOwner, bare)).json()).toEqual({ offered: ['modal'], setup: null, miningModels: [] })
   })
 })
 
@@ -84,6 +111,8 @@ describe('choosing a provider', () => {
       hasModalSecret: false,
       baseImage: null,
       maxSandboxes: 4,
+      miningModel: MODEL,
+      hasMiningKey: true,
       checkedAt: null,
       checkError: null,
       updatedAt: expect.any(String),
@@ -240,6 +269,65 @@ describe('changing it later', () => {
     expect((await shown(owner)).json().setup).toBeNull()
     expect(await row(owner.orgId)).toBeUndefined()
     expect((await remove(owner)).json()).toEqual({ deleted: false })
+  })
+})
+
+describe('the mining model', () => {
+  const minted = async (orgId: string) => {
+    const stored = await row(orgId)
+    return { stored, key: await h.db.get<Record<string, any>>(`SELECT * FROM api_keys WHERE id = $1`, [stored!.mining_key_id]) }
+  }
+
+  it('is kept, with a Mining key minted for the admin who saved it, sealed and never shown', async () => {
+    const res = await save(admin, { provider: 'docker' })
+    expect(res.statusCode).toBe(200)
+    expect(res.json().setup).toMatchObject({ miningModel: MODEL, hasMiningKey: true })
+    const { stored, key } = await minted(owner.orgId)
+    expect(stored!.mining_model).toBe(MODEL)
+    expect(key).toMatchObject({ org_id: owner.orgId, user_id: admin.userId, name: 'Mining', revoked_at: null, expires_at: null })
+    const raw = h.configKey.open(stored!.mining_key, owner.orgId)
+    expect(hashKey(raw)).toBe(key!.hash)
+    // Sealed for this organization: lifted into another's row, it does not open.
+    expect(() => h.configKey.open(stored!.mining_key, rival.orgId)).toThrow()
+    for (const body of [res.body, (await shown(owner)).body]) expect(body).not.toContain(raw)
+  })
+
+  it('keeps its key across saves, and mints another once it is revoked', async () => {
+    await save(admin, { provider: 'docker' })
+    const first = (await row(owner.orgId))!.mining_key_id
+    await save(owner, { provider: 'kubernetes', miningModel: 'bedrock/claude-haiku-4-5' })
+    expect(await row(owner.orgId)).toMatchObject({ mining_key_id: first, mining_model: 'bedrock/claude-haiku-4-5' })
+    await h.db.run(`UPDATE api_keys SET revoked_at = now() WHERE id = $1`, [first])
+    await save(owner, { provider: 'kubernetes' })
+    const { stored, key } = await minted(owner.orgId)
+    expect(stored!.mining_key_id).not.toBe(first)
+    expect(key).toMatchObject({ user_id: owner.userId, name: 'Mining', revoked_at: null })
+  })
+
+  it('is one the published configuration serves on a credential of its own', async () => {
+    const keys = () => h.db.get<{ n: string }>(`SELECT count(*) AS n FROM api_keys WHERE org_id = $1`, [owner.orgId])
+    const before = (await keys())!.n
+    for (const miningModel of [undefined, '', 'anthropic/claude-opus-5', 'bedrock/claude-opus-9', 'claude opus']) {
+      const res = await save(owner, { provider: 'docker', miningModel })
+      expect(res.statusCode, String(miningModel)).toBe(400)
+      expect(new Set(res.json().fields.map((f: { path: string }) => f.path))).toEqual(new Set(['miningModel']))
+    }
+    expect(await row(owner.orgId)).toBeUndefined()
+    expect((await keys())!.n, 'a refused save mints no key').toBe(before)
+  })
+
+  it('needs the master key to keep its key', async () => {
+    const res = await save(bareOwner, { provider: 'modal', modalTokenId: TOKEN_ID }, bare)
+    expect(res.statusCode).toBe(503)
+    expect(res.json().error).toMatch(/TUNELOOP_CONFIG_KEY/)
+  })
+
+  it('removing the setup revokes its key', async () => {
+    await save(owner, { provider: 'docker' })
+    const { key } = await minted(owner.orgId)
+    await remove(owner)
+    expect((await h.db.get<Record<string, any>>(`SELECT revoked_at FROM api_keys WHERE id = $1`, [key!.id]))!.revoked_at)
+      .not.toBeNull()
   })
 })
 

@@ -29,7 +29,7 @@ from .blobs import Blobs
 from .sandbox.base import Exec, Limits, Provider
 from .shims import SHIMS
 
-VERSION = 1
+VERSION = 2  # 2: the task's changed files are kept as they ended (`ended`)
 HERE = Path(__file__).parent
 CODE_TYPES = {"coding:implement", "coding:debug", "coding:testing"}
 LANDING_DAYS = 14
@@ -277,3 +277,9 @@ def state_of(ran: dict, blobs: Blobs) -> dict:
         if (data := files.get(f"state/outside/{path.lstrip('/')}")) is not None:
             out["outside"][path] = blobs.put(data)
     return out
+
+
+def ended_of(ran: dict, blobs: Blobs) -> dict[str, str]:
+    """{rel: blob} of the files the task's own calls changed in its checkout,
+    as they ended: what a text task's reference is written from."""
+    return {rel: blobs.put(text.encode()) for rel, text in json.loads(ran["task"].get("ended.json", b"{}")).items()}

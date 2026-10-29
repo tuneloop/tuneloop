@@ -9,8 +9,12 @@ candidate task's span: the calls before it and its own.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from datetime import datetime
+
+_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S | re.I)
+_TRAILING = re.compile(r"[ \t]+\n")
 
 
 class SpanError(Exception):
@@ -32,6 +36,27 @@ class Call:
 
 
 @dataclass
+class Turn:
+    """A main-thread turn: a developer's message, and what the agent did with it."""
+    idx: int  # its place among the session's turns, from 0
+    request_id: str
+    ts: float | None
+    user: str  # what the developer wrote, reminders taken out
+    agent: str = ""  # the agent's last words in the turn
+    calls: list[Call] = field(default_factory=list)  # the main thread's own
+
+
+@dataclass
+class Run:
+    """A subagent's run: its own conversation, from the brief it was given."""
+    agent_id: str
+    brief: str
+    report: str  # its last words: what the main thread read back
+    calls: list[Call]
+    spawn: Call | None
+
+
+@dataclass
 class Span:
     start: float | None
     before: list[Call]
@@ -48,6 +73,17 @@ def unix(ts: str | None) -> float | None:
         return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+def strip_reminders(text: str) -> str:
+    """`crates/core/src/turn.rs`'s: what a person wrote, with the harness's
+    reminders taken out."""
+    return _TRAILING.sub("\n", _REMINDER.sub(" ", text)).strip()
+
+
+def text_of(event: dict) -> str:
+    """An event's text blocks, as the rebuild joins them."""
+    return "\n".join(b.get("text") or "" for b in event.get("blocks") or [] if b.get("type") == "text")
 
 
 def result_text(raw) -> str:
@@ -93,6 +129,39 @@ class Document:
         # In the order they ran: the rebuild writes the main thread's first, then
         # each subagent's, so time decides and the document breaks ties.
         self.calls = sorted(calls, key=lambda c: (c.ts if c.ts is not None else float("inf"), c.order))
+
+    def turns(self, openings: set[str]) -> list[Turn]:
+        """The main thread's turns. One opens at a developer's message: a
+        user message whose request opened a turn (`openings`, the router's
+        own reading, as the segmenter's is). What a rewind left is not one."""
+        by_id = {c.id: c for c in self.calls}
+        out: list[Turn] = []
+        for e in self.events:
+            if e.get("agentId") or e.get("abandoned"):
+                continue
+            if e.get("kind") == "user" and e.get("requestId") in openings:
+                out.append(Turn(len(out), e["requestId"], unix(e.get("ts")), strip_reminders(text_of(e))))
+            elif e.get("kind") == "assistant" and out:
+                if said := text_of(e).strip():
+                    out[-1].agent = said
+                out[-1].calls += [by_id[b["id"]] for b in e.get("blocks") or []
+                                  if b.get("type") == "tool_use" and b.get("id") in by_id]
+        return out
+
+    def run(self, agent_id: str) -> Run:
+        """A subagent's run."""
+        brief, report = None, ""
+        for e in self.events:
+            if e.get("agentId") != agent_id or e.get("abandoned"):
+                continue
+            if e.get("kind") == "user" and brief is None:
+                brief = strip_reminders(text_of(e))
+            elif e.get("kind") == "assistant" and (said := text_of(e).strip()):
+                report = said
+        meta = next((s for s in self.subagents if s.get("agentId") == agent_id), {})
+        spawn = next((c for c in self.calls if meta and c.id == meta.get("toolUseId")), None)
+        return Run(agent_id, brief or meta.get("description") or "", report,
+                   [c for c in self.calls if c.agent == agent_id], spawn)
 
     def _opening(self, agent: str | None, request_id: str) -> dict | None:
         return next((e for e in self.events if e.get("kind") == "user" and e.get("requestId") == request_id

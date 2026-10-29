@@ -12,6 +12,7 @@
  * the sandbox is chosen through its route.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { publishSnapshot } from '@tuneloop/cp-store'
 import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
 
 let h: Harness
@@ -33,12 +34,20 @@ async function connectGithub(orgId: string, installed: boolean) {
   )
 }
 
-/** Choose Modal, the one provider every deployment offers. */
+/** Choose Modal, the one provider every deployment offers, and a mining
+ * model its published configuration serves. */
 async function chooseSandbox(who: Session) {
+  const credential = { kind: 'bedrock_bearer', token: { nonce: '00', ciphertext: '00', key_version: 1 } }
+  await publishSnapshot(h.db, {
+    orgId: who.orgId,
+    compiled: { providers: [{ id: 'bedrock', type: 'bedrock', credential, models: ['claude-opus-5-5'] }] },
+    publishedBy: who.userId,
+    label: null,
+  })
   const res = await as(h.app, who, {
     method: 'PUT',
     url: '/api/sandbox',
-    payload: { provider: 'modal', modalTokenId: 'ak-test', modalTokenSecret: 'as-test' },
+    payload: { provider: 'modal', modalTokenId: 'ak-test', modalTokenSecret: 'as-test', miningModel: 'bedrock/claude-opus-5-5' },
   })
   if (res.statusCode !== 200) throw new Error(`choosing a sandbox failed: ${res.statusCode} ${res.body}`)
 }
@@ -200,6 +209,33 @@ describe('reading a dataset', () => {
     expect(list.statusCode).toBe(200)
     const listed = list.json().datasets.find((d: { id: string }) => d.id === id)
     expect(listed).toMatchObject({ name: 'Mined', candidates: 2 })
+  })
+})
+
+describe('what mining spent', () => {
+  it('counts its model calls: on the Mining key, tagged with the dataset', async () => {
+    const id = (await create(owner, { name: 'Spent', size: 5 })).json().dataset.id
+    const mining = (await h.db.get<{ id: string }>(`SELECT mining_key_id AS id FROM org_sandbox WHERE org_id = $1`, [
+      owner.orgId,
+    ]))!.id
+    let n = 0
+    const called = (keyId: string, dataset: string, cost: number) =>
+      h.db.run(
+        `INSERT INTO requests (id, org_id, key_id, turn_kind, received_at, key_prefix, provider_id, upstream,
+                               model_upstream, path, stream, status, duration_ms, usage_source, request_bytes,
+                               response_bytes, record, cost_usd)
+         VALUES ($1, $2, $3, 'user', now(), 'tl_sk_', 'bedrock', 'u', 'm', '/v1/messages', true, 200, 1, 'provider',
+                 1, 1, $4, $5)`,
+        [`spent-${++n}`, owner.orgId, keyId, JSON.stringify({ request_headers: { 'x-tuneloop-dataset': dataset } }), cost],
+      )
+    await called(mining, id, 0.25)
+    await called(mining, id, 0.5)
+    await called(mining, 'ds_another', 9) // another dataset's
+    await called('k_developer', id, 7) // a developer's key, with the header: not mining's
+    const listed = (await as(h.app, owner, { method: 'GET', url: '/api/datasets' }))
+      .json()
+      .datasets.find((d: { id: string }) => d.id === id)
+    expect(listed).toMatchObject({ spentUsd: 0, modelSpentUsd: 0.75 })
   })
 })
 

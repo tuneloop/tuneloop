@@ -83,6 +83,7 @@ def test_a_claimed_task_ends_as_a_snapshot_row(conn, mirrors, tmp_path):  # noqa
               "before.json": json.dumps({"cwd": "/Users/b/router"}),
               "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []})}
     task = {"log-task.jsonl": json.dumps({"phase": "task"}) + "\n", "task.json": "{}",
+            "ended.json": json.dumps({"a.py": "x = 2\n"}),
             "reference.patch": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"}
     session_box, task_boxes = Recorded(), []
 
@@ -103,10 +104,11 @@ def test_a_claimed_task_ends_as_a_snapshot_row(conn, mirrors, tmp_path):  # noqa
     line = worker.snapshot_one(conn, t, settings, GitHub(), LocalBlobs(tmp_path / "blobs"), key=None,
                                provider_of=lambda setup, key: Provider())
     assert "ok" in line, line
-    status, ref, reference, session_key = conn.execute(
-        "select status, ref, reference, session_key from tr_snapshots where key = %s", (t.key,)).fetchone()
+    status, ref, reference, ended, session_key = conn.execute(
+        "select status, ref, reference, ended, session_key from tr_snapshots where key = %s", (t.key,)).fetchone()
     assert (status, ref) == ("ok", "task-image")
     assert reference["files"] == ["a.py"]
+    assert LocalBlobs(tmp_path / "blobs").get(ended["a.py"]) == b"x = 2\n"
     assert conn.execute("select status, ref from tr_session_snapshots where key = %s", (session_key,)).fetchone() \
         == ("ok", "recorded-1")
 
@@ -132,14 +134,18 @@ def test_a_task_whose_session_cant_be_placed_is_dropped_with_why(conn, mirrors, 
     assert status == "dropped" and "no mirrored repo" in reasons[0]
 
 
-def ready_session(conn, commit):
-    seed(conn, sessions=("s1",))
-    stored(conn, document(commit))
-    for rid in ("s1-r1", "s1-r2"):
+def requested(conn, ids):  # noqa: F811
+    for rid in ids:
         conn.execute("insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
                      "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
                      "record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', false, 200, 1, "
                      "'gateway', 1, 1, '{}')", (rid,))
+
+
+def ready_session(conn, commit):
+    seed(conn, sessions=("s1",))
+    stored(conn, document(commit))
+    requested(conn, ("s1-r1", "s1-r2"))
 
 
 def scripted_provider(session_box, task_boxes):
@@ -202,3 +208,87 @@ def test_tasks_whose_session_snapshot_cant_be_made_fail_rather_than_wait_forever
         pytest.fail("the claims never ended")
     rows = conn.execute("select first_request_id, status, attempts from tr_snapshots order by 1").fetchall()
     assert rows == [("s1-r1", "failed", 3), ("s1-r2", "failed", 3)]
+
+
+# --- drafting ---------------------------------------------------------------------------
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
+
+from test_curate import CLAIMS  # noqa: E402
+from test_outside import Scripted as ScriptedModel  # noqa: E402
+from tuneloop_mining import snapshot  # noqa: E402
+from tuneloop_mining.sealed import ConfigKey  # noqa: E402
+
+KEY_HEX = "11" * 32
+
+
+def sealed(text, org):
+    nonce = os.urandom(12)
+    return {"nonce": nonce.hex(), "ciphertext": AESGCM(bytes.fromhex(KEY_HEX)).encrypt(nonce, text.encode(), org.encode()).hex(),
+            "key_version": 1}
+
+
+def with_mining_model(conn, minutes_ago=0):  # noqa: F811
+    conn.execute("update org_sandbox set mining_model = 'bedrock/claude-opus-5-5', mining_key_id = 'k1', mining_key = %s, "
+                 "updated_at = now() - make_interval(mins => %s) where org_id = 'o1'",
+                 (json.dumps(sealed("tl_sk_mining", "o1")), minutes_ago))
+
+
+def test_a_snapshotted_task_is_drafted_and_its_text_reference_curated(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    ready_session(conn, commit)
+    conn.execute("update tr_candidates set task_type = 'coding:explore' where first_request_id = 's1-r2'")
+    with_mining_model(conn)
+    key = db.snapshot_key("s1", "main", "s1-r2", "s1-r2", "coding:explore", "docker", None, snapshot.VERSION)
+    conn.execute("insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, "
+                 "provider, status, version, state, ended, summary) values ('o1', %s, 's1', 'main', 's1-r2', 's1-r2', "
+                 "'coding:explore', 'docker', 'ok', %s, %s, '{}', %s)",
+                 (key, snapshot.VERSION, json.dumps({"checkouts": {"/Users/b/router": {"files": {}, "deleted": [], "base": commit}},
+                                                "outside": {}}),
+                  json.dumps({"start": {"repo": "acme/router", "path": "/Users/b/router", "commit": commit}})))
+    model, made = ScriptedModel(CLAIMS), []
+
+    def model_of(setup, key, settings, dataset):
+        made.append((setup.mining_model, key.open(setup.mining_key, setup.org_id), dataset))
+        return model
+
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), gateway_url="http://gateway")
+    job = db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
+    line = worker.draft_one(conn, job, settings, LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX), model_of=model_of)
+    assert "ok" in line, line
+    assert made == [("bedrock/claude-opus-5-5", "tl_sk_mining", "d1")]
+    rows = conn.execute("select version, stage, parent_version, model, spec->'reference'->>'kind' from tr_task_drafts "
+                        "order by version").fetchall()
+    assert rows == [(1, "draft", None, None, "text"), (2, "curated", 1, "bedrock/claude-opus-5-5", "claims")]
+    assert conn.execute("select status, input_tokens from tr_draft_jobs").fetchone() == ("ok", 10)
+
+    # Done again, nothing changed: no new version, and the model isn't asked.
+    worker.draft_one(conn, job, settings, LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX), model_of=model_of)
+    assert conn.execute("select count(*) from tr_task_drafts").fetchone()[0] == 2
+    assert len(model.asked) == 1
+
+
+def test_the_setup_check_asks_the_mining_model_once_its_key_has_reached_the_gateway(conn):  # noqa: F811
+    seed(conn)
+    settings = worker.Settings(database_url=URL, gateway_url="http://gateway")
+
+    class Provider:
+        def check(self):
+            pass
+
+    class Refusing:
+        def ping(self):
+            raise RuntimeError("the gateway answered 401: unknown key")
+
+    check = lambda: worker.check_setups(conn, ConfigKey.from_hex(KEY_HEX), settings, provider_of=lambda s, k: Provider(),
+                                        model_of=lambda s, k, st, d: Refusing())
+    check()
+    assert conn.execute("select checked_at is not null, check_error from org_sandbox").fetchone() == (
+        False, None), "saved just now: its key may not be live yet"
+    conn.execute("update org_sandbox set updated_at = now() - interval '2 minutes'")
+    check()
+    assert "no mining model" in conn.execute("select check_error from org_sandbox").fetchone()[0]
+    with_mining_model(conn, minutes_ago=2)
+    conn.execute("update org_sandbox set checked_at = null")
+    check()
+    assert "the mining model: RuntimeError: the gateway answered 401" in conn.execute("select check_error from org_sandbox").fetchone()[0]

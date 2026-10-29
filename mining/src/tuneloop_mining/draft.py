@@ -1,0 +1,295 @@
+"""Draft: what a replay of a task needs beyond its snapshot
+(docs/session-analytics.md, E7), written as the task's next spec version
+(`spec.py`), stage `draft`. Enterprise's `mine/draft.py`, ported.
+
+  input      the task's first message, verbatim, with what in it the sandbox
+             can't resolve: images, paths outside the checkout, other
+             sessions, URLs, @-mentioned files the starting state lacks
+  prefix     the session before the task, loaded as history (a subagent
+             starts from its brief, with none)
+  replay     the task's later messages, each with the agent's last words
+             before it and the developer's answers to its questions: the user
+             simulator's script
+  captured   calls to systems the sandbox lacks, through the task's end, by
+             the rules and by what classify-calls found (`outside.py`): the
+             environment agent's material
+  reference  a code task's is its snapshot's; any other's is raw material
+             (its last answer, the files it changed) that curate writes up
+
+A task starts from its snapshot: the snapshot stage placed it, replayed the
+session up to it and dropped what the evidence couldn't place. So nothing is
+dropped here. Enterprise's prefilter (approval and machinery starts, context
+loads, `other`) is not carried over: the verifier judges such tasks.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from typing import Callable
+
+from . import rules
+from .outside import command_of, handles_credentials
+from .reach import External
+from .session import Call, Document, Turn
+from .snapshot import CODE_TYPES
+from .spec import (SPEC_VERSION, CapturedCall, Input, Issue, Prefix, Provenance, Reference, ReplayMessage, Source,
+                   TaskSpec)
+
+DRAFT_VERSION = 1
+REPLY_CLIP = 2000
+
+_IMAGE = re.compile(r"\[Image #\d+\]|\.(png|jpe?g|gif|webp)\b", re.I)
+_ABS_PATH = re.compile(r"(?<![\w.:/])(/(?:Users|home|var|private|tmp|opt)/[^\s'\"`)\],;]+)")
+_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+_URL = re.compile(r"https?://[^\s)>\]'\",]+")
+# A file the developer @-mentions (the harness attaches it): @path, @"path with spaces", @'path'.
+_MENTION = re.compile(r"""(?<![\w/])@(?:"([^"\n]+)"|'([^'\n]+)'|([\w~./-]*[\w/-]))""")
+# Claude Code's AskUserQuestion result, as the model read it: `"question"="answer"` pairs.
+_ANSWERED = re.compile(r'"((?:[^"\\]|\\.)+)"="((?:[^"\\]|\\.)*)"')
+_LISTED = re.compile(r'^- "(.+?)"\n\s+Answer: (.+)$', re.M)
+_PATH = re.compile(r"(?<![\w.~/-])(?:~|/)[^\s'\"`,;()<>|&]*")
+_HOME = re.compile(r"^/(?:Users|home)/[^/]+(?=/|$)")
+
+
+@dataclass
+class Candidate:
+    """The task: a `tr_candidates` row."""
+    session_id: str
+    agent_id: str
+    first_request_id: str
+    last_request_id: str
+    task_type: str
+    turns: int
+    labels: dict
+
+
+@dataclass
+class Snapshot:
+    """The `tr_snapshots` row it is drafted on, and where its checkout is."""
+    key: str
+    repo: str
+    root: str  # where the session started: its checkout, at the developer's path
+    cwd: str  # where the session ran: what a relative @-mention is relative to
+    state: dict  # the starting state: {checkouts: {root: {files, deleted, base}}, outside: {path: blob}}
+    reference: dict | None  # a code task's, when its gates passed
+    ended: dict | None  # {rel: blob}: the files the task changed, at its end
+
+    @property
+    def checkouts(self) -> dict[str, dict]:
+        """Every checkout the sandbox has at the task's start, the start's and
+        the worktrees the replay found, each with its own base commit."""
+        return {self.root: {}, **(self.state.get("checkouts") or {})}
+
+    def holding(self, path: str) -> str | None:
+        """The deepest checkout a path is in."""
+        inside = [r for r in self.checkouts if path == r.rstrip("/") or path.startswith(r.rstrip("/") + "/")]
+        return max(inside, key=len) if inside else None
+
+
+def mentions(text: str) -> list[str]:
+    """The paths a message @-mentions; a bare word (@someone) is a person."""
+    out = [a or b or c for a, b, c in _MENTION.findall(text or "")]
+    return list(dict.fromkeys(p for p in out if "/" in p or "." in p))
+
+
+def input_issues(text: str, snap: Snapshot, present: Callable[[str, str], bool]) -> list[Issue]:
+    """What a first message names that the sandbox can't resolve. `present`
+    says whether a commit (a checkout's base) has a path (repo-relative)."""
+    staged = set(snap.state.get("outside") or {})
+    issues = []
+    if m := _IMAGE.search(text):
+        issues.append(Issue("image", m.group(0)))
+    for p in dict.fromkeys(_ABS_PATH.findall(text)):
+        if not snap.holding(p) and p not in staged and not _IMAGE.search(p):
+            issues.append(Issue("outside_path", p))
+    issues += [Issue("session_id", u) for u in dict.fromkeys(_UUID.findall(text))]
+    issues += [Issue("github" if "github.com" in u else "url", u) for u in dict.fromkeys(_URL.findall(text))]
+    home = _HOME.match(snap.root)
+    for m in mentions(text):
+        path = home.group(0) + m[1:] if m.startswith("~/") and home else m
+        path = os.path.normpath(path if path.startswith("/") else os.path.join(snap.cwd, path))
+        root = snap.holding(path)
+        if root is None:
+            if path not in staged:
+                issues.append(Issue("missing_mention", m))
+            continue
+        checkout, rel = snap.checkouts[root], path[len(root.rstrip("/")) + 1:]
+        if rel and (rel in (checkout.get("files") or {})
+                    or (rel not in (checkout.get("deleted") or []) and checkout.get("base") and present(checkout["base"], rel))):
+            continue
+        start = snap.root.rstrip("/")
+        issues.append(Issue("missing_mention", path[len(start) + 1:] if path.startswith(start + "/") else path))
+    return issues
+
+
+def answers(calls: list[Call]) -> list[dict]:
+    """AskUserQuestion's questions and the developer's answers: decisions that
+    arrive as tool results. When no form the harness writes is found, the
+    result itself is the answer."""
+    out = []
+    for c in calls:
+        if c.name != "AskUserQuestion":
+            continue
+        text = c.result or ""
+        try:
+            got = json.loads(text).get("answers") or {}
+        except (ValueError, AttributeError):
+            got = {}
+        got = got if isinstance(got, dict) else {}
+        got = got or {q.replace('\\"', '"'): a.replace('\\"', '"') for q, a in _ANSWERED.findall(text)} \
+            or dict(_LISTED.findall(text))
+        for q in (c.input.get("questions") if isinstance(c.input, dict) else None) or []:
+            question = q.get("question") if isinstance(q, dict) else None
+            if question:
+                out.append({"question": question, "answer": got.get(question) if got else text[:500]})
+    return out
+
+
+def replay_script(turns: list[Turn], span: list[Turn]) -> list[ReplayMessage]:
+    out = []
+    for t in span[1:]:
+        before = turns[t.idx - 1]
+        out.append(ReplayMessage(t.request_id, rules.redact(t.user), rules.redact(before.agent[:REPLY_CLIP]),
+                                 rules.redact(answers(before.calls))))
+    return out
+
+
+# --- captured calls ---------------------------------------------------------------------
+
+def _system(kind: str) -> str:
+    """The outside system a call reached, for its read/write window: a local
+    database's reads and writes are one."""
+    return "local-db" if kind.startswith("local-db") else kind
+
+
+def _scope(ext: External, call: Call) -> tuple[str, frozenset[str]]:
+    """(system, paths) a call reached. Outside files are as many systems as
+    there are paths: the ones its finding names, and a file tool's own. None
+    found means any path."""
+    system = _system(ext.kind)
+    if ext.kind != "outside-files":
+        return system, frozenset()
+    named = _PATH.findall(ext.detail or "")
+    i = call.input if isinstance(call.input, dict) else {}
+    own = next((i.get(k) for k in ("file_path", "notebook_path", "path") if isinstance(i.get(k), str)), None)
+    paths = set()
+    for raw in named + ([own] if own else []):
+        path = _HOME.sub("~", re.split(r"[*?\[{]", raw)[0]).rstrip("/.:")
+        if path and path != "/":
+            paths.add(path)
+    return system, frozenset(paths)
+
+
+def _overlap(a: tuple[str, frozenset[str]], b: tuple[str, frozenset[str]]) -> bool:
+    """Whether a write to one scope can change what a read of the other shows."""
+    if a[0] != b[0]:
+        return False
+    if not a[1] or not b[1]:
+        return True
+    return any(p == q or q.startswith(p + "/") or p.startswith(q + "/") for p in a[1] for q in b[1])
+
+
+def _label(scope: tuple[str, frozenset[str]]) -> str:
+    return scope[0] + (f" ({', '.join(sorted(scope[1])[:3])})" if scope[1] else "")
+
+
+def captured(calls: list[tuple[int | None, bool, Call]], classes: dict[str, dict],
+             writes: dict[str, bool]) -> list[CapturedCall]:
+    """Calls to systems the sandbox lacks, from (turn, in_task, call) in order;
+    `classes` and `writes` are what classify-calls found.
+
+    A replay refuses every write the candidate tries, so the world it meets is
+    the one at the task's start. Per system, a read is played back only when it
+    shows that world: after the session's last write to it before the task, and
+    before the task's own first write to it. Outside that window it is kept but
+    `withheld`. A write that failed changed nothing; writes themselves are never
+    played back (their inputs can carry the original's work)."""
+    rows = []
+    for turn, in_task, call in calls:
+        cmd = command_of(call)
+        ext = rules.outside(call.name, call.action, cmd)
+        if ext is None and (f := classes.get(call.id)) and f.get("outside", True) and f.get("kind", "none") != "none":
+            ext = External(f["kind"], f.get("what") or f["kind"], bool(f.get("write")))
+        if ext is None or handles_credentials(call):
+            continue  # not outside; or a recording that would carry credentials, which no task ships
+        write = writes.get(call.id, ext.write)
+        rows.append((turn, in_task, call, ext, write, _scope(ext, call)))
+    changed: dict[str, list] = {}  # system -> the writes that changed it: (index, in_task, scope)
+    for i, (_, in_task, call, _, write, scope) in enumerate(rows):
+        if write and not call.is_error:
+            changed.setdefault(scope[0], []).append((i, in_task, scope))
+    out = []
+    for i, (turn, in_task, call, ext, write, scope) in enumerate(rows):
+        withheld = ""
+        if not write:
+            mine = changed.get(scope[0], ())
+            after = next((w for w in mine if w[1] and w[0] < i and _overlap(w[2], scope)), None)
+            before = next((w for w in mine if not w[1] and w[0] > i and _overlap(w[2], scope)), None)
+            if after:
+                withheld = f"after the task's own write to {_label(after[2])}"
+            elif before:
+                withheld = f"before a later write to {_label(before[2])} earlier in the session"
+        out.append(CapturedCall(
+            tool_id=call.id, turn=turn, in_task=in_task, kind=ext.kind, detail=ext.detail, write=write,
+            state_dependent=withheld.startswith("after"), error=call.is_error,
+            call=rules.redact((cmd or rules.as_json(call.input))[:300]), result_chars=len(call.result or ""),
+            withheld=withheld))
+    return out
+
+
+# --- the spec ---------------------------------------------------------------------------
+
+def _loose_writes(calls: list[Call], snap: Snapshot) -> list[str]:
+    """Files the task wrote outside every checkout (a plan in a temp folder)."""
+    out = []
+    for c in calls:
+        i = c.input if isinstance(c.input, dict) else {}
+        path = i.get("file_path") or i.get("filePath") or i.get("path")
+        if c.action == "file_write" and not c.is_error and isinstance(path, str) and path.startswith("/") \
+                and not snap.holding(os.path.normpath(path)):
+            out.append(os.path.normpath(path))
+    return out
+
+
+def draft(doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], present: Callable[[str, str], bool],
+          classes: dict[str, dict], writes: dict[str, bool]) -> TaskSpec:
+    """The task's spec, from its session and its snapshot. `present` says
+    whether a commit has a path; `classes` and `writes` are what
+    classify-calls found about the session's calls."""
+    turns = doc.turns(openings)
+    span = doc.span(cand.agent_id, cand.first_request_id, cand.last_request_id, openings)
+    if cand.agent_id == "main":
+        by_id = {t.request_id: t for t in turns}
+        first, last = by_id[cand.first_request_id], by_id[cand.last_request_id]
+        mine = turns[first.idx: last.idx + 1]
+        text = first.user
+        prefix = Prefix(cand.session_id, "main", cand.first_request_id, first.idx,
+                        sum(len(t.user) + len(t.agent) for t in turns[: first.idx]))
+        script = replay_script(turns, mine)
+        turn_of = lambda c: max((t.idx for t in turns if t.ts is not None and c.ts is not None and t.ts <= c.ts), default=None)
+        calls = [(turn_of(c), False, c) for c in span.before] + [(turn_of(c), True, c) for c in span.task]
+        final = next((t.agent for t in reversed(mine) if t.agent.strip()), "")
+    else:
+        run = doc.run(cand.agent_id)
+        text = run.brief
+        prefix = Prefix(cand.session_id, cand.agent_id, None, 0, 0)
+        script = []
+        calls = [(None, True, c) for c in span.task]
+        final = run.report
+    task_calls = [c for _, in_task, c in calls if in_task]
+    if cand.task_type in CODE_TYPES and snap.reference:
+        reference = Reference("code", "snapshot", snap.reference)
+    else:
+        files = sorted({*(snap.ended or {}), *_loose_writes(task_calls, snap)})
+        reference = Reference("text", "raw", {"final_answer": rules.redact(final), "final_answer_chars": len(final),
+                                              "files": files})
+    return TaskSpec(
+        spec_version=SPEC_VERSION, task_type=cand.task_type, repo=snap.repo,
+        source=Source(cand.session_id, cand.agent_id, cand.first_request_id, cand.last_request_id, cand.turns,
+                      cand.labels, snap.key),
+        input=Input(rules.redact(text), [Issue(i.kind, rules.redact(i.detail)) for i in input_issues(text, snap, present)]),
+        prefix=prefix, replay=script, captured_calls=captured(calls, classes, writes), reference=reference,
+        provenance=Provenance("draft", f"draft v{DRAFT_VERSION}"))

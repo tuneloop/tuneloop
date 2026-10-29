@@ -513,6 +513,22 @@ def lines(jsonl):
     return [json.loads(line) for line in jsonl.splitlines()]
 
 
+def test_the_task_phase_keeps_the_text_files_it_changed_as_they_ended(drv, tmp_path):
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    make_repo(app, {"a.md": "# A\n", "b.md": "# B\n", "keep.md": "same\n"})
+    git(app, "tag", "start")
+    big = "x" * (300 * 1024)
+    task = numbered(
+        {"kind": "edit", "tool": "Edit", "path": str(app / "a.md"), "old": "# A", "new": "# A, written"},
+        sh("rm b.md"),
+        {"kind": "write", "tool": "Write", "path": str(app / "docs" / "new.md"), "content": "new\n"},
+        {"kind": "write", "tool": "Write", "path": str(app / "blob.bin"), "content": "a\u0000b"},
+        {"kind": "write", "tool": "Write", "path": str(app / "big.txt"), "content": big},
+    )
+    out = drive(root, {**plan(app, task, [checkout(app)], phase="task"), "task_checkout": str(app)})
+    assert json.loads(out["ended.json"]) == {"a.md": "# A, written\n", "docs/new.md": "new\n"}
+
+
 def test_the_phase_before_the_task_then_the_task_itself_end_to_end(drv, tmp_path):
     root, app, notes = tmp_path / "rerun", tmp_path / "app", tmp_path / "home" / "notes.md"
     first = make_repo(app, {"a.py": "x = 1\n", "b.py": "b = 1\n"})

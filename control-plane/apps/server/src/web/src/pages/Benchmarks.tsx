@@ -233,7 +233,12 @@ function DatasetList({ onOpen }: { onOpen: (id: string) => void }) {
                   <span className="font-mono text-[12px]">{d.createdAt.slice(0, 10)}</span>
                   <span className="text-muted-fg"> · {d.createdBy?.name || d.createdBy?.email || '—'}</span>
                 </td>
-                <td className={cn(td, 'text-right font-mono text-[12px]')}>${d.spentUsd.toFixed(2)}</td>
+                <td
+                  className={cn(td, 'text-right font-mono text-[12px]')}
+                  title={`$${d.spentUsd.toFixed(2)} labelling · $${d.modelSpentUsd.toFixed(2)} on the mining model`}
+                >
+                  ${(d.spentUsd + d.modelSpentUsd).toFixed(2)}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -376,7 +381,8 @@ function DatasetPage({ id, onBack }: { id: string; onBack: () => void }) {
         <h2 className="font-heading text-[19px] font-semibold">{d.name}</h2>
         <StatusBadge status={d.status} />
         <span className="text-[13px] text-muted-fg">
-          {d.size} tasks · {progress(d)} · ${d.spentUsd.toFixed(2)} labelling
+          {d.size} tasks · {progress(d)} · ${d.spentUsd.toFixed(2)} labelling · ${d.modelSpentUsd.toFixed(2)} on the
+          mining model
         </span>
         {failure && transient(failure) ? <Reconnecting /> : null}
       </div>

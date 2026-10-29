@@ -1,0 +1,149 @@
+"""The mining model through the gateway, against a local server that answers as
+the gateway's Messages endpoint streams."""
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from tuneloop_mining.llm import Model, ModelError
+
+TOOL = {"name": "answer", "description": "d", "input_schema": {"type": "object", "properties": {"x": {"type": "integer"}}}}
+
+
+def stream(*blocks, stop="tool_use", usage=(100, 20, 60, 10)):
+    """The gateway's stream of one reply: `blocks` are ("text", str), ("thinking", str) or ("tool", name, input)."""
+    inp, out, read, wrote = usage
+    events = [("message_start", {"type": "message_start", "message": {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "m", "content": [], "stop_reason": None,
+        "usage": {"input_tokens": inp, "output_tokens": 1, "cache_read_input_tokens": read,
+                  "cache_creation_input_tokens": wrote}}}), ("ping", {"type": "ping"})]
+    for i, b in enumerate(blocks):
+        if b[0] == "tool":
+            start, delta = {"type": "tool_use", "id": f"t{i}", "name": b[1], "input": {}}, \
+                [{"type": "input_json_delta", "partial_json": json.dumps(b[2])[:5]},
+                 {"type": "input_json_delta", "partial_json": json.dumps(b[2])[5:]}]
+        elif b[0] == "thinking":
+            start, delta = {"type": "thinking", "thinking": ""}, [{"type": "thinking_delta", "thinking": b[1]}]
+        else:
+            start, delta = {"type": "text", "text": ""}, [{"type": "text_delta", "text": b[1]}]
+        events.append(("content_block_start", {"type": "content_block_start", "index": i, "content_block": start}))
+        events += [("content_block_delta", {"type": "content_block_delta", "index": i, "delta": d}) for d in delta]
+        events.append(("content_block_stop", {"type": "content_block_stop", "index": i}))
+    events += [("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": out}}),
+               ("message_stop", {"type": "message_stop"})]
+    return 200, "".join(f"event: {e}\ndata: {json.dumps(d)}\n\n" for e, d in events)
+
+
+def refused(message, status=400):
+    return status, {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+
+
+@pytest.fixture
+def gateway():
+    """A gateway that answers each request with the next reply, and keeps what it was sent."""
+    replies, sent = [], []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            sent.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
+            status, reply = replies.pop(0)
+            text = reply if isinstance(reply, str) else json.dumps(reply)
+            self.send_response(status)
+            self.send_header("content-type", "text/event-stream" if isinstance(reply, str) else "application/json")
+            self.send_header("content-length", str(len(text.encode())))
+            self.end_headers()
+            self.wfile.write(text.encode())
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", replies, sent
+    server.shutdown()
+
+
+def model(url, dataset="d1"):
+    return Model(url, "tl_sk_mining", "bedrock/claude-opus-5-5", dataset=dataset, backoff=0)
+
+
+def test_an_answer_is_the_tool_calls_input_asked_on_the_mining_key_for_the_dataset(gateway):
+    url, replies, sent = gateway
+    replies.append(stream(("thinking", "hmm"), ("text", "here"), ("tool", "answer", {"x": 3})))
+    got = model(url).structured("sys", ["session", "", "files"], "the task", TOOL, effort="low", max_tokens=8000)
+    assert got.data == {"x": 3}
+    assert (got.usage.input, got.usage.output, got.usage.cache_read, got.usage.cache_write) == (100, 20, 60, 10)
+    req = sent[0]
+    assert req["path"] == "/v1/messages"
+    assert req["headers"]["x-api-key"] == "tl_sk_mining"
+    assert req["headers"]["x-tuneloop-dataset"] == "d1"
+    assert req["headers"]["anthropic-version"] == "2023-06-01"
+    body = req["body"]
+    assert body["model"] == "bedrock/claude-opus-5-5"
+    assert body["tool_choice"] == {"type": "auto"}, "Opus refuses a forced tool while it thinks"
+    assert body["output_config"] == {"effort": "low"}
+    assert (body["stream"], body["max_tokens"], body["tools"]) == (True, 8000, [TOOL])
+    content = body["messages"][0]["content"]
+    assert [b["text"] for b in content] == ["session", "files", "the task"], "an empty context block is left out"
+    assert [("cache_control" in b) for b in content] == [True, True, False]
+    assert "cache_control" in body["system"][0]
+
+
+def test_a_reply_without_the_tool_call_is_asked_again_once(gateway):
+    url, replies, _ = gateway
+    replies += [stream(("text", "here you go"), stop="end_turn"), stream(("tool", "answer", {"x": 1}))]
+    got = model(url).structured("sys", [], "p", TOOL)
+    assert got.data == {"x": 1}
+    assert got.usage.input == 200, "both replies were paid for"
+    replies += [stream(("text", "no"), stop="end_turn"), stream(("text", "still no"), stop="end_turn")]
+    with pytest.raises(ModelError, match="without calling answer"):
+        model(url).structured("sys", [], "p", TOOL)
+
+
+def test_a_reply_cut_off_at_its_limit_gets_twice_the_room(gateway):
+    url, replies, sent = gateway
+    replies += [stream(("text", "long"), stop="max_tokens"), stream(("tool", "answer", {"x": 2}))]
+    assert model(url).structured("sys", [], "p", TOOL, max_tokens=1000).data == {"x": 2}
+    assert sent[1]["body"]["max_tokens"] == 2000
+
+
+def test_a_refusal_is_an_error_not_an_answer(gateway):
+    url, replies, _ = gateway
+    replies.append(stream(("text", "I can't help with that"), stop="refusal"))
+    with pytest.raises(ModelError, match="declined"):
+        model(url).structured("sys", [], "p", TOOL)
+
+
+def test_a_model_that_takes_no_effort_is_asked_without_it(gateway):
+    url, replies, sent = gateway
+    replies += [refused("output_config.effort: not supported by this model"), stream(("tool", "answer", {"x": 5}))]
+    assert model(url).structured("sys", [], "p", TOOL, effort="high").data == {"x": 5}
+    assert "output_config" not in sent[1]["body"]
+
+
+def test_an_overloaded_gateway_is_asked_again_and_a_bad_request_is_not(gateway):
+    url, replies, sent = gateway
+    replies += [refused("busy", 529), stream(("tool", "answer", {"x": 6}))]
+    assert model(url).structured("sys", [], "p", TOOL).data == {"x": 6}
+    replies.append(refused("messages: field required"))
+    with pytest.raises(ModelError, match="400.*field required"):
+        model(url).structured("sys", [], "p", TOOL)
+    assert len(sent) == 3
+
+
+def test_an_error_inside_the_stream_is_an_error(gateway):
+    url, replies, _ = gateway
+    replies.append((200, 'event: error\ndata: {"type": "error", "error": {"type": "api_error", "message": "upstream died"}}\n\n'))
+    with pytest.raises(ModelError, match="upstream died"):
+        model(url).structured("sys", [], "p", TOOL)
+
+
+def test_the_setup_check_asks_once_with_no_dataset(gateway):
+    url, replies, sent = gateway
+    replies.append(stream(("text", "OK"), stop="end_turn"))
+    model(url, dataset=None).ping()
+    assert "x-tuneloop-dataset" not in sent[0]["headers"]
+    assert sent[0]["body"]["max_tokens"] <= 16

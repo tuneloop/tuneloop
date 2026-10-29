@@ -714,7 +714,10 @@ export interface DatasetListItem {
   size: number
   status: DatasetStatus
   error: string | null
+  /** What labelling its sessions cost, on the organization's classifier. */
   spentUsd: number
+  /** What its mining model's calls cost, as the gateway priced them. */
+  modelSpentUsd: number
   createdAt: string
   finishedAt: string | null
   createdBy: { id: string; name: string | null; email: string } | null
@@ -822,7 +825,11 @@ export interface SandboxSetup {
   /** An image of the organization's own; null starts sandboxes from ours. */
   baseImage: string | null
   maxSandboxes: number
-  /** The mining service's last check that the provider answers, and what failed. */
+  /** The gateway model every mining step asks; null for a setup saved before there was one. */
+  miningModel: string | null
+  /** Whether a Mining key is stored. The key itself is never sent back. */
+  hasMiningKey: boolean
+  /** The mining service's last check that the provider and the model answer, and what failed. */
   checkedAt: string | null
   checkError: string | null
   updatedAt: string
@@ -832,6 +839,8 @@ export interface SandboxShown {
   /** What this deployment offers, then Modal, which every deployment does. */
   offered: SandboxProvider[]
   setup: SandboxSetup | null
+  /** The models mining may ask: the published configuration's, on credentials of its own. */
+  miningModels: string[]
 }
 
 export interface SandboxInput {
@@ -842,6 +851,8 @@ export interface SandboxInput {
   /** Left out, sandboxes start from ours. */
   baseImage?: string
   maxSandboxes?: number
+  /** One of `miningModels`. */
+  miningModel: string
 }
 
 export const sandbox = {

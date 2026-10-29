@@ -1,7 +1,8 @@
-"""The snapshot worker: `python -m tuneloop_mining snapshot`.
+"""The mining worker: `python -m tuneloop_mining snapshot`.
 
-Each pass checks the sandbox setups saved since it last looked, then claims a
-task (`db.claim_task`) and takes it through:
+Each pass checks the setups saved since it last looked (the sandbox provider
+answers; the mining model answers on its key), then claims a task to
+snapshot (`db.claim_task`) and takes it through:
 
   document  the session's stored document, and which of its requests open a
             turn, for the task's span
@@ -14,6 +15,18 @@ task (`db.claim_task`) and takes it through:
 
 A task the evidence can't place is `dropped` with the reason; one whose run
 broke is `failed`, and tried again up to its cap.
+
+Then it claims a snapshotted task to draft (`db.claim_draft`), in an
+organization that has chosen its mining model, and takes it through:
+
+  calls     what the session's calls reached that the rules can't tell
+            (`outside.py`), asked of the model once per session and call
+  draft     the task's spec (`draft.py`), kept when it changed
+  curate    a text task's reference (`curate.py`), written again only when
+            its draft changed
+
+Model calls go through the gateway (`llm.py`), on the organization's Mining
+key, each tagged with the dataset the claim came from.
 """
 
 from __future__ import annotations
@@ -26,15 +39,20 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from . import db, image, sandbox, snapshot
+from . import db, image, outside, sandbox, snapshot
 from .blobs import Blobs
+from .curate import CURATE_VERSION, curate
+from .draft import DRAFT_VERSION, Candidate, Snapshot, draft
+from .llm import Model, ModelError, Usage
 from .mirror import Mirrors
 from .plan import build_plan
 from .sealed import ConfigKey
 from .session import Document, SpanError, unix
-from .start import StartError, resolve
+from .spec import Provenance
+from .start import StartError, home_of, resolve
 
 VERSION = snapshot.VERSION
+SETTLE_S = 60  # a key the control plane minted reaches the gateway on its next reconcile pass, every 30s
 
 
 @dataclass
@@ -45,11 +63,14 @@ class Settings:
     base_image: str = ""
     router: str = "router"
     mirror_every_s: int = 600
+    # The gateway the mining model is asked through; none: no drafting.
+    gateway_url: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
         return cls(database_url=os.environ["DATABASE_URL"], mirror_dir=os.environ.get("ROUTER_MIRROR_DIR", "mirrors"),
-                   base_image=os.environ.get("SANDBOX_BASE_IMAGE", ""), router=os.environ.get("ROUTER_BIN", "router"))
+                   base_image=os.environ.get("SANDBOX_BASE_IMAGE", ""), router=os.environ.get("ROUTER_BIN", "router"),
+                   gateway_url=os.environ.get("TUNELOOP_GATEWAY_URL", ""))
 
 
 @dataclass
@@ -109,7 +130,7 @@ def snapshot_one(conn, task: db.Task, settings: Settings, github, blobs: Blobs, 
     def finish(status: str, reasons: list[str], **fields) -> str:
         db.finish_task(conn, task, status=status, reasons=reasons, seconds=round(time.time() - t0, 1),
                        ref=fields.get("ref"), state=fields.get("state"), reference=fields.get("reference"),
-                       summary=fields.get("summary"), session_key=fields.get("session_key"))
+                       ended=fields.get("ended"), summary=fields.get("summary"), session_key=fields.get("session_key"))
         return f"{name}: {status}" + (f" ({'; '.join(reasons)[:200]})" if reasons else "")
 
     try:
@@ -157,7 +178,7 @@ def snapshot_one(conn, task: db.Task, settings: Settings, github, blobs: Blobs, 
         summary = {**v["summary"], "start": {"how": start.how, "guessed": start.guessed, "dirty": start.dirty,
                                               "commit": start.commit, "repo": start.repo, "path": start.path}}
         return finish(v["status"], v["reasons"], ref=ran["ref"], state=snapshot.state_of(ran, blobs),
-                      reference=reference, summary=summary, session_key=session_key)
+                      reference=reference, ended=snapshot.ended_of(ran, blobs), summary=summary, session_key=session_key)
     except Exception as e:
         return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
 
@@ -190,14 +211,93 @@ def _session_snapshot(conn, task, provider, base, start, started, key) -> tuple[
     return "ok", ref
 
 
-def check_setups(conn, key: ConfigKey | None, provider_of=provider_for_setup) -> None:
-    """Each setup saved since the last check: does its provider answer?"""
-    for setup in db.unchecked(conn):
+def model_for_setup(setup: db.Setup, key: ConfigKey | None, settings: Settings, dataset: str | None) -> Model:
+    """The organization's mining model, on its Mining key, through the gateway."""
+    if not setup.mining_model or not setup.mining_key:
+        raise ModelError("no mining model chosen: pick one on the Benchmarks tab")
+    if key is None:
+        raise ModelError("TUNELOOP_CONFIG_KEY is not set, so the Mining key cannot be opened")
+    if not settings.gateway_url:
+        raise ModelError("TUNELOOP_GATEWAY_URL is not set")
+    return Model(settings.gateway_url, key.open(setup.mining_key, setup.org_id), setup.mining_model, dataset=dataset)
+
+
+def check_setups(conn, key: ConfigKey | None, settings: Settings, provider_of=provider_for_setup,
+                 model_of=model_for_setup) -> None:
+    """Each setup saved since the last check, once its key can be live: does
+    its provider answer, and does its mining model?"""
+    for setup in db.unchecked(conn, settle_s=SETTLE_S):
+        problems = []
         try:
             provider_of(setup, key).check()
-            db.checked(conn, setup.org_id, None)
         except Exception as e:
-            db.checked(conn, setup.org_id, f"{type(e).__name__}: {e}"[:500])
+            problems.append(f"{type(e).__name__}: {e}")
+        if not setup.mining_model or not setup.mining_key:
+            problems.append("no mining model chosen: pick one on the Benchmarks tab")
+        else:
+            try:
+                model_of(setup, key, settings, None).ping()
+            except Exception as e:
+                problems.append(f"the mining model: {type(e).__name__}: {e}")
+        db.checked(conn, setup.org_id, "; ".join(problems)[:500] or None)
+
+
+def draft_one(conn, job: db.DraftJob, settings: Settings, blobs: Blobs, key: ConfigKey | None,
+              model_of=model_for_setup) -> str:
+    """Take one claimed task through classify-calls, draft and curate. A log line."""
+    name = f"{job.org_id} {job.session_id} {job.agent_id} {job.first_request_id}"
+    t0, used = time.time(), Usage()
+
+    def finish(status: str, reasons: list[str]) -> str:
+        db.finish_draft(conn, job, status=status, reasons=reasons, input_tokens=used.input + used.cache_read + used.cache_write,
+                        output_tokens=used.output, seconds=round(time.time() - t0, 1))
+        return f"{name}: draft {status}" + (f" ({'; '.join(reasons)[:200]})" if reasons else "")
+
+    try:
+        raw = db.document(conn, job.org_id, job.session_id)
+        row = db.snapshot_row(conn, job.org_id, job.snapshot_key)
+        if raw is None or row is None:
+            return finish("dropped", ["the session's document or the task's snapshot is gone"])
+        doc = Document(raw)
+        ids = [e["requestId"] for e in doc.events if e.get("kind") == "user" and e.get("requestId")]
+        openings = db.openings(conn, job.org_id, ids)
+        start, state = (row["summary"] or {}).get("start") or {}, row["state"] or {}
+        root = start["path"]
+        cwd = (doc.git.get("start") or {}).get("cwd") or doc.project.get("cwd") or root
+        snap = Snapshot(job.snapshot_key, start["repo"], root, cwd, state, row["reference"], row["ended"])
+        mirror = Mirrors(settings.mirror_dir, job.org_id).named(start["repo"])
+        # Trees only, which a partial clone holds whole: nothing is fetched.
+        present = lambda base, rel: bool(mirror and mirror.git("ls-tree", base, "--", rel).strip())
+        setup = db.setup(conn, job.org_id)
+        model = model_of(setup, key, settings, job.dataset_id)
+
+        with db.session_lock(conn, job.org_id, job.session_id):
+            have = db.findings(conn, job.org_id, job.session_id)
+            found = outside.classify(model, outside.Project(sorted(snap.checkouts), home_of(root), cwd, start["repo"]),
+                                     doc.calls, have.classified, have.judged)
+            db.save_findings(conn, job.org_id, job.session_id, setup.mining_model, found)
+        used = used.add(found.usage)
+        if found.failed:
+            return finish("failed", ["classify-calls: " + f for f in found.failed[:3]])
+        have = db.findings(conn, job.org_id, job.session_id)
+
+        cand = Candidate(job.session_id, job.agent_id, job.first_request_id, job.last_request_id, job.task_type,
+                         job.turns, job.labels)
+        spec = draft(doc, cand, snap, openings, present, have.classes, have.writes)
+        db.save_draft(conn, job.org_id, job.task_key, spec)
+        drafted = db.latest_draft(conn, job.org_id, job.task_key, stage="draft")
+        if spec.reference.kind == "text":
+            done = db.latest_draft(conn, job.org_id, job.task_key, stage="curated")
+            if not done or done.parent_version != drafted.version:
+                spec.reference, cost = curate(model, spec, doc, doc.turns(openings), snap, blobs)
+                used = used.add(cost)
+                spec.provenance = Provenance("curated", f"curate v{CURATE_VERSION}", setup.mining_model)
+                db.save_draft(conn, job.org_id, job.task_key, spec, parent=drafted.version)
+        return finish("ok", [])
+    except SpanError as e:
+        return finish("dropped", [str(e)])
+    except Exception as e:  # one task's failure is reported, not the end of the others; tried again up to its cap
+        return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
 
 
 def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = False, parallel: int = 1,
@@ -207,14 +307,18 @@ def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = Fa
     def loop() -> None:
         conn = db.connect(settings.database_url)
         while True:
-            check_setups(conn, key)
+            check_setups(conn, key, settings)
             task = db.claim_task(conn, version=VERSION)
-            if task is None:
+            if task is not None:
+                print(snapshot_one(conn, task, settings, github, blobs, key), flush=True)
+            job = db.claim_draft(conn, draft_version=DRAFT_VERSION, snapshot_version=VERSION) \
+                if settings.gateway_url else None
+            if job is not None:
+                print(draft_one(conn, job, settings, blobs, key), flush=True)
+            if task is None and job is None:
                 if once:
                     return
                 time.sleep(interval)
-                continue
-            print(snapshot_one(conn, task, settings, github, blobs, key), flush=True)
 
     threads = [threading.Thread(target=loop, daemon=True) for _ in range(parallel)]
     for t in threads:

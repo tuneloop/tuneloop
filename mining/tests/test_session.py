@@ -86,3 +86,36 @@ def test_a_result_is_the_text_the_model_saw():
     assert result_text([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]) == "a\nb"
     assert result_text({"stdout": "out", "stderr": "err"}) == "out\nerr"
     assert result_text(None) == ""
+
+
+def test_turns_open_at_the_developers_messages_and_hold_the_main_threads_calls_and_last_words():
+    d = document()
+    d["events"].insert(2, {"kind": "assistant", "ts": ts(3), "isSidechain": False,
+                           "blocks": [{"type": "text", "text": "a.py sets x"}]})
+    turns = Document(d).turns(OPENINGS)
+    assert [(t.idx, t.request_id) for t in turns] == [(0, "r1"), (1, "r2"), (2, "r3")]
+    assert [t.user for t in turns] == ["look", "fix it", "docs"]
+    assert turns[0].agent == "a.py sets x"
+    assert [ids(t.calls) for t in turns] == [["c1"], ["c2", "c3"], ["c5"]], "a subagent's calls are its run's"
+
+
+def test_a_turn_reads_what_the_developer_wrote_without_reminders():
+    d = document()
+    d["events"][0]["blocks"] = [{"type": "text", "text": "<system-reminder>\nnotes\n</system-reminder>"},
+                                {"type": "text", "text": "look   \nat it"}]
+    assert Document(d).turns(OPENINGS)[0].user == "look\nat it"
+
+
+def test_a_message_that_opens_no_turn_or_that_a_rewind_left_is_not_a_turn():
+    d = document()
+    d["events"][2]["abandoned"] = True
+    assert [t.request_id for t in Document(d).turns({"r1", "r3"})] == ["r1", "r3"]
+    assert [t.request_id for t in Document(d).turns(OPENINGS)] == ["r1", "r3"]
+
+
+def test_a_subagents_run_is_its_brief_its_calls_and_its_report():
+    d = document()
+    d["events"].insert(6, {"kind": "assistant", "agentId": "ag1", "ts": ts(14), "isSidechain": True,
+                           "blocks": [{"type": "text", "text": "looks fine"}]})
+    run = Document(d).run("ag1")
+    assert (run.brief, run.report, ids(run.calls), run.spawn.id) == ("review", "looks fine", ["c4"], "c3")

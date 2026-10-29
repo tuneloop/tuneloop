@@ -153,3 +153,10 @@ def test_the_task_runs_in_the_checkout_the_replay_says_and_is_judged_there():
     assert json.loads(box.files["/rerun/plan.json"])["task_checkout"] == "/r/.claude/worktrees/fix"
     v = snapshot.verdict(p, ran, "coding:implement", evidence_of=lambda files: {"kept": 1.0, "lines": 2})
     assert any("do not fit the starting tree" in r for r in v["reasons"]), v["reasons"]
+
+
+def test_the_files_a_task_changed_are_kept_as_they_ended_whatever_its_type(tmp_path):
+    ran = {"before": {}, "task": {"ended.json": json.dumps({"docs/a.md": "# A\n"}).encode()}}
+    got = snapshot.ended_of(ran, LocalBlobs(tmp_path))
+    assert LocalBlobs(tmp_path).get(got["docs/a.md"]) == b"# A\n"
+    assert snapshot.ended_of({"before": {}, "task": {}}, LocalBlobs(tmp_path)) == {}

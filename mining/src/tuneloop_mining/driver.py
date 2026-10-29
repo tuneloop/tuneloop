@@ -626,6 +626,29 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
     return outside
 
 
+ENDED_MAX = 256 * 1024
+
+
+def ended(home, names):
+    """{rel: text} of the files the task changed, as they ended: what a text
+    task's reference is written from. Text files only, each at most
+    ENDED_MAX bytes."""
+    out = {}
+    for rel in names:
+        try:
+            with open(os.path.join(home, rel), "rb") as f:
+                data = f.read(ENDED_MAX + 1)
+        except OSError:
+            continue
+        if len(data) > ENDED_MAX or b"\0" in data:
+            continue
+        try:
+            out[rel] = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return out
+
+
 def main():
     # the checkouts sit at the developer's own paths: outside a sandbox (whose image carries MARKER) they could be
     # real repos, which `prepare` would reset
@@ -670,6 +693,8 @@ def main():
     if start.get(home) and end.get(home):
         with open(os.path.join(OUT, "reference.patch"), "w") as f:
             f.write(git(home, "diff", "--binary", "--no-color", "--no-renames", start[home], end[home]).stdout)
+        names = git(home, "diff", "--name-only", "--no-renames", "--diff-filter=d", start[home], end[home]).stdout.split("\n")
+        json.dump(ended(home, [n for n in names if n]), open(os.path.join(OUT, "ended.json"), "w"))
     others = {root: git(root, "diff", "--name-only", "--no-renames", start[root], end[root]).stdout.split()
               for root in end if root != home and start.get(root) and start[root] != end[root]}
     json.dump({"cwd": state["cwd"], "checkout": home, "made": made, "start": start, "end": end,

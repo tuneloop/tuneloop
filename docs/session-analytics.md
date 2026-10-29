@@ -6,12 +6,13 @@ Background, measurements and the reasoning behind each decision are in
 `~/projects/newCo-X/docs/oss_plan.md` and the discussion of 2026-10-22. This
 document is the plan of record.
 
-Status (2026-10-28):
+Status (2026-10-29):
 - **Built:** E0; E2; E3's Sessions tab, without the analysis; E4's GitHub App
   and repo mirror, ahead of the rest of E4.
-- **E7, under way:** datasets are mined on demand up to candidate tasks, and
-  each task's snapshot is made in a sandbox (E5's driver, the `mining/`
-  service). Each session's starting-state evidence is in review (PR #89).
+- **E7, under way:** datasets are mined on demand up to candidate tasks, each
+  task's snapshot is made in a sandbox (E5's driver, the `mining/` service),
+  and each snapshotted task is drafted, its text reference written by the
+  organization's mining model.
 - **Deferred:** E1 (§5). **Not started:** E6, the rest of E3 and E4.
 - **Next:** E7's "Next steps".
 
@@ -624,10 +625,33 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     yet: Codex tasks are dropped until the rebuild unpacks Codex's `exec`
     envelope (E2's gaps), and so are tasks of a subagent in a worktree of its
     own.
+  - **Drafts** (`mining/`, built 2026-10-29). Each task whose snapshot is ok
+    becomes a task spec, versioned (`tr_task_drafts`, enterprise's
+    `tr_task_drafts` with an organization, and with the snapshot in place of
+    the workspace), in three steps run by the same worker:
+    - *classify-calls* (`outside.py`): the mining model says which of the
+      session's calls the rules can't place reached something the sandbox
+      won't have, and which recorded calls wrote. Per call, so a session's
+      tasks share it (`tr_call_classes`, `tr_call_writes`).
+    - *draft* (`draft.py`): the first message verbatim with what the sandbox
+      can't resolve in it, the session before the task as a pointer (rendered
+      as plain text where an agent reads it), the later messages for the user
+      simulator, the captured calls with their playback windows, and the
+      reference: a code task's is its snapshot's patch.
+    - *curate* (`curate.py`): any other task's reference, written by the model
+      from the whole session and the files the task left (`tr_snapshots.ended`):
+      claims for explore, findings for review, a document for the rest.
+
+    None of enterprise's prefilter drops carry over. **The mining model** is
+    the organization's choice on the Benchmarks tab (`org_sandbox.mining_model`,
+    one the published configuration serves on a credential of its own), asked
+    **through the gateway** on a "Mining" key minted for the admin who saved
+    it, each call tagged with its dataset (`x-tuneloop-dataset`). So the
+    gateway prices it, and a dataset's model spend is summed from `requests`.
+    `router classify` leaves those calls unlabelled.
   - **Next steps (from 2026-10-29), in order:**
-    1. **Review and merge PR #89** and this one. Deploying #89 rebuilds every
-       prod session at version 4; then read the starts back from `sessions`,
-       and how many start dirty.
+    1. **Deploy #89's rebuild** (every prod session at version 4); then read
+       the starts back from `sessions`, and how many start dirty.
     2. **Run it for real, once per provider:** Docker locally (the
        `@pytest.mark.docker` tests), Modal with a token, and the cluster after
        its sandbox node group, namespace and ECR repository are set up
@@ -635,9 +659,9 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        (`mining/sandbox-image/`). Measure what E5's exit asks: how often a
        replay's later reads fit.
     3. **Unpack Codex's `exec` envelope in the rebuild,** so Codex tasks replay.
-    4. **The rest of draft:** input issues, prefix, replay script, captured
-       calls; then `curate`, verify, fix and freeze, then the agent replay
-       runtime.
+    4. **Verify, fix and freeze,** then the agent replay runtime. The LLM
+       verifier runs an agent harness, which needs its own way to the mining
+       model.
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.
