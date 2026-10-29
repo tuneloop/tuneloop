@@ -6,6 +6,7 @@ task's snapshot, and starting the snapshot gives the tree the driver left.
 Skipped unless a Docker daemon answers; it builds a small base image (network
 for its first build)."""
 
+import json
 import subprocess
 import textwrap
 
@@ -97,5 +98,56 @@ def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path
         tagged = box.exec("cd /home/dev/router && git rev-parse -q --verify refs/tags/start", timeout=30)
         assert tagged.code == 0 and tagged.stdout.strip()
         assert box.exec("test -e /rerun", timeout=30).code != 0, "nothing of the replay's own"
+    finally:
+        box.close()
+
+
+def test_a_task_in_a_worktree_the_session_entered_has_its_reference_from_there(tmp_path, base_image):
+    """EnterWorktree under an ignored `.claude/`, as Claude Code makes them:
+    the work is the worktree's, and the main checkout never sees it."""
+    from tuneloop_mining.sandbox import provider_for
+
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    (work / "a.py").write_text("x = 1\n")
+    (work / ".gitignore").write_text(".claude/\n")
+    git(work, "add", "-A")
+    git(work, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "one")
+    commit = git(work, "rev-parse", "HEAD")
+    (tmp_path / "m" / "o1" / "acme").mkdir(parents=True)
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(tmp_path / "m" / "o1" / "acme" / "router.git"))
+
+    wt = "/home/dev/router/.claude/worktrees/fix"
+    doc = Document({
+        "source": "claude-code", "sessionId": "s1", "startedAt": at(0), "project": {"cwd": "/home/dev/router"},
+        "git": {"start": {"source": "claude_code_git_status", "cwd": "/home/dev/router", "branch": "main",
+                          "commit": commit[:7]}},
+        "events": [{"kind": "user", "requestId": "r1", "ts": at(1), "blocks": []},
+                   {"kind": "assistant", "ts": at(2), "blocks": [{"type": "tool_use", "id": "c1"}]},
+                   {"kind": "user", "requestId": "r2", "ts": at(10), "blocks": []},
+                   {"kind": "assistant", "ts": at(11), "blocks": [{"type": "tool_use", "id": "c2"}]}],
+        "toolCalls": [
+            {"id": "c1", "name": "EnterWorktree", "action": "other", "input": {"name": "fix"},
+             "result": {"raw": f"Created worktree at {wt} on branch worktree-fix. The session is now working in the worktree."},
+             "ts": at(2)},
+            {"id": "c2", "name": "Edit", "action": "file_write",
+             "input": {"file_path": f"{wt}/a.py", "old_string": "x = 1", "new_string": "x = 2"},
+             "result": {"raw": "ok"}, "ts": at(11)}]})
+    span = doc.span("main", "r2", "r2", {"r1", "r2"})
+    start = resolve(doc, Mirrors(tmp_path / "m", "o1"), started=1761730000)
+    p = build_plan(doc, span, start)
+    provider = provider_for("docker")
+
+    session_ref, _ = image.session_snapshot(provider, base_image, start, started=1761730000)
+    ran = snapshot.run(provider, session_ref, p)
+    v = snapshot.verdict(p, ran, "coding:implement", evidence_of=lambda files: {"kept": 1.0, "lines": 2})
+    assert json.loads(ran["task"]["task.json"])["checkout"] == wt
+    assert v["status"] == "ok" and "+x = 2" in v["reference"]["patch"], v
+
+    box = provider.start(ran["ref"])
+    try:
+        assert box.exec(f"cat {wt}/a.py", timeout=30).stdout == "x = 1\n", "the task's snapshot: before the task's edit"
+        assert box.exec("cat /home/dev/router/a.py", timeout=30).stdout == "x = 1\n"
     finally:
         box.close()

@@ -84,3 +84,50 @@ def test_a_snapshot_that_keeps_failing_stops_being_tried(conn):
         db.finish_task(conn, t, status="failed", ref=None, reasons=["boom"], state=None, reference=None, summary=None,
                        seconds=0.0, session_key=None)
     assert db.claim_task(conn, version=1, cap_attempts=2).first_request_id == "s1-r2", "one at its cap is passed over"
+
+
+def test_a_sessions_tasks_wait_while_its_snapshot_is_made(conn):
+    """A sibling claimed while its session's snapshot installs would only
+    fail, and fail again, until its attempts run out."""
+    seed(conn)
+    db.claim_task(conn, version=1)
+    assert db.claim_session_snapshot(conn, "o1", "sk", "s1", "docker", [])
+    assert db.claim_task(conn, version=1) is None, "its sibling waits"
+    db.finish_session_snapshot(conn, "o1", "sk", status="ok", ref="img", reasons=[], seconds=1.0)
+    sibling = db.claim_task(conn, version=1)
+    assert sibling.first_request_id == "s1-r2"
+    assert conn.execute("select attempts from tr_snapshots where key = %s", (sibling.key,)).fetchone()[0] == 1
+
+
+def test_a_task_handed_back_keeps_its_attempts(conn):
+    seed(conn, sessions=("s1",))
+    t = db.claim_task(conn, version=1)
+    db.release_task(conn, t, "waiting for its session's snapshot")
+    again = db.claim_task(conn, version=1)
+    assert again.key == t.key
+    assert conn.execute("select attempts from tr_snapshots where key = %s", (t.key,)).fetchone()[0] == 1
+
+
+def test_a_provider_switch_snapshots_the_task_again(conn):
+    """A snapshot is the provider's own: a Docker image id is nothing to Modal."""
+    seed(conn, sessions=("s1",))
+    t = db.claim_task(conn, version=1)
+    db.finish_task(conn, t, status="ok", ref="img", reasons=[], state={}, reference=None, summary={}, seconds=1.0,
+                   session_key="sk")
+    conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = '{}'")
+    again = db.claim_task(conn, version=1)
+    assert (again.first_request_id, again.provider) == ("s1-r1", "modal")
+    assert again.key != t.key
+
+
+def test_the_claim_carries_the_claimed_candidates_own_type(conn):
+    """Candidates of an older labelling share the span's start; the claimed
+    one's type decides which gates run."""
+    conn.execute("insert into tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns, "
+                 "task_type, labels, fingerprint, segmenter_version) values ('o1', 's1', 'main', 's1-r1', 's1-r1', 1, "
+                 "'planning', '{}', 'old', 1)")
+    seed(conn, sessions=("s1",))
+    t = db.claim_task(conn, version=1)
+    assert (t.first_request_id, t.task_type) == ("s1-r1", "coding:implement")
+    stored = conn.execute("select task_type from tr_snapshots where key = %s", (t.key,)).fetchone()[0]
+    assert stored == "coding:implement"

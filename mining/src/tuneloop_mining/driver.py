@@ -26,6 +26,12 @@ Reads /rerun/plan.json, and puts /rerun/shims (the host writes them: shims.py) f
 /rerun/out/: log-<phase>.jsonl (a header line, then a line per step), and before.json, state.json and state/ (phase
 before) or task.json and reference.patch (phase task).
 
+Worktrees are found, not planned: after every step that can make one (EnterWorktree, any command) each checkout's
+`git worktree list` names the new ones, which become checkouts from then on. before.json says which checkout the
+shell is in when the task starts (`task_checkout`); task.json says which one the task's calls changed the most
+(`checkout`), and reference.patch is of that one. A worktree the task itself made is diffed from the commit it was
+made at.
+
 The plan (JSON) is the contract with the host's planner. A field marked "recorded" the driver does not read: it is
 there for the host and the logs.
 
@@ -44,7 +50,8 @@ there for the host and the logs.
   cwd            the shell's folder when the phase starts
   home           where the harness started: the shell's folder when its own is gone, and where exit_worktree goes
                  back to. Defaults to cwd
-  task_checkout  the task's checkout (a checkouts path): reference.patch is what phase task changed in it
+  task_checkout  the checkout the task is expected to work in: the one `start` is tagged on, and the reference's
+                 when the task changes no checkout. The run decides the reference's otherwise (task.json `checkout`)
   base           recorded: the task checkout's commit at the task's start, as the planner resolved it (the `base` tag
                  the driver makes is the checkout's HEAD when phase before ends)
   started        unix seconds: the task's start, the `start` commit's date. Null: now
@@ -139,8 +146,27 @@ class Trees:
 
     def __init__(self, roots):
         self.roots = [r for r in roots if os.path.isdir(os.path.join(r, ".git")) or os.path.isfile(os.path.join(r, ".git"))]
+        # A worktree the replay made, by EnterWorktree or a `git worktree add` of its own: its HEAD when found.
+        self.made = {}
         os.makedirs(IDX, exist_ok=True)
         self.last = {}
+
+    def discover(self):
+        """Each checkout's worktrees that aren't checkouts here yet, however they were made: a command that runs
+        `git worktree add` says so nowhere the planner can read."""
+        known = {os.path.realpath(r) for r in self.roots}
+        for root in list(self.roots):
+            for line in git(root, "worktree", "list", "--porcelain").stdout.splitlines():
+                path = line[len("worktree "):] if line.startswith("worktree ") else None
+                if path and os.path.isdir(path) and os.path.realpath(path) not in known:
+                    known.add(os.path.realpath(path))
+                    self.roots.append(path)
+                    self.made[path] = git(path, "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
+
+    def holding(self, path):
+        """The deepest checkout that holds `path`, or None."""
+        hits = [r for r in self.roots if path == r or path.startswith(r.rstrip("/") + "/")]
+        return max(hits, key=len, default=None)
 
     def env(self, root):
         return {**os.environ, "GIT_INDEX_FILE": os.path.join(IDX, re.sub(r"\W", "_", root))}
@@ -362,8 +388,10 @@ def worktree(step, state):
 
 # --- the run ------------------------------------------------------------------------------
 
-def inside(plan, path):
-    return any(path == c["path"] or path.startswith(c["path"].rstrip("/") + "/") for c in plan["checkouts"])
+def inside(plan, path, trees=None):
+    """In a checkout: one the plan names, or a worktree the replay made (`trees`)."""
+    roots = [c["path"] for c in plan["checkouts"]] + (trees.roots if trees else [])
+    return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
 
 
 def carry(root, base, trees):
@@ -468,11 +496,14 @@ def restore_made(plan, trees):
     return out
 
 
-def mark_start(plan, trees):
+def mark_start(plan, trees, current=None):
     """`start` in each checkout: its tree as it stands now, the session's uncommitted work included, committed on
-    top of HEAD without touching the index or HEAD (what grading diffs the candidate's work from)."""
+    top of HEAD without touching the index or HEAD (what grading diffs the candidate's work from). Tags are shared
+    by a repo's worktrees, so each checkout's own is also its per-worktree `refs/worktree/start`, and `current` (the
+    task's checkout) is tagged last: in a repo with several, `start` is the task's."""
     out = {}
-    for root in trees.roots:
+    current = current or plan.get("task_checkout")
+    for root in sorted(trees.roots, key=lambda r: r == current):
         tree = trees.tree(root)
         head = git(root, "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
         env = {**os.environ, "GIT_AUTHOR_NAME": "replay", "GIT_AUTHOR_EMAIL": "replay@taskreplay",
@@ -482,6 +513,7 @@ def mark_start(plan, trees):
         args = ["commit-tree", tree, "-m", "start"] + (["-p", head] if head else [])
         commit = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, env=env).stdout.strip()
         if commit:
+            git(root, "update-ref", "refs/worktree/start", commit)
             git(root, "tag", "-f", "start", commit)
             if not git(root, "rev-parse", "-q", "--verify", "refs/tags/base").stdout.strip() and head:
                 git(root, "tag", "base", head)
@@ -489,13 +521,14 @@ def mark_start(plan, trees):
     return out
 
 
-def export_state(plan, marks, outside_paths):
+def export_state(plan, marks, outside_paths, trees=None):
     """The starting state, portably: per checkout the files that differ from its base (copied under state/) and the
     ones deleted; the files the session wrote outside every checkout that are still there."""
     state = {"checkouts": {}, "outside": [], "skipped": []}
     dest = os.path.join(OUT, "state")
     for root, m in marks.items():
-        base = git(root, "rev-parse", "-q", "--verify", "refs/tags/base^{commit}").stdout.strip() or m["head"]
+        made = (trees.made if trees else {}).get(root)
+        base = made or git(root, "rev-parse", "-q", "--verify", "refs/tags/base^{commit}").stdout.strip() or m["head"]
         if not base or not m["tree"]:
             continue
         names = git(root, "diff", "--name-status", "--no-renames", base, m["tree"]).stdout.splitlines()
@@ -514,7 +547,7 @@ def export_state(plan, marks, outside_paths):
                 state["skipped"].append(src)
         state["checkouts"][root] = {"files": files, "deleted": deleted, "base": base}
     for path in sorted(set(outside_paths)):
-        if os.path.isfile(path) and os.path.getsize(path) <= MAX_FILE and not inside(plan, path):
+        if os.path.isfile(path) and os.path.getsize(path) <= MAX_FILE and not inside(plan, path, trees):
             os.makedirs(os.path.dirname(os.path.join(dest, "outside", path.lstrip("/"))), exist_ok=True)
             shutil.copyfile(path, os.path.join(dest, "outside", path.lstrip("/")))
             state["outside"].append(path)
@@ -538,13 +571,14 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                 else:
                     status, why = edit(step) if kind == "edit" else patch(step)
                 rec.update(status=status, why=why, path=step.get("path"))
-                if step.get("path") and not inside(plan, step["path"]):
+                if step.get("path") and not inside(plan, step["path"], trees):
                     outside.append(step["path"])
             elif kind == "read":
-                status, why = check_read(step, may_reset=inside(plan, step["path"]))
+                status, why = check_read(step, may_reset=inside(plan, step["path"], trees))
                 rec.update(status=status, why=why, path=step["path"])
             elif kind == "worktree":
                 status, why = worktree(step, state)
+                trees.discover()
                 rec.update(status=status, why=why)
             elif kind == "move":
                 rec_ = carry(step["checkout"], step["to"], trees)
@@ -561,6 +595,7 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                 trees.changed()  # what the edits since the last command changed is theirs, not this command's
                 status, why, rc, output, secs = shell(step, state, faketime)
                 rec.update(status=status, why=why, rc=rc, secs=secs, cwd=state["cwd"])
+                trees.discover()  # a `git worktree add` of the command's own
                 changed = trees.changed()
                 if changed:
                     rec["changed"] = changed
@@ -576,7 +611,7 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                 rec.update(status="skipped", why=f"unknown step {kind}")
         except Exception as e:  # a step the driver could not take is a divergence, not the end of the run
             rec.update(status="diverged", why=f"driver error: {type(e).__name__}: {e}")
-        if rec.get("status") in ("diverged", "resynced") and rec.get("path") and not inside(plan, rec["path"]):
+        if rec.get("status") in ("diverged", "resynced") and rec.get("path") and not inside(plan, rec["path"], trees):
             rec["status"] = "noted"  # outside every checkout (the harness's own files, scratch space): not the tree's state
         rec.setdefault("secs", round(time.time() - t0, 2))
         log.write(json.dumps(rec) + "\n")
@@ -599,31 +634,50 @@ def main():
              "shell": "/usr/bin/zsh" if os.path.exists("/usr/bin/zsh") else "/bin/bash"}
     notes = prepare(plan) if phase == "before" else []
     trees = Trees([c["path"] for c in plan["checkouts"] if not c.get("remove")])
+    trees.discover()  # phase task: the worktrees phase before made are in the snapshot
     trees.changed()
+    there = set(trees.roots)
     with open(os.path.join(OUT, f"log-{phase}.jsonl"), "w") as log:
         log.write(json.dumps({"phase": phase, "prepare": notes, "faketime": bool(faketime and FAKETIME_LIB),
                               "shell": state["shell"]}) + "\n")
         if phase == "task":
             start = {root: trees.tree(root) for root in trees.roots}
         outside = run_steps(plan, plan["steps"], state, trees, log, phase, faketime)
-    trees.roots = [r for r in {*trees.roots, *[c["path"] for c in plan["checkouts"]]} if os.path.isdir(r)]
+    trees.roots = [r for r in dict.fromkeys([*trees.roots, *[c["path"] for c in plan["checkouts"]]]) if os.path.isdir(r)]
+    trees.discover()
     if phase == "before":
+        # Where the task starts: the checkout the shell is in (a worktree entered, a `cd` into one), else the plan's.
+        current = trees.holding(state["cwd"]) or plan["task_checkout"]
         made = restore_made(plan, trees)
-        marks = mark_start(plan, trees)
-        export_state(plan, marks, outside)
-        json.dump({"cwd": state["cwd"], "made": made, "marks": marks},
-                  open(os.path.join(OUT, "before.json"), "w"), indent=1)
+        marks = mark_start(plan, trees, current)
+        export_state(plan, marks, outside, trees)
+        json.dump({"cwd": state["cwd"], "made": made, "marks": marks, "task_checkout": current,
+                   "worktrees": trees.made}, open(os.path.join(OUT, "before.json"), "w"), indent=1)
         return
-    home = plan["task_checkout"]
     end = {root: trees.tree(root) for root in trees.roots}
+    # A worktree the task made starts from the commit it was made at.
+    made = {r: trees.made.get(r) for r in trees.roots if r not in there}
+    for root, head in made.items():
+        start[root] = git(root, "rev-parse", f"{head}^{{tree}}").stdout.strip() if head else ""
+    home = task_checkout(plan, start, end)
     if start.get(home) and end.get(home):
         with open(os.path.join(OUT, "reference.patch"), "w") as f:
             f.write(git(home, "diff", "--binary", "--no-color", "--no-renames", start[home], end[home]).stdout)
     others = {root: git(root, "diff", "--name-only", "--no-renames", start[root], end[root]).stdout.split()
               for root in end if root != home and start.get(root) and start[root] != end[root]}
-    json.dump({"cwd": state["cwd"], "start": start, "end": end, "other_checkouts_changed": others},
-              open(os.path.join(OUT, "task.json"), "w"), indent=1)
+    json.dump({"cwd": state["cwd"], "checkout": home, "made": made, "start": start, "end": end,
+               "other_checkouts_changed": others}, open(os.path.join(OUT, "task.json"), "w"), indent=1)
 
+
+def task_checkout(plan, start, end):
+    """The checkout the task worked in: the one its calls changed the most files in (the deeper on a tie, a
+    worktree inside its repo), else the one it started in. A worktree can be made by a command the planner never
+    reads, so the run decides, not the plan."""
+    changed = {}
+    for root, tree in end.items():
+        if start.get(root) and tree and start[root] != tree:
+            changed[root] = len(git(root, "diff", "--name-only", "--no-renames", start[root], tree).stdout.split())
+    return max(changed, key=lambda r: (changed[r], len(r))) if changed else plan["task_checkout"]
 
 if __name__ == "__main__":
     sys.exit(main())

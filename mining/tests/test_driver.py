@@ -537,7 +537,7 @@ def test_the_phase_before_the_task_then_the_task_itself_end_to_end(drv, tmp_path
         (0, "read", "ok"), (1, "edit", "ok"), (2, "shell", "ok"), (3, "write", "ok"), (4, "write", "ok"), (5, "skip", "skipped")]
     assert log[3]["commit_tree"] == "same"
     after = json.loads(out["before.json"])
-    assert set(after) == {"cwd", "made", "marks"}
+    assert set(after) == {"cwd", "made", "marks", "task_checkout", "worktrees"}
     head = git(app, "rev-parse", "HEAD")
     assert (after["cwd"], after["made"]) == (str(app), {})
     assert {k: after["marks"][str(app)][k] for k in ("head", "start")} == {"head": head, "start": git(app, "rev-parse", "start")}
@@ -569,3 +569,72 @@ def test_the_phase_before_the_task_then_the_task_itself_end_to_end(drv, tmp_path
     git(check, "apply", str(tmp_path / "reference.patch"))
     assert [(check / f).read_text() for f in ("c.py", "d.py")] == ["print('C')\n", "d = 1\n"]
     assert not (check / "b.py").exists()
+
+
+# --- worktrees, however they were made ------------------------------------------------------------
+
+
+def task_phase(root, after, steps, checkouts):
+    """Phase task as the host runs it: from where phase before left the shell and the task's checkout."""
+    return drive(root, {**plan(after["cwd"], steps, checkouts, phase="task"), "task_checkout": after["task_checkout"]})
+
+
+def test_a_worktree_the_harness_made_is_where_the_task_works_and_what_its_reference_is_of(drv, tmp_path):
+    """EnterWorktree under an ignored `.claude/`: the main checkout never sees what is done there."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n", ".gitignore": ".claude/\n"})
+    wt = app / ".claude" / "worktrees" / "fix"
+    checkouts = [checkout(app, reset_to=first)]
+    before = numbered({"kind": "worktree", "tool": "EnterWorktree", "path": str(wt), "branch": "worktree-fix", "created": True})
+    out = drive(root, plan(app, before, checkouts))
+    after = json.loads(out["before.json"])
+    assert after["task_checkout"] == str(wt)
+    assert str(wt) in json.loads(out["state.json"])["checkouts"]
+    assert str(wt) in after["worktrees"]
+
+    task = numbered({"kind": "edit", "tool": "Edit", "path": str(wt / "a.py"), "old": "x = 1", "new": "x = 2"})
+    out = task_phase(root, after, task, checkouts)
+    assert json.loads(out["task.json"])["checkout"] == str(wt)
+    assert "-x = 1\n+x = 2\n" in out["reference.patch"]
+    assert (app / "a.py").read_text() == "x = 1\n"
+    assert [r["status"] for r in lines(out["log-task.jsonl"])[1:]] == ["ok"]
+
+
+def test_a_worktree_a_command_made_is_found_and_the_task_working_there_is_diffed_there(drv, tmp_path):
+    root, app, wt = tmp_path / "rerun", tmp_path / "app", tmp_path / "app-wt"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    checkouts = [checkout(app, reset_to=first)]
+    out = drive(root, plan(app, numbered(sh(f"git worktree add -q -b wt {wt} && cd {wt}")), checkouts))
+    after = json.loads(out["before.json"])
+    assert (after["cwd"], after["task_checkout"]) == (str(wt), str(wt))
+
+    out = task_phase(root, after, numbered(sh("printf 'x = 3\\n' > a.py")), checkouts)
+    assert json.loads(out["task.json"])["checkout"] == str(wt)
+    assert "+x = 3" in out["reference.patch"]
+
+
+def test_a_worktree_the_task_makes_is_diffed_from_where_it_was_made(drv, tmp_path):
+    """Made and written in one command: what it holds beyond its commit is the task's."""
+    root, app, wt = tmp_path / "rerun", tmp_path / "app", tmp_path / "app-new"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    out = task_phase(root, after, numbered(sh(f"git worktree add -q -b new {wt} && cd {wt} && printf 'y\\n' > b.py")),
+                     checkouts)
+    done = json.loads(out["task.json"])
+    assert done["checkout"] == str(wt) and str(wt) in done["made"]
+    assert "+++ b/b.py" in out["reference.patch"] and "a.py" not in out["reference.patch"]
+
+
+def test_start_is_tagged_on_the_tasks_checkout_and_each_worktree_keeps_its_own(drv, tmp_path):
+    """Tags are shared by a repo's worktrees: `start` is the task's, and each
+    checkout's own start is its per-worktree `refs/worktree/start`."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n", ".gitignore": ".claude/\n"})
+    wt = app / ".claude" / "worktrees" / "fix"
+    before = numbered({"kind": "worktree", "tool": "EnterWorktree", "path": str(wt), "branch": "worktree-fix", "created": True},
+                      {"kind": "write", "tool": "Write", "path": str(wt / "n.py"), "content": "n = 1\n"})
+    drive(root, plan(app, before, [checkout(app, reset_to=first)]))
+    assert git(wt, "rev-parse", "start") == git(wt, "rev-parse", "refs/worktree/start")
+    assert git(app, "rev-parse", "refs/worktree/start") != git(wt, "rev-parse", "refs/worktree/start")
+    assert git(wt, "show", "start:n.py") == "n = 1"

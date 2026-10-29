@@ -92,8 +92,11 @@ def provider_for_setup(setup: db.Setup, key: ConfigKey | None):
     return sandbox.provider_for(setup.provider, modal_token_id=setup.modal_token_id, modal_token_secret=secret)
 
 
-def _session_key(base: str, start, tips: dict[str, str]) -> str:
-    body = json.dumps([base, start.repo, start.path, start.commit, sorted(tips.items()), image.RECIPE_VERSION])
+def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str]) -> str:
+    """A session snapshot is the provider's own: another provider, or another
+    Modal workspace, can't start it."""
+    made_by = [setup.provider, setup.modal_token_id or ""] if setup else []
+    body = json.dumps([made_by, base, start.repo, start.path, start.commit, sorted(tips.items()), image.RECIPE_VERSION])
     return hashlib.sha256(body.encode()).hexdigest()[:24]
 
 
@@ -133,10 +136,12 @@ def snapshot_one(conn, task: db.Task, settings: Settings, github, blobs: Blobs, 
         provider = provider_of(setup, key)
         base = (setup.base_image if setup else None) or settings.base_image
         tips = image.tips_at(start.mirror, started)
-        session_key = _session_key(base, start, tips)
+        session_key = _session_key(setup, base, start, tips)
         session_ref = _session_snapshot(conn, task, provider, base, start, started, session_key)
         if session_ref is None:
-            return finish("failed", ["its session's snapshot is being made by another worker"], session_key=session_key)
+            # Not a failure: the claim leaves the session's tasks alone until it's made.
+            db.release_task(conn, task, "waiting for its session's snapshot, which another worker is making")
+            return f"{name}: waiting for its session's snapshot"
         pack = image.needs_pack(start.mirror, plan["needs"], have=[start.commit, *tips.values()])
         ran = snapshot.run(provider, session_ref, plan, pack, labels={"tuneloop.dev/org": task.org_id})
         v = snapshot.verdict(plan, ran, task.task_type,

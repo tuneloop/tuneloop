@@ -26,7 +26,7 @@ from collections import Counter
 from pathlib import Path
 
 from .blobs import Blobs
-from .sandbox.base import Limits, Provider
+from .sandbox.base import Exec, Limits, Provider
 from .shims import SHIMS
 
 VERSION = 1
@@ -42,9 +42,9 @@ class RunError(Exception):
     """The run didn't finish: kept as failed, and tried again."""
 
 
-def _driver_plan(plan: dict, phase: str, cwd: str) -> dict:
+def _driver_plan(plan: dict, phase: str, cwd: str, task_checkout: str | None = None) -> dict:
     return {"phase": phase, "checkouts": plan["checkouts"], "steps": plan[phase], "cwd": cwd, "home": plan["home"],
-            "task_checkout": plan["task_checkout"], "base": plan["base"], "started": plan["started"],
+            "task_checkout": task_checkout or plan["task_checkout"], "base": plan["base"], "started": plan["started"],
             "faketime": plan["faketime"], "redact": plan["redact"]}
 
 
@@ -65,8 +65,9 @@ def _files(tar: bytes) -> dict[str, bytes]:
     return out
 
 
-def _phase(box, plan: dict, phase: str, cwd: str, env: dict | None, timeout: int) -> tuple[Exec, dict[str, bytes]]:
-    box.put("/rerun/plan.json", json.dumps(_driver_plan(plan, phase, cwd)).encode())
+def _phase(box, plan: dict, phase: str, cwd: str, env: dict | None, timeout: int,
+           task_checkout: str | None = None) -> tuple[Exec, dict[str, bytes]]:
+    box.put("/rerun/plan.json", json.dumps(_driver_plan(plan, phase, cwd, task_checkout)).encode())
     ran = box.exec("python3 /rerun/driver.py", timeout=timeout, env=env)
     return ran, _files(box.get_tar("/rerun/out"))
 
@@ -93,7 +94,8 @@ def run(provider: Provider, session_ref: str, plan: dict, pack: bytes = b"", tim
         box.exec("rm -rf /rerun /tmp/tr_message.txt", timeout=120)
         ref = box.snapshot()
         _setup(box)
-        ran, task = _phase(box, plan, "task", after.get("cwd") or plan["cwd"], env, timeout)
+        # Where phase before left the shell, and the checkout it is in: a worktree the session entered or made.
+        ran, task = _phase(box, plan, "task", after.get("cwd") or plan["cwd"], env, timeout, after.get("task_checkout"))
         if ran.code != 0:
             raise RunError(f"the driver failed in the task: {(ran.stderr or ran.stdout)[-400:]}")
     finally:
@@ -180,6 +182,13 @@ def unlanded(ev: dict) -> str | None:
     return None
 
 
+def _changed_paths(rec: dict) -> set[str]:
+    """What a command changed, as paths: its record's `changed` names them by
+    checkout and status (`M a.py`)."""
+    return {root.rstrip("/") + "/" + x.split(" ", 1)[1] for root, changed in (rec.get("changed") or {}).items()
+            for x in changed if " " in x}
+
+
 def start_gate(recs: list[dict], home: str) -> tuple[bool, list[str], list[str]]:
     """(accepted, why not, files left uncertain): is the starting tree right
     where the task looks? A file the replay got wrong before the task stays
@@ -197,14 +206,14 @@ def start_gate(recs: list[dict], home: str) -> tuple[bool, list[str], list[str]]
             elif r["status"] == "resynced":
                 wrong.discard(r["path"])
     touched = {r["path"] for r in recs if r.get("in_task") and r.get("path")}
+    touched |= {p for r in recs if r.get("in_task") for p in _changed_paths(r)}
     misfits, written = [], set()
     for r in (r for r in recs if r.get("in_task")):
         if r.get("path") and mine(r) and r["kind"] in ("read", "edit") and r["status"] == "diverged" and r["path"] not in written:
             misfits.append(r)
         if r["kind"] in ("edit", "write", "patch") and r.get("path"):
             written.add(r["path"])
-        for root, changed in (r.get("changed") or {}).items():
-            written.update(root.rstrip("/") + "/" + x.split(" ", 1)[1] for x in changed)
+        written.update(_changed_paths(r))
     why = []
     if misfits:
         why.append(f"{len(misfits)} of the task's own reads or edits do not fit the starting tree")
@@ -217,7 +226,8 @@ def verdict(plan: dict, ran: dict, task_type: str, evidence_of=None) -> dict:
     """The gates on what the run did: {status (ok | dropped), reasons,
     reference ({patch, files, evidence} or None), summary}."""
     recs, head = _records(ran)
-    home = plan["task_checkout"]
+    # The checkout the task worked in, as the run found it (a worktree is the driver's to find).
+    home = json.loads(ran["task"].get("task.json") or b"{}").get("checkout") or plan["task_checkout"]
     reasons = [n for n in head.get("prepare") or [] if n.startswith(home) and "not in the sandbox's history" in n][:1]
     _, why, uncertain = start_gate(recs, home)
     reasons += why

@@ -28,6 +28,13 @@ def test_a_wrong_file_the_task_reads_fails_unless_something_put_it_back():
     assert snapshot.start_gate(r, H)[0]
 
 
+def test_a_wrong_file_the_task_changes_with_a_script_fails_it():
+    """A command's changes are on its record (`changed`), not a `path`."""
+    r = recs(("read", "diverged", "a.py", False))
+    r.append({"n": 1, "kind": "shell", "status": "ok", "path": None, "in_task": True, "changed": {"/r": ["M a.py"]}})
+    assert snapshot.start_gate(r, H)[0] is False
+
+
 def test_the_tasks_own_first_read_checks_the_start_but_not_after_its_own_edit():
     assert not snapshot.start_gate(recs(("read", "diverged", "a.py", True)), H)[0]
     assert snapshot.start_gate(recs(("edit", "ok", "a.py", True), ("read", "diverged", "a.py", True)), H)[0]
@@ -120,3 +127,29 @@ def test_a_task_runs_before_the_snapshot_and_its_own_calls_after(tmp_path):
     assert row["checkouts"]["/r"]["deleted"] == ["old.py"] and row["cwd"] == "/r/sub"
     assert LocalBlobs(tmp_path).get(row["checkouts"]["/r"]["files"]["a.py"]) == b"x = 2\n"
     assert LocalBlobs(tmp_path).get(row["outside"]["/tmp/notes.md"]) == b"notes\n"
+
+
+def test_the_task_runs_in_the_checkout_the_replay_says_and_is_judged_there():
+    """A worktree the session entered, or made with a command, is the driver's
+    to find: the plan names only where the session started."""
+    before = {"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
+              "before.json": json.dumps({"cwd": "/r/.claude/worktrees/fix", "task_checkout": "/r/.claude/worktrees/fix"}),
+              "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []})}
+    task = {"log-task.jsonl": json.dumps({"phase": "task"}) + "\n"
+            + json.dumps({"n": 1, "turn": 2, "kind": "edit", "status": "diverged", "path": "/r/.claude/worktrees/fix/a.py",
+                          "in_task": True}) + "\n",
+            "task.json": json.dumps({"checkout": "/r/.claude/worktrees/fix"}),
+            "reference.patch": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"}
+    box = Scripted([before, task])
+
+    class Provider:
+        def start(self, image, *, network=False, limits=None, labels=None):
+            return box
+
+    p = {"checkouts": [{"path": "/r"}], "before": [], "task": [{"n": 1}], "cwd": "/r", "home": "/r",
+         "task_checkout": "/r", "base": "b" * 40, "repo": "acme/r", "started": 1, "faketime": True, "redact": "x",
+         "user_home": None, "needs": []}
+    ran = snapshot.run(Provider(), "img", p)
+    assert json.loads(box.files["/rerun/plan.json"])["task_checkout"] == "/r/.claude/worktrees/fix"
+    v = snapshot.verdict(p, ran, "coding:implement", evidence_of=lambda files: {"kept": 1.0, "lines": 2})
+    assert any("do not fit the starting tree" in r for r in v["reasons"]), v["reasons"]

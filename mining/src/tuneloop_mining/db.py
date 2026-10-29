@@ -38,9 +38,11 @@ def connect(url: str) -> psycopg.Connection:
 
 _CLAIM = """
 with next as (
-    select c.org_id, c.session_id, c.agent_id, c.first_request_id, c.last_request_id, o.provider,
+    select c.org_id, c.session_id, c.agent_id, c.first_request_id, c.last_request_id, c.task_type, o.provider,
            left(encode(sha256(convert_to(concat_ws('|', c.session_id, c.agent_id, c.first_request_id,
-                                                   c.last_request_id, %(version)s::text), 'UTF8')), 'hex'), 24) as key
+                                                   c.last_request_id, c.task_type, o.provider,
+                                                   coalesce(o.modal_token_id, ''), %(version)s::text), 'UTF8')),
+                       'hex'), 24) as key
     from datasets d
     join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
     join tr_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
@@ -49,11 +51,14 @@ with next as (
     where d.status = 'ready'
       and (select count(*) from tr_snapshots r where r.org_id = d.org_id and r.status = 'running'
              and r.claimed_at > now() - make_interval(secs => %(lease)s)) < o.max_sandboxes
+      -- A session whose snapshot is being made: its tasks wait for it.
+      and not exists (select 1 from tr_session_snapshots ss where ss.org_id = c.org_id and ss.session_id = c.session_id
+                        and ss.status = 'running' and ss.claimed_at > now() - make_interval(secs => %(lease)s))
     order by d.created_at, c.session_id, c.first_request_id, c.agent_id
 )
-insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, provider,
+insert into tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, provider,
                           status, version, claimed_at, attempts)
-select n.org_id, n.key, n.session_id, n.agent_id, n.first_request_id, n.last_request_id, n.provider,
+select n.org_id, n.key, n.session_id, n.agent_id, n.first_request_id, n.last_request_id, n.task_type, n.provider,
        'running', %(version)s, now(), 1
 from next n
 where not exists (
@@ -62,11 +67,11 @@ where not exists (
            or (s.status = 'running' and s.claimed_at > now() - make_interval(secs => %(lease)s))))
 limit 1
 on conflict (org_id, key) do update
-    set status = 'running', claimed_at = now(), attempts = tr_snapshots.attempts + 1, provider = excluded.provider
+    set status = 'running', claimed_at = now(), attempts = tr_snapshots.attempts + 1
     where tr_snapshots.attempts < %(cap)s
       and (tr_snapshots.status = 'failed'
            or (tr_snapshots.status = 'running' and tr_snapshots.claimed_at <= now() - make_interval(secs => %(lease)s)))
-returning org_id, key, session_id, agent_id, first_request_id, last_request_id, provider
+returning org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type, provider
 """
 
 
@@ -74,13 +79,7 @@ def claim_task(conn: psycopg.Connection, version: int, lease_s: int = LEASE_S,
                cap_attempts: int = MAX_ATTEMPTS) -> Task | None:
     """The next task to snapshot, claimed; None when there is none."""
     row = conn.execute(_CLAIM, {"version": version, "lease": lease_s, "cap": cap_attempts}).fetchone()
-    if not row:
-        return None
-    org, key, session, agent, first, last, provider = row
-    task_type = conn.execute(
-        "select task_type from tr_candidates where org_id = %s and session_id = %s and agent_id = %s "
-        "and first_request_id = %s limit 1", (org, session, agent, first)).fetchone()
-    return Task(org, key, session, agent, first, last, task_type[0] if task_type else "", provider)
+    return Task(*row) if row else None
 
 
 def finish_task(conn: psycopg.Connection, task: Task, *, status: str, ref: str | None, reasons: list[str],
@@ -94,6 +93,13 @@ def finish_task(conn: psycopg.Connection, task: Task, *, status: str, ref: str |
         "where org_id = %s and key = %s",
         (status, ref, json.dumps(reasons), _json(state), _json(reference), _json(summary), seconds, session_key, status,
          task.org_id, task.key))
+
+
+def release_task(conn: psycopg.Connection, task: Task, why: str) -> None:
+    """Hand a claim back without spending an attempt: the task can't start
+    yet (its session's snapshot is another worker's to make)."""
+    conn.execute("update tr_snapshots set status = 'failed', attempts = greatest(attempts - 1, 0), claimed_at = null, "
+                 "reasons = %s where org_id = %s and key = %s", (json.dumps([why]), task.org_id, task.key))
 
 
 def _json(value) -> str | None:

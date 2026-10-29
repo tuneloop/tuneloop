@@ -130,3 +130,56 @@ def test_a_task_whose_session_cant_be_placed_is_dropped_with_why(conn, mirrors, 
     assert "dropped" in line
     status, reasons = conn.execute("select status, reasons from tr_snapshots where key = %s", (t.key,)).fetchone()
     assert status == "dropped" and "no mirrored repo" in reasons[0]
+
+
+def ready_session(conn, commit):
+    seed(conn, sessions=("s1",))
+    stored(conn, document(commit))
+    for rid in ("s1-r1", "s1-r2"):
+        conn.execute("insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+                     "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+                     "record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', false, 200, 1, "
+                     "'gateway', 1, 1, '{}')", (rid,))
+
+
+def scripted_provider(session_box, task_boxes):
+    before = {"log-before.jsonl": json.dumps({"phase": "before", "prepare": []}) + "\n",
+              "before.json": json.dumps({"cwd": "/Users/b/router"}),
+              "state.json": json.dumps({"checkouts": {}, "outside": [], "skipped": []})}
+    task = {"log-task.jsonl": json.dumps({"phase": "task"}) + "\n", "task.json": "{}", "reference.patch": ""}
+
+    class Provider:
+        def start(self, image, *, network=False, limits=None, labels=None):
+            if network:
+                return session_box
+            task_boxes.append(Scripted([before, task]))
+            return task_boxes[-1]
+
+    return Provider()
+
+
+def test_a_task_whose_session_snapshot_another_worker_is_making_is_handed_back(conn, mirrors, tmp_path, monkeypatch):  # noqa: F811
+    root, commit = mirrors
+    ready_session(conn, commit)
+    monkeypatch.setattr(db, "claim_session_snapshot", lambda *a, **k: False)
+    monkeypatch.setattr(db, "session_snapshot", lambda *a, **k: ("running", None))
+    t = db.claim_task(conn, version=worker.VERSION)
+    line = worker.snapshot_one(conn, t, worker.Settings(database_url=URL, mirror_dir=str(root), base_image="b"), GitHub(),
+                               LocalBlobs(tmp_path), key=None, provider_of=lambda setup, key: scripted_provider(Recorded(), []))
+    assert "waiting" in line
+    assert conn.execute("select attempts from tr_snapshots where key = %s", (t.key,)).fetchone()[0] == 0
+
+
+def test_a_provider_switch_makes_the_session_snapshot_again(conn, mirrors, tmp_path):  # noqa: F811
+    root, commit = mirrors
+    ready_session(conn, commit)
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="base:1")
+    session_box = Recorded()
+    run = lambda: worker.snapshot_one(conn, db.claim_task(conn, version=worker.VERSION), settings, GitHub(),
+                                      LocalBlobs(tmp_path), key=None,
+                                      provider_of=lambda setup, key: scripted_provider(session_box, []))
+    run()
+    conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = '{}'")
+    run()
+    assert session_box.snapshots == 2, "the Docker image is nothing to Modal"
+    assert conn.execute("select count(distinct key) from tr_session_snapshots").fetchone()[0] == 2

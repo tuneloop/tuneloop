@@ -37,9 +37,9 @@ create table if not exists org_sandbox (
 -- session starts from it.
 create table if not exists tr_session_snapshots (
     org_id     text        not null,
-    -- What it is made from, hashed: the base image, each checkout's path,
-    -- repo and commit, and the recipe's version. Two sessions that start the
-    -- same way share one.
+    -- What it is made from, hashed: the provider (and Modal token), the base
+    -- image, each checkout's path, repo and commit, and the recipe's
+    -- version. Two sessions that start the same way share one.
     key        text        not null,
     session_id text        not null,
     provider   text        not null,
@@ -61,13 +61,16 @@ create table if not exists tr_session_snapshots (
 -- what the task's own calls changed after.
 create table if not exists tr_snapshots (
     org_id           text        not null,
-    -- What it is made from, hashed: the candidate's span, its session
-    -- snapshot, and the planner's version.
+    -- What it is made from, hashed: the candidate's span and type, the
+    -- provider (and Modal token) it is made with, and the planner's version.
+    -- A provider's snapshot is no use to another, so a switch makes new ones.
     key              text        not null,
     session_id       text        not null,
     agent_id         text        not null,
     first_request_id text        not null,
     last_request_id  text        not null,
+    -- The claimed candidate's: which gates its verdict runs.
+    task_type        text        not null,
     session_key      text,
     provider         text        not null,
     status           text        not null
