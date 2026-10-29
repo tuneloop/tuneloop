@@ -160,3 +160,17 @@ def test_the_replay_card_numbers_later_messages_by_their_turn():
     t = task()
     t.replay = [ReplayMessage("r3", "and the keys?", "Auth is ...", [{"question": "Which?", "answer": "All"}])]
     assert "(asked: Which? -> 'All')" in verify_agent.task_card(t, SNAP, TURNS, "claude-code")
+
+
+def test_a_turn_cut_off_at_its_limit_is_asked_again_with_twice_the_room():
+    """Its call stopped part way through its input: it can't be run or sent back."""
+    cut = Reply([{"type": "text", "text": "checking"}, {"type": "tool_use", "id": "b9", "name": "bash", "cut": True}],
+                "max_tokens", Usage(100, 10, 0, 0))
+    model = Talking(cut, reply(("verdict", VERDICT)))
+    got = verify_agent.judge(model, Recorded(), max_turns=5, max_tokens=1000)
+    assert got.result == VERDICT and got.usage.input == 200
+    assert [s["max_tokens"] for s in model.sent] == [1000, 2000]
+    assert len(model.sent[1]["messages"]) == 1, "the cut reply is not part of the conversation"
+    model = Talking(cut, cut)
+    with pytest.raises(ModelError, match="cut off"):
+        verify_agent.judge(model, Recorded(), max_turns=5, max_tokens=1000)

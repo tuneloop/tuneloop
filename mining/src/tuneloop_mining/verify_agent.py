@@ -286,15 +286,21 @@ def judge(model, box, *, max_turns: int = MAX_TURNS, effort: str = "high", max_t
     they were, so every turn reads the conversation before it from the cache.
     One that stops talking without answering is asked once."""
     messages = [{"role": "user", "content": [{"type": "text", "text": PROMPT}]}]
-    used, calls, asked = Usage(), 0, False
+    used, calls, asked, grown = Usage(), 0, False, False
     for turn in range(max_turns + 2):
         over = turn >= max_turns
         if turn == max_turns:
             messages[-1]["content"].append({"type": "text", "text": "You have no more commands: call verdict now, "
                                                                      "with what you found."})
         _mark(messages)
-        reply = model.converse(SYSTEM, messages, [BASH, VERDICT], effort=effort, max_tokens=max_tokens)
-        used = used.add(reply.usage)
+        while True:  # a call cut off at the token limit stops part way through its input: ask again, with room
+            reply = model.converse(SYSTEM, messages, [BASH, VERDICT], effort=effort, max_tokens=max_tokens)
+            used = used.add(reply.usage)
+            if not any(b.get("cut") for b in reply.blocks):
+                break
+            if grown:
+                raise ModelError("the verifier's turn was cut off at its token limit, twice")
+            max_tokens, grown = max_tokens * 2, True
         messages.append({"role": "assistant", "content": reply.blocks})
         uses = [b for b in reply.blocks if b.get("type") == "tool_use"]
         answer = next((b for b in uses if b.get("name") == "verdict"), None)
