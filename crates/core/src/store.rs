@@ -1517,6 +1517,9 @@ impl Store {
                          or exists (select 1 from api_keys k
                                      where k.id = s.key_id and k.org_id = s.org_id
                                        and k.user_id = any($5)))
+                    -- The mining model's own sessions, on the Mining key: mining, not a developer.
+                    and not exists (select 1 from org_sandbox m
+                                     where m.org_id = s.org_id and m.mining_key_id = s.key_id)
                     and not exists (select 1 from dataset_sessions d
                                      where d.org_id = s.org_id and d.dataset_id = $2
                                        and d.session_id = s.session_id)
@@ -3831,6 +3834,103 @@ mod postgres_backed {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// The mining model's own calls, on the organization's Mining key, are
+    /// rebuilt into sessions like anyone's (the verifier's are many turns
+    /// long). A dataset never picks them: they are mining, not a developer.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_dataset_never_picks_the_mining_models_own_sessions() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        key_of(&store, "org_alpha", "k_alice", "u_alice").await;
+        key_of(&store, "org_alpha", "k_mining", "u_alice").await;
+        store
+            .client
+            .execute(
+                "insert into org_sandbox (org_id, provider, mining_model, mining_key_id, updated_by)
+                 values ('org_alpha', 'docker', 'bedrock/claude-opus-5-5', 'k_mining', 'u_alice')",
+                &[],
+            )
+            .await
+            .unwrap();
+        let doc = document("s");
+        rebuilt_session(&store, "org_alpha", "s_dev", "k_alice", 1, Some(&doc)).await;
+        rebuilt_session(&store, "org_alpha", "s_verifier", "k_mining", 1, Some(&doc)).await;
+        dataset_row(&store, "org_alpha", "ds_1", None, Some(&["u_alice"])).await;
+        let claimed = store
+            .claim_dataset(std::time::Duration::from_secs(300), 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.pick_dataset_sessions(&claimed, 10).await.unwrap(),
+            ["s_dev"]
+        );
+    }
+
+    /// A span the verifier asked for is a task of its own (`tr_fix_spans`,
+    /// migration 035), but not a candidate the segmenter cut: oversampling
+    /// counts only those.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_fix_span_is_not_a_candidate_oversampling_counts() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        key_of(&store, "org_alpha", "k_alice", "u_alice").await;
+        rebuilt_session(
+            &store,
+            "org_alpha",
+            "s1",
+            "k_alice",
+            1,
+            Some(&document("s1")),
+        )
+        .await;
+        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
+        let claimed = store
+            .claim_dataset(std::time::Duration::from_secs(300), 3)
+            .await
+            .unwrap()
+            .unwrap();
+        store.pick_dataset_sessions(&claimed, 10).await.unwrap();
+        assert!(store.dataset_question(&claimed, "fp", 1).await.unwrap());
+        let candidate = crate::mine::Candidate {
+            agent_id: crate::mine::MAIN.into(),
+            first_request_id: "r1".into(),
+            last_request_id: "r3".into(),
+            turns: 3,
+            task_type: "coding:implement".into(),
+            labels: [("task_type".to_string(), "coding:implement".to_string())].into(),
+            first_prompt: None,
+        };
+        store
+            .replace_candidates("org_alpha", "s1", "fp", 1, &[candidate])
+            .await
+            .unwrap();
+        store
+            .client
+            .execute(
+                "insert into tr_fix_spans (org_id, task_key, session_id, agent_id, first_request_id,
+                                           last_request_id, turns, task_type, labels, fingerprint,
+                                           segmenter_version, derived_from, fix_version, fix_root,
+                                           supersedes)
+                 values ('org_alpha', 'span', 's1', 'main', 'r1', 'r2', 2, 'coding:implement', '{}',
+                         'fp', 1, 'root', 1, 'root', '{}'), ('org_alpha', 'split', 's1', 'main', 'r3',
+                         'r3', 1, 'coding:implement', '{}', 'fp', 1, 'root', 1, 'root', '{}')",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.dataset_candidates(&claimed).await.unwrap(), 1);
+        let mining: i64 = store
+            .client
+            .query_one("select count(*) from tr_mining_candidates", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(mining, 3, "the claims see the candidate and both spans");
     }
 
     /// A dataset's candidates are those of its question and segmenter. A retry
