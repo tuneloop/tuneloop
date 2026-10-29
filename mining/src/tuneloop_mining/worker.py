@@ -137,11 +137,14 @@ def snapshot_one(conn, task: db.Task, settings: Settings, github, blobs: Blobs, 
         base = (setup.base_image if setup else None) or settings.base_image
         tips = image.tips_at(start.mirror, started)
         session_key = _session_key(setup, base, start, tips)
-        session_ref = _session_snapshot(conn, task, provider, base, start, started, session_key)
-        if session_ref is None:
+        made, session_ref = _session_snapshot(conn, task, provider, base, start, started, session_key)
+        if made == "waiting":
             # Not a failure: the claim leaves the session's tasks alone until it's made.
             db.release_task(conn, task, "waiting for its session's snapshot, which another worker is making")
             return f"{name}: waiting for its session's snapshot"
+        if made == "failed":
+            return finish("failed", [f"its session's snapshot could not be made: {'; '.join(session_ref)}"[:500]],
+                          session_key=session_key)
         pack = image.needs_pack(start.mirror, plan["needs"], have=[start.commit, *tips.values()])
         ran = snapshot.run(provider, session_ref, plan, pack, labels={"tuneloop.dev/org": task.org_id})
         v = snapshot.verdict(plan, ran, task.task_type,
@@ -159,16 +162,22 @@ def snapshot_one(conn, task: db.Task, settings: Settings, github, blobs: Blobs, 
         return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
 
 
-def _session_snapshot(conn, task, provider, base, start, started, key) -> str | None:
-    """The session's snapshot reference, made now if no one has; None while
-    another worker is making it."""
+def _session_snapshot(conn, task, provider, base, start, started, key) -> tuple[str, str | list[str] | None]:
+    """The session's snapshot, made now if no one has: `("ok", ref)`;
+    `("waiting", None)` while another worker makes it; `("failed", reasons)`
+    when it can't be made, its attempts spent, so its tasks fail too rather
+    than wait on what no one will make."""
     held = db.session_snapshot(conn, task.org_id, key)
     if held and held[0] == "ok":
-        return held[1]
+        return "ok", held[1]
     checkouts = [{"path": start.path, "repo": start.repo, "commit": start.commit}]
     if not db.claim_session_snapshot(conn, task.org_id, key, task.session_id, task.provider, checkouts):
         held = db.session_snapshot(conn, task.org_id, key)
-        return held[1] if held and held[0] == "ok" else None
+        if held and held[0] == "ok":
+            return "ok", held[1]
+        if held and held[0] == "failed":
+            return "failed", held[2] or ["it failed"]
+        return "waiting", None
     t0 = time.time()
     try:
         ref, made = image.session_snapshot(provider, base, start, started, labels={"tuneloop.dev/org": task.org_id})
@@ -178,7 +187,7 @@ def _session_snapshot(conn, task, provider, base, start, started, key) -> str | 
         raise
     db.finish_session_snapshot(conn, task.org_id, key, status="ok", ref=ref, reasons=made["failed"],
                                seconds=made["seconds"])
-    return ref
+    return "ok", ref
 
 
 def check_setups(conn, key: ConfigKey | None, provider_of=provider_for_setup) -> None:

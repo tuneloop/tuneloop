@@ -638,3 +638,17 @@ def test_start_is_tagged_on_the_tasks_checkout_and_each_worktree_keeps_its_own(d
     assert git(wt, "rev-parse", "start") == git(wt, "rev-parse", "refs/worktree/start")
     assert git(app, "rev-parse", "refs/worktree/start") != git(wt, "rev-parse", "refs/worktree/start")
     assert git(wt, "show", "start:n.py") == "n = 1"
+
+
+def test_a_worktree_made_edited_and_committed_in_one_command_is_diffed_from_where_it_was_made(drv, tmp_path):
+    """Found after the command, its HEAD is already the task's commit: where it
+    was made is its reflog's oldest entry."""
+    root, app, wt = tmp_path / "rerun", tmp_path / "app", tmp_path / "app-fix"
+    first = make_repo(app, {"a.py": "x = 1\n"})
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    command = f"git worktree add -q -b fix {wt} && cd {wt} && printf 'x = 2\\n' > a.py && git commit -qam fix"
+    out = task_phase(root, after, numbered(sh(command)), checkouts)
+    done = json.loads(out["task.json"])
+    assert (done["checkout"], done["made"][str(wt)]) == (str(wt), first)
+    assert "-x = 1\n+x = 2\n" in out["reference.patch"]

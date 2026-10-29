@@ -146,11 +146,11 @@ def checked(conn: psycopg.Connection, org_id: str, error: str | None) -> None:
     conn.execute("update org_sandbox set checked_at = now(), check_error = %s where org_id = %s", (error, org_id))
 
 
-def session_snapshot(conn: psycopg.Connection, org_id: str, key: str) -> tuple[str, str | None] | None:
-    """(status, ref) of a session snapshot, if one was started."""
-    row = conn.execute("select status, ref from tr_session_snapshots where org_id = %s and key = %s",
+def session_snapshot(conn: psycopg.Connection, org_id: str, key: str) -> tuple[str, str | None, list[str]] | None:
+    """(status, ref, reasons) of a session snapshot, if one was started."""
+    row = conn.execute("select status, ref, reasons from tr_session_snapshots where org_id = %s and key = %s",
                        (org_id, key)).fetchone()
-    return (row[0], row[1]) if row else None
+    return (row[0], row[1], row[2] or []) if row else None
 
 
 def claim_session_snapshot(conn: psycopg.Connection, org_id: str, key: str, session_id: str, provider: str,

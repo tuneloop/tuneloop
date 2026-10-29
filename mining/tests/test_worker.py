@@ -12,7 +12,7 @@ from test_db import URL, conn, seed  # noqa: F401  (the schema fixture)
 from test_snapshot import Scripted
 from tuneloop_mining import db, worker
 from tuneloop_mining.blobs import LocalBlobs
-from tuneloop_mining.sandbox.base import Recorded
+from tuneloop_mining.sandbox.base import Exec, Recorded
 
 pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
 
@@ -162,7 +162,7 @@ def test_a_task_whose_session_snapshot_another_worker_is_making_is_handed_back(c
     root, commit = mirrors
     ready_session(conn, commit)
     monkeypatch.setattr(db, "claim_session_snapshot", lambda *a, **k: False)
-    monkeypatch.setattr(db, "session_snapshot", lambda *a, **k: ("running", None))
+    monkeypatch.setattr(db, "session_snapshot", lambda *a, **k: ("running", None, []))
     t = db.claim_task(conn, version=worker.VERSION)
     line = worker.snapshot_one(conn, t, worker.Settings(database_url=URL, mirror_dir=str(root), base_image="b"), GitHub(),
                                LocalBlobs(tmp_path), key=None, provider_of=lambda setup, key: scripted_provider(Recorded(), []))
@@ -183,3 +183,22 @@ def test_a_provider_switch_makes_the_session_snapshot_again(conn, mirrors, tmp_p
     run()
     assert session_box.snapshots == 2, "the Docker image is nothing to Modal"
     assert conn.execute("select count(distinct key) from tr_session_snapshots").fetchone()[0] == 2
+
+
+def test_tasks_whose_session_snapshot_cant_be_made_fail_rather_than_wait_forever(conn, mirrors, tmp_path):  # noqa: F811
+    """A session snapshot out of attempts is no one's to make: waiting on it
+    would hand its tasks back, and claim them again, without end."""
+    root, commit = mirrors
+    ready_session(conn, commit)
+    broken = Recorded(answers=[("git tag -f start", Exec(1, "", "the install broke"))])
+    settings = worker.Settings(database_url=URL, mirror_dir=str(root), base_image="b")
+    for _ in range(12):
+        t = db.claim_task(conn, version=worker.VERSION)
+        if t is None:
+            break
+        worker.snapshot_one(conn, t, settings, GitHub(), LocalBlobs(tmp_path), key=None,
+                            provider_of=lambda setup, key: scripted_provider(broken, []))
+    else:
+        pytest.fail("the claims never ended")
+    rows = conn.execute("select first_request_id, status, attempts from tr_snapshots order by 1").fetchall()
+    assert rows == [("s1-r1", "failed", 3), ("s1-r2", "failed", 3)]

@@ -140,6 +140,13 @@ def write(path, content):
         f.write(content)
 
 
+def made_at(worktree):
+    """The commit a worktree was made at: its HEAD's oldest reflog entry, since the command that made it may have
+    committed in it before the driver looks; its HEAD when it has no reflog."""
+    oldest = git(worktree, "log", "-g", "--format=%H", "HEAD").stdout.split()
+    return oldest[-1] if oldest else git(worktree, "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
+
+
 class Trees:
     """Each checkout's working tree as git would commit it (ignored files left out), through a
     scratch index per checkout, so the checkout's own index is never touched."""
@@ -161,7 +168,7 @@ class Trees:
                 if path and os.path.isdir(path) and os.path.realpath(path) not in known:
                     known.add(os.path.realpath(path))
                     self.roots.append(path)
-                    self.made[path] = git(path, "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
+                    self.made[path] = made_at(path)
 
     def holding(self, path):
         """The deepest checkout that holds `path`, or None."""
