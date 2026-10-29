@@ -1,16 +1,20 @@
 /**
  * Task mining's datasets, queued into and read from the gateway's `datasets`,
- * `dataset_sessions` and `tr_candidates` (repo-root migrations/029_datasets.sql).
+ * `dataset_sessions` and `tr_candidates` (repo-root migrations/029_datasets.sql),
+ * and the frozen tasks they hold (`dataset_tasks`, 035_verify_freeze.sql).
  *
  * Creating one queues it. `router mine` claims it, picks sessions from its
  * window, labels them with the organization's own classifier and segments them
- * into candidate tasks (crates/cli/src/mine.rs). Everything else here reads
- * what that wrote. Every query is scoped by organization as well as by id.
+ * into candidate tasks (crates/cli/src/mine.rs); the mining service then
+ * snapshots, drafts, verifies and freezes them (mining/) until the dataset
+ * holds the tasks it asked for. Everything else here reads what those wrote.
+ * Every query is scoped by organization as well as by id.
  */
 import type { DB } from './db'
 import { newDatasetId } from './ids'
 
-export type DatasetStatus = 'queued' | 'running' | 'ready' | 'failed'
+/** `ready`: its candidates are cut and its tasks being made; `done`: it holds them, or all it could. */
+export type DatasetStatus = 'queued' | 'running' | 'ready' | 'done' | 'failed'
 
 export interface DatasetPerson {
   id: string
@@ -54,6 +58,8 @@ export interface DatasetListItem {
    * attempts left.
    */
   working: boolean
+  /** Frozen tasks it holds: at most `size`, fewer when it was done short. */
+  tasks: number
 }
 
 /** A candidate task: a run of one thread's turns with one `task_type`. */
@@ -97,7 +103,9 @@ const COLUMNS = `d.id, d.name, d.size, d.status, d.error, d.spent_usd AS "spentU
                                         AND c.fingerprint = d.fingerprint
                                         AND c.segmenter_version = d.segmenter_version
                    WHERE x.org_id = d.org_id AND x.dataset_id = d.id)::int AS candidates,
-                 p.snapshotted, p.drafted, (d.status = 'ready' AND p.working) AS working`
+                 p.snapshotted, p.drafted, (d.status = 'ready' AND p.working) AS working,
+                 (SELECT count(*) FROM dataset_tasks x
+                   WHERE x.org_id = d.org_id AND x.dataset_id = d.id)::int AS tasks`
 
 const CREATOR = `LEFT JOIN users u ON u.id = d.created_by AND u.org_id = d.org_id`
 
@@ -156,6 +164,7 @@ interface Row {
   snapshotted: number
   drafted: number
   working: boolean
+  tasks: number
 }
 
 const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
@@ -182,6 +191,7 @@ function item(row: Row): DatasetListItem {
     snapshotted: row.snapshotted,
     drafted: row.drafted,
     working: row.working,
+    tasks: row.tasks,
   }
 }
 

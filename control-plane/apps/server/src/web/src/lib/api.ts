@@ -705,7 +705,7 @@ export const sessions = {
 
 // ---- Datasets ---------------------------------------------------------------
 
-export type DatasetStatus = 'queued' | 'running' | 'ready' | 'failed'
+export type DatasetStatus = 'queued' | 'running' | 'ready' | 'done' | 'failed'
 
 export interface DatasetListItem {
   id: string
@@ -732,6 +732,8 @@ export interface DatasetListItem {
   drafted: number
   /** A ready dataset whose candidates are still being snapshotted or drafted. */
   working: boolean
+  /** Frozen tasks it holds: at most `size`, fewer when it was done short. */
+  tasks: number
 }
 
 /** A candidate task: a run of one thread's turns with one `task_type`. */

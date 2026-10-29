@@ -211,6 +211,28 @@ describe('reading a dataset', () => {
     const listed = list.json().datasets.find((d: { id: string }) => d.id === id)
     expect(listed).toMatchObject({ name: 'Mined', candidates: 2 })
   })
+
+  it('counts the tasks frozen into it, and says when it is done', async () => {
+    const id = (await create(owner, { name: 'Frozen', size: 2 })).json().dataset.id
+    const freeze = (task: string) =>
+      h.db.run(
+        `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
+                               spec_version, sandbox, host, frozen_by)
+         VALUES ($1, $2, $2, 1, 'h', 's1', 'coding:implement', '{}', 'acme/api', 1, '{}', '{}', 'freeze v1')`,
+        [owner.orgId, task],
+      )
+    await freeze('tr-a')
+    await freeze('tr-b')
+    await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, 'tr-a')`, [owner.orgId, id])
+    await h.db.run(`UPDATE datasets SET status = 'ready' WHERE id = $1`, [id])
+    let res = await as(h.app, owner, { method: 'GET', url: `/api/datasets/${id}` })
+    expect(res.json().dataset).toMatchObject({ status: 'ready', tasks: 1 })
+
+    await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, 'tr-b')`, [owner.orgId, id])
+    await h.db.run(`UPDATE datasets SET status = 'done', done_at = now() WHERE id = $1`, [id])
+    res = await as(h.app, owner, { method: 'GET', url: '/api/datasets' })
+    expect(res.json().datasets.find((d: { id: string }) => d.id === id)).toMatchObject({ status: 'done', tasks: 2 })
+  })
 })
 
 describe('what mining made after candidates', () => {
