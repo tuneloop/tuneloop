@@ -264,7 +264,7 @@ def _span(spec, version, answer, actions, turns, cand, base, live, frozen, org_i
     lo, hi = answer["span"]["lo"], answer["span"]["hi"]
     old_lo, old_hi = bounds
     first, last = turns[lo].request_id, turns[hi].request_id
-    new_key = db.task_key(cand["session_id"], "main", first, last)
+    new_key = db.task_key(cand["session_id"], "main", first, last, cand["task_type"])
     turn_of = {t.request_id: t.idx for t in turns}
     covered = [c["task_key"] for c in live if c["agent_id"] == "main" and c["task_key"] not in (cand["task_key"], new_key)
                and lo <= turn_of.get(c["first_request_id"], -1) and turn_of.get(c["last_request_id"], len(turns)) <= hi]

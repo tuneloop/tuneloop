@@ -26,7 +26,7 @@ def drafted_explore(conn, commit, root, tmp_path, model, last="s1-r2"):  # noqa:
     conn.execute("update tr_candidates set task_type = 'coding:explore'")
     key = db.snapshot_key("s1", "main", "s1-r1", last, "coding:explore", "docker", None, snapshot.VERSION)
     snapshotted_span(conn, commit, key, "s1-r1", last)
-    with_mining_model(conn)
+    with_mining_model(conn, minutes_ago=2)
     job = db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
     assert "ok" in worker.draft_one(conn, job, settings(root), LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX),
                                     model_of=lambda *a: model)
@@ -90,7 +90,7 @@ def test_a_trim_becomes_its_own_task_drafted_with_what_the_fix_kept(conn, mirror
                {"action": "edit_input", "detail": "d", "turns": [0]},
                {"action": "edit_reference", "detail": "d", "turns": []})
     assert "ok" in fix(conn, root, tmp_path, model)
-    span_key = db.task_key("s1", "main", "s1-r1", "s1-r1")
+    span_key = db.task_key("s1", "main", "s1-r1", "s1-r1", "coding:explore")
     assert db.mining_candidate(conn, "o1", key) is None, "replaced"
     assert db.mining_candidate(conn, "o1", span_key)["fix_root"] == key
     task = db.claim_task(conn, version=snapshot.VERSION)

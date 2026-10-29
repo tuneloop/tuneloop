@@ -103,7 +103,7 @@ def test_a_trim_that_keeps_the_start_is_a_new_span_that_keeps_the_curated_refere
     assert (s.first_request_id, s.last_request_id, s.turns, s.supersedes) == ("r2", "r3", 2, ["root"])
     assert (s.derived_from, s.fix_version, s.fix_root, s.fingerprint) == ("root", 3, "root", "fp")
     assert s.reference["document"] == "Auth, trimmed." and "raw" not in s.reference
-    assert out.result["derived"] == db.task_key("s1", "main", "r2", "r3")
+    assert out.result["derived"] == db.task_key("s1", "main", "r2", "r3", "coding:explore")
     assert out.spec is None, "the task itself is replaced, not fixed"
     [edit] = out.edits
     assert (edit.task_key, edit.field, edit.value) == (s.task_key, "input", "ask 2, precisely")
