@@ -70,6 +70,7 @@ Mechanical, with one exception (§5).
 | `thinking` block | `reasoning_content` — see §5, this is not optional |
 | `tools` | `{type: "function", function: {name, description, parameters}}` |
 | `output_config.effort`, `thinking.type` | `reasoning_effort` — see below |
+| `output_config.format` | `response_format: {type: "json_schema", json_schema: {name, schema, strict: true}}` |
 | `tool_choice` | `auto` / `required` / `{type:"function",function:{name}}` |
 | `cache_control` | dropped, recorded in `Translated.dropped` |
 

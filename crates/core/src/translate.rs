@@ -551,6 +551,9 @@ pub fn responses_to_chat_completions(
             None => note_once("tool_choice", &mut dropped),
         }
     }
+    if let Some(format) = format_from_openai(request, chat_response_format, &mut dropped) {
+        out.insert("response_format".into(), format);
+    }
     if let Some(max) = request.get("max_output_tokens").and_then(Value::as_u64) {
         out.insert("max_tokens".into(), json!(max));
     }
@@ -573,7 +576,6 @@ pub fn responses_to_chat_completions(
         "store",
         "previous_response_id",
         "include",
-        "text",
         "client_metadata",
     ] {
         if request.contains_key(field) {
@@ -887,6 +889,81 @@ fn effort_from_openai(request: &Map<String, Value>) -> Option<Effort> {
         .and_then(Effort::from_label)
 }
 
+/// The name a schema is sent under where OpenAI requires one and Anthropic has
+/// none. LiteLLM's, so a gateway chained with one names it the same.
+const STRUCTURED_OUTPUT_NAME: &str = "structured_output";
+
+/// Anthropic's `output_config.format` as a Responses `text.format`, or named
+/// as dropped when it is one this has no reading of.
+///
+/// Strict, because Anthropic's is: the answer is decoded against the schema,
+/// not asked to follow it. A schema OpenAI's strict mode refuses -- one with an
+/// optional property -- comes back as the host's 400, not as prose.
+fn format_from_anthropic(request: &Map<String, Value>, dropped: &mut Vec<String>) -> Option<Value> {
+    let format = request.get("output_config")?.get("format")?;
+    let converted = format
+        .get("schema")
+        .filter(|_| format.get("type").and_then(Value::as_str) == Some("json_schema"))
+        .map(|schema| {
+            json!({
+                "type": "json_schema",
+                "name": STRUCTURED_OUTPUT_NAME,
+                "schema": portable_patterns(schema.clone()),
+                "strict": true,
+            })
+        });
+    if converted.is_none() {
+        note_once("output_config.format", dropped);
+    }
+    converted
+}
+
+/// A Responses request's `text`: the answer's format, converted for the target
+/// by `convert`, with every other key (`verbosity`) named as dropped, since
+/// neither target has a word for one. A plain-text format is every wire's
+/// default, so it is neither carried nor dropped.
+fn format_from_openai(
+    request: &Map<String, Value>,
+    convert: fn(&Value) -> Option<Value>,
+    dropped: &mut Vec<String>,
+) -> Option<Value> {
+    let mut converted = None;
+    for (key, value) in request.get("text")?.as_object()? {
+        if key != "format" {
+            note_once(&format!("text.{key}"), dropped);
+        } else if value.get("type").and_then(Value::as_str) != Some("text") {
+            converted = convert(value);
+            if converted.is_none() {
+                note_once("text.format", dropped);
+            }
+        }
+    }
+    converted
+}
+
+/// A Responses `text.format` as chat completions' `response_format`: the same
+/// fields, a JSON schema's nested one level down.
+fn chat_response_format(format: &Value) -> Option<Value> {
+    match format.get("type").and_then(Value::as_str)? {
+        "json_object" => Some(json!({"type": "json_object"})),
+        "json_schema" => {
+            let mut schema = format.as_object()?.clone();
+            schema.remove("type");
+            Some(json!({"type": "json_schema", "json_schema": schema}))
+        }
+        _ => None,
+    }
+}
+
+/// A Responses `text.format` as Anthropic's `output_config.format`, which is a
+/// JSON schema and nothing else: no JSON mode, and no name.
+fn anthropic_output_format(format: &Value) -> Option<Value> {
+    if format.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return None;
+    }
+    Some(json!({"type": "json_schema", "schema": format.get("schema")?}))
+}
+
 /// Convert a Responses request into an Anthropic Messages request.
 pub fn responses_to_anthropic(
     body: &[u8],
@@ -1067,15 +1144,23 @@ pub fn responses_to_anthropic(
     // is queryable rather than invisible.
     // Codex states depth in `reasoning.effort`; an Anthropic upstream reads it
     // from `output_config`, or from `thinking` when the answer is "don't".
+    let mut output_config = Map::new();
     if let Some(effort) = effort_from_openai(request) {
         match effort.anthropic_label() {
             Some(label) => {
-                out.insert("output_config".into(), json!({"effort": label}));
+                output_config.insert("effort".into(), json!(label));
             }
             None => {
                 out.insert("thinking".into(), json!({"type": "disabled"}));
             }
         }
+    }
+    // The answer's schema shares the container with effort.
+    if let Some(format) = format_from_openai(request, anthropic_output_format, &mut dropped) {
+        output_config.insert("format".into(), format);
+    }
+    if !output_config.is_empty() {
+        out.insert("output_config".into(), Value::Object(output_config));
     }
 
     if let Some(choice) = request.get("tool_choice") {
@@ -1100,7 +1185,6 @@ pub fn responses_to_anthropic(
         "include",
         "prompt_cache_key",
         "parallel_tool_calls",
-        "text",
         "client_metadata",
     ] {
         if request.contains_key(field) {
@@ -3113,7 +3197,7 @@ mod tests {
                 "include":["reasoning.encrypted_content"],"prompt_cache_key":"k",
                 "reasoning":{"effort":"high"},"text":{"verbosity":"low"}}"#,
         );
-        for field in ["store", "previous_response_id", "include", "text"] {
+        for field in ["store", "previous_response_id", "include", "text.verbosity"] {
             assert!(t.dropped.iter().any(|d| d == field), "missing {field}");
         }
         assert!(
@@ -5118,6 +5202,137 @@ mod tests {
         assert_eq!(out["parallel_tool_calls"], false);
     }
 
+    // ---- structured output, carried rather than dropped ----
+
+    /// Claude Code's conversation-title call, from the capability corpus.
+    const TITLE_CALL: &str = r#"{"model":"m","max_tokens":8,"messages":[],
+        "thinking":{"type":"adaptive"},
+        "output_config":{"effort":"high","format":{"type":"json_schema","schema":
+            {"type":"object","properties":{"title":{"type":"string"}},
+             "required":["title"],"additionalProperties":false}}}}"#;
+
+    fn title_schema() -> Value {
+        serde_json::from_str::<Value>(TITLE_CALL).unwrap()["output_config"]["format"]["schema"]
+            .clone()
+    }
+
+    /// Dropping the schema is not neutral: the model answers in prose where
+    /// the client parses JSON, and nothing says why.
+    #[test]
+    fn a_json_schema_reaches_a_responses_upstream() {
+        let out = anthropic_to_responses(TITLE_CALL.as_bytes(), &openai("gpt-5.6-luna")).unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(
+            value["text"]["format"],
+            json!({"type": "json_schema", "name": "structured_output",
+                   "schema": title_schema(), "strict": true})
+        );
+        assert_eq!(
+            value["reasoning"]["effort"], "high",
+            "effort is the other slot"
+        );
+        assert!(out.dropped.is_empty(), "{:?}", out.dropped);
+    }
+
+    #[test]
+    fn a_json_schema_reaches_a_chat_completions_upstream() {
+        let (out, dropped) = to_chat(TITLE_CALL);
+        assert_eq!(
+            out["response_format"],
+            json!({"type": "json_schema", "json_schema": {
+                "name": "structured_output", "schema": title_schema(), "strict": true}})
+        );
+        assert_eq!(out["reasoning_effort"], "high", "effort is the other slot");
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    /// The host that reads a tool's regexes reads this schema's too.
+    #[test]
+    fn a_json_schema_has_its_patterns_made_portable() {
+        let out = to_responses(
+            r#"{"messages":[],"output_config":{"format":{"type":"json_schema",
+                "schema":{"type":"string","pattern":"^[^\\0]*$"}}}}"#,
+        );
+        assert_eq!(out["text"]["format"]["schema"]["pattern"], r"^[^\x00]*$");
+    }
+
+    /// A format OpenAI has no spelling for is named, never sent half-read.
+    #[test]
+    fn a_format_with_no_openai_spelling_is_named_as_dropped() {
+        let body = br#"{"messages":[],"output_config":{"format":{"type":"xml"}}}"#;
+        let responses = anthropic_to_responses(body, &openai("gpt-5.6-luna")).unwrap();
+        assert!(responses
+            .dropped
+            .contains(&"output_config.format".to_string()));
+        let value: Value = serde_json::from_slice(&responses.body).unwrap();
+        assert!(value.get("text").is_none(), "{value}");
+        let (chat, dropped) = to_chat(std::str::from_utf8(body).unwrap());
+        assert!(dropped.contains(&"output_config.format".to_string()));
+        assert!(chat.get("response_format").is_none(), "{chat}");
+    }
+
+    /// `codex exec --output-schema`, beside the effort Codex always sends: both
+    /// land in the one `output_config`.
+    const CODEX_SCHEMA: &str = r#"{"input":"hi","reasoning":{"effort":"high"},
+        "text":{"verbosity":"low","format":{"type":"json_schema","name":"codex_output_schema",
+            "strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},
+                "required":["ok"],"additionalProperties":false}}}}"#;
+
+    #[test]
+    fn a_json_schema_reaches_an_anthropic_upstream() {
+        let out = responses_to_anthropic(CODEX_SCHEMA.as_bytes(), "claude-opus-5").unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        let schema =
+            &serde_json::from_str::<Value>(CODEX_SCHEMA).unwrap()["text"]["format"]["schema"];
+        assert_eq!(
+            value["output_config"],
+            json!({"effort": "high", "format": {"type": "json_schema", "schema": schema}})
+        );
+        // Verbosity has no Anthropic word; the format does now.
+        assert_eq!(out.dropped, vec!["text.verbosity".to_string()]);
+    }
+
+    /// Chat completions nests the same fields one level down.
+    #[test]
+    fn a_json_schema_reaches_a_chat_completions_upstream_from_codex() {
+        let out = responses_to_chat_completions(CODEX_SCHEMA.as_bytes(), "glm-5.3").unwrap();
+        let value: Value = serde_json::from_slice(&out.body).unwrap();
+        let format = &serde_json::from_str::<Value>(CODEX_SCHEMA).unwrap()["text"]["format"];
+        assert_eq!(
+            value["response_format"],
+            json!({"type": "json_schema", "json_schema": {
+                "name": "codex_output_schema", "strict": true, "schema": format["schema"]}})
+        );
+        assert_eq!(out.dropped, vec!["text.verbosity".to_string()]);
+    }
+
+    /// JSON mode without a schema: chat completions has it, Anthropic does not.
+    /// `text` is the default on every wire, so it is neither sent nor dropped.
+    #[test]
+    fn json_mode_reaches_chat_completions_and_is_named_on_anthropic() {
+        let body = br#"{"input":"hi","text":{"format":{"type":"json_object"}}}"#;
+        let chat = responses_to_chat_completions(body, "glm-5.3").unwrap();
+        let value: Value = serde_json::from_slice(&chat.body).unwrap();
+        assert_eq!(value["response_format"], json!({"type": "json_object"}));
+        assert!(chat.dropped.is_empty(), "{:?}", chat.dropped);
+
+        let anthropic = responses_to_anthropic(body, "claude-opus-5").unwrap();
+        let value: Value = serde_json::from_slice(&anthropic.body).unwrap();
+        assert!(value.get("output_config").is_none(), "{value}");
+        assert_eq!(anthropic.dropped, vec!["text.format".to_string()]);
+
+        let plain = br#"{"input":"hi","text":{"format":{"type":"text"}}}"#;
+        for t in [
+            responses_to_chat_completions(plain, "glm-5.3").unwrap(),
+            responses_to_anthropic(plain, "claude-opus-5").unwrap(),
+        ] {
+            let value: Value = serde_json::from_slice(&t.body).unwrap();
+            assert!(value.get("response_format").is_none(), "{value}");
+            assert!(value.get("output_config").is_none(), "{value}");
+            assert!(t.dropped.is_empty(), "{:?}", t.dropped);
+        }
+    }
+
     // ---- chat completions -> Anthropic (response direction) ----
 
     fn chat_stream(chunks: &[&str]) -> String {
@@ -6448,6 +6663,9 @@ pub fn anthropic_to_responses(
     if let Some(effort) = effort_from_anthropic(request) {
         out.insert("reasoning".into(), json!({"effort": effort.openai_label()}));
     }
+    if let Some(format) = format_from_anthropic(request, &mut dropped) {
+        out.insert("text".into(), json!({"format": format}));
+    }
 
     if let Some(choice) = request.get("tool_choice") {
         // Claude Code forces its search by name. Responses has no function of
@@ -6859,6 +7077,12 @@ pub fn anthropic_to_chat_completions(
 
     if let Some(effort) = effort_from_anthropic(request) {
         out.insert("reasoning_effort".into(), json!(effort.openai_label()));
+    }
+    if let Some(format) = format_from_anthropic(request, &mut dropped)
+        .as_ref()
+        .and_then(chat_response_format)
+    {
+        out.insert("response_format".into(), format);
     }
 
     if let Some(choice) = request.get("tool_choice") {
