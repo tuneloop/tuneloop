@@ -30,8 +30,15 @@ from .mirror import Mirror
 from .sandbox.base import Limits, Provider
 from .start import Checkout
 
-RECIPE_VERSION = 1
+RECIPE_VERSION = 2
 INSTALL_TIMEOUT = 3600
+
+# Written first, into the session's snapshot, so every sandbox made from it has
+# it whatever the base image: an identity for the commits a replay makes (the
+# session's own, `start`), and every checkout trusted, since a tar unpacked as
+# root keeps its files' owners.
+GIT_SYSTEM = ("git config --system user.name replay && git config --system user.email replay@tuneloop "
+              "&& git config --system advice.detachedHead false && git config --system --add safe.directory '*'")
 
 
 def _git(repo: Path, *args: str, env: dict | None = None, check: bool = True) -> str:
@@ -104,13 +111,12 @@ def install_script(path: str, steps: list[str], started: float) -> str:
     the tree they leave (a lockfile an install rewrote is part of the start,
     not of a task's work), the index put back at `base`."""
     q = shlex.quote
-    lines = [f"cd {q(path)} || exit 97"]
+    lines = [f"{GIT_SYSTEM} || exit 96", f"cd {q(path)} || exit 97"]
     for i, step in enumerate(steps):
         lines.append(f"( {step} ) > /tmp/install-{i}.log 2>&1 || echo \"[install] step {i} failed: $(tail -c 400 /tmp/install-{i}.log)\"")
     when = int(started)
     lines.append(f"cd {q(path)} && git add -A && GIT_AUTHOR_DATE='{when} +0000' GIT_COMMITTER_DATE='{when} +0000' "
-                 "git -c user.email=replay@tuneloop -c user.name=replay commit -qm start --allow-empty --no-verify "
-                 "&& git tag -f start && git reset -q base")
+                 "git commit -qm start --allow-empty --no-verify && git tag -f start && git reset -q base")
     return "\n".join(lines)
 
 

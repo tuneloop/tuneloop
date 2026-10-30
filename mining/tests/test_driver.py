@@ -1,9 +1,8 @@
 """The replay driver (tuneloop_mining.driver) against real git repos in a temporary folder.
 
 The driver runs inside a sandbox as `python3 /rerun/driver.py`. Here TUNELOOP_DRIVER_ROOT moves its files into a
-temporary folder and TUNELOOP_SANDBOX_MARKER names a marker file the test makes, so it runs on the developer's
-machine against repos the test makes. This machine is a Mac: BSD tools and no libfaketime, so a test that needs GNU
-behaviour is skipped with the reason.
+temporary folder, so it runs on the developer's machine against repos the test makes. This machine is a Mac: BSD
+tools and no libfaketime, so a test that needs GNU behaviour is skipped with the reason.
 """
 
 import importlib
@@ -25,15 +24,12 @@ from tuneloop_mining.shims import SHIMS
 
 @pytest.fixture
 def drv(tmp_path, monkeypatch):
-    """The driver module with its root in tmp_path/rerun and a marker that says it is inside a sandbox."""
+    """The driver module with its root in tmp_path/rerun."""
     root = tmp_path / "rerun"
     root.mkdir()
-    marker = tmp_path / "tuneloop-sandbox"
-    marker.write_text("")
     gitconfig = tmp_path / "gitconfig"  # the developer's own git config (signing, hooks) stays out of it
     gitconfig.write_text("")
     monkeypatch.setenv("TUNELOOP_DRIVER_ROOT", str(root))
-    monkeypatch.setenv("TUNELOOP_SANDBOX_MARKER", str(marker))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     importlib.reload(driver)
@@ -113,16 +109,13 @@ def test_every_file_of_the_drivers_own_is_under_its_root(drv, tmp_path):
         "SCRIPT": f"{root}/cmd.sh", "SHIMS": f"{root}/shims", "ASIDE": f"{root}/aside", "STDOUT": f"{root}/stdout"}
 
 
-def test_it_refuses_to_run_outside_a_sandbox_and_touches_nothing(drv, tmp_path, monkeypatch):
+def test_it_refuses_to_run_without_a_plan_and_touches_nothing(drv, tmp_path):
     app = tmp_path / "app"
-    first = make_repo(app, {"a.py": "x = 1\n"})
+    make_repo(app, {"a.py": "x = 1\n"})
     second = commit(app, {"a.py": "x = 2\n"}, "second")
-    (tmp_path / "rerun" / "plan.json").write_text(json.dumps(plan(app, checkouts=[checkout(app, reset_to=first)])))
-    monkeypatch.setenv("TUNELOOP_SANDBOX_MARKER", str(tmp_path / "no-marker"))
-    importlib.reload(drv)
     with pytest.raises(SystemExit) as refused:
         drv.main()
-    assert str(tmp_path / "no-marker") in str(refused.value.code)
+    assert str(tmp_path / "rerun" / "plan.json") in str(refused.value.code)
     assert git(app, "rev-parse", "HEAD") == second
 
 

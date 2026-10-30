@@ -470,13 +470,14 @@ Designed 2026-10-29.
   `router mirror`, rather than holding a third copy of the App's signing.
 - **Snapshots, in three steps.**
   1. *Base image:* system dependencies only (git, Python, Node, zsh,
-     faketime). Ours is published like the router's image; an organization may
-     name its own.
+     faketime), and nothing of ours besides. Ours is published like the
+     router's image; an organization may name its own.
   2. *Session snapshot:* a sandbox from the base image, with network for this
      step only. The repos go in at the session's start commit, from the mirror
      (with their history as of then), so no GitHub token enters the sandbox.
-     Then the repos' own install commands run, and the sandbox is snapshotted.
-     No session command runs here.
+     Git's system settings are written (an identity for the replay's commits,
+     every checkout trusted), then the repos' own install commands run, and
+     the sandbox is snapshotted. No session command runs here.
   3. *Task snapshot:* a sandbox from the session snapshot, with no network.
      The driver replays every call before the task, resetting where the
      evidence pins the tree (snap points, below), and the sandbox is
