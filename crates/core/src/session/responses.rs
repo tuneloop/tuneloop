@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::model::ContentBlock;
 use super::{Item, Role};
+use crate::turn::codex_user_goal;
 
 /// Provider-held state a request leans on, so its `input` is only what is
 /// new. Neither is used by any client seen through the gateway, and either may
@@ -194,15 +195,27 @@ fn message(item: &Value) -> Option<Part> {
             .join("\n"),
         _ => return None,
     };
-    let block = ContentBlock::Text { text: text.clone() };
-    match item.get("role")?.as_str()? {
-        "assistant" => Some(Part::Assistant(vec![block])),
-        "user" if !injected(&text) => Some(Part::Message(Item {
+    let block = |text: &str| ContentBlock::Text {
+        text: text.to_string(),
+    };
+    let user = |text: &str| {
+        Some(Part::Message(Item {
             role: Role::User,
-            blocks: vec![block],
-        })),
-        // `developer` and `system` messages, and what the agent injects in the
-        // user's role: the environment, AGENTS.md, a skill's body.
+            blocks: vec![block(text)],
+        }))
+    };
+    match item.get("role")?.as_str()? {
+        "assistant" => Some(Part::Assistant(vec![block(&text)])),
+        "user" => match codex_user_goal(&text) {
+            // `/goal` sends no message of its own: what the developer did is
+            // in the block Codex declares it in.
+            Some(goal) => user(goal),
+            None if !injected(&text) => user(&text),
+            // What the agent injects in the user's role: the environment,
+            // AGENTS.md, a skill's body, its own goal instructions.
+            None => Some(Part::Message(context(&text))),
+        },
+        // `developer` and `system` messages.
         _ => Some(Part::Message(context(&text))),
     }
 }

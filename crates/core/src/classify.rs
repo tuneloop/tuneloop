@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use crate::config::{Credential, Transport, Wire};
 use crate::registry::Resolved;
 use crate::signal::{Labels, Signal, Signals};
-use crate::turn::{is_synthetic, strip_reminders};
+use crate::turn::{codex_user_goal, is_synthetic, strip_reminders};
 
 /// One turn: what was asked, and what the agent did about it.
 ///
@@ -150,6 +150,8 @@ fn asks_in(message: &Value) -> Vec<String> {
         .into_iter()
         .map(|text| strip_reminders(&text))
         .filter(|text| !text.is_empty() && !is_synthetic(text))
+        // A Codex `/goal`, as the rebuilt session has it.
+        .map(|text| codex_user_goal(&text).map_or(text.clone(), str::to_string))
         .collect()
 }
 
@@ -2057,6 +2059,33 @@ mod tests {
         let context = responses_of(&body).unwrap();
         assert_eq!(context.turns.len(), 1);
         assert_eq!(ask(&context), "spawn a subagent");
+    }
+
+    #[test]
+    fn a_codex_goal_is_the_ask_and_its_continuation_prompt_is_not() {
+        // `/goal` sends no message of its own: Codex declares the goal in a
+        // `user_goal` block at the head of the input, then follows it with
+        // some 6,000 characters of continuation instructions. Read as an ask,
+        // those instructions are what every goal turn was classified on.
+        let message = |text: &str| {
+            json!({ "type": "message", "role": "user",
+            "content": [{ "type": "input_text", "text": text }] })
+        };
+        let body = json!({
+            "input": [
+                message("<codex_internal_context source=\"user_goal\">\nUser set the goal: \"fix the flaky writer test\"\nUser set goal status: \"active\".\n</codex_internal_context>"),
+                { "type": "message", "role": "developer",
+                  "content": [{ "type": "input_text", "text": "You are Codex..." }] },
+                message("<environment_context>\n  <cwd>/x/y</cwd>\n</environment_context>"),
+                message("<codex_internal_context source=\"goal\">\nContinue working toward the active thread goal.\n\n<objective>\nfix the flaky writer test\n</objective>\n\nCompletion audit:\n- Derive concrete requirements from the objective.\n</codex_internal_context>"),
+            ]
+        });
+        let context = responses_of(&body).unwrap();
+        assert_eq!(context.turns.len(), 1);
+        assert_eq!(
+            ask(&context),
+            "User set the goal: \"fix the flaky writer test\"\nUser set goal status: \"active\"."
+        );
     }
 
     #[test]

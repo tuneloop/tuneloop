@@ -356,6 +356,9 @@ pub fn strip_reminders(text: &str) -> String {
 /// only on `<command-name>`, and both are needed — a developer who runs
 /// `/model` and then types a question produces one message carrying the command
 /// echo, its stdout, and the question.
+///
+/// Codex's `<codex_internal_context>` is its own text, except the `user_goal`
+/// block that says what the developer did ([`codex_user_goal`]).
 pub fn is_synthetic(text: &str) -> bool {
     static SYNTHETIC: OnceLock<Regex> = OnceLock::new();
     SYNTHETIC
@@ -366,6 +369,20 @@ pub fn is_synthetic(text: &str) -> bool {
             .expect("literal pattern")
         })
         .is_match(text)
+        || (text.starts_with(CODEX_INTERNAL_CONTEXT) && codex_user_goal(text).is_none())
+}
+
+const CODEX_INTERNAL_CONTEXT: &str = "<codex_internal_context";
+
+/// What the developer did with Codex's `/goal`, which sends no message of its
+/// own: the lines of the `user_goal` block Codex declares it in -- `User set
+/// the goal: "…"`, `User cleared the goal.`, a status it set. Codex follows a
+/// goal with a `goal` block of its own, the instructions it continues on.
+pub fn codex_user_goal(text: &str) -> Option<&str> {
+    text.trim()
+        .strip_prefix(r#"<codex_internal_context source="user_goal">"#)?
+        .strip_suffix("</codex_internal_context>")
+        .map(str::trim)
 }
 
 /// What one request says about the turn it belongs to.

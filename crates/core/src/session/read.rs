@@ -125,6 +125,39 @@ mod tests {
         assert_eq!(request.continues, None);
     }
 
+    /// `/goal` sends no message of its own. Codex says what the developer did
+    /// in a `user_goal` block -- at a session's start, ahead of everything
+    /// else -- and follows it with its continuation prompt, which nobody typed.
+    #[test]
+    fn a_codex_goal_is_what_the_developer_asked() {
+        let message = |text: &str| json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]});
+        let request = request(&codex(json!({"model": "gpt-6.1-sol", "input": [
+            message("<codex_internal_context source=\"user_goal\">\nUser set the goal: \"fix the flaky writer test\"\nUser set goal status: \"active\".\n</codex_internal_context>"),
+            {"type": "additional_tools", "tools": []},
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "You are Codex."}]},
+            message("<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>"),
+            message("<codex_internal_context source=\"goal\">\nContinue working toward the active thread goal.\n\n<objective>\nfix the flaky writer test\n</objective>\n</codex_internal_context>"),
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+            message("<codex_internal_context source=\"user_goal\">\nUser cleared the goal.\n</codex_internal_context>"),
+        ]})))
+        .unwrap();
+
+        let asked: Vec<&[ContentBlock]> = request
+            .history
+            .iter()
+            .filter(|item| item.role == Role::User)
+            .map(|item| item.blocks.as_slice())
+            .collect();
+        let text = |text: &str| vec![ContentBlock::Text { text: text.into() }];
+        assert_eq!(
+            asked,
+            [
+                text("User set the goal: \"fix the flaky writer test\"\nUser set goal status: \"active\"."),
+                text("User cleared the goal."),
+            ]
+        );
+    }
+
     /// Rows from before the format names settled record `anthropic` for a
     /// request to `/v1/responses`. The path is what the gateway routed on.
     #[test]
