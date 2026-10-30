@@ -4,7 +4,8 @@ replayed onto it with the real driver, and the task's image started again.
 E5's exit, in small: an edit made by a `python3 - <<PY` script is in the
 task's snapshot, and starting the snapshot gives the tree the driver left.
 Skipped unless a Docker daemon answers; it builds a small base image (network
-for its first build)."""
+for its first build). The image is tools alone, as an organization's own may
+be: no git identity, no `safe.directory`."""
 
 import json
 import subprocess
@@ -32,9 +33,7 @@ BASE = "tuneloop-mining-test-base:1"
 DOCKERFILE = textwrap.dedent("""\
     FROM debian:bookworm-slim
     RUN apt-get update && apt-get install -y --no-install-recommends git python3 ca-certificates \\
-        && rm -rf /var/lib/apt/lists/* \\
-        && git config --system user.email replay@tuneloop && git config --system user.name replay \\
-        && git config --system --add safe.directory '*' && touch /etc/tuneloop-sandbox
+        && rm -rf /var/lib/apt/lists/*
 """)
 
 
@@ -77,7 +76,8 @@ def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path
                    {"kind": "user", "requestId": "r2", "ts": at(10), "blocks": []},
                    {"kind": "assistant", "ts": at(11), "blocks": [{"type": "tool_use", "id": "c2"}]}],
         "toolCalls": [
-            {"id": "c1", "name": "Bash", "action": "shell", "input": {"command": f"cd /home/dev/router && {script}"},
+            {"id": "c1", "name": "Bash", "action": "shell",
+             "input": {"command": f"cd /home/dev/router && {script}\ngit commit -qam scripted"},
              "result": {"raw": ""}, "ts": at(2)},
             {"id": "c2", "name": "Edit", "action": "file_write",
              "input": {"file_path": "/home/dev/router/a.py", "old_string": "x = 10", "new_string": "x = 11"},
@@ -95,6 +95,8 @@ def test_a_scripted_edit_and_the_tasks_own_edit_land_in_their_snapshots(tmp_path
     box = provider.start(ran["ref"])
     try:
         assert box.exec("cat /home/dev/router/a.py", timeout=30).stdout == "x = 10\n", "the script's edit, before the task's"
+        head = box.exec("git -C /home/dev/router log -1 --format=%s", timeout=30)
+        assert head.stdout.strip() == "scripted", f"the session's own commit, made with no identity in the image: {head}"
         tagged = box.exec("cd /home/dev/router && git rev-parse -q --verify refs/tags/start", timeout=30)
         assert tagged.code == 0 and tagged.stdout.strip()
         assert box.exec("test -e /rerun", timeout=30).code != 0, "nothing of the replay's own"

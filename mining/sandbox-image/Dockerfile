@@ -9,7 +9,9 @@
 # session snapshot installs from the repo's rust-toolchain.toml.
 #
 # An organization may name an image of its own instead. It needs the same:
-# linux/amd64, those tools, and the marker file below.
+# linux/amd64 and those tools. Git's settings (an identity for the replay's
+# commits, every checkout trusted) are the session snapshot's to write
+# (image.GIT_SYSTEM), not the image's.
 FROM node:22-bookworm
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates python3 python3-pip python3-venv \
@@ -20,9 +22,3 @@ ENV PIP_BREAK_SYSTEM_PACKAGES=1 RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/lo
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none \
     && pip install uv && corepack enable
-# Commits a replay makes are the replay's; any checkout's path is safe.
-RUN git config --system user.email replay@tuneloop && git config --system user.name replay \
-    && git config --system advice.detachedHead false && git config --system --add safe.directory '*'
-# The driver runs only where this exists: never on a developer's own machine,
-# where a session's checkout paths are real repos.
-RUN touch /etc/tuneloop-sandbox

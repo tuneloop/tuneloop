@@ -19,8 +19,8 @@ recorded, the whole file before it), a read's content, a command's exit status, 
 file back to what the session saw (`resynced`). Reads come from the wire, where a file's length may be unknown (no
 `total`): such a read never puts a file back.
 
-The checkouts sit at the developer's own paths, so the driver runs only where /etc/tuneloop-sandbox exists (our base
-image writes it). For tests, TUNELOOP_DRIVER_ROOT moves /rerun and TUNELOOP_SANDBOX_MARKER names the marker.
+The checkouts sit at the developer's own paths, which on a developer's machine are real repos: never run it outside a
+sandbox. It runs only with a plan, which only the host puts there. For tests, TUNELOOP_DRIVER_ROOT moves /rerun.
 
 Reads /rerun/plan.json, and puts /rerun/shims (the host writes them: shims.py) first on every command's PATH; writes
 /rerun/out/: log-<phase>.jsonl (a header line, then a line per step), and before.json, state.json and state/ (phase
@@ -104,7 +104,6 @@ SCRIPT = os.path.join(WORK, "cmd.sh")
 STDOUT = os.path.join(WORK, "stdout")
 SHIMS = os.path.join(WORK, "shims")
 ASIDE = os.path.join(WORK, "aside")  # repos the session made, set aside while their folder starts empty
-MARKER = os.environ.get("TUNELOOP_SANDBOX_MARKER") or "/etc/tuneloop-sandbox"  # our base image writes it
 MAX_FILE = 2_000_000  # bytes: a larger file of the starting state stays in the image only
 CLIP = 2000
 REDACT = None  # the planner's pattern for key-like strings (plan["redact"])
@@ -513,8 +512,8 @@ def mark_start(plan, trees, current=None):
     for root in sorted(trees.roots, key=lambda r: r == current):
         tree = trees.tree(root)
         head = git(root, "rev-parse", "-q", "--verify", "HEAD").stdout.strip()
-        env = {**os.environ, "GIT_AUTHOR_NAME": "replay", "GIT_AUTHOR_EMAIL": "replay@taskreplay",
-               "GIT_COMMITTER_NAME": "replay", "GIT_COMMITTER_EMAIL": "replay@taskreplay"}
+        env = {**os.environ, "GIT_AUTHOR_NAME": "replay", "GIT_AUTHOR_EMAIL": "replay@tuneloop",
+               "GIT_COMMITTER_NAME": "replay", "GIT_COMMITTER_EMAIL": "replay@tuneloop"}
         if plan.get("started"):
             env.update(GIT_AUTHOR_DATE=f"{plan['started']} +0000", GIT_COMMITTER_DATE=f"{plan['started']} +0000")
         args = ["commit-tree", tree, "-m", "start"] + (["-p", head] if head else [])
@@ -657,10 +656,10 @@ def ended(home, names):
 
 
 def main():
-    # the checkouts sit at the developer's own paths: outside a sandbox (whose image carries MARKER) they could be
-    # real repos, which `prepare` would reset
-    if not os.path.exists(MARKER) or not os.path.exists(PLAN):
-        sys.exit(f"the replay driver runs only inside a sandbox ({MARKER}), with a plan ({PLAN})")
+    # the checkouts sit at the developer's own paths: outside a sandbox they could be real repos, which `prepare`
+    # would reset
+    if not os.path.exists(PLAN):
+        sys.exit(f"the replay driver runs only inside a sandbox, with a plan ({PLAN})")
     global REDACT
     plan = json.load(open(PLAN))
     REDACT = re.compile(plan["redact"]) if plan.get("redact") else None
