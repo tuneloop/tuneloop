@@ -29,6 +29,24 @@ class FakeAuthError(FakeError):
     pass
 
 
+class FakeNotFoundError(FakeError):
+    pass
+
+
+class FakeSecret:
+    def __init__(self, sdk, name):
+        self.sdk, self.name = sdk, name
+
+    def __eq__(self, other):
+        return isinstance(other, FakeSecret) and other.name == self.name
+
+    def hydrate(self, *args, **kw):
+        self.sdk.record("Secret.hydrate", (self, *args), kw)
+        if self.name in self.sdk.missing:
+            raise FakeNotFoundError(f"Secret '{self.name}' not found in environment 'main'")
+        return self
+
+
 class FakeProcess:
     def __init__(self, out, err, code):
         self.stdout = SimpleNamespace(read=lambda: out)
@@ -83,7 +101,8 @@ class FakeSDK:
         self.sandboxes = []
         self.timeout_next = False
         self.refuse = False
-        self.exception = SimpleNamespace(Error=FakeError, AuthError=FakeAuthError)
+        self.missing = set()  # Secret names the workspace has none of
+        self.exception = SimpleNamespace(Error=FakeError, AuthError=FakeAuthError, NotFoundError=FakeNotFoundError)
         sdk = self
 
         def hello(*args, **kw):
@@ -98,6 +117,8 @@ class FakeSDK:
             from_id=lambda *a, **kw: self.record("Image.from_id", (None, *a), kw) or SimpleNamespace(id=a[0]),
             from_registry=lambda *a, **kw: self.record("Image.from_registry", a, kw) or SimpleNamespace(tag=a[0]))
         self.Sandbox = SimpleNamespace(create=self._create)
+        self.Secret = SimpleNamespace(
+            from_name=lambda *a, **kw: self.record("Secret.from_name", a, kw) or FakeSecret(self, a[0]))
 
     def record(self, name, args, kw):
         self.calls.append((name, args, kw))
@@ -131,13 +152,36 @@ def test_start_creates_a_sandbox_in_the_app(provider, sdk):
 
     assert sdk.named("Client.from_credentials") == [((None, "ak-id", "as-secret"), {})]
     assert sdk.named("App.lookup") == [(("tuneloop-snapshots",), {"create_if_missing": True, "client": sdk.client})]
-    assert sdk.named("Image.from_registry") == [(("debian:12",), {})]
+    assert sdk.named("Image.from_registry") == [(("debian:12",), {"secret": None})]
     assert sdk.named("Image.from_id") == [((None, "im-abc"), {"client": sdk.client})]
+    assert sdk.named("Secret.from_name") == []
     (args, kw), (_, kw_net) = sdk.named("Sandbox.create")
     assert args == ("sleep", "infinity")
     assert kw == {"app": sdk.app, "image": SimpleNamespace(tag="debian:12"), "block_network": True,
                   "cpu": 1.5, "memory": 2048, "timeout": 900, "tags": {"org": "o"}, "client": sdk.client}
     assert kw_net["block_network"] is False and kw_net["image"] == SimpleNamespace(id="im-abc")
+
+
+ECR_IMAGE = "123456789012.dkr.ecr.us-east-1.amazonaws.com/acme/base:1"
+
+
+def test_a_registry_image_is_pulled_with_the_secret_the_organization_named(sdk, tmp_path):
+    provider = ModalProvider("ak-id", "as-secret", registry_secret="ecr-pull", sdk=sdk, scratch=str(tmp_path))
+    provider.start(ECR_IMAGE)
+    provider.start("im-abc")  # a snapshot of ours: Modal's own image, no registry
+
+    assert sdk.named("Secret.from_name") == [(("ecr-pull",), {"client": sdk.client})]
+    assert sdk.named("Image.from_registry") == [((ECR_IMAGE,), {"secret": FakeSecret(sdk, "ecr-pull")})]
+    assert sdk.named("Image.from_id") == [((None, "im-abc"), {"client": sdk.client})]
+
+
+def test_check_finds_the_named_registry_secret(sdk, tmp_path):
+    provider = ModalProvider("ak-id", "as-secret", registry_secret="ecr-pull", sdk=sdk, scratch=str(tmp_path))
+    provider.check()
+    assert sdk.named("Secret.hydrate") == [((FakeSecret(sdk, "ecr-pull"),), {"client": sdk.client})]
+    sdk.missing = {"ecr-pull"}
+    with pytest.raises(SandboxError, match="no Secret named 'ecr-pull'"):
+        provider.check()
 
 
 def test_exec_runs_bash(provider, sdk):
@@ -192,10 +236,11 @@ def test_check_makes_an_authenticated_call(provider, sdk):
         provider.check()
 
 
-def test_every_call_fits_the_installed_sdk(provider, sdk, tmp_path):
+def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
     import modal
     from modal.sandbox.sandbox import SandboxFilesystem
 
+    provider = ModalProvider("ak-id", "as-secret", registry_secret="ecr-pull", sdk=sdk, scratch=str(tmp_path / "scratch"))
     sb = provider.start("debian:12", labels={"a": "b"})
     provider.start("im-abc")
     sb.exec("true", timeout=5, env={"A": "1"})
@@ -214,6 +259,7 @@ def test_every_call_fits_the_installed_sdk(provider, sdk, tmp_path):
         "Sandbox.terminate": modal.Sandbox.terminate,
         "SandboxFilesystem.write_bytes": SandboxFilesystem.write_bytes,
         "SandboxFilesystem.read_bytes": SandboxFilesystem.read_bytes,
+        "Secret.from_name": modal.Secret.from_name, "Secret.hydrate": modal.Secret.hydrate,
     }
     assert {name for name, _, _ in sdk.calls} == set(real)
     for name, args, kw in sdk.calls:

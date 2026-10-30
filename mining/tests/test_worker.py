@@ -292,3 +292,11 @@ def test_the_setup_check_asks_the_mining_model_once_its_key_has_reached_the_gate
     conn.execute("update org_sandbox set checked_at = null")
     check()
     assert "the mining model: RuntimeError: the gateway answered 401" in conn.execute("select check_error from org_sandbox").fetchone()[0]
+
+
+def test_a_modal_setup_pulls_with_the_registry_secret_it_names(conn):  # noqa: F811
+    seed(conn)
+    conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = %s, "
+                 "modal_registry_secret = 'ecr-pull'", (json.dumps(sealed("as-2", "o1")),))
+    provider = worker.provider_for_setup(db.setup(conn, "o1"), ConfigKey.from_hex(KEY_HEX))
+    assert provider.name == "modal" and provider.registry_secret == "ecr-pull"

@@ -31,7 +31,8 @@ Settings, from the environment:
 
   modal
     None. The organization's token id and secret are arguments, since every
-    organization brings its own account.
+    organization brings its own account, and so is the name of the Secret in
+    that account that pulls a private base image, when it has one.
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ NAMES = ("docker", "kubernetes", "modal")
 
 
 def provider_for(name: str, *, modal_token_id: str | None = None, modal_token_secret: str | None = None,
-                 environ: Mapping[str, str] | None = None) -> Provider:
+                 modal_registry_secret: str | None = None, environ: Mapping[str, str] | None = None) -> Provider:
     env = os.environ if environ is None else environ
     if name == "docker":
         from .docker import DockerProvider
@@ -60,7 +61,7 @@ def provider_for(name: str, *, modal_token_id: str | None = None, modal_token_se
 
         if not modal_token_id or not modal_token_secret:
             raise SandboxError("the Modal provider needs the organization's token id and token secret")
-        return ModalProvider(modal_token_id, modal_token_secret)
+        return ModalProvider(modal_token_id, modal_token_secret, registry_secret=modal_registry_secret)
     raise SandboxError(f"no sandbox provider {name!r}: the choices are {', '.join(NAMES)}")
 
 

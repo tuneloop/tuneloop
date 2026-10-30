@@ -118,6 +118,13 @@ function SandboxSummary({
     ) : (
       'our image'
     ),
+    ...(setup.provider === 'modal' && setup.modalRegistrySecret
+      ? [
+          <span title="Modal Secret the base image is pulled with">
+            pulled with <span className="font-mono text-[12px] text-fg">{setup.modalRegistrySecret}</span>
+          </span>,
+        ]
+      : []),
     `up to ${setup.maxSandboxes} at once`,
     setup.miningModel ? (
       <span title="Mining model">
@@ -193,6 +200,7 @@ function SandboxForm({
   const [tokenId, setTokenId] = useState(setup?.modalTokenId ?? '')
   const [secret, setSecret] = useState('')
   const [baseImage, setBaseImage] = useState(setup?.baseImage ?? '')
+  const [registrySecret, setRegistrySecret] = useState(setup?.modalRegistrySecret ?? '')
   const [max, setMax] = useState(String(setup?.maxSandboxes ?? 4))
   const [miningModel, setMiningModel] = useState(setup?.miningModel ?? miningModels[0] ?? '')
   const [error, setError] = useState<Error | null>(null)
@@ -208,7 +216,13 @@ function SandboxForm({
     try {
       const next = await sandboxApi.save({
         provider,
-        ...(modal ? { modalTokenId: tokenId.trim(), ...(secret.trim() ? { modalTokenSecret: secret.trim() } : {}) } : {}),
+        ...(modal
+          ? {
+              modalTokenId: tokenId.trim(),
+              ...(secret.trim() ? { modalTokenSecret: secret.trim() } : {}),
+              ...(registrySecret.trim() ? { modalRegistrySecret: registrySecret.trim() } : {}),
+            }
+          : {}),
         ...(baseImage.trim() ? { baseImage: baseImage.trim() } : {}),
         maxSandboxes: Number(max),
         miningModel,
@@ -282,6 +296,21 @@ function SandboxForm({
           />
         </Field>
       </div>
+      {modal ? (
+        <Field
+          label="Registry secret (optional)"
+          error={fieldError('modalRegistrySecret')}
+          hint="For a base image in a private registry: the name of a Secret in your Modal workspace that Modal pulls it with. Its keys pick the registry: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_REGION (or AWS_ROLE_ARN and AWS_REGION) for ECR, SERVICE_ACCOUNT_JSON for Google Artifact Registry, REGISTRY_USERNAME and REGISTRY_PASSWORD for any other."
+        >
+          <Input
+            value={registrySecret}
+            onChange={(e) => setRegistrySecret(e.target.value)}
+            placeholder="Leave empty for a public image"
+            className="font-mono text-[13px]"
+            autoComplete="off"
+          />
+        </Field>
+      ) : null}
       <Field
         label="Mining model"
         error={fieldError('miningModel')}

@@ -827,6 +827,8 @@ export interface SandboxSetup {
   modalTokenId: string | null
   /** Whether a Modal token secret is stored. The secret itself is never sent back. */
   hasModalSecret: boolean
+  /** Modal's only: the Secret in the organization's Modal workspace that pulls a private base image. */
+  modalRegistrySecret: string | null
   /** An image of the organization's own; null starts sandboxes from ours. */
   baseImage: string | null
   maxSandboxes: number
@@ -853,6 +855,8 @@ export interface SandboxInput {
   modalTokenId?: string
   /** Left out, the stored secret is kept. */
   modalTokenSecret?: string
+  /** Left out, a registry image is pulled anonymously. */
+  modalRegistrySecret?: string
   /** Left out, sandboxes start from ours. */
   baseImage?: string
   maxSandboxes?: number
