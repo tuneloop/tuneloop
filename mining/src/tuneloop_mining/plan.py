@@ -49,7 +49,11 @@ _NO_FILES = {"TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "We
              "EnterPlanMode", "ExitPlanMode", "Skill", "Glob", "Grep", "LS", "BashOutput", "KillShell", "KillBash",
              "ToolSearch", "ListMcpResourcesTool", "ReadMcpResourceTool", "SlashCommand", "Monitor", "ScheduleWakeup"}
 # Agents whose shell doesn't keep a `cd` from one command to the next.
-_FRESH_SHELL = {"opencode", "Anthropic"}
+_FRESH_SHELL = {"opencode", "Anthropic", "codex"}
+# What Codex's `exec` programs call that the replay reads: its own tools, and
+# ones that touch no file (MCP's are any `mcp__` name).
+_CODEX_TOOLS = {"exec_command", "apply_patch", "write_stdin"}
+_CODEX_NO_FILES = {"update_plan", "update_goal", "view_image", "web__run"}
 
 ANCHOR_DAYS = 120  # how far before the session a checkout's commit is looked for
 SKEW = 3600  # a commit written later than this after a read can't be what the read saw
@@ -82,7 +86,9 @@ def _workdir(call: Call) -> str | None:
 
 
 def _command(call: Call) -> str:
-    c = call.input.get("command") if isinstance(call.input, dict) else None
+    """A shell call's command: `command`, or Codex's `cmd`."""
+    i = call.input if isinstance(call.input, dict) else {}
+    c = i.get("command", i.get("cmd"))
     return c if isinstance(c, str) else ""
 
 
@@ -110,7 +116,7 @@ def step_of(call: Call, ctx: Context, checks: bool = False) -> dict:
 
 
 def _background(call: Call) -> bool:
-    return isinstance(call.input, dict) and bool(call.input.get("run_in_background"))
+    return call.left_running or isinstance(call.input, dict) and bool(call.input.get("run_in_background"))
 
 
 def _step_of(call: Call, ctx: Context) -> dict:
@@ -226,6 +232,10 @@ def _shell(call: Call, ctx: Context) -> dict:
     last = rules.words((segments(cmd) or [""])[-1])
     if last and last[0] in _NO_MATCH_IS_OK:
         step["ok_codes"] = [0, 1]
+    if call.parent and call.exit_code is None and not call.is_error:
+        step["exit_unknown"] = True  # what the program printed for it holds no exit code, nor a failure
+    if call.polled:
+        step["polled"] = True
     if ctx.source in _FRESH_SHELL:
         step["cwd_after"] = ctx.cwd
     elif reset := _CWD_RESET.search(call.result or ""):
@@ -240,7 +250,9 @@ def _shell(call: Call, ctx: Context) -> dict:
 def cap_timeouts(steps: list[dict]) -> None:
     """A shell step's timeout from how long it took when recorded: at most 3x
     (plus 30s, at least 60s) the time to its agent's next later call. A command
-    that waits on the network the sandbox lacks gives up in a minute."""
+    that waits on the network the sandbox lacks gives up in a minute. Not a
+    Codex command that returned while running and was polled to its end
+    (`polled`): its next call is the poll."""
     times: dict[str | None, list[int]] = {}
     for st in steps:
         if (t := unix_of(st.get("time"))) is not None:
@@ -248,7 +260,7 @@ def cap_timeouts(steps: list[dict]) -> None:
     for st in steps:
         t = unix_of(st.get("time"))
         later = [x for x in times.get(st.get("agent"), []) if t is not None and x > t]
-        if st.get("kind") == "shell" and later:
+        if st.get("kind") == "shell" and later and not st.get("polled"):
             st["timeout"] = min(st["timeout"], max(60, 3 * (min(later) - t) + 30))
 
 
@@ -365,19 +377,35 @@ def anchors(repo, probes_: list[dict], c0: str | None, started: float | None) ->
     return out
 
 
+def _unread(call: Call) -> str | None:
+    """Why the replay can't take a Codex call: a program the rebuild left
+    whole, or a call in one that may write and that it can't read."""
+    if not call.parent:
+        return "a Codex exec program the rebuild left whole" if call.name == "exec" else None
+    if call.name.startswith("mcp__") or call.name in _CODEX_NO_FILES:
+        return None
+    if call.name not in _CODEX_TOOLS:
+        return f"a call to {call.name} in a Codex exec program, which the replay doesn't know"
+    if isinstance(call.input, dict) and "_raw" in call.input:
+        return f"a {call.name} in a Codex exec program that computes its input or may run more than once"
+    return None
+
+
 def build_plan(doc, span, start, checks: bool = False) -> dict:
     """The driver's plans for a task (`session.Span`) from where its session
     started (`start.Checkout`): the checkout, the steps before the task and
     the task's own, and the commits the sandbox needs beyond the session
     snapshot's history (`needs`). `{"drop": why}` when it can't be replayed."""
-    if doc.source == "codex":
-        return {"drop": "Codex's calls arrive inside its exec envelope, which the rebuild doesn't unpack yet"}
     if span.isolated:
         return {"drop": "a subagent in a worktree of its own, which the wire doesn't place"}
     # Subagents in worktrees of their own: their edits never touched the session's checkout.
     isolated = {s.get("agentId") for s in doc.subagents
                 for c in doc.calls if c.id == s.get("toolUseId")
                 and isinstance(c.input, dict) and c.input.get("isolation") == "worktree"}
+    if doc.source == "codex":
+        for c in [c for c in span.before if c.agent not in isolated] + span.task:
+            if why := _unread(c):
+                return {"drop": why}
     ctx = Context(source=doc.source, cwd=start.cwd, repo=start.mirror)
     openings = sorted(t for e in doc.events if e.get("kind") == "user" and not e.get("agentId")
                       and e.get("requestId") and (t := unix(e.get("ts"))) is not None)

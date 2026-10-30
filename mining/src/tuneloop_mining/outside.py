@@ -75,7 +75,9 @@ class Found:
 
 
 def command_of(call: Call) -> str:
-    c = call.input.get("command") if isinstance(call.input, dict) else None
+    """A shell call's command: `command`, or Codex's `cmd`."""
+    i = call.input if isinstance(call.input, dict) else {}
+    c = i.get("command", i.get("cmd"))
     return c if isinstance(c, str) else ""
 
 

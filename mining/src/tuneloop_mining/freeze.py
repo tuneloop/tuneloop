@@ -61,7 +61,8 @@ def _slice(raw: dict, main: list[dict], until: float, end: str) -> dict:
     theirs = [e for e in raw.get("events") or [] if e.get("agentId") in agents and not e.get("abandoned")
               and (ts := unix(e.get("ts"))) is not None and ts < until]
     used |= _ids(theirs, "tool_use", "id") & _ids(theirs, "tool_result", "toolUseId")
-    calls = [c for c in raw.get("toolCalls") or [] if c.get("id") in used]
+    # A Codex `exec` call's are the calls in its program.
+    calls = [c for c in raw.get("toolCalls") or [] if c.get("id") in used or c.get("parentId") in used]
     return rules.redact({**{k: raw.get(k) for k in _KEPT if k in raw}, "events": main + theirs, "toolCalls": calls,
                          "subagents": subs, "through": end})
 

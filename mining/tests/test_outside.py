@@ -140,3 +140,9 @@ def test_a_shell_line_is_settled_by_every_part_of_it_not_its_first():
 def test_a_lookup_first_doesnt_settle_the_rest_of_a_line():
     c = "npm view react version && gh pr merge 1"
     assert write_settled(shell(c), rules.outside("Bash", "shell", c)) is True
+
+
+def test_a_codex_command_is_its_cmd():
+    from tuneloop_mining.outside import command_of
+    codex = Call("e1:0", "exec_command", "shell", {"cmd": "git push", "workdir": "/r"}, "", False, 1.0, None, 0)
+    assert command_of(codex) == "git push"
