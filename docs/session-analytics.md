@@ -286,8 +286,13 @@ unchanged.
   `for update skip locked`, and a worker whose lease lapsed cannot write.
 - **Gaps, each a fidelity question rather than a session that fails to
   build:**
-  - Codex's unified `exec` envelope is one tool call, not the `tools.*` calls
-    inside it, which enterprise recovers with a JavaScript parser.
+  - Codex's unified `exec` envelope is unpacked into the `tools.*` calls in
+    its program (`session/exec.rs`), read and never run. A program the reader
+    can't follow, or one of several calls that stopped part way, stays one
+    call; a call that may run more than once is kept without its argument's
+    value; a call gets output only where the printed blocks say whose is whose.
+  - A forked Codex subagent's history copies its parent's calls. Each call is
+    counted once, in the thread that made it first.
   - Skills invoked without a tool call (Claude Code's injected `SKILL.md`,
     Codex's `<skill>`) are not synthesised as calls; enterprise reads the
     first from a transcript-only flag.
@@ -624,10 +629,11 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     of a `ready` dataset, the mining service resolves its session's start
     against the mirror (`mining/src/tuneloop_mining/start.py`), makes the
     session's snapshot once, replays the session up to the task, and keeps the
-    task's snapshot, starting state and code reference (`tr_snapshots`). Not
-    yet: Codex tasks are dropped until the rebuild unpacks Codex's `exec`
-    envelope (E2's gaps), and so are tasks of a subagent in a worktree of its
-    own.
+    task's snapshot, starting state and code reference (`tr_snapshots`). A
+    Codex task is dropped when a call in its replay is one the replay can't
+    read (an `exec` program left whole, or a call in one that may write and
+    whose input it computes), and so is a task of a subagent in a worktree of
+    its own.
   - **Drafts** (`mining/`, built 2026-10-29). Each task whose snapshot is ok
     becomes a task spec, versioned (`tr_task_drafts`, enterprise's
     `tr_task_drafts` with an organization, and with the snapshot in place of
@@ -701,7 +707,8 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        (`deploy/k8s/SANDBOXES.md`). Publish the base image
        (`mining/sandbox-image/`). Measure what E5's exit asks: how often a
        replay's later reads fit.
-    3. **Unpack Codex's `exec` envelope in the rebuild,** so Codex tasks replay.
+    3. Done (2026-10-30): Codex's `exec` envelope is unpacked in the rebuild,
+       and Codex tasks replay.
     4. **The agent replay runtime and grading,** on the frozen halves: the
        candidate in a sandbox from the task's snapshot, the user simulator, the
        environment agent and the grader. The candidate needs a model inside its

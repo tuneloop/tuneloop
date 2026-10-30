@@ -285,8 +285,6 @@ def test_a_read_that_fits_a_later_commit_is_where_the_tree_moved(tmp_path):
 
 def test_tasks_the_wire_cant_place_are_dropped_with_why(tmp_path):
     repo, commits = tiny_repo(tmp_path)
-    codex = session([], [user("r1", 1)], source="codex")
-    assert "exec envelope" in plan.build_plan(codex, codex.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]))["drop"]
     isolated = session(
         [raw_call("c1", "Agent", "task_spawn", {"isolation": "worktree"}, "done", 2),
          raw_call("c2", "Write", "file_write", {"file_path": "/r/x", "content": ""}, "ok", 3)],
@@ -296,3 +294,69 @@ def test_tasks_the_wire_cant_place_are_dropped_with_why(tmp_path):
                                                     checkout(repo, commits[0]))["drop"]
     later = plan.build_plan(isolated, isolated.span("main", "r2", "r2", {"r1", "r2"}), checkout(repo, commits[0]))
     assert [s["tool"] for s in later["before"]] == ["Agent"], "its own worktree's edits stay off the checkout"
+
+
+# --- Codex: the calls in its `exec` programs ---------------------------------
+
+CODEX = plan.Context(source="codex", cwd="/r")
+
+
+def codex_call(name, action, inp, result="", exit_code=None, polled=False, left_running=False, is_error=None):
+    is_error = bool(exit_code) if is_error is None else is_error
+    return Call(id="e1:0", name=name, action=action, input=inp, result=result, is_error=is_error, ts=WHEN,
+                agent=None, order=0, parent="e1", exit_code=exit_code, polled=polled, left_running=left_running)
+
+
+def test_a_codex_command_is_its_cmd_run_in_its_workdir_in_a_fresh_shell():
+    s = step(codex_call("exec_command", "shell", {"cmd": "make gen", "workdir": "/r/sub"}, "ok\n", exit_code=0), CODEX)
+    assert (s["kind"], s["command"], s["error"], s["cwd_after"]) == ("shell", "cd /r/sub && make gen", False, "/r")
+    assert "exit_unknown" not in s
+
+
+def test_a_codex_command_whose_exit_wasnt_printed_takes_any_exit():
+    assert step(codex_call("exec_command", "shell", {"cmd": "make gen"}), CODEX)["exit_unknown"] is True
+    # One its output says failed (a refused approval) is replayed as failed, as a refused Bash is.
+    refused = step(codex_call("exec_command", "shell", {"cmd": "make gen"}, "exec_command failed: Rejected", is_error=True), CODEX)
+    assert (refused["error"], "exit_unknown" in refused) == (True, False)
+
+
+def test_a_codex_command_left_running_is_not_rerun_and_one_polled_to_its_end_keeps_its_time():
+    assert step(codex_call("exec_command", "shell", {"cmd": "npm run dev"}, left_running=True), CODEX)["kind"] == "skip"
+    polled = step(codex_call("exec_command", "shell", {"cmd": "make all"}, exit_code=0, polled=True), CODEX)
+    steps = [{**polled, "agent": "main"}, {"kind": "skip", "agent": "main", "time": plan.when(WHEN + 2)}]
+    plan.cap_timeouts(steps)
+    assert steps[0]["timeout"] == polled["timeout"], "the poll two seconds on is not how long it took"
+    poll = step(codex_call("write_stdin", "other", {"session_id": 42, "chars": ""}, "ok\n", exit_code=0), CODEX)
+    assert poll["kind"] == "skip"
+
+
+def test_a_codex_task_is_dropped_only_for_a_call_its_replay_cant_read(tmp_path):
+    repo, commits = tiny_repo(tmp_path)
+
+    def planned(*calls):
+        made = [{**raw_call(id, name, action, inp, "", 2), **({"parentId": "e1"} if ":" in id else {})}
+                for id, name, action, inp in calls]
+        doc = session(made, [user("r1", 1), said("e1", 2)], source="codex")
+        return plan.build_plan(doc, doc.span("main", "r1", "r1", {"r1"}), checkout(repo, commits[0]))
+
+    opaque = {"_raw": "{cmd}"}
+    for name in ("exec_command", "apply_patch", "write_stdin"):
+        assert name in planned(("e1:0", name, "other", opaque))["drop"], name
+    assert "frobnicate" in planned(("e1:0", "frobnicate", "other", {"x": 1}))["drop"], "a tool the replay doesn't know"
+    assert "whole" in planned(("e1", "exec", "other", "text(...)"))["drop"], "a program the rebuild left whole"
+    typed = planned(("e1:0", "write_stdin", "other", {"session_id": 42, "chars": "echo new > a.txt\n"}))
+    assert "input" in typed["drop"], "what it typed into a running command is not replayed"
+    # A skill's SKILL.md read: the rebuild names the call after the skill.
+    skill = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md"}),
+                    ("e1:1", "write_stdin", "other", {"session_id": 42, "chars": ""}))
+    assert "drop" not in skill
+    chained = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md; printf new > a.py"}))
+    assert "skill" in chained["drop"], "what it did after the read would be skipped with it"
+    redirected = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md > notes.md"}))
+    assert "skill" in redirected["drop"]
+    # What the replay takes without writing: a spawn (its subagent's calls are replayed), and the like.
+    spawned = planned(("e1:0", "spawn_agent", "task_spawn", {"task_name": "audit", "prompt": "Audit it."}))
+    assert "drop" not in spawned
+    kept = planned(("e1:0", "mcp__docs__search", "mcp_call", opaque), ("e1:1", "exec_command", "shell", {"cmd": "ls"}))
+    assert "drop" not in kept
+    assert [s["kind"] for s in kept["task"]] == ["skip", "shell"]

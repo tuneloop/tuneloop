@@ -152,3 +152,95 @@ def test_every_edit_shape_the_replay_reads_rebuilds_a_file():
     assert applied("a b", multi) == "c c", "a MultiEdit's edits, in order"
     assert applied("a", c(path="/p", oldText="a", newText="b")) == "b", "pi's names"
     assert applied("a", c(file_path="/p", edits=[{"old_string": "a"}])) == "a", "an edit missing its new text"
+
+
+# --- Codex: the calls in an `exec` program ---------------------------------
+
+def printed(*results):
+    """The blocks an `exec` call printed for one of its calls, as the rebuild gives them."""
+    return [r if isinstance(r, str) and not r.startswith("{") else {"type": "input_text", "text": r} for r in results]
+
+
+def ran(exit_code, output, **more):
+    import json
+    return json.dumps({"chunk_id": "a1", "wall_time_seconds": 0.1, "exit_code": exit_code, "output": output, **more})
+
+
+def running(session_id, output):
+    import json
+    return json.dumps({"chunk_id": "b2", "wall_time_seconds": 1.0, "session_id": session_id, "output": output})
+
+
+def child(id, parent, name, action, input, raw, second, error=False):
+    return {**call(id, name, action, input, raw, second, error), "parentId": parent}
+
+
+def codex_document(calls, subagent_blocks=()):
+    return {
+        "source": "codex", "sessionId": "s1", "git": {}, "project": {"cwd": "/r"},
+        "events": [
+            {"kind": "user", "requestId": "r1", "ts": ts(1), "isSidechain": False, "blocks": [{"type": "text", "text": "fix it"}]},
+            {"kind": "assistant", "ts": ts(2), "isSidechain": False, "blocks": [tool_use("e1", "exec", "text(...)")]},
+            {"kind": "user", "requestId": "rs", "agentId": "th_2", "ts": ts(5), "isSidechain": True,
+             "blocks": [{"type": "text", "text": "audit"}]},
+            {"kind": "assistant", "agentId": "th_2", "ts": ts(6), "isSidechain": True,
+             "blocks": [tool_use("e1", "exec", "text(...)"), *subagent_blocks]},
+        ],
+        "toolCalls": calls,
+    }
+
+
+def test_a_call_in_an_exec_program_is_made_by_its_envelopes_thread_in_its_turn():
+    doc = Document(codex_document(
+        [child("e1:0", "e1", "exec_command", "shell", {"cmd": "ls"}, printed(ran(0, "a.py\n")), 2),
+         child("e2:0", "e2", "exec_command", "shell", {"cmd": "pwd"}, printed(ran(0, "/r\n")), 6)],
+        [tool_use("e2", "exec", "text(...)")]))
+    assert [(c.id, c.parent, c.agent) for c in doc.calls] == [("e1:0", "e1", None), ("e2:0", "e2", "th_2")]
+    assert [c.id for c in doc.turns({"r1"})[0].calls] == ["e1:0"]
+
+
+def test_a_call_a_forked_thread_copied_is_the_thread_that_made_it_first():
+    """The fork's history holds the parent's `exec` call too: the call is the parent's."""
+    d = codex_document([child("e1:0", "e1", "exec_command", "shell", {"cmd": "ls"}, printed(ran(0, "")), 2),
+                        call("c9", "update_plan", "todo", {}, "", 3)], [tool_use("c9", "update_plan", {})])
+    d["events"].insert(2, {"kind": "assistant", "ts": ts(3), "isSidechain": False, "blocks": [tool_use("c9", "update_plan", {})]})
+    doc = Document(d)
+    assert [c.agent for c in doc.calls] == [None, None]
+    assert doc.run("th_2").calls == []
+
+
+def test_an_exec_programs_call_reads_as_what_its_command_printed():
+    settled = '{"i": 1, "status": "fulfilled", "value": ' + ran(2, "no match\n") + "}"
+    d = codex_document([
+        child("e1:0", "e1", "exec_command", "shell", {"cmd": "make"}, printed(ran(1, "boom\n")), 2),
+        child("e1:1", "e1", "exec_command", "shell", {"cmd": "grep x a"}, printed(settled), 2),
+        child("e1:2", "e1", "exec_command", "shell", {"cmd": "npm test"}, printed(running(42, "> test\n")), 2),
+        child("e1:3", "e1", "exec_command", "shell", {"cmd": "npm run dev"}, printed(running(43, "listening\n")), 2),
+        child("e1:4", "e1", "exec_command", "shell", {"cmd": "sleep 60"}, ["aborted by user after 24.4s"], 2),
+        child("e1:5", "e1", "exec_command", "shell", {"cmd": "ls"}, None, 2),
+        # Later polls: this thread's, of `npm test`; another thread's, of a process it shares a number with.
+        child("e2:0", "e2", "write_stdin", "other", {"session_id": 42, "chars": ""}, printed(running(42, "1 passing\n")), 4),
+        child("e2:1", "e2", "write_stdin", "other", {"session_id": 42, "chars": ""}, printed(ran(1, "1 failing\n")), 4),
+        child("e3:0", "e3", "write_stdin", "other", {"session_id": 43, "chars": ""}, printed(ran(0, "")), 6),
+    ], [tool_use("e3", "exec", "text(...)")])
+    d["events"].insert(2, {"kind": "assistant", "ts": ts(4), "isSidechain": False, "blocks": [tool_use("e2", "exec", "text(...)")]})
+    doc = Document(d)
+    got = {c.id: (c.result, c.exit_code, c.is_error, c.polled, c.left_running) for c in doc.calls}
+    assert got == {
+        "e1:0": ("boom\n", 1, False, False, False),
+        "e1:1": ("no match\n", 2, False, False, False),
+        # What the poll printed stays the poll's; its exit code is the command's.
+        "e1:2": ("> test\n", 1, True, True, False),
+        "e1:3": ("listening\n", None, False, False, True),
+        "e1:4": ("aborted by user after 24.4s", None, False, False, False),
+        "e1:5": ("", None, False, False, False),
+        "e2:0": ("1 passing\n", None, False, False, False),
+        "e2:1": ("1 failing\n", 1, False, False, False),
+        "e3:0": ("", 0, False, False, False),
+    }
+
+
+def test_a_call_outside_an_exec_program_keeps_its_result_as_it_is():
+    doc = Document(document())
+    assert [c.exit_code for c in doc.calls] == [None] * 5
+    assert doc.calls[0].result == "1\tx = 1\n"

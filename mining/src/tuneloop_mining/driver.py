@@ -75,6 +75,7 @@ redacted. Per kind:
                  file's length in lines; only a read from line 1 with lines == total covers the whole file)
   shell          command; error (the recording failed); timeout (seconds, default 600); result (the recorded output,
                  logged on a divergence); ok_codes (optional: the exits that count as success, default [0]);
+                 exit_unknown (optional: the recording kept no exit status, so any exit is taken);
                  cwd_after (optional: where the harness put the shell back after it); expect_tree (optional: the tree
                  of the commit the command made, checked against HEAD's); expect_commit (recorded, optional: that
                  commit); checks_removed (recorded, optional: the planner made the line's checks `true`)
@@ -375,7 +376,7 @@ def shell(step, state, faketime):
     secs = round(time.time() - t0, 1)
     if rc is None:
         return "diverged", "timed out", None, output, secs
-    if (rc not in step.get("ok_codes", [0])) != bool(step.get("error")):
+    if not step.get("exit_unknown") and (rc not in step.get("ok_codes", [0])) != bool(step.get("error")):
         why = f"exit {rc}; the recording {'failed' if step.get('error') else 'succeeded'}"
         return "diverged", why, rc, output, secs
     return "ok", "", rc, output, secs

@@ -55,13 +55,15 @@ def _slice(raw: dict, main: list[dict], until: float, end: str) -> dict:
     subagent can run on after the turn that spawned it, in the background, so
     its thread is cut by time, and a call of its whose output came later is
     left out."""
+    every = raw.get("toolCalls") or []
     used = _ids(main, "tool_use", "id")
+    used |= {c.get("id") for c in every if c.get("parentId") in used}  # a Codex `exec` call's: its program's
     subs = [s for s in raw.get("subagents") or [] if s.get("toolUseId") in used]
     agents = {s.get("agentId") for s in subs}
     theirs = [e for e in raw.get("events") or [] if e.get("agentId") in agents and not e.get("abandoned")
               and (ts := unix(e.get("ts"))) is not None and ts < until]
     used |= _ids(theirs, "tool_use", "id") & _ids(theirs, "tool_result", "toolUseId")
-    calls = [c for c in raw.get("toolCalls") or [] if c.get("id") in used]
+    calls = [c for c in every if c.get("id") in used or c.get("parentId") in used]
     return rules.redact({**{k: raw.get(k) for k in _KEPT if k in raw}, "events": main + theirs, "toolCalls": calls,
                          "subagents": subs, "through": end})
 

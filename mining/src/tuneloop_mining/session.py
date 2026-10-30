@@ -9,6 +9,7 @@ candidate task's span: the calls before it and its own.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -28,11 +29,18 @@ class Call:
     name: str
     action: str
     input: dict | str
-    result: str
+    result: str  # in a Codex `exec` program: what the command printed
     is_error: bool
     ts: float | None
     agent: str | None  # None: the main thread
     order: int  # its place in the document, for calls made at the same moment
+    # A call in a Codex `exec` program (`parentId`): the program's call, and
+    # what the result printed for it says.
+    parent: str | None = None
+    exit_code: int | None = None  # None: no exit code was printed
+    polled: bool = False  # it returned while running, and a later poll saw it exit
+    left_running: bool = False  # it returned while running, and was never seen to exit
+    process: str | None = None  # the process it left running (`session_id`)
 
 
 @dataclass
@@ -98,6 +106,13 @@ def path_of(call: Call) -> str | None:
     return raw if isinstance(raw, str) and raw else None
 
 
+def command_of(call: Call) -> str:
+    """A shell call's command: `command`, or Codex's `cmd`."""
+    i = call.input if isinstance(call.input, dict) else {}
+    c = i.get("command", i.get("cmd"))
+    return c if isinstance(c, str) else ""
+
+
 def edit_pairs(i: dict) -> list[tuple[str, str, bool]] | None:
     """An edit's (old, new, replace_all) pairs, in order, as each agent names
     them: Claude Code's `old_string`/`new_string` (MultiEdit: a list of them,
@@ -136,13 +151,53 @@ def result_text(raw) -> str:
     if isinstance(raw, str):
         return raw
     if isinstance(raw, list):
-        return "\n".join(b.get("text", "") for b in raw if isinstance(b, dict))
+        return "\n".join(b if isinstance(b, str) else b.get("text", "") for b in raw if isinstance(b, (str, dict)))
     if isinstance(raw, dict):
         parts = [raw.get(k) for k in ("stdout", "stderr", "output", "content", "text")]
         if any(isinstance(p, str) for p in parts):
             return "\n".join(p for p in parts if isinstance(p, str))
         return result_text(raw.get("content")) if isinstance(raw.get("content"), list) else ""
     return str(raw)
+
+
+def _result_in(value):
+    """The command's result in a printed object, at its top or inside it (a
+    settled promise's `value`): the object holding its output."""
+    if not isinstance(value, dict):
+        return None
+    if isinstance(value.get("output"), str) and any(k in value for k in ("exit_code", "session_id", "chunk_id")):
+        return value
+    return next((r for v in value.values() if (r := _result_in(v)) is not None), None)
+
+
+def exec_result(raw) -> tuple[str, int | None, str | None]:
+    """What a call in a Codex `exec` program printed, as the rebuild gives it
+    (its blocks): the command's output, the exit code, and the process it left
+    running when it gave none. Each block is the call's result as JSON, or
+    text. The exit code is the one their results hold
+    (`crates/core/src/session/codex.rs` decides failure)."""
+    parts, codes, process = [], set(), None
+    for block in raw if isinstance(raw, list) else []:
+        text = block if isinstance(block, str) else block.get("text") if isinstance(block, dict) else None
+        if not isinstance(text, str):
+            continue
+        try:
+            result = _result_in(json.loads(text))
+        except ValueError:
+            result = None
+        if result is not None:
+            parts.append(result["output"])
+            if isinstance(result.get("exit_code"), int):
+                codes.add(result["exit_code"])
+            if "session_id" in result:
+                process = str(result["session_id"])
+        else:
+            parts.append(text)
+    out = ""
+    for part in parts:
+        out += part if not out or out.endswith("\n") else "\n" + part
+    code = next(iter(codes)) if len(codes) == 1 else None
+    return out, code, process if code is None else None
 
 
 class Document:
@@ -154,23 +209,41 @@ class Document:
         self.project: dict = doc.get("project") or {}
         self.events: list[dict] = doc.get("events") or []
         self.subagents: list[dict] = doc.get("subagents") or []
-        # Which thread made each call: the assistant message that asked for it.
-        agent_of = {
-            b.get("id"): e.get("agentId")
-            for e in self.events if e.get("kind") == "assistant"
-            for b in e.get("blocks") or [] if b.get("type") == "tool_use"
-        }
+        # Which thread made each call: the assistant message that asked for it,
+        # the first to. A forked thread's history copies its parent's calls,
+        # which the rebuild counts where they were first made.
+        agent_of: dict = {}
+        for e in self.events:
+            if e.get("kind") == "assistant":
+                for b in e.get("blocks") or []:
+                    if b.get("type") == "tool_use":
+                        agent_of.setdefault(b.get("id"), e.get("agentId"))
         calls = []
         for i, tc in enumerate(doc.get("toolCalls") or []):
             result = tc.get("result") or {}
+            parent = tc.get("parentId")
+            text, code, process = exec_result(result.get("raw")) if parent else (result_text(result.get("raw")), None, None)
+            process = process if tc.get("name") == "exec_command" else None  # a poll leaves no process of its own
             calls.append(Call(
                 id=tc.get("id") or "", name=tc.get("name") or "", action=tc.get("action") or "",
                 input=tc.get("input") if isinstance(tc.get("input"), (dict, str)) else {},
-                result=result_text(result.get("raw")), is_error=bool(result.get("isError")),
-                ts=unix(tc.get("ts")), agent=agent_of.get(tc.get("id")), order=i))
+                result=text, is_error=bool(result.get("isError")),
+                ts=unix(tc.get("ts")), agent=agent_of.get(parent or tc.get("id")), order=i,
+                parent=parent, exit_code=code, left_running=process is not None, process=process))
         # In the order they ran: the rebuild writes the main thread's first, then
         # each subagent's, so time decides and the document breaks ties.
         self.calls = sorted(calls, key=lambda c: (c.ts if c.ts is not None else float("inf"), c.order))
+        # A command left running is finished by a later `write_stdin` poll of its
+        # process, in its thread: the poll's exit code is the command's, for the
+        # replay to check. What the poll printed stays the poll's, at its time.
+        running: dict = {}
+        for c in self.calls:
+            if c.process:
+                running[(c.agent, c.process)] = c
+            elif c.parent and c.name == "write_stdin" and isinstance(c.input, dict) and c.exit_code is not None:
+                if command := running.pop((c.agent, str(c.input.get("session_id"))), None):
+                    command.exit_code, command.is_error = c.exit_code, c.exit_code != 0
+                    command.polled, command.left_running = True, False
 
     def turns(self, openings: set[str]) -> list[Turn]:
         """The main thread's turns. One opens at a developer's message: a
@@ -179,7 +252,10 @@ class Document:
         messages opened one turn, at the first (`crates/core/src/mine.rs`),
         and the turn's text is all of them, as the agent read them. What a
         rewind left is not one."""
-        by_id = {c.id: c for c in self.calls}
+        by_id = {c.id: [c] for c in self.calls}
+        for c in self.calls:  # a Codex `exec` call: the calls in its program
+            if c.parent:
+                by_id.setdefault(c.parent, []).append(c)
         out: list[Turn] = []
         for e in self.events:
             if e.get("agentId") or e.get("abandoned"):
@@ -193,8 +269,8 @@ class Document:
             elif e.get("kind") == "assistant" and out:
                 if said := text_of(e).strip():
                     out[-1].agent = said
-                out[-1].calls += [by_id[b["id"]] for b in e.get("blocks") or []
-                                  if b.get("type") == "tool_use" and b.get("id") in by_id]
+                out[-1].calls += [c for b in e.get("blocks") or [] if b.get("type") == "tool_use"
+                                  for c in by_id.get(b.get("id"), [])]
         return out
 
     def run(self, agent_id: str) -> Run:

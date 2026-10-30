@@ -673,3 +673,8 @@ def test_a_worktree_made_edited_and_committed_in_one_command_is_diffed_from_wher
     done = json.loads(out["task.json"])
     assert (done["checkout"], done["made"][str(wt)]) == (str(wt), first)
     assert "-x = 1\n+x = 2\n" in out["reference.patch"]
+
+
+def test_a_command_whose_recording_kept_no_exit_takes_any(drv, tmp_path, shell):
+    recs, _ = run(drv, [sh("exit 3", exit_unknown=True), sh("exit 3")], tmp_path, shell=shell)
+    assert [(r["status"], r["rc"]) for r in recs] == [("ok", 3), ("diverged", 3)]

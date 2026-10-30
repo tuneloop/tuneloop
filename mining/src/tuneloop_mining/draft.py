@@ -31,9 +31,9 @@ from dataclasses import dataclass
 from typing import Callable
 
 from . import rules
-from .outside import Files, command_of, handles_credentials, reached, write_guess, write_settled, written
+from .outside import Files, handles_credentials, reached, write_guess, write_settled, written
 from .reach import External
-from .session import Call, Document, Turn
+from .session import Call, Document, Turn, command_of
 from .snapshot import CODE_TYPES
 from .spec import (SPEC_VERSION, CapturedCall, Input, Issue, Prefix, Provenance, Reference, ReplayMessage, Source,
                    TaskSpec)

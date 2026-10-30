@@ -143,3 +143,27 @@ def test_the_simulators_slice_keeps_every_message_of_the_last_turns_request():
     s = freeze.session_slice(doc, "r1", {"r1", "r2"})
     said = [b["text"] for e in s["events"] for b in e["blocks"]]
     assert said == ["context", "the actual ask", "the result"]
+
+
+def test_a_subagent_a_codex_exec_program_spawned_goes_with_it():
+    doc = document()
+    doc["source"] = "codex"
+    doc["events"][1]["blocks"] = [{"type": "tool_use", "id": "e1", "name": "exec", "input": "text(...)"}]
+    doc["toolCalls"][0] = {"id": "e1:0", "parentId": "e1", "name": "spawn_agent", "action": "task_spawn",
+                           "input": {"task_name": "audit"}, "result": {"raw": []}}
+    doc["subagents"] = [{"agentId": "a1", "toolUseId": "e1:0"}]
+    history = freeze.history_slice(timed(doc), "r2")
+    assert [s["agentId"] for s in history["subagents"]] == ["a1"]
+    assert any(e.get("agentId") == "a1" for e in history["events"]), "its thread, as far as it had run"
+    assert "c2" in [c["id"] for c in history["toolCalls"]], "and its calls"
+
+
+def test_the_calls_in_a_codex_exec_program_go_with_it():
+    doc = document()
+    doc["source"] = "codex"
+    doc["events"][1]["blocks"] = [{"type": "tool_use", "id": "e1", "name": "exec", "input": "text(...)"}]
+    doc["toolCalls"][0:1] = [{"id": f"e1:{n}", "parentId": "e1", "name": "exec_command", "action": "shell",
+                              "input": {"cmd": cmd}, "result": {"raw": []}} for n, cmd in enumerate(("ls", "pwd"))]
+    doc["subagents"] = []
+    history = freeze.history_slice(timed(doc), "r2")
+    assert [c["id"] for c in history["toolCalls"]] == ["e1:0", "e1:1"]

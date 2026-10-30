@@ -27,7 +27,7 @@
 //! The agent's own side calls are not the conversation, and each subagent is
 //! a thread of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use serde_json::Value;
@@ -39,7 +39,7 @@ use super::model::{
     Raw, Session, SubagentMeta, SystemEvent, TokenUsage, ToolCall, ToolResult, UserMessage,
 };
 use super::responses::Continues;
-use super::{codex, git, opencode, pi};
+use super::{codex, exec, git, opencode, pi};
 use super::{decode, read, Item, RebuildError, Role, Turn, PARSE_VERSION};
 use crate::store::{RebuiltSession, SessionOutcome};
 use crate::time::iso8601_of;
@@ -1061,8 +1061,8 @@ impl Vocabulary {
     }
 }
 
-/// Every `tool_use`, joined to its `tool_result` and classified. A call with
-/// no result reads as succeeded, as it does in enterprise's adapters.
+/// Every `tool_use`, once, joined to its `tool_result` and classified. A call
+/// with no result reads as succeeded, as it does in enterprise's adapters.
 fn tool_calls(vocabulary: Vocabulary, events: &[Event]) -> Vec<ToolCall> {
     let mut results: HashMap<&str, (bool, &Value)> = HashMap::new();
     for event in events {
@@ -1080,21 +1080,42 @@ fn tool_calls(vocabulary: Vocabulary, events: &[Event]) -> Vec<ToolCall> {
         }
     }
 
+    let mut unpacked = match vocabulary {
+        Vocabulary::Codex => exec::unpack(events, &results),
+        _ => Default::default(),
+    };
     let mut calls = Vec::new();
-    for event in events {
+    let mut made: HashSet<&str> = HashSet::new();
+    for (e, event) in events.iter().enumerate() {
         let Event::Assistant(message) = event else {
             continue;
         };
-        for block in &message.blocks {
+        for (b, block) in message.blocks.iter().enumerate() {
             let ContentBlock::ToolUse { id, name, input } = block else {
                 continue;
             };
+            // A forked thread's history copies its parent's calls, which were
+            // made once: where they were first, the parent's thread, since a
+            // thread's events follow the one that forked it.
+            if !made.insert(id) {
+                continue;
+            }
+            // An `exec` call is the calls its program makes, and a `wait` on
+            // it is the rest of its output.
+            if unpacked.waits.contains(&(e, b)) {
+                continue;
+            }
+            if let Some(made) = unpacked.calls.remove(&(e, b)) {
+                calls.extend(made);
+                continue;
+            }
             let mapped = vocabulary.map(name, input);
             let result = results.get(id.as_str());
             let is_error =
                 result.is_some_and(|(flagged, output)| vocabulary.failed(*flagged, output));
             calls.push(ToolCall {
                 id: id.clone(),
+                parent_id: None,
                 input: vocabulary.input(&mapped, input),
                 name: mapped.name.unwrap_or_else(|| name.clone()),
                 action: mapped.action,
@@ -1883,6 +1904,364 @@ mod tests {
         assert_eq!(call.action, CanonicalAction::Shell);
         assert_eq!(call.target.command.as_deref(), Some("ls"));
         assert!(call.result.is_error);
+    }
+
+    /// A Codex `exec` call: a program for its code-mode runtime.
+    fn exec(id: &str, program: &str) -> Value {
+        json!({"type": "custom_tool_call", "call_id": id, "name": "exec", "input": program, "status": "completed"})
+    }
+
+    /// What the runtime answers a program with: a line saying how it ended,
+    /// then a block for each `text()` it printed.
+    fn printed(id: &str, how: &str, blocks: &[Value]) -> Value {
+        json!({"type": "custom_tool_call_output", "call_id": id, "output": exec_blocks(how, blocks)})
+    }
+
+    fn exec_blocks(how: &str, blocks: &[Value]) -> Value {
+        let mut out = vec![
+            json!({"type": "input_text", "text": format!("{how}\nWall time 0.1 seconds\nOutput:\n")}),
+        ];
+        out.extend(blocks.iter().map(block));
+        Value::Array(out)
+    }
+
+    /// One printed block: text as it is, anything else as JSON.
+    fn block(printed: &Value) -> Value {
+        let text = match printed {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        json!({"type": "input_text", "text": text})
+    }
+
+    /// A command's result as the runtime prints it.
+    fn ran(exit_code: i64, output: &str) -> Value {
+        json!({"chunk_id": "a1b2c3", "wall_time_seconds": 0.01, "exit_code": exit_code, "original_token_count": 3, "output": output})
+    }
+
+    /// A command still running when the call returned: its process's id, and
+    /// no exit code.
+    fn running(session_id: u64, output: &str) -> Value {
+        json!({"chunk_id": "d4e5f6", "wall_time_seconds": 1.0, "session_id": session_id, "original_token_count": 3, "output": output})
+    }
+
+    /// One ask, and a turn for each call made for it, each answered.
+    fn codex_calls(rounds: &[(Value, Value)]) -> Session {
+        let mut input = vec![codex_ask()];
+        let mut turns = Vec::new();
+        for (n, (call, output)) in rounds.iter().enumerate() {
+            let id = format!("resp_{n}");
+            turns.push(codex(
+                n as u64 * 1_000,
+                json!(input),
+                std::slice::from_ref(call),
+                &id,
+            ));
+            input.push(call.clone());
+            input.push(output.clone());
+        }
+        turns.push(codex(
+            rounds.len() as u64 * 1_000,
+            json!(input),
+            &[done()],
+            "resp_end",
+        ));
+        rebuild("codex", "s1", &turns).unwrap()
+    }
+
+    fn call_ids(session: &Session) -> Vec<&str> {
+        session.tool_calls.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    fn failures(session: &Session) -> Vec<bool> {
+        session
+            .tool_calls
+            .iter()
+            .map(|c| c.result.is_error)
+            .collect()
+    }
+
+    /// Codex 0.163+ makes its calls in a program. Each `tools.*` call in it is
+    /// a call of the session's, with the block it printed as its output; the
+    /// envelope stays in the conversation, and is not a call of its own.
+    #[test]
+    fn a_codex_exec_call_is_the_calls_its_program_makes() {
+        let program = "text(await tools.exec_command({cmd:\"git status --short\",workdir:\"/repo\",yield_time_ms:1000}));\ntext(await tools.exec_command({cmd:\"cargo test -q\",\"workdir\":\"/repo\"}));\n";
+        let session = codex_calls(&[(
+            exec("e1", program),
+            printed(
+                "e1",
+                "Script completed",
+                &[
+                    ran(0, " M src/a.rs\n"),
+                    ran(101, "error[E0425]: cannot find value `x`\n"),
+                ],
+            ),
+        )]);
+        assert_eq!(call_ids(&session), ["e1:0", "e1:1"]);
+        let (status, test) = (&session.tool_calls[0], &session.tool_calls[1]);
+        assert_eq!(status.parent_id.as_deref(), Some("e1"));
+        assert_eq!(status.name, "exec_command");
+        assert_eq!(status.action, CanonicalAction::Shell);
+        assert_eq!(status.target.command.as_deref(), Some("git status --short"));
+        assert_eq!(
+            status.input,
+            json!({"cmd": "git status --short", "workdir": "/repo", "yield_time_ms": 1000})
+        );
+        assert_eq!(
+            status.result.raw,
+            Some(json!([block(&ran(0, " M src/a.rs\n"))])),
+            "its own block, without the runtime's preamble"
+        );
+        assert_eq!(test.target.command.as_deref(), Some("cargo test -q"));
+        // The exit code is at the top of the result, where 0.163 puts it.
+        assert_eq!(failures(&session), [false, true]);
+        assert!(assistant(&session, 0).blocks.iter().any(
+            |b| matches!(b, ContentBlock::ToolUse { id, name, .. } if id == "e1" && name == "exec")
+        ));
+    }
+
+    /// Codex's parallel calls: a settled promise's result is under `value`,
+    /// and a rejected one failed.
+    #[test]
+    fn parallel_calls_are_each_their_own_block_in_order() {
+        let program = "const results = await Promise.allSettled([\n  tools.exec_command({cmd:\"cat README.md\",max_output_tokens:3000}),\n  tools.exec_command({cmd:\"grep -n todo src/a.rs\",workdir:\"/repo\"}),\n  tools.exec_command({cmd:\"git push\",workdir:\"/repo\"})\n]);results.forEach((r,i)=>text({i,...r}));\n";
+        let session = codex_calls(&[(
+            exec("e1", program),
+            printed(
+                "e1",
+                "Script completed",
+                &[
+                    json!({"i": 0, "status": "fulfilled", "value": ran(0, "# repo\n")}),
+                    json!({"i": 1, "status": "fulfilled", "value": ran(1, "")}),
+                    json!({"i": 2, "status": "rejected", "reason": "exec_command failed: sandbox denied"}),
+                ],
+            ),
+        )]);
+        assert_eq!(call_ids(&session), ["e1:0", "e1:1", "e1:2"]);
+        assert_eq!(failures(&session), [false, true, true]);
+        assert!(session.tool_calls[0]
+            .result
+            .raw
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("# repo"));
+    }
+
+    /// A program still running when its call returns is finished by a `wait`
+    /// on its cell: what the wait printed is the rest of the program's output,
+    /// and the wait is not a call of its own.
+    #[test]
+    fn a_wait_finishes_the_program_it_waited_on() {
+        let program = "text(await tools.exec_command({cmd:\"cargo build\",workdir:\"/repo\"}));\ntext(await tools.exec_command({cmd:\"cargo test\",workdir:\"/repo\"}));\n";
+        let wait = json!({"type": "function_call", "call_id": "w1", "name": "wait", "arguments": "{\"cell_id\":\"g4:7\",\"yield_time_ms\":30000}"});
+        let waited = json!({"type": "function_call_output", "call_id": "w1", "output": exec_blocks("Script completed", &[ran(0, "test result: ok\n")])});
+        let session = codex_calls(&[
+            (
+                exec("e1", program),
+                printed(
+                    "e1",
+                    "Script running with cell ID g4:7",
+                    &[ran(0, "Finished\n")],
+                ),
+            ),
+            (wait, waited),
+        ]);
+        assert_eq!(call_ids(&session), ["e1:0", "e1:1"]);
+        assert_eq!(
+            session.tool_calls[1].result.raw,
+            Some(json!([block(&ran(0, "test result: ok\n"))]))
+        );
+        assert!(
+            assistant(&session, 1)
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if id == "w1")),
+            "the wait stays in the conversation"
+        );
+
+        // A program that printed nothing yet is answered with the line alone,
+        // as text rather than blocks.
+        let wait = json!({"type": "function_call", "call_id": "w2", "name": "wait", "arguments": "{\"cell_id\":\"12\"}"});
+        let waited = json!({"type": "function_call_output", "call_id": "w2", "output": exec_blocks("Script completed", &[ran(0, "ok\n")])});
+        let session = codex_calls(&[
+            (
+                exec(
+                    "e2",
+                    "text(await tools.exec_command({cmd:\"cargo test\"}));\n",
+                ),
+                json!({"type": "custom_tool_call_output", "call_id": "e2", "output": "Script running with cell ID 12\nWall time 31.0 seconds\nOutput:\n"}),
+            ),
+            (wait, waited),
+        ]);
+        assert_eq!(call_ids(&session), ["e2:0"]);
+        assert_eq!(
+            session.tool_calls[0].result.raw,
+            Some(json!([block(&ran(0, "ok\n"))]))
+        );
+    }
+
+    /// A command still running when its call returned says which process it
+    /// left; a later `write_stdin` on that process polls it. Each keeps what
+    /// it printed, when it printed it: what the command printed later, and its
+    /// exit code, are the poll's.
+    #[test]
+    fn a_poll_keeps_what_it_printed_and_the_command_its_own() {
+        let session = codex_calls(&[
+            (
+                exec("e1", "text(await tools.exec_command({cmd:\"npm test\",workdir:\"/repo\",yield_time_ms:1000}));\n"),
+                printed("e1", "Script completed", &[running(4242, "> test\n")]),
+            ),
+            (
+                exec("e3", "text(await tools.write_stdin({session_id:4242,chars:\"\",yield_time_ms:5000}));\n"),
+                printed("e3", "Script completed", &[ran(1, "1 failing\n")]),
+            ),
+        ]);
+        assert_eq!(call_ids(&session), ["e1:0", "e3:0"]);
+        assert_eq!(
+            session.tool_calls[0].result.raw,
+            Some(json!([block(&running(4242, "> test\n"))]))
+        );
+        assert_eq!(
+            session.tool_calls[1].result.raw,
+            Some(json!([block(&ran(1, "1 failing\n"))]))
+        );
+        assert_eq!(session.tool_calls[1].name, "write_stdin");
+        // Running, the command has no exit code yet: not read as failed.
+        assert_eq!(failures(&session), [false, true]);
+    }
+
+    #[test]
+    fn a_patch_in_an_envelope_is_a_write_to_the_files_it_names() {
+        let program = "text(await tools.apply_patch(\"*** Begin Patch\\n*** Update File: src/a.rs\\n@@\\n-old\\n+new\\n*** End Patch\"));\n";
+        let session = codex_calls(&[(
+            exec("e1", program),
+            printed("e1", "Script completed", &[json!({})]),
+        )]);
+        let patch = &session.tool_calls[0];
+        assert_eq!(patch.action, CanonicalAction::FileWrite);
+        assert_eq!(patch.target.paths, Some(vec!["src/a.rs".to_string()]));
+        assert_eq!(
+            patch.input,
+            json!("*** Begin Patch\n*** Update File: src/a.rs\n@@\n-old\n+new\n*** End Patch")
+        );
+        assert!(!patch.result.is_error);
+    }
+
+    /// Output goes to a call only where the blocks say which is whose: one
+    /// block each, or one call taking everything. A program whose output was
+    /// cut into one block gives none of its calls any.
+    #[test]
+    fn output_that_does_not_split_one_block_per_call_is_given_to_no_call() {
+        let two = "const results=await Promise.allSettled([tools.exec_command({cmd:\"cat a.md\"}),tools.exec_command({cmd:\"cat b.md\"})]);results.forEach((r,i)=>text({i,...r}));\n";
+        let cut = "Warning: truncated output (original token count: 11476)\nTotal output lines: 2\n\n{\"i\":0,\"status\":\"fulfilled\",\"value\":{\"exit_code\":0,\"output\":\"# a\\n…";
+        let one = "const r = await tools.exec_command({cmd:\"ls\"});\ntext(r.output);\ntext(String(r.exit_code));\n";
+        let session = codex_calls(&[
+            (
+                exec("e1", two),
+                printed("e1", "Script completed", &[json!(cut)]),
+            ),
+            (
+                exec("e2", one),
+                printed("e2", "Script completed", &[json!("a.rs\n"), json!("0")]),
+            ),
+        ]);
+        assert_eq!(call_ids(&session), ["e1:0", "e1:1", "e2:0"]);
+        assert_eq!(session.tool_calls[0].result.raw, None);
+        assert_eq!(session.tool_calls[1].result.raw, None);
+        assert_eq!(
+            session.tool_calls[2].result.raw,
+            Some(json!([block(&json!("a.rs\n")), block(&json!("0"))]))
+        );
+    }
+
+    /// A program that failed says why in a `Script error:` block. With one
+    /// call, that is the call's failure; with more, which of them ran is not
+    /// said, so the envelope stays one call.
+    #[test]
+    fn a_failed_program_fails_its_one_call_or_stays_whole() {
+        let rejected = "Script error:\nexec_command failed: CreateProcess { message: \"Rejected(\\\"Automatic approval review failed\\\")\" }";
+        let session = codex_calls(&[
+            (
+                exec("e1", "text(await tools.exec_command({cmd:\"gh api user\"}));\n"),
+                printed("e1", "Script failed", &[json!(rejected)]),
+            ),
+            (
+                exec("e2", "text(await tools.exec_command({cmd:\"ls\"}));\ntext(await tools.exec_command({cmd:\"gh api user\"}));\n"),
+                printed("e2", "Script failed", &[ran(0, "a.rs\n"), json!(rejected)]),
+            ),
+        ]);
+        assert_eq!(call_ids(&session), ["e1:0", "e2"]);
+        assert!(session.tool_calls[0].result.is_error);
+        assert_eq!(session.tool_calls[1].name, "exec");
+        assert_eq!(session.tool_calls[1].action, CanonicalAction::Other);
+    }
+
+    /// A forked thread's history copies its parent's, calls and all. A call
+    /// is made once: it is the parent's, and the copy is what the fork read.
+    #[test]
+    fn a_call_a_forked_thread_copied_is_its_parents_once() {
+        let envelope = exec("e1", "text(await tools.exec_command({cmd:\"ls\"}));\n");
+        let output = printed("e1", "Script completed", &[ran(0, "a.rs\n")]);
+        let history = [
+            codex_ask(),
+            envelope.clone(),
+            output.clone(),
+            ls_call(),
+            ls_output(),
+        ];
+        let mut forked = history.to_vec();
+        forked.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Audit it."}]}));
+        let mut child = codex(1_500, json!(forked), &[done()], "resp_c");
+        child.agent_id = Some("th_2".into());
+        let turns = vec![
+            codex(
+                0,
+                json!([codex_ask()]),
+                std::slice::from_ref(&envelope),
+                "resp_1",
+            ),
+            codex(
+                1_000,
+                json!([codex_ask(), envelope, output]),
+                &[ls_call()],
+                "resp_2",
+            ),
+            child,
+            codex(2_000, json!(history), &[done()], "resp_3"),
+        ];
+        let session = rebuild("codex", "s1", &turns).unwrap();
+        assert_eq!(call_ids(&session), ["e1:0", "c1"]);
+        assert!(session.tool_calls.iter().all(|c| !c.is_sidechain));
+        let copied = session.events.iter().any(|e| {
+            matches!(e, Event::Assistant(a) if a.agent_id.as_deref() == Some("th_2")
+                && a.blocks.iter().any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if id == "c1")))
+        });
+        assert!(copied, "the fork's history keeps the copy");
+    }
+
+    /// A call that may run any number of times is kept with its argument as
+    /// written; a program the reader can't follow stays one call.
+    #[test]
+    fn a_call_in_a_loop_is_opaque_and_an_odd_program_stays_whole() {
+        let looped = "for (const session_id of [6096,1934]) text(await tools.write_stdin({session_id,chars:\"\"}));\n";
+        let odd = "const t = tools; text(await t.exec_command({cmd:\"ls\"}));\n";
+        let session = codex_calls(&[
+            (
+                exec("e1", looped),
+                printed("e1", "Script completed", &[ran(0, ""), ran(0, "")]),
+            ),
+            (
+                exec("e2", odd),
+                printed("e2", "Script completed", &[ran(0, "a.rs\n")]),
+            ),
+        ]);
+        assert_eq!(call_ids(&session), ["e1:0", "e2"]);
+        let polled = &session.tool_calls[0];
+        assert_eq!(polled.name, "write_stdin");
+        assert_eq!(polled.action, CanonicalAction::Other);
+        assert_eq!(polled.input, json!({"_raw": "{session_id,chars:\"\"}"}));
     }
 
     /// opencode and pi name their tools in lower case, and any other client

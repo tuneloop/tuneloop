@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from . import rules
 from .llm import Declined, ModelError, Usage
 from .reach import External, each, runs_code
-from .session import Call, applied, path_of
+from .session import Call, applied, command_of, path_of
 
 VERSION = 1
 WRITE_VERSION = 1
@@ -72,11 +72,6 @@ class Found:
     writes: list[dict] = field(default_factory=list)  # tr_call_writes rows: {tool_id, write, why}
     usage: Usage = field(default_factory=Usage)
     failed: list[str] = field(default_factory=list)  # questions that got no answer, to ask again next time
-
-
-def command_of(call: Call) -> str:
-    c = call.input.get("command") if isinstance(call.input, dict) else None
-    return c if isinstance(c, str) else ""
 
 
 def _clip(text: str, n: int) -> str:

@@ -195,6 +195,10 @@ pub struct ToolResult {
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     pub id: String,
+    /// For a call made inside another -- a call in Codex's `exec` program --
+    /// the `tool_use` it was made in. That one is then not a call of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
     pub name: String,
     pub action: CanonicalAction,
     pub input: Value,

@@ -5,9 +5,8 @@
 //! with `apply_patch` -- as a tool, or as a heredoc to the shell when the model
 //! has no such tool -- and reports a tool's failure only in its output.
 //!
-//! Not ported: the unified `exec` envelope, a JavaScript body whose `tools.*`
-//! calls enterprise recovers with a JavaScript parser. Until then an `exec`
-//! call is one call of its own (docs/session-analytics.md, E2).
+//! The unified `exec` envelope, a program whose `tools.*` calls are the
+//! calls, is unpacked in [`super::exec`].
 
 use std::sync::OnceLock;
 
@@ -46,7 +45,7 @@ fn patch_file() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     pattern(
         &CELL,
-        r"(?m)^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$",
+        r"(?m)^(\*\*\* (?:(?:Add|Update|Delete) File|Move to): )(.+)$",
     )
 }
 
@@ -58,9 +57,11 @@ fn exit_line() -> &'static Regex {
     )
 }
 
+/// A command that could not start, as Codex frames it: `for <cmd>:` from the
+/// tool, `:` from the `exec` runtime.
 fn exec_failed_line() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    pattern(&CELL, r"(?m)^exec_command failed for ")
+    pattern(&CELL, r"(?m)^exec_command failed(?: for |: )")
 }
 
 pub fn map_action(name: &str, input: &Value) -> MappedAction {
@@ -78,8 +79,9 @@ pub fn map_action(name: &str, input: &Value) -> MappedAction {
                 .get("cmd")
                 .or_else(|| input.get("command"))
                 .and_then(Value::as_str);
+            let workdir = input.get("workdir").and_then(Value::as_str);
             // A model with no `apply_patch` tool runs it through the shell.
-            if let Some(paths) = command.and_then(shell_patch_paths) {
+            if let Some(paths) = command.and_then(|c| shell_patch_paths(&rooted(c, workdir))) {
                 return mapped(
                     CanonicalAction::FileWrite,
                     Target {
@@ -123,10 +125,27 @@ pub fn input_of(mapped: &MappedAction, input: &Value) -> Value {
         .then(|| input.get("cmd").and_then(Value::as_str))
         .flatten()
         .and_then(shell_patch_body);
+    let workdir = input.get("workdir").and_then(Value::as_str);
     match patch {
-        Some(patch) => Value::String(patch.to_string()),
+        Some(patch) => Value::String(rooted(patch, workdir).into_owned()),
         None => input.clone(),
     }
+}
+
+/// A shell patch with its relative paths resolved against `workdir`, the
+/// folder its command ran in, which the patch alone doesn't carry.
+fn rooted<'p>(patch: &'p str, workdir: Option<&str>) -> std::borrow::Cow<'p, str> {
+    let Some(dir) = workdir.filter(|d| d.starts_with('/')) else {
+        return patch.into();
+    };
+    patch_file().replace_all(patch, |c: &regex::Captures| {
+        let path = c[2].trim();
+        if path.starts_with('/') {
+            c[0].to_string()
+        } else {
+            format!("{}{}/{path}", &c[1], dir.trim_end_matches('/'))
+        }
+    })
 }
 
 /// Whether a tool's output says it failed: a non-zero exit code, or one of
@@ -143,6 +162,45 @@ pub fn failed(output: &str) -> bool {
     }
 }
 
+/// Whether a call in an `exec` program failed, by the blocks it printed. Its
+/// result is JSON with the exit code at the top (`value.exit_code` in a
+/// settled promise): the one exit code the blocks hold decides. Otherwise a
+/// promise the program saw rejected failed, and then [`failed`]'s markers.
+pub fn call_failed(blocks: &[Value]) -> bool {
+    let texts: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| block.get("text").and_then(Value::as_str).or(block.as_str()))
+        .collect();
+    let mut codes = Vec::new();
+    let mut rejected = false;
+    for value in texts
+        .iter()
+        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+    {
+        each_object(&value, &mut |object| {
+            codes.extend(object.get("exit_code").and_then(Value::as_i64));
+            rejected |= object.get("status").and_then(Value::as_str) == Some("rejected");
+        });
+    }
+    codes.sort_unstable();
+    codes.dedup();
+    if let [code] = codes[..] {
+        return code != 0;
+    }
+    rejected || texts.iter().any(|text| failed(text))
+}
+
+fn each_object(value: &Value, visit: &mut impl FnMut(&serde_json::Map<String, Value>)) {
+    match value {
+        Value::Object(object) => {
+            visit(object);
+            object.values().for_each(|v| each_object(v, visit));
+        }
+        Value::Array(items) => items.iter().for_each(|v| each_object(v, visit)),
+        _ => {}
+    }
+}
+
 fn exit_code(output: &str) -> Option<i64> {
     if let Ok(value) = serde_json::from_str::<Value>(output) {
         if let Some(code) = value.pointer("/metadata/exit_code").and_then(Value::as_i64) {
@@ -155,7 +213,7 @@ fn exit_code(output: &str) -> Option<i64> {
 fn patch_paths(patch: &str) -> Option<Vec<String>> {
     let paths: Vec<String> = patch_file()
         .captures_iter(patch)
-        .map(|c| c[1].trim().to_string())
+        .map(|c| c[2].trim().to_string())
         .collect();
     (!paths.is_empty()).then_some(paths)
 }
@@ -230,6 +288,28 @@ mod tests {
         assert_eq!(echoed.action, CanonicalAction::Shell);
     }
 
+    /// The patch alone doesn't say where its command ran: relative paths are
+    /// resolved against the command's `workdir`.
+    #[test]
+    fn a_patch_through_the_shell_is_where_its_command_ran() {
+        let command = "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: a.py\n@@\n-x\n+y\n*** Add File: /abs/b.py\n+b\n*** Update File: c.py\n*** Move to: d.py\n*** End Patch\nPATCH";
+        let input = json!({"cmd": command, "workdir": "/repo/sub"});
+        let mapped = action("exec_command", input.clone());
+        assert_eq!(
+            mapped.target.paths,
+            Some(vec![
+                "/repo/sub/a.py".to_string(),
+                "/abs/b.py".to_string(),
+                "/repo/sub/c.py".to_string(),
+                "/repo/sub/d.py".to_string(),
+            ])
+        );
+        assert_eq!(
+            input_of(&mapped, &input),
+            json!("*** Begin Patch\n*** Update File: /repo/sub/a.py\n@@\n-x\n+y\n*** Add File: /abs/b.py\n+b\n*** Update File: /repo/sub/c.py\n*** Move to: /repo/sub/d.py\n*** End Patch")
+        );
+    }
+
     /// A skill is engaged by reading its `SKILL.md` under an agent home.
     #[test]
     fn reading_a_skills_instructions_is_the_skill() {
@@ -270,6 +350,10 @@ mod tests {
         assert!(!failed("Exit code: 0\nok"));
         assert!(failed("tool call error: server unavailable"));
         assert!(failed("exec_command failed for `ls`: CreateProcess"));
+        // The same, as the `exec` runtime words it.
+        assert!(failed(
+            "Script error:\nexec_command failed: CreateProcess { message: \"Rejected(\\\"Automatic approval review failed\\\")\" }"
+        ));
         assert!(failed("Rejected(\"rejected by user\")"));
         assert!(!failed("all good"));
     }
