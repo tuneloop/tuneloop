@@ -26,8 +26,7 @@ import json
 from . import rules
 from .draft import Snapshot, answers, outside_files
 from .llm import Usage
-from .outside import command_of
-from .session import Call, Document, Run, Turn
+from .session import Call, Document, Run, Turn, command_of
 from .spec import Reference, TaskSpec
 
 CURATE_VERSION = 1

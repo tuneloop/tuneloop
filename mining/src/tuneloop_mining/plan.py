@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from . import rules
 from .mirror import Mirror
 from .reach import segments
-from .session import Call, edit_pairs, unix
+from .session import Call, command_of, edit_pairs, unix
 
 _COMMIT_LINE = re.compile(r"^\[([^\]\s]+)(?: \(root-commit\))? ([0-9a-f]{7,40})\]", re.M)
 _PULL = re.compile(r"^\s*(?:cd\s+(\"[^\"]+\"|'[^']+'|\S+)\s*&&\s*)?git\s+pull\b[^;&|\n]*$")
@@ -85,13 +85,6 @@ def _workdir(call: Call) -> str | None:
     return w if isinstance(w, str) and w else None
 
 
-def _command(call: Call) -> str:
-    """A shell call's command: `command`, or Codex's `cmd`."""
-    i = call.input if isinstance(call.input, dict) else {}
-    c = i.get("command", i.get("cmd"))
-    return c if isinstance(c, str) else ""
-
-
 def _path(call: Call) -> str | None:
     i = call.input if isinstance(call.input, dict) else {}
     raw = i.get("file_path") or i.get("filePath") or i.get("path") or i.get("notebook_path")
@@ -102,7 +95,7 @@ def step_of(call: Call, ctx: Context, checks: bool = False) -> dict:
     """A recorded call as a step for the driver (without n, turn, agent), with
     credentials redacted. `checks`: run the commands that only test, type-check,
     lint or build too."""
-    if not checks and call.action == "shell" and not _background(call) and rules.only_checks(_command(call)):
+    if not checks and call.action == "shell" and not _background(call) and rules.only_checks(command_of(call)):
         return {"kind": "skip", "why": "a check: tests, types, lint or build"}
     step = _step_of(call, ctx)
     if not checks and step["kind"] == "shell" and not step["error"]:
@@ -120,7 +113,7 @@ def _background(call: Call) -> bool:
 
 
 def _step_of(call: Call, ctx: Context) -> dict:
-    text = _command(call) if call.action == "shell" else rules.as_json(call.input)
+    text = command_of(call) if call.action == "shell" else rules.as_json(call.input)
     if rules.reads_secrets(text, _path(call) or ""):
         return {"kind": "skip", "why": "reads credentials"}
     if call.name == "EnterWorktree":
@@ -210,7 +203,7 @@ def _numbered(text: str, source: str) -> tuple[list[tuple[int, str]], int | None
 
 
 def _shell(call: Call, ctx: Context) -> dict:
-    cmd = _command(call)
+    cmd = command_of(call)
     if not cmd.strip():
         return {"kind": "skip", "why": "no command"}
     pull, updating = _PULL.match(cmd), _UPDATING.search(call.result or "")
@@ -382,12 +375,15 @@ def _unread(call: Call) -> str | None:
     whole, or a call in one that may write and that it can't read."""
     if not call.parent:
         return "a Codex exec program the rebuild left whole" if call.name == "exec" else None
-    if call.name.startswith("mcp__") or call.name in _CODEX_NO_FILES:
+    # A skill is an `exec_command` reading its SKILL.md, named for the skill.
+    if call.name.startswith("mcp__") or call.name in _CODEX_NO_FILES or call.action == "skill":
         return None
     if call.name not in _CODEX_TOOLS:
         return f"a call to {call.name} in a Codex exec program, which the replay doesn't know"
     if isinstance(call.input, dict) and "_raw" in call.input:
         return f"a {call.name} in a Codex exec program that computes its input or may run more than once"
+    if call.name == "write_stdin" and isinstance(call.input, dict) and call.input.get("chars"):
+        return "a write_stdin that sends input to a running command, which the replay doesn't"
     return None
 
 

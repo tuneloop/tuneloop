@@ -344,6 +344,12 @@ def test_a_codex_task_is_dropped_only_for_a_call_its_replay_cant_read(tmp_path):
         assert name in planned(("e1:0", name, "other", opaque))["drop"], name
     assert "frobnicate" in planned(("e1:0", "frobnicate", "other", {"x": 1}))["drop"], "a tool the replay doesn't know"
     assert "whole" in planned(("e1", "exec", "other", "text(...)"))["drop"], "a program the rebuild left whole"
+    typed = planned(("e1:0", "write_stdin", "other", {"session_id": 42, "chars": "echo new > a.txt\n"}))
+    assert "input" in typed["drop"], "what it typed into a running command is not replayed"
+    # A skill's SKILL.md read: the rebuild names the call after the skill.
+    skill = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md"}),
+                    ("e1:1", "write_stdin", "other", {"session_id": 42, "chars": ""}))
+    assert "drop" not in skill
     kept = planned(("e1:0", "mcp__docs__search", "mcp_call", opaque), ("e1:1", "exec_command", "shell", {"cmd": "ls"}))
     assert "drop" not in kept
     assert [s["kind"] for s in kept["task"]] == ["skip", "shell"]

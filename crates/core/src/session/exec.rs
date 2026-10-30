@@ -12,7 +12,8 @@
 //! a branch or a short circuit may run any number of times, and is kept, with
 //! its argument as written, without a value. An argument's value is read only
 //! when it is JSON written out: literals, arrays, objects, a spread, and names
-//! bound by a top-level `const` to one of those.
+//! bound by a top-level `const` to one of those, where nothing else in the
+//! program can change or hide them.
 //!
 //! What the calls returned is in what the program printed: the runtime's line
 //! saying how it ended (`Script completed`, `Script running with cell ID N`,
@@ -303,6 +304,8 @@ pub fn sites(program: &str) -> Option<Vec<Site>> {
         tokens: &tokens,
         stack: Vec::new(),
         flagged: false,
+        header: None,
+        names: names(&tokens),
         bound: HashMap::new(),
     };
     let mut found = Vec::new();
@@ -660,10 +663,108 @@ fn continues(tok: &Tok) -> bool {
     }
 }
 
+/// What could give a name another value than the one a top-level `const`
+/// binds: another declaration of it, which hides it where it is in force;
+/// and, for an object, any use but in a call's argument or a spread, through
+/// which the object can be changed or another name made for it.
+struct Names {
+    redeclared: HashSet<String>,
+    used: HashSet<String>,
+}
+
+fn names(tokens: &[Token]) -> Names {
+    let mut declared: HashMap<&str, usize> = HashMap::new();
+    let mut declaring: HashSet<usize> = HashSet::new();
+    for (at, token) in tokens.iter().enumerate() {
+        if !matches!(&token.tok, Tok::Ident(w) if matches!(w.as_str(), "const" | "let" | "var")) {
+            continue;
+        }
+        // The name, or each name in a destructuring pattern.
+        let mut depth = 0usize;
+        for (i, t) in tokens.iter().enumerate().skip(at + 1) {
+            match &t.tok {
+                Tok::Ident(name) => {
+                    *declared.entry(name).or_default() += 1;
+                    declaring.insert(i);
+                }
+                Tok::Punct("{" | "[") => depth += 1,
+                Tok::Punct("}" | "]") if depth > 0 => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    let arguments: Vec<std::ops::Range<usize>> = (0..tokens.len())
+        .filter(|&at| tokens[at].tok == Tok::Ident("tools".into()))
+        .filter_map(|at| call_at(tokens, at))
+        .filter_map(|(_, open)| Some(open + 1..first_argument_end(tokens, open)?))
+        .collect();
+    let mut used = HashSet::new();
+    for (at, token) in tokens.iter().enumerate() {
+        let Tok::Ident(name) = &token.tok else {
+            continue;
+        };
+        let prev = at.checked_sub(1).map(|p| &tokens[p].tok);
+        let next = tokens.get(at + 1).map(|t| &t.tok);
+        let member = matches!(prev, Some(Tok::Punct("." | "?.")));
+        let key = matches!(prev, Some(Tok::Punct("{" | ","))) && next == Some(&Tok::Punct(":"));
+        let spread = prev == Some(&Tok::Punct("..."));
+        let argument = arguments.iter().any(|range| range.contains(&at));
+        if !(declaring.contains(&at) || member || key || spread || argument) {
+            used.insert(name.clone());
+        }
+    }
+    Names {
+        redeclared: declared
+            .into_iter()
+            .filter(|(_, n)| *n > 1)
+            .map(|(name, _)| name.to_string())
+            .collect(),
+        used,
+    }
+}
+
+/// `tools.<name>(` or `tools["<name>"](` at `at`: the name, and where its
+/// `(` is.
+fn call_at(tokens: &[Token], at: usize) -> Option<(String, usize)> {
+    let tok = |i: usize| tokens.get(i).map(|t| &t.tok);
+    let open = |i: usize, p: &'static str| tok(i) == Some(&Tok::Punct(p));
+    match (tok(at + 1), tok(at + 2)) {
+        (Some(Tok::Punct(".")), Some(Tok::Ident(name))) if open(at + 3, "(") => {
+            Some((name.clone(), at + 3))
+        }
+        (Some(Tok::Punct("[")), Some(Tok::Str(name))) if open(at + 3, "]") && open(at + 4, "(") => {
+            Some((name.clone(), at + 4))
+        }
+        _ => None,
+    }
+}
+
+/// Where a call's first argument ends: the `,` or `)` after it, at its own
+/// depth.
+fn first_argument_end(tokens: &[Token], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut end = open + 1;
+    loop {
+        match &tokens.get(end)?.tok {
+            Tok::Punct("(" | "[" | "{") => depth += 1,
+            Tok::Punct(")" | ",") if depth == 0 => return Some(end),
+            Tok::Punct(")" | "]" | "}") => depth -= 1,
+            _ => {}
+        }
+        end += 1;
+    }
+}
+
 /// An open bracket.
 #[derive(Debug)]
 enum Open {
-    Paren,
+    /// `header`: an `if`, `for`, `while` or `with`'s, which a body follows.
+    Paren {
+        header: bool,
+    },
     Square,
     Object,
     /// A block of statements: `opaque` when what is in it may run any number
@@ -680,6 +781,9 @@ struct Reader<'t> {
     stack: Vec<Open>,
     /// The top level's `flagged`.
     flagged: bool,
+    /// Where the last header's `)` is: its body may start on the next line.
+    header: Option<usize>,
+    names: Names,
     /// Names a top-level `const` binds to a value.
     bound: HashMap<String, Value>,
 }
@@ -687,10 +791,6 @@ struct Reader<'t> {
 impl Reader<'_> {
     fn tok(&self, at: usize) -> Option<&Tok> {
         self.tokens.get(at).map(|t| &t.tok)
-    }
-
-    fn punct(&self, at: usize, p: &'static str) -> bool {
-        self.tok(at) == Some(&Tok::Punct(p))
     }
 
     /// Whether statements are what comes next: not inside an expression's
@@ -724,11 +824,13 @@ impl Reader<'_> {
         let tokens = self.tokens;
         let token = &tokens[at];
         let prev = at.checked_sub(1).map(|p| &tokens[p].tok);
-        // A statement that ends at a line break, without a `;`.
+        // A statement that ends at a line break, without a `;`; not between
+        // an `if (…)` and its body.
         if token.newline_before
             && self.at_statement()
             && prev.is_some_and(may_end)
             && !continues(&token.tok)
+            && self.header.is_none_or(|h| h + 1 != at)
         {
             *self.statement_flag() = false;
         }
@@ -737,17 +839,19 @@ impl Reader<'_> {
         }
         match &token.tok {
             Tok::Punct(";") if self.at_statement() => *self.statement_flag() = false,
-            Tok::Punct("(") => self.stack.push(Open::Paren),
+            Tok::Punct("(") => self.stack.push(Open::Paren {
+                header: matches!(prev, Some(Tok::Ident(w)) if matches!(w.as_str(), "if" | "for" | "while" | "with")),
+            }),
             Tok::Punct("[") => self.stack.push(Open::Square),
             Tok::Punct("{") => {
                 let open = self.brace(prev);
                 self.stack.push(open);
             }
-            Tok::Punct(")") => {
-                if !matches!(self.stack.pop()?, Open::Paren) {
-                    return None;
-                }
-            }
+            Tok::Punct(")") => match self.stack.pop()? {
+                Open::Paren { header: true } => self.header = Some(at),
+                Open::Paren { header: false } => {}
+                _ => return None,
+            },
             Tok::Punct("]") => {
                 if !matches!(self.stack.pop()?, Open::Square) {
                     return None;
@@ -798,7 +902,8 @@ impl Reader<'_> {
         }
     }
 
-    /// `const NAME = value[, NAME = value]`, bound where each value is JSON.
+    /// `const NAME = value[, NAME = value]`, bound where each value is JSON
+    /// that nothing else in the program can change ([`Names`]).
     fn bind(&mut self, mut at: usize) {
         loop {
             let (Some(Tok::Ident(name)), Some(Tok::Punct("="))) = (self.tok(at), self.tok(at + 1))
@@ -810,12 +915,19 @@ impl Reader<'_> {
             };
             let ends = match self.tokens.get(next) {
                 None => true,
-                Some(t) => matches!(t.tok, Tok::Punct(";" | ",")) || t.newline_before,
+                Some(t) => {
+                    matches!(t.tok, Tok::Punct(";" | ","))
+                        || (t.newline_before && !continues(&t.tok))
+                }
             };
             if !ends {
                 return;
             }
-            self.bound.insert(name.clone(), value);
+            let changeable = matches!(value, Value::Object(_) | Value::Array(_))
+                && self.names.used.contains(name);
+            if !changeable && !self.names.redeclared.contains(name) {
+                self.bound.insert(name.clone(), value);
+            }
             if self.tok(next) != Some(&Tok::Punct(",")) {
                 return;
             }
@@ -834,30 +946,8 @@ impl Reader<'_> {
                 _ => Some(None),
             };
         }
-        let (name, open) = match (self.tok(at + 1), self.tok(at + 2)) {
-            (Some(Tok::Punct(".")), Some(Tok::Ident(name))) if self.punct(at + 3, "(") => {
-                (name.clone(), at + 3)
-            }
-            (Some(Tok::Punct("[")), Some(Tok::Str(name)))
-                if self.punct(at + 3, "]") && self.punct(at + 4, "(") =>
-            {
-                (name.clone(), at + 4)
-            }
-            _ => return None,
-        };
-        // The first argument: to the first `,` or `)` at its own depth.
-        let mut depth = 0usize;
-        let mut end = open + 1;
-        loop {
-            match self.tok(end)? {
-                Tok::Punct("(" | "[" | "{") => depth += 1,
-                Tok::Punct(")") if depth == 0 => break,
-                Tok::Punct(",") if depth == 0 => break,
-                Tok::Punct(")" | "]" | "}") => depth -= 1,
-                _ => {}
-            }
-            end += 1;
-        }
+        let (name, open) = call_at(self.tokens, at)?;
+        let end = first_argument_end(self.tokens, open)?;
         let first = open + 1;
         let source = if end > first {
             program[self.tokens[first].start..self.tokens[end - 1].end].to_string()
@@ -1071,6 +1161,10 @@ text(await tools.apply_patch(patch));
             "while (true) { await tools.write_stdin({session_id: 1, chars: \"\"}); }",
             "r?.push(await tools.exec_command({cmd:\"a\"}));",
             "if (ok) try { await tools.exec_command({cmd:\"a\"}); } finally {}",
+            // A body without braces, on the line after its condition.
+            "if (false)\n  await tools.exec_command({cmd:'touch ghost'});",
+            "for (const s of xs)\n  text(await tools.write_stdin({session_id: 1, chars: \"\"}));",
+            "while (busy)\n  await tools.write_stdin({session_id: 1, chars: \"\"});",
         ] {
             let found = inputs(program);
             assert_eq!(found.len(), 1, "{program}");
@@ -1106,6 +1200,27 @@ text(await tools.apply_patch(patch));
             inputs("let cmd = \"ls\"; cmd = \"rm -rf x\"; await tools.exec_command({cmd});")[0].1,
             None
         );
+    }
+
+    /// A name's value is read only where nothing can make it another: not
+    /// continued on the next line, not an object changed after it was bound,
+    /// not hidden by a declaration of the same name.
+    #[test]
+    fn a_value_the_program_may_change_or_hide_is_not_read() {
+        for program in [
+            "const cmd = 'touch safe'\n  + ' dangerous';\ntext(await tools.exec_command({cmd}));",
+            "const args = {cmd:'touch old'}; args.cmd = 'touch new'; text(await tools.exec_command(args));",
+            "const args = {cmd:'touch old'}; const b = args; b.cmd = 'touch new'; text(await tools.exec_command(args));",
+            "const cmd = 'touch old'; { const cmd = 'touch new'; text(await tools.exec_command({cmd})); }",
+            "const cmd = 'touch old'; try { const {cmd} = pick(); text(await tools.exec_command({cmd})); } finally {}",
+        ] {
+            assert_eq!(inputs(program)[0].1, None, "{program}");
+        }
+        // An object used only in calls' arguments, and text used anywhere,
+        // can't change.
+        let found = inputs("const base = {workdir: \"/repo\"};\nconst cmd = \"ls\";\ntext(cmd);\nawait tools.exec_command({...base, cmd});\nawait tools.exec_command({...base, cmd: \"pwd\"});");
+        assert_eq!(found[0].1, Some(json!({"workdir": "/repo", "cmd": "ls"})));
+        assert_eq!(found[1].1, Some(json!({"workdir": "/repo", "cmd": "pwd"})));
     }
 
     #[test]

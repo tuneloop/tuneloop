@@ -143,6 +143,6 @@ def test_a_lookup_first_doesnt_settle_the_rest_of_a_line():
 
 
 def test_a_codex_command_is_its_cmd():
-    from tuneloop_mining.outside import command_of
+    from tuneloop_mining.session import command_of
     codex = Call("e1:0", "exec_command", "shell", {"cmd": "git push", "workdir": "/r"}, "", False, 1.0, None, 0)
     assert command_of(codex) == "git push"

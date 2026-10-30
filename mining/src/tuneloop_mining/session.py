@@ -105,6 +105,13 @@ def path_of(call: Call) -> str | None:
     return raw if isinstance(raw, str) and raw else None
 
 
+def command_of(call: Call) -> str:
+    """A shell call's command: `command`, or Codex's `cmd`."""
+    i = call.input if isinstance(call.input, dict) else {}
+    c = i.get("command", i.get("cmd"))
+    return c if isinstance(c, str) else ""
+
+
 def edit_pairs(i: dict) -> list[tuple[str, str, bool]] | None:
     """An edit's (old, new, replace_all) pairs, in order, as each agent names
     them: Claude Code's `old_string`/`new_string` (MultiEdit: a list of them,
