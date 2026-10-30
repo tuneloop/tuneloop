@@ -5,9 +5,8 @@
 //! with `apply_patch` -- as a tool, or as a heredoc to the shell when the model
 //! has no such tool -- and reports a tool's failure only in its output.
 //!
-//! Not ported: the unified `exec` envelope, a JavaScript body whose `tools.*`
-//! calls enterprise recovers with a JavaScript parser. Until then an `exec`
-//! call is one call of its own (docs/session-analytics.md, E2).
+//! The unified `exec` envelope, a program whose `tools.*` calls are the
+//! calls, is unpacked in [`super::exec`].
 
 use std::sync::OnceLock;
 
@@ -58,9 +57,11 @@ fn exit_line() -> &'static Regex {
     )
 }
 
+/// A command that could not start, as Codex frames it: `for <cmd>:` from the
+/// tool, `:` from the `exec` runtime.
 fn exec_failed_line() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    pattern(&CELL, r"(?m)^exec_command failed for ")
+    pattern(&CELL, r"(?m)^exec_command failed(?: for |: )")
 }
 
 pub fn map_action(name: &str, input: &Value) -> MappedAction {
@@ -140,6 +141,45 @@ pub fn failed(output: &str) -> bool {
                 || exec_failed_line().is_match(output)
                 || output.contains("rejected by user")
         }
+    }
+}
+
+/// Whether a call in an `exec` program failed, by the blocks it printed. Its
+/// result is JSON with the exit code at the top (`value.exit_code` in a
+/// settled promise): the one exit code the blocks hold decides. Otherwise a
+/// promise the program saw rejected failed, and then [`failed`]'s markers.
+pub fn call_failed(blocks: &[Value]) -> bool {
+    let texts: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| block.get("text").and_then(Value::as_str).or(block.as_str()))
+        .collect();
+    let mut codes = Vec::new();
+    let mut rejected = false;
+    for value in texts
+        .iter()
+        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+    {
+        each_object(&value, &mut |object| {
+            codes.extend(object.get("exit_code").and_then(Value::as_i64));
+            rejected |= object.get("status").and_then(Value::as_str) == Some("rejected");
+        });
+    }
+    codes.sort_unstable();
+    codes.dedup();
+    if let [code] = codes[..] {
+        return code != 0;
+    }
+    rejected || texts.iter().any(|text| failed(text))
+}
+
+fn each_object(value: &Value, visit: &mut impl FnMut(&serde_json::Map<String, Value>)) {
+    match value {
+        Value::Object(object) => {
+            visit(object);
+            object.values().for_each(|v| each_object(v, visit));
+        }
+        Value::Array(items) => items.iter().for_each(|v| each_object(v, visit)),
+        _ => {}
     }
 }
 
@@ -270,6 +310,10 @@ mod tests {
         assert!(!failed("Exit code: 0\nok"));
         assert!(failed("tool call error: server unavailable"));
         assert!(failed("exec_command failed for `ls`: CreateProcess"));
+        // The same, as the `exec` runtime words it.
+        assert!(failed(
+            "Script error:\nexec_command failed: CreateProcess { message: \"Rejected(\\\"Automatic approval review failed\\\")\" }"
+        ));
         assert!(failed("Rejected(\"rejected by user\")"));
         assert!(!failed("all good"));
     }
