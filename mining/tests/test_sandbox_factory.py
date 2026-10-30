@@ -67,9 +67,15 @@ def test_docker_contacts_nothing():
 def test_modal_takes_the_organization_credentials():
     p = provider_for("modal", modal_token_id="ak-1", modal_token_secret="as-2", environ={})
     assert isinstance(p, ModalProvider) and p.name == "modal"
-    assert p._client is None
+    assert p._client is None and p.registry_secret is None
     with pytest.raises(SandboxError, match="token"):
         provider_for("modal", environ={})
+
+
+def test_modal_takes_the_organization_registry_secret():
+    p = provider_for("modal", modal_token_id="ak-1", modal_token_secret="as-2", modal_registry_secret="ecr-pull",
+                     environ={})
+    assert p.registry_secret == "ecr-pull"
 
 
 def test_unknown_names_the_choices():

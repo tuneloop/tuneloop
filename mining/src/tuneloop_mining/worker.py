@@ -126,7 +126,8 @@ class GitHub:
 
 def provider_for_setup(setup: db.Setup, key: ConfigKey | None):
     secret = key.open(setup.modal_token_secret, setup.org_id) if setup.provider == "modal" and key else None
-    return sandbox.provider_for(setup.provider, modal_token_id=setup.modal_token_id, modal_token_secret=secret)
+    return sandbox.provider_for(setup.provider, modal_token_id=setup.modal_token_id, modal_token_secret=secret,
+                                modal_registry_secret=setup.modal_registry_secret)
 
 
 def _session_key(setup: db.Setup | None, base: str, start, tips: dict[str, str]) -> str:

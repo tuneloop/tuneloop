@@ -160,10 +160,11 @@ class Setup:
     max_sandboxes: int
     mining_model: str | None = None  # a gateway model id
     mining_key: dict | None = None  # the gateway key it is asked on, sealed
+    modal_registry_secret: str | None = None  # a Secret's name in the organization's Modal workspace
 
 
 _SETUP = ("select org_id, provider, modal_token_id, modal_token_secret, base_image, max_sandboxes, mining_model, "
-          "mining_key from org_sandbox")
+          "mining_key, modal_registry_secret from org_sandbox")
 
 
 def setup(conn: psycopg.Connection, org_id: str) -> Setup | None:

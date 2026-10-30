@@ -44,6 +44,11 @@ export interface SandboxSetup {
   modalTokenId: string | null
   /** Whether a Modal token secret is stored; never the secret. */
   hasModalSecret: boolean
+  /**
+   * Modal's only: the name of a Secret in the organization's own Modal
+   * workspace that pulls a private base image. A name, not a credential.
+   */
+  modalRegistrySecret: string | null
   /** An image of the organization's own; null is the deployment's. */
   baseImage: string | null
   maxSandboxes: number
@@ -64,6 +69,8 @@ export interface SandboxInput {
   modalTokenId: string | null
   /** A new Modal token secret, or null to keep the one stored. Dropped for any other provider. */
   modalTokenSecret: string | null
+  /** Modal's only; dropped for any other provider. */
+  modalRegistrySecret: string | null
   baseImage: string | null
   maxSandboxes: number
   /** One of `miningModels`: checked here, against the published configuration. */
@@ -86,6 +93,7 @@ interface Row {
   provider: SandboxProvider
   modalTokenId: string | null
   hasModalSecret: boolean
+  modalRegistrySecret: string | null
   baseImage: string | null
   maxSandboxes: number
   miningModel: string | null
@@ -96,7 +104,7 @@ interface Row {
 }
 
 const COLUMNS = `provider, modal_token_id AS "modalTokenId", modal_token_secret IS NOT NULL AS "hasModalSecret",
-                 base_image AS "baseImage", max_sandboxes AS "maxSandboxes", mining_model AS "miningModel",
+                 modal_registry_secret AS "modalRegistrySecret", base_image AS "baseImage", max_sandboxes AS "maxSandboxes", mining_model AS "miningModel",
                  mining_key IS NOT NULL AS "hasMiningKey",
                  checked_at AS "checkedAt", check_error AS "checkError", updated_at AS "updatedAt"`
 
@@ -105,6 +113,7 @@ function shown(row: Row): SandboxSetup {
     provider: row.provider,
     modalTokenId: row.modalTokenId,
     hasModalSecret: row.hasModalSecret,
+    modalRegistrySecret: row.modalRegistrySecret,
     baseImage: row.baseImage,
     maxSandboxes: row.maxSandboxes,
     miningModel: row.miningModel,
@@ -223,11 +232,12 @@ export async function saveSandboxSetup(
     const row = await tx.get<Row>(
       `INSERT INTO org_sandbox (org_id, provider, modal_token_id, modal_token_secret, base_image,
                                 max_sandboxes, mining_model, mining_key_id, mining_key, updated_by, updated_at,
-                                checked_at, check_error)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), NULL, NULL)
+                                checked_at, check_error, modal_registry_secret)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), NULL, NULL, $11)
        ON CONFLICT (org_id) DO UPDATE SET
          provider = excluded.provider, modal_token_id = excluded.modal_token_id,
-         modal_token_secret = excluded.modal_token_secret, base_image = excluded.base_image,
+         modal_token_secret = excluded.modal_token_secret, modal_registry_secret = excluded.modal_registry_secret,
+         base_image = excluded.base_image,
          max_sandboxes = excluded.max_sandboxes, mining_model = excluded.mining_model,
          mining_key_id = excluded.mining_key_id, mining_key = excluded.mining_key,
          updated_by = excluded.updated_by, updated_at = now(), checked_at = NULL, check_error = NULL
@@ -243,6 +253,7 @@ export async function saveSandboxSetup(
         miningKeyId,
         JSON.stringify(miningKey),
         input.updatedBy,
+        modal ? input.modalRegistrySecret : null,
       ],
     )
     return shown(row!)

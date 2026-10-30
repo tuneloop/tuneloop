@@ -6,7 +6,9 @@
  *   Modal, and the models mining may ask) and the setup chosen, if any. Never
  *   Modal's secret or the Mining key, only whether one is stored.
  * - `PUT /api/sandbox`: choose, or change, the setup. Modal's secret is sealed
- *   under the organization; left out, the stored one is kept. The mining model
+ *   under the organization; left out, the stored one is kept. Modal's registry
+ *   secret is only the name of a Secret in the organization's own Modal
+ *   workspace, for a private base image; it is kept as given. The mining model
  *   is one the published configuration serves on a credential of its own, and
  *   the first save mints a "Mining" key for whoever saves it (`sandbox.ts` in
  *   the store). Every save clears the mining service's last check, so it
@@ -53,6 +55,9 @@ const optional = <T extends z.ZodTypeAny>(schema: T) =>
  */
 const IMAGE_REFERENCE = /^[A-Za-z0-9][A-Za-z0-9._\-/:@]*$/
 const IMAGE_HINT = 'an image reference, such as ghcr.io/acme/base:1.2'
+/** A Modal object name, by the SDK's own rule (`is_valid_object_name`). */
+const MODAL_NAME = /^[A-Za-z0-9._-]+$/
+const MODAL_NAME_HINT = 'a Modal Secret name: letters, digits, dashes, periods and underscores, up to 64'
 const WHOLE = 'a whole number from 1 to 100'
 const MODEL_HINT = 'a gateway model id, such as bedrock/claude-opus-5-5'
 
@@ -67,6 +72,7 @@ function saveSchema(offered: readonly string[]) {
       z.string().trim().min(1).max(128).regex(/^\S+$/, 'a Modal token id, such as ak-…'),
     ),
     modalTokenSecret: optional(z.string().trim().min(1).max(256).regex(/^\S+$/, 'a Modal token secret, such as as-…')),
+    modalRegistrySecret: optional(z.string().trim().min(1).max(64, MODAL_NAME_HINT).regex(MODAL_NAME, MODAL_NAME_HINT)),
     baseImage: optional(z.string().trim().min(1).max(512, IMAGE_HINT).regex(IMAGE_REFERENCE, IMAGE_HINT)),
     maxSandboxes: z
       .number({ invalid_type_error: WHOLE })
@@ -118,6 +124,7 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
         provider: body.provider,
         modalTokenId: modal ? (body.modalTokenId ?? null) : null,
         modalTokenSecret: modal ? (body.modalTokenSecret ?? null) : null,
+        modalRegistrySecret: modal ? (body.modalRegistrySecret ?? null) : null,
         baseImage: body.baseImage ?? null,
         maxSandboxes: body.maxSandboxes,
         miningModel: body.miningModel,

@@ -13,6 +13,12 @@ A snapshot is `snapshot_filesystem` with `ttl=None`, kept with no expiry, and
 its reference is that image's id. Modal can't list them, so the caller keeps
 the ids (Postgres).
 
+A registry image is pulled anonymously, or with `registry_secret` when the
+organization names one: a Secret in its own Modal workspace, whose keys say
+which registry it is for (AWS keys, or a role, for ECR; a service account for
+GCP; a username and password otherwise). Its credentials never leave Modal.
+`check()` makes sure it exists.
+
 Every call here was checked against the installed SDK (1.6.3), and
 test_sandbox_modal binds each one against its signatures. Two behaviours of
 it that matter here:
@@ -39,10 +45,12 @@ TRANSFER_TIMEOUT = 600
 class ModalProvider:
     name = "modal"
 
-    def __init__(self, token_id: str, token_secret: str, *, sdk: Any = None, scratch: str = "/tmp"):
+    def __init__(self, token_id: str, token_secret: str, *, registry_secret: str | None = None, sdk: Any = None,
+                 scratch: str = "/tmp"):
         if not token_id or not token_secret:
             raise SandboxError("Modal needs the organization's token id and secret")
         self._token = (token_id, token_secret)
+        self.registry_secret = registry_secret
         self._sdk = sdk
         self.scratch = scratch
         self._client = self._app = None
@@ -65,7 +73,11 @@ class ModalProvider:
             client = self.client()
             if self._app is None:
                 self._app = sdk.App.lookup(APP, create_if_missing=True, client=client)
-            source = sdk.Image.from_id(image, client=client) if image.startswith("im-") else sdk.Image.from_registry(image)
+            if image.startswith("im-"):
+                source = sdk.Image.from_id(image, client=client)
+            else:
+                secret = sdk.Secret.from_name(self.registry_secret, client=client) if self.registry_secret else None
+                source = sdk.Image.from_registry(image, secret=secret)
             sandbox = sdk.Sandbox.create(
                 "sleep", "infinity", app=self._app, image=source, block_network=not network,
                 cpu=limits.cpu, memory=limits.memory_mb, timeout=limits.timeout_s, tags=labels or None,
@@ -79,6 +91,12 @@ class ModalProvider:
             self.client().hello()
         except Exception as e:  # refused credentials, or Modal unreachable
             raise SandboxError(f"Modal refused the organization's credentials, or is unreachable: {e}") from e
+        if self.registry_secret:
+            try:
+                self.sdk.Secret.from_name(self.registry_secret, client=self.client()).hydrate(client=self.client())
+            except self.sdk.exception.NotFoundError as e:
+                raise SandboxError(f"Modal has no Secret named {self.registry_secret!r} in the token's workspace, "
+                                   f"to pull the base image with: {e}") from e
 
 
 class ModalSandbox:

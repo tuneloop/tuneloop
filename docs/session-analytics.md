@@ -523,8 +523,10 @@ Designed 2026-10-29.
   an organization's own credentials. On the Benchmarks tab, an owner or admin
   picks one of those (`org_sandbox`), with Modal's token sealed under the
   organization, a base image other than ours if they have one, and a cap on
-  concurrent sandboxes. A dataset can be created once GitHub is connected and
-  a mode is chosen.
+  concurrent sandboxes. On Modal, a private base image is pulled with a Secret
+  the organization keeps in its own Modal workspace, named here
+  (`modal_registry_secret`, migration 036): its credentials never leave Modal.
+  A dataset can be created once GitHub is connected and a mode is chosen.
 - **Exit:**
   - A task snapshot started again gives the tree the driver left: the same
     files, the same `start` tag.

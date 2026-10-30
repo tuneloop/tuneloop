@@ -109,6 +109,7 @@ describe('choosing a provider', () => {
       provider: 'kubernetes',
       modalTokenId: null,
       hasModalSecret: false,
+      modalRegistrySecret: null,
       baseImage: null,
       maxSandboxes: 4,
       miningModel: MODEL,
@@ -152,6 +153,16 @@ describe('choosing a provider', () => {
 
     const read = (await shown(owner)).body
     for (const secret of [TOKEN_SECRET, 'ciphertext', 'nonce']) expect(read).not.toContain(secret)
+  })
+
+  it('modal, pulling a private image with a Secret the organization keeps on Modal', async () => {
+    const image = '123456789012.dkr.ecr.us-east-1.amazonaws.com/acme/base:1'
+    const res = await save(owner, modal({ baseImage: image, modalRegistrySecret: 'ecr-pull' }))
+    expect(res.statusCode).toBe(200)
+    expect(res.json().setup).toMatchObject({ baseImage: image, modalRegistrySecret: 'ecr-pull' })
+    expect(await row(owner.orgId)).toMatchObject({ base_image: image, modal_registry_secret: 'ecr-pull' })
+    // Only a name, not a secret: shown, and gone when a save leaves it out, as an image is.
+    expect((await save(owner, { provider: 'modal' })).json().setup.modalRegistrySecret).toBeNull()
   })
 
   it('is offered Modal even where the deployment offers nothing else, but needs a key to keep its secret', async () => {
@@ -206,6 +217,15 @@ describe('what is refused', () => {
     }
     expect(await row(owner.orgId)).toBeUndefined()
   })
+
+  it('a registry secret that is not a Modal name', async () => {
+    for (const modalRegistrySecret of ['ecr pull', 'acme/ecr', 'ecr;rm', '$(id)', 'a'.repeat(65)]) {
+      const res = await save(owner, modal({ modalRegistrySecret }))
+      expect(res.statusCode, JSON.stringify(modalRegistrySecret)).toBe(400)
+      expect(res.json().fields[0].path).toBe('modalRegistrySecret')
+    }
+    expect(await row(owner.orgId)).toBeUndefined()
+  })
 })
 
 describe('changing it later', () => {
@@ -237,11 +257,25 @@ describe('changing it later', () => {
     expect((await row(owner.orgId))!.modal_token_id).toBe(TOKEN_ID)
   })
 
-  it('switching away from Modal forgets its token', async () => {
-    await save(owner, modal())
-    const res = await save(owner, { provider: 'docker', modalTokenId: TOKEN_ID, modalTokenSecret: TOKEN_SECRET })
-    expect(res.json().setup).toMatchObject({ provider: 'docker', modalTokenId: null, hasModalSecret: false })
-    expect(await row(owner.orgId)).toMatchObject({ modal_token_id: null, modal_token_secret: null })
+  it('switching away from Modal forgets its token and its registry secret', async () => {
+    await save(owner, modal({ modalRegistrySecret: 'ecr-pull' }))
+    const res = await save(owner, {
+      provider: 'docker',
+      modalTokenId: TOKEN_ID,
+      modalTokenSecret: TOKEN_SECRET,
+      modalRegistrySecret: 'ecr-pull',
+    })
+    expect(res.json().setup).toMatchObject({
+      provider: 'docker',
+      modalTokenId: null,
+      hasModalSecret: false,
+      modalRegistrySecret: null,
+    })
+    expect(await row(owner.orgId)).toMatchObject({
+      modal_token_id: null,
+      modal_token_secret: null,
+      modal_registry_secret: null,
+    })
     expect((await save(owner, { provider: 'modal', modalTokenId: TOKEN_ID })).statusCode).toBe(400)
   })
 
