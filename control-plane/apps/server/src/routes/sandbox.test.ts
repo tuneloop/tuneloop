@@ -28,6 +28,8 @@ let bareOwner: Session
 const TOKEN_ID = 'ak-acme0001'
 const TOKEN_SECRET = 'as-acme-secret-0001'
 const MODEL = 'bedrock/claude-opus-5-5'
+/** The bare deployment starts sandboxes from an image of its own (`SANDBOX_BASE_IMAGE`). */
+const BARE_IMAGE = 'registry.internal/sandbox:7'
 
 /** A published configuration: Bedrock on a credential of its own, and a
  * subscription that forwards each caller's, which mining has none of. */
@@ -71,7 +73,7 @@ beforeAll(async () => {
     await publishSnapshot(h.db, { orgId: who.orgId, compiled: COMPILED, publishedBy: who.userId, label: null })
   }
 
-  bare = await createHarness({ sandboxProviders: [], configKey: null })
+  bare = await createHarness({ sandboxProviders: [], configKey: null, defaultBaseImage: BARE_IMAGE })
   bareOwner = await signup(bare.app, { email: 'owner@bare-sandbox.test', orgName: 'Bare Co' })
 }, 120_000)
 
@@ -86,15 +88,21 @@ beforeEach(async () => {
 })
 
 describe('reading', () => {
-  it('with nothing chosen: what the deployment offers, Modal last, and no setup', async () => {
+  it('with nothing chosen: what the deployment offers, Modal last, its image, and no setup', async () => {
     const res = await shown(owner)
     expect(res.statusCode).toBe(200)
     expect(res.json()).toEqual({
       offered: ['kubernetes', 'docker', 'modal'],
+      defaultBaseImage: 'ghcr.io/tuneloop/sandbox:1',
       setup: null,
       miningModels: ['bedrock/claude-haiku-4-5', MODEL],
     })
-    expect((await shown(bareOwner, bare)).json()).toEqual({ offered: ['modal'], setup: null, miningModels: [] })
+    expect((await shown(bareOwner, bare)).json()).toEqual({
+      offered: ['modal'],
+      defaultBaseImage: BARE_IMAGE,
+      setup: null,
+      miningModels: [],
+    })
   })
 })
 
@@ -163,6 +171,17 @@ describe('choosing a provider', () => {
     expect(await row(owner.orgId)).toMatchObject({ base_image: image, modal_registry_secret: 'ecr-pull' })
     // Only a name, not a secret: shown, and gone when a save leaves it out, as an image is.
     expect((await save(owner, { provider: 'modal' })).json().setup.modalRegistrySecret).toBeNull()
+  })
+
+  it('modal keeps a registry secret only with an image of its own: ours is public', async () => {
+    const res = await save(owner, modal({ modalRegistrySecret: 'ecr-pull' }))
+    expect(res.statusCode).toBe(200)
+    expect(res.json().setup).toMatchObject({ baseImage: null, modalRegistrySecret: null })
+    expect(await row(owner.orgId)).toMatchObject({ base_image: null, modal_registry_secret: null })
+    // Nor can anything else keep one there.
+    await expect(
+      h.db.run(`UPDATE org_sandbox SET modal_registry_secret = 'ecr-pull' WHERE org_id = $1`, [owner.orgId]),
+    ).rejects.toThrow(/org_sandbox_registry_secret_needs_image/)
   })
 
   it('is offered Modal even where the deployment offers nothing else, but needs a key to keep its secret', async () => {
@@ -258,9 +277,12 @@ describe('changing it later', () => {
   })
 
   it('switching away from Modal forgets its token and its registry secret', async () => {
-    await save(owner, modal({ modalRegistrySecret: 'ecr-pull' }))
+    const image = '123456789012.dkr.ecr.us-east-1.amazonaws.com/acme/base:1'
+    await save(owner, modal({ baseImage: image, modalRegistrySecret: 'ecr-pull' }))
+    expect((await row(owner.orgId))!.modal_registry_secret).toBe('ecr-pull')
     const res = await save(owner, {
       provider: 'docker',
+      baseImage: image,
       modalTokenId: TOKEN_ID,
       modalTokenSecret: TOKEN_SECRET,
       modalRegistrySecret: 'ecr-pull',

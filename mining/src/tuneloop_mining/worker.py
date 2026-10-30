@@ -69,6 +69,10 @@ from .start import StartError, home_of, resolve
 VERSION = snapshot.VERSION
 VERIFY_VERSION = verify.VERSION
 MAX_FILE = 256 * 1024  # a starting file read for the leakage scan, at most
+# mining/sandbox-image, published, and public: an organization needs no
+# credentials to start from it. `SANDBOX_BASE_IMAGE` names another, as it does
+# to the control plane, which shows it (DEFAULT_BASE_IMAGE in cp-store).
+DEFAULT_BASE_IMAGE = "ghcr.io/tuneloop/sandbox:1"
 
 
 @dataclass
@@ -76,7 +80,7 @@ class Settings:
     database_url: str
     mirror_dir: str = "mirrors"
     # The image sessions start from when an organization names none of its own.
-    base_image: str = ""
+    base_image: str = DEFAULT_BASE_IMAGE
     router: str = "router"
     mirror_every_s: int = 600
     # The gateway the mining model is asked through; none: no drafting.
@@ -85,7 +89,8 @@ class Settings:
     @classmethod
     def from_env(cls) -> Settings:
         return cls(database_url=os.environ["DATABASE_URL"], mirror_dir=os.environ.get("ROUTER_MIRROR_DIR", "mirrors"),
-                   base_image=os.environ.get("SANDBOX_BASE_IMAGE", ""), router=os.environ.get("ROUTER_BIN", "router"),
+                   base_image=os.environ.get("SANDBOX_BASE_IMAGE", "").strip() or DEFAULT_BASE_IMAGE,
+                   router=os.environ.get("ROUTER_BIN", "router"),
                    gateway_url=os.environ.get("TUNELOOP_GATEWAY_URL", ""))
 
 

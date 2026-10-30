@@ -827,9 +827,9 @@ export interface SandboxSetup {
   modalTokenId: string | null
   /** Whether a Modal token secret is stored. The secret itself is never sent back. */
   hasModalSecret: boolean
-  /** Modal's only: the Secret in the organization's Modal workspace that pulls a private base image. */
+  /** Modal's only, with an image of the organization's own: the Secret in its Modal workspace that pulls it. */
   modalRegistrySecret: string | null
-  /** An image of the organization's own; null starts sandboxes from ours. */
+  /** An image of the organization's own; null starts sandboxes from the deployment's (`defaultBaseImage`). */
   baseImage: string | null
   maxSandboxes: number
   /** The gateway model every mining step asks; null for a setup saved before there was one. */
@@ -845,6 +845,8 @@ export interface SandboxSetup {
 export interface SandboxShown {
   /** What this deployment offers, then Modal, which every deployment does. */
   offered: SandboxProvider[]
+  /** The image sandboxes start from when an organization names none: ours, public, unless the deployment names another. */
+  defaultBaseImage: string
   setup: SandboxSetup | null
   /** The models mining may ask: the published configuration's, on credentials of its own. */
   miningModels: string[]
@@ -855,9 +857,9 @@ export interface SandboxInput {
   modalTokenId?: string
   /** Left out, the stored secret is kept. */
   modalTokenSecret?: string
-  /** Left out, a registry image is pulled anonymously. */
+  /** Only with a `baseImage` of the organization's own; left out, it is pulled anonymously. */
   modalRegistrySecret?: string
-  /** Left out, sandboxes start from ours. */
+  /** Left out, sandboxes start from the deployment's. */
   baseImage?: string
   maxSandboxes?: number
   /** One of `miningModels`. */

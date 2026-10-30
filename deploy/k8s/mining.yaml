@@ -67,10 +67,9 @@ spec:
             # key: the gateway's own Service, as the control plane reaches it.
             - name: TUNELOOP_GATEWAY_URL
               value: http://gateway.tuneloop.svc.cluster.local:4318
-            # The image sessions start from when an organization names none:
-            # mining/sandbox-image, published.
-            - name: SANDBOX_BASE_IMAGE
-              value: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-sandbox:1
+            # No SANDBOX_BASE_IMAGE: sessions start from ours, public
+            # (ghcr.io/tuneloop/sandbox), when an organization names none. A
+            # deployment naming another sets it here and on the control plane.
             # The in-cluster provider (sandbox/__init__.py).
             - name: SNAPSHOT_REGISTRY
               value: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-snapshots

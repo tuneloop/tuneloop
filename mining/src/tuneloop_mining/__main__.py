@@ -3,7 +3,7 @@
 Reads its settings from the environment, as the router does: `DATABASE_URL`,
 `TUNELOOP_CONFIG_KEY` (to open an organization's Modal token and Mining key),
 `TUNELOOP_GATEWAY_URL` (where the mining model is asked; unset, nothing is
-drafted, verified or fixed), `ROUTER_MIRROR_DIR`, `ROUTER_BIN`, `SANDBOX_BASE_IMAGE`, the blob
+drafted, verified or fixed), `ROUTER_MIRROR_DIR`, `ROUTER_BIN`, `SANDBOX_BASE_IMAGE` (unset: ours, public), the blob
 store's (`blobs.py`) and each provider's (`sandbox/__init__.py`).
 """
 

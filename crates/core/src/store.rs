@@ -159,6 +159,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "036_modal_registry_secret",
         include_str!("../../../migrations/036_modal_registry_secret.sql"),
     ),
+    (
+        "037_registry_secret_needs_image",
+        include_str!("../../../migrations/037_registry_secret_needs_image.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
