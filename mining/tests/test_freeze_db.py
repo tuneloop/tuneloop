@@ -59,3 +59,34 @@ def test_only_ready_datasets_that_hold_the_task_take_it(conn):  # noqa: F811
     db.add_to_datasets(conn, "o1", tid, key)
     assert [r[0] for r in conn.execute("select dataset_id from dataset_tasks")] == ["d1"], \
         "d2's sessions were cut under another question: its candidates aren't this one"
+
+
+def test_a_dataset_that_picks_a_session_later_gets_the_tasks_already_frozen_from_it(conn):  # noqa: F811
+    """The second dataset's claims find nothing to judge: the task was frozen for the first."""
+    seed(conn)
+    tid, key = frozen(conn)
+    db.add_to_datasets(conn, "o1", tid, key)
+    conn.execute("insert into datasets (org_id, id, name, created_by, size, status, fingerprint, segmenter_version) "
+                 "values ('o1', 'd2', 'later', 'u', 1, 'ready', 'fp', 1)")
+    conn.execute("insert into dataset_sessions (org_id, dataset_id, session_id) values ('o1', 'd2', 's1')")
+    assert db.attach_frozen(conn) == ["d2"]
+    assert sorted(conn.execute("select dataset_id, task_id from dataset_tasks").fetchall()) == [("d1", tid), ("d2", tid)]
+    assert db.attach_frozen(conn) == [], "once"
+
+
+def test_a_tidy_with_nothing_to_attach_touches_no_dataset(conn, monkeypatch):  # noqa: F811
+    """It runs every minute: only tasks a ready dataset lacks are looked at."""
+    seed(conn)
+    tid, key = frozen(conn)
+    db.add_to_datasets(conn, "o1", tid, key)  # d1 holds it, and is done
+    conn.execute("insert into datasets (org_id, id, name, created_by, size, status, fingerprint, segmenter_version) "
+                 "values ('o1', 'd3', 'held', 'u', 5, 'ready', 'fp', 1)")
+    conn.execute("insert into dataset_sessions (org_id, dataset_id, session_id) values ('o1', 'd3', 's1')")
+    conn.execute("insert into dataset_tasks (org_id, dataset_id, task_id) values ('o1', 'd3', %s)", (tid,))
+    conn.execute("insert into datasets (org_id, id, name, created_by, size, status, fingerprint, segmenter_version) "
+                 "values ('o1', 'd4', 'done short', 'u', 5, 'done', 'fp', 1)")
+    conn.execute("insert into dataset_sessions (org_id, dataset_id, session_id) values ('o1', 'd4', 's1')")
+    tried = []
+    monkeypatch.setattr(db, "add_to_datasets", lambda *a: tried.append(a) or [])
+    db.attach_frozen(conn)
+    assert tried == []

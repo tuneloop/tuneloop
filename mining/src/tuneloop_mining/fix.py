@@ -207,10 +207,29 @@ class Applied:
     result: dict = field(default_factory=dict)  # {derived, edits, skipped, notes}
 
 
+def _standing(held: list[Edit], base: Originals) -> dict[str, Edit]:
+    """The task's earlier edits that still hold: each against what it was
+    made from, which a re-draft since may have changed."""
+    d, c = base.drafted, base.curated
+    against = {"input": sha(d.input.text), "replay": sha(replay_key(d)),
+               "reference": sha(ref_fields(c)) if c else None}
+    return {e.field: e for e in held if e.original_sha == against.get(e.field)}
+
+
+def _merged(earlier: list[dict], now: list[dict]) -> list[dict]:
+    """Replay changes by message: this round's over an earlier round's."""
+    by_id = {c["request_id"]: c for c in earlier}
+    by_id.update({c["request_id"]: c for c in now})
+    return list(by_id.values())
+
+
 def apply(spec: TaskSpec, version: int, answer: dict, fixes: list[dict], turns: list[Turn], cand: dict,
-          base: Originals, live: list[dict], frozen: set[str], org_id: str) -> Applied:
+          base: Originals, live: list[dict], frozen: set[str], org_id: str, held: list[Edit] = ()) -> Applied:
     """What the model's answer comes to. `cand` is the task as the claims see
-    it; `live`, the session's other tasks; `frozen`, those already frozen."""
+    it; `live`, the session's other tasks; `frozen`, those already frozen;
+    `held`, the edits earlier rounds stored, which a stored edit keeps and a
+    new span inherits."""
+    standing = _standing(list(held), base)
     actions = {f["action"] for f in fixes}
     result = {"edits": [], "skipped": list(answer.get("skipped") or []), "notes": answer.get("notes") or ""}
     key, bounds, n = cand["task_key"], _bounds(spec, turns), len(turns)
@@ -227,7 +246,7 @@ def apply(spec: TaskSpec, version: int, answer: dict, fixes: list[dict], turns: 
         elif (lo, hi) == bounds:
             span = None
     if span is not None:
-        return _span(spec, version, answer, actions, turns, cand, base, live, frozen, org_id, bounds, result)
+        return _span(spec, version, answer, actions, turns, cand, base, live, frozen, org_id, bounds, result, standing)
     edits, new = [], load_spec(spec.to_dict())
     d = base.drafted
     if answer.get("input") and "edit_input" in actions:
@@ -235,13 +254,15 @@ def apply(spec: TaskSpec, version: int, answer: dict, fixes: list[dict], turns: 
     if answer.get("replay") and "edit_replay" in actions:
         changes = _replay_changes(answer["replay"], turns)
         if changes:
-            edits.append(Edit(key, "replay", sha(replay_key(d)), changes))
+            earlier = standing["replay"].value if "replay" in standing else []
+            edits.append(Edit(key, "replay", sha(replay_key(d)), _merged(earlier, changes)))
     ref = {k: v for k, v in (answer.get("reference") or {}).items() if v is not None and k in ref_fields(spec)}
     if "edit_reference" in actions and spec.reference.kind == "code":
         result["skipped"].append({"action": "edit_reference",
                                   "why": "a code reference is what the task's own calls changed: it is not edited"})
     elif ref and "edit_reference" in actions:
-        edits.append(Edit(key, "reference", sha(ref_fields(base.curated or spec)), ref))
+        earlier = standing["reference"].value if "reference" in standing else {}
+        edits.append(Edit(key, "reference", sha(ref_fields(base.curated or spec)), {**earlier, **ref}))
     for e in edits:
         _FIELDS[e.field][1](new, e.value)
         result["edits"].append(e.field)
@@ -260,7 +281,7 @@ def _replay_changes(answer: list[dict], turns: list[Turn]) -> list[dict]:
     return out
 
 
-def _span(spec, version, answer, actions, turns, cand, base, live, frozen, org_id, bounds, result) -> Applied:
+def _span(spec, version, answer, actions, turns, cand, base, live, frozen, org_id, bounds, result, standing) -> Applied:
     lo, hi = answer["span"]["lo"], answer["span"]["hi"]
     old_lo, old_hi = bounds
     first, last = turns[lo].request_id, turns[hi].request_id
@@ -280,13 +301,18 @@ def _span(spec, version, answer, actions, turns, cand, base, live, frozen, org_i
                             if v is not None and k in ref_fields(spec)})
     elif "edit_reference" in actions:
         result["skipped"].append({"action": "edit_reference", "why": "the new span's reference is written again"})
-    if keeps_start and answer.get("input") and "edit_input" in actions:
-        edits.append(Edit(new_key, "input", sha(base.drafted.input.text), answer["input"]))
-    if answer.get("replay") and "edit_replay" in actions:
-        ids = {t.request_id for t in turns[lo + 1: hi + 1]}
-        changes = [c for c in _replay_changes(answer["replay"], turns) if c["request_id"] in ids]
-        if changes:
-            edits.append(Edit(new_key, "replay", sha(replay_key(base.drafted, ids)), changes))
+    # The span inherits what earlier rounds changed, as far as it still applies: the first message while the
+    # span starts where the task did, a later message while it is in the span. This round's change wins.
+    text = answer["input"] if answer.get("input") and "edit_input" in actions else \
+        standing["input"].value if "input" in standing else None
+    if keeps_start and text:
+        edits.append(Edit(new_key, "input", sha(base.drafted.input.text), text))
+    ids = {t.request_id for t in turns[lo + 1: hi + 1]}
+    now = _replay_changes(answer["replay"], turns) if answer.get("replay") and "edit_replay" in actions else []
+    changes = [c for c in _merged(standing["replay"].value if "replay" in standing else [], now)
+               if c["request_id"] in ids]
+    if changes:
+        edits.append(Edit(new_key, "replay", sha(replay_key(base.drafted, ids)), changes))
     made = db.FixSpan(org_id=org_id, session_id=cand["session_id"], agent_id="main", first_request_id=first,
                       last_request_id=last, turns=hi - lo + 1, task_type=cand["task_type"], labels=cand["labels"],
                       fingerprint=cand["fingerprint"], segmenter_version=cand["segmenter_version"],

@@ -1,6 +1,7 @@
 """Drafted tasks through verify and freeze in the worker: real Postgres and git;
 a scripted model and a recorded sandbox."""
 
+import gzip
 import json
 
 import pytest
@@ -49,6 +50,16 @@ def snapshotted(conn, commit, rid, task_type, reference=None):  # noqa: F811
                                                         "dirty": [], "guessed": False}, "uncertain_files": []})))
 
 
+def with_pr_view(conn, commit):  # noqa: F811
+    """The task's turn also read a PR: a call to GitHub, which the sandbox lacks."""
+    from test_worker import at, document
+    doc = document(commit)
+    doc["events"][-1]["blocks"].append({"type": "tool_use", "id": "c3"})
+    doc["toolCalls"].append({"id": "c3", "name": "Bash", "action": "shell", "input": {"command": "gh pr view 3"},
+                             "result": {"raw": "PR #3 adds the key check"}, "ts": at(12)})
+    conn.execute("update session_blobs set gz = %s where session_id = 's1'", (gzip.compress(json.dumps(doc).encode()),))
+
+
 def run(conn, model, provider, tmp_path, root, stage):  # noqa: F811
     settings = worker.Settings(database_url=URL, mirror_dir=str(root), gateway_url="http://gateway")
     key, blobs = ConfigKey.from_hex(KEY_HEX), LocalBlobs(tmp_path / "blobs")
@@ -65,6 +76,7 @@ def run(conn, model, provider, tmp_path, root, stage):  # noqa: F811
 def test_a_sound_task_is_verified_in_its_own_sandbox_frozen_and_fills_its_dataset(conn, mirrors, tmp_path):  # noqa: F811
     root, commit = mirrors
     ready_session(conn, commit)
+    with_pr_view(conn, commit)
     conn.execute("delete from tr_candidates where first_request_id = 's1-r1'")
     snapshotted(conn, commit, "s1-r2", "coding:explore")
     with_mining_model(conn, minutes_ago=2)
@@ -77,6 +89,7 @@ def test_a_sound_task_is_verified_in_its_own_sandbox_frozen_and_fills_its_datase
     assert "pass" in line, line
     assert provider.started == [("task-img", False)] and box.closed, "the task's own snapshot, offline, and let go"
     assert "/tr/verify/TASK.md" in box.files and "cd /tr/verify && cat TASK.md" in box.commands
+    assert b"PR #3 adds the key check" in box.files["/tr/verify/recorded/001-github.txt"], "what the PR said, recorded"
     status, verdict, checks, findings, session = conn.execute(
         "select status, verdict, checks, findings, session from tr_verifications").fetchone()
     assert (status, verdict, findings["verify_version"]) == ("ok", "pass", worker.VERIFY_VERSION)
@@ -132,3 +145,31 @@ def test_a_worker_with_nothing_to_claim_closes_the_datasets_whose_tasks_all_ende
     url = f"{URL}{'&' if '?' in URL else '?'}options=-csearch_path%3D{schema}"
     worker.run(worker.Settings(database_url=url, mirror_dir=str(tmp_path)), LocalBlobs(tmp_path), None, once=True)
     assert conn.execute("select status from datasets").fetchone()[0] == "done"
+
+
+def test_the_tidy_attaches_frozen_tasks_before_it_closes_a_dataset(conn, tmp_path):  # noqa: F811
+    from test_db import seed
+    from test_freeze_db import frozen
+    seed(conn)
+    conn.execute("delete from tr_candidates where first_request_id = 's1-r2'")
+    tid, key = frozen(conn)  # frozen for another dataset, before this one picked s1
+    worker.Tidy(every=60)(conn, idle=True)
+    assert conn.execute("select status from datasets").fetchone()[0] == "done"
+    assert conn.execute("select task_id from dataset_tasks").fetchall() == [(tid,)], "not done empty"
+
+
+def test_the_tidy_runs_on_a_busy_worker_once_it_is_due(monkeypatch):
+    ran, now = [], [1000.0]
+    monkeypatch.setattr(worker.db, "attach_frozen", lambda conn: ran.append("attach") or [])
+    monkeypatch.setattr(worker.db, "close_datasets", lambda conn, **kw: ran.append("close") or [])
+    tidy = worker.Tidy(every=60, clock=lambda: now[0])
+    tidy(None, idle=False)
+    assert ran == ["attach", "close"], "never run yet: due"
+    now[0] += 30
+    tidy(None, idle=False)
+    assert len(ran) == 2, "busy, and not due"
+    tidy(None, idle=True)
+    assert len(ran) == 4, "idle: always"
+    now[0] += 61
+    tidy(None, idle=False)
+    assert len(ran) == 6

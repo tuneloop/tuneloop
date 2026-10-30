@@ -19,6 +19,7 @@ def document():
                        {"kind": "user", "requestId": "r1x", "abandoned": True, "blocks": [{"type": "text", "text": "rewound"}]},
                        {"kind": "user", "agentId": "a1", "blocks": [{"type": "text", "text": "brief"}]},
                        {"kind": "assistant", "agentId": "a1", "blocks": [tu("c2")]},
+                       {"kind": "user", "agentId": "a1", "blocks": [{"type": "tool_result", "toolUseId": "c2"}]},
                        {"kind": "user", "requestId": "r2", "blocks": [{"type": "text", "text": "the task"}]},
                        {"kind": "assistant", "blocks": [tu("c3")]},
                        {"kind": "user", "requestId": "r2b", "blocks": [{"type": "tool_result", "tool_use_id": "c3"}]},
@@ -34,8 +35,15 @@ def document():
             "subagents": [{"agentId": "a1", "toolUseId": "c1"}]}
 
 
+def timed(doc):
+    """Every event a second after the last, as the rebuild stamps them."""
+    for n, e in enumerate(doc["events"]):
+        e["ts"] = f"2026-10-29T10:00:{n:02d}Z"
+    return doc
+
+
 def test_the_history_is_the_session_before_the_task_and_nothing_of_it():
-    h = freeze.history_slice(document(), "r2")
+    h = freeze.history_slice(timed(document()), "r2")
     assert [e.get("requestId") for e in h["events"] if e["kind"] == "user" and not e.get("agentId")] == ["r1"]
     assert {c["id"] for c in h["toolCalls"]} == {"c1", "c2"}, "the subagent turn 1 spawned is part of the history"
     assert [s["agentId"] for s in h["subagents"]] == ["a1"]
@@ -85,3 +93,41 @@ def test_the_two_halves_keep_the_answer_away_from_the_sandbox(tmp_path):
     assert host["reference"]["data"] == s.reference.data and host["replay"][0]["user"] == "and the keys?"
     assert host["verification"]["criteria"] == {"no_leakage": "pass"} and host["draft_version"] == 3
     assert host["verification"]["snapshot_ref"] == "img1"
+
+
+def background():
+    """A subagent spawned in turn r1 that answers during the task (r2) and after it (r3)."""
+    at = lambda s: f"2026-10-29T10:00:{s:02d}Z"
+    tu = lambda i, s, agent=None: {"kind": "assistant", "ts": at(s), **({"agentId": agent} if agent else {}),
+                                   "blocks": [{"type": "tool_use", "id": i}]}
+    done = lambda i, s, agent=None: {"kind": "user", "ts": at(s), **({"agentId": agent} if agent else {}),
+                                     "blocks": [{"type": "tool_result", "toolUseId": i}]}
+    call = lambda i: {"id": i, "name": "Bash", "action": "shell", "input": {"command": i}, "result": {"raw": f"out {i}"}}
+    return {"sessionId": "s1", "source": "claude-code",
+            "events": [{"kind": "user", "requestId": "r1", "ts": at(0), "blocks": [{"type": "text", "text": "start"}]},
+                       tu("spawn", 1), done("spawn", 2),
+                       {"kind": "user", "agentId": "a1", "ts": at(3), "blocks": [{"type": "text", "text": "brief"}]},
+                       tu("early", 4, "a1"), done("early", 5, "a1"), tu("slow", 8, "a1"),
+                       {"kind": "user", "requestId": "r2", "ts": at(10), "blocks": [{"type": "text", "text": "the task"}]},
+                       done("slow", 12, "a1"),
+                       {"kind": "assistant", "agentId": "a1", "ts": at(13), "blocks": [{"type": "text", "text": "ANSWER"}]},
+                       {"kind": "user", "requestId": "r3", "ts": at(20), "blocks": [{"type": "text", "text": "later"}]},
+                       tu("after", 22, "a1"), done("after", 23, "a1")],
+            "toolCalls": [call(i) for i in ("spawn", "early", "slow", "after")],
+            "subagents": [{"agentId": "a1", "toolUseId": "spawn"}]}
+
+
+def test_a_background_subagents_later_work_stays_out_of_the_history():
+    h = freeze.history_slice(background(), "r2")
+    assert "ANSWER" not in json.dumps(h), "it said that during the task"
+    assert {c["id"] for c in h["toolCalls"]} == {"spawn", "early"}, "slow's output arrived after the task began"
+    s = freeze.session_slice(background(), "r2", {"r1", "r2", "r3"})
+    assert "ANSWER" in json.dumps(s) and "slow" in {c["id"] for c in s["toolCalls"]}
+    assert "after" not in {c["id"] for c in s["toolCalls"]}, "the simulator sees nothing past the task"
+
+
+def test_with_no_time_to_cut_at_no_subagent_work_is_kept():
+    doc = timed(document())
+    next(e for e in doc["events"] if e.get("requestId") == "r2").pop("ts")
+    h = freeze.history_slice(doc, "r2")
+    assert not any(e.get("agentId") for e in h["events"]) and {c["id"] for c in h["toolCalls"]} == {"c1"}

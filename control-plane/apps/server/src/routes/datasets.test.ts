@@ -236,7 +236,7 @@ describe('reading a dataset', () => {
 })
 
 describe('what mining made after candidates', () => {
-  it('counts the tasks snapshotted and drafted, and says while either is still being made', async () => {
+  it("counts the tasks snapshotted and drafted, on the organization's provider, as the claims see them", async () => {
     const id = (await create(owner, { name: 'Downstream', size: 2 })).json().dataset.id
     await h.db.run(
       `UPDATE datasets SET status = 'ready', fingerprint = 'fp_down', segmenter_version = 1 WHERE id = $1`,
@@ -258,45 +258,57 @@ describe('what mining made after candidates', () => {
         [owner.orgId, first, type],
       )
     }
-    const snapshot = (first: string, type: string, status: string, attempts = 1) =>
+    // The organization chose Modal (`chooseSandbox`): a snapshot another provider made is no use to it.
+    const snapshot = (first: string, last: string, type: string, status: string, provider = 'modal') =>
       h.db.run(
         `INSERT INTO tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type,
-                                   provider, status, version, attempts)
-         VALUES ($1, $2, 's_down', 'main', $3, $3, $4, 'docker', $5, 2, $6)
-         ON CONFLICT (org_id, key) DO UPDATE SET status = excluded.status, attempts = excluded.attempts`,
-        [owner.orgId, `snap-${first}`, first, type, status, attempts],
+                                   provider, status, version)
+         VALUES ($1, $2, 's_down', 'main', $3, $4, $5, $6, $7, 2)
+         ON CONFLICT (org_id, key) DO UPDATE SET status = excluded.status`,
+        [owner.orgId, `snap-${provider}-${first}-${last}`, first, last, type, provider, status],
       )
     // The mining service's task key: the span and the type, hashed.
-    const taskKey = (first: string, type: string) =>
-      createHash('sha256').update(['s_down', 'main', first, first, type].join('|')).digest('hex').slice(0, 24)
-    const draft = (first: string, type: string, status: string, attempts = 1) =>
+    const taskKey = (first: string, last: string, type: string) =>
+      createHash('sha256').update(['s_down', 'main', first, last, type].join('|')).digest('hex').slice(0, 24)
+    const draft = (first: string, last: string, type: string, status: string) =>
       h.db.run(
         `INSERT INTO tr_draft_jobs (org_id, task_key, draft_version, session_id, agent_id, first_request_id,
-                                    last_request_id, snapshot_key, dataset_id, status, attempts)
-         VALUES ($1, $2, 1, 's_down', 'main', $3, $3, $4, $5, $6, $7)
-         ON CONFLICT (org_id, task_key, draft_version)
-           DO UPDATE SET status = excluded.status, attempts = excluded.attempts`,
-        [owner.orgId, taskKey(first, type), first, `snap-${first}`, id, status, attempts],
+                                    last_request_id, snapshot_key, dataset_id, status)
+         VALUES ($1, $2, 1, 's_down', 'main', $3, $4, 'k', $5, $6)
+         ON CONFLICT (org_id, task_key, draft_version) DO UPDATE SET status = excluded.status`,
+        [owner.orgId, taskKey(first, last, type), first, last, id, status],
       )
     const shown = async () => {
       const listed = (await as(h.app, owner, { method: 'GET', url: '/api/datasets' })).json()
       const d = listed.datasets.find((x: { id: string }) => x.id === id)
-      return [d.snapshotted, d.drafted, d.working]
+      return [d.snapshotted, d.drafted]
     }
 
-    expect(await shown()).toEqual([0, 0, true]) // nothing made yet
-    await snapshot('d1', 'coding:implement', 'ok')
-    await snapshot('d2', 'coding:explore', 'running')
-    expect(await shown()).toEqual([1, 0, true]) // d1 waits on its draft, d2 on its snapshot
-    await draft('d1', 'coding:implement', 'ok')
-    await snapshot('d2', 'coding:explore', 'failed', 1)
-    expect(await shown()).toEqual([1, 1, true]) // d2 will be tried again
-    await snapshot('d2', 'coding:explore', 'failed', 3)
-    expect(await shown()).toEqual([1, 1, false]) // its attempts are spent: nothing is left to make
-    await snapshot('d2', 'coding:explore', 'ok') // made again, as after a new snapshot version
-    expect(await shown()).toEqual([2, 1, true]) // its draft is still to come
-    await draft('d2', 'coding:explore', 'failed', 3)
-    expect(await shown()).toEqual([2, 1, false])
+    expect(await shown()).toEqual([0, 0])
+    await snapshot('d1', 'd1', 'coding:implement', 'ok')
+    await snapshot('d2', 'd2', 'coding:explore', 'running')
+    await draft('d1', 'd1', 'coding:implement', 'ok')
+    expect(await shown()).toEqual([1, 1])
+    await snapshot('d2', 'd2', 'coding:explore', 'ok', 'docker') // newer, but another provider's
+    expect(await shown()).toEqual([1, 1])
+    // A fix merged both into one span (tr_fix_spans): the two are replaced, and the span not snapshotted yet.
+    await h.db.run(
+      `INSERT INTO tr_fix_spans (org_id, task_key, session_id, agent_id, first_request_id, last_request_id, turns,
+                                 task_type, labels, fingerprint, segmenter_version, derived_from, fix_version,
+                                 fix_root, supersedes)
+       VALUES ($1, $2, 's_down', 'main', 'd1', 'd2', 2, 'coding:implement', '{}', 'fp_down', 1, $3, 1, $3, $4)`,
+      [
+        owner.orgId,
+        taskKey('d1', 'd2', 'coding:implement'),
+        taskKey('d1', 'd1', 'coding:implement'),
+        [taskKey('d1', 'd1', 'coding:implement'), taskKey('d2', 'd2', 'coding:explore')],
+      ],
+    )
+    expect(await shown()).toEqual([0, 0])
+    await snapshot('d1', 'd2', 'coding:implement', 'ok')
+    expect(await shown()).toEqual([1, 0])
+    const listed = (await as(h.app, owner, { method: 'GET', url: '/api/datasets' })).json()
+    expect(listed.datasets.find((x: { id: string }) => x.id === id)).not.toHaveProperty('working')
   })
 })
 

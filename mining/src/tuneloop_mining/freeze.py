@@ -33,7 +33,7 @@ import json
 from dataclasses import asdict
 
 from . import rules
-from .session import Document
+from .session import Document, unix
 from .spec import SPEC_VERSION, CapturedCall, TaskSpec
 
 VERSION = 1
@@ -45,14 +45,22 @@ def task_id(task_key: str, spec_hash: str, snapshot_ref: str) -> str:
     return "tr-" + hashlib.sha256(f"{task_key}\n{spec_hash}\n{snapshot_ref}".encode()).hexdigest()[:12]
 
 
-def _slice(raw: dict, main: list[dict], end: str) -> dict:
+def _ids(events: list[dict], kind: str, key: str) -> set:
+    return {b.get(key) for e in events for b in e.get("blocks") or [] if b.get("type") == kind}
+
+
+def _slice(raw: dict, main: list[dict], until: float, end: str) -> dict:
     """The document cut to these main-thread events, with the calls and the
-    subagent runs they made."""
-    used = {b.get("id") for e in main for b in e.get("blocks") or [] if b.get("type") == "tool_use"}
+    subagent runs they made, as those stood at `until` (unix seconds): a
+    subagent can run on after the turn that spawned it, in the background, so
+    its thread is cut by time, and a call of its whose output came later is
+    left out."""
+    used = _ids(main, "tool_use", "id")
     subs = [s for s in raw.get("subagents") or [] if s.get("toolUseId") in used]
     agents = {s.get("agentId") for s in subs}
-    theirs = [e for e in raw.get("events") or [] if e.get("agentId") in agents and not e.get("abandoned")]
-    used |= {b.get("id") for e in theirs for b in e.get("blocks") or [] if b.get("type") == "tool_use"}
+    theirs = [e for e in raw.get("events") or [] if e.get("agentId") in agents and not e.get("abandoned")
+              and (ts := unix(e.get("ts"))) is not None and ts < until]
+    used |= _ids(theirs, "tool_use", "id") & _ids(theirs, "tool_result", "toolUseId")
     calls = [c for c in raw.get("toolCalls") or [] if c.get("id") in used]
     return rules.redact({**{k: raw.get(k) for k in _KEPT if k in raw}, "events": main + theirs, "toolCalls": calls,
                          "subagents": subs, "through": end})
@@ -62,6 +70,16 @@ def _main(raw: dict) -> list[dict]:
     return [e for e in raw.get("events") or [] if not e.get("agentId") and not e.get("abandoned")]
 
 
+def _at(event: dict | None) -> float:
+    """When the main thread reached an event: the time a slice ends at. None,
+    the session's end; an event with no time, the start of time, so nothing
+    of a subagent's is kept that might have come after it."""
+    if event is None:
+        return float("inf")
+    ts = unix(event.get("ts"))
+    return ts if ts is not None else float("-inf")
+
+
 def history_slice(raw: dict, first_request_id: str) -> dict | None:
     """The session before a main-thread task's first message; None when the
     task starts the session."""
@@ -69,7 +87,7 @@ def history_slice(raw: dict, first_request_id: str) -> dict | None:
     at = next((i for i, e in enumerate(main) if e.get("kind") == "user" and e.get("requestId") == first_request_id), None)
     if not at:
         return None
-    return _slice(raw, main[:at], f"before {first_request_id}")
+    return _slice(raw, main[:at], _at(main[at]), f"before {first_request_id}")
 
 
 def session_slice(raw: dict, last_request_id: str, openings: set[str]) -> dict:
@@ -81,7 +99,7 @@ def session_slice(raw: dict, last_request_id: str, openings: set[str]) -> dict:
     if last is not None:
         end = next((i for i in range(last + 1, len(main)) if main[i].get("kind") == "user"
                     and main[i].get("requestId") in openings), len(main))
-    return _slice(raw, main[:end], f"through {last_request_id}")
+    return _slice(raw, main[:end], _at(main[end] if end < len(main) else None), f"through {last_request_id}")
 
 
 def recorded_calls(calls: list[CapturedCall], doc: Document, blobs) -> list[dict]:

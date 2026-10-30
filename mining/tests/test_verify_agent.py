@@ -174,3 +174,23 @@ def test_a_turn_cut_off_at_its_limit_is_asked_again_with_twice_the_room():
     model = Talking(cut, cut)
     with pytest.raises(ModelError, match="cut off"):
         verify_agent.judge(model, Recorded(), max_turns=5, max_tokens=1000)
+
+
+def test_each_recorded_call_goes_in_with_what_it_returned():
+    """The sandbox has no network: the recordings are the verifier's only view of what an outside call said."""
+    from tuneloop_mining.session import Call
+    secret = "sk-ant-api03-" + "s" * 40
+    calls = [Call("c1", "Bash", "shell", {"command": "gh pr view 3"}, "PR #3: 5 files", False, 1.0, None, 0),
+             Call("c2", "Bash", "shell", {"command": f"psql -c 'select 1' {secret}"}, f"count\n-----\n5\n{secret}",
+                  False, 2.0, None, 1)]
+    recorded = verify_agent.recordings(task(), calls)
+    assert sorted(recorded) == ["001-github.txt", "002-db.txt"]
+    db_call = recorded["002-db.txt"]
+    assert "count\n-----\n5" in db_call and "withheld: after the task's own write to db" in db_call
+    assert secret not in db_call and "psql -c" in db_call
+    box = Recorded()
+    verify_agent.prepare(box, task(), SNAP, TURNS, None, "claude-code", [], [], recorded=recorded)
+    assert box.files["/tr/verify/recorded/001-github.txt"].startswith(b"turn 1 [in task] github")
+    card = box.files["/tr/verify/TASK.md"].decode()
+    assert "gh pr view 3 -> recorded/001-github.txt" in card
+    assert "recorded/" in verify_agent.SYSTEM

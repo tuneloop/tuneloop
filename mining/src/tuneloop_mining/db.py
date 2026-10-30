@@ -818,3 +818,26 @@ def close_datasets(conn: psycopg.Connection, snapshot_version: int, draft_versio
                          "and status = 'ready'", (org, dataset))
             done.append(dataset)
     return done
+
+
+_FROZEN_UNHELD = """
+select distinct on (t.org_id, t.task_key) t.org_id, t.id, t.task_key, t.frozen_at
+from datasets d
+join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
+join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
+                           and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+join tr_tasks t on t.org_id = c.org_id and t.task_key = c.task_key
+where d.status = 'ready'
+  and not exists (select 1 from dataset_tasks x join tr_tasks u on u.org_id = x.org_id and u.id = x.task_id
+                  where x.org_id = d.org_id and x.dataset_id = d.id and u.task_key = c.task_key)
+order by t.org_id, t.task_key, t.frozen_at desc
+"""
+
+
+def attach_frozen(conn: psycopg.Connection) -> list[str]:
+    """Put tasks already frozen into the ready datasets that hold them but
+    lack them: a dataset that picked a session after another froze its tasks,
+    whose claims then find nothing left to judge. Each task's latest freezing,
+    oldest first; the datasets that became done."""
+    rows = sorted(conn.execute(_FROZEN_UNHELD).fetchall(), key=lambda r: r[3])
+    return [d for org, task_id, key, _ in rows for d in add_to_datasets(conn, org, task_id, key)]

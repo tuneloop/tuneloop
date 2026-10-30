@@ -663,6 +663,8 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
       runs. Its one tool is a shell in a sandbox started from the task's
       snapshot, with no network: the worker asks the model through the
       gateway, and the sandbox only runs the commands, so no key enters it.
+      Each recorded outside call goes in with what it returned
+      (`/tr/verify/recorded/`), its only view of those systems.
       Its reading of the task's type and complexity is recorded, never
       applied.
     - *Fix* (`fix.py`): one model call returns only what changes. Edits to the
@@ -674,17 +676,19 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
       segmenter's candidates and the spans, less what a span replaced. Not
       columns on `tr_candidates`: the segmenter writes those again when it cuts
       a session. A code reference is never edited, a subagent's span never
-      moves, and a line of fixes gets two rounds.
+      moves, and a line of fixes gets two rounds. A second round's edits
+      keep the first's, and a span inherits the ones that still apply to it.
     - *Freeze* (`freeze.py`): a version that passed becomes an immutable
       `tr_tasks` row. Its `sandbox` half is the snapshot to start from, the
       first message, the history before the task (the session document cut
-      there, rendered and cut to budget where it is read) and the start
-      folder; its `host` half the replay script, the session through the task,
+      there, a background subagent's thread cut at the same moment; rendered
+      and cut to budget where it is read) and the start folder; its `host` half the replay script, the session through the task,
       the recorded calls with their outputs, the reference and the
       verification. A title is written beside it (`tr_task_titles`).
     - *Datasets:* a frozen task fills the ready datasets that hold it
-      (`dataset_tasks`), and a dataset is `done` at its size, or short of it
-      once every one of its tasks has come to an end.
+      (`dataset_tasks`), including one that picked its session after it was
+      frozen, and a dataset is `done` at its size, or short of it once every
+      one of its tasks has come to an end.
   - **Next steps (from 2026-10-29), in order:**
     1. **Deploy #89's rebuild** (every prod session at version 4); then read
        the starts back from `sessions`, and how many start dirty.

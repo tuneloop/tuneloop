@@ -18,6 +18,8 @@ The cards it reads, in `/tr/verify`:
   REFERENCE.md   the reference (and reference.patch for code)
   SESSION.md     the whole session, the task's turns marked
   CHECKS.md      the mechanical checks, and the fixes applied before
+  recorded/      each recorded outside call, what it was asked and what it
+                 returned: with no network, the verifier's only view of them
 
 The verifier's own reading of the task's type and complexity is recorded,
 never applied: the router's labels are the task's slice.
@@ -26,20 +28,22 @@ never applied: the router's labels are the task's slice.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 from . import rules
 from .curate import _clip, tool_line
 from .draft import Snapshot
 from .llm import ModelError, Usage
-from .session import Run, Turn
-from .spec import TaskSpec
+from .session import Call, Run, Turn
+from .spec import CapturedCall, TaskSpec
 from .verify import Check
 
 HOME = "/tr/verify"
 MAX_TURNS = 60  # model turns, each with as many commands as it asks for
 COMMAND_S = 120
 OUTPUT_CLIP = 20_000
+RECORDED_CLIP = 100_000  # a recorded output kept for the verifier, at most
 CRITERIA = ["well_specified", "reference_sound", "environment_sufficient", "no_leakage", "type_and_span"]
 ACTIONS = ["trim_span", "split_span", "merge_span", "edit_input", "edit_replay", "edit_reference"]
 LEVELS = ["trivial", "routine", "substantial", "open-ended"]
@@ -53,6 +57,7 @@ You are in that same sandbox, as the candidate starts it: the checkouts are at t
 - REFERENCE.md (and reference.patch for code): what the result is graded against.
 - SESSION.md: the whole session with the task's turns marked, including what came after the task (that shows what the user did with the result). Turns are numbered as there; use those numbers.
 - CHECKS.md: mechanical checks already run, and what they found.
+- recorded/: each recorded outside call, what it was asked and what it returned, as the session got it; TASK.md names each one's file. Check a reference that rests on a database row, a ticket, a PR or a page against these.
 Run commands with the bash tool. Each runs in a fresh shell in /tr/verify (cd inside the command to go elsewhere), with no network. Use it to read: cat, sed -n, grep, find, git log, show, diff. Do not change the checkouts: judge them as the candidate gets them.
 
 Judge five criteria. Each is pass, fix (a fix from the list below makes it sound) or drop.
@@ -152,6 +157,7 @@ def task_card(spec: TaskSpec, snap: Snapshot, turns: list[Turn], harness: str) -
     for path in sorted(snap.state.get("outside") or {}):
         out.append(f"- {path}: a file the session wrote before the task")
     calls = spec.captured_calls
+    number = {c.tool_id: n for n, c in enumerate(calls, 1)}
     before = [c for c in calls if not c.in_task]
     shown = before[max(0, len(before) - max(0, 80 - (len(calls) - len(before)))):]
     out += ["", f"## Recorded outside calls ({len(calls)}; answered from recordings, except writes, which are refused, "
@@ -160,7 +166,8 @@ def task_card(spec: TaskSpec, snap: Snapshot, turns: list[Turn], harness: str) -
         out.append(f"- ... {len(before) - len(shown)} earlier calls, before the task")
     for c in shown + [c for c in calls if c.in_task]:
         out.append(f"- turn {c.turn}{' [in task]' if c.in_task else ''} {c.kind}{' WRITE' if c.write else ''}"
-                   f"{f' [withheld: {c.withheld}]' if c.withheld else ''}: {_clip(c.call, 200)}")
+                   f"{f' [withheld: {c.withheld}]' if c.withheld else ''}: {_clip(c.call, 200)}"
+                   f" -> recorded/{_recording(number[c.tool_id], c)}")
     if not calls:
         out.append("None.")
     return rules.redact("\n".join(out) + "\n")
@@ -236,15 +243,38 @@ def checks_card(checks: list[Check], fixed: list[str] = ()) -> str:
     return rules.redact("\n".join(out) + "\n")
 
 
+def _recording(n: int, c: CapturedCall) -> str:
+    return f"{n:03d}-{re.sub(r'[^A-Za-z0-9]+', '-', c.kind).strip('-')}.txt"
+
+
+def recordings(spec: TaskSpec, calls: list[Call]) -> dict[str, str]:
+    """{file: text} for each recorded outside call: what it was asked and what
+    it returned, from the session's document, redacted."""
+    by_id = {c.id: c for c in calls}
+    out = {}
+    for n, c in enumerate(spec.captured_calls, 1):
+        call = by_id.get(c.tool_id)
+        asked = (call.input if isinstance(call.input, str) else json.dumps(call.input, ensure_ascii=False)) if call \
+            else c.call
+        said = call.result if call else "(not in the session's document)"
+        head = [f"turn {c.turn}{' [in task]' if c.in_task else ''} {c.kind}{' WRITE' if c.write else ''}: {c.detail}"]
+        head += [f"withheld: {c.withheld}"] * bool(c.withheld) + ["it failed"] * c.error
+        out[_recording(n, c)] = rules.redact("\n".join(head) + f"\n\n--- input ---\n{asked}\n\n--- output ---\n"
+                                             f"{_clip(said, RECORDED_CLIP)}\n")
+    return out
+
+
 def prepare(box, spec: TaskSpec, snap: Snapshot, turns: list[Turn], run: Run | None, harness: str,
-            checks: list[Check], fixed: list[str], patch: str = "") -> None:
-    """The cards, into the sandbox."""
+            checks: list[Check], fixed: list[str], patch: str = "", recorded: dict[str, str] | None = None) -> None:
+    """The cards, and the recordings, into the sandbox."""
     box.put(f"{HOME}/TASK.md", task_card(spec, snap, turns, harness).encode())
     box.put(f"{HOME}/REFERENCE.md", reference_card(spec).encode())
     box.put(f"{HOME}/SESSION.md", session_card(spec, run, turns, harness, spec.source.session_id).encode())
     box.put(f"{HOME}/CHECKS.md", checks_card(checks, fixed).encode())
     if spec.reference.kind == "code":
         box.put(f"{HOME}/reference.patch", patch.encode())
+    for name, text in (recorded or {}).items():
+        box.put(f"{HOME}/recorded/{name}", text.encode())
 
 
 # --- the loop ------------------------------------------------------------------------------

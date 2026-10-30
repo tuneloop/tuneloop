@@ -36,8 +36,9 @@ Then it claims a drafted task's latest spec to verify (`db.claim_verify`):
 
 and a task judged fix (`db.claim_fix`), through what the verifier asked for
 (`fix.py`): a new spec version, or a new span that is a task of its own. A
-dataset is done once it holds the tasks it asked for, or when nothing is left
-to claim and every one of its tasks has come to an end.
+dataset is done once it holds the tasks it asked for, or once every one of its
+tasks has come to an end (`Tidy`, which also gives a dataset the tasks frozen
+for another before it picked their session).
 
 Model calls go through the gateway (`llm.py`), on the organization's Mining
 key, each tagged with the dataset the claim came from.
@@ -407,7 +408,8 @@ def _judge(conn, job, spec, doc, openings, snap, row, blobs, provider, model, ou
             out["checks"] = [asdict(c) for c in checks]
         run = doc.run(spec.source.agent_id) if spec.source.agent_id != "main" else None
         fixed = db.fix_history(conn, job.org_id, db.root_of(conn, job.org_id, job.task_key))
-        verify_agent.prepare(box, spec, snap, turns, run, doc.source, checks, fixed, patch)
+        verify_agent.prepare(box, spec, snap, turns, run, doc.source, checks, fixed, patch,
+                             verify_agent.recordings(spec, doc.calls))
         judged = verify_agent.judge(model, box)
     finally:
         box.close()
@@ -473,7 +475,8 @@ def fix_one(conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigK
         base = fix.originals(load_spec(drafted.spec), load_spec(curated.spec) if curated else None)
         live = db.session_tasks(conn, job.org_id, cand["session_id"], cand["fingerprint"], cand["segmenter_version"])
         frozen = db.frozen_keys(conn, job.org_id, [c["task_key"] for c in live])
-        done = fix.apply(spec, job.version, answer, fixes, turns, cand, base, live, frozen, job.org_id)
+        done = fix.apply(spec, job.version, answer, fixes, turns, cand, base, live, frozen, job.org_id,
+                         held=db.edits(conn, job.org_id, job.task_key))
         with conn.transaction():  # all of a fix or none of it: a half-written one would count as a round
             if done.span:
                 db.save_fix_span(conn, done.span)
@@ -486,12 +489,34 @@ def fix_one(conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigK
         return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
 
 
+class Tidy:
+    """What no claim does, now and then, busy or not: tasks already frozen
+    join the ready datasets that hold them (`db.attach_frozen`), then each
+    dataset whose tasks have all come to an end is done short of its size
+    (`db.close_datasets`). Every `every` seconds, and whenever the worker
+    finds nothing to claim."""
+
+    def __init__(self, every: float = 60.0, clock=time.time):
+        self.every, self.clock, self.last = every, clock, None
+
+    def __call__(self, conn, idle: bool) -> None:
+        if not idle and self.last is not None and self.clock() - self.last < self.every:
+            return
+        self.last = self.clock()
+        for dataset in db.attach_frozen(conn):
+            print(f"dataset {dataset}: done", flush=True)
+        for dataset in db.close_datasets(conn, snapshot_version=VERSION, draft_version=DRAFT_VERSION,
+                                         verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS):
+            print(f"dataset {dataset}: done, short of its size", flush=True)
+
+
 def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = False, parallel: int = 1,
         interval: float = 30.0) -> None:
     github = GitHub(settings)
 
     def loop() -> None:
         conn = db.connect(settings.database_url)
+        tidy = Tidy()
         while True:
             check_setups(conn, key, settings)
             task = db.claim_task(conn, version=VERSION)
@@ -509,11 +534,9 @@ def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = Fa
                 if settings.gateway_url else None
             if fixing is not None:
                 print(fix_one(conn, fixing, settings, blobs, key), flush=True)
-            if task is None and job is None and judged is None and fixing is None:
-                # Nothing left to claim: a dataset whose tasks have all ended is done short of its size.
-                for dataset in db.close_datasets(conn, snapshot_version=VERSION, draft_version=DRAFT_VERSION,
-                                                 verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS):
-                    print(f"dataset {dataset}: done", flush=True)
+            idle = task is None and job is None and judged is None and fixing is None
+            tidy(conn, idle)
+            if idle:
                 if once:
                     return
                 time.sleep(interval)

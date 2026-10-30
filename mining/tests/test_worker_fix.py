@@ -107,3 +107,17 @@ def test_a_trim_becomes_its_own_task_drafted_with_what_the_fix_kept(conn, mirror
                         "from tr_task_drafts where task_key = %s order by version", (span_key,)).fetchall()
     assert rows[0][:3] == ("draft", "draft v1", "where are keys checked?"), "the edit to its first message holds"
     assert rows[1][0] == "curated" and rows[1][1].startswith("fix v1: kept from") and rows[1][3] == "Keys are checked in auth."
+
+
+def test_a_trim_inherits_the_first_message_an_earlier_round_clarified(conn, mirrors, tmp_path):  # noqa: F811
+    from tuneloop_mining import fix as fixing
+    root, commit = mirrors
+    model = Mining(answers=[CLAIMS, {"span": {"lo": 0, "hi": 0}, "skipped": [], "notes": ""}])
+    key = drafted_explore(conn, commit, root, tmp_path, model)
+    drafted = db.latest_draft(conn, "o1", key, stage="draft")
+    db.save_edits(conn, "o1", [fixing.Edit(key, "input", fixing.sha(drafted.spec["input"]["text"]), "clarified")],
+                  fix_key=key, fix_version=1)
+    judged_fix(conn, key, {"action": "trim_span", "detail": "end at turn 0", "turns": [0, 0]})
+    assert "ok" in fix(conn, root, tmp_path, model)
+    span_key = db.task_key("s1", "main", "s1-r1", "s1-r1", "coding:explore")
+    assert [(e.field, e.value) for e in db.edits(conn, "o1", span_key)] == [("input", "clarified")]

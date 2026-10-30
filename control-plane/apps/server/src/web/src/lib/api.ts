@@ -727,11 +727,9 @@ export interface DatasetListItem {
   sessions: number
   segmented: number
   candidates: number
-  /** Candidates whose task snapshot was made, and whose draft was. */
+  /** Tasks whose snapshot was made, and whose draft was. */
   snapshotted: number
   drafted: number
-  /** A ready dataset whose candidates are still being snapshotted or drafted. */
-  working: boolean
   /** Frozen tasks it holds: at most `size`, fewer when it was done short. */
   tasks: number
 }

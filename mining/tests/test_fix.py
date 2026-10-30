@@ -30,9 +30,10 @@ def verdict(*fixes, criterion="type_and_span"):
     return {"criteria": crit, "verdict": "fix"}
 
 
-def applied(answer, fixes, t=None, live=(), frozen=()):
+def applied(answer, fixes, t=None, live=(), frozen=(), held=(), drafted=None):
     t = t or task()
-    return fix.apply(t, 3, answer, fixes, TURNS, CAND, fix.originals(t, t), list(live), set(frozen), org_id="o1")
+    return fix.apply(t, 3, answer, fixes, TURNS, CAND, fix.originals(drafted or t, t), list(live), set(frozen),
+                     org_id="o1", held=list(held))
 
 
 def test_only_the_fixes_of_criteria_judged_fix_are_asked_for():
@@ -157,3 +158,55 @@ def test_a_span_the_task_already_has_is_no_span_fix():
                               {"action": "edit_input", "detail": "d", "turns": [2]}))
     out = applied({"span": {"lo": 2, "hi": 4}, "input": "ask 2, precisely", "skipped": [], "notes": ""}, fixes)
     assert out.span is None and out.spec.input.text == "ask 2, precisely"
+
+
+
+def test_a_second_rounds_message_edits_keep_the_first_rounds():
+    drafted = task()
+    first = fix.Edit("root", "replay", fix.sha(fix.replay_key(drafted)), [{"request_id": "r4", "action": "drop", "text": None}])
+    fixed = task(replay=[ReplayMessage("r3", "ask 3", "answer 2", [])])  # round 1 applied
+    fixes = fix.asked(verdict({"action": "edit_replay", "detail": "say which keys", "turns": [3]}, criterion="well_specified"))
+    out = applied({"replay": [{"turn": 3, "action": "edit", "text": "ask 3, the API keys"}], "skipped": [], "notes": ""},
+                  fixes, t=fixed, held=[first], drafted=drafted)
+    [edit] = out.edits
+    assert sorted(c["request_id"] for c in edit.value) == ["r3", "r4"]
+    redrafted = task()
+    assert fix.apply_edits(redrafted, out.edits) == []
+    assert [(m.request_id, m.user) for m in redrafted.replay] == [("r3", "ask 3, the API keys")], "both rounds hold"
+
+
+def test_a_span_keeps_the_edits_earlier_rounds_made():
+    """Round 1 clarified the first message and a later one; round 2 only trims."""
+    drafted = task()
+    held = [fix.Edit("root", "input", fix.sha(drafted.input.text), "ask 2, about the API keys"),
+            fix.Edit("root", "replay", fix.sha(fix.replay_key(drafted)),
+                     [{"request_id": "r3", "action": "edit", "text": "ask 3, clearer"},
+                      {"request_id": "r4", "action": "drop", "text": None}])]
+    fixes = fix.asked(verdict({"action": "trim_span", "detail": "end at turn 3", "turns": [2, 3]}))
+    out = applied({"span": {"lo": 2, "hi": 3}, "skipped": [], "notes": ""}, fixes, held=held, drafted=drafted)
+    edits = {e.field: e for e in out.edits}
+    assert edits["input"].value == "ask 2, about the API keys" and edits["input"].task_key == out.span.task_key
+    assert edits["replay"].value == [{"request_id": "r3", "action": "edit", "text": "ask 3, clearer"}], \
+        "r4 is past the span's end"
+    span = task(last="r3", replay=[ReplayMessage("r3", "ask 3", "answer 2", [])])  # the span, drafted
+    assert fix.apply_edits(span, out.edits) == []
+    assert (span.input.text, span.replay[0].user) == ("ask 2, about the API keys", "ask 3, clearer")
+    moved = applied({"span": {"lo": 3, "hi": 4}, "skipped": [], "notes": ""},
+                    fix.asked(verdict({"action": "split_span", "detail": "d", "turns": [3, 4]})), held=held, drafted=drafted)
+    assert "input" not in {e.field for e in moved.edits}, "another first message: the old edit can't apply"
+
+
+def test_an_earlier_edit_a_redraft_made_stale_is_not_carried():
+    drafted = task(input=Input("ask 2, drafted again since", []))
+    held = [fix.Edit("root", "input", fix.sha("ask 2"), "ask 2, about the API keys")]
+    fixes = fix.asked(verdict({"action": "trim_span", "detail": "end at turn 3", "turns": [2, 3]}))
+    out = applied({"span": {"lo": 2, "hi": 3}, "skipped": [], "notes": ""}, fixes, held=held, drafted=drafted)
+    assert out.edits == []
+
+
+def test_a_reference_edit_keeps_what_an_earlier_round_changed():
+    held = [fix.Edit("root", "reference", fix.sha(fix.ref_fields(task())), {"document": "Auth checks the API key."})]
+    fixes = fix.asked(verdict({"action": "edit_reference", "detail": "d", "turns": []}, criterion="reference_sound"))
+    out = applied({"reference": {"claims": [{"claim": "keys", "citations": [], "central": True}]}, "skipped": [],
+                   "notes": ""}, fixes, held=held)
+    assert set(out.edits[0].value) == {"document", "claims"}
