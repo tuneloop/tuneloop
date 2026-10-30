@@ -131,3 +131,15 @@ def test_with_no_time_to_cut_at_no_subagent_work_is_kept():
     next(e for e in doc["events"] if e.get("requestId") == "r2").pop("ts")
     h = freeze.history_slice(doc, "r2")
     assert not any(e.get("agentId") for e in h["events"]) and {c["id"] for c in h["toolCalls"]} == {"c1"}
+
+
+def test_the_simulators_slice_keeps_every_message_of_the_last_turns_request():
+    """One request can carry several user messages (context, then the ask): one turn, cut as one."""
+    text = lambda kind, rid, t, n: {"kind": kind, **({"requestId": rid} if rid else {}), "ts": f"2026-10-29T10:00:{n:02d}Z",
+                                    "blocks": [{"type": "text", "text": t}]}
+    doc = {"sessionId": "s1", "source": "claude-code", "toolCalls": [], "subagents": [],
+           "events": [text("user", "r1", "context", 1), text("user", "r1", "the actual ask", 2),
+                      text("assistant", None, "the result", 3), text("user", "r2", "the next task", 4)]}
+    s = freeze.session_slice(doc, "r1", {"r1", "r2"})
+    said = [b["text"] for e in s["events"] for b in e["blocks"]]
+    assert said == ["context", "the actual ask", "the result"]

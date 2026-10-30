@@ -92,13 +92,16 @@ def history_slice(raw: dict, first_request_id: str) -> dict | None:
 
 def session_slice(raw: dict, last_request_id: str, openings: set[str]) -> dict:
     """The session through a main-thread task's last turn: what the user
-    simulator may read of the original, never what came after."""
+    simulator may read of the original, never what came after. The turn ends
+    at the next request that opens one: a request can carry several user
+    messages (context, then the ask), which are all the one turn."""
     main = _main(raw)
     last = next((i for i, e in enumerate(main) if e.get("kind") == "user" and e.get("requestId") == last_request_id), None)
     end = len(main)
     if last is not None:
         end = next((i for i in range(last + 1, len(main)) if main[i].get("kind") == "user"
-                    and main[i].get("requestId") in openings), len(main))
+                    and main[i].get("requestId") in openings and main[i].get("requestId") != last_request_id),
+                   len(main))
     return _slice(raw, main[:end], _at(main[end] if end < len(main) else None), f"through {last_request_id}")
 
 
