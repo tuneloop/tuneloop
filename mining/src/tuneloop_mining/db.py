@@ -765,7 +765,9 @@ def findings_at(conn: psycopg.Connection, org_id: str, key: str, version: int, v
 _PROGRESS = """
 select c.task_key, s.status, s.attempts, j.status, j.attempts, v.status, v.verdict, v.attempts, f.status, f.attempts,
        """ + _ROUNDS + """,
-       exists (select 1 from tr_tasks t where t.org_id = c.org_id and t.task_key = c.task_key)
+       -- Frozen, and held by this dataset: a task frozen for another is not one of its ends until it is attached.
+       exists (select 1 from dataset_tasks x join tr_tasks t on t.org_id = x.org_id and t.id = x.task_id
+               where x.org_id = d.org_id and x.dataset_id = d.id and t.task_key = c.task_key)
 from datasets d
 join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
 join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
@@ -807,9 +809,13 @@ def ended(row: tuple, cap: int, max_rounds: int) -> bool:
 
 def close_datasets(conn: psycopg.Connection, snapshot_version: int, draft_version: int, verify_version: int,
                    max_rounds: int, cap_attempts: int = MAX_ATTEMPTS) -> list[str]:
-    """Mark done each ready dataset every one of whose tasks has come to an
-    end, short of its size; the ones it marked."""
-    done = []
+    """Attach to the ready datasets the tasks frozen for another that they
+    lack (`attach_frozen`), which may fill some; then mark done each ready
+    dataset every one of whose tasks has come to an end, short of its size. A
+    frozen task is an end only for a dataset that holds it, so one that turned
+    ready after the attaching is left for the next pass. The datasets that
+    became done."""
+    done = attach_frozen(conn)
     for org, dataset in conn.execute("select org_id, id from datasets where status = 'ready'").fetchall():
         rows = conn.execute(_PROGRESS, {"org": org, "dataset": dataset, "snapshots": snapshot_version,
                                         "drafts": draft_version, "verify": verify_version}).fetchall()

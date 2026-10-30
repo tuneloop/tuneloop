@@ -87,3 +87,22 @@ def test_after_a_provider_switch_a_task_waits_for_its_new_snapshot(conn):  # noq
     judged(conn, drafted(conn, n=2), "drop")
     conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak', modal_token_secret = '{}'")
     assert close(conn) == [], "candidate 2 has no modal snapshot yet"
+
+
+def test_closing_a_dataset_first_gives_it_the_tasks_already_frozen(conn):  # noqa: F811
+    """A dataset that turned ready after this tidy's attach step: the close step attaches for it."""
+    seed(conn)
+    conn.execute("delete from tr_candidates where first_request_id = 's1-r2'")
+    tid, _ = frozen(conn)  # frozen for another dataset
+    assert close(conn) == ["d1"]
+    assert conn.execute("select task_id from dataset_tasks where dataset_id = 'd1'").fetchall() == [(tid,)]
+
+
+def test_a_frozen_task_the_dataset_lacks_is_not_an_end_for_it(conn, monkeypatch):  # noqa: F811
+    """Whatever kept it out (a race with another worker, a failed attach), the dataset is not done empty."""
+    seed(conn)
+    conn.execute("delete from tr_candidates where first_request_id = 's1-r2'")
+    frozen(conn)
+    monkeypatch.setattr(db, "add_to_datasets", lambda *a: [])
+    assert close(conn) == []
+    assert conn.execute("select status from datasets").fetchone()[0] == "ready"

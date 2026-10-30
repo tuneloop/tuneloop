@@ -470,9 +470,8 @@ def fix_one(conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigK
         model = model_of(setup, key, settings, job.dataset_id)
         answer, cost = fix.ask(model, spec, fixes, turns, doc)
         used = used.add(cost)
-        drafted = db.latest_draft(conn, job.org_id, job.task_key, stage="draft")
         curated = db.latest_draft(conn, job.org_id, job.task_key, stage="curated")
-        base = fix.originals(load_spec(drafted.spec), load_spec(curated.spec) if curated else None)
+        base = fix.originals(doc, spec, turns, load_spec(curated.spec) if curated else None)
         live = db.session_tasks(conn, job.org_id, cand["session_id"], cand["fingerprint"], cand["segmenter_version"])
         frozen = db.frozen_keys(conn, job.org_id, [c["task_key"] for c in live])
         done = fix.apply(spec, job.version, answer, fixes, turns, cand, base, live, frozen, job.org_id,
@@ -490,9 +489,9 @@ def fix_one(conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigK
 
 
 class Tidy:
-    """What no claim does, now and then, busy or not: tasks already frozen
-    join the ready datasets that hold them (`db.attach_frozen`), then each
-    dataset whose tasks have all come to an end is done short of its size
+    """What no claim does, now and then, busy or not: each ready dataset, in
+    turn, takes the tasks already frozen for another that it holds, and is
+    done short of its size once its tasks have all come to an end
     (`db.close_datasets`). Every `every` seconds, and whenever the worker
     finds nothing to claim."""
 
@@ -503,11 +502,9 @@ class Tidy:
         if not idle and self.last is not None and self.clock() - self.last < self.every:
             return
         self.last = self.clock()
-        for dataset in db.attach_frozen(conn):
-            print(f"dataset {dataset}: done", flush=True)
         for dataset in db.close_datasets(conn, snapshot_version=VERSION, draft_version=DRAFT_VERSION,
                                          verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS):
-            print(f"dataset {dataset}: done, short of its size", flush=True)
+            print(f"dataset {dataset}: done", flush=True)
 
 
 def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = False, parallel: int = 1,

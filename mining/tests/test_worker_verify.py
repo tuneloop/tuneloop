@@ -160,16 +160,15 @@ def test_the_tidy_attaches_frozen_tasks_before_it_closes_a_dataset(conn, tmp_pat
 
 def test_the_tidy_runs_on_a_busy_worker_once_it_is_due(monkeypatch):
     ran, now = [], [1000.0]
-    monkeypatch.setattr(worker.db, "attach_frozen", lambda conn: ran.append("attach") or [])
-    monkeypatch.setattr(worker.db, "close_datasets", lambda conn, **kw: ran.append("close") or [])
+    monkeypatch.setattr(worker.db, "close_datasets", lambda conn, **kw: ran.append("settle") or [])
     tidy = worker.Tidy(every=60, clock=lambda: now[0])
     tidy(None, idle=False)
-    assert ran == ["attach", "close"], "never run yet: due"
+    assert len(ran) == 1, "never run yet: due"
     now[0] += 30
     tidy(None, idle=False)
-    assert len(ran) == 2, "busy, and not due"
+    assert len(ran) == 1, "busy, and not due"
     tidy(None, idle=True)
-    assert len(ran) == 4, "idle: always"
+    assert len(ran) == 2, "idle: always"
     now[0] += 61
     tidy(None, idle=False)
-    assert len(ran) == 6
+    assert len(ran) == 3

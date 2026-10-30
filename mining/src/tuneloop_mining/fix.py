@@ -34,8 +34,9 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from typing import Callable
 
-from . import db, rules
+from . import db, draft, rules
 from .curate import render_session
 from .llm import Usage
 from .session import Document, Turn
@@ -103,8 +104,8 @@ def ref_fields(spec: TaskSpec) -> dict:
     return {k: spec.reference.data.get(k) for k in ("document", "claims", "findings") if k in spec.reference.data}
 
 
-def replay_key(spec: TaskSpec, ids: set[str] | None = None) -> list:
-    return [[m.request_id, m.user] for m in spec.replay if ids is None or m.request_id in ids]
+def replay_key(messages: list[ReplayMessage]) -> list:
+    return [[m.request_id, m.user] for m in messages]
 
 
 def _set_input(spec: TaskSpec, text: str) -> None:
@@ -127,7 +128,7 @@ def _set_reference(spec: TaskSpec, fields: dict) -> None:
     spec.reference = Reference(spec.reference.kind, spec.reference.status, {**spec.reference.data, **fields})
 
 
-_FIELDS = {"input": (lambda s: s.input.text, _set_input), "replay": (lambda s: replay_key(s), _set_replay),
+_FIELDS = {"input": (lambda s: s.input.text, _set_input), "replay": (lambda s: replay_key(s.replay), _set_replay),
            "reference": (ref_fields, _set_reference)}
 
 
@@ -189,14 +190,18 @@ def ask(model, spec: TaskSpec, fixes: list[dict], turns: list[Turn], doc: Docume
 
 @dataclass
 class Originals:
-    """What a re-draft would give back, which an edit is held against: the
-    task's latest draft, and its latest curation."""
-    drafted: TaskSpec
+    """What every edit is held against: the task's messages as a draft gives
+    them, unedited, from the session itself (a saved draft may hold edits
+    already, a span's inherited ones), and its latest curation."""
+    first: str  # the first message
+    replay: Callable[[int, int], list[ReplayMessage]]  # a main-thread span's later messages, by its turns
     curated: TaskSpec | None
 
 
-def originals(drafted: TaskSpec, curated: TaskSpec | None) -> Originals:
-    return Originals(drafted, curated)
+def originals(doc: Document, spec: TaskSpec, turns: list[Turn], curated: TaskSpec | None) -> Originals:
+    lo, hi = _bounds(spec, turns) or (0, 0)
+    first, _ = draft.messages(doc, spec.source.agent_id, turns, lo, hi)
+    return Originals(first, lambda a, b: draft.messages(doc, "main", turns, a, b)[1], curated)
 
 
 @dataclass
@@ -207,11 +212,16 @@ class Applied:
     result: dict = field(default_factory=dict)  # {derived, edits, skipped, notes}
 
 
-def _standing(held: list[Edit], base: Originals) -> dict[str, Edit]:
+def _own(base: Originals, bounds: tuple[int, int] | None) -> list[ReplayMessage]:
+    """The task's later messages, as drafted: a subagent's run has none."""
+    return base.replay(*bounds) if bounds else []
+
+
+def _standing(held: list[Edit], base: Originals, bounds: tuple[int, int] | None) -> dict[str, Edit]:
     """The task's earlier edits that still hold: each against what it was
-    made from, which a re-draft since may have changed."""
-    d, c = base.drafted, base.curated
-    against = {"input": sha(d.input.text), "replay": sha(replay_key(d)),
+    made from, which a new drafting since may render otherwise."""
+    c = base.curated
+    against = {"input": sha(base.first), "replay": sha(replay_key(_own(base, bounds))),
                "reference": sha(ref_fields(c)) if c else None}
     return {e.field: e for e in held if e.original_sha == against.get(e.field)}
 
@@ -229,7 +239,7 @@ def apply(spec: TaskSpec, version: int, answer: dict, fixes: list[dict], turns: 
     it; `live`, the session's other tasks; `frozen`, those already frozen;
     `held`, the edits earlier rounds stored, which a stored edit keeps and a
     new span inherits."""
-    standing = _standing(list(held), base)
+    standing = _standing(list(held), base, _bounds(spec, turns))
     actions = {f["action"] for f in fixes}
     result = {"edits": [], "skipped": list(answer.get("skipped") or []), "notes": answer.get("notes") or ""}
     key, bounds, n = cand["task_key"], _bounds(spec, turns), len(turns)
@@ -248,14 +258,13 @@ def apply(spec: TaskSpec, version: int, answer: dict, fixes: list[dict], turns: 
     if span is not None:
         return _span(spec, version, answer, actions, turns, cand, base, live, frozen, org_id, bounds, result, standing)
     edits, new = [], load_spec(spec.to_dict())
-    d = base.drafted
     if answer.get("input") and "edit_input" in actions:
-        edits.append(Edit(key, "input", sha(d.input.text), answer["input"]))
+        edits.append(Edit(key, "input", sha(base.first), answer["input"]))
     if answer.get("replay") and "edit_replay" in actions:
         changes = _replay_changes(answer["replay"], turns)
         if changes:
             earlier = standing["replay"].value if "replay" in standing else []
-            edits.append(Edit(key, "replay", sha(replay_key(d)), _merged(earlier, changes)))
+            edits.append(Edit(key, "replay", sha(replay_key(_own(base, bounds))), _merged(earlier, changes)))
     ref = {k: v for k, v in (answer.get("reference") or {}).items() if v is not None and k in ref_fields(spec)}
     if "edit_reference" in actions and spec.reference.kind == "code":
         result["skipped"].append({"action": "edit_reference",
@@ -306,13 +315,13 @@ def _span(spec, version, answer, actions, turns, cand, base, live, frozen, org_i
     text = answer["input"] if answer.get("input") and "edit_input" in actions else \
         standing["input"].value if "input" in standing else None
     if keeps_start and text:
-        edits.append(Edit(new_key, "input", sha(base.drafted.input.text), text))
+        edits.append(Edit(new_key, "input", sha(base.first), text))
     ids = {t.request_id for t in turns[lo + 1: hi + 1]}
     now = _replay_changes(answer["replay"], turns) if answer.get("replay") and "edit_replay" in actions else []
     changes = [c for c in _merged(standing["replay"].value if "replay" in standing else [], now)
                if c["request_id"] in ids]
-    if changes:
-        edits.append(Edit(new_key, "replay", sha(replay_key(base.drafted, ids)), changes))
+    if changes:  # held against the span's own messages, as its draft will give them: a merge's added turns too
+        edits.append(Edit(new_key, "replay", sha(replay_key(base.replay(lo, hi))), changes))
     made = db.FixSpan(org_id=org_id, session_id=cand["session_id"], agent_id="main", first_request_id=first,
                       last_request_id=last, turns=hi - lo + 1, task_type=cand["task_type"], labels=cand["labels"],
                       fingerprint=cand["fingerprint"], segmenter_version=cand["segmenter_version"],

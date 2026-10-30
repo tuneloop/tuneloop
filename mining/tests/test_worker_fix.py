@@ -18,9 +18,16 @@ def settings(root):
     return worker.Settings(database_url=URL, mirror_dir=str(root), gateway_url="http://gateway")
 
 
-def drafted_explore(conn, commit, root, tmp_path, model, last="s1-r2"):  # noqa: F811
-    """s1's task from s1-r1 to `last`, explore, drafted and curated."""
+def drafted_explore(conn, commit, root, tmp_path, model, last="s1-r2", doc=None):  # noqa: F811
+    """s1's task from s1-r1 to `last`, explore, drafted and curated; on `doc` when given."""
+    import gzip
+    import json
+
+    from test_worker import requested
     ready_session(conn, commit)
+    if doc is not None:
+        conn.execute("update session_blobs set gz = %s where session_id = 's1'", (gzip.compress(json.dumps(doc).encode()),))
+        requested(conn, [e["requestId"] for e in doc["events"] if e.get("requestId") not in (None, "s1-r1", "s1-r2")])
     conn.execute("delete from tr_candidates where first_request_id = 's1-r2'")
     conn.execute("update tr_candidates set last_request_id = %s, turns = 2 where first_request_id = 's1-r1'", (last,))
     conn.execute("update tr_candidates set task_type = 'coding:explore'")
@@ -121,3 +128,31 @@ def test_a_trim_inherits_the_first_message_an_earlier_round_clarified(conn, mirr
     assert "ok" in fix(conn, root, tmp_path, model)
     span_key = db.task_key("s1", "main", "s1-r1", "s1-r1", "coding:explore")
     assert [(e.field, e.value) for e in db.edits(conn, "o1", span_key)] == [("input", "clarified")]
+
+
+def test_a_clarification_survives_two_rounds_of_trims(conn, mirrors, tmp_path):  # noqa: F811
+    """Round 1 trims and clarifies the first message; its span is drafted; round 2 trims again."""
+    from test_worker import at, document
+    root, commit = mirrors
+    doc = document(commit)
+    doc["events"] += [{"kind": "user", "requestId": "s1-r3", "ts": at(20), "blocks": [{"type": "text", "text": "and?"}]},
+                      {"kind": "assistant", "ts": at(21), "blocks": [{"type": "text", "text": "done"}]}]
+    model = Mining(answers=[CLAIMS, {"span": {"lo": 0, "hi": 1}, "input": "clarified", "skipped": [], "notes": ""},
+                            {"span": {"lo": 0, "hi": 0}, "skipped": [], "notes": ""}])
+    key = drafted_explore(conn, commit, root, tmp_path, model, last="s1-r3", doc=doc)
+    judged_fix(conn, key, {"action": "trim_span", "detail": "end at turn 1", "turns": [0, 1]},
+               {"action": "edit_input", "detail": "say what to look at", "turns": [0]})
+    assert "ok" in fix(conn, root, tmp_path, model)
+    first = db.task_key("s1", "main", "s1-r1", "s1-r2", "coding:explore")
+    task = db.claim_task(conn, version=snapshot.VERSION)
+    conn.execute("delete from tr_snapshots where key = %s", (task.key,))
+    snapshotted_span(conn, commit, task.key, "s1-r1", "s1-r2")
+    job = db.claim_draft(conn, draft_version=worker.DRAFT_VERSION, snapshot_version=snapshot.VERSION)
+    assert job.task_key == first
+    assert "ok" in worker.draft_one(conn, job, settings(root), LocalBlobs(tmp_path), ConfigKey.from_hex(KEY_HEX),
+                                    model_of=lambda *a: model)
+    assert db.latest_draft(conn, "o1", first).spec["input"]["text"] == "clarified"
+    judged_fix(conn, first, {"action": "trim_span", "detail": "end at turn 0", "turns": [0, 0]})
+    assert "ok" in fix(conn, root, tmp_path, model)
+    second = db.task_key("s1", "main", "s1-r1", "s1-r1", "coding:explore")
+    assert [(e.field, e.value) for e in db.edits(conn, "o1", second)] == [("input", "clarified")]
