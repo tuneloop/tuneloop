@@ -1,4 +1,6 @@
-"""`python -m tuneloop_mining snapshot [--once] [--parallel N]`.
+"""`python -m tuneloop_mining snapshot [--once] [--parallel N]`, and
+`python -m tuneloop_mining busy`: whether any step's claim is held, which
+deploy.sh asks before it restarts the service.
 
 Reads its settings from the environment, as the router does: `DATABASE_URL`,
 `TUNELOOP_CONFIG_KEY` (to open an organization's Modal token and Mining key),
@@ -11,9 +13,23 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 
-from . import blobs, worker
+from . import blobs, db, worker
 from .sealed import ConfigKey
+
+# `busy`'s exit status while claims are held, apart from 1 and 2 (an error, a
+# bad argument): deploy.sh leaves the service on its image rather than strand them.
+BUSY = 3
+
+
+def busy(conn) -> tuple[int, str]:
+    """The exit status and a line: what is held, or idle."""
+    held = db.in_flight(conn)
+    if not held:
+        return 0, "idle"
+    return BUSY, ("in flight: " + ", ".join(f"{n} {step}" for step, n in held.items())
+                  + " (a restart strands each until its lease lapses)")
 
 
 def main() -> None:
@@ -24,7 +40,12 @@ def main() -> None:
     p.add_argument("--once", action="store_true", help="snapshot what is waiting, then exit")
     p.add_argument("--parallel", type=int, default=2, help="tasks at once in this process")
     p.add_argument("--interval", type=float, default=30.0, help="seconds between looks when there is nothing to do")
+    sub.add_parser("busy", help=f"say what is in flight; exit {BUSY} while anything is, 0 when idle")
     args = parser.parse_args()
+    if args.cmd == "busy":
+        code, line = busy(db.connect(os.environ["DATABASE_URL"]))
+        print(line, flush=True)
+        sys.exit(code)
     key = ConfigKey.from_env() if os.environ.get("TUNELOOP_CONFIG_KEY") else None
     worker.run(worker.Settings.from_env(), blobs.from_env(), key, once=args.once, parallel=args.parallel,
                interval=args.interval)

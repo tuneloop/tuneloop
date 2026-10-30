@@ -61,6 +61,8 @@ def task_key(session_id: str, agent_id: str, first_request_id: str, last_request
 
 
 LEASE_VERIFY_S = 2 * 3600  # a verifier's turns; its sandbox lives longer (3h)
+LEASE_DRAFT_S = 3600  # a draft's calls to the mining model, no sandbox
+LEASE_FIX_S = 3600  # likewise a fix's
 
 # The sandboxes an organization has running: snapshots being made and tasks
 # being verified, while their leases hold.
@@ -276,7 +278,7 @@ returning org_id, task_key, draft_version, session_id, agent_id, first_request_i
 """
 
 
-def claim_draft(conn: psycopg.Connection, draft_version: int, snapshot_version: int, lease_s: int = 3600,
+def claim_draft(conn: psycopg.Connection, draft_version: int, snapshot_version: int, lease_s: int = LEASE_DRAFT_S,
                 cap_attempts: int = MAX_ATTEMPTS, per_org: int = MAX_DRAFTS,
                 settle_s: int = SETTLE_S) -> DraftJob | None:
     """The next task to draft, claimed: one of a ready dataset whose snapshot
@@ -695,7 +697,7 @@ returning org_id, task_key, version, spec_hash, fix_root, round, dataset_id
 """
 
 
-def claim_fix(conn: psycopg.Connection, verify_version: int, max_rounds: int, lease_s: int = 3600,
+def claim_fix(conn: psycopg.Connection, verify_version: int, max_rounds: int, lease_s: int = LEASE_FIX_S,
               cap_attempts: int = MAX_ATTEMPTS, per_org: int = MAX_FIXES) -> FixJob | None:
     """The next task to fix: one whose latest spec was judged fix, in a line
     of fixes with rounds left."""
@@ -848,3 +850,22 @@ def attach_frozen(conn: psycopg.Connection) -> list[str]:
     oldest first; the datasets that became done."""
     rows = sorted(conn.execute(_FROZEN_UNHELD).fetchall(), key=lambda r: r[3])
     return [d for org, task_id, key, _ in rows for d in add_to_datasets(conn, org, task_id, key)]
+
+
+# Each step's claims, by the lease its claim takes them with.
+_IN_FLIGHT = [("snapshots", "tr_snapshots", LEASE_S), ("session snapshots", "tr_session_snapshots", LEASE_S),
+              ("drafts", "tr_draft_jobs", LEASE_DRAFT_S), ("verifications", "tr_verifications", LEASE_VERIFY_S),
+              ("fixes", "tr_llm_fixes", LEASE_FIX_S)]
+
+
+def in_flight(conn: psycopg.Connection) -> dict[str, int]:
+    """The claims whose leases hold, by step, leaving out steps with none:
+    what a worker is in the middle of. A worker that stops holding one leaves
+    it to wait out its lease before another takes it over."""
+    held = {}
+    for step, table, lease_s in _IN_FLIGHT:
+        n = conn.execute(f"select count(*) from {table} where status = 'running' "
+                         "and claimed_at > now() - make_interval(secs => %s)", (lease_s,)).fetchone()[0]
+        if n:
+            held[step] = n
+    return held

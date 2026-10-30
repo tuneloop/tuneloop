@@ -13,16 +13,20 @@
 #     that do not exist, and every insert fails one at a time in a log nobody
 #     is reading (this is the 004 failure; see PLAN.md §1a)
 #
-# Two images are built and rolled: the gateway (Rust) and the control plane
-# (Node). They are deployed together because the preflight refuses a dirty
-# tree, so "this commit" is one thing -- but either half can be skipped when
-# only the other changed, which is most days.
+# Three images are built and rolled: the gateway (Rust), the mining service
+# (Python, with the gateway image's `router` binary copied in), and the control
+# plane (Node). They are deployed together because the preflight refuses a
+# dirty tree, so "this commit" is one thing -- but the data plane and the
+# control plane can each be skipped when only the other changed, which is most
+# days. Mining belongs to the data plane: it reads the tables the gateway's
+# migrations make, and it runs this commit's `router`.
 #
 # Usage:
-#   deploy/deploy.sh                    build, push, roll out, verify -- both
+#   deploy/deploy.sh                    build, push, roll out, verify -- all
 #   deploy/deploy.sh --dry-run          print what it would do and stop
 #   deploy/deploy.sh --skip-build       roll out the images already in ECR
-#   deploy/deploy.sh --only gateway     leave the control plane alone
+#   deploy/deploy.sh --only gateway     the data plane: gateway, workers, mining
+#   deploy/deploy.sh --only mining      mining alone, on the router already in ECR
 #   deploy/deploy.sh --only control-plane   leave the data plane alone
 
 set -euo pipefail
@@ -34,6 +38,10 @@ ECR=762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router
 #   aws ecr create-repository --repository-name tuneloop-control-plane \
 #       --region us-east-1 --profile AdministratorAccess-762233744949
 CP_ECR=762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-control-plane
+# The third, for the mining service (`mining/Dockerfile`). Create it once, as
+# the control plane's; the rest of mining's one-time setup is in
+# deploy/k8s/MINING.md.
+MINING_ECR=762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-mining
 REGION=us-east-1
 NAMESPACE=tuneloop
 EXPECTED_CONTEXT=bbhat@tuneloop-router.us-east-1.eksctl.io
@@ -49,8 +57,8 @@ while [ $# -gt 0 ]; do
     --only)
       shift
       case "${1:-}" in
-        gateway|control-plane) ONLY="$1" ;;
-        *) echo "--only takes 'gateway' or 'control-plane'" >&2; exit 2 ;;
+        gateway|control-plane|mining) ONLY="$1" ;;
+        *) echo "--only takes 'gateway', 'mining' or 'control-plane'" >&2; exit 2 ;;
       esac
       ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -59,6 +67,7 @@ while [ $# -gt 0 ]; do
 done
 
 do_gateway()       { [ -z "$ONLY" ] || [ "$ONLY" = gateway ]; }
+do_mining()        { [ -z "$ONLY" ] || [ "$ONLY" = gateway ] || [ "$ONLY" = mining ]; }
 do_control_plane() { [ -z "$ONLY" ] || [ "$ONLY" = control-plane ]; }
 
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -150,6 +159,26 @@ if ! $SKIP_BUILD; then
     run docker buildx build "${CP_BUILD_ARGS[@]}"
   fi
 
+  if do_mining; then
+    # On the router this run just pushed, so the `router` mining runs is the
+    # one whose migrations the gateway applies. `--only mining` builds on the
+    # one already deployed instead: :latest, since there is no router image
+    # for a commit whose build was skipped.
+    if do_gateway; then ROUTER_IMAGE="${ECR}:${COMMIT}"; else ROUTER_IMAGE="${ECR}:latest"; fi
+    MINING_CACHE_FROM="type=registry,ref=${MINING_ECR}:buildcache"
+    MINING_BUILD_ARGS=(
+      --platform linux/amd64
+      --build-arg "ROUTER_IMAGE=${ROUTER_IMAGE}"
+      --cache-from "$MINING_CACHE_FROM"
+      --cache-to "${MINING_CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
+      -t "${MINING_ECR}:latest"
+      -t "${MINING_ECR}:${COMMIT}"
+      --push mining
+    )
+    say "build and push ${MINING_ECR}:latest, on ${ROUTER_IMAGE}"
+    run docker buildx build "${MINING_BUILD_ARGS[@]}"
+  fi
+
   # `--push` is inside BUILD_ARGS, so a build that ran without pushing is a
   # broken invocation rather than a normal outcome. Confirm the tag actually
   # landed in the registry instead of trusting that it did.
@@ -162,6 +191,10 @@ if ! $SKIP_BUILD; then
         --repository-name "${CP_ECR#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
       || die "no image tagged $COMMIT in ECR: the control-plane build did not push"; }
+    do_mining && { aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" \
+        --repository-name "${MINING_ECR#*/}" --image-ids imageTag="$COMMIT" \
+        --query 'imageDetails[0].imagePushedAt' --output text \
+      || die "no image tagged $COMMIT in ECR: the mining build did not push"; }
   fi
 
   # If this fails, re-run the script — every layer is a cache hit and it goes
@@ -198,6 +231,37 @@ if do_gateway; then
   run kubectl apply -f deploy/k8s/mine.yaml
   run kubectl rollout restart deployment/mine -n "$NAMESPACE"
   run kubectl rollout status deployment/mine -n "$NAMESPACE" --timeout=5m
+fi
+
+MINING_LEFT=""
+if do_mining; then
+  # After the gateway, whose migrations make the tables mining works from.
+  #
+  # **Not while it holds claims.** A restart strands each task it is in the
+  # middle of: the claim stays `running` until its lease lapses (up to four
+  # hours for a snapshot), holding one of its organization's sandbox slots,
+  # and its sandbox runs on to its own timeout. So the running pod is asked
+  # first (`busy` exits 3 while anything is held); a busy one keeps its image,
+  # and this says how to roll it later. One that can't be asked -- absent,
+  # crashlooping, or older than `busy` -- is rolled.
+  BUSY_RC=0
+  if ! $DRY_RUN && kubectl get deployment/mining -n "$NAMESPACE" >/dev/null 2>&1; then
+    BUSY_LINE=$(kubectl exec -n "$NAMESPACE" deployment/mining -- python -m tuneloop_mining busy 2>&1) \
+      || BUSY_RC=$?
+    case "$BUSY_RC" in
+      0) ;;
+      3) MINING_LEFT="$BUSY_LINE" ;;
+      *) echo "   could not ask mining what it holds (exit $BUSY_RC), so rolling it:"
+         printf '%s\n' "$BUSY_LINE" | sed 's/^/     /' ;;
+    esac
+  fi
+  if [ -n "$MINING_LEFT" ]; then
+    echo "   mining left on its current image -- $MINING_LEFT"
+  else
+    run kubectl apply -f deploy/k8s/mining.yaml
+    run kubectl rollout restart deployment/mining -n "$NAMESPACE"
+    run kubectl rollout status deployment/mining -n "$NAMESPACE" --timeout=5m
+  fi
 fi
 
 if do_control_plane; then
@@ -263,6 +327,15 @@ kubectl get deployment/gateway -n "$NAMESPACE" \
   -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
 fi
 
+if do_mining && [ -z "$MINING_LEFT" ]; then
+  echo
+  # Reaching Postgres with this image's code: `busy` reads every step's table.
+  echo "-- mining, asked what it holds"
+  MINING_SAYS=$(kubectl exec -n "$NAMESPACE" deployment/mining -- python -m tuneloop_mining busy 2>&1) \
+    || [ $? -eq 3 ] || die "the mining service cannot read its tables: $MINING_SAYS"
+  echo "   $MINING_SAYS"
+fi
+
 if do_control_plane; then
   echo
   echo "-- control-plane migrations the init container applied"
@@ -293,6 +366,10 @@ if do_control_plane; then
 fi
 
 say "deployed — $COMMIT"
+if [ -n "$MINING_LEFT" ]; then
+  printf '\033[33mmining was busy and is still on its previous image.\033[0m Once it is idle:\n'
+  echo "  deploy/deploy.sh --only mining --skip-build"
+fi
 cat <<'NEXT'
 Shadow-mode columns land on traffic served from now on. After a real session
 has gone through, score them against what the provider actually did:

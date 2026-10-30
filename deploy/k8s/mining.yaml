@@ -3,13 +3,10 @@
 # segments it, then drafted, asking the organization's mining model through
 # the gateway.
 #
-# **Not in deploy.sh yet.** It needs what `SANDBOXES.md` sets up first: the
-# sandbox node group, `sandboxes.yaml` (namespace, policies, the `mining`
-# service account and its RBAC), the snapshot registry, and this image built:
-#
-#   docker buildx build --build-arg ROUTER_IMAGE=<the router's image> \
-#     -t <account>.dkr.ecr.<region>.amazonaws.com/tuneloop-mining:latest --push mining/
-#   kubectl apply -f deploy/k8s/sandboxes.yaml -f deploy/k8s/mining.yaml
+# Built and rolled by deploy.sh, after the gateway, and only while it holds
+# no claims. Its one-time setup (the image's repository, the `mining`
+# ServiceAccount with S3 access) is in MINING.md; Kubernetes sandboxes need
+# SANDBOXES.md and sandboxes.yaml on top. On Modal, neither.
 #
 # Any number of replicas can run: a snapshot row is its own claim, with a
 # lease. Each runs `--parallel` tasks at once, within each organization's cap.
