@@ -38,8 +38,9 @@ class Call:
     # what the result printed for it says.
     parent: str | None = None
     exit_code: int | None = None  # None: no exit code was printed
-    polled: bool = False  # it returned while running, and polls saw it exit
+    polled: bool = False  # it returned while running, and a later poll saw it exit
     left_running: bool = False  # it returned while running, and was never seen to exit
+    process: str | None = None  # the process it left running (`session_id`)
 
 
 @dataclass
@@ -169,13 +170,13 @@ def _result_in(value):
     return next((r for v in value.values() if (r := _result_in(v)) is not None), None)
 
 
-def exec_result(raw) -> tuple[str, int | None, bool]:
+def exec_result(raw) -> tuple[str, int | None, str | None]:
     """What a call in a Codex `exec` program printed, as the rebuild gives it
-    (its blocks): the command's output, the exit code, and whether it said it
-    left its process running. Each block is the call's result as JSON, or
-    text; a poll's blocks follow the command's. The exit code is the one
-    their results hold (`crates/core/src/session/codex.rs` decides failure)."""
-    parts, codes, running = [], set(), False
+    (its blocks): the command's output, the exit code, and the process it left
+    running when it gave none. Each block is the call's result as JSON, or
+    text. The exit code is the one their results hold
+    (`crates/core/src/session/codex.rs` decides failure)."""
+    parts, codes, process = [], set(), None
     for block in raw if isinstance(raw, list) else []:
         text = block if isinstance(block, str) else block.get("text") if isinstance(block, dict) else None
         if not isinstance(text, str):
@@ -188,14 +189,15 @@ def exec_result(raw) -> tuple[str, int | None, bool]:
             parts.append(result["output"])
             if isinstance(result.get("exit_code"), int):
                 codes.add(result["exit_code"])
-            running |= "session_id" in result
+            if "session_id" in result:
+                process = str(result["session_id"])
         else:
             parts.append(text)
     out = ""
     for part in parts:
         out += part if not out or out.endswith("\n") else "\n" + part
     code = next(iter(codes)) if len(codes) == 1 else None
-    return out, code, running
+    return out, code, process if code is None else None
 
 
 class Document:
@@ -220,17 +222,28 @@ class Document:
         for i, tc in enumerate(doc.get("toolCalls") or []):
             result = tc.get("result") or {}
             parent = tc.get("parentId")
-            text, code, running = exec_result(result.get("raw")) if parent else (result_text(result.get("raw")), None, False)
+            text, code, process = exec_result(result.get("raw")) if parent else (result_text(result.get("raw")), None, None)
+            process = process if tc.get("name") == "exec_command" else None  # a poll leaves no process of its own
             calls.append(Call(
                 id=tc.get("id") or "", name=tc.get("name") or "", action=tc.get("action") or "",
                 input=tc.get("input") if isinstance(tc.get("input"), (dict, str)) else {},
                 result=text, is_error=bool(result.get("isError")),
                 ts=unix(tc.get("ts")), agent=agent_of.get(parent or tc.get("id")), order=i,
-                parent=parent, exit_code=code, polled=running and code is not None,
-                left_running=running and code is None))
+                parent=parent, exit_code=code, left_running=process is not None, process=process))
         # In the order they ran: the rebuild writes the main thread's first, then
         # each subagent's, so time decides and the document breaks ties.
         self.calls = sorted(calls, key=lambda c: (c.ts if c.ts is not None else float("inf"), c.order))
+        # A command left running is finished by a later `write_stdin` poll of its
+        # process, in its thread: the poll's exit code is the command's, for the
+        # replay to check. What the poll printed stays the poll's, at its time.
+        running: dict = {}
+        for c in self.calls:
+            if c.process:
+                running[(c.agent, c.process)] = c
+            elif c.parent and c.name == "write_stdin" and isinstance(c.input, dict) and c.exit_code is not None:
+                if command := running.pop((c.agent, str(c.input.get("session_id"))), None):
+                    command.exit_code, command.is_error = c.exit_code, c.exit_code != 0
+                    command.polled, command.left_running = True, False
 
     def turns(self, openings: set[str]) -> list[Turn]:
         """The main thread's turns. One opens at a developer's message: a

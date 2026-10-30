@@ -211,23 +211,33 @@ def test_a_call_a_forked_thread_copied_is_the_thread_that_made_it_first():
 
 def test_an_exec_programs_call_reads_as_what_its_command_printed():
     settled = '{"i": 1, "status": "fulfilled", "value": ' + ran(2, "no match\n") + "}"
-    doc = Document(codex_document([
+    d = codex_document([
         child("e1:0", "e1", "exec_command", "shell", {"cmd": "make"}, printed(ran(1, "boom\n")), 2),
         child("e1:1", "e1", "exec_command", "shell", {"cmd": "grep x a"}, printed(settled), 2),
-        child("e1:2", "e1", "exec_command", "shell", {"cmd": "npm test"}, printed(running(42, "> test\n"), ran(0, "ok\n")), 2),
+        child("e1:2", "e1", "exec_command", "shell", {"cmd": "npm test"}, printed(running(42, "> test\n")), 2),
         child("e1:3", "e1", "exec_command", "shell", {"cmd": "npm run dev"}, printed(running(43, "listening\n")), 2),
         child("e1:4", "e1", "exec_command", "shell", {"cmd": "sleep 60"}, ["aborted by user after 24.4s"], 2),
         child("e1:5", "e1", "exec_command", "shell", {"cmd": "ls"}, None, 2),
-    ]))
-    got = [(c.result, c.exit_code, c.polled, c.left_running) for c in doc.calls]
-    assert got == [
-        ("boom\n", 1, False, False),
-        ("no match\n", 2, False, False),
-        ("> test\nok\n", 0, True, False),
-        ("listening\n", None, False, True),
-        ("aborted by user after 24.4s", None, False, False),
-        ("", None, False, False),
-    ]
+        # Later polls: this thread's, of `npm test`; another thread's, of a process it shares a number with.
+        child("e2:0", "e2", "write_stdin", "other", {"session_id": 42, "chars": ""}, printed(running(42, "1 passing\n")), 4),
+        child("e2:1", "e2", "write_stdin", "other", {"session_id": 42, "chars": ""}, printed(ran(1, "1 failing\n")), 4),
+        child("e3:0", "e3", "write_stdin", "other", {"session_id": 43, "chars": ""}, printed(ran(0, "")), 6),
+    ], [tool_use("e3", "exec", "text(...)")])
+    d["events"].insert(2, {"kind": "assistant", "ts": ts(4), "isSidechain": False, "blocks": [tool_use("e2", "exec", "text(...)")]})
+    doc = Document(d)
+    got = {c.id: (c.result, c.exit_code, c.is_error, c.polled, c.left_running) for c in doc.calls}
+    assert got == {
+        "e1:0": ("boom\n", 1, False, False, False),
+        "e1:1": ("no match\n", 2, False, False, False),
+        # What the poll printed stays the poll's; its exit code is the command's.
+        "e1:2": ("> test\n", 1, True, True, False),
+        "e1:3": ("listening\n", None, False, False, True),
+        "e1:4": ("aborted by user after 24.4s", None, False, False, False),
+        "e1:5": ("", None, False, False, False),
+        "e2:0": ("1 passing\n", None, False, False, False),
+        "e2:1": ("1 failing\n", 1, False, False, False),
+        "e3:0": ("", 0, False, False, False),
+    }
 
 
 def test_a_call_outside_an_exec_program_keeps_its_result_as_it_is():

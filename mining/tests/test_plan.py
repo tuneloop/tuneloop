@@ -350,6 +350,13 @@ def test_a_codex_task_is_dropped_only_for_a_call_its_replay_cant_read(tmp_path):
     skill = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md"}),
                     ("e1:1", "write_stdin", "other", {"session_id": 42, "chars": ""}))
     assert "drop" not in skill
+    chained = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md; printf new > a.py"}))
+    assert "skill" in chained["drop"], "what it did after the read would be skipped with it"
+    redirected = planned(("e1:0", "tdd", "skill", {"cmd": "cat /h/.agents/skills/tdd/SKILL.md > notes.md"}))
+    assert "skill" in redirected["drop"]
+    # What the replay takes without writing: a spawn (its subagent's calls are replayed), and the like.
+    spawned = planned(("e1:0", "spawn_agent", "task_spawn", {"task_name": "audit", "prompt": "Audit it."}))
+    assert "drop" not in spawned
     kept = planned(("e1:0", "mcp__docs__search", "mcp_call", opaque), ("e1:1", "exec_command", "shell", {"cmd": "ls"}))
     assert "drop" not in kept
     assert [s["kind"] for s in kept["task"]] == ["skip", "shell"]

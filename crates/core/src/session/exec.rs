@@ -22,7 +22,8 @@
 //! the calls' only when they say whose is whose: one call takes them all, or
 //! there is one block for each call, in order. A command left running says
 //! which process it left, and a later `write_stdin` on that process polls the
-//! rest of the command's output.
+//! rest; each keeps what it printed, when it printed it, so a task's history
+//! never holds what came out after it began.
 
 use std::collections::{HashMap, HashSet};
 
@@ -146,7 +147,6 @@ pub fn unpack(events: &[Event], results: &HashMap<&str, (bool, &Value)>) -> Unpa
         };
         unpacked.push((envelope, own));
     }
-    poll(&mut unpacked);
 
     let mut out = Unpacked::default();
     for (envelope, own) in unpacked {
@@ -198,56 +198,6 @@ fn ended(line: &str) -> Option<Ended> {
             .strip_prefix("Script running with cell ID ")
             .map(|cell| Ended::Running(cell.trim().to_string())),
     }
-}
-
-/// Appends each `write_stdin` poll's blocks to the `exec_command` whose
-/// result named the process it polls, in the same thread.
-fn poll(unpacked: &mut [(&Envelope, Vec<Option<Vec<Value>>>)]) {
-    let mut left: HashMap<(Option<&str>, String), (usize, usize)> = HashMap::new();
-    for e in 0..unpacked.len() {
-        let envelope = unpacked[e].0;
-        for (n, site) in envelope.sites.iter().enumerate() {
-            let Some(blocks) = unpacked[e].1[n].clone() else {
-                continue;
-            };
-            match site.name.as_str() {
-                "exec_command" => {
-                    for id in processes(&blocks) {
-                        left.insert((envelope.thread, id), (e, n));
-                    }
-                }
-                "write_stdin" => {
-                    let polled = site.input.as_ref().and_then(|i| i.get("session_id"));
-                    let Some(polled) =
-                        polled.map(|id| id.to_string().trim_matches('"').to_string())
-                    else {
-                        continue;
-                    };
-                    if let Some(&(pe, pn)) = left.get(&(envelope.thread, polled)) {
-                        if let Some(command) = unpacked[pe].1[pn].as_mut() {
-                            command.extend(blocks);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// The processes a command's result says it left running.
-fn processes(blocks: &[Value]) -> Vec<String> {
-    blocks
-        .iter()
-        .filter_map(|b| b.get("text").and_then(Value::as_str))
-        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
-        .filter_map(|result| {
-            let found = result
-                .get("session_id")
-                .or_else(|| result.pointer("/value/session_id"))?;
-            Some(found.to_string().trim_matches('"').to_string())
-        })
-        .collect()
 }
 
 fn call(envelope: &Envelope, n: usize, site: &Site, blocks: Option<Vec<Value>>) -> ToolCall {
@@ -679,21 +629,45 @@ fn names(tokens: &[Token]) -> Names {
         if !matches!(&token.tok, Tok::Ident(w) if matches!(w.as_str(), "const" | "let" | "var")) {
             continue;
         }
-        // The name, or each name in a destructuring pattern.
-        let mut depth = 0usize;
-        for (i, t) in tokens.iter().enumerate().skip(at + 1) {
-            match &t.tok {
-                Tok::Ident(name) => {
-                    *declared.entry(name).or_default() += 1;
-                    declaring.insert(i);
+        // Each declarator's name, or each name in its destructuring pattern,
+        // to the end of the declaration: a `;`, or a bracket it didn't open.
+        let mut i = at + 1;
+        loop {
+            let mut depth = 0usize;
+            while let Some(t) = tokens.get(i) {
+                match &t.tok {
+                    Tok::Ident(name) => {
+                        *declared.entry(name).or_default() += 1;
+                        declaring.insert(i);
+                    }
+                    Tok::Punct("{" | "[") => depth += 1,
+                    Tok::Punct("}" | "]") if depth > 0 => depth -= 1,
+                    _ => {}
                 }
-                Tok::Punct("{" | "[") => depth += 1,
-                Tok::Punct("}" | "]") if depth > 0 => depth -= 1,
-                _ => {}
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
             }
-            if depth == 0 {
+            // Its initializer, to the `,` before the next declarator.
+            let more = loop {
+                let Some(t) = tokens.get(i) else {
+                    break false;
+                };
+                match &t.tok {
+                    Tok::Punct(";") if depth == 0 => break false,
+                    Tok::Punct(",") if depth == 0 => break true,
+                    Tok::Punct(")" | "]" | "}") if depth == 0 => break false,
+                    Tok::Punct("(" | "[" | "{") => depth += 1,
+                    Tok::Punct(")" | "]" | "}") => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            };
+            if !more {
                 break;
             }
+            i += 1;
         }
     }
     let arguments: Vec<std::ops::Range<usize>> = (0..tokens.len())
@@ -1213,6 +1187,10 @@ text(await tools.apply_patch(patch));
             "const args = {cmd:'touch old'}; const b = args; b.cmd = 'touch new'; text(await tools.exec_command(args));",
             "const cmd = 'touch old'; { const cmd = 'touch new'; text(await tools.exec_command({cmd})); }",
             "const cmd = 'touch old'; try { const {cmd} = pick(); text(await tools.exec_command({cmd})); } finally {}",
+            // A later declarator of the same declaration hides it too.
+            "const cmd = 'touch old';\n{\n  const unused = 1, cmd = 'touch new';\n  text(await tools.exec_command({cmd}));\n}",
+            "const cmd = 'touch old'; { let unused = [1, 2], cmd = 'touch new'; text(await tools.exec_command({cmd})); }",
+            "const cmd = 'touch old'; { const a = f(1, 2), {cmd} = pick(); text(await tools.exec_command({cmd})); }",
         ] {
             assert_eq!(inputs(program)[0].1, None, "{program}");
         }

@@ -45,7 +45,7 @@ fn patch_file() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     pattern(
         &CELL,
-        r"(?m)^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$",
+        r"(?m)^(\*\*\* (?:(?:Add|Update|Delete) File|Move to): )(.+)$",
     )
 }
 
@@ -79,8 +79,9 @@ pub fn map_action(name: &str, input: &Value) -> MappedAction {
                 .get("cmd")
                 .or_else(|| input.get("command"))
                 .and_then(Value::as_str);
+            let workdir = input.get("workdir").and_then(Value::as_str);
             // A model with no `apply_patch` tool runs it through the shell.
-            if let Some(paths) = command.and_then(shell_patch_paths) {
+            if let Some(paths) = command.and_then(|c| shell_patch_paths(&rooted(c, workdir))) {
                 return mapped(
                     CanonicalAction::FileWrite,
                     Target {
@@ -124,10 +125,27 @@ pub fn input_of(mapped: &MappedAction, input: &Value) -> Value {
         .then(|| input.get("cmd").and_then(Value::as_str))
         .flatten()
         .and_then(shell_patch_body);
+    let workdir = input.get("workdir").and_then(Value::as_str);
     match patch {
-        Some(patch) => Value::String(patch.to_string()),
+        Some(patch) => Value::String(rooted(patch, workdir).into_owned()),
         None => input.clone(),
     }
+}
+
+/// A shell patch with its relative paths resolved against `workdir`, the
+/// folder its command ran in, which the patch alone doesn't carry.
+fn rooted<'p>(patch: &'p str, workdir: Option<&str>) -> std::borrow::Cow<'p, str> {
+    let Some(dir) = workdir.filter(|d| d.starts_with('/')) else {
+        return patch.into();
+    };
+    patch_file().replace_all(patch, |c: &regex::Captures| {
+        let path = c[2].trim();
+        if path.starts_with('/') {
+            c[0].to_string()
+        } else {
+            format!("{}{}/{path}", &c[1], dir.trim_end_matches('/'))
+        }
+    })
 }
 
 /// Whether a tool's output says it failed: a non-zero exit code, or one of
@@ -195,7 +213,7 @@ fn exit_code(output: &str) -> Option<i64> {
 fn patch_paths(patch: &str) -> Option<Vec<String>> {
     let paths: Vec<String> = patch_file()
         .captures_iter(patch)
-        .map(|c| c[1].trim().to_string())
+        .map(|c| c[2].trim().to_string())
         .collect();
     (!paths.is_empty()).then_some(paths)
 }
@@ -268,6 +286,28 @@ mod tests {
             json!({"cmd": "echo 'run apply_patch later'"}),
         );
         assert_eq!(echoed.action, CanonicalAction::Shell);
+    }
+
+    /// The patch alone doesn't say where its command ran: relative paths are
+    /// resolved against the command's `workdir`.
+    #[test]
+    fn a_patch_through_the_shell_is_where_its_command_ran() {
+        let command = "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: a.py\n@@\n-x\n+y\n*** Add File: /abs/b.py\n+b\n*** Update File: c.py\n*** Move to: d.py\n*** End Patch\nPATCH";
+        let input = json!({"cmd": command, "workdir": "/repo/sub"});
+        let mapped = action("exec_command", input.clone());
+        assert_eq!(
+            mapped.target.paths,
+            Some(vec![
+                "/repo/sub/a.py".to_string(),
+                "/abs/b.py".to_string(),
+                "/repo/sub/c.py".to_string(),
+                "/repo/sub/d.py".to_string(),
+            ])
+        );
+        assert_eq!(
+            input_of(&mapped, &input),
+            json!("*** Begin Patch\n*** Update File: /repo/sub/a.py\n@@\n-x\n+y\n*** Add File: /abs/b.py\n+b\n*** Update File: /repo/sub/c.py\n*** Move to: /repo/sub/d.py\n*** End Patch")
+        );
     }
 
     /// A skill is engaged by reading its `SKILL.md` under an agent home.

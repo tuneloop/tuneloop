@@ -2103,40 +2103,33 @@ mod tests {
     }
 
     /// A command still running when its call returned says which process it
-    /// left; a later `write_stdin` on that process polls it. What the poll
-    /// printed is the rest of the command's output, and its exit code.
+    /// left; a later `write_stdin` on that process polls it. Each keeps what
+    /// it printed, when it printed it: what the command printed later, and its
+    /// exit code, are the poll's.
     #[test]
-    fn a_poll_finishes_the_command_that_left_its_process_running() {
+    fn a_poll_keeps_what_it_printed_and_the_command_its_own() {
         let session = codex_calls(&[
             (
                 exec("e1", "text(await tools.exec_command({cmd:\"npm test\",workdir:\"/repo\",yield_time_ms:1000}));\n"),
                 printed("e1", "Script completed", &[running(4242, "> test\n")]),
             ),
             (
-                exec("e2", "text(await tools.exec_command({cmd:\"npm run dev\",workdir:\"/repo\",yield_time_ms:1000}));\n"),
-                printed("e2", "Script completed", &[running(5151, "listening on 3000\n")]),
-            ),
-            (
                 exec("e3", "text(await tools.write_stdin({session_id:4242,chars:\"\",yield_time_ms:5000}));\n"),
                 printed("e3", "Script completed", &[ran(1, "1 failing\n")]),
             ),
         ]);
-        assert_eq!(call_ids(&session), ["e1:0", "e2:0", "e3:0"]);
-        let test = &session.tool_calls[0];
+        assert_eq!(call_ids(&session), ["e1:0", "e3:0"]);
         assert_eq!(
-            test.result.raw,
-            Some(json!([
-                block(&running(4242, "> test\n")),
-                block(&ran(1, "1 failing\n"))
-            ]))
+            session.tool_calls[0].result.raw,
+            Some(json!([block(&running(4242, "> test\n"))]))
         );
-        assert!(
-            test.result.is_error,
-            "the poll's exit code is the command's"
+        assert_eq!(
+            session.tool_calls[1].result.raw,
+            Some(json!([block(&ran(1, "1 failing\n"))]))
         );
-        assert_eq!(session.tool_calls[2].name, "write_stdin");
-        // A command never polled has no exit code, and is not read as failed.
-        assert_eq!(failures(&session), [true, false, true]);
+        assert_eq!(session.tool_calls[1].name, "write_stdin");
+        // Running, the command has no exit code yet: not read as failed.
+        assert_eq!(failures(&session), [false, true]);
     }
 
     #[test]

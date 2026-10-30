@@ -54,6 +54,9 @@ _FRESH_SHELL = {"opencode", "Anthropic", "codex"}
 # ones that touch no file (MCP's are any `mcp__` name).
 _CODEX_TOOLS = {"exec_command", "apply_patch", "write_stdin"}
 _CODEX_NO_FILES = {"update_plan", "update_goal", "view_image", "web__run"}
+# What the replay takes without a write of its own: a spawn (its subagent's
+# calls are replayed), a plan, the web, an MCP tool, a read.
+_NO_WRITES = {"task_spawn", "todo", "web", "mcp_call", "file_read"}
 
 ANCHOR_DAYS = 120  # how far before the session a checkout's commit is looked for
 SKEW = 3600  # a commit written later than this after a read can't be what the read saw
@@ -376,7 +379,13 @@ def _unread(call: Call) -> str | None:
     if not call.parent:
         return "a Codex exec program the rebuild left whole" if call.name == "exec" else None
     # A skill is an `exec_command` reading its SKILL.md, named for the skill.
-    if call.name.startswith("mcp__") or call.name in _CODEX_NO_FILES or call.action == "skill":
+    # The replay skips it, and so anything else its command did.
+    if call.action == "skill":
+        cmd = command_of(call)
+        if len(segments(cmd)) > 1 or ">" in cmd:
+            return "a skill's SKILL.md read in a Codex exec program, chained to commands the replay would skip with it"
+        return None
+    if call.name.startswith("mcp__") or call.name in _CODEX_NO_FILES or call.action in _NO_WRITES:
         return None
     if call.name not in _CODEX_TOOLS:
         return f"a call to {call.name} in a Codex exec program, which the replay doesn't know"
