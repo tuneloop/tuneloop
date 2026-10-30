@@ -29,6 +29,8 @@ def stream(*blocks, stop="tool_use", usage=(100, 20, 60, 10)):
                  {"type": "input_json_delta", "partial_json": json.dumps(b[2], ensure_ascii=False)[5:]}]
         elif b[0] == "thinking":
             start, delta = {"type": "thinking", "thinking": ""}, [{"type": "thinking_delta", "thinking": b[1]}]
+            if len(b) > 2:
+                delta.append({"type": "signature_delta", "signature": b[2]})
         else:
             start, delta = {"type": "text", "text": ""}, [{"type": "text_delta", "text": b[1]}]
         events.append(("content_block_start", {"type": "content_block_start", "index": i, "content_block": start}))
@@ -173,3 +175,33 @@ def test_text_beyond_ascii_comes_through_whole(gateway):
     said = "café — 日本語 · naïve"
     replies.append(stream(("text", said), ("tool", "answer", {"x": said})))
     assert model(url).structured("sys", [], "p", TOOL).data == {"x": said}
+
+
+BASH = {"name": "bash", "description": "d", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}
+
+
+def test_a_conversation_turn_comes_back_whole_to_be_sent_back(gateway):
+    """An agent's loop passes each reply back as it came: thinking with its
+    signature, or the next request is refused."""
+    url, replies, sent = gateway
+    replies.append(stream(("thinking", "look first", "sig-1"), ("text", "checking"), ("tool", "bash", {"command": "ls"})))
+    messages = [{"role": "user", "content": [{"type": "text", "text": "verify it"}]}]
+    reply = model(url).converse("sys", messages, [BASH], effort="high", max_tokens=4000)
+    assert reply.stop_reason == "tool_use"
+    assert reply.blocks == [{"type": "thinking", "thinking": "look first", "signature": "sig-1"},
+                            {"type": "text", "text": "checking"},
+                            {"type": "tool_use", "id": "t2", "name": "bash", "input": {"command": "ls"}}]
+    body = sent[0]["body"]
+    assert (body["messages"], body["tools"], body["tool_choice"], body["output_config"]) == \
+        (messages, [BASH], {"type": "auto"}, {"effort": "high"})
+    assert sent[0]["headers"]["x-tuneloop-dataset"] == "d1"
+
+
+def test_a_conversation_turn_refused_or_without_effort_is_handled_as_a_structured_one(gateway):
+    url, replies, sent = gateway
+    replies += [refused("output_config.effort: not supported by this model"), stream(("text", "ok"), stop="end_turn")]
+    assert model(url).converse("sys", [{"role": "user", "content": "x"}], [BASH]).blocks == [{"type": "text", "text": "ok"}]
+    assert "output_config" not in sent[1]["body"]
+    replies.append(stream(("text", "no"), stop="refusal"))
+    with pytest.raises(ModelError, match="declined"):
+        model(url).converse("sys", [{"role": "user", "content": "x"}], [BASH])

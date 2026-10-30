@@ -53,18 +53,34 @@ def snapshot_key(session_id: str, agent_id: str, first_request_id: str, last_req
     return hashlib.sha256(body.encode()).hexdigest()[:24]
 
 
+def task_key(session_id: str, agent_id: str, first_request_id: str, last_request_id: str, task_type: str) -> str:
+    """A task, hashed from its span and type: the same for every snapshot,
+    draft and verdict of it. `tr_mining_candidates.task_key` is the same in SQL."""
+    return hashlib.sha256("|".join([session_id, agent_id, first_request_id, last_request_id, task_type])
+                          .encode()).hexdigest()[:24]
+
+
+LEASE_VERIFY_S = 2 * 3600  # a verifier's turns; its sandbox lives longer (3h)
+
+# The sandboxes an organization has running: snapshots being made and tasks
+# being verified, while their leases hold.
+_SANDBOXES = """(
+    (select count(*) from tr_snapshots r where r.org_id = d.org_id and r.status = 'running'
+       and r.claimed_at > now() - make_interval(secs => %(lease)s))
+  + (select count(*) from tr_verifications v where v.org_id = d.org_id and v.status = 'running'
+       and v.claimed_at > now() - make_interval(secs => %(verify_lease)s)))"""
+
 _CLAIM = """
 with next as (
     select c.org_id, c.session_id, c.agent_id, c.first_request_id, c.last_request_id, c.task_type, o.provider,
            """ + _SNAPSHOT_KEY.format(version="version") + """ as key
     from datasets d
     join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
-    join tr_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
+    join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
                         and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
     join org_sandbox o on o.org_id = d.org_id
     where d.status = 'ready'
-      and (select count(*) from tr_snapshots r where r.org_id = d.org_id and r.status = 'running'
-             and r.claimed_at > now() - make_interval(secs => %(lease)s)) < o.max_sandboxes
+      and """ + _SANDBOXES + """ < o.max_sandboxes
       -- A session whose snapshot is being made: its tasks wait for it.
       and not exists (select 1 from tr_session_snapshots ss where ss.org_id = c.org_id and ss.session_id = c.session_id
                         and ss.status = 'running' and ss.claimed_at > now() - make_interval(secs => %(lease)s))
@@ -92,7 +108,8 @@ returning org_id, key, session_id, agent_id, first_request_id, last_request_id, 
 def claim_task(conn: psycopg.Connection, version: int, lease_s: int = LEASE_S,
                cap_attempts: int = MAX_ATTEMPTS) -> Task | None:
     """The next task to snapshot, claimed; None when there is none."""
-    row = conn.execute(_CLAIM, {"version": version, "lease": lease_s, "cap": cap_attempts}).fetchone()
+    row = conn.execute(_CLAIM, {"version": version, "lease": lease_s, "cap": cap_attempts,
+                                "verify_lease": LEASE_VERIFY_S}).fetchone()
     return Task(*row) if row else None
 
 
@@ -222,12 +239,10 @@ class DraftJob:
 _CLAIM_DRAFT = """
 with next as (
     select c.org_id, c.session_id, c.agent_id, c.first_request_id, c.last_request_id, s.key as snapshot_key,
-           d.id as dataset_id,
-           left(encode(sha256(convert_to(concat_ws('|', c.session_id, c.agent_id, c.first_request_id,
-                                                   c.last_request_id, c.task_type), 'UTF8')), 'hex'), 24) as task_key
+           d.id as dataset_id, c.task_key
     from datasets d
     join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
-    join tr_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
+    join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
                         and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
     join org_sandbox o on o.org_id = d.org_id and o.mining_model is not null and o.mining_key is not null
                       and o.updated_at <= now() - make_interval(secs => %(settle)s)
@@ -271,14 +286,12 @@ def claim_draft(conn: psycopg.Connection, draft_version: int, snapshot_version: 
     if not row:
         return None
     job = DraftJob(*row)
-    # The candidate under the dataset's question: an older question's for the same span is another task.
+    # The task under the dataset's question: an older question's for the same span is another task.
     cand = conn.execute(
-        "select c.task_type, c.turns, c.labels from tr_candidates c "
+        "select c.task_type, c.turns, c.labels from tr_mining_candidates c "
         "join datasets d on d.org_id = c.org_id and d.id = %s "
         "and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version "
-        "where c.org_id = %s and c.session_id = %s and c.agent_id = %s and c.first_request_id = %s "
-        "and c.last_request_id = %s",
-        (job.dataset_id, job.org_id, job.session_id, job.agent_id, job.first_request_id, job.last_request_id)).fetchone()
+        "where c.org_id = %s and c.task_key = %s limit 1", (job.dataset_id, job.org_id, job.task_key)).fetchone()
     if cand:
         job.task_type, job.turns, job.labels = cand
     return job
@@ -298,9 +311,9 @@ def finish_draft(conn: psycopg.Connection, job: DraftJob, *, status: str, reason
 
 
 def snapshot_row(conn: psycopg.Connection, org_id: str, key: str) -> dict | None:
-    row = conn.execute("select state, reference, ended, summary from tr_snapshots where org_id = %s and key = %s",
-                       (org_id, key)).fetchone()
-    return dict(zip(("state", "reference", "ended", "summary"), row)) if row else None
+    row = conn.execute("select state, reference, ended, summary, ref, status, provider from tr_snapshots "
+                       "where org_id = %s and key = %s", (org_id, key)).fetchone()
+    return dict(zip(("state", "reference", "ended", "summary", "ref", "status", "provider"), row)) if row else None
 
 
 @dataclass
@@ -387,3 +400,450 @@ class _AdvisoryLock:
 
     def __exit__(self, *exc):
         self.conn.execute("select pg_advisory_unlock(hashtextextended(%s, 0))", (self.name,))
+
+
+# --- verify, fix and freeze (migration 035) --------------------------------------------
+
+@dataclass
+class FixSpan:
+    """A span the verifier asked for, as a task of its own (`tr_fix_spans`)."""
+    org_id: str
+    session_id: str
+    agent_id: str
+    first_request_id: str
+    last_request_id: str
+    turns: int
+    task_type: str
+    labels: dict
+    fingerprint: str
+    segmenter_version: int
+    derived_from: str  # the task whose verdict it came from
+    fix_version: int  # that verdict's spec version
+    fix_root: str
+    supersedes: list[str]
+    reference: dict | None = None  # a text reference carried over
+
+    @property
+    def task_key(self) -> str:
+        return task_key(self.session_id, self.agent_id, self.first_request_id, self.last_request_id, self.task_type)
+
+
+def save_fix_span(conn: psycopg.Connection, span: FixSpan) -> str:
+    """Keep a span; its task key. Kept once: the same span made again changes nothing."""
+    conn.execute(
+        "insert into tr_fix_spans (org_id, task_key, session_id, agent_id, first_request_id, last_request_id, turns, "
+        "task_type, labels, fingerprint, segmenter_version, derived_from, fix_version, fix_root, supersedes, reference) "
+        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict do nothing",
+        (span.org_id, span.task_key, span.session_id, span.agent_id, span.first_request_id, span.last_request_id,
+         span.turns, span.task_type, json.dumps(span.labels), span.fingerprint, span.segmenter_version,
+         span.derived_from, span.fix_version, span.fix_root, span.supersedes, _json(span.reference)))
+    return span.task_key
+
+
+@dataclass
+class VerifyJob:
+    org_id: str
+    task_key: str
+    version: int  # the spec version judged
+    spec_hash: str
+    snapshot_key: str
+    dataset_id: str
+    verdict: str | None  # one an earlier try reached: a pass only its freeze is left for
+    verify_version: int = 0
+
+
+_CLAIM_VERIFY = """
+with next as (
+    select c.org_id, c.task_key, ld.version, ld.spec_hash, s.key as snapshot_key, d.id as dataset_id
+    from datasets d
+    join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
+    join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
+                               and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+    join org_sandbox o on o.org_id = d.org_id and o.mining_model is not null and o.mining_key is not null
+    join tr_snapshots s on s.org_id = c.org_id and s.key = """ + _SNAPSHOT_KEY.format(version="snapshots") + """
+                       and s.status = 'ok'
+    -- Drafted, and curated where it is curated, at this drafting version: its latest spec stands.
+    join tr_draft_jobs j on j.org_id = c.org_id and j.task_key = c.task_key and j.draft_version = %(drafts)s
+                        and j.status = 'ok'
+    join tr_latest_drafts ld on ld.org_id = c.org_id and ld.task_key = c.task_key
+    where d.status = 'ready'
+      and """ + _SANDBOXES + """ < o.max_sandboxes
+    order by d.created_at, c.session_id, c.first_request_id, c.agent_id
+)
+insert into tr_verifications (org_id, task_key, version, spec_hash, verify_version, snapshot_key, dataset_id, status,
+                              claimed_at, attempts)
+select n.org_id, n.task_key, n.version, n.spec_hash, %(version)s, n.snapshot_key, n.dataset_id, 'running', now(), 1
+from next n
+where not exists (
+    select 1 from tr_verifications v
+    where v.org_id = n.org_id and v.task_key = n.task_key and v.version = n.version and v.verify_version = %(version)s
+      and (v.status = 'ok' or v.attempts >= %(cap)s
+           or (v.status = 'running' and v.claimed_at > now() - make_interval(secs => %(verify_lease)s))))
+limit 1
+on conflict (org_id, task_key, version, verify_version) do update
+    set status = 'running', claimed_at = now(), attempts = tr_verifications.attempts + 1,
+        snapshot_key = excluded.snapshot_key, dataset_id = excluded.dataset_id
+    where tr_verifications.attempts < %(cap)s
+      and (tr_verifications.status = 'failed'
+           or (tr_verifications.status = 'running'
+               and tr_verifications.claimed_at <= now() - make_interval(secs => %(verify_lease)s)))
+returning org_id, task_key, version, spec_hash, snapshot_key, dataset_id, verdict, verify_version
+"""
+
+
+def claim_verify(conn: psycopg.Connection, verify_version: int, draft_version: int, snapshot_version: int,
+                 lease_s: int = LEASE_S, cap_attempts: int = MAX_ATTEMPTS) -> VerifyJob | None:
+    """The next task to judge: the latest spec of a drafted task of a ready
+    dataset, not yet judged at this version, while its organization has a
+    sandbox to spare."""
+    row = conn.execute(_CLAIM_VERIFY, {"version": verify_version, "drafts": draft_version, "snapshots": snapshot_version,
+                                       "lease": lease_s, "verify_lease": LEASE_VERIFY_S, "cap": cap_attempts}).fetchone()
+    return VerifyJob(*row) if row else None
+
+
+def finish_verify(conn: psycopg.Connection, job: VerifyJob, *, status: str, verdict: str | None,
+                  checks: list[dict] | None, findings: dict | None, model: str | None, session: dict | None,
+                  reasons: list[str], input_tokens: int, output_tokens: int, seconds: float,
+                  snapshot_ref: str | None) -> None:
+    """What the judgement came to. A failure's lease is let go, so it is tried
+    again at once, up to its cap; its verdict, if it reached one, is kept for
+    the next try, and so is what an earlier try found (None leaves it). Tokens
+    add up across tries."""
+    conn.execute(
+        "update tr_verifications set status = %s, verdict = %s, checks = coalesce(%s, checks), "
+        "findings = coalesce(%s, findings), model = coalesce(%s, model), session = coalesce(%s, session), "
+        "reasons = %s, input_tokens = input_tokens + %s, output_tokens = output_tokens + %s, seconds = %s, "
+        "snapshot_ref = %s, claimed_at = case when %s = 'failed' then null else claimed_at end "
+        "where org_id = %s and task_key = %s and version = %s and verify_version = %s",
+        (status, verdict, _json(checks), _json(findings), model, _json(session), json.dumps(reasons),
+         input_tokens, output_tokens, seconds, snapshot_ref, status, job.org_id, job.task_key, job.version,
+         job.verify_version))
+
+
+def draft_version(conn: psycopg.Connection, org_id: str, task_key: str, version: int) -> Draft | None:
+    row = conn.execute("select version, parent_version, stage, spec, spec_hash from tr_task_drafts "
+                       "where org_id = %s and task_key = %s and version = %s", (org_id, task_key, version)).fetchone()
+    return Draft(*row) if row else None
+
+
+@dataclass
+class Frozen:
+    """A frozen task (`tr_tasks`)."""
+    org_id: str
+    id: str
+    task_key: str
+    draft_version: int
+    spec_hash: str
+    session_id: str
+    task_type: str
+    labels: dict
+    repo: str
+    spec_version: int
+    sandbox: dict
+    host: dict
+    frozen_by: str
+
+
+def save_task(conn: psycopg.Connection, t: Frozen) -> bool:
+    """Freeze a task; False when it already was."""
+    row = conn.execute(
+        "insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo, "
+        "spec_version, sandbox, host, frozen_by) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+        "on conflict do nothing returning id",
+        (t.org_id, t.id, t.task_key, t.draft_version, t.spec_hash, t.session_id, t.task_type, json.dumps(t.labels),
+         t.repo, t.spec_version, json.dumps(t.sandbox), json.dumps(t.host), t.frozen_by)).fetchone()
+    return row is not None
+
+
+def add_to_datasets(conn: psycopg.Connection, org_id: str, task_id: str, key: str) -> list[str]:
+    """Put a frozen task in each ready dataset whose tasks include it, while it
+    has room and holds no other freezing of the same task; the datasets that
+    became done."""
+    held = conn.execute(
+        "select distinct d.id from datasets d "
+        "join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id "
+        "join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id "
+        "  and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version "
+        "where d.org_id = %s and d.status = 'ready' and c.task_key = %s", (org_id, key)).fetchall()
+    done = []
+    for (dataset,) in held:
+        with conn.transaction():
+            size = conn.execute("select size from datasets where org_id = %s and id = %s and status = 'ready' "
+                                "for update", (org_id, dataset)).fetchone()
+            if size is None:
+                continue
+            have = conn.execute("select count(*), count(*) filter (where t.task_key = %s) from dataset_tasks x "
+                                "join tr_tasks t on t.org_id = x.org_id and t.id = x.task_id "
+                                "where x.org_id = %s and x.dataset_id = %s", (key, org_id, dataset)).fetchone()
+            if have[1] or have[0] >= size[0]:
+                continue
+            conn.execute("insert into dataset_tasks (org_id, dataset_id, task_id) values (%s, %s, %s)",
+                         (org_id, dataset, task_id))
+            if have[0] + 1 >= size[0]:
+                conn.execute("update datasets set status = 'done', done_at = now() where org_id = %s and id = %s",
+                             (org_id, dataset))
+                done.append(dataset)
+    return done
+
+
+def verification(conn: psycopg.Connection, job: VerifyJob) -> dict:
+    row = conn.execute("select verdict, checks, findings, model from tr_verifications "
+                       "where org_id = %s and task_key = %s and version = %s and verify_version = %s",
+                       (job.org_id, job.task_key, job.version, job.verify_version)).fetchone()
+    return dict(zip(("verdict", "checks", "findings", "model"), row)) if row else {}
+
+
+def mining_candidate(conn: psycopg.Connection, org_id: str, key: str) -> dict | None:
+    """A task as the claims see it (`tr_mining_candidates`): its span, labels,
+    question, and where it came from. None once a span fix replaced it."""
+    row = conn.execute("select session_id, agent_id, first_request_id, last_request_id, turns, task_type, labels, "
+                       "fingerprint, segmenter_version, task_key, origin, derived_from, fix_root "
+                       "from tr_mining_candidates where org_id = %s and task_key = %s limit 1", (org_id, key)).fetchone()
+    names = ("session_id", "agent_id", "first_request_id", "last_request_id", "turns", "task_type", "labels",
+             "fingerprint", "segmenter_version", "task_key", "origin", "derived_from", "fix_root")
+    return dict(zip(names, row)) if row else None
+
+
+def root_of(conn: psycopg.Connection, org_id: str, key: str) -> str:
+    """The task a line of fixes started from."""
+    row = conn.execute("select fix_root from tr_fix_spans where org_id = %s and task_key = %s limit 1",
+                       (org_id, key)).fetchone()
+    return row[0] if row else key
+
+
+def fix_history(conn: psycopg.Connection, org_id: str, root: str) -> list[str]:
+    """The fixes a line has had, for the verifier: what was asked, what was done."""
+    out = []
+    for rnd, key, actions, result in conn.execute(
+            "select round, task_key, actions, result from tr_llm_fixes where org_id = %s and fix_root = %s "
+            "and status = 'ok' order by created_at", (org_id, root)):
+        done = "; ".join(filter(None, [f"made the task {result['derived']}" if result.get("derived") else "",
+                                       ("changed " + ", ".join(result["edits"])) if result.get("edits") else ""]))
+        asked = " | ".join(f"{a['action']}: {a['detail']}" for a in actions)
+        out.append(f"Round {rnd} (on {key}): {done or 'nothing applied'}. Fixes asked for: {asked}")
+    return out
+
+
+def has_title(conn: psycopg.Connection, org_id: str, task_id: str) -> bool:
+    return conn.execute("select 1 from tr_task_titles where org_id = %s and task_id = %s",
+                        (org_id, task_id)).fetchone() is not None
+
+
+def save_title(conn: psycopg.Connection, org_id: str, task_id: str, title: str, produced_by: str, model: str | None,
+               input_tokens: int, output_tokens: int) -> None:
+    conn.execute("insert into tr_task_titles (org_id, task_id, title, produced_by, model, input_tokens, output_tokens) "
+                 "values (%s, %s, %s, %s, %s, %s, %s) on conflict (org_id, task_id) do update set title = excluded.title, "
+                 "produced_by = excluded.produced_by, model = excluded.model, input_tokens = excluded.input_tokens, "
+                 "output_tokens = excluded.output_tokens, created_at = now()",
+                 (org_id, task_id, title, produced_by, model, input_tokens, output_tokens))
+
+
+MAX_FIXES = 4  # fixes at once per organization: each asks its model, and none needs a sandbox
+
+
+@dataclass
+class FixJob:
+    org_id: str
+    task_key: str
+    version: int  # the spec version whose verdict it acts on
+    spec_hash: str
+    fix_root: str
+    round: int
+    dataset_id: str
+
+
+# A line's spent rounds: the fixes that ran to the end, on any task of it.
+_ROUNDS = """(select count(*) from tr_llm_fixes f where f.org_id = c.org_id
+                and f.fix_root = coalesce(c.fix_root, c.task_key) and f.status = 'ok')"""
+
+_CLAIM_FIX = """
+with next as (
+    select c.org_id, c.task_key, v.version, v.spec_hash, coalesce(c.fix_root, c.task_key) as fix_root,
+           """ + _ROUNDS + """ + 1 as round, d.id as dataset_id
+    from datasets d
+    join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
+    join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
+                               and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+    join org_sandbox o on o.org_id = d.org_id and o.mining_model is not null and o.mining_key is not null
+    join tr_latest_drafts ld on ld.org_id = c.org_id and ld.task_key = c.task_key
+    join tr_verifications v on v.org_id = c.org_id and v.task_key = c.task_key and v.version = ld.version
+                           and v.verify_version = %(verify)s
+                           and v.status = 'ok' and v.verdict = 'fix'
+    where d.status = 'ready'
+      and """ + _ROUNDS + """ < %(rounds)s
+      and (select count(*) from tr_llm_fixes f where f.org_id = d.org_id and f.status = 'running'
+             and f.claimed_at > now() - make_interval(secs => %(lease)s)) < %(per_org)s
+    order by d.created_at, c.session_id, c.first_request_id, c.agent_id
+)
+insert into tr_llm_fixes (org_id, task_key, version, spec_hash, fix_root, round, dataset_id, status, claimed_at,
+                          attempts)
+select n.org_id, n.task_key, n.version, n.spec_hash, n.fix_root, n.round, n.dataset_id, 'running', now(), 1
+from next n
+where not exists (
+    select 1 from tr_llm_fixes f where f.org_id = n.org_id and f.task_key = n.task_key and f.version = n.version
+      and (f.status = 'ok' or f.attempts >= %(cap)s
+           or (f.status = 'running' and f.claimed_at > now() - make_interval(secs => %(lease)s))))
+limit 1
+on conflict (org_id, task_key, version) do update
+    set status = 'running', claimed_at = now(), attempts = tr_llm_fixes.attempts + 1,
+        round = excluded.round, dataset_id = excluded.dataset_id
+    where tr_llm_fixes.attempts < %(cap)s
+      and (tr_llm_fixes.status = 'failed'
+           or (tr_llm_fixes.status = 'running' and tr_llm_fixes.claimed_at <= now() - make_interval(secs => %(lease)s)))
+returning org_id, task_key, version, spec_hash, fix_root, round, dataset_id
+"""
+
+
+def claim_fix(conn: psycopg.Connection, verify_version: int, max_rounds: int, lease_s: int = 3600,
+              cap_attempts: int = MAX_ATTEMPTS, per_org: int = MAX_FIXES) -> FixJob | None:
+    """The next task to fix: one whose latest spec was judged fix, in a line
+    of fixes with rounds left."""
+    row = conn.execute(_CLAIM_FIX, {"verify": verify_version, "rounds": max_rounds, "lease": lease_s,
+                                    "cap": cap_attempts, "per_org": per_org}).fetchone()
+    return FixJob(*row) if row else None
+
+
+def finish_fix(conn: psycopg.Connection, job: FixJob, *, status: str, actions: list[dict], result: dict,
+               model: str | None, reasons: list[str], input_tokens: int, output_tokens: int, seconds: float) -> None:
+    conn.execute(
+        "update tr_llm_fixes set status = %s, actions = %s, result = %s, model = %s, reasons = %s, "
+        "input_tokens = input_tokens + %s, output_tokens = output_tokens + %s, seconds = %s, "
+        "claimed_at = case when %s = 'failed' then null else claimed_at end "
+        "where org_id = %s and task_key = %s and version = %s",
+        (status, json.dumps(actions), json.dumps(result), model, json.dumps(reasons), input_tokens, output_tokens,
+         seconds, status, job.org_id, job.task_key, job.version))
+
+
+def save_edits(conn: psycopg.Connection, org_id: str, edits: list, fix_key: str, fix_version: int) -> None:
+    """Keep a fix's edits (`fix.Edit`), each over any earlier one to its field."""
+    for e in edits:
+        conn.execute(
+            "insert into tr_task_edits (org_id, task_key, field, original_sha, value, fix_key, fix_version) "
+            "values (%s, %s, %s, %s, %s, %s, %s) on conflict (org_id, task_key, field) do update set "
+            "original_sha = excluded.original_sha, value = excluded.value, fix_key = excluded.fix_key, "
+            "fix_version = excluded.fix_version, created_at = now()",
+            (org_id, e.task_key, e.field, e.original_sha, json.dumps(e.value), fix_key, fix_version))
+
+
+def edits(conn: psycopg.Connection, org_id: str, key: str) -> list:
+    from .fix import Edit
+    rows = conn.execute("select task_key, field, original_sha, value from tr_task_edits where org_id = %s and task_key = %s",
+                        (org_id, key)).fetchall()
+    return [Edit(*r) for r in rows]
+
+
+def session_tasks(conn: psycopg.Connection, org_id: str, session_id: str, fingerprint: str,
+                  segmenter_version: int) -> list[dict]:
+    """A session's tasks under one question, as the claims see them."""
+    names = ("task_key", "agent_id", "first_request_id", "last_request_id")
+    rows = conn.execute("select task_key, agent_id, first_request_id, last_request_id from tr_mining_candidates "
+                        "where org_id = %s and session_id = %s and fingerprint = %s and segmenter_version = %s",
+                        (org_id, session_id, fingerprint, segmenter_version)).fetchall()
+    return [dict(zip(names, r)) for r in rows]
+
+
+def frozen_keys(conn: psycopg.Connection, org_id: str, keys: list[str]) -> set[str]:
+    rows = conn.execute("select distinct task_key from tr_tasks where org_id = %s and task_key = any(%s)",
+                        (org_id, keys)).fetchall()
+    return {r[0] for r in rows}
+
+
+def carried_reference(conn: psycopg.Connection, org_id: str, key: str) -> tuple[dict, str] | None:
+    """(reference, the task it was kept from) for a span that carries one."""
+    row = conn.execute("select reference, derived_from from tr_fix_spans where org_id = %s and task_key = %s "
+                       "and reference is not null limit 1", (org_id, key)).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def findings_at(conn: psycopg.Connection, org_id: str, key: str, version: int, verify_version: int) -> dict:
+    """What the verifier found about one spec version."""
+    row = conn.execute("select findings from tr_verifications where org_id = %s and task_key = %s and version = %s "
+                       "and verify_version = %s", (org_id, key, version, verify_version)).fetchone()
+    return row[0] if row else {}
+
+
+_PROGRESS = """
+select c.task_key, s.status, s.attempts, j.status, j.attempts, v.status, v.verdict, v.attempts, f.status, f.attempts,
+       """ + _ROUNDS + """,
+       -- Frozen, and held by this dataset: a task frozen for another is not one of its ends until it is attached.
+       exists (select 1 from dataset_tasks x join tr_tasks t on t.org_id = x.org_id and t.id = x.task_id
+               where x.org_id = d.org_id and x.dataset_id = d.id and t.task_key = c.task_key)
+from datasets d
+join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
+join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
+                           and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+join org_sandbox o on o.org_id = d.org_id
+left join tr_snapshots s on s.org_id = c.org_id and s.key = """ + _SNAPSHOT_KEY.format(version="snapshots") + """
+left join tr_draft_jobs j on j.org_id = c.org_id and j.task_key = c.task_key and j.draft_version = %(drafts)s
+left join tr_latest_drafts ld on ld.org_id = c.org_id and ld.task_key = c.task_key
+left join tr_verifications v on v.org_id = c.org_id and v.task_key = c.task_key and v.version = ld.version
+                            and v.verify_version = %(verify)s
+left join tr_llm_fixes f on f.org_id = c.org_id and f.task_key = c.task_key and f.version = ld.version
+where d.org_id = %(org)s and d.id = %(dataset)s
+"""
+
+
+def ended(row: tuple, cap: int, max_rounds: int) -> bool:
+    """Whether a task has come to an end, at whichever stage it stopped: frozen,
+    dropped, out of tries, or judged fix with no rounds left or a fix that
+    applied nothing. A task replaced by a span fix isn't one any more."""
+    (_, snap, snap_n, drafted, draft_n, verified, verdict, verify_n, fixed, fix_n, rounds, frozen) = row
+    gave_up = lambda status, n: status == "failed" and (n or 0) >= cap
+    if frozen:
+        return True
+    for status, n, final in ((snap, snap_n, "dropped"), (drafted, draft_n, "dropped")):
+        if status == final or gave_up(status, n):
+            return True
+        if status != "ok":
+            return False
+    if gave_up(verified, verify_n):
+        return True
+    if verified != "ok":
+        return False
+    if verdict != "fix":
+        return verdict == "drop"  # a pass is frozen in the same job; until it is, it is on its way
+    if fixed is None:
+        return rounds >= max_rounds
+    return fixed == "ok" or gave_up(fixed, fix_n)  # a fix that changed something made a version not yet judged
+
+
+def close_datasets(conn: psycopg.Connection, snapshot_version: int, draft_version: int, verify_version: int,
+                   max_rounds: int, cap_attempts: int = MAX_ATTEMPTS) -> list[str]:
+    """Attach to the ready datasets the tasks frozen for another that they
+    lack (`attach_frozen`), which may fill some; then mark done each ready
+    dataset every one of whose tasks has come to an end, short of its size. A
+    frozen task is an end only for a dataset that holds it, so one that turned
+    ready after the attaching is left for the next pass. The datasets that
+    became done."""
+    done = attach_frozen(conn)
+    for org, dataset in conn.execute("select org_id, id from datasets where status = 'ready'").fetchall():
+        rows = conn.execute(_PROGRESS, {"org": org, "dataset": dataset, "snapshots": snapshot_version,
+                                        "drafts": draft_version, "verify": verify_version}).fetchall()
+        if all(ended(r, cap_attempts, max_rounds) for r in rows):
+            conn.execute("update datasets set status = 'done', done_at = now() where org_id = %s and id = %s "
+                         "and status = 'ready'", (org, dataset))
+            done.append(dataset)
+    return done
+
+
+_FROZEN_UNHELD = """
+select distinct on (t.org_id, t.task_key) t.org_id, t.id, t.task_key, t.frozen_at
+from datasets d
+join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
+join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
+                           and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+join tr_tasks t on t.org_id = c.org_id and t.task_key = c.task_key
+where d.status = 'ready'
+  and not exists (select 1 from dataset_tasks x join tr_tasks u on u.org_id = x.org_id and u.id = x.task_id
+                  where x.org_id = d.org_id and x.dataset_id = d.id and u.task_key = c.task_key)
+order by t.org_id, t.task_key, t.frozen_at desc
+"""
+
+
+def attach_frozen(conn: psycopg.Connection) -> list[str]:
+    """Put tasks already frozen into the ready datasets that hold them but
+    lack them: a dataset that picked a session after another froze its tasks,
+    whose claims then find nothing left to judge. Each task's latest freezing,
+    oldest first; the datasets that became done."""
+    rows = sorted(conn.execute(_FROZEN_UNHELD).fetchall(), key=lambda r: r[3])
+    return [d for org, task_id, key, _ in rows for d in add_to_datasets(conn, org, task_id, key)]

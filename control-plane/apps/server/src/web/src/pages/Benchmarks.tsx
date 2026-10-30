@@ -3,9 +3,10 @@
  *
  * Creating a dataset queues it. `router mine` picks sessions from its window,
  * labels their turns with the organization's own classifier and segments them
- * into candidate tasks. Drafting and replay come later, so for now a dataset is
- * its candidates: the list shows how far mining got, and a dataset's page its
- * candidates, by type and complexity.
+ * into candidate tasks; the mining service then makes tasks of them until the
+ * dataset holds as many as it asked for (`done`). The list shows how far it
+ * got, and a dataset's page its candidates, by type and complexity. Replay
+ * comes later.
  *
  * Owners and admins only, which the server decides: a dataset is mined from
  * everyone's sessions. The URL carries the open dataset (`?dataset=`), and
@@ -60,8 +61,8 @@ const th = 'border-b border-border px-2.5 py-2 text-[12px] font-medium uppercase
 const td = 'border-b border-border px-2.5 py-2.5 align-middle'
 
 const mining = (status: DatasetStatus) => status === 'queued' || status === 'running'
-/** Anything still being made: mining, or a ready dataset's snapshots and drafts, and with them its model spend. */
-const busy = (d: DatasetListItem) => mining(d.status) || d.working
+/** Anything still being made: mining, or a ready dataset's tasks (snapshots, drafts, verdicts), and with them its model spend. */
+const busy = (d: DatasetListItem) => mining(d.status) || d.status === 'ready'
 
 /**
  * A failure worth trying again: the server unreachable or failing, as across a
@@ -76,14 +77,16 @@ function Reconnecting() {
 }
 
 function StatusBadge({ status }: { status: DatasetStatus }) {
-  const tone = { queued: 'muted', running: 'warn', ready: 'primary', failed: 'danger' } as const
+  const tone = { queued: 'muted', running: 'warn', ready: 'warn', done: 'primary', failed: 'danger' } as const
   return <Badge tone={tone[status]}>{status}</Badge>
 }
 
 function progress(d: DatasetListItem): string {
   const asked = Math.ceil(d.size * OVERSAMPLE)
   const mined = `${d.segmented}/${d.sessions} sessions · ${d.candidates} of ${asked} candidates`
-  return d.status === 'ready' ? `${mined} · ${d.snapshotted} snapshotted · ${d.drafted} drafted` : mined
+  if (mining(d.status)) return mined
+  const tasks = `${d.tasks} of ${d.size} tasks`
+  return d.status === 'ready' ? `${mined} · ${d.snapshotted} snapshotted · ${d.drafted} drafted · ${tasks}` : `${mined} · ${tasks}`
 }
 
 /**

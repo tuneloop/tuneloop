@@ -157,6 +157,15 @@ def replay_script(turns: list[Turn], span: list[Turn]) -> list[ReplayMessage]:
     return out
 
 
+def messages(doc: Document, agent_id: str, turns: list[Turn], lo: int, hi: int) -> tuple[str, list[ReplayMessage]]:
+    """A span's first message and its later ones, as a draft gives them: a
+    main-thread span of turns `lo` to `hi`, or a subagent's run (its brief, and
+    none later). What a fix's edit to them is held against."""
+    if agent_id != "main":
+        return rules.redact(doc.run(agent_id).brief), []
+    return rules.redact(turns[lo].user), replay_script(turns, turns[lo: hi + 1])
+
+
 # --- captured calls ---------------------------------------------------------------------
 
 def _system(kind: str) -> str:
@@ -280,7 +289,7 @@ def draft(doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], pr
         text = first.user
         prefix = Prefix(cand.session_id, "main", cand.first_request_id, first.idx,
                         sum(len(t.user) + len(t.agent) for t in turns[: first.idx]))
-        script = replay_script(turns, mine)
+        message, script = messages(doc, "main", turns, first.idx, last.idx)
         turn_of = lambda c: max((t.idx for t in turns if t.ts is not None and c.ts is not None and t.ts <= c.ts), default=None)
         calls = [(turn_of(c), False, c) for c in span.before] + [(turn_of(c), True, c) for c in span.task]
         final = next((t.agent for t in reversed(mine) if t.agent.strip()), "")
@@ -288,7 +297,7 @@ def draft(doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], pr
         run = doc.run(cand.agent_id)
         text = run.brief
         prefix = Prefix(cand.session_id, cand.agent_id, None, 0, 0)
-        script = []
+        message, script = messages(doc, cand.agent_id, turns, 0, 0)
         calls = [(None, True, c) for c in span.task]
         final = run.report
     task_calls = [c for _, in_task, c in calls if in_task]
@@ -302,6 +311,6 @@ def draft(doc: Document, cand: Candidate, snap: Snapshot, openings: set[str], pr
         spec_version=SPEC_VERSION, task_type=cand.task_type, repo=snap.repo,
         source=Source(cand.session_id, cand.agent_id, cand.first_request_id, cand.last_request_id, cand.turns,
                       cand.labels, snap.key),
-        input=Input(rules.redact(text), [Issue(i.kind, rules.redact(i.detail)) for i in input_issues(text, snap, present)]),
+        input=Input(message, [Issue(i.kind, rules.redact(i.detail)) for i in input_issues(text, snap, present)]),
         prefix=prefix, replay=script, captured_calls=captured(calls, classes, writes), reference=reference,
         provenance=Provenance("draft", f"draft v{DRAFT_VERSION}"))
