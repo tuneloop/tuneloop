@@ -675,6 +675,70 @@ def test_a_worktree_made_edited_and_committed_in_one_command_is_diffed_from_wher
     assert "-x = 1\n+x = 2\n" in out["reference.patch"]
 
 
+def test_a_worktree_the_task_adds_under_claude_from_origin_is_where_its_edits_land(drv, tmp_path):
+    """As prod's sessions make them (2026-11-02): `git worktree add .claude/worktrees/<name> -b <name> origin/main`
+    from the repo's root, `-b` after the path, then Write and Edit calls into it, not commands."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n", ".gitignore": ".claude\n"})
+    git(app, "update-ref", "refs/remotes/origin/main", first)
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    wt = app / ".claude" / "worktrees" / "feature"
+    task = numbered(sh(f"cd {app} && git worktree add .claude/worktrees/feature -b feature origin/main"),
+                    {"kind": "write", "tool": "Write", "path": str(wt / "new.ts"), "content": "export const n = 1\n"},
+                    {"kind": "edit", "tool": "Edit", "path": str(wt / "a.py"), "old": "x = 1", "new": "x = 2"})
+    out = task_phase(root, after, task, checkouts)
+    assert [r["status"] for r in lines(out["log-task.jsonl"])[1:]] == ["ok", "ok", "ok"]
+    assert json.loads(out["task.json"])["checkout"] == str(wt)
+    assert "+++ b/new.ts" in out["reference.patch"] and "-x = 1\n+x = 2\n" in out["reference.patch"]
+
+
+def test_a_worktree_the_task_removes_at_the_end_is_still_what_its_reference_is_of(drv, tmp_path):
+    """The developer's cleanup (2026-11-02, prod): work in a worktree, commit there, then `git worktree remove` it
+    as the task's last command. Its folder is gone when the run ends; its last tree is in the repo's own store."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n", ".gitignore": ".claude\n"})
+    git(app, "update-ref", "refs/remotes/origin/main", first)
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    wt = app / ".claude" / "worktrees" / "feature"
+    task = numbered(sh(f"cd {app} && git worktree add .claude/worktrees/feature -b feature origin/main"),
+                    {"kind": "write", "tool": "Write", "path": str(wt / "new.ts"), "content": "export const n = 1\n"},
+                    {"kind": "edit", "tool": "Edit", "path": str(wt / "a.py"), "old": "x = 1", "new": "x = 2"},
+                    sh(f"cd {wt} && git add -A && git commit -qm feature"),
+                    sh(f"cd {app} && git worktree remove .claude/worktrees/feature"))
+    out = task_phase(root, after, task, checkouts)
+    assert [r["status"] for r in lines(out["log-task.jsonl"])[1:]] == ["ok"] * 5
+    assert not wt.exists()
+    assert json.loads(out["task.json"])["checkout"] == str(wt)
+    assert "+++ b/new.ts" in out["reference.patch"] and "-x = 1\n+x = 2\n" in out["reference.patch"]
+    assert json.loads(out["ended.json"]) == {"a.py": "x = 2\n", "new.ts": "export const n = 1\n"}
+
+
+def test_a_worktree_the_harness_removes_on_exit_keeps_what_was_done_in_it(drv, tmp_path):
+    """ExitWorktree with remove: the driver removes it itself, right after an edit no command has looked at."""
+    root, app = tmp_path / "rerun", tmp_path / "app"
+    first = make_repo(app, {"a.py": "x = 1\n", ".gitignore": ".claude/\n"})
+    checkouts = [checkout(app, reset_to=first)]
+    after = json.loads(drive(root, plan(app, [], checkouts))["before.json"])
+    wt = app / ".claude" / "worktrees" / "fix"
+    task = numbered({"kind": "worktree", "tool": "EnterWorktree", "path": str(wt), "branch": "worktree-fix", "created": True},
+                    {"kind": "edit", "tool": "Edit", "path": str(wt / "a.py"), "old": "x = 1", "new": "x = 3"},
+                    {"kind": "exit_worktree", "tool": "ExitWorktree", "remove": True})
+    out = task_phase(root, after, task, checkouts)
+    assert not wt.exists()
+    assert json.loads(out["task.json"])["checkout"] == str(wt)
+    assert "-x = 1\n+x = 3\n" in out["reference.patch"]
+
+
+def test_a_branch_the_image_already_holds_is_made_again_wherever_worktree_adds_b(drv, tmp_path):
+    """The image holds the session's later branches, so `-b` is forced to `-B` after the path as well as before it."""
+    assert drv.new_branches("git worktree add .claude/worktrees/x -b x origin/main") == \
+        "git worktree add .claude/worktrees/x -B x origin/main"
+    assert drv.new_branches("git worktree add -b x ../x") == "git worktree add -B x ../x"
+    assert drv.new_branches("git worktree add ../x --detach") == "git worktree add ../x --detach"
+
+
 def test_a_command_whose_recording_kept_no_exit_takes_any(drv, tmp_path, shell):
     recs, _ = run(drv, [sh("exit 3", exit_unknown=True), sh("exit 3")], tmp_path, shell=shell)
     assert [(r["status"], r["rc"]) for r in recs] == [("ok", 3), ("diverged", 3)]
