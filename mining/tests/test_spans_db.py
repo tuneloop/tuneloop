@@ -62,7 +62,7 @@ def test_a_fix_span_is_drafted_with_its_own_type_and_labels(conn):  # noqa: F811
 
 
 def test_the_segmenters_count_of_a_dataset_is_left_alone(conn):  # noqa: F811
-    """`router mine` oversamples by tr_candidates: a fix span is not one more."""
+    """Mining oversamples by tr_candidates: a fix span is not one more."""
     seed(conn)
     merged(conn)
     assert conn.execute("select count(*) from tr_candidates").fetchone()[0] == 2

@@ -30,9 +30,8 @@ RUN --mount=type=cache,target=/usr/local/rustup,sharing=locked \
     && cp target/release/tuneloop-gateway target/release/router /out/
 
 FROM debian:bookworm-slim
-# `git` for `router mine`'s repo mirror (crates/cli/src/mirror.rs).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/tuneloop-gateway /usr/local/bin/
 COPY --from=builder /out/router /usr/local/bin/

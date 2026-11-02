@@ -2,8 +2,8 @@
  * The Benchmarks tab's datasets: task mining on demand
  * (docs/session-analytics.md, E7).
  *
- * Creating a dataset queues it for `router mine`, which picks sessions from its
- * window, labels them with the organization's own classifier and segments them
+ * Creating a dataset queues it for the mining service, which picks sessions from
+ * its window, labels them with the organization's own classifier and segments them
  * into candidate tasks. Reading one shows how far that got, and its candidates.
  *
  * Owners and admins only (`canMineDatasets`): a dataset is mined from

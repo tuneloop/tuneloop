@@ -141,6 +141,43 @@ def test_a_verifier_that_stops_talking_without_a_verdict_is_asked_once():
         verify_agent.judge(model, Recorded(), max_turns=5)
 
 
+# As prod saw it on 2026-11-02 (Opus 5.5 on Bedrock): the criteria written as
+# XML-style parameters inside a string, and their fields spilled to the top.
+GARBLED = {"criteria": '\n<parameter name="well_specified">\n<parameter name="verdict">pass</parameter>',
+           "verdict": "pass", "summary": "Sound.", "evidence": ["checked"], "fixes": [],
+           "complexity": {"level": "routine", "why": "w"}, "task_type": {"type": "coding:explore", "why": "w"}}
+
+
+def test_a_verdict_that_breaks_its_schema_is_sent_back_and_asked_for_again():
+    model = Talking(reply(("verdict", GARBLED), ("bash", "ls")), reply(("verdict", VERDICT)))
+    box = Recorded()
+    got = verify_agent.judge(model, box, max_turns=5)
+    assert got.result == VERDICT
+    assert box.commands == [], "nothing that came with the broken verdict is run"
+    back = model.sent[1]["messages"][-1]["content"]
+    assert [(r["tool_use_id"], r.get("is_error")) for r in back] == [("v0", True), ("b1", None)]
+    assert "criteria" in back[0]["content"] and "verdict" in back[1]["content"]
+    model = Talking(reply(("verdict", GARBLED)), reply(("verdict", GARBLED)))
+    with pytest.raises(ModelError, match="criteria"):
+        verify_agent.judge(model, Recorded(), max_turns=5)
+
+
+def test_a_verdicts_problems_are_read_from_its_schema():
+    assert verify_agent.problem(VERDICT, verify_agent.SCHEMA) is None
+    assert verify_agent.problem(GARBLED, verify_agent.SCHEMA) == "criteria: not an object"
+    missing = {**VERDICT, "criteria": {**VERDICT["criteria"]}}
+    del missing["criteria"]["no_leakage"]
+    assert verify_agent.problem(missing, verify_agent.SCHEMA) == "criteria: no_leakage is missing"
+    wrong = {**VERDICT, "criteria": {**VERDICT["criteria"], "no_leakage": {"verdict": "maybe", "evidence": [], "fixes": []}}}
+    assert verify_agent.problem(wrong, verify_agent.SCHEMA) == "criteria.no_leakage.verdict: 'maybe' is not one of pass, fix, drop"
+    assert verify_agent.problem({**VERDICT, "why": "x"}, verify_agent.SCHEMA) == "why is not a field"
+    # Half the verdicts prod accepted leave a passing criterion's fixes out, and
+    # everything that reads a verdict takes an absent list for an empty one.
+    bare = {**VERDICT, "criteria": {**VERDICT["criteria"], "no_leakage": {"verdict": "pass"}}}
+    assert verify_agent.problem(bare, verify_agent.SCHEMA) is None
+    assert verify_agent.problem({**VERDICT, "summary": None}, verify_agent.SCHEMA) == "summary: not a string"
+
+
 def test_long_or_secret_command_output_is_clipped_and_redacted():
     box = Recorded(answers=[("cat .env", Exec(0, "KEY=sk-ant-api03-" + "a" * 40 + "\n" + "x" * 50_000, ""))])
     model = Talking(reply(("bash", "cat .env")), reply(("verdict", VERDICT)))

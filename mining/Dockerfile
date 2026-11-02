@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
-# The mining service (docs/session-analytics.md, E5): snapshots of the tasks
-# `router mine` segments. Python, with the `router` binary beside it for what
-# stays in Rust: GitHub tokens and the repo mirrors.
+# The mining service (docs/session-analytics.md, E5 and E7). Python, with the
+# `router` binary beside it for what stays in Rust: labelling turns with the
+# organization's own classifier (`router labels`).
 #
 #   docker build --build-arg ROUTER_IMAGE=<the router's image> -t tuneloop-mining mining/
 ARG ROUTER_IMAGE=tuneloop-router:latest

@@ -1,0 +1,17 @@
+{
+  "fingerprint": "fp_1",
+  "signals": {
+    "complexity": ["trivial", "routine"],
+    "repo": [],
+    "task_type": ["coding:implement", "coding:debug"]
+  },
+  "spent_usd": 0.25,
+  "labelled": 2,
+  "failed": 1,
+  "sessions": {
+    "s1": {
+      "r1": {"repo": "acme/api", "task_type": "coding:implement"},
+      "r2": null
+    }
+  }
+}

@@ -1,19 +1,60 @@
-"""`python -m tuneloop_mining snapshot [--once] [--parallel N]`.
+"""`python -m tuneloop_mining snapshot [--once] [--parallel N]`; `busy`:
+whether any step's claim is held, which deploy.sh asks before it restarts the
+service; and `mirror --org ORG [--commit REV]`: one organization's repo
+mirrors brought up to date by hand, and what each holds.
 
 Reads its settings from the environment, as the router does: `DATABASE_URL`,
-`TUNELOOP_CONFIG_KEY` (to open an organization's Modal token and Mining key),
-`TUNELOOP_GATEWAY_URL` (where the mining model is asked; unset, nothing is
-drafted, verified or fixed), `ROUTER_MIRROR_DIR`, `ROUTER_BIN`, `SANDBOX_BASE_IMAGE` (unset: ours, public), the blob
-store's (`blobs.py`) and each provider's (`sandbox/__init__.py`).
+`TUNELOOP_CONFIG_KEY` (to open an organization's Modal token, Mining key and
+GitHub App key), `TUNELOOP_GATEWAY_URL` (where the mining model is asked;
+unset, nothing is drafted, verified or fixed), `ROUTER_MIRROR_DIR`,
+`ROUTER_BIN` (`router labels`), `SANDBOX_BASE_IMAGE` (unset: ours, public),
+the blob store's (`blobs.py`) and each provider's (`sandbox/__init__.py`).
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import sys
 
-from . import blobs, worker
+from . import blobs, db, github, worker
+from .mirror import Mirrors
 from .sealed import ConfigKey
+
+# `busy`'s exit status while claims are held, apart from 1 and 2 (an error, a
+# bad argument): deploy.sh leaves the service on its image rather than strand them.
+BUSY = 3
+
+
+def busy(conn) -> tuple[int, str]:
+    """The exit status and a line: what is held, or idle."""
+    held = db.in_flight(conn)
+    if not held:
+        return 0, "idle"
+    return BUSY, ("in flight: " + ", ".join(f"{n} {step}" for step, n in held.items())
+                  + " (a restart strands each until its lease lapses)")
+
+
+def mirror(settings: worker.Settings, key: ConfigKey | None, org: str, commit: str | None,
+           http: github.Http = github.send) -> list[str]:
+    """Sync one organization's mirrors now, and say what each holds: lines to print."""
+    with db.connect(settings.database_url) as conn:
+        app = github.app_for(conn, key, org, http=http)
+    token = app.token()
+    repos = app.repos(token)
+    mirrors = Mirrors(settings.mirror_dir, org, token.token)
+    lines = [f"{org}: the GitHub App reaches {len(repos)} repo(s)"]
+    for repo, error in mirrors.sync(repos):
+        if error is not None:
+            lines.append(f"  {repo.full_name}  not mirrored: {error}")
+            continue
+        m = mirrors.named(repo.full_name)
+        branch = m.default_branch() or repo.default_branch
+        lines.append(f"  {repo.full_name}  {branch} at {m.full_sha(branch) or '(empty)'}  {m.path}")
+    if commit:
+        held = mirrors.holding(commit)
+        lines.append(f"{commit} is {held[1]}, in {held[0].name}" if held else f"{commit}: no mirrored repo holds it")
+    return lines
 
 
 def main() -> None:
@@ -24,8 +65,19 @@ def main() -> None:
     p.add_argument("--once", action="store_true", help="snapshot what is waiting, then exit")
     p.add_argument("--parallel", type=int, default=2, help="tasks at once in this process")
     p.add_argument("--interval", type=float, default=30.0, help="seconds between looks when there is nothing to do")
+    sub.add_parser("busy", help=f"say what is in flight; exit {BUSY} while anything is, 0 when idle")
+    m = sub.add_parser("mirror", help="bring one organization's repo mirrors up to date now, and say what each holds")
+    m.add_argument("--org", required=True, help="the organization whose GitHub App to use")
+    m.add_argument("--commit", help="also say which repo holds this commit: a full hash, a short one, or a ref")
     args = parser.parse_args()
+    if args.cmd == "busy":
+        code, line = busy(db.connect(os.environ["DATABASE_URL"]))
+        print(line, flush=True)
+        sys.exit(code)
     key = ConfigKey.from_env() if os.environ.get("TUNELOOP_CONFIG_KEY") else None
+    if args.cmd == "mirror":
+        print("\n".join(mirror(worker.Settings.from_env(), key, args.org, args.commit)), flush=True)
+        return
     worker.run(worker.Settings.from_env(), blobs.from_env(), key, once=args.once, parallel=args.parallel,
                interval=args.interval)
 

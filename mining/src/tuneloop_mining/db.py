@@ -1,11 +1,12 @@
 """The mining service's Postgres: the gateway's, through the tables of
 migrations 029 (datasets, candidates) and 033 (snapshots, `org_sandbox`).
 
-There is no queue. A snapshot row is its own claim, taken with a lease as
-`router mine` takes a dataset: `claim_task` inserts a `running` row for the
-next candidate of a `ready` dataset that has none, or takes over one whose
-lease lapsed or that failed, while its organization runs fewer than its cap.
-A conflict on the row's key is how two workers never take the same one.
+There is no queue. A dataset is claimed with a lease (`claim_dataset`), and a
+snapshot row is its own claim, taken the same way: `claim_task` inserts a
+`running` row for the next candidate of a `ready` dataset that has none, or
+takes over one whose lease lapsed or that failed, while its organization runs
+fewer than its cap. A conflict on the row's key is how two workers never take
+the same one.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import gzip
 import hashlib
 import json
 from dataclasses import dataclass, field
+from datetime import datetime
 
 import psycopg
 
@@ -61,6 +63,8 @@ def task_key(session_id: str, agent_id: str, first_request_id: str, last_request
 
 
 LEASE_VERIFY_S = 2 * 3600  # a verifier's turns; its sandbox lives longer (3h)
+LEASE_DRAFT_S = 3600  # a draft's calls to the mining model, no sandbox
+LEASE_FIX_S = 3600  # likewise a fix's
 
 # The sandboxes an organization has running: snapshots being made and tasks
 # being verified, while their leases hold.
@@ -148,6 +152,221 @@ def openings(conn: psycopg.Connection, org_id: str, request_ids: list[str]) -> s
     rows = conn.execute("select id from requests where org_id = %s and id = any(%s) and turn_kind in ('user', 'subagent')",
                         (org_id, request_ids)).fetchall()
     return {r[0] for r in rows}
+
+
+# ---- a dataset's candidates (migration 029) ----
+
+# Renewed after every session labelled and segmented, which one classifier
+# call per turn bounds.
+LEASE_DATASET_S = 30 * 60
+
+
+@dataclass
+class Dataset:
+    """A dataset claimed to mine its candidates. `claimed_at` is the lease:
+    the writes that say how far mining got present it, and a worker whose
+    lease lapsed has no say."""
+    org_id: str
+    id: str
+    size: int
+    since: datetime | None
+    until: datetime | None
+    owners: list[str] | None
+    attempts: int
+    claimed_at: datetime
+
+
+_CLAIM_DATASET = """
+update datasets d set status = 'running', claimed_at = now(), attempts = attempts + 1
+from (
+    select org_id, id from datasets
+    where (status = 'queued'
+           or (status = 'running' and claimed_at < now() - make_interval(secs => %(lease)s)))
+      and attempts < %(cap)s
+    order by created_at
+    limit 1
+    for update skip locked
+) due
+where d.org_id = due.org_id and d.id = due.id
+returning d.org_id, d.id, d.size, d.since, d.until, d.owners, d.attempts, d.claimed_at
+"""
+
+
+def claim_dataset(conn: psycopg.Connection, lease_s: float = LEASE_DATASET_S,
+                  max_attempts: int = MAX_ATTEMPTS) -> Dataset | None:
+    """The oldest dataset waiting to be mined, claimed: one queued, or one
+    whose worker's lease lapsed, tried fewer than `max_attempts` times.
+
+    An attempt is counted when it is claimed, not when it fails, so that a
+    dataset that kills its worker every time cannot do so forever. A last
+    attempt that never said how it ended has then left nothing to claim the
+    dataset with, so a lapsed lease with no tries left is a failure, recorded
+    here."""
+    conn.execute("update datasets set status = 'failed', claimed_at = null, finished_at = now(), "
+                 "error = 'the last of its ' || attempts || ' attempts stopped without finishing' "
+                 "where status = 'running' and claimed_at < now() - make_interval(secs => %(lease)s) "
+                 "and attempts >= %(cap)s", {"lease": lease_s, "cap": max_attempts})
+    row = conn.execute(_CLAIM_DATASET, {"lease": lease_s, "cap": max_attempts}).fetchone()
+    return Dataset(*row) if row else None
+
+
+def renew_dataset(conn: psycopg.Connection, ds: Dataset, spent_usd: float) -> bool:
+    """Move the lease on, and add what was spent since the last renewal.
+    False when the lease had lapsed: another worker may have the dataset, and
+    this one stops."""
+    row = conn.execute("update datasets set claimed_at = now(), spent_usd = spent_usd + %s "
+                       "where org_id = %s and id = %s and claimed_at = %s returning claimed_at",
+                       (spent_usd, ds.org_id, ds.id, ds.claimed_at)).fetchone()
+    if row is None:
+        return False
+    ds.claimed_at = row[0]
+    return True
+
+
+_DATASET_QUESTION = """
+-- One snapshot: `before` reads the pair as it was, while the update writes the new one.
+with before as (
+    select fingerprint, segmenter_version from datasets
+     where org_id = %(org)s and id = %(id)s and claimed_at = %(claimed)s
+),
+recorded as (
+    update datasets set fingerprint = %(fingerprint)s, segmenter_version = %(version)s
+     where org_id = %(org)s and id = %(id)s and claimed_at = %(claimed)s
+    returning 1
+),
+reopened as (
+    update dataset_sessions set segmented_at = null
+     where org_id = %(org)s and dataset_id = %(id)s
+       and exists (select 1 from before
+                    where fingerprint is distinct from %(fingerprint)s
+                       or segmenter_version is distinct from %(version)s)
+    returning 1
+)
+select count(*) from recorded
+"""
+
+
+def dataset_question(conn: psycopg.Connection, ds: Dataset, fingerprint: str, segmenter_version: int) -> bool:
+    """Record the question and segmenter the dataset is mined under. Its
+    candidates are the ones both name. False when the lease had lapsed.
+
+    When either differs from what an earlier attempt recorded -- the
+    organization republished its signals, a deploy brought a new segmenter --
+    what that attempt cut no longer counts, so the sessions it finished are
+    done again: labelled under this question (no calls where the question is
+    the same) and segmented again. The sample is kept."""
+    row = conn.execute(_DATASET_QUESTION, {"org": ds.org_id, "id": ds.id, "claimed": ds.claimed_at,
+                                           "fingerprint": fingerprint, "version": segmenter_version}).fetchone()
+    return row[0] > 0
+
+
+_PICK_SESSIONS = """
+insert into dataset_sessions (org_id, dataset_id, session_id)
+select s.org_id, %(id)s, s.session_id
+  from sessions s
+ where s.org_id = %(org)s
+   and exists (select 1 from session_blobs b where b.org_id = s.org_id and b.session_id = s.session_id)
+   and (%(since)s::timestamptz is null or s.started_at >= %(since)s)
+   and (%(until)s::timestamptz is null or s.started_at < %(until)s)
+   and (%(owners)s::text[] is null
+        or exists (select 1 from api_keys k where k.id = s.key_id and k.org_id = s.org_id and k.user_id = any(%(owners)s)))
+   -- The mining model's own sessions, on the Mining key: mining, not a developer.
+   and not exists (select 1 from org_sandbox m where m.org_id = s.org_id and m.mining_key_id = s.key_id)
+   and not exists (select 1 from dataset_sessions d
+                    where d.org_id = s.org_id and d.dataset_id = %(id)s and d.session_id = s.session_id)
+ order by random()
+ limit %(limit)s
+returning session_id
+"""
+
+
+def pick_dataset_sessions(conn: psycopg.Connection, ds: Dataset, limit: int) -> list[str]:
+    """Up to `limit` sessions for the dataset to label and segment next.
+
+    Sessions an earlier attempt picked and did not finish come first.
+    Otherwise new ones, at random: rebuilt, started in the dataset's window,
+    on its owners' keys when it names any, and not picked before. Owner is the
+    person whose key opened the session, as the Sessions tab has it."""
+    in_hand = conn.execute("select session_id from dataset_sessions where org_id = %s and dataset_id = %s "
+                           "and segmented_at is null order by picked_at, session_id limit %s",
+                           (ds.org_id, ds.id, limit)).fetchall()
+    if in_hand:
+        return [r[0] for r in in_hand]
+    rows = conn.execute(_PICK_SESSIONS, {"org": ds.org_id, "id": ds.id, "since": ds.since, "until": ds.until,
+                                         "owners": ds.owners, "limit": limit}).fetchall()
+    return [r[0] for r in rows]
+
+
+_REPLACE_CANDIDATES = """
+with fresh as (
+    select * from jsonb_to_recordset(%(rows)s::jsonb)
+        as f(agent_id text, first_request_id text, last_request_id text, turns int, task_type text, labels jsonb,
+             first_prompt text)
+),
+gone as (
+    delete from tr_candidates c
+     where c.org_id = %(org)s and c.session_id = %(session)s
+       and c.fingerprint = %(fingerprint)s and c.segmenter_version = %(version)s
+       and not exists (select 1 from fresh f where f.agent_id = c.agent_id and f.first_request_id = c.first_request_id)
+)
+insert into tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns, task_type, labels,
+                           first_prompt, fingerprint, segmenter_version)
+select %(org)s, %(session)s, agent_id, first_request_id, last_request_id, turns, task_type, labels, first_prompt,
+       %(fingerprint)s, %(version)s
+  from fresh
+on conflict (org_id, session_id, fingerprint, segmenter_version, agent_id, first_request_id)
+do update set last_request_id = excluded.last_request_id, turns = excluded.turns, task_type = excluded.task_type,
+              labels = excluded.labels, first_prompt = excluded.first_prompt, created_at = now()
+"""
+
+
+def replace_candidates(conn: psycopg.Connection, org_id: str, session_id: str, fingerprint: str, segmenter_version: int,
+                       candidates: list) -> None:
+    """Replace a session's candidates under one question and segmenter, in
+    one statement: the rows it no longer has go, and the rest are written
+    over, two sets that do not meet. No lease: candidates belong to the
+    session, and are the same whichever worker cuts them."""
+    rows = [{"agent_id": c.agent_id, "first_request_id": c.first_request_id, "last_request_id": c.last_request_id,
+             "turns": c.turns, "task_type": c.task_type, "labels": c.labels, "first_prompt": c.first_prompt}
+            for c in candidates]
+    conn.execute(_REPLACE_CANDIDATES, {"rows": json.dumps(rows), "org": org_id, "session": session_id,
+                                       "fingerprint": fingerprint, "version": segmenter_version})
+
+
+def session_segmented(conn: psycopg.Connection, ds: Dataset, session_id: str) -> bool:
+    """The dataset is done with this session. False when the lease had
+    lapsed: the session is the worker's that took the dataset over."""
+    n = conn.execute("update dataset_sessions s set segmented_at = now() from datasets d "
+                     "where s.org_id = %s and s.dataset_id = %s and s.session_id = %s "
+                     "and d.org_id = s.org_id and d.id = s.dataset_id and d.claimed_at = %s",
+                     (ds.org_id, ds.id, session_id, ds.claimed_at)).rowcount
+    return n > 0
+
+
+def dataset_candidates(conn: psycopg.Connection, ds: Dataset) -> int:
+    """How many candidates the dataset's sessions hold, under its question
+    and segmenter."""
+    return conn.execute("""
+        select count(*)
+          from datasets d
+          join dataset_sessions s on s.org_id = d.org_id and s.dataset_id = d.id
+          join tr_candidates c on c.org_id = s.org_id and c.session_id = s.session_id
+                              and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
+         where d.org_id = %s and d.id = %s""", (ds.org_id, ds.id)).fetchone()[0]
+
+
+def finish_dataset(conn: psycopg.Connection, ds: Dataset, outcome: str, reason: str | None,
+                   max_attempts: int = MAX_ATTEMPTS) -> bool:
+    """Record what mining the dataset came to, while the lease is still this
+    worker's: `ready`; `refused`, which no retry would change; or `failed`,
+    queued again until its attempts run out. False when the lease had lapsed."""
+    status = {"ready": "ready", "refused": "failed"}.get(outcome) \
+        or ("failed" if ds.attempts >= max_attempts else "queued")
+    return conn.execute("update datasets set status = %(status)s, error = %(error)s, claimed_at = null, "
+                        "finished_at = case when %(status)s = 'queued' then null else now() end "
+                        "where org_id = %(org)s and id = %(id)s and claimed_at = %(claimed)s",
+                        {"status": status, "error": None if outcome == "ready" else reason, "org": ds.org_id,
+                         "id": ds.id, "claimed": ds.claimed_at}).rowcount > 0
 
 
 @dataclass
@@ -276,7 +495,7 @@ returning org_id, task_key, draft_version, session_id, agent_id, first_request_i
 """
 
 
-def claim_draft(conn: psycopg.Connection, draft_version: int, snapshot_version: int, lease_s: int = 3600,
+def claim_draft(conn: psycopg.Connection, draft_version: int, snapshot_version: int, lease_s: int = LEASE_DRAFT_S,
                 cap_attempts: int = MAX_ATTEMPTS, per_org: int = MAX_DRAFTS,
                 settle_s: int = SETTLE_S) -> DraftJob | None:
     """The next task to draft, claimed: one of a ready dataset whose snapshot
@@ -695,7 +914,7 @@ returning org_id, task_key, version, spec_hash, fix_root, round, dataset_id
 """
 
 
-def claim_fix(conn: psycopg.Connection, verify_version: int, max_rounds: int, lease_s: int = 3600,
+def claim_fix(conn: psycopg.Connection, verify_version: int, max_rounds: int, lease_s: int = LEASE_FIX_S,
               cap_attempts: int = MAX_ATTEMPTS, per_org: int = MAX_FIXES) -> FixJob | None:
     """The next task to fix: one whose latest spec was judged fix, in a line
     of fixes with rounds left."""
@@ -848,3 +1067,23 @@ def attach_frozen(conn: psycopg.Connection) -> list[str]:
     oldest first; the datasets that became done."""
     rows = sorted(conn.execute(_FROZEN_UNHELD).fetchall(), key=lambda r: r[3])
     return [d for org, task_id, key, _ in rows for d in add_to_datasets(conn, org, task_id, key)]
+
+
+# Each step's claims, by the lease its claim takes them with.
+_IN_FLIGHT = [("datasets", "datasets", LEASE_DATASET_S),
+              ("snapshots", "tr_snapshots", LEASE_S), ("session snapshots", "tr_session_snapshots", LEASE_S),
+              ("drafts", "tr_draft_jobs", LEASE_DRAFT_S), ("verifications", "tr_verifications", LEASE_VERIFY_S),
+              ("fixes", "tr_llm_fixes", LEASE_FIX_S)]
+
+
+def in_flight(conn: psycopg.Connection) -> dict[str, int]:
+    """The claims whose leases hold, by step, leaving out steps with none:
+    what a worker is in the middle of. A worker that stops holding one leaves
+    it to wait out its lease before another takes it over."""
+    held = {}
+    for step, table, lease_s in _IN_FLIGHT:
+        n = conn.execute(f"select count(*) from {table} where status = 'running' "
+                         "and claimed_at > now() - make_interval(secs => %s)", (lease_s,)).fetchone()[0]
+        if n:
+            held[step] = n
+    return held

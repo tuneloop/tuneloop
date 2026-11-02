@@ -1,18 +1,18 @@
 # The mining service (`mining/`, docs/session-analytics.md, E5 and E7): each
-# task of a `ready` dataset snapshotted in a sandbox, after `router mine`
-# segments it, then drafted, asking the organization's mining model through
-# the gateway.
+# dataset the control plane queues labelled with the organization's own
+# classifier (`router labels`, which reads request bodies from the blob store
+# and asks the classifier on its sealed credential) and segmented into tasks;
+# then each task snapshotted in a sandbox, drafted, verified and frozen, asking
+# the organization's mining model through the gateway.
 #
-# **Not in deploy.sh yet.** It needs what `SANDBOXES.md` sets up first: the
-# sandbox node group, `sandboxes.yaml` (namespace, policies, the `mining`
-# service account and its RBAC), the snapshot registry, and this image built:
+# Built and rolled by deploy.sh, after the gateway, and only while it holds
+# no claims. Its one-time setup (the image's repository, the `mining`
+# ServiceAccount with S3 access) is in MINING.md; Kubernetes sandboxes need
+# SANDBOXES.md and sandboxes.yaml on top. On Modal, neither.
 #
-#   docker buildx build --build-arg ROUTER_IMAGE=<the router's image> \
-#     -t <account>.dkr.ecr.<region>.amazonaws.com/tuneloop-mining:latest --push mining/
-#   kubectl apply -f deploy/k8s/sandboxes.yaml -f deploy/k8s/mining.yaml
-#
-# Any number of replicas can run: a snapshot row is its own claim, with a
-# lease. Each runs `--parallel` tasks at once, within each organization's cap.
+# Any number of replicas can run: a dataset or a snapshot row is its own
+# claim, with a lease, and `router labels` takes turns per organization. Each
+# runs `--parallel` claims at once, within each organization's cap.
 #
 # No init container: its tables are the gateway's migrations (033, 034), run
 # by the gateway's init container.
@@ -44,8 +44,8 @@ spec:
                 secretKeyRef:
                   name: tuneloop-secrets
                   key: DATABASE_URL
-            # Opens an organization's sealed Modal token and Mining key, and
-            # lets `router` open its GitHub App's key.
+            # Opens an organization's sealed Modal token, Mining key and GitHub
+            # App key, and lets `router labels` open its classifier's credential.
             - name: TUNELOOP_CONFIG_KEY
               valueFrom:
                 secretKeyRef:
