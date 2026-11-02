@@ -19,7 +19,7 @@
 //! expiry by any margin (a clock skew, a restored snapshot) reads as a miss
 //! rather than as a stale routing decision.
 //!
-//! ## Why a plain `SET` where the prefix table needed a script
+//! ## Why a plain `SET` for a decision, where the prefix table needed a script
 //!
 //! [`crate::cache_redis`] guards its write with a Lua compare-and-set, because
 //! observations arrive in completion order and an older one must not overwrite
@@ -27,11 +27,18 @@
 //! within a lineage an agent's next call waits for the previous answer. The
 //! last write really is the current decision. See [`crate::pin`] for the full
 //! argument and for the assumption it rests on.
+//!
+//! A *change* to a decision is another matter. A re-run's labels come back to
+//! the writer up to five seconds after the continuation that carried it, by
+//! which time a sibling continuation's refresh, or the developer's next
+//! decision, can be landing from another gateway. So a refresh and a re-run's
+//! landing go through [`PinTable::replace`], a compare-and-set in one script;
+//! only a decision is still a plain `SET`.
 
 use redis::AsyncCommands;
 
 use crate::cache::TableError;
-use crate::pin::{decode, encode, Pin, PinKey, PinTable};
+use crate::pin::{decode, encode, Pin, PinKey, PinTable, Stored};
 
 /// The pin table held in Redis, where every pod sees the same decisions.
 ///
@@ -41,7 +48,20 @@ use crate::pin::{decode, encode, Pin, PinKey, PinTable};
 /// nothing has measured the connection count as a problem.
 pub struct RedisPins {
     connection: redis::aio::ConnectionManager,
+    /// [`REPLACE`], kept so its digest is computed once.
+    replace: redis::Script,
 }
+
+/// [`PinTable::replace`]: set the key only if it still holds the value read.
+/// One script, so nothing can write between the compare and the set. `PX`
+/// because the expiry handed in is the pin's own, to the millisecond.
+const REPLACE: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+  return 1
+end
+return 0
+"#;
 
 impl RedisPins {
     /// Connect, and prove it before returning.
@@ -61,7 +81,10 @@ impl RedisPins {
             .await
             .map_err(|error| TableError(error.to_string()))?;
 
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            replace: redis::Script::new(REPLACE),
+        })
     }
 }
 
@@ -99,6 +122,40 @@ impl PinTable for RedisPins {
             .await
             .map_err(|error| TableError(error.to_string()))?;
         Ok(())
+    }
+
+    async fn read_stored(&self, key: &PinKey, now_ms: u64) -> Result<Option<Stored>, TableError> {
+        let mut connection = self.connection.clone();
+        let found: Option<String> = connection
+            .get(key.as_str())
+            .await
+            .map_err(|error| TableError(error.to_string()))?;
+        Ok(found.and_then(|value| Stored::of(value, now_ms)))
+    }
+
+    async fn replace(
+        &self,
+        key: &PinKey,
+        expected: &Stored,
+        pin: &Pin,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, TableError> {
+        let ttl_ms = expires_at_ms.saturating_sub(now_ms);
+        if ttl_ms == 0 {
+            return Ok(false);
+        }
+        let mut connection = self.connection.clone();
+        let landed: i64 = self
+            .replace
+            .key(key.as_str())
+            .arg(expected.value())
+            .arg(encode(pin, expires_at_ms))
+            .arg(ttl_ms)
+            .invoke_async(&mut connection)
+            .await
+            .map_err(|error| TableError(error.to_string()))?;
+        Ok(landed == 1)
     }
 }
 
@@ -152,6 +209,56 @@ mod redis_backed {
             context_tokens: Some(184_320),
             recheck: None,
         }
+    }
+
+    /// The same contract as the local table's: a replace lands only over the
+    /// value it read, and keeps the expiry it is given.
+    #[tokio::test]
+    #[ignore = "needs a redis server; see the module doc"]
+    async fn a_replace_lands_only_over_the_value_it_read() {
+        let pins = table().await;
+        let key = fresh("replace", None);
+        let now = now_ms();
+        pins.write(&key, &pin("bedrock-claude-opus-5"), 10 * MINUTE, now)
+            .await
+            .unwrap();
+        let read = pins.read_stored(&key, now).await.unwrap().expect("pinned");
+        assert_eq!(read.pin, pin("bedrock-claude-opus-5"));
+
+        pins.write(&key, &pin("bedrock-claude-haiku-4-5"), 10 * MINUTE, now + 1)
+            .await
+            .unwrap();
+        let landed = pins
+            .replace(
+                &key,
+                &read,
+                &pin("bedrock-claude-sonnet-5"),
+                read.expires_at_ms,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(!landed);
+        assert_eq!(
+            pins.read(&key, now).await.unwrap(),
+            Some(pin("bedrock-claude-haiku-4-5")),
+            "the other writer's pin stands"
+        );
+
+        let again = pins.read_stored(&key, now).await.unwrap().expect("pinned");
+        assert!(pins
+            .replace(
+                &key,
+                &again,
+                &pin("bedrock-claude-sonnet-5"),
+                again.expires_at_ms,
+                now
+            )
+            .await
+            .unwrap());
+        let got = pins.read_stored(&key, now).await.unwrap().expect("pinned");
+        assert_eq!(got.pin, pin("bedrock-claude-sonnet-5"));
+        assert_eq!(got.expires_at_ms, again.expires_at_ms, "its lifetime kept");
     }
 
     #[tokio::test]

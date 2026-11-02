@@ -17,18 +17,31 @@ Where the build settles what the design left open, or departs from it:
   (`classify::Turn::rounds`). Re-runs come at rounds `every`, `2·every`, … up
   to `max` (`recheck::Recheck::due`). The pin keeps only the attempts that
   have reported, so a retried request doesn't ask twice and an attempt that
-  never reported doesn't stop the schedule. `router labels` counts the same
+  never reported doesn't stop the schedule. An answer counts as reported even
+  when the request it rode came back an error: its labels and attempt land on
+  the pin, which otherwise keeps its model, size and lifetime. `router labels` counts the same
   way offline, where there is no pin. A counter written by the writer would
   lag the request path by a response.
-- **The race is closed by holding the capture, not by compare-and-set.** The
+- **The race is closed by holding the capture and by compare-and-set.** The
   due continuation is forwarded first, and its re-run starts beside it
   (`classifier::PendingRecheck`, a 5 s deadline of its own). `Capture::submit`
-  holds that continuation's capture until the re-run answers. The writer, the
-  pin's only writer, then refreshes the pin and lands the labels in one write.
-  The labels apply only while the pin still holds the decision they are for
-  (keyed on that decision's capture id). Otherwise nothing is written, neither
-  the labels nor the stale refresh. The re-run's call is recorded on that
-  continuation's row, with no `classifier_ms`.
+  holds that continuation's capture until the re-run answers, and the writer
+  then refreshes the pin and lands the labels in one write. The labels apply
+  only while the pin still holds the decision they are for (keyed on that
+  decision's capture id). Otherwise nothing is written, neither the labels
+  nor the stale refresh. The re-run's call is recorded on that continuation's
+  row, with no `classifier_ms`.
+  - Holding the capture orders the landing after its own continuation's
+    refresh. Other gateways' writers still interleave, so every refresh and
+    every landing goes through `PinTable::replace`, a compare-and-set (a Lua
+    script on Redis) against the value it read. A landing that loses re-reads
+    and tries again, up to 3 times. A plain refresh that loses is dropped:
+    whatever landed renewed the pin, or is a re-run's labels or a new decision
+    it must not undo. A decision is still a plain write.
+  - Found in review (PR 114): the turn guard alone was checked against a read,
+    then written with a plain `SETEX`, so a newer decision landing from
+    another gateway between the two was undone, and a sibling's refresh could
+    erase landed labels the same way.
 - **Pin encoding.** A pin with an open recheck is v5; every other pin stays
   v4. During a rolling deploy, the previous build therefore misses only on
   turns being rechecked.
@@ -55,7 +68,10 @@ Where the build settles what the design left open, or departs from it:
 - **Mining**: a turn's label is its last classification (`StoredTurn::label`).
   `Worker::recheck` re-runs offline after the claim loop, and a continuation
   a live re-run answered counts as its attempt. The segmenter reads
-  `not-enough-data` as no label (SEGMENTER_VERSION 2).
+  `not-enough-data` as no label (SEGMENTER_VERSION 2). A continuation's labels
+  are only what was answered on it, never its header values, which every row
+  records whether or not it was asked; otherwise an unasked continuation
+  carrying one hid the re-run before it.
 
 ## The problem
 

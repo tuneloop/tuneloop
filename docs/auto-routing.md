@@ -297,6 +297,13 @@ lagging writer cannot make two continuations read the same count. A re-run's
 answer lands only while the pin still holds the decision it was for. If the
 developer has asked something new since, that decision's write stands.
 
+That is the one place the pin is written by compare-and-set
+(`PinTable::replace`). A re-run's labels reach the writer up to five seconds
+after their continuation, so they can meet a sibling's refresh or the next
+decision landing from another gateway, which the single-threaded lineage below
+does not rule out. A refresh and a landing write only over the value they read;
+a decision is still last-write-wins.
+
 **`tier` is not stored** — it is `model` looked up in the tier list. If a config
 edit orphans a pinned model so it belongs to no tier, its rank is undefined and
 the comparison has nothing to compare: treat it as a pin miss.
@@ -465,7 +472,9 @@ has already paid for the parse.
 
 **A lineage is effectively single-threaded** — an agent's next call waits for the
 previous answer, and concurrent subagents are separate lineages. That is what
-makes last-write-wins correct and means no compare-and-set is needed on the pin.
+makes last-write-wins correct for decisions. Refreshes and a re-run's labels are
+written by compare-and-set since PR 114 (§3, "An open recheck rides on the
+pin"), because a re-run's answer arrives seconds after its own request.
 It is also the assumption that would quietly break if a harness ever pipelined,
 so it is written down rather than relied on silently.
 

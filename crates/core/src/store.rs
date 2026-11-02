@@ -321,7 +321,9 @@ pub struct StoredTurn {
 pub struct StoredContinuation {
     /// What a re-run reads: its body, the route that served it, its headers.
     pub row: ClaimedTurn,
-    /// What this question answered on it, when it did.
+    /// What this question answered on it, when it did. Never its header
+    /// values, which every row records whether or not it was asked: those
+    /// are the opener's ([`StoredTurn::labels`]).
     pub labels: Option<crate::signal::Labels>,
     /// Whether this question has asked about it at all, answered or not.
     pub asked: bool,
@@ -868,10 +870,17 @@ impl Store {
                                       order by c.created_at desc, c.id desc
                                       limit 1),
                                     '{{}}'::jsonb)
-                                || coalesce((select jsonb_object_agg(h.key, h.value)
-                                               from jsonb_each(r.signals) h
-                                              where h.key = any($4)),
-                                            '{{}}'::jsonb),
+                                -- A continuation's labels are this question's
+                                -- answer on it and nothing else: every row
+                                -- records its header values, asked or not, and
+                                -- those are the opener's to give.
+                                - case when r.turn_kind = 'continuation' then $4::text[]
+                                       else '{{}}'::text[] end
+                                || case when r.turn_kind = 'continuation' then '{{}}'::jsonb
+                                        else coalesce((select jsonb_object_agg(h.key, h.value)
+                                                         from jsonb_each(r.signals) h
+                                                        where h.key = any($4)),
+                                                      '{{}}'::jsonb) end,
                                 '{{}}'::jsonb),
                             (r.classifier_fingerprint = $3
                                  and r.classifier_status is not null
@@ -3402,6 +3411,79 @@ mod postgres_backed {
             .collect();
         assert_eq!(asked, [("c1", false), ("c2", true), ("c3", true)]);
         assert_eq!(pointer.continuations[0].row.path, "/v1/messages");
+    }
+
+    /// Every row records its header signals, asked or not. A continuation
+    /// carrying one and never classified is no answer: the turn's label is
+    /// still the re-run that resolved it, with the opener's header values.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_header_only_continuation_does_not_hide_the_rerun_that_resolved_its_turn() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        for (id, age) in [("pointer", 600), ("c1", 500), ("c2", 400)] {
+            queued_in(&store, id, "org_alpha", "s1", age).await;
+        }
+        store
+            .client
+            .execute(
+                "update requests set turn_kind = 'continuation' where id in ('c1', 'c2')",
+                &[],
+            )
+            .await
+            .unwrap();
+        answered(
+            &store,
+            "pointer",
+            "ok",
+            Some("fp_now"),
+            Some(serde_json::json!({
+                "task_type": "coding:review", "complexity": "not-enough-data", "repo": "acme/api"
+            })),
+        )
+        .await;
+        answered(
+            &store,
+            "c1",
+            "ok",
+            Some("fp_now"),
+            Some(serde_json::json!({
+                "task_type": "coding:review", "complexity": "substantial", "repo": "acme/api"
+            })),
+        )
+        .await;
+        // Never asked: the header value is all its row holds.
+        store
+            .client
+            .execute(
+                "update requests set classifier_status = null, classifier_fingerprint = null,
+                     signals = '{\"repo\": \"acme/api\"}'::jsonb
+                 where id = 'c2'",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let headers = ["repo".to_string()];
+        let labels = store
+            .turn_labels("org_alpha", "s1", "fp_now", &headers)
+            .await
+            .unwrap();
+        let pointer = labels["pointer"].as_ref().expect("labelled");
+        assert_eq!(
+            pointer.get("complexity").map(String::as_str),
+            Some("substantial")
+        );
+        assert_eq!(pointer.get("repo").map(String::as_str), Some("acme/api"));
+
+        let turns = store
+            .labelled_turns("org_alpha", "s1", "fp_now", &headers)
+            .await
+            .unwrap();
+        let c2 = &turns[0].continuations[1];
+        assert_eq!(c2.row.id, "c2");
+        assert_eq!(c2.labels, None, "no answer, only a header value");
+        assert!(!c2.asked);
     }
 
     /// A header signal's value is a fact about the request, not an answer to a

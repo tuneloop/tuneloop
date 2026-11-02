@@ -199,6 +199,57 @@ pub trait PinTable: Send + Sync {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<(), TableError>;
+
+    /// [`Self::read`], with what [`Self::replace`] compares against.
+    async fn read_stored(&self, key: &PinKey, now_ms: u64) -> Result<Option<Stored>, TableError>;
+
+    /// Write `pin` in place of `expected`, to expire at `expires_at_ms`, only
+    /// if the key still holds exactly the value that was read. `Ok(false)`
+    /// when anything was written since, or it expired; nothing is written.
+    ///
+    /// For a write that changes a decision someone else may be changing at the
+    /// same moment: a continuation's refresh, and the labels a re-run brings
+    /// back (docs/classifier-not-enough-data.md §3). Two gateways' writers can
+    /// each read a pin and write it back; with a plain [`Self::write`], the
+    /// second undoes the first, whether that first was a sibling's refresh, a
+    /// re-run's labels, or the developer's next decision. A decision itself is
+    /// still [`Self::write`]: it is the newest thing the lineage asked.
+    async fn replace(
+        &self,
+        key: &PinKey,
+        expected: &Stored,
+        pin: &Pin,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, TableError>;
+}
+
+/// A pin as one read found it, for [`PinTable::replace`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub pin: Pin,
+    /// When it expires: a write that keeps the pin's lifetime passes it back.
+    pub expires_at_ms: u64,
+    /// The value exactly as stored, which is what `replace` compares. Two
+    /// writes of the same pin at different moments differ here, by expiry.
+    value: String,
+}
+
+impl Stored {
+    /// Read off a stored value, or `None` for anything [`decode`] misses on.
+    pub(crate) fn of(value: String, now_ms: u64) -> Option<Self> {
+        let (pin, expires_at_ms) = decode_expiring(&value, now_ms)?;
+        Some(Self {
+            pin,
+            expires_at_ms,
+            value,
+        })
+    }
+
+    /// The value `replace` compares against.
+    pub(crate) fn value(&self) -> &str {
+        &self.value
+    }
 }
 
 /// How long a decision taken on this request should hold.
@@ -308,13 +359,19 @@ const VERSION_RECHECK: &str = "v5";
 /// covers a rolling deploy, which is the realistic way two spellings coexist —
 /// and see [`encode`] for why that needs a version tag to actually hold.
 pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
+    decode_expiring(value, now_ms).map(|(pin, _)| pin)
+}
+
+/// [`decode`], with the expiry the value carries.
+fn decode_expiring(value: &str, now_ms: u64) -> Option<(Pin, u64)> {
     let (rechecking, rest) = match value.strip_prefix(VERSION) {
         Some(rest) => (false, rest),
         None => (true, value.strip_prefix(VERSION_RECHECK)?),
     };
     let rest = rest.strip_prefix(':')?;
     let (expires, rest) = rest.split_once(':')?;
-    if now_ms >= expires.parse::<u64>().ok()? {
+    let expires_at_ms = expires.parse::<u64>().ok()?;
+    if now_ms >= expires_at_ms {
         return None;
     }
 
@@ -409,12 +466,15 @@ pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
         return None;
     }
 
-    Some(Pin {
-        model: model.to_string(),
-        signals,
-        context_tokens,
-        recheck,
-    })
+    Some((
+        Pin {
+            model: model.to_string(),
+            signals,
+            context_tokens,
+            recheck,
+        },
+        expires_at_ms,
+    ))
 }
 
 /// The pins one gateway has written, in memory.
@@ -450,6 +510,32 @@ impl PinStore {
         self.entries.retain(|_, (_, expires)| *expires > now_ms);
         self.entries
             .insert(key.clone(), (encode(pin, expires_at_ms), expires_at_ms));
+    }
+
+    pub fn read_stored(&self, key: &PinKey, now_ms: u64) -> Option<Stored> {
+        self.entries
+            .get(key)
+            .and_then(|(value, _)| Stored::of(value.clone(), now_ms))
+    }
+
+    /// See [`PinTable::replace`].
+    pub fn replace(
+        &mut self,
+        key: &PinKey,
+        expected: &Stored,
+        pin: &Pin,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> bool {
+        let holds = self
+            .entries
+            .get(key)
+            .is_some_and(|(value, expires)| value == expected.value() && *expires > now_ms);
+        if !holds || expires_at_ms <= now_ms {
+            return false;
+        }
+        self.write(key, pin, expires_at_ms - now_ms, now_ms);
+        true
     }
 
     /// How many lineages currently hold a decision. For the replay's report.
@@ -510,6 +596,23 @@ impl PinTable for LocalPins {
         self.lock().write(key, pin, ttl_ms, now_ms);
         Ok(())
     }
+
+    async fn read_stored(&self, key: &PinKey, now_ms: u64) -> Result<Option<Stored>, TableError> {
+        Ok(self.lock().read_stored(key, now_ms))
+    }
+
+    async fn replace(
+        &self,
+        key: &PinKey,
+        expected: &Stored,
+        pin: &Pin,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, TableError> {
+        Ok(self
+            .lock()
+            .replace(key, expected, pin, expires_at_ms, now_ms))
+    }
 }
 
 #[cfg(test)]
@@ -546,6 +649,70 @@ mod tests {
             context_tokens: size,
             recheck: None,
         }
+    }
+
+    /// A conditional write lands only over the value it read: once anything
+    /// else has written the key, it writes nothing and says so. And it keeps
+    /// the expiry it is given, so a write that is not a refresh can leave the
+    /// pin's lifetime alone.
+    #[tokio::test]
+    async fn a_replace_lands_only_over_the_value_it_read() {
+        let pins = LocalPins::new();
+        let key = key("sess-a", None);
+        pins.write(&key, &pin("bedrock-claude-opus-5"), 10 * MINUTE, 0)
+            .await
+            .unwrap();
+        let read = pins.read_stored(&key, 1).await.unwrap().expect("pinned");
+        assert_eq!(read.pin, pin("bedrock-claude-opus-5"));
+        assert_eq!(read.expires_at_ms, 10 * MINUTE);
+
+        // Another writer gets there first.
+        pins.write(&key, &pin("bedrock-claude-haiku-4-5"), 10 * MINUTE, 2)
+            .await
+            .unwrap();
+        let landed = pins
+            .replace(
+                &key,
+                &read,
+                &pin("bedrock-claude-sonnet-5"),
+                read.expires_at_ms,
+                3,
+            )
+            .await
+            .unwrap();
+        assert!(!landed);
+        assert_eq!(
+            pins.read(&key, 4).await.unwrap(),
+            Some(pin("bedrock-claude-haiku-4-5")),
+            "the other writer's pin stands"
+        );
+
+        let again = pins.read_stored(&key, 5).await.unwrap().expect("pinned");
+        assert!(pins
+            .replace(
+                &key,
+                &again,
+                &pin("bedrock-claude-sonnet-5"),
+                again.expires_at_ms,
+                6
+            )
+            .await
+            .unwrap());
+        let now = pins.read_stored(&key, 7).await.unwrap().expect("pinned");
+        assert_eq!(now.pin, pin("bedrock-claude-sonnet-5"));
+        assert_eq!(now.expires_at_ms, again.expires_at_ms, "its lifetime kept");
+
+        // Nothing to replace once it has expired.
+        assert!(!pins
+            .replace(
+                &key,
+                &now,
+                &pin("bedrock-claude-opus-5"),
+                20 * MINUTE,
+                10 * MINUTE + 2
+            )
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

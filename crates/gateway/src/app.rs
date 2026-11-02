@@ -8801,6 +8801,24 @@ providers:
             ) -> Result<(), tuneloop_core::cache::TableError> {
                 unreachable!("the endpoint never writes")
             }
+            async fn read_stored(
+                &self,
+                _: &PinKey,
+                _: u64,
+            ) -> Result<Option<tuneloop_core::pin::Stored>, tuneloop_core::cache::TableError>
+            {
+                Err(tuneloop_core::cache::TableError("no route to host".into()))
+            }
+            async fn replace(
+                &self,
+                _: &PinKey,
+                _: &tuneloop_core::pin::Stored,
+                _: &tuneloop_core::pin::Pin,
+                _: u64,
+                _: u64,
+            ) -> Result<bool, tuneloop_core::cache::TableError> {
+                unreachable!("the endpoint never writes")
+            }
         }
 
         let app = statusline_app(Arc::new(Broken), Some(branch_tiers()));
