@@ -196,7 +196,15 @@ impl BlobStore for S3BlobStore {
             .key(&key)
             .send()
             .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            .map_err(|e| {
+                // A missing object is the local store's NotFound, so a reader
+                // can tell "no such blob" from "the store failed".
+                if e.as_service_error().is_some_and(|se| se.is_no_such_key()) {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, format!("no blob at {key}"))
+                } else {
+                    std::io::Error::other(e.to_string())
+                }
+            })?;
 
         let compressed = resp
             .body

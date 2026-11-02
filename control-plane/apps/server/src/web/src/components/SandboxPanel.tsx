@@ -8,6 +8,10 @@
  * form. Modal's token secret is never sent back: the form's secret field
  * starts empty, and empty keeps the one stored.
  *
+ * Sandboxes start from our image, which is public, unless the organization
+ * names one of its own; only its own can be private, and only on Modal is it
+ * pulled with a Secret the organization keeps there.
+ *
  * The setup also names the mining model (E7): the model every mining step
  * asks, from those the published configuration serves on a credential of its
  * own. Saving mints a "Mining" key for whoever saves, shown on the Keys page.
@@ -35,7 +39,7 @@ const when = (iso: string) =>
 
 export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChange: (next: SandboxShown) => void }) {
   const [editing, setEditing] = useState(false)
-  const { offered, setup, miningModels } = shown
+  const { offered, defaultBaseImage, setup, miningModels } = shown
 
   if (!setup) {
     return (
@@ -48,7 +52,13 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
           </CardDescription>
         </CardHeader>
         <CardBody>
-          <SandboxForm offered={offered} miningModels={miningModels} setup={null} onSaved={onChange} />
+          <SandboxForm
+            offered={offered}
+            defaultBaseImage={defaultBaseImage}
+            miningModels={miningModels}
+            setup={null}
+            onSaved={onChange}
+          />
         </CardBody>
       </Card>
     )
@@ -61,6 +71,7 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
           <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Sandbox</div>
           <SandboxForm
             offered={offered}
+            defaultBaseImage={defaultBaseImage}
             miningModels={miningModels}
             setup={setup}
             onSaved={(next) => {
@@ -73,9 +84,10 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
       ) : (
         <SandboxSummary
           offered={offered}
+          defaultBaseImage={defaultBaseImage}
           setup={setup}
           onEdit={() => setEditing(true)}
-          onRemoved={() => onChange({ offered, setup: null, miningModels })}
+          onRemoved={() => onChange({ ...shown, setup: null })}
         />
       )}
     </div>
@@ -85,11 +97,13 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
 /** The setup in a line, its last check, and Edit and Remove. */
 function SandboxSummary({
   offered,
+  defaultBaseImage,
   setup,
   onEdit,
   onRemoved,
 }: {
   offered: SandboxProvider[]
+  defaultBaseImage: string
   setup: SandboxSetup
   onEdit: () => void
   onRemoved: () => void
@@ -116,7 +130,7 @@ function SandboxSummary({
         {setup.baseImage}
       </span>
     ) : (
-      'our image'
+      <span title={defaultBaseImage}>our image</span>
     ),
     ...(setup.provider === 'modal' && setup.modalRegistrySecret
       ? [
@@ -185,12 +199,14 @@ function SandboxSummary({
  */
 function SandboxForm({
   offered,
+  defaultBaseImage,
   miningModels,
   setup,
   onSaved,
   onCancel,
 }: {
   offered: SandboxProvider[]
+  defaultBaseImage: string
   miningModels: string[]
   setup: SandboxSetup | null
   onSaved: (next: SandboxShown) => void
@@ -199,6 +215,8 @@ function SandboxForm({
   const [provider, setProvider] = useState<SandboxProvider>(setup?.provider ?? offered[0] ?? 'modal')
   const [tokenId, setTokenId] = useState(setup?.modalTokenId ?? '')
   const [secret, setSecret] = useState('')
+  /** An image of the organization's own, rather than ours. */
+  const [own, setOwn] = useState(Boolean(setup?.baseImage))
   const [baseImage, setBaseImage] = useState(setup?.baseImage ?? '')
   const [registrySecret, setRegistrySecret] = useState(setup?.modalRegistrySecret ?? '')
   const [max, setMax] = useState(String(setup?.maxSandboxes ?? 4))
@@ -220,10 +238,10 @@ function SandboxForm({
           ? {
               modalTokenId: tokenId.trim(),
               ...(secret.trim() ? { modalTokenSecret: secret.trim() } : {}),
-              ...(registrySecret.trim() ? { modalRegistrySecret: registrySecret.trim() } : {}),
+              ...(own && registrySecret.trim() ? { modalRegistrySecret: registrySecret.trim() } : {}),
             }
           : {}),
-        ...(baseImage.trim() ? { baseImage: baseImage.trim() } : {}),
+        ...(own && baseImage.trim() ? { baseImage: baseImage.trim() } : {}),
         maxSandboxes: Number(max),
         miningModel,
       })
@@ -273,16 +291,43 @@ function SandboxForm({
       ) : null}
       <div className="grid gap-4 sm:grid-cols-[1fr_auto]">
         <Field
-          label="Base image (optional)"
+          label="Base image"
           error={fieldError('baseImage')}
-          hint="An image of your own to start sandboxes from, with git, Python, Node, zsh and faketime, as ours has."
+          hint={
+            own
+              ? 'Your own image to start sandboxes from, with git, Python, Node, zsh and faketime, as ours has.'
+              : 'Ours, public: git, Python, Node, zsh and faketime, and nothing to pull it with.'
+          }
         >
-          <Input
-            value={baseImage}
-            onChange={(e) => setBaseImage(e.target.value)}
-            placeholder="Leave empty for ours"
-            className="font-mono text-[13px]"
-          />
+          <div className="flex flex-col gap-2">
+            <div>
+              <Seg
+                options={[
+                  { value: false, label: 'Ours' },
+                  { value: true, label: 'My own' },
+                ]}
+                value={own}
+                onChange={setOwn}
+              />
+            </div>
+            {own ? (
+              <Input
+                value={baseImage}
+                onChange={(e) => setBaseImage(e.target.value)}
+                placeholder="ghcr.io/acme/base:1.2"
+                className="font-mono text-[13px]"
+                aria-label="Your base image"
+              />
+            ) : (
+              <Input
+                value={defaultBaseImage}
+                readOnly
+                disabled
+                className="font-mono text-[13px]"
+                aria-label="Our base image"
+              />
+            )}
+          </div>
         </Field>
         <Field label="Sandboxes at once" error={fieldError('maxSandboxes')} hint="1 to 100.">
           <Input
@@ -296,11 +341,11 @@ function SandboxForm({
           />
         </Field>
       </div>
-      {modal ? (
+      {modal && own ? (
         <Field
           label="Registry secret (optional)"
           error={fieldError('modalRegistrySecret')}
-          hint="For a base image in a private registry: the name of a Secret in your Modal workspace that Modal pulls it with. Its keys pick the registry: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_REGION (or AWS_ROLE_ARN and AWS_REGION) for ECR, SERVICE_ACCOUNT_JSON for Google Artifact Registry, REGISTRY_USERNAME and REGISTRY_PASSWORD for any other."
+          hint="If your image is in a private registry: the name of a Secret in your Modal workspace that Modal pulls it with. Its keys pick the registry: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_REGION (or AWS_ROLE_ARN and AWS_REGION) for ECR, SERVICE_ACCOUNT_JSON for Google Artifact Registry, REGISTRY_USERNAME and REGISTRY_PASSWORD for any other."
         >
           <Input
             value={registrySecret}
@@ -333,7 +378,7 @@ function SandboxForm({
       </Field>
       {error && !(error instanceof ApiError && error.fields.length) ? <Alert>{error.message}</Alert> : null}
       <div className="flex gap-2">
-        <Button size="sm" onClick={() => void save()} disabled={busy || !miningModel}>
+        <Button size="sm" onClick={() => void save()} disabled={busy || !miningModel || (own && !baseImage.trim())}>
           {setup ? 'Save' : 'Save sandbox setup'}
         </Button>
         {onCancel ? (

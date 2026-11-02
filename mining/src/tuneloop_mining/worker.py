@@ -73,6 +73,10 @@ from .start import StartError, home_of, resolve
 VERSION = snapshot.VERSION
 VERIFY_VERSION = verify.VERSION
 MAX_FILE = 256 * 1024  # a starting file read for the leakage scan, at most
+# mining/sandbox-image, published, and public: an organization needs no
+# credentials to start from it. `SANDBOX_BASE_IMAGE` names another, as it does
+# to the control plane, which shows it (DEFAULT_BASE_IMAGE in cp-store).
+DEFAULT_BASE_IMAGE = "ghcr.io/tuneloop/sandbox:1"
 
 
 @dataclass
@@ -80,7 +84,7 @@ class Settings:
     database_url: str
     mirror_dir: str = "mirrors"
     # The image sessions start from when an organization names none of its own.
-    base_image: str = ""
+    base_image: str = DEFAULT_BASE_IMAGE
     router: str = "router"
     mirror_every_s: int = 600
     # The gateway the mining model is asked through; none: no drafting.
@@ -89,7 +93,8 @@ class Settings:
     @classmethod
     def from_env(cls) -> Settings:
         return cls(database_url=os.environ["DATABASE_URL"], mirror_dir=os.environ.get("ROUTER_MIRROR_DIR", "mirrors"),
-                   base_image=os.environ.get("SANDBOX_BASE_IMAGE", ""), router=os.environ.get("ROUTER_BIN", "router"),
+                   base_image=os.environ.get("SANDBOX_BASE_IMAGE", "").strip() or DEFAULT_BASE_IMAGE,
+                   router=os.environ.get("ROUTER_BIN", "router"),
                    gateway_url=os.environ.get("TUNELOOP_GATEWAY_URL", ""))
 
 
@@ -498,6 +503,13 @@ def fix_one(conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigK
         return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
 
 
+def record_versions(conn) -> None:
+    """What this worker's claims take, for where each task stands to be read
+    at (`db.record_versions`)."""
+    db.record_versions(conn, snapshot_version=VERSION, draft_version=DRAFT_VERSION, verify_version=VERIFY_VERSION,
+                       max_rounds=fix.MAX_ROUNDS)
+
+
 class Tidy:
     """What no claim does, now and then, busy or not: each ready dataset, in
     turn, takes the tasks already frozen for another that it holds, and is
@@ -512,8 +524,7 @@ class Tidy:
         if not idle and self.last is not None and self.clock() - self.last < self.every:
             return
         self.last = self.clock()
-        for dataset in db.close_datasets(conn, snapshot_version=VERSION, draft_version=DRAFT_VERSION,
-                                         verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS):
+        for dataset in db.close_datasets(conn):
             print(f"dataset {dataset}: done", flush=True)
 
 
@@ -524,6 +535,7 @@ def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = Fa
 
     def loop() -> None:
         conn = db.connect(settings.database_url)
+        record_versions(conn)
         tidy = Tidy()
         while True:
             ds = db.claim_dataset(conn)

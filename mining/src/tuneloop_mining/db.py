@@ -982,64 +982,33 @@ def findings_at(conn: psycopg.Connection, org_id: str, key: str, version: int, v
     return row[0] if row else {}
 
 
-_PROGRESS = """
-select c.task_key, s.status, s.attempts, j.status, j.attempts, v.status, v.verdict, v.attempts, f.status, f.attempts,
-       """ + _ROUNDS + """,
-       -- Frozen, and held by this dataset: a task frozen for another is not one of its ends until it is attached.
-       exists (select 1 from dataset_tasks x join tr_tasks t on t.org_id = x.org_id and t.id = x.task_id
-               where x.org_id = d.org_id and x.dataset_id = d.id and t.task_key = c.task_key)
-from datasets d
-join dataset_sessions ds on ds.org_id = d.org_id and ds.dataset_id = d.id
-join tr_mining_candidates c on c.org_id = d.org_id and c.session_id = ds.session_id
-                           and c.fingerprint = d.fingerprint and c.segmenter_version = d.segmenter_version
-join org_sandbox o on o.org_id = d.org_id
-left join tr_snapshots s on s.org_id = c.org_id and s.key = """ + _SNAPSHOT_KEY.format(version="snapshots") + """
-left join tr_draft_jobs j on j.org_id = c.org_id and j.task_key = c.task_key and j.draft_version = %(drafts)s
-left join tr_latest_drafts ld on ld.org_id = c.org_id and ld.task_key = c.task_key
-left join tr_verifications v on v.org_id = c.org_id and v.task_key = c.task_key and v.version = ld.version
-                            and v.verify_version = %(verify)s
-left join tr_llm_fixes f on f.org_id = c.org_id and f.task_key = c.task_key and f.version = ld.version
-where d.org_id = %(org)s and d.id = %(dataset)s
-"""
+def record_versions(conn: psycopg.Connection, snapshot_version: int, draft_version: int, verify_version: int,
+                    max_rounds: int, max_attempts: int = MAX_ATTEMPTS) -> None:
+    """The versions this worker's claims take, and its limits, for
+    `tr_task_progress` (migration 039) to read each task's rows at: what
+    closing a dataset and the Benchmarks tab both go by. Written as the
+    worker starts."""
+    conn.execute(
+        "insert into tr_mining_versions (one, snapshot_version, draft_version, verify_version, max_rounds, max_attempts) "
+        "values (true, %s, %s, %s, %s, %s) on conflict (one) do update set "
+        "snapshot_version = excluded.snapshot_version, draft_version = excluded.draft_version, "
+        "verify_version = excluded.verify_version, max_rounds = excluded.max_rounds, "
+        "max_attempts = excluded.max_attempts, updated_at = now()",
+        (snapshot_version, draft_version, verify_version, max_rounds, max_attempts))
 
 
-def ended(row: tuple, cap: int, max_rounds: int) -> bool:
-    """Whether a task has come to an end, at whichever stage it stopped: frozen,
-    dropped, out of tries, or judged fix with no rounds left or a fix that
-    applied nothing. A task replaced by a span fix isn't one any more."""
-    (_, snap, snap_n, drafted, draft_n, verified, verdict, verify_n, fixed, fix_n, rounds, frozen) = row
-    gave_up = lambda status, n: status == "failed" and (n or 0) >= cap
-    if frozen:
-        return True
-    for status, n, final in ((snap, snap_n, "dropped"), (drafted, draft_n, "dropped")):
-        if status == final or gave_up(status, n):
-            return True
-        if status != "ok":
-            return False
-    if gave_up(verified, verify_n):
-        return True
-    if verified != "ok":
-        return False
-    if verdict != "fix":
-        return verdict == "drop"  # a pass is frozen in the same job; until it is, it is on its way
-    if fixed is None:
-        return rounds >= max_rounds
-    return fixed == "ok" or gave_up(fixed, fix_n)  # a fix that changed something made a version not yet judged
-
-
-def close_datasets(conn: psycopg.Connection, snapshot_version: int, draft_version: int, verify_version: int,
-                   max_rounds: int, cap_attempts: int = MAX_ATTEMPTS) -> list[str]:
+def close_datasets(conn: psycopg.Connection) -> list[str]:
     """Attach to the ready datasets the tasks frozen for another that they
     lack (`attach_frozen`), which may fill some; then mark done each ready
-    dataset every one of whose tasks has come to an end, short of its size. A
-    frozen task is an end only for a dataset that holds it, so one that turned
-    ready after the attaching is left for the next pass. The datasets that
-    became done."""
+    dataset every one of whose tasks has come to an end (`tr_task_progress`),
+    short of its size. A frozen task is an end only for a dataset that holds
+    it, so one that turned ready after the attaching is left for the next
+    pass. The datasets that became done."""
     done = attach_frozen(conn)
     for org, dataset in conn.execute("select org_id, id from datasets where status = 'ready'").fetchall():
-        rows = conn.execute(_PROGRESS, {"org": org, "dataset": dataset, "snapshots": snapshot_version,
-                                        "drafts": draft_version, "verify": verify_version}).fetchall()
-        if all(ended(r, cap_attempts, max_rounds) for r in rows):
+        (every,) = conn.execute("select coalesce(bool_and(ended), true) from tr_task_progress "
+                                "where org_id = %s and dataset_id = %s", (org, dataset)).fetchone()
+        if every:
             conn.execute("update datasets set status = 'done', done_at = now() where org_id = %s and id = %s "
                          "and status = 'ready'", (org, dataset))
             done.append(dataset)

@@ -649,6 +649,8 @@ export interface TranscriptTool {
 
 export interface TranscriptTurn {
   role: 'user' | 'assistant' | 'system'
+  /** A prompt's: the captured request that first carried it. */
+  requestId?: string
   ts?: string
   sidechain: boolean
   agentId?: string
@@ -739,10 +741,41 @@ export interface DatasetListItem {
   drafted: number
   /** Frozen tasks it holds: at most `size`, fewer when it was done short. */
   tasks: number
+  /** Those frozen tasks by type. */
+  byType: Record<string, number>
 }
 
-/** A candidate task: a run of one thread's turns with one `task_type`. */
-export interface DatasetCandidate {
+/** A frozen task a dataset holds. */
+export interface DatasetTask {
+  id: string
+  title: string
+  taskType: string
+  complexity: string | null
+  repo: string
+  sessionId: string
+  /** `main`, or the subagent whose run it is. */
+  agentId: string
+  turns: number | null
+  verdict: string | null
+  frozenAt: string
+}
+
+/** The first stage a task has not done (`tr_task_progress`, migration 039). */
+export type TaskStage = 'snapshot' | 'draft' | 'verify' | 'fix' | 'freeze' | 'frozen'
+/** What came of it there. */
+export type TaskStatus =
+  | 'waiting'
+  | 'running'
+  | 'retrying'
+  | 'gave_up'
+  | 'dropped'
+  | 'out_of_rounds'
+  | 'unchanged'
+  | 'frozen'
+
+/** One of a dataset's tasks in mining: a candidate, or a span a fix made of one, and where it stands. */
+export interface TaskProgress {
+  taskKey: string
   sessionId: string
   agentId: string
   firstRequestId: string
@@ -750,7 +783,24 @@ export interface DatasetCandidate {
   turns: number
   taskType: string
   labels: Record<string, string>
+  origin: 'labels' | 'fix'
   firstPrompt: string | null
+  stage: TaskStage
+  status: TaskStatus
+  ended: boolean
+  /** Why, from the stage it stands at. */
+  reasons: string[]
+  /** A verifier's drop: the failed drop checks and the criteria judged drop. */
+  droppedBy: string[] | null
+  verdictSummary: string | null
+  /** The frozen task, once this dataset holds it. */
+  taskId: string | null
+}
+
+export interface DatasetDetail {
+  dataset: DatasetListItem
+  tasks: DatasetTask[]
+  progress: TaskProgress[]
 }
 
 export interface NewDataset {
@@ -764,9 +814,159 @@ export interface NewDataset {
 
 export const datasets = {
   list: () => api.get<{ datasets: DatasetListItem[] }>('/api/datasets'),
-  get: (id: string) =>
-    api.get<{ dataset: DatasetListItem; candidates: DatasetCandidate[] }>(`/api/datasets/${encodeURIComponent(id)}`),
+  get: (id: string) => api.get<DatasetDetail>(`/api/datasets/${encodeURIComponent(id)}`),
   create: (input: NewDataset) => api.post<{ dataset: DatasetListItem }>('/api/datasets', input),
+}
+
+// ---- Frozen tasks -------------------------------------------------------------
+// The server's `packages/store/src/tasks.ts`. The parts mining defines are its
+// own, in its snake_case (`mining/src/tuneloop_mining/spec.py`, `freeze.py`).
+
+/** A later user message the replay plays. */
+export interface ReplayMessage {
+  request_id: string
+  user: string
+  replying_to: string
+  answers: Array<{ question: string; answer: string }>
+}
+
+/** An outside call recorded for playback. */
+export interface CapturedCall {
+  tool_id: string
+  turn: number | null
+  in_task: boolean
+  kind: string
+  detail: string
+  write: boolean
+  state_dependent: boolean
+  error: boolean
+  call: string
+  result_chars: number
+  /** Why its output is never played back, or "". */
+  withheld: string
+  input: string | null
+  input_blob: string | null
+  output_blob: string | null
+  output_chars: number
+  found: boolean
+}
+
+export interface TaskReference {
+  kind: 'code' | 'text' | 'claims' | 'review'
+  status: string
+  data: Record<string, unknown>
+}
+
+export interface TaskVerification {
+  verdict: string | null
+  verify_version: number | null
+  model: string | null
+  summary: string | null
+  criteria: Record<string, string>
+  complexity: { level: string; why: string } | null
+  task_type: { type: string; why: string } | null
+}
+
+export interface FrozenTask {
+  id: string
+  title: string
+  taskType: string
+  complexity: string | null
+  labels: Record<string, string>
+  repo: string
+  harness: string | null
+  frozenAt: string
+  frozenBy: string
+  taskKey: string
+  source: { sessionId: string; agentId: string; firstRequestId: string; lastRequestId: string; turns: number }
+  input: string
+  inputIssues: Array<{ kind: string; detail: string }>
+  replay: ReplayMessage[]
+  cwd: string | null
+  checkouts: Array<{ path: string; repo: string; base: string | null }>
+  started: string | null
+  snapshot: { provider: string | null; ref: string | null }
+  capturedCalls: CapturedCall[]
+  reference: TaskReference
+  verification: TaskVerification | null
+}
+
+export interface StartingState {
+  checkouts: Array<{ path: string; files: number; deleted: number }>
+  outside: string[]
+  skipped: string[]
+  uncertainFiles: string[]
+}
+
+export interface Criterion {
+  verdict: string
+  evidence: string[]
+  fixes: Array<{ action: string; detail: string; turns: number[] }>
+}
+
+interface Step {
+  taskKey: string
+  at: string
+}
+
+export type ProvenanceStep =
+  | (Step & {
+      kind: 'draft'
+      status: string
+      stages: string[]
+      model: string | null
+      inputTokens: number
+      outputTokens: number
+      seconds: number | null
+      reasons: string[]
+    })
+  | (Step & {
+      kind: 'verify'
+      version: number
+      verifyVersion: number
+      status: string
+      verdict: string | null
+      model: string | null
+      inputTokens: number
+      outputTokens: number
+      seconds: number | null
+      reasons: string[]
+    })
+  | (Step & {
+      kind: 'fix'
+      version: number
+      round: number
+      status: string
+      model: string | null
+      inputTokens: number
+      outputTokens: number
+      seconds: number | null
+      reasons: string[]
+      actions: Array<{ action: string; detail: string; turns: number[] }>
+      result: Record<string, unknown>
+      span: { taskKey: string; firstRequestId: string; lastRequestId: string; turns: number } | null
+    })
+  | (Step & { kind: 'freeze'; by: string })
+
+export interface TaskDetail {
+  task: FrozenTask
+  datasets: Array<{ id: string; name: string }>
+  startingState: StartingState | null
+  findings: { summary?: string; criteria?: Record<string, Criterion> } | null
+  provenance: ProvenanceStep[]
+}
+
+/** One of a task's blobs, as text: at most a million characters of it. */
+export interface TaskBlob {
+  text: string
+  bytes: number
+  truncated: boolean
+}
+
+export const tasks = {
+  get: (id: string) => api.get<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`),
+  blob: (id: string, digest: string) =>
+    api.get<TaskBlob>(`/api/tasks/${encodeURIComponent(id)}/blobs/${encodeURIComponent(digest)}`),
 }
 
 // ---- GitHub -----------------------------------------------------------------
@@ -834,9 +1034,9 @@ export interface SandboxSetup {
   modalTokenId: string | null
   /** Whether a Modal token secret is stored. The secret itself is never sent back. */
   hasModalSecret: boolean
-  /** Modal's only: the Secret in the organization's Modal workspace that pulls a private base image. */
+  /** Modal's only, with an image of the organization's own: the Secret in its Modal workspace that pulls it. */
   modalRegistrySecret: string | null
-  /** An image of the organization's own; null starts sandboxes from ours. */
+  /** An image of the organization's own; null starts sandboxes from the deployment's (`defaultBaseImage`). */
   baseImage: string | null
   maxSandboxes: number
   /** The gateway model every mining step asks; null for a setup saved before there was one. */
@@ -852,6 +1052,8 @@ export interface SandboxSetup {
 export interface SandboxShown {
   /** What this deployment offers, then Modal, which every deployment does. */
   offered: SandboxProvider[]
+  /** The image sandboxes start from when an organization names none: ours, public, unless the deployment names another. */
+  defaultBaseImage: string
   setup: SandboxSetup | null
   /** The models mining may ask: the published configuration's, on credentials of its own. */
   miningModels: string[]
@@ -862,9 +1064,9 @@ export interface SandboxInput {
   modalTokenId?: string
   /** Left out, the stored secret is kept. */
   modalTokenSecret?: string
-  /** Left out, a registry image is pulled anonymously. */
+  /** Only with a `baseImage` of the organization's own; left out, it is pulled anonymously. */
   modalRegistrySecret?: string
-  /** Left out, sandboxes start from ours. */
+  /** Left out, sandboxes start from the deployment's. */
   baseImage?: string
   maxSandboxes?: number
   /** One of `miningModels`. */

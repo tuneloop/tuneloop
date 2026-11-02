@@ -160,8 +160,16 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../../migrations/036_modal_registry_secret.sql"),
     ),
     (
+        "037_registry_secret_needs_image",
+        include_str!("../../../migrations/037_registry_secret_needs_image.sql"),
+    ),
+    (
         "038_side_call_sessions",
         include_str!("../../../migrations/038_side_call_sessions.sql"),
+    ),
+    (
+        "039_task_progress",
+        include_str!("../../../migrations/039_task_progress.sql"),
     ),
     (
         "040_recheck_attempt",
@@ -1731,29 +1739,6 @@ mod postgres_backed {
             .expect("publishing");
     }
 
-    /// A dataset row, for a test that needs one to point at. Mining's own
-    /// dataset code moved to `mining/`, and with it the only other caller.
-    async fn dataset_row(
-        store: &Store,
-        org_id: &str,
-        id: &str,
-        since_days: Option<u64>,
-        owners: Option<&[&str]>,
-    ) {
-        let since = since_days
-            .map(|d| std::time::SystemTime::now() - std::time::Duration::from_secs(d * 86_400));
-        let owners: Option<Vec<String>> = owners.map(|o| o.iter().map(|s| s.to_string()).collect());
-        store
-            .client
-            .execute(
-                "insert into datasets (org_id, id, name, created_by, size, since, owners)
-                 values ($1, $2, $2, 'u_owner', 10, $3, $4)",
-                &[&org_id, &id, &since, &owners],
-            )
-            .await
-            .expect("a dataset");
-    }
-
     /// The upgrade as it actually happens: a database that has been running
     /// this gateway, with keys in it, meeting 017-019 for the first time.
     ///
@@ -2454,7 +2439,14 @@ mod postgres_backed {
             )
             .await
             .unwrap();
-        dataset_row(&store, "org_test", "d1", None, None).await;
+        store
+            .client
+            .batch_execute(
+                "insert into datasets (org_id, id, name, created_by, size)
+                     values ('org_test', 'd1', 'd1', 'u_owner', 10)",
+            )
+            .await
+            .expect("a dataset");
         store
             .client
             .batch_execute(
