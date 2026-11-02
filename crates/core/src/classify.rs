@@ -55,7 +55,72 @@ pub struct Turn {
     /// pasted into the body, in a place the extractor was throwing away — see
     /// [`Reference`].
     pub reference: Option<Reference>,
+    /// What the agent has done in this turn so far, in order -- kept for the
+    /// **open** turn only, and empty on every turn before it.
+    ///
+    /// Not in `classify-turns.ts`, which labels a turn once from its ask. A
+    /// re-run on a continuation (docs/classifier-not-enough-data.md) exists
+    /// because the ask was a pointer -- "review PR 85" -- and what decides the
+    /// labels is the thing the agent went and fetched. Without the results the
+    /// re-run would see `gh pr diff 85` and never the diff.
+    ///
+    /// Empty on the request that opens a turn, which has done nothing yet, so
+    /// that request's prompt is what it always was. An earlier turn keeps
+    /// only [`Turn::tool_names`] and [`Turn::assistant_text`], as before: its
+    /// chunk has to be the same bytes however many turns follow it.
+    pub steps: Vec<Step>,
 }
+
+/// One thing the agent did inside the open turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// An assistant message's text, bounded by [`MAX_ASSISTANT_TEXT`].
+    Said(String),
+    /// A tool call: its name, and its input as the wire spelled it, bounded by
+    /// [`MAX_CALL_INPUT`]. The input is what says *which* PR was fetched.
+    Called { name: String, input: String },
+    /// What a tool answered, reminders stripped, cut to its start and end
+    /// inside the turn's [`MAX_TOOL_OUTPUT`].
+    Result(String),
+}
+
+impl Turn {
+    /// How many times the harness has answered the agent's tool calls in this
+    /// turn: the continuation a request is, counted from the body.
+    ///
+    /// A run of results is one round however many calls it answers -- Claude
+    /// Code returns parallel calls in one message, the Responses wire as
+    /// consecutive items -- because it is one request. The opening request is
+    /// round 0. Counted from the conversation rather than kept in a counter,
+    /// so the gateway and `router labels` number a turn's continuations
+    /// alike, and a retried request is the round it was the first time.
+    pub fn rounds(&self) -> u32 {
+        let mut rounds = 0;
+        let mut in_results = false;
+        for step in &self.steps {
+            let result = matches!(step, Step::Result(_));
+            if result && !in_results {
+                rounds += 1;
+            }
+            in_results = result;
+        }
+        rounds
+    }
+}
+
+/// How much of the open turn's tool output survives, in characters: about
+/// 12k tokens at four characters a token, the middle of the 8-16k range the
+/// design gives (docs/classifier-not-enough-data.md §2).
+///
+/// A starting point to measure against the classifier's latency on re-runs,
+/// which are off the request path: a re-run waits on nobody, but a slower one
+/// lands on a later continuation. Shared fairly: a result shorter than its
+/// share keeps all of it, and the rest is split among the long ones.
+pub const MAX_TOOL_OUTPUT: usize = 48_000;
+
+/// How much of one tool call's input survives. Enough for a command line or a
+/// path, which is what says what was fetched; a file the agent wrote is not.
+const MAX_CALL_INPUT: usize = 500;
 
 /// A file an ask named with `@`, and the harness expanded inline.
 ///
@@ -236,8 +301,10 @@ enum Piece {
     /// `extractTurns` assigns rather than appends and an assistant message that
     /// is only a tool call therefore clears the turn's text.
     Assistant(String),
-    /// One tool call.
-    Tool(String),
+    /// One tool call: its name, and its input as the wire spelled it.
+    Tool { name: String, input: String },
+    /// What one tool call answered.
+    Result(String),
     /// An `@`-mentioned file, expanded by the harness. Belongs to the turn
     /// whose ask named it, which is the turn open when it arrives.
     Reference(Reference),
@@ -287,6 +354,12 @@ pub fn extract<'a>(
         if let Some(reference) = turn.reference.as_mut() {
             reference.excerpt = truncate(&reference.excerpt, MAX_REFERENCE);
         }
+        // The open turn's alone; see `Turn::steps`.
+        if index == last {
+            bound_steps(&mut turn.steps);
+        } else {
+            turn.steps = Vec::new();
+        }
     }
 
     Some(TurnContext {
@@ -311,14 +384,23 @@ fn fold(pieces: Vec<Piece>) -> Vec<Turn> {
             }),
             Piece::Assistant(text) => {
                 if let Some(turn) = turns.last_mut() {
+                    if !text.is_empty() {
+                        turn.steps.push(Step::Said(text.clone()));
+                    }
                     turn.assistant_text = text;
                 }
             }
-            Piece::Tool(name) => {
+            Piece::Tool { name, input } => {
                 if let Some(turn) = turns.last_mut() {
                     if !turn.tool_names.contains(&name) {
-                        turn.tool_names.push(name);
+                        turn.tool_names.push(name.clone());
                     }
+                    turn.steps.push(Step::Called { name, input });
+                }
+            }
+            Piece::Result(text) => {
+                if let Some(turn) = turns.last_mut() {
+                    turn.steps.push(Step::Result(text));
                 }
             }
             Piece::Reference(reference) => {
@@ -377,8 +459,16 @@ fn pieces_anthropic(body: &Value) -> Vec<Piece> {
         match message.get("role").and_then(Value::as_str) {
             Some("user") => {
                 // A tool result is the harness answering the model, not a
-                // person asking for something.
+                // person asking for something. What it answered is the open
+                // turn's, for a re-run to read.
                 if has_tool_result(message) {
+                    pieces.extend(
+                        blocks_of(message)
+                            .filter(|b| {
+                                b.get("type").and_then(Value::as_str) == Some("tool_result")
+                            })
+                            .map(|b| Piece::Result(result_text(b.get("content")))),
+                    );
                     continue;
                 }
                 for ask in asks_in(message) {
@@ -392,8 +482,12 @@ fn pieces_anthropic(body: &Value) -> Vec<Piece> {
                 pieces.extend(
                     blocks_of(message)
                         .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
-                        .filter_map(|b| b.get("name").and_then(Value::as_str))
-                        .map(|name| Piece::Tool(name.to_string()))
+                        .filter_map(|b| {
+                            Some(Piece::Tool {
+                                name: b.get("name")?.as_str()?.to_string(),
+                                input: input_text(b.get("input")),
+                            })
+                        })
                         .collect::<Vec<_>>(),
                 );
             }
@@ -455,12 +549,25 @@ fn pieces_responses(body: &Value) -> Vec<Piece> {
                 pieces.extend(asks_in(item).into_iter().map(Piece::Ask));
             }
             // `custom_tool_call` is Codex's grammar-constrained `exec`;
-            // `function_call` is an ordinary one. The `*_output` twins carry no
-            // name and are the harness answering, so they are not turns.
-            Some("function_call" | "custom_tool_call") => {
+            // `function_call` is an ordinary one, its input a JSON string.
+            Some(kind @ ("function_call" | "custom_tool_call")) => {
                 if let Some(name) = item.get("name").and_then(Value::as_str) {
-                    pieces.push(Piece::Tool(name.to_string()));
+                    let input = if kind == "function_call" {
+                        item.get("arguments")
+                    } else {
+                        item.get("input")
+                    };
+                    pieces.push(Piece::Tool {
+                        name: name.to_string(),
+                        input: input_text(input),
+                    });
                 }
+            }
+            // The `*_output` twins carry no name and are the harness
+            // answering, so they are not turns -- but what they answered is
+            // the open turn's.
+            Some("function_call_output" | "custom_tool_call_output") => {
+                pieces.push(Piece::Result(result_text(item.get("output"))));
             }
             // `reasoning` is ciphertext, `additional_tools` is a menu, and
             // neither is a turn.
@@ -493,15 +600,16 @@ fn pieces_chat(body: &Value) -> Vec<Piece> {
                         .into_iter()
                         .flatten()
                         .filter_map(|call| {
-                            call.get("function")?
-                                .get("name")?
-                                .as_str()
-                                .map(str::to_string)
+                            let function = call.get("function")?;
+                            Some(Piece::Tool {
+                                name: function.get("name")?.as_str()?.to_string(),
+                                input: input_text(function.get("arguments")),
+                            })
                         })
-                        .map(Piece::Tool)
                         .collect::<Vec<_>>(),
                 );
             }
+            Some("tool") => pieces.push(Piece::Result(result_text(message.get("content")))),
             _ => {}
         }
     }
@@ -544,6 +652,97 @@ fn has_tool_result(message: &Value) -> bool {
                 .iter()
                 .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
         })
+}
+
+/// A tool call's input as one line of text: a string as it is (a Responses
+/// call's JSON `arguments`, a custom tool's raw input), anything else as
+/// compact JSON (an Anthropic `tool_use`'s object).
+fn input_text(input: Option<&Value>) -> String {
+    match input {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// What a tool answered: a bare string, or the text of each block of a list
+/// (Anthropic's `text`, the Responses wire's `input_text` / `output_text`).
+/// An image contributes nothing. Reminders are stripped, as from an ask.
+fn result_text(content: Option<&Value>) -> String {
+    let text = match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    strip_reminders(&text)
+}
+
+/// Bound the open turn's steps: text and inputs each to their own limit, and
+/// the results together to [`MAX_TOOL_OUTPUT`], each cut to its ends.
+fn bound_steps(steps: &mut [Step]) {
+    for step in steps.iter_mut() {
+        match step {
+            Step::Said(text) => *text = truncate(text, MAX_ASSISTANT_TEXT),
+            Step::Called { input, .. } => *input = truncate(input, MAX_CALL_INPUT),
+            Step::Result(_) => {}
+        }
+    }
+    let lengths: Vec<usize> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Result(text) => Some(text.chars().count()),
+            _ => None,
+        })
+        .collect();
+    let Some(cap) = fair_share(&lengths, MAX_TOOL_OUTPUT) else {
+        return;
+    };
+    for step in steps.iter_mut() {
+        if let Step::Result(text) = step {
+            if text.chars().count() > cap {
+                *text = ends(text, cap);
+            }
+        }
+    }
+}
+
+/// The most any one of `lengths` may keep so that together they fit `budget`,
+/// or `None` when they already do. Water-filling: whatever a short one does
+/// not use is shared among the longer ones.
+fn fair_share(lengths: &[usize], budget: usize) -> Option<usize> {
+    if lengths.iter().sum::<usize>() <= budget {
+        return None;
+    }
+    let mut sorted = lengths.to_vec();
+    sorted.sort_unstable();
+    let mut remaining = budget;
+    for (index, length) in sorted.iter().enumerate() {
+        let share = remaining / (sorted.len() - index);
+        if *length > share {
+            return Some(share);
+        }
+        remaining -= length;
+    }
+    None
+}
+
+/// `text`'s first and last characters, `keep` of them in all, with what was
+/// cut between them said in place. The start of a diff names its files and
+/// the end of a test run says how it went; the middle is where size goes.
+fn ends(text: &str, keep: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let head = keep / 2;
+    let tail = keep - head;
+    format!(
+        "{}\n[... {} characters cut ...]\n{}",
+        chars[..head].iter().collect::<String>(),
+        chars.len() - keep,
+        chars[chars.len() - tail..].iter().collect::<String>(),
+    )
 }
 
 /// Cut on a character boundary, never mid-`char`.
@@ -832,10 +1031,13 @@ impl Question {
     /// continues is the assistant's proposal, not the developer's previous
     /// sentence.
     ///
-    /// The last turn's own assistant text is never emitted, because it belongs
-    /// to the answer being classified rather than to its context. The causal
-    /// rule is therefore structural here rather than something the model is
-    /// trusted to honour.
+    /// The last turn's own assistant text is never emitted as context, because
+    /// it belongs to the answer being classified. On the request that opens a
+    /// turn there is none to emit, so the causal rule is structural rather
+    /// than something the model is trusted to honour. On a continuation the
+    /// open turn renders what the agent has done so far ([`Turn::steps`]):
+    /// that is what a re-run is for, and it is still nothing that happened
+    /// after the request being classified.
     pub fn user_prompt(&self, context: &TurnContext) -> String {
         format!(
             "{}{}{}",
@@ -1239,6 +1441,18 @@ pub fn turn_chunks(context: &TurnContext) -> Vec<String> {
                 "[Referenced file] {}: {}",
                 reference.path, reference.excerpt
             ));
+        }
+        // Only the open turn has steps (`extract` clears the rest), so this
+        // is still a function of turns `0..=k`.
+        if !turn.steps.is_empty() {
+            lines.push("[This turn so far]".to_string());
+            for step in &turn.steps {
+                lines.push(match step {
+                    Step::Said(text) => format!("[Assistant]: {text}"),
+                    Step::Called { name, input } => format!("[Called {name}]: {input}"),
+                    Step::Result(text) => format!("[Result]: {text}"),
+                });
+            }
         }
         chunks.push(lines.join("\n"));
     }
@@ -1977,6 +2191,146 @@ mod tests {
         assert_eq!(anthropic_of(&body), None);
     }
 
+    fn called(id: &str, name: &str, input: Value) -> Value {
+        json!({ "role": "assistant", "content": [
+            { "type": "tool_use", "id": id, "name": name, "input": input },
+        ]})
+    }
+
+    fn answered(id: &str, text: &str) -> Value {
+        json!({ "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": id, "content": text },
+        ]})
+    }
+
+    /// A re-run on a continuation is the point of reading the open turn: the
+    /// ask said "review PR 85", and what decides the labels is what the agent
+    /// fetched. Its calls and their results are rendered under the ask.
+    #[test]
+    fn the_open_turn_is_rendered_with_its_tool_results() {
+        let body = json!({ "messages": [
+            user("review PR 85"),
+            { "role": "assistant", "content": [
+                { "type": "text", "text": "Fetching the PR." },
+                { "type": "tool_use", "id": "t1", "name": "Bash",
+                  "input": { "command": "gh pr diff 85" } },
+            ]},
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "t1", "content": [
+                    { "type": "text", "text": "diff --git a/crates/core/src/pin.rs b/crates/core/src/pin.rs\n<system-reminder>noise</system-reminder>" },
+                ]},
+            ]},
+        ]});
+        let context = anthropic_of(&body).unwrap();
+        assert_eq!(context.turns.len(), 1, "a tool result is still not an ask");
+        assert_eq!(context.turns[0].rounds(), 1);
+        let prompt = user_prompt(&context);
+        let expected = "[User]: review PR 85\n\
+             [This turn so far]\n\
+             [Assistant]: Fetching the PR.\n\
+             [Called Bash]: {\"command\":\"gh pr diff 85\"}\n\
+             [Result]: diff --git a/crates/core/src/pin.rs b/crates/core/src/pin.rs\n\
+             \n\
+             Classify the LAST turn only.";
+        assert!(prompt.ends_with(expected), "{prompt}");
+
+        // The opening request has nothing of the kind, so it is unchanged.
+        let opening = anthropic_of(&json!({ "messages": [user("review PR 85")] })).unwrap();
+        assert_eq!(opening.turns[0].rounds(), 0);
+        assert!(!user_prompt(&opening).contains("[This turn so far]"));
+    }
+
+    /// Only the open turn: an earlier turn is context, rendered as it always
+    /// was, so its chunk is the same bytes however many turns follow.
+    #[test]
+    fn an_earlier_turns_results_stay_out_of_the_prompt() {
+        let body = json!({ "messages": [
+            user("what's in the spool?"),
+            called("t1", "Bash", json!({ "command": "ls spool" })),
+            answered("t1", "SECRET-EARLIER-OUTPUT"),
+            { "role": "assistant", "content": [{ "type": "text", "text": "Two files." }] },
+            user("now review PR 85"),
+            called("t2", "Bash", json!({ "command": "gh pr diff 85" })),
+            answered("t2", "diff --git"),
+        ]});
+        let context = anthropic_of(&body).unwrap();
+        let prompt = user_prompt(&context);
+        assert!(!prompt.contains("SECRET-EARLIER-OUTPUT"), "{prompt}");
+        assert!(!prompt.contains("ls spool"), "{prompt}");
+        assert!(prompt.contains("[Tools used]: Bash\n[Assistant]: Two files."));
+        assert!(prompt.contains("[Result]: diff --git"), "{prompt}");
+        assert!(context.turns[0].steps.is_empty());
+    }
+
+    /// Each result keeps its start and its end, and together they fit the
+    /// open turn's budget. A short result is not cut to pay for a long one.
+    #[test]
+    fn the_open_turns_results_are_cut_to_their_ends_inside_a_budget() {
+        let long = format!("HEAD{}TAIL", "x".repeat(MAX_TOOL_OUTPUT * 3));
+        let body = json!({ "messages": [
+            user("review PR 85"),
+            called("t1", "Bash", json!({ "command": "gh pr view 85" })),
+            answered("t1", "title: Pins carry a recheck"),
+            called("t2", "Bash", json!({ "command": "gh pr diff 85" })),
+            answered("t2", &long),
+        ]});
+        let context = anthropic_of(&body).unwrap();
+        let turn = &context.turns[0];
+        assert_eq!(turn.rounds(), 2);
+        let results: Vec<&str> = turn
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Result(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results[0], "title: Pins carry a recheck");
+        assert!(results[1].starts_with("HEAD"), "{}", &results[1][..40]);
+        assert!(results[1].ends_with("TAIL"));
+        assert!(results[1].contains(" characters cut ...]"));
+        let kept: usize = results.iter().map(|r| r.chars().count()).sum();
+        assert!(kept <= MAX_TOOL_OUTPUT + 64, "{kept}");
+        assert!(
+            kept >= MAX_TOOL_OUTPUT - 64,
+            "the budget is spent, not wasted: {kept}"
+        );
+    }
+
+    /// The same reading on the Responses wire: function calls and their
+    /// outputs are lifted out as sibling items, and parallel calls answered
+    /// together are one round.
+    #[test]
+    fn a_responses_open_turn_is_rendered_with_its_outputs() {
+        let body = json!({ "input": [
+            { "type": "message", "role": "user",
+              "content": [{ "type": "input_text", "text": "fix TICKET-12" }] },
+            { "type": "function_call", "call_id": "c1", "name": "shell",
+              "arguments": "{\"cmd\":\"gh issue view 12\"}" },
+            { "type": "function_call", "call_id": "c2", "name": "shell",
+              "arguments": "{\"cmd\":\"git log -1\"}" },
+            { "type": "function_call_output", "call_id": "c1", "output": "TICKET-12: pins race" },
+            { "type": "function_call_output", "call_id": "c2", "output": "commit abc" },
+            { "type": "custom_tool_call", "call_id": "c3", "name": "exec", "input": "cat pin.rs" },
+            { "type": "custom_tool_call_output", "call_id": "c3",
+              "output": [{ "type": "input_text", "text": "pub struct Pin" }] },
+        ]});
+        let context = responses_of(&body).unwrap();
+        let turn = &context.turns[0];
+        assert_eq!(turn.rounds(), 2);
+        let prompt = user_prompt(&context);
+        assert!(
+            prompt.contains("[Called shell]: {\"cmd\":\"gh issue view 12\"}"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("[Result]: TICKET-12: pins race"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("[Called exec]: cat pin.rs"), "{prompt}");
+        assert!(prompt.contains("[Result]: pub struct Pin"), "{prompt}");
+    }
+
     #[test]
     fn what_the_agent_did_between_two_asks_is_carried() {
         // The whole point of the port. Without the assistant text and the tool
@@ -2291,12 +2645,14 @@ mod tests {
                     assistant_text: "A Rust gateway.".into(),
                     tool_names: vec!["Bash".into()],
                     reference: None,
+                    steps: Vec::new(),
                 },
                 Turn {
                     user_text: "what have I committed today?".into(),
                     assistant_text: String::new(),
                     tool_names: vec![],
                     reference: None,
+                    steps: Vec::new(),
                 },
             ],
         };
