@@ -46,6 +46,7 @@ const app = await buildApp({
   cookieSecure: config.cookieSecure,
   publicOrigin: config.publicOrigin,
   sandboxProviders: config.sandboxProviders,
+  defaultBaseImage: config.defaultBaseImage,
   logLevel: config.logLevel,
 })
 

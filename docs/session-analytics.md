@@ -482,8 +482,9 @@ Designed 2026-10-29.
   signing is in the control plane and the service.
 - **Snapshots, in three steps.**
   1. *Base image:* system dependencies only (git, Python, Node, zsh,
-     faketime), and nothing of ours besides. Ours is published like the
-     router's image; an organization may name its own.
+     faketime), and nothing of ours besides. Ours is public
+     (`ghcr.io/tuneloop/sandbox`), so starting from it needs no credentials;
+     an organization may name its own.
   2. *Session snapshot:* a sandbox from the base image, with network for this
      step only. The repos go in at the session's start commit, from the mirror
      (with their history as of then), so no GitHub token enters the sandbox.
@@ -535,9 +536,11 @@ Designed 2026-10-29.
   an organization's own credentials. On the Benchmarks tab, an owner or admin
   picks one of those (`org_sandbox`), with Modal's token sealed under the
   organization, a base image other than ours if they have one, and a cap on
-  concurrent sandboxes. On Modal, a private base image is pulled with a Secret
-  the organization keeps in its own Modal workspace, named here
-  (`modal_registry_secret`, migration 036): its credentials never leave Modal.
+  concurrent sandboxes. On Modal, an image of their own in a private registry
+  is pulled with a Secret the organization keeps in its own Modal workspace,
+  named here (`modal_registry_secret`, migration 036): its credentials never
+  leave Modal. Ours is public, so a secret goes only with an image of their
+  own (migration 037).
   A dataset can be created once GitHub is connected and a mode is chosen.
 - **Exit:**
   - A task snapshot started again gives the tree the driver left: the same

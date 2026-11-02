@@ -29,3 +29,17 @@ describe('SANDBOX_PROVIDERS', () => {
     expect(() => withProviders('docker,modal')).toThrow(/Modal is always offered/)
   })
 })
+
+describe('SANDBOX_BASE_IMAGE', () => {
+  const withImage = (value: string | undefined) =>
+    loadServerConfig({ DATABASE_URL: 'postgres://cp.test/db', ...(value === undefined ? {} : { SANDBOX_BASE_IMAGE: value }) })
+
+  it('is our published image when unset or empty', () => {
+    expect(withImage(undefined).defaultBaseImage).toBe('ghcr.io/tuneloop/sandbox:1')
+    expect(withImage(' ').defaultBaseImage).toBe('ghcr.io/tuneloop/sandbox:1')
+  })
+
+  it('names a deployment’s own, as the mining service’s does', () => {
+    expect(withImage(' registry.internal/sandbox:7 ').defaultBaseImage).toBe('registry.internal/sandbox:7')
+  })
+})

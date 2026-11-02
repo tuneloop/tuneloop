@@ -3,12 +3,15 @@
  * mined tasks (docs/session-analytics.md, E5 "Setup").
  *
  * - `GET /api/sandbox`: what can be picked (the deployment's providers, then
- *   Modal, and the models mining may ask) and the setup chosen, if any. Never
- *   Modal's secret or the Mining key, only whether one is stored.
+ *   Modal, and the models mining may ask), the image sandboxes start from when
+ *   an organization names none, and the setup chosen, if any. Never Modal's
+ *   secret or the Mining key, only whether one is stored.
  * - `PUT /api/sandbox`: choose, or change, the setup. Modal's secret is sealed
  *   under the organization; left out, the stored one is kept. Modal's registry
  *   secret is only the name of a Secret in the organization's own Modal
- *   workspace, for a private base image; it is kept as given. The mining model
+ *   workspace, for a base image of its own in a private registry; it is kept
+ *   as given with such an image, and dropped with the deployment's, which is
+ *   public. The mining model
  *   is one the published configuration serves on a credential of its own, and
  *   the first save mints a "Mining" key for whoever saves it (`sandbox.ts` in
  *   the store). Every save clears the mining service's last check, so it
@@ -42,6 +45,8 @@ export interface SandboxDeps {
   configKey: MasterKey | null
   /** What this deployment offers, from `SANDBOX_PROVIDERS`. Modal is offered on top. */
   sandboxProviders: readonly DeploymentSandboxProvider[]
+  /** The image sandboxes start from when an organization names none (`SANDBOX_BASE_IMAGE`). */
+  defaultBaseImage: string
 }
 
 /** An empty field is a field left out: the form sends what was typed. */
@@ -103,6 +108,7 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
     if (!canEditConfig(v)) return reply.code(403).send({ error: 'not permitted' })
     return reply.send({
       offered,
+      defaultBaseImage: deps.defaultBaseImage,
       setup: await sandboxSetup(deps.db, v.orgId),
       miningModels: await miningModels(deps.db, v.orgId),
     })
@@ -130,7 +136,12 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
         miningModel: body.miningModel,
         updatedBy: v.userId,
       })
-      return reply.send({ offered, setup, miningModels: await miningModels(deps.db, v.orgId) })
+      return reply.send({
+        offered,
+        defaultBaseImage: deps.defaultBaseImage,
+        setup,
+        miningModels: await miningModels(deps.db, v.orgId),
+      })
     } catch (error) {
       if (!(error instanceof SandboxRefused)) throw error
       return reply.code(400).send({ error: error.message, fields: [{ path: error.field, message: error.message }] })

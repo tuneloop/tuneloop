@@ -7,8 +7,8 @@ Reads its settings from the environment, as the router does: `DATABASE_URL`,
 `TUNELOOP_CONFIG_KEY` (to open an organization's Modal token, Mining key and
 GitHub App key), `TUNELOOP_GATEWAY_URL` (where the mining model is asked;
 unset, nothing is drafted, verified or fixed), `ROUTER_MIRROR_DIR`,
-`ROUTER_BIN` (`router labels`), `SANDBOX_BASE_IMAGE`, the blob store's
-(`blobs.py`) and each provider's (`sandbox/__init__.py`).
+`ROUTER_BIN` (`router labels`), `SANDBOX_BASE_IMAGE` (unset: ours, public),
+the blob store's (`blobs.py`) and each provider's (`sandbox/__init__.py`).
 """
 
 from __future__ import annotations
