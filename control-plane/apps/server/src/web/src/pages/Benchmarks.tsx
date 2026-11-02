@@ -2,9 +2,9 @@
  * Benchmarks: task-mining datasets (docs/session-analytics.md, E7), laid out
  * as enterprise's Benchmark tab is (docs/benchmarks-ui.md).
  *
- * Creating a dataset queues it. Mining picks sessions from its window, labels
- * their turns with the organization's own classifier and segments them into
- * candidate tasks; the mining service then snapshots, drafts, verifies and
+ * Creating a dataset queues it. The mining service picks sessions from its
+ * window, labels their turns with the organization's own classifier and
+ * segments them into candidate tasks, then snapshots, drafts, verifies and
  * freezes them until the dataset holds as many as it asked for (`done`).
  * Replay comes later.
  *

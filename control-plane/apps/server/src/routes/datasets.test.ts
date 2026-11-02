@@ -1,5 +1,5 @@
 /**
- * The Benchmarks tab's datasets: created here, mined by `router mine`.
+ * The Benchmarks tab's datasets: created here, mined by the mining service.
  *
  * Owners and admins create and read them; a member does neither, and another
  * organization's dataset is a 404. What mining wrote is inserted directly, as

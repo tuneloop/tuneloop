@@ -1,0 +1,131 @@
+# The mining service
+
+What the mining service (`mining/`, [`mining.yaml`](mining.yaml); design in
+`docs/session-analytics.md`, E5–E7) needs once, before `deploy/deploy.sh` can
+build and roll it. Every deploy after that builds its image on the router image
+of the same commit and rolls it after the gateway.
+
+Sandboxes run on **Modal**, in each organization's own workspace, unless the
+deployment sets up its own: for Kubernetes sandboxes, add
+[SANDBOXES.md](SANDBOXES.md) to what is here.
+
+## 1. The image's repository
+
+```bash
+aws ecr create-repository --repository-name tuneloop-mining --region <region>
+```
+
+`deploy.sh` pushes `:latest` and `:<commit>`; `mining.yaml` runs `:latest`.
+
+## 2. The service account
+
+The mining service reads session documents from the blob store and writes
+frozen tasks to it, so its ServiceAccount, `tuneloop/mining`, needs the same
+S3 access as the gateway's: Get, Put, Head and List on the blobs bucket.
+With eksctl and IRSA, attach the gateway's policy:
+
+```bash
+eksctl create iamserviceaccount --cluster <cluster> --region <region> \
+  --namespace tuneloop --name mining --role-name tuneloop-mining \
+  --attach-policy-arn arn:aws:iam::<account>:policy/<the gateway's S3 policy> \
+  --approve
+```
+
+This creates the ServiceAccount with its role annotation. Don't apply
+`sandboxes.yaml` for Modal: it is the Kubernetes provider's (a namespace, a
+RuntimeClass, NetworkPolicies and RBAC), and its own `mining` ServiceAccount
+has no role annotation.
+
+The pod reads `DATABASE_URL`, `TUNELOOP_CONFIG_KEY` and `BLOB_S3_BUCKET` from
+`tuneloop-secrets`, as the gateway does.
+
+## 3. The base image
+
+Sandboxes start from ours, `ghcr.io/tuneloop/sandbox:<n>`, which is public:
+nothing to set up. A deployment that mirrors it, or starts from another,
+names it in `SANDBOX_BASE_IMAGE` on both the mining Deployment and the control
+plane (which shows it on the Benchmarks tab). It must be public too, since an
+organization keeps a registry secret only for an image of its own.
+
+A tag is never pushed twice: the image reference is part of every session
+snapshot's key, so new contents get the next number, and every session is
+snapshotted again from it.
+
+## 4. A GitHub App, per organization
+
+Snapshots check repos out from mirrors the service keeps, cloned with the
+organization's GitHub App. An owner or admin registers it in the control
+plane's Settings for their GitHub organization, then installs it on the repos
+to mine.
+
+## 5. The sandbox setup, per organization
+
+On the Benchmarks tab, an owner or admin chooses:
+
+- **Where sandboxes run.** Modal, with a token from their own Modal workspace
+  (Settings → API Tokens). The token's secret is sealed under the organization
+  and never shown again.
+- **The base image.** Ours, or one of their own. On Modal, an image of their
+  own in a private registry is pulled with a **registry secret**: the name of
+  a Secret in that same Modal workspace. Its keys say which registry it is
+  for. For ECR, a pull-only IAM user is enough:
+
+  ```json
+  {
+    "Version": "2012-10-17",
+    "Statement": [
+      {"Effect": "Allow", "Action": "ecr:GetAuthorizationToken", "Resource": "*"},
+      {"Effect": "Allow",
+       "Action": ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"],
+       "Resource": "arn:aws:ecr:<region>:<account>:repository/<their repository>"}
+    ]
+  }
+  ```
+
+  with its access key going straight into Modal, never onto a screen (zsh):
+
+  ```zsh
+  aws iam create-access-key --user-name <the user> \
+    --query 'AccessKey.[AccessKeyId,SecretAccessKey]' --output text | read AKID SAK
+  modal secret create <name> AWS_ACCESS_KEY_ID=$AKID AWS_SECRET_ACCESS_KEY=$SAK AWS_REGION=<region>
+  unset AKID SAK
+  ```
+
+  `AWS_ROLE_ARN` with `AWS_REGION` (Modal's OIDC) works in place of the keys;
+  `SERVICE_ACCOUNT_JSON` is Google Artifact Registry's, and
+  `REGISTRY_USERNAME` with `REGISTRY_PASSWORD` any other registry's.
+- **How many sandboxes at once**, across all its datasets.
+- **The mining model**, one its published configuration serves on a
+  credential of its own. Saving mints a "Mining" key for the admin who saved,
+  and mining's calls show on Usage under it.
+
+About a minute after a save, the mining service checks the setup: the token
+answers, the registry secret exists, and the model answers on the Mining key.
+The tab shows the result.
+
+## Deploys
+
+`deploy.sh` restarts the mining service only when it is idle. A restart
+strands each task in progress until its claim's lease lapses (up to four hours
+for a snapshot), so the script first asks the running pod
+(`python -m tuneloop_mining busy`). A busy one keeps its previous image, and
+the script ends by saying so. Roll it once it's idle:
+
+```bash
+deploy/deploy.sh --only mining --skip-build
+```
+
+`--only mining` alone rebuilds the mining image on the router image already in
+ECR (`:latest`), for a change to `mining/` only.
+
+## The first datasets
+
+Mining starts from rebuilt sessions. A release that bumps the session parser
+(`PARSE_VERSION`) rebuilds every session once, oldest first, so a dataset of
+recent sessions waits for the whole backlog. The sessions worker is
+I/O-bound and safe to run several of; scale it up for the backlog, and back
+to one after (`deploy.sh` resets it too):
+
+```bash
+kubectl -n tuneloop scale deployment/sessions --replicas=3
+```

@@ -19,14 +19,8 @@ use tuneloop_core::store::{ClassifyScope, Snapshot, Store};
 use tuneloop_core::Config;
 
 mod classify;
-// The App's calls and the repo mirror have no caller until `router mine`
-// resolves tasks' starting commits (docs/session-analytics.md, E7).
-#[allow(dead_code)]
-mod github;
 mod http;
-mod mine;
-#[allow(dead_code)]
-mod mirror;
+mod labels;
 mod publish;
 mod sessions;
 
@@ -200,48 +194,21 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
-    /// Bring one organization's repo mirrors up to date through its GitHub
-    /// App, and say what each holds: what `router mine` reads history from.
-    /// See `mirror.rs`.
-    Mirror {
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
-        /// The organization whose GitHub App to use.
-        #[arg(long)]
-        org: String,
-        /// Where the mirrors live.
-        #[arg(long, env = "ROUTER_MIRROR_DIR", default_value = "mirrors")]
-        mirrors: PathBuf,
-        /// Also say which repo holds this commit: a full hash, a short one, or
-        /// a ref.
-        #[arg(long)]
-        commit: Option<String>,
-    },
-    /// Print an installation token for one organization's GitHub App, as
-    /// JSON (`{token, expires_at}`): for the mining service, whose git calls
-    /// fetch from the mirrors. See `github.rs`.
-    GithubToken {
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
-        /// The organization whose GitHub App to use.
-        #[arg(long)]
-        org: String,
-    },
-    /// Mine the datasets the control plane queues: label their sessions with
-    /// each organization's classifier and segment them into candidate tasks.
-    /// See `mine.rs`.
-    Mine {
+    /// Label one organization's sessions with its own classifier and print
+    /// the labels as JSON: what the mining service segments a dataset's
+    /// sessions on. With no sessions, only the question. See `labels.rs`.
+    Labels {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
         /// Where compressed bodies live, when not using S3.
         #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
         blobs: PathBuf,
-        /// How often to look for a dataset when there was none.
-        #[arg(long, default_value_t = 30)]
-        interval_seconds: u64,
-        /// Mine what is waiting, then exit.
+        /// The organization whose classifier to ask.
         #[arg(long)]
-        once: bool,
+        org: String,
+        /// Its sessions to label, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        sessions: Vec<String>,
     },
     /// Delete spool day-files already written durably to Postgres and blobs.
     ///
@@ -365,39 +332,21 @@ async fn main() -> Result<()> {
         return sessions::run(&store, &blobs, &options).await;
     }
 
-    if let Command::Mirror {
-        database_url,
-        org,
-        mirrors,
-        commit,
-    } = &cli.command
-    {
-        return run_mirror(database_url, org, mirrors, commit.as_deref()).await;
-    }
-
-    if let Command::GithubToken { database_url, org } = &cli.command {
-        return run_github_token(database_url, org).await;
-    }
-
-    if let Command::Mine {
+    if let Command::Labels {
         database_url,
         blobs,
-        interval_seconds,
-        once,
+        org,
+        sessions,
     } = &cli.command
     {
-        // Required, as for `classify`: the classifier credentials mining
+        // Required, as for `classify`: the classifier credentials labelling
         // spends are sealed with it.
         let config_key = ConfigKey::from_env().with_context(|| {
             format!("{CONFIG_KEY_ENV} is required: the provider credentials this command spends are sealed with it")
         })?;
         let store = Arc::new(Store::connect(database_url).await?);
         let blobs = Arc::new(open_blobs(blobs).await?);
-        let options = mine::Options {
-            interval: std::time::Duration::from_secs(*interval_seconds),
-            once: *once,
-        };
-        return mine::run(store, blobs, config_key, &options).await;
+        return labels::run(store, blobs, config_key, org, sessions).await;
     }
 
     if let Command::Prune { keep, apply } = &cli.command {
@@ -473,9 +422,7 @@ async fn main() -> Result<()> {
         | Command::Prune { .. }
         | Command::Classify { .. }
         | Command::Sessions { .. }
-        | Command::Mine { .. }
-        | Command::Mirror { .. }
-        | Command::GithubToken { .. } => {
+        | Command::Labels { .. } => {
             unreachable!("handled above")
         }
     }
@@ -1072,79 +1019,6 @@ fn print_json_or_raw(bytes: &[u8]) {
 /// carry on, because nothing is being served and the only cost of skipping is
 /// that its turns stay unlabelled. Not being able to read the organizations at
 /// all is an error: a one-off that labels nothing should say so.
-/// `router mirror`: one organization's mirrors, synced through its App.
-async fn run_mirror(
-    database_url: &str,
-    org_id: &str,
-    root: &std::path::Path,
-    commit: Option<&str>,
-) -> Result<()> {
-    let config_key = ConfigKey::from_env().with_context(|| {
-        format!("{CONFIG_KEY_ENV} is required: the GitHub App's key is sealed with it")
-    })?;
-    let store = Store::connect(database_url).await?;
-    let app = store
-        .github_app(org_id)
-        .await?
-        .with_context(|| format!("{org_id} has not connected GitHub (Settings → GitHub)"))?;
-    let client = http::Client::new();
-    let github = github::Github::new(&client, &app, &config_key, org_id)?;
-    let token = github.token().await?;
-    let repos = github.repos(&token).await?;
-    println!(
-        "{org_id}: GitHub App `{}` on {} reaches {} repo(s)",
-        app.app_slug,
-        app.owner_login,
-        repos.len()
-    );
-
-    let mirrors = mirror::Mirrors::new(root);
-    let mut ready = Vec::new();
-    for (repo, synced) in mirror::sync(&mirrors, org_id, &repos, Some(&token.token)).await {
-        match synced {
-            Ok(m) => {
-                let branch = m
-                    .default_branch()
-                    .await?
-                    .unwrap_or(repo.default_branch.clone());
-                let tip = m.commit(&branch).await?.unwrap_or_else(|| "(empty)".into());
-                println!(
-                    "  {}  {branch} at {tip}  {}",
-                    repo.full_name,
-                    m.path().display()
-                );
-                ready.push(m);
-            }
-            Err(error) => println!("  {}  not mirrored: {error:#}", repo.full_name),
-        }
-    }
-
-    if let Some(rev) = commit {
-        match mirror::holding(&ready, rev).await? {
-            Some((m, sha)) => println!("{rev} is {sha}, in {}", m.path().display()),
-            None => println!("{rev}: no mirrored repo holds it"),
-        }
-    }
-    Ok(())
-}
-
-async fn run_github_token(database_url: &str, org_id: &str) -> Result<()> {
-    let config_key = ConfigKey::from_env().with_context(|| {
-        format!("{CONFIG_KEY_ENV} is required: the GitHub App's key is sealed with it")
-    })?;
-    let store = Store::connect(database_url).await?;
-    let app = store
-        .github_app(org_id)
-        .await?
-        .with_context(|| format!("{org_id} has not connected GitHub (Settings → GitHub)"))?;
-    let client = http::Client::new();
-    let token = github::Github::new(&client, &app, &config_key, org_id)?
-        .token()
-        .await?;
-    println!("{}", github::token_json(&token));
-    Ok(())
-}
-
 async fn run_classifier(
     database_url: &str,
     blobs: &PathBuf,
@@ -1210,6 +1084,16 @@ async fn run_classifier(
             worker.model_id(),
             snapshot.version
         );
+        // One run per organization at a time: task mining's `router labels`
+        // may be labelling its sessions, and the sweep below would hand back
+        // the rows it is mid-flight on.
+        if let Err(error) = store.lock_classifier(&snapshot.org_id).await {
+            eprintln!(
+                "{}  could not take its classifier: {error}",
+                snapshot.org_id
+            );
+            continue;
+        }
         // Rows an interrupted run claimed and never finished. Back on the
         // queue first, so this run can reach them.
         match worker.requeue_running().await {
@@ -1237,6 +1121,12 @@ async fn run_classifier(
                     break;
                 }
             }
+        }
+        if let Err(error) = store.unlock_classifier(&snapshot.org_id).await {
+            eprintln!(
+                "{}  could not let go of its classifier: {error}",
+                snapshot.org_id
+            );
         }
         println!(
             "{}  {} claimed · {} labelled · {} failed · ${:.4}",

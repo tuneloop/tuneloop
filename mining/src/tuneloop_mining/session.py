@@ -16,11 +16,14 @@ from datetime import datetime
 
 _REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S | re.I)
 _TRAILING = re.compile(r"[ \t]+\n")
+# A Fernet token: version byte 0x80 and then a timestamp, in base64.
+_ENCRYPTED = "gAAAAA"
 
 
 class SpanError(Exception):
     """A candidate whose span the document doesn't hold: its first request,
-    or a subagent's spawning call, is missing."""
+    or a subagent's spawning call, is missing, or what the subagent was asked
+    is."""
 
 
 @dataclass
@@ -249,7 +252,7 @@ class Document:
         """The main thread's turns. One opens at a developer's message: a
         user message whose request opened a turn (`openings`, the router's
         own reading, as the segmenter's is). A request that placed several
-        messages opened one turn, at the first (`crates/core/src/mine.rs`),
+        messages opened one turn, at the first (`segment.py`),
         and the turn's text is all of them, as the agent read them. What a
         rewind left is not one."""
         by_id = {c.id: [c] for c in self.calls}
@@ -319,6 +322,11 @@ class Document:
         spawn = next((c for c in self.calls if meta and c.id == meta.get("toolUseId")), None)
         if not spawn or spawn.ts is None:
             raise SpanError(f"subagent {agent_id}'s spawning call is not in the session")
+        # Codex encrypts `spawn_agent`'s message (a Fernet token) and hands the
+        # child its task as encrypted content: what it was asked is nowhere.
+        message = spawn.input.get("message") if isinstance(spawn.input, dict) else None
+        if isinstance(message, str) and message.startswith(_ENCRYPTED):
+            raise SpanError(f"subagent {agent_id}'s task was sent encrypted, so nothing says what it was asked")
         before = [c for c in self.calls if c.ts is not None and c.ts < spawn.ts and c.agent != agent_id]
         task = [c for c in self.calls if c.agent == agent_id]
         isolated = isinstance(spawn.input, dict) and spawn.input.get("isolation") == "worktree"

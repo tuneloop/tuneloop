@@ -63,6 +63,7 @@ const VOCABULARY: Vocabulary = {
     'harness_thread',
     'conversation_summary',
     'away_notification',
+    'guardian_review',
   ],
   wire: ['anthropic_messages', 'openai_responses', 'openai_chat_completions'],
   transport: ['http', 'bedrock'],

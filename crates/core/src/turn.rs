@@ -234,6 +234,15 @@ pub enum HarnessPrompt {
     /// developer ask, it pins: classified on `auto`, and even on named traffic
     /// the writer sets the session's pin to the small model it names.
     AwayNotification,
+    /// Codex's auto-review: a thread of its own that reviews an action waiting
+    /// on approval, stated by the harness as `thread_source: guardian_review`
+    /// (`x-openai-subagent: guardian`). Like `HarnessThread`, named rather
+    /// than inferred.
+    ///
+    /// No call in the session spawns it, so read as a developer ask it was a
+    /// subagent with no spawn: 21 threads in prod (0.165 and 0.166, through
+    /// 2026-11-02), each mined as a `coding:review` task and dropped.
+    GuardianReview,
 }
 
 impl HarnessPrompt {
@@ -244,7 +253,7 @@ impl HarnessPrompt {
     /// reason: `routing.rules` match on these names, and a rule that says
     /// `security_moniter` would otherwise parse, match nothing, route nothing
     /// and look configured — the `NormalizationNotes` failure exactly.
-    pub const ALL: [HarnessPrompt; 9] = [
+    pub const ALL: [HarnessPrompt; 10] = [
         HarnessPrompt::SecurityMonitor,
         HarnessPrompt::NextPromptSuggestion,
         HarnessPrompt::ConversationTitle,
@@ -254,6 +263,7 @@ impl HarnessPrompt {
         HarnessPrompt::HarnessThread,
         HarnessPrompt::ConversationSummary,
         HarnessPrompt::AwayNotification,
+        HarnessPrompt::GuardianReview,
     ];
 
     /// A name from config or a capture, back to the kind.
@@ -295,6 +305,9 @@ impl HarnessPrompt {
             // A 16k-character system prompt of its own over one message: it
             // reads nothing of the conversation's cached prefix.
             HarnessPrompt::AwayNotification => true,
+            // `history_initialization: new`: a history of its own, not a fork
+            // of the developer's.
+            HarnessPrompt::GuardianReview => true,
             HarnessPrompt::NextPromptSuggestion => false,
             HarnessPrompt::SlashCommandEcho => false,
             // Sent on the main thread's conversation, so it reads the
@@ -316,6 +329,7 @@ impl HarnessPrompt {
             HarnessPrompt::HarnessThread => "harness_thread",
             HarnessPrompt::ConversationSummary => "conversation_summary",
             HarnessPrompt::AwayNotification => "away_notification",
+            HarnessPrompt::GuardianReview => "guardian_review",
         }
     }
 }
@@ -865,6 +879,15 @@ fn read_responses<'a>(
         .and_then(|m| m.get("thread_source"))
         .and_then(serde_json::Value::as_str);
 
+    // Codex's auto-review is the harness's on every request of its thread,
+    // its tool loop included: none of it is the developer's turn going on.
+    if source == Some("guardian_review") {
+        return TurnRead {
+            turn: Turn::Harness(HarnessPrompt::GuardianReview),
+            turn_id,
+        };
+    }
+
     if !starts_a_turn(value, source == Some("subagent")) {
         return TurnRead {
             turn: Turn::Continuation,
@@ -1402,7 +1425,8 @@ mod tests {
                 | HarnessPrompt::QuotaProbe
                 | HarnessPrompt::HarnessThread
                 | HarnessPrompt::ConversationSummary
-                | HarnessPrompt::AwayNotification => {}
+                | HarnessPrompt::AwayNotification
+                | HarnessPrompt::GuardianReview => {}
             }
             assert_eq!(HarnessPrompt::parse(prompt.as_str()), Some(prompt));
         }
@@ -1683,6 +1707,35 @@ mod tests {
             br#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"summarise"}]}]}"#,
         );
         assert_eq!(got.turn, Turn::Harness(HarnessPrompt::HarnessThread));
+    }
+
+    /// Codex's auto-review, as captured from 0.165 and 0.166: a thread of its
+    /// own (`x-openai-subagent: guardian`) that reviews an action waiting on
+    /// approval, started by the harness rather than by any call in the
+    /// session. Its tool loop is the review's too, so every request of the
+    /// thread is the harness's, not only its opening.
+    #[test]
+    fn codexs_auto_review_is_the_harness_on_every_request_of_its_thread() {
+        let metadata = r#"{"agent_name":"/root","turn_id":"t-3","history_initialization":"new","parent_thread_id":"s1","subagent_kind":"guardian","thread_source":"guardian_review","turn_trigger":"guardian_review"}"#;
+        let header = |name: &str| (name == "x-codex-turn-metadata").then_some(metadata);
+        let opening = read(
+            Wire::OpenaiResponses,
+            header,
+            br#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Review the action below."}]}]}"#,
+        );
+        assert_eq!(opening.turn, Turn::Harness(HarnessPrompt::GuardianReview));
+        let tool_loop = read(
+            Wire::OpenaiResponses,
+            header,
+            br#"{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Review the action below."}]},
+                        {"type":"function_call","name":"exec_command","arguments":"{}","call_id":"c1"},
+                        {"type":"function_call_output","call_id":"c1","output":"ok"}]}"#,
+        );
+        assert_eq!(tool_loop.turn, Turn::Harness(HarnessPrompt::GuardianReview));
+        assert!(
+            HarnessPrompt::GuardianReview.has_own_lineage(),
+            "a new history of its own, so it reads nothing of the developer's prefix"
+        );
     }
 
     /// Codex 0.162, captured: a subagent's result comes back to the waiting

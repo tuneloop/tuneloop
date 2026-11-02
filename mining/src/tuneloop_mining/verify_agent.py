@@ -310,13 +310,53 @@ def _mark(messages: list[dict]) -> None:
         last[-1]["cache_control"] = {"type": "ephemeral"}
 
 
+def problem(value, schema: dict, at: str = "") -> str | None:
+    """The first way `value` breaks `schema`, or None. The subset of JSON
+    Schema the tools here are written in: objects, arrays, strings, integers
+    and enums. A required list may be left out: every reader of a verdict takes
+    an absent one for an empty one, and half the verdicts prod accepted leave
+    out a passing criterion's fixes."""
+    where = f"{at}: " if at else ""
+    kind = schema.get("type")
+    if kind == "object":
+        if not isinstance(value, dict):
+            return f"{where}not an object"
+        props = schema.get("properties") or {}
+        for key in schema.get("required") or []:
+            if key not in value and (props.get(key) or {}).get("type") != "array":
+                return f"{where}{key} is missing"
+        for key, sub in props.items():
+            if key in value and (found := problem(value[key], sub, f"{at}.{key}" if at else key)):
+                return found
+        if schema.get("additionalProperties") is False:
+            extra = next((k for k in value if k not in props), None)
+            if extra is not None:
+                return f"{where}{extra} is not a field"
+        return None
+    if kind == "array":
+        if not isinstance(value, list):
+            return f"{where}not a list"
+        return next((found for i, item in enumerate(value)
+                     if (found := problem(item, schema.get("items") or {}, f"{at}[{i}]"))), None)
+    if kind == "string" and not isinstance(value, str):
+        return f"{where}not a string"
+    if kind == "integer" and (not isinstance(value, int) or isinstance(value, bool)):
+        return f"{where}not an integer"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{where}{value!r} is not one of {', '.join(schema['enum'])}"
+    return None
+
+
 def judge(model, box, *, max_turns: int = MAX_TURNS, effort: str = "high", max_tokens: int = 32000) -> Judged:
     """The verifier's conversation, to its verdict. Past `max_turns` it is told
     to answer, and a command it still asks for is not run; the tools stay as
     they were, so every turn reads the conversation before it from the cache.
-    One that stops talking without answering is asked once."""
+    One that stops talking without answering is asked once. A verdict that
+    breaks its schema is sent back, once, saying how: the model can garble a
+    call (on 2026-11-02 one wrote its criteria as XML-style parameters in a
+    string), and what reads the verdict trusts its shape."""
     messages = [{"role": "user", "content": [{"type": "text", "text": PROMPT}]}]
-    used, calls, asked, grown = Usage(), 0, False, False
+    used, calls, asked, grown, resent = Usage(), 0, False, False, False
     for turn in range(max_turns + 2):
         over = turn >= max_turns
         if turn == max_turns:
@@ -335,7 +375,19 @@ def judge(model, box, *, max_turns: int = MAX_TURNS, effort: str = "high", max_t
         uses = [b for b in reply.blocks if b.get("type") == "tool_use"]
         answer = next((b for b in uses if b.get("name") == "verdict"), None)
         if answer is not None:
-            return Judged(answer.get("input") or {}, used, messages, turn + 1, calls)
+            broken = problem(answer.get("input"), SCHEMA)
+            if broken is None:
+                return Judged(answer["input"], used, messages, turn + 1, calls)
+            if resent:
+                raise ModelError(f"the verifier's verdict broke its schema twice ({broken})")
+            resent = True
+            messages.append({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": b["id"], "is_error": True,
+                 "content": f"This verdict doesn't match its schema: {broken}. Call verdict again, with every "
+                            "field where the schema puts it."}
+                if b is answer else {"type": "tool_result", "tool_use_id": b["id"], "content": "Not run: call verdict again."}
+                for b in uses]})
+            continue
         if not uses:
             if asked:
                 raise ModelError(f"the verifier never called verdict ({reply.stop_reason})")

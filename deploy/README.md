@@ -28,24 +28,30 @@ Run it whenever a build ends in `denied: Your authorization token has expired`
 or `no basic auth credentials`, then re-run the build command below — the
 build is cached, so the retry goes straight to pushing.
 
-## Two images
+## Three images
 
-The gateway and the control plane are separate images from one repository, and
-`deploy/deploy.sh` builds and rolls both.
+The gateway, the mining service and the control plane are separate images from
+one repository, and `deploy/deploy.sh` builds and rolls all three.
 
 | | Image | Built from | Runs |
 |---|---|---|---|
 | data plane | `tuneloop-router` | `Dockerfile` | `tuneloop-gateway`, `router migrate`, and `router classify` as a one-off Job |
+| data plane | `tuneloop-mining` | `mining/Dockerfile`, on the router image of the same commit | the mining service, with that `router` for labelling turns with each organization's classifier |
 | control plane | `tuneloop-control-plane` | `control-plane/Dockerfile` | the Fastify API + the built SPA, and its own migrator |
 
 Separate because they are separate languages with independent release
-cadences: a change to a form should not roll the data plane. Create the second
-repository once:
+cadences: a change to a form should not roll the data plane. Create the other
+two repositories once:
 
 ```bash
 aws ecr create-repository --repository-name tuneloop-control-plane \
     --region us-east-1 --profile AdministratorAccess-762233744949
+aws ecr create-repository --repository-name tuneloop-mining \
+    --region us-east-1 --profile AdministratorAccess-762233744949
 ```
+
+The mining service needs more than its repository once: see
+[k8s/MINING.md](k8s/MINING.md).
 
 What the two share is one Postgres and one `TUNELOOP_CONFIG_KEY`. That sharing
 *is* the architecture — the control plane seals credentials and publishes
@@ -145,8 +151,10 @@ kubectl rollout status  deployment/control-plane -n tuneloop
 The restart is required, not hygiene: `secretKeyRef` values are injected at
 container start, so a Secret change never reaches a running pod on its own.
 
-Either half alone: `deploy/deploy.sh --only gateway` or
-`--only control-plane`.
+Either half alone: `deploy/deploy.sh --only gateway` (the data plane, mining
+included) or `--only control-plane`. `--only mining` rebuilds and rolls mining
+alone, on the router image already in ECR. Mining is rolled only while idle:
+a busy one keeps its image, and the script ends by saying how to roll it.
 
 ### The control plane goes after the gateway
 

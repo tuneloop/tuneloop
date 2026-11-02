@@ -7,7 +7,7 @@ import subprocess
 import tarfile
 
 from tuneloop_mining import image, toolchain
-from tuneloop_mining.mirror import Mirror
+from tuneloop_mining.mirror import Mirror, Mirrors
 from tuneloop_mining.sandbox.base import Exec, Recorded
 from tuneloop_mining.start import Checkout
 
@@ -22,7 +22,7 @@ def git(d, *a, when=None):
 def mirror(tmp_path, partial=False):
     """main at day 1 and day 5, and a branch `fix` at day 2 and day 6.
 
-    `partial`: the mirror as `router mirror` keeps one, a bare partial clone
+    `partial`: the mirror as `Mirrors.open` keeps one, a bare partial clone
     holding no file contents, which it fetches from its origin when asked."""
     work = tmp_path / "work"
     work.mkdir()
@@ -44,7 +44,7 @@ def mirror(tmp_path, partial=False):
     if partial:
         git(work, "config", "uploadpack.allowFilter", "true")
         git(work, "config", "uploadpack.allowAnySHA1InWant", "true")
-        git(tmp_path, "clone", "-q", "--mirror", "--filter=blob:none", f"file://{work}", str(bare))
+        return Mirrors(tmp_path, "o1").open("acme/r", f"file://{work}"), commits
     else:
         git(tmp_path, "clone", "-q", "--bare", str(work), str(bare))
     return Mirror(bare, "acme/r"), commits

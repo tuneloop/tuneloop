@@ -56,7 +56,7 @@ const WINDOWS: ReadonlyArray<{ value: Win; label: string }> = [
   { value: '90', label: '90d' },
   { value: 'all', label: 'All' },
 ]
-/** Candidates mined per task asked for (crates/cli/src/mine.rs). */
+/** Candidates mined per task asked for (mining/src/tuneloop_mining/mine.py). */
 export const OVERSAMPLE = 2.5
 
 export const mining = (status: DatasetStatus) => status === 'queued' || status === 'running'

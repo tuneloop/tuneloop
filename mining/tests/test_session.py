@@ -76,6 +76,21 @@ def test_a_subagents_task_is_its_own_calls_after_everything_before_its_spawn():
     assert span.isolated
 
 
+def test_a_codex_subagent_whose_task_was_sent_encrypted_is_an_error():
+    """Codex encrypts `spawn_agent`'s message (a Fernet token, `gAAAAA…`) and
+    hands the child its task as encrypted content: every spawn in prod through
+    2026-11-02. Nothing in the session says what the subagent was asked."""
+    d = document()
+    d["source"] = "codex"
+    d["toolCalls"][2] = call("c3", "spawn_agent", "task_spawn",
+                             {"message": "gAAAAABq47JzP_Unaf_xcSD3", "task_name": "review"},
+                             '{"task_name":"/root/review"}', 11)
+    with pytest.raises(SpanError, match="encrypted"):
+        Document(d).span("ag1", "rs", "rs", OPENINGS)
+    d["toolCalls"][2]["input"]["message"] = "Review the change."
+    assert Document(d).span("ag1", "rs", "rs", OPENINGS).spawn.id == "c3", "a task sent in plain text is read"
+
+
 def test_a_task_whose_first_request_is_missing_is_an_error():
     with pytest.raises(SpanError):
         Document(document()).span("main", "nope", "nope", OPENINGS)
