@@ -22,6 +22,7 @@ import {
   type TaskReference,
 } from '@/lib/api'
 import { Alert } from '@/components/ui/misc'
+import { DiffView } from './DiffView'
 import { renderMd } from '@/sessions/markdown'
 import { renderTaskSession } from '@/sessions/task-session'
 import '@/sessions/sessions.css'
@@ -149,7 +150,7 @@ export function TaskPage({
       </Section>
       <SessionSection task={t} />
       <Section id="bmReference" title="Reference" sub={t.reference.kind}>
-        <Reference reference={t.reference} />
+        <Reference taskId={t.id} reference={t.reference} />
       </Section>
       <Section id="bmSandbox" title="Sandbox">
         <Sandbox task={t} state={detail.startingState} />
@@ -240,7 +241,59 @@ function Markdown({ text }: { text: string }) {
   )
 }
 
-function Reference({ reference: ref }: { reference: TaskReference }) {
+/**
+ * One of the task's blobs, read when asked for: what is loading, what failed
+ * (the gateway unreachable, or the blob gone), or its text.
+ */
+function useBlob(taskId: string, digest: string | null, wanted = true) {
+  const [state, setState] = useState<{ text: string; truncated: boolean } | { error: string } | null>(null)
+  useEffect(() => {
+    if (!digest || !wanted || state) return
+    let live = true
+    tasksApi
+      .blob(taskId, digest)
+      .then((b) => live && setState({ text: b.text, truncated: b.truncated }))
+      .catch((e) => live && setState({ error: (e as Error).message }))
+    return () => {
+      live = false
+    }
+  }, [taskId, digest, wanted, state])
+  return state
+}
+
+function Patch({ taskId, digest, files }: { taskId: string; digest: string | null; files: string[] }) {
+  const blob = useBlob(taskId, digest)
+  if (blob && 'text' in blob) {
+    return (
+      <div className="flex flex-col gap-1.5">
+        <DiffView patch={blob.text} />
+        {blob.truncated ? <p className="text-[12.5px] italic text-muted-fg">The patch is cut at a million characters.</p> : null}
+      </div>
+    )
+  }
+  return (
+    <div className="flex flex-col gap-1.5">
+      <TableCard>
+        <ul className="flex flex-col py-1.5 font-mono text-[12.5px]">
+          {files.map((f) => (
+            <li key={f} className="px-3 py-0.5">
+              {f}
+            </li>
+          ))}
+        </ul>
+      </TableCard>
+      <p className="text-[12.5px] italic text-muted-fg">
+        {!digest
+          ? 'No patch was stored.'
+          : blob && 'error' in blob
+            ? `The patch could not be read: ${blob.error}`
+            : 'Loading the patch…'}
+      </p>
+    </div>
+  )
+}
+
+function Reference({ taskId, reference: ref }: { taskId: string; reference: TaskReference }) {
   const data = ref.data
   const files = strings(data.files)
   const claims = Array.isArray(data.claims) ? (data.claims as Array<Record<string, unknown>>) : []
@@ -250,19 +303,8 @@ function Reference({ reference: ref }: { reference: TaskReference }) {
   if (ref.kind === 'code') {
     parts.push(
       <div key="patch" className="flex flex-col gap-1.5">
-        <PartHead>Patch · {plural(files.length, 'file')}</PartHead>
-        <TableCard>
-          <ul className="flex flex-col py-1.5 font-mono text-[12.5px]">
-            {files.map((f) => (
-              <li key={f} className="px-3 py-0.5">
-                {f}
-              </li>
-            ))}
-          </ul>
-        </TableCard>
-        <p className="text-[12.5px] italic text-muted-fg">
-          The patch itself is in the blob store, which this page cannot read yet.
-        </p>
+        <PartHead>Patch</PartHead>
+        <Patch taskId={taskId} digest={str(data.patch_blob) || null} files={files} />
       </div>,
     )
   }
@@ -418,7 +460,7 @@ function Sandbox({ task: t, state }: { task: FrozenTask; state: StartingState | 
           <PartHead>Recorded outside calls · {t.capturedCalls.length}</PartHead>
           <Box>
             {t.capturedCalls.map((c, i) => (
-              <RecordedCall key={c.tool_id || i} call={c} last={i === t.capturedCalls.length - 1} />
+              <RecordedCall key={c.tool_id || i} taskId={t.id} call={c} last={i === t.capturedCalls.length - 1} />
             ))}
           </Box>
         </div>
@@ -427,9 +469,28 @@ function Sandbox({ task: t, state }: { task: FrozenTask; state: StartingState | 
   )
 }
 
-function RecordedCall({ call: c, last }: { call: CapturedCall; last: boolean }) {
+/** A blob's text in a scrolling box, once read; why not, when it cannot be. */
+function BlobText({ blob, what }: { blob: ReturnType<typeof useBlob>; what: string }) {
+  if (!blob) return <span className="italic text-muted-fg">Loading the {what}…</span>
+  if ('error' in blob) return <span className="italic text-muted-fg">The {what} could not be read: {blob.error}</span>
   return (
-    <details className={cn('group', !last && 'border-b border-border')}>
+    <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-control border border-border bg-surface px-2.5 py-1.5 font-mono text-[12px]">
+      {blob.text}
+      {blob.truncated ? '\n… cut at a million characters' : ''}
+    </pre>
+  )
+}
+
+/** A recorded call: its input and output are read from the blob store once it is opened. */
+function RecordedCall({ taskId, call: c, last }: { taskId: string; call: CapturedCall; last: boolean }) {
+  const [open, setOpen] = useState(false)
+  const input = useBlob(taskId, c.input === null ? c.input_blob : null, open)
+  const output = useBlob(taskId, c.output_blob, open)
+  return (
+    <details
+      className={cn('group', !last && 'border-b border-border')}
+      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}
+    >
       <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[12.5px] hover:bg-muted">
         <span className="w-3 shrink-0 text-[10px] text-muted-fg group-open:rotate-90">▶</span>
         <Pill tone="none">{c.kind}</Pill>
@@ -449,15 +510,19 @@ function RecordedCall({ call: c, last }: { call: CapturedCall; last: boolean }) 
             <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-control border border-border bg-surface px-2.5 py-1.5 font-mono text-[12px]">
               {c.input}
             </pre>
+          ) : c.input_blob ? (
+            <BlobText blob={input} what="input" />
           ) : (
-            <span className="italic text-muted-fg">longer than 4,000 characters: in the blob store</span>
+            <span className="italic text-muted-fg">not recorded</span>
           )}
         </div>
         <div>
           <div className="mb-0.5 text-[11px] font-semibold uppercase tracking-[0.05em] text-muted-fg">Output</div>
-          <span className="italic text-muted-fg">
-            {c.found ? `${c.output_chars.toLocaleString()} characters, in the blob store` : 'not found in the session'}
-          </span>
+          {c.output_blob ? (
+            <BlobText blob={output} what="output" />
+          ) : (
+            <span className="italic text-muted-fg">{c.found ? 'not recorded' : 'not found in the session'}</span>
+          )}
         </div>
       </div>
     </details>

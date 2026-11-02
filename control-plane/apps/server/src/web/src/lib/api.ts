@@ -949,8 +949,17 @@ export interface TaskDetail {
   provenance: ProvenanceStep[]
 }
 
+/** One of a task's blobs, as text: at most a million characters of it. */
+export interface TaskBlob {
+  text: string
+  bytes: number
+  truncated: boolean
+}
+
 export const tasks = {
   get: (id: string) => api.get<TaskDetail>(`/api/tasks/${encodeURIComponent(id)}`),
+  blob: (id: string, digest: string) =>
+    api.get<TaskBlob>(`/api/tasks/${encodeURIComponent(id)}/blobs/${encodeURIComponent(digest)}`),
 }
 
 // ---- GitHub -----------------------------------------------------------------
