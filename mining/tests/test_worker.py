@@ -297,6 +297,17 @@ def test_the_setup_check_asks_the_mining_model_once_its_key_has_reached_the_gate
 def test_a_modal_setup_pulls_with_the_registry_secret_it_names(conn):  # noqa: F811
     seed(conn)
     conn.execute("update org_sandbox set provider = 'modal', modal_token_id = 'ak-1', modal_token_secret = %s, "
-                 "modal_registry_secret = 'ecr-pull'", (json.dumps(sealed("as-2", "o1")),))
+                 "base_image = 'acme.example/base:1', modal_registry_secret = 'ecr-pull'",
+                 (json.dumps(sealed("as-2", "o1")),))
     provider = worker.provider_for_setup(db.setup(conn, "o1"), ConfigKey.from_hex(KEY_HEX))
     assert provider.name == "modal" and provider.registry_secret == "ecr-pull"
+
+
+def test_sessions_start_from_our_published_image_unless_the_deployment_names_its_own(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", URL)
+    monkeypatch.delenv("SANDBOX_BASE_IMAGE", raising=False)
+    assert worker.Settings.from_env().base_image == "ghcr.io/tuneloop/sandbox:1"
+    monkeypatch.setenv("SANDBOX_BASE_IMAGE", " ")
+    assert worker.Settings.from_env().base_image == "ghcr.io/tuneloop/sandbox:1"
+    monkeypatch.setenv("SANDBOX_BASE_IMAGE", "registry.internal/sandbox:7")
+    assert worker.Settings.from_env().base_image == "registry.internal/sandbox:7"

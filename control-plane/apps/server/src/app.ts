@@ -12,7 +12,13 @@ import Fastify, { type FastifyError, type FastifyInstance } from 'fastify'
 import fastifyCookie from '@fastify/cookie'
 import fastifyStatic from '@fastify/static'
 import type { BlobReader, MasterKey, Validator } from '@tuneloop/cp-config'
-import { githubClient, type DeploymentSandboxProvider, type GithubClient, type PgHandle } from '@tuneloop/cp-store'
+import {
+  DEFAULT_BASE_IMAGE,
+  githubClient,
+  type DeploymentSandboxProvider,
+  type GithubClient,
+  type PgHandle,
+} from '@tuneloop/cp-store'
 import { registerGuards } from './auth-hook'
 import { registerAuthRoutes } from './routes/auth'
 import { registerConfigRoutes } from './routes/config'
@@ -53,6 +59,8 @@ export interface AppDeps {
    * `SANDBOX_PROVIDERS`; none when absent. Modal is offered on top.
    */
   sandboxProviders?: readonly DeploymentSandboxProvider[]
+  /** The image sandboxes start from when an organization names none; ours when absent. */
+  defaultBaseImage?: string
   logLevel?: string
 }
 
@@ -98,6 +106,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     db: deps.db,
     configKey: deps.configKey ?? null,
     sandboxProviders: deps.sandboxProviders ?? [],
+    defaultBaseImage: deps.defaultBaseImage ?? DEFAULT_BASE_IMAGE,
   })
   registerGithubRoutes(app, {
     db: deps.db,

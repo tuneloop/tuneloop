@@ -38,6 +38,15 @@ export function offeredSandboxProviders(deployment: readonly DeploymentSandboxPr
   return [...new Set<SandboxProvider>([...deployment, 'modal'])]
 }
 
+/**
+ * The image sessions start from when an organization names none of its own:
+ * `mining/sandbox-image`, published. Public, so that no organization needs
+ * credentials to pull it. A deployment names another with
+ * `SANDBOX_BASE_IMAGE`, here and to the mining service alike, and it too must
+ * be public: a registry secret goes only with an organization's own image.
+ */
+export const DEFAULT_BASE_IMAGE = 'ghcr.io/tuneloop/sandbox:1'
+
 /** What the Benchmarks tab shows of a setup. No secret is in it. */
 export interface SandboxSetup {
   provider: SandboxProvider
@@ -46,10 +55,11 @@ export interface SandboxSetup {
   hasModalSecret: boolean
   /**
    * Modal's only: the name of a Secret in the organization's own Modal
-   * workspace that pulls a private base image. A name, not a credential.
+   * workspace that pulls its own base image from a private registry. A name,
+   * not a credential. Always null with the deployment's image, which is public.
    */
   modalRegistrySecret: string | null
-  /** An image of the organization's own; null is the deployment's. */
+  /** An image of the organization's own; null is the deployment's (`DEFAULT_BASE_IMAGE`). */
   baseImage: string | null
   maxSandboxes: number
   /** The gateway model id mining asks; null for a setup saved before there was one. */
@@ -69,7 +79,7 @@ export interface SandboxInput {
   modalTokenId: string | null
   /** A new Modal token secret, or null to keep the one stored. Dropped for any other provider. */
   modalTokenSecret: string | null
-  /** Modal's only; dropped for any other provider. */
+  /** Modal's, with an image of the organization's own; dropped otherwise. */
   modalRegistrySecret: string | null
   baseImage: string | null
   maxSandboxes: number
@@ -253,7 +263,7 @@ export async function saveSandboxSetup(
         miningKeyId,
         JSON.stringify(miningKey),
         input.updatedBy,
-        modal ? input.modalRegistrySecret : null,
+        modal && input.baseImage ? input.modalRegistrySecret : null,
       ],
     )
     return shown(row!)

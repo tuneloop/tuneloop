@@ -160,6 +160,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../../../migrations/036_modal_registry_secret.sql"),
     ),
     (
+        "037_registry_secret_needs_image",
+        include_str!("../../../migrations/037_registry_secret_needs_image.sql"),
+    ),
+    (
         "038_side_call_sessions",
         include_str!("../../../migrations/038_side_call_sessions.sql"),
     ),

@@ -9,7 +9,7 @@
  * plane, so the temptation to add "just one" runtime setting here is the
  * temptation to rebuild `router.config.yaml` in a different file format.
  */
-import { DEPLOYMENT_SANDBOX_PROVIDERS, type DeploymentSandboxProvider } from '@tuneloop/cp-store'
+import { DEFAULT_BASE_IMAGE, DEPLOYMENT_SANDBOX_PROVIDERS, type DeploymentSandboxProvider } from '@tuneloop/cp-store'
 
 export interface ServerConfig {
   databaseUrl: string
@@ -52,6 +52,13 @@ export interface ServerConfig {
    * organization's own token, and is offered on top of these everywhere.
    */
   sandboxProviders: DeploymentSandboxProvider[]
+  /**
+   * The image sandboxes start from when an organization names none, shown on
+   * the Benchmarks tab: `SANDBOX_BASE_IMAGE`, the same variable the mining
+   * service starts them from, else ours (`DEFAULT_BASE_IMAGE`). It must be
+   * public: an organization keeps a registry secret only for an image of its own.
+   */
+  defaultBaseImage: string
 
   /**
    * Whether to set `Secure` on the session cookie. On behind TLS, off for
@@ -74,6 +81,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     gatewayUrl: env.TUNELOOP_GATEWAY_URL?.replace(/\/+$/, '') || null,
     configKeyHex: env.TUNELOOP_CONFIG_KEY || null,
     sandboxProviders: parseSandboxProviders(env.SANDBOX_PROVIDERS),
+    defaultBaseImage: env.SANDBOX_BASE_IMAGE?.trim() || DEFAULT_BASE_IMAGE,
     cookieSecure: env.CONTROL_PLANE_COOKIE_INSECURE !== '1',
     logLevel: env.LOG_LEVEL ?? 'info',
   }

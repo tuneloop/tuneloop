@@ -208,6 +208,8 @@ export async function createHarness(
     github?: GithubClient
     /** What the deployment offers for sandboxes; none when absent, as with `SANDBOX_PROVIDERS` unset. */
     sandboxProviders?: DeploymentSandboxProvider[]
+    /** The deployment's base image; ours when absent, as with `SANDBOX_BASE_IMAGE` unset. */
+    defaultBaseImage?: string
     /** The gateway's blob store; none when absent, as with no gateway configured. */
     blobs?: BlobReader
   } = {},
@@ -232,6 +234,7 @@ export async function createHarness(
     logLevel: 'silent',
     ...(options.github ? { github: options.github } : {}),
     ...(options.sandboxProviders ? { sandboxProviders: options.sandboxProviders } : {}),
+    ...(options.defaultBaseImage ? { defaultBaseImage: options.defaultBaseImage } : {}),
     ...(options.blobs ? { blobs: options.blobs } : {}),
   })
   return {
