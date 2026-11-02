@@ -439,29 +439,6 @@ None has come up. The form would reuse `saveGithubApp` and the installation look
 App's permissions through `GET /app` (read-only) before keeping it, since hand-made ones are easy to get
 wrong. The private key would also travel to the admin, by chat or email, which the link avoids.
 
-### `router mine` runs one worker
-`deploy/k8s/mine.yaml` runs one replica with `strategy: Recreate`, so no two workers run at once,
-not even during a deploy. Several would mine datasets in parallel instead of in one line across
-every organization. Three things stand in the way:
-
-- **The lease is renewed only between batches.** A batch labels every turn of five sessions, one
-  classifier call at a time, and can outlast the 30-minute lease. With one worker that is harmless,
-  because renewal compares the lease token, not the clock. With two, another could take the dataset
-  over mid-batch. Renew after every classifier pass and every segmented session instead.
-- **The dataset's own writes do not present the lease.** `session_segmented` and the spend a renewal
-  adds should, so a worker that lost the dataset stops at its next write. Candidates need no check:
-  they belong to a session, and are identical whichever worker writes them.
-- **Every claim starts with an organization-wide sweep** that hands back classifier rows left
-  `running` (`Worker::requeue_running`), as `router classify` does at startup. A second worker in the
-  same organization would hand back the first's rows in flight. The classifier's own note says what
-  replaces it: past one worker per organization "means a claim timestamp rather than a startup
-  sweep", a `classifier_claimed_at` on `requests` that lets a lapsed claim be taken back. The same
-  sweep is why `router mine` and a `router classify` Job should not run at once in one organization.
-
-Until the first of these lands, a batch cut off by a deploy or a crash adds nothing to the
-dataset's `spent_usd`. Its calls are still priced on their requests, and the retry does not pay for
-the labels again.
-
 ### Clients (docs/clients.md)
 - **Chat completions from clients is not supported.** Turns on that wire are never read
   (`turn.rs`), so auto routing classifies nothing, and nothing converts it to Anthropic- or

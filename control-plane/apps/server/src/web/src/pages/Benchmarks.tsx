@@ -1,9 +1,9 @@
 /**
  * Benchmarks: task-mining datasets (docs/session-analytics.md, E7).
  *
- * Creating a dataset queues it. `router mine` picks sessions from its window,
- * labels their turns with the organization's own classifier and segments them
- * into candidate tasks; the mining service then makes tasks of them until the
+ * Creating a dataset queues it. The mining service picks sessions from its
+ * window, labels their turns with the organization's own classifier and
+ * segments them into candidate tasks, then makes tasks of them until the
  * dataset holds as many as it asked for (`done`). The list shows how far it
  * got, and a dataset's page its candidates, by type and complexity. Replay
  * comes later.
@@ -54,7 +54,7 @@ const WINDOWS: ReadonlyArray<{ value: Win; label: string }> = [
 ]
 /** How often a dataset still being mined is read again. */
 const POLL_MS = 4000
-/** Candidates mined per task asked for (crates/cli/src/mine.rs). */
+/** Candidates mined per task asked for (mining/src/tuneloop_mining/mine.py). */
 const OVERSAMPLE = 2.5
 
 const th = 'border-b border-border px-2.5 py-2 text-[12px] font-medium uppercase tracking-[0.05em] text-muted-fg'

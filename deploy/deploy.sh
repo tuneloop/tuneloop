@@ -228,9 +228,10 @@ if do_gateway; then
   run kubectl apply -f deploy/k8s/sessions.yaml
   run kubectl rollout restart deployment/sessions -n "$NAMESPACE"
   run kubectl rollout status deployment/sessions -n "$NAMESPACE" --timeout=5m
-  run kubectl apply -f deploy/k8s/mine.yaml
-  run kubectl rollout restart deployment/mine -n "$NAMESPACE"
-  run kubectl rollout status deployment/mine -n "$NAMESPACE" --timeout=5m
+  # `router mine` is retired: the mining service mines datasets now, and the
+  # router image has no `mine` to run. Removed where it still runs; this line
+  # can go once every cluster has been deployed past it.
+  run kubectl delete deployment/mine -n "$NAMESPACE" --ignore-not-found
 fi
 
 MINING_LEFT=""

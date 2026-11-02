@@ -24,7 +24,7 @@ mod classify;
 #[allow(dead_code)]
 mod github;
 mod http;
-mod mine;
+mod labels;
 #[allow(dead_code)]
 mod mirror;
 mod publish;
@@ -227,21 +227,21 @@ enum Command {
         #[arg(long)]
         org: String,
     },
-    /// Mine the datasets the control plane queues: label their sessions with
-    /// each organization's classifier and segment them into candidate tasks.
-    /// See `mine.rs`.
-    Mine {
+    /// Label one organization's sessions with its own classifier and print
+    /// the labels as JSON: what the mining service segments a dataset's
+    /// sessions on. With no sessions, only the question. See `labels.rs`.
+    Labels {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
         /// Where compressed bodies live, when not using S3.
         #[arg(long, env = "ROUTER_BLOB_DIR", default_value = "blobs")]
         blobs: PathBuf,
-        /// How often to look for a dataset when there was none.
-        #[arg(long, default_value_t = 30)]
-        interval_seconds: u64,
-        /// Mine what is waiting, then exit.
+        /// The organization whose classifier to ask.
         #[arg(long)]
-        once: bool,
+        org: String,
+        /// Its sessions to label, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        sessions: Vec<String>,
     },
     /// Delete spool day-files already written durably to Postgres and blobs.
     ///
@@ -379,25 +379,21 @@ async fn main() -> Result<()> {
         return run_github_token(database_url, org).await;
     }
 
-    if let Command::Mine {
+    if let Command::Labels {
         database_url,
         blobs,
-        interval_seconds,
-        once,
+        org,
+        sessions,
     } = &cli.command
     {
-        // Required, as for `classify`: the classifier credentials mining
+        // Required, as for `classify`: the classifier credentials labelling
         // spends are sealed with it.
         let config_key = ConfigKey::from_env().with_context(|| {
             format!("{CONFIG_KEY_ENV} is required: the provider credentials this command spends are sealed with it")
         })?;
         let store = Arc::new(Store::connect(database_url).await?);
         let blobs = Arc::new(open_blobs(blobs).await?);
-        let options = mine::Options {
-            interval: std::time::Duration::from_secs(*interval_seconds),
-            once: *once,
-        };
-        return mine::run(store, blobs, config_key, &options).await;
+        return labels::run(store, blobs, config_key, org, sessions).await;
     }
 
     if let Command::Prune { keep, apply } = &cli.command {
@@ -473,7 +469,7 @@ async fn main() -> Result<()> {
         | Command::Prune { .. }
         | Command::Classify { .. }
         | Command::Sessions { .. }
-        | Command::Mine { .. }
+        | Command::Labels { .. }
         | Command::Mirror { .. }
         | Command::GithubToken { .. } => {
             unreachable!("handled above")
@@ -1210,6 +1206,16 @@ async fn run_classifier(
             worker.model_id(),
             snapshot.version
         );
+        // One run per organization at a time: task mining's `router labels`
+        // may be labelling its sessions, and the sweep below would hand back
+        // the rows it is mid-flight on.
+        if let Err(error) = store.lock_classifier(&snapshot.org_id).await {
+            eprintln!(
+                "{}  could not take its classifier: {error}",
+                snapshot.org_id
+            );
+            continue;
+        }
         // Rows an interrupted run claimed and never finished. Back on the
         // queue first, so this run can reach them.
         match worker.requeue_running().await {
@@ -1237,6 +1243,12 @@ async fn run_classifier(
                     break;
                 }
             }
+        }
+        if let Err(error) = store.unlock_classifier(&snapshot.org_id).await {
+            eprintln!(
+                "{}  could not let go of its classifier: {error}",
+                snapshot.org_id
+            );
         }
         println!(
             "{}  {} claimed · {} labelled · {} failed · ${:.4}",
