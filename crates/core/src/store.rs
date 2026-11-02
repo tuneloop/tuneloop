@@ -159,6 +159,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "036_modal_registry_secret",
         include_str!("../../../migrations/036_modal_registry_secret.sql"),
     ),
+    (
+        "038_side_call_sessions",
+        include_str!("../../../migrations/038_side_call_sessions.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -1037,6 +1041,14 @@ impl Store {
     /// request on another person's key that names it leaves the row alone, as
     /// `session_turns` leaves it out of the transcript. The same person on
     /// another key -- one rotated mid-session -- is still the session.
+    ///
+    /// A side call, one of the harness's own calls (`harness_prompt_kind`),
+    /// counts toward a session already open and never opens one. Harnesses
+    /// often send them under an id of their own -- Codex its titles, Claude
+    /// Code its rate-limit probes -- and each became a session of one request
+    /// that the rebuild could only refuse, with no main thread to read. Under
+    /// the session's own id, as opencode's titles and Claude Code's captions
+    /// arrive, a side call is part of the session like any request.
     async fn touch_session(&self, record: &CaptureRecord) -> Result<(), StoreError> {
         let (Some(org_id), Some(session_id)) =
             (record.org_id.as_deref(), record.session_id.as_deref())
@@ -1045,16 +1057,28 @@ impl Store {
         };
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(record.received_at_ms);
         let source = crate::session::source_of(record.harness.as_deref());
+        let side_call = record.harness_prompt_kind.is_some();
         // `least` and `greatest`, because the writer drains in completion order
         // and several gateways drain their own spools: a request can land after
         // a newer one. A session with a new request -- however late, since it
         // still makes the session due -- gets its failure count back, since
         // whatever failed may not be what the new request hits.
+        //
+        // The same disorder can write a side call before the request that
+        // opens its session. It opens nothing then, and the rebuild still
+        // reads it, since that reads the session's requests by id rather than
+        // what was counted here -- unless it is the newest of them, when it
+        // waits for a later request to move `last_request_at` past it.
+        //
+        // A side call is offered as a row only when the session has one, so
+        // that it reaches the conflict and its update, never an insert.
         self.client
             .execute(
                 "insert into sessions
                      (org_id, session_id, source, key_id, first_request_at, last_request_at, captures)
-                 values ($1, $2, $3, $4, $5, $5, 1)
+                 select $1, $2, $3, $4, $5, $5, 1
+                  where not $6
+                     or exists (select 1 from sessions where org_id = $1 and session_id = $2)
                  on conflict (org_id, session_id) do update set
                      captures = sessions.captures + 1,
                      first_request_at = least(sessions.first_request_at, excluded.first_request_at),
@@ -1068,7 +1092,14 @@ impl Store {
                                  join api_keys ours on ours.user_id = theirs.user_id
                                 where theirs.id = excluded.key_id and theirs.org_id = sessions.org_id
                                   and ours.id = sessions.key_id and ours.org_id = sessions.org_id)",
-                &[&org_id, &session_id, &source, &record.key_id, &at],
+                &[
+                    &org_id,
+                    &session_id,
+                    &source,
+                    &record.key_id,
+                    &at,
+                    &side_call,
+                ],
             )
             .await
             .map_err(StoreError::Query)?;
@@ -2421,6 +2452,28 @@ mod postgres_backed {
         record
     }
 
+    /// One of the harness's own calls in session `session`, tagged as the
+    /// routing shadow tags it.
+    fn side_call(id: &str, session: &str, age_s: u64, kind: &str) -> CaptureRecord {
+        let mut record = in_session(id, session, age_s);
+        record.turn_kind = Some("harness".into());
+        record.harness_prompt_kind = Some(kind.into());
+        record
+    }
+
+    /// The session's `captures`, or `None` when it has no row.
+    async fn captures_of(store: &Store, session: &str) -> Option<i64> {
+        store
+            .client
+            .query_opt(
+                "select captures from sessions where org_id = 'org_test' and session_id = $1",
+                &[&session],
+            )
+            .await
+            .unwrap()
+            .map(|row| row.get(0))
+    }
+
     fn claim() -> SessionClaim {
         SessionClaim {
             idle: std::time::Duration::from_secs(600),
@@ -2515,6 +2568,188 @@ mod postgres_backed {
             .unwrap()
             .get(0);
         assert_eq!(count, 1);
+    }
+
+    /// A harness's housekeeping under an id of its own -- Codex naming a
+    /// thread, Claude Code reading its rate limits -- is no session of the
+    /// developer's, and a row for it is one the rebuild can only refuse: there
+    /// is no request on the main thread to rebuild. The request itself is
+    /// still written.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_side_call_alone_opens_no_session() {
+        let (store, _schema) = migrated().await;
+        insert(
+            &store,
+            side_call("title", "s_title", 3600, "conversation_title"),
+        )
+        .await;
+        insert(&store, side_call("probe", "s_probe", 3600, "quota_probe")).await;
+
+        assert_eq!(captures_of(&store, "s_title").await, None);
+        assert_eq!(captures_of(&store, "s_probe").await, None);
+        assert!(claimed_ids(&store).await.is_empty());
+        assert_eq!(store.count().await.unwrap(), 2, "both requests are kept");
+    }
+
+    /// Some harnesses send their side calls under the session's own id:
+    /// opencode titles the conversation inside it, and Claude Code's caption
+    /// and suggestion calls ride on the main thread. Those count toward the
+    /// session as any request does, so one written after a rebuild makes the
+    /// session due again and its cost reaches the totals. One written before
+    /// the session's first real request -- the writer drains in completion
+    /// order -- opens nothing, and that request opens the session for both.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_side_call_counts_toward_a_session_already_open() {
+        let (store, _schema) = migrated().await;
+        insert(&store, side_call("title", "s1", 7190, "conversation_title")).await;
+        assert_eq!(captures_of(&store, "s1").await, None, "nothing open yet");
+        insert(&store, in_session("ask", "s1", 7200)).await;
+        assert_eq!(captures_of(&store, "s1").await, Some(1));
+
+        let claimed = store.claim_sessions(&claim()).await.unwrap();
+        assert!(store
+            .finish_session(&claimed[0], 1, &rebuilt())
+            .await
+            .unwrap());
+        assert!(claimed_ids(&store).await.is_empty(), "rebuilt and quiet");
+
+        insert(
+            &store,
+            side_call("suggest", "s1", 3600, "next_prompt_suggestion"),
+        )
+        .await;
+        assert_eq!(captures_of(&store, "s1").await, Some(2));
+        let claimed = store.claim_sessions(&claim()).await.unwrap();
+        assert_eq!(claimed.len(), 1, "due again");
+        let turns = store
+            .session_turns("org_test", "s1", claimed[0].through)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = turns.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["ask", "title", "suggest"]);
+    }
+
+    /// A side call keeps the rule every request keeps: on another person's
+    /// key it leaves the session alone, and on the owner's rotated key it
+    /// counts.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_side_call_on_another_persons_key_leaves_the_session_alone() {
+        let (store, _schema) = migrated().await;
+        alice_rotates_and_bob_names_her_session(&store).await;
+        assert_eq!(
+            captures_of(&store, "s1").await,
+            Some(2),
+            "Bob's ask is not hers"
+        );
+
+        let on = |id: &str, key: &str| {
+            let mut record = side_call(id, "s1", 6000, "activity_summary");
+            record.key_id = Some(key.to_string());
+            record
+        };
+        insert(&store, on("bobs", "k_bob")).await;
+        assert_eq!(captures_of(&store, "s1").await, Some(2));
+        insert(&store, on("alices", "k_alice2")).await;
+        assert_eq!(captures_of(&store, "s1").await, Some(3));
+    }
+
+    /// 038: the sessions a side call opened before the capture writer stopped
+    /// opening them go, and nothing that is anyone's work goes with them. A
+    /// session rebuilt or picked for a dataset is kept whatever its requests,
+    /// as is one with no requests to judge it by; requests are never touched.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn the_sessions_only_side_calls_opened_are_deleted() {
+        let (store, _schema) = migrated().await;
+        insert(
+            &store,
+            side_call("title", "s_title", 3600, "conversation_title"),
+        )
+        .await;
+        insert(&store, side_call("probe", "s_probe", 3600, "quota_probe")).await;
+        insert(&store, side_call("probe2", "s_probe", 3500, "quota_probe")).await;
+        insert(&store, in_session("ask", "s_work", 3600)).await;
+        insert(
+            &store,
+            side_call("suggest", "s_work", 3500, "next_prompt_suggestion"),
+        )
+        .await;
+        insert(
+            &store,
+            side_call("rebuilt", "s_rebuilt", 3600, "quota_probe"),
+        )
+        .await;
+        insert(&store, side_call("picked", "s_picked", 3600, "quota_probe")).await;
+        // The same id in another organization, where it is real work: only
+        // the organization's own requests judge a session.
+        let mut elsewhere = in_session("elsewhere", "s_title", 3600);
+        elsewhere.org_id = Some("org_other".into());
+        insert(&store, elsewhere).await;
+
+        // The rows the capture writer used to open for side calls, and one
+        // with no requests at all.
+        for session in ["s_title", "s_probe", "s_rebuilt", "s_picked", "s_empty"] {
+            store
+                .client
+                .execute(
+                    "insert into sessions (org_id, session_id, source, key_id,
+                                           first_request_at, last_request_at, captures)
+                     values ('org_test', $1, 'claude-code', 'k_test', now(), now(), 1)
+                     on conflict do nothing",
+                    &[&session],
+                )
+                .await
+                .expect("a session as the writer used to open it");
+        }
+        store
+            .client
+            .batch_execute(
+                "insert into session_blobs (org_id, session_id, gz)
+                     values ('org_test', 's_rebuilt', '\\x00')",
+            )
+            .await
+            .unwrap();
+        dataset_row(&store, "org_test", "d1", None, None).await;
+        store
+            .client
+            .batch_execute(
+                "insert into dataset_sessions (org_id, dataset_id, session_id)
+                     values ('org_test', 'd1', 's_picked')",
+            )
+            .await
+            .unwrap();
+        let requests = store.count().await.unwrap();
+
+        let (_, sql) = MIGRATIONS
+            .iter()
+            .find(|(v, _)| v.starts_with("038"))
+            .expect("registered");
+        store.client.batch_execute(sql).await.expect("038");
+
+        let mut left: Vec<(String, String)> = store
+            .client
+            .query("select org_id, session_id from sessions", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        left.sort();
+        let expected: Vec<(String, String)> = [
+            ("org_other", "s_title"),
+            ("org_test", "s_empty"),
+            ("org_test", "s_picked"),
+            ("org_test", "s_rebuilt"),
+            ("org_test", "s_work"),
+        ]
+        .iter()
+        .map(|(org, session)| (org.to_string(), session.to_string()))
+        .collect();
+        assert_eq!(left, expected);
+        assert_eq!(store.count().await.unwrap(), requests);
     }
 
     /// Every client's sessions are rebuilt, not a list of known ones: a client

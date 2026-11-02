@@ -181,6 +181,11 @@ unchanged.
     `rebuild_error`.
   - Whose a session is: the person whose key opened it, fixed then. A request
     on another person's key that names it is not part of it.
+  - What opens one: any request that names it, except a side call
+    (`harness_prompt_kind` set), which only counts toward a session already
+    open. Harnesses send some under an id of their own (Codex's titles,
+    Claude Code's rate-limit probes), and each made a session of one request
+    that the rebuild could only refuse; migration 038 deleted those.
   - `first_prompt`, by enterprise's `firstUserPrompt` rule, applied per text
     block. Not yet: `title`; nothing special-cases the agent's
     title-generation call.
