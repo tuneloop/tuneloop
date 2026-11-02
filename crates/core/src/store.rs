@@ -167,6 +167,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "038_side_call_sessions",
         include_str!("../../../migrations/038_side_call_sessions.sql"),
     ),
+    (
+        "039_task_progress",
+        include_str!("../../../migrations/039_task_progress.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the

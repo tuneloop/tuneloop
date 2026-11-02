@@ -1,3 +1,4 @@
+export * from './blobs'
 export * from './compile'
 export * from './import'
 export * from './public'

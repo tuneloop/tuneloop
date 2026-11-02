@@ -9,6 +9,8 @@
  */
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import {
+  BlobsUnavailable,
+  type BlobReader,
   ConversionRefused,
   MasterKey,
   SourceParseError,
@@ -208,6 +210,8 @@ export async function createHarness(
     sandboxProviders?: DeploymentSandboxProvider[]
     /** The deployment's base image; ours when absent, as with `SANDBOX_BASE_IMAGE` unset. */
     defaultBaseImage?: string
+    /** The gateway's blob store; none when absent, as with no gateway configured. */
+    blobs?: BlobReader
   } = {},
 ): Promise<Harness> {
   const test = await createTestDb()
@@ -231,6 +235,7 @@ export async function createHarness(
     ...(options.github ? { github: options.github } : {}),
     ...(options.sandboxProviders ? { sandboxProviders: options.sandboxProviders } : {}),
     ...(options.defaultBaseImage ? { defaultBaseImage: options.defaultBaseImage } : {}),
+    ...(options.blobs ? { blobs: options.blobs } : {}),
   })
   return {
     app,
@@ -321,4 +326,27 @@ export function as(app: FastifyInstance, session: Session, opts: InjectOptions) 
     ...opts,
     headers: { ...(opts.headers ?? {}), cookie: session.cookie },
   })
+}
+
+/** A stand-in for the gateway's blob store: the blobs it holds, by digest, and a switch for it being down. */
+export interface FakeBlobs extends BlobReader {
+  held: Map<string, string>
+  unavailable: boolean
+  /** Every digest it was asked for, newest last. */
+  asked: string[]
+}
+
+export function fakeBlobs(held: Record<string, string> = {}): FakeBlobs {
+  const fake: FakeBlobs = {
+    held: new Map(Object.entries(held)),
+    unavailable: false,
+    asked: [],
+    async read(digest) {
+      fake.asked.push(digest)
+      if (fake.unavailable) throw new BlobsUnavailable('the fake blob store is down')
+      const text = fake.held.get(digest)
+      return text === undefined ? null : Buffer.from(text)
+    },
+  }
+  return fake
 }

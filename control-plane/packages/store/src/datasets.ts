@@ -6,11 +6,14 @@
  * Creating one queues it. The mining service (mining/) claims it, picks
  * sessions from its window, labels them with the organization's own classifier
  * and segments them into candidate tasks, then snapshots, drafts, verifies and
- * freezes them until the dataset holds the tasks it asked for. Everything else here reads what those wrote.
- * Every query is scoped by organization as well as by id.
+ * freezes them until the dataset holds the tasks it asked for. Everything else
+ * here reads what that wrote: where each task stands is the gateway's
+ * `tr_task_progress` view (039), the one definition the mining worker closes
+ * datasets by. Every query is scoped by organization as well as by id.
  */
 import type { DB } from './db'
 import { newDatasetId } from './ids'
+import { TASK_TITLE } from './tasks'
 
 /** `ready`: its candidates are cut and its tasks being made; `done`: it holds them, or all it could. */
 export type DatasetStatus = 'queued' | 'running' | 'ready' | 'done' | 'failed'
@@ -53,10 +56,46 @@ export interface DatasetListItem {
   drafted: number
   /** Frozen tasks it holds: at most `size`, fewer when it was done short. */
   tasks: number
+  /** Those frozen tasks by type. */
+  byType: Record<string, number>
 }
 
-/** A candidate task: a run of one thread's turns with one `task_type`. */
-export interface DatasetCandidate {
+/** A frozen task a dataset holds, as its Tasks table lists it. */
+export interface DatasetTask {
+  id: string
+  /** The model's title; the first line of its first message when there is none. */
+  title: string
+  taskType: string
+  complexity: string | null
+  repo: string
+  sessionId: string
+  /** `main`, or the subagent whose run it is. */
+  agentId: string
+  turns: number | null
+  /** The verifier's verdict on the version frozen: `pass`. */
+  verdict: string | null
+  frozenAt: string
+}
+
+/** The first stage a task has not done (`tr_task_progress.stage`). */
+export type TaskStage = 'snapshot' | 'draft' | 'verify' | 'fix' | 'freeze' | 'frozen'
+/** What came of it there (`tr_task_progress.status`). */
+export type TaskStatus =
+  | 'waiting'
+  | 'running'
+  | 'retrying'
+  | 'gave_up'
+  | 'dropped'
+  | 'out_of_rounds'
+  | 'unchanged'
+  | 'frozen'
+
+/**
+ * One of a dataset's tasks in mining: a candidate the segmenter cut, or a
+ * span a fix made of one (`origin`), and where it stands.
+ */
+export interface TaskProgress {
+  taskKey: string
   sessionId: string
   /** `main`, or the subagent whose run it is. */
   agentId: string
@@ -66,7 +105,26 @@ export interface DatasetCandidate {
   taskType: string
   /** Every signal's value for the task, `task_type` included. */
   labels: Record<string, string>
+  origin: 'labels' | 'fix'
+  /** The candidate's first prompt; none for a span. */
   firstPrompt: string | null
+  stage: TaskStage
+  status: TaskStatus
+  /** Whether it stops where it stands. */
+  ended: boolean
+  /** Why, from the stage it stands at. */
+  reasons: string[]
+  /** A verifier's drop: the checks that failed with severity drop, and the criteria judged drop. */
+  droppedBy: string[] | null
+  verdictSummary: string | null
+  /** The frozen task, once this dataset holds it. */
+  taskId: string | null
+}
+
+export interface DatasetDetail {
+  dataset: DatasetListItem
+  tasks: DatasetTask[]
+  progress: TaskProgress[]
 }
 
 export interface NewDataset {
@@ -96,40 +154,19 @@ const COLUMNS = `d.id, d.name, d.size, d.status, d.error, d.spent_usd AS "spentU
                                         AND c.fingerprint = d.fingerprint
                                         AND c.segmenter_version = d.segmenter_version
                    WHERE x.org_id = d.org_id AND x.dataset_id = d.id)::int AS candidates,
-                 p.snapshotted, p.drafted,
+                 (SELECT count(*) FROM tr_task_progress p
+                   WHERE p.org_id = d.org_id AND p.dataset_id = d.id AND p.snapshot_status = 'ok')::int AS snapshotted,
+                 (SELECT count(*) FROM tr_task_progress p
+                   WHERE p.org_id = d.org_id AND p.dataset_id = d.id AND p.snapshot_status = 'ok'
+                     AND p.draft_status = 'ok')::int AS drafted,
                  (SELECT count(*) FROM dataset_tasks x
-                   WHERE x.org_id = d.org_id AND x.dataset_id = d.id)::int AS tasks`
+                   WHERE x.org_id = d.org_id AND x.dataset_id = d.id)::int AS tasks,
+                 (SELECT coalesce(jsonb_object_agg(k.task_type, k.n), '{}') FROM (
+                    SELECT t.task_type, count(*)::int AS n FROM dataset_tasks x
+                      JOIN tr_tasks t ON t.org_id = x.org_id AND t.id = x.task_id
+                     WHERE x.org_id = d.org_id AND x.dataset_id = d.id GROUP BY t.task_type) k) AS "byType"`
 
 const CREATOR = `LEFT JOIN users u ON u.id = d.created_by AND u.org_id = d.org_id`
-
-/**
- * What the mining service made of a dataset's tasks, as its claims see them
- * (`tr_mining_candidates`, 035: the candidates and the spans fixes made, less
- * the tasks a span replaced): how many have a task snapshot (`tr_snapshots`,
- * 033) and how many a draft (`tr_draft_jobs`, 034). Each task's newest
- * snapshot made with the organization's provider, as a provider's snapshot is
- * no use to another; a Modal token switch is not told apart, since a
- * snapshot's row does not keep the token. Whether any is left to make is the
- * dataset's own status: `done` once none is.
- */
-const PROGRESS = `LEFT JOIN LATERAL (
-    SELECT count(*) FILTER (WHERE s.status = 'ok')::int AS snapshotted,
-           count(*) FILTER (WHERE s.status = 'ok' AND j.status = 'ok')::int AS drafted
-      FROM dataset_sessions x
-      JOIN tr_mining_candidates c ON c.org_id = x.org_id AND c.session_id = x.session_id
-                                 AND c.fingerprint = d.fingerprint AND c.segmenter_version = d.segmenter_version
-      LEFT JOIN org_sandbox o ON o.org_id = d.org_id
-      LEFT JOIN LATERAL (
-        SELECT s.status FROM tr_snapshots s
-         WHERE s.org_id = c.org_id AND s.session_id = c.session_id AND s.agent_id = c.agent_id
-           AND s.first_request_id = c.first_request_id AND s.last_request_id = c.last_request_id
-           AND s.task_type = c.task_type AND s.provider = o.provider
-         ORDER BY s.created_at DESC LIMIT 1) s ON true
-      LEFT JOIN LATERAL (
-        SELECT j.status FROM tr_draft_jobs j
-         WHERE j.org_id = c.org_id AND j.task_key = c.task_key
-         ORDER BY j.created_at DESC LIMIT 1) j ON true
-     WHERE x.org_id = d.org_id AND x.dataset_id = d.id) p ON true`
 
 interface Row {
   id: string
@@ -153,6 +190,7 @@ interface Row {
   snapshotted: number
   drafted: number
   tasks: number
+  byType: Record<string, number>
 }
 
 const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
@@ -179,6 +217,7 @@ function item(row: Row): DatasetListItem {
     snapshotted: row.snapshotted,
     drafted: row.drafted,
     tasks: row.tasks,
+    byType: row.byType,
   }
 }
 
@@ -196,41 +235,58 @@ export async function createDataset(db: DB, orgId: string, input: NewDataset): P
 /** An organization's datasets, newest first. */
 export async function listDatasets(db: DB, orgId: string): Promise<DatasetListItem[]> {
   const rows = await db.all<Row>(
-    `SELECT ${COLUMNS} FROM datasets d ${CREATOR} ${PROGRESS} WHERE d.org_id = $1 ORDER BY d.created_at DESC, d.id`,
+    `SELECT ${COLUMNS} FROM datasets d ${CREATOR} WHERE d.org_id = $1 ORDER BY d.created_at DESC, d.id`,
     [orgId],
   )
   return rows.map(item)
 }
 
 /**
- * One dataset and its candidates: those of its sessions under the question it
- * was labelled with and the segmenter that cut them. Null when there is none.
+ * One dataset: its frozen tasks, oldest frozen first, and where each of its
+ * tasks stands in mining (`tr_task_progress`): its sessions' candidates under
+ * the question it was labelled with and the segmenter that cut them, and the
+ * spans fixes made of them. Null when there is none.
  */
-export async function loadDataset(
-  db: DB,
-  orgId: string,
-  id: string,
-): Promise<{ dataset: DatasetListItem; candidates: DatasetCandidate[] } | null> {
+export async function loadDataset(db: DB, orgId: string, id: string): Promise<DatasetDetail | null> {
   const row = await db.get<Row>(
-    `SELECT ${COLUMNS} FROM datasets d ${CREATOR} ${PROGRESS} WHERE d.org_id = $1 AND d.id = $2`,
+    `SELECT ${COLUMNS} FROM datasets d ${CREATOR} WHERE d.org_id = $1 AND d.id = $2`,
     [orgId, id],
   )
   if (!row) return null
-  const candidates = await db.all<DatasetCandidate>(
-    `SELECT c.session_id AS "sessionId", c.agent_id AS "agentId",
-            c.first_request_id AS "firstRequestId", c.last_request_id AS "lastRequestId",
-            c.turns, c.task_type AS "taskType", c.labels, c.first_prompt AS "firstPrompt"
-       FROM datasets d
-       JOIN dataset_sessions x ON x.org_id = d.org_id AND x.dataset_id = d.id
-       JOIN tr_candidates c ON c.org_id = x.org_id AND c.session_id = x.session_id
-                           AND c.fingerprint = d.fingerprint
-                           AND c.segmenter_version = d.segmenter_version
-       LEFT JOIN sessions s ON s.org_id = c.org_id AND s.session_id = c.session_id
-      WHERE d.org_id = $1 AND d.id = $2
-      ORDER BY s.started_at DESC NULLS LAST, c.session_id, c.agent_id <> 'main', c.first_request_id`,
+  const tasks = await db.all<DatasetTask & { frozenAt: Date }>(
+    `SELECT t.id, ${TASK_TITLE} AS title, t.task_type AS "taskType", t.labels ->> 'complexity' AS complexity, t.repo,
+            t.session_id AS "sessionId", coalesce(t.host -> 'source' ->> 'agent_id', 'main') AS "agentId",
+            (t.host -> 'source' ->> 'turns')::int AS turns, t.host -> 'verification' ->> 'verdict' AS verdict,
+            t.frozen_at AS "frozenAt"
+       FROM dataset_tasks x
+       JOIN tr_tasks t ON t.org_id = x.org_id AND t.id = x.task_id
+       LEFT JOIN tr_task_titles tt ON tt.org_id = t.org_id AND tt.task_id = t.id
+      WHERE x.org_id = $1 AND x.dataset_id = $2
+      ORDER BY t.frozen_at, t.id`,
     [orgId, id],
   )
-  return { dataset: item(row), candidates }
+  const progress = await db.all<TaskProgress>(
+    `SELECT p.task_key AS "taskKey", p.session_id AS "sessionId", p.agent_id AS "agentId",
+            p.first_request_id AS "firstRequestId", p.last_request_id AS "lastRequestId", p.turns,
+            p.task_type AS "taskType", p.labels, p.origin, c.first_prompt AS "firstPrompt",
+            p.stage, p.status, p.ended, p.reasons, p.dropped_by AS "droppedBy",
+            p.verdict_summary AS "verdictSummary", p.task_id AS "taskId"
+       FROM tr_task_progress p
+       JOIN datasets d ON d.org_id = p.org_id AND d.id = p.dataset_id
+       LEFT JOIN tr_candidates c ON c.org_id = p.org_id AND c.session_id = p.session_id
+                                AND c.fingerprint = d.fingerprint AND c.segmenter_version = d.segmenter_version
+                                AND c.agent_id = p.agent_id AND c.first_request_id = p.first_request_id
+                                AND p.origin = 'labels'
+       LEFT JOIN sessions s ON s.org_id = p.org_id AND s.session_id = p.session_id
+      WHERE p.org_id = $1 AND p.dataset_id = $2
+      ORDER BY s.started_at DESC NULLS LAST, p.session_id, p.agent_id <> 'main', p.first_request_id, p.task_key`,
+    [orgId, id],
+  )
+  return {
+    dataset: item(row),
+    tasks: tasks.map((t) => ({ ...t, frozenAt: new Date(t.frozenAt).toISOString() })),
+    progress,
+  }
 }
 
 /** The ids among `userIds` that are people in the organization. */

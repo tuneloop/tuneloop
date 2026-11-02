@@ -11,6 +11,7 @@ use axum::Router;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
+use tuneloop_core::blob::{AnyBlobStore, BlobRef, BlobStore};
 use tuneloop_core::cache::{self, Anchors, CacheScope, PrefixTable, Warmth};
 use tuneloop_core::capability::{tokens_from_bytes, Capabilities, Demands, THINKING_BINDING_BETA};
 use tuneloop_core::config::Wire;
@@ -84,6 +85,11 @@ pub struct AppState {
     /// handler in this module can reach `AppState`, so putting the master key
     /// here would put it one `?state` away from a `tracing` call.
     pub validator_token: Arc<str>,
+    /// The blob store the capture writer fills, for the control plane to read
+    /// through `/internal/blobs/:digest`: a mined task's patch and its
+    /// recorded calls' outputs (docs/benchmarks-ui.md). `None` where there is
+    /// none to read, as in most tests.
+    pub blobs: Option<Arc<AnyBlobStore>>,
 }
 
 /// The domain-separating label for the validator's bearer token. Changing it
@@ -120,6 +126,9 @@ pub fn router(state: AppState) -> Router {
         .route("/internal/config/vocabulary", get(config_vocabulary))
         .route("/internal/config/parse", post(parse_config_source))
         .route("/internal/config/convert", post(convert_config))
+        // The control plane's reads of what mining stored: a frozen task's
+        // patch, its recorded calls' inputs and outputs.
+        .route("/internal/blobs/{digest}", get(read_blob))
         .fallback(catch_all)
         // axum defaults to a 2MB body limit. Claude Code request bodies pass
         // that routinely, so this would fail on roughly request one.
@@ -269,6 +278,50 @@ async fn config_vocabulary(State(state): State<AppState>, headers: HeaderMap) ->
         return refusal;
     }
     axum::Json(tuneloop_core::validate::vocabulary()).into_response()
+}
+
+/// One blob, by its sha256, decompressed, for the control plane
+/// (docs/benchmarks-ui.md): a frozen task's patch, or a recorded call's input
+/// or output, which mining stores here and the task page shows.
+///
+/// **Anyone holding the token reads any blob.** Blobs are addressed by content,
+/// not by organization, so the gateway cannot scope a read; the control plane
+/// does, asking only for digests its own organization's rows name. Only a
+/// digest is a name: the local store builds a path from it.
+async fn read_blob(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(digest): axum::extract::Path<String>,
+) -> Response {
+    if let Some(refusal) = internal_caller(&state, &headers) {
+        return refusal;
+    }
+    let is_digest = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !is_digest {
+        return bad_request("a blob is named by its sha256, in lowercase hex");
+    }
+    let Some(blobs) = state.blobs.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::error::api_error("api_error", "this gateway has no blob store to read"),
+        )
+            .into_response();
+    };
+    match blobs.get(&BlobRef::from_digest(digest)).await {
+        Ok(bytes) => (
+            [(http::header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => not_found("no such blob"),
+        Err(e) => {
+            tracing::warn!(error = %e, "reading a blob for the control plane failed");
+            upstream_unreachable("the blob store could not be read")
+        }
+    }
 }
 
 /// The refusal for a caller that does not hold the derived validator token, or
@@ -3671,6 +3724,7 @@ mod tests {
                 capture: Some(capture),
                 health: Arc::new(LocalHealth::new()),
                 validator_token: TEST_VALIDATOR_TOKEN.into(),
+                blobs: None,
             },
             rx,
         )
@@ -5079,6 +5133,7 @@ providers:
                 capture: None,
                 health: Arc::new(LocalHealth::new()),
                 validator_token: TEST_VALIDATOR_TOKEN.into(),
+                blobs: None,
             });
             async move {
                 use tower::ServiceExt;
@@ -5180,6 +5235,7 @@ providers:
             capture: Some(capture),
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         let request = http::Request::builder()
             .method("POST")
@@ -5277,6 +5333,7 @@ providers:
             capture: Some(capture),
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         let request = http::Request::builder()
             .method("POST")
@@ -5344,6 +5401,7 @@ providers:
             capture: Some(capture),
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         let request = http::Request::builder()
             .method("POST")
@@ -5405,6 +5463,7 @@ providers:
             capture: None,
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         let request = http::Request::builder()
             .method("POST")
@@ -5506,6 +5565,7 @@ providers:
             capture: Some(capture),
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         let request = http::Request::builder()
             .method("POST")
@@ -5584,6 +5644,7 @@ providers:
             capture: Some(capture),
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         let sent = serde_json::json!({
             "model": "meta/m",
@@ -5705,6 +5766,7 @@ providers:
             capture: Some(capture),
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         for (path, body) in [
             (
@@ -5800,6 +5862,7 @@ providers:
             capture: Some(capture),
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         let request = http::Request::builder()
             .method("POST")
@@ -5996,6 +6059,7 @@ providers:
                 capture: None,
                 health: Arc::new(LocalHealth::new()),
                 validator_token: TEST_VALIDATOR_TOKEN.into(),
+                blobs: None,
             });
             let request = http::Request::builder()
                 .method("POST")
@@ -6092,6 +6156,7 @@ providers:
             capture: None,
             health: health.clone(),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         (app, asked, health, server)
     }
@@ -6209,6 +6274,7 @@ providers:
             capture: None,
             health: health.clone(),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
 
         assert_eq!(ask_for(&app, "m").await, StatusCode::OK);
@@ -6281,6 +6347,7 @@ providers:
             capture: Some(capture),
             health: health.clone(),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
 
         assert_eq!(
@@ -6391,6 +6458,7 @@ aliases:
             capture: None,
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         (app, sent, server)
     }
@@ -6594,6 +6662,7 @@ routing:
             capture: None,
             health: health.clone(),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         (app, sent, server, health)
     }
@@ -6796,6 +6865,7 @@ providers:
             capture: Some(capture),
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
         (app, seen, records, server)
     }
@@ -7556,6 +7626,7 @@ providers:
             capture: None,
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         })
     }
 
@@ -7573,6 +7644,7 @@ providers:
             capture: None,
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         })
     }
 
@@ -7607,6 +7679,112 @@ providers:
             .to_bytes();
         let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, json)
+    }
+
+    /// A gateway whose blob store is `blobs`, for the control plane's reads of it.
+    fn blob_app(blobs: Option<AnyBlobStore>) -> Router {
+        router(AppState {
+            orgs: Orgs::default(),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: blobs.map(Arc::new),
+        })
+    }
+
+    /// A local store holding `bytes`, and the digest they are stored under.
+    async fn holding(name: &str, bytes: &[u8]) -> (AnyBlobStore, String) {
+        let dir =
+            std::env::temp_dir().join(format!("tlr-internal-blobs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = tuneloop_core::blob::LocalFs::open(dir).expect("a temp store");
+        let digest = store.put(bytes).await.expect("stored").as_str().to_string();
+        (AnyBlobStore::Local(store), digest)
+    }
+
+    async fn read_blob(app: Router, digest: &str, bearer: Option<&str>) -> (StatusCode, Bytes) {
+        use tower::ServiceExt;
+        let mut request = http::Request::builder().uri(format!("/internal/blobs/{digest}"));
+        if let Some(bearer) = bearer {
+            request = request.header(http::header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        let response = app
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        (
+            status,
+            response
+                .into_body()
+                .collect()
+                .await
+                .expect("a body")
+                .to_bytes(),
+        )
+    }
+
+    /// The control plane reads a mined task's patch and recorded outputs by
+    /// digest, as the writer stored them: decompressed, byte for byte.
+    #[tokio::test]
+    async fn a_blob_is_read_back_by_digest_for_the_control_plane() {
+        let patch = b"diff --git a/src/users.ts b/src/users.ts\n+export const LIMIT = 25\n";
+        let (store, digest) = holding("read", patch).await;
+        let (status, body) =
+            read_blob(blob_app(Some(store)), &digest, Some(TEST_VALIDATOR_TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&body[..], &patch[..]);
+    }
+
+    #[tokio::test]
+    async fn without_the_derived_token_no_blob_is_read() {
+        let (store, digest) = holding("token", b"secret output").await;
+        let app = blob_app(Some(store));
+        assert_eq!(
+            read_blob(app.clone(), &digest, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            read_blob(app, &digest, Some("not-the-token")).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// A blob is named by its sha256 and nothing else: the local store builds a
+    /// path from the name, so anything else could reach outside it.
+    #[tokio::test]
+    async fn only_a_digest_names_a_blob() {
+        let (store, digest) = holding("names", b"x").await;
+        let app = blob_app(Some(store));
+        for name in [
+            "..%2F..%2Fetc%2Fpasswd",
+            "abc",
+            &digest.to_uppercase(),
+            &format!("{digest}0"),
+        ] {
+            let (status, _) = read_blob(app.clone(), name, Some(TEST_VALIDATOR_TOKEN)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_digest_the_store_lacks_is_a_404() {
+        let (store, _) = holding("missing", b"x").await;
+        let absent = "0".repeat(64);
+        let (status, _) =
+            read_blob(blob_app(Some(store)), &absent, Some(TEST_VALIDATOR_TOKEN)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_with_no_blob_store_says_so() {
+        let (status, _) =
+            read_blob(blob_app(None), &"0".repeat(64), Some(TEST_VALIDATOR_TOKEN)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// One provider, one tier, no credential -- a local model server, which is
@@ -7856,6 +8034,7 @@ providers:
             capture: None,
             health,
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
 
         let response = app
@@ -8261,6 +8440,7 @@ providers:
             capture: None,
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
 
         let (status, body) =
@@ -8487,6 +8667,7 @@ providers:
             capture: None,
             health,
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         })
     }
 
@@ -8642,6 +8823,7 @@ providers:
             capture: None,
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
 
         let response = app
@@ -8703,6 +8885,7 @@ providers:
             capture: None,
             health: Arc::new(LocalHealth::new()),
             validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
         });
 
         let response = app
