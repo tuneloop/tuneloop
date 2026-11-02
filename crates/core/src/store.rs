@@ -224,12 +224,6 @@ pub enum StoreError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("reading {what}: {source}")]
-    Sealed {
-        what: String,
-        #[source]
-        source: serde_json::Error,
-    },
     #[error("reading the document of session {id}: {source}")]
     Document {
         id: String,
@@ -366,52 +360,6 @@ pub enum SessionOutcome {
     /// new requests.
     Refused(String),
     /// Might not happen again: a blob that would not load. Retried.
-    Failed(String),
-}
-
-/// A dataset a mining worker has claimed (`Store::claim_dataset`).
-#[derive(Debug, Clone)]
-pub struct ClaimedDataset {
-    pub org_id: String,
-    pub id: String,
-    /// Tasks asked for.
-    pub size: i32,
-    /// The sessions it may pick: started in `[since, until)`, on the keys of
-    /// `owners` when there are any.
-    pub since: Option<std::time::SystemTime>,
-    pub until: Option<std::time::SystemTime>,
-    pub owners: Option<Vec<String>>,
-    /// Tries so far, this one included.
-    pub attempts: i32,
-    /// The lease. Every write presents it, and is refused once it has lapsed;
-    /// renewing moves it.
-    pub claimed_at: std::time::SystemTime,
-}
-
-/// An organization's GitHub App (`org_github`), as `router mine` reads it.
-#[derive(Debug, Clone)]
-pub struct GithubApp {
-    pub app_id: i64,
-    pub app_slug: String,
-    /// The JWT issuer.
-    pub client_id: String,
-    pub owner_login: String,
-    /// Null until GitHub has confirmed the App's installation.
-    pub installation_id: Option<i64>,
-    /// Sealed under the organization's id; open with `ConfigKey::open`.
-    pub private_key: crate::sealed::Sealed,
-}
-
-/// What mining a dataset came to.
-#[derive(Debug, Clone)]
-pub enum DatasetOutcome {
-    /// Its sessions hold enough candidates, or there are no more to pick.
-    Ready,
-    /// Will fail the same way however often it is tried: the organization
-    /// publishes no classifier, or one with no `task_type`.
-    Refused(String),
-    /// Might not happen again: a database error, a session that would not
-    /// load. Back on the queue until it has been tried `max_attempts` times.
     Failed(String),
 }
 
@@ -856,9 +804,8 @@ impl Store {
     /// worker had in flight -- which the conditional write in `record` makes
     /// harmless but duplicated, at the cost of a model call nobody needed.
     ///
-    /// Still only correct for one worker *per organization*, which is what runs
-    /// today. Going past that means a claim timestamp rather than a startup
-    /// sweep.
+    /// Still only correct for one run *per organization* at a time, which
+    /// [`Store::lock_classifier`] makes so.
     pub async fn requeue_classifier_running(&self, org_id: &str) -> Result<u64, StoreError> {
         self.client
             .execute(
@@ -867,6 +814,31 @@ impl Store {
                 &[&org_id],
             )
             .await
+            .map_err(StoreError::Query)
+    }
+
+    /// Wait for the organization's classifier, and hold it until
+    /// [`Store::unlock_classifier`] or this connection closes: one run per
+    /// organization at a time, across processes.
+    pub async fn lock_classifier(&self, org_id: &str) -> Result<(), StoreError> {
+        self.client
+            .execute(
+                "select pg_advisory_lock(hashtextextended('tuneloop.classifier:' || $1, 0))",
+                &[&org_id],
+            )
+            .await
+            .map(drop)
+            .map_err(StoreError::Query)
+    }
+
+    pub async fn unlock_classifier(&self, org_id: &str) -> Result<(), StoreError> {
+        self.client
+            .execute(
+                "select pg_advisory_unlock(hashtextextended('tuneloop.classifier:' || $1, 0))",
+                &[&org_id],
+            )
+            .await
+            .map(drop)
             .map_err(StoreError::Query)
     }
 
@@ -1336,415 +1308,6 @@ impl Store {
             }
         }
         .map_err(StoreError::Query)?;
-        Ok(written > 0)
-    }
-
-    // ---- an organization's GitHub App (migrations/030_github.sql) ----
-
-    /// The organization's GitHub App, if it has connected one.
-    pub async fn github_app(&self, org_id: &str) -> Result<Option<GithubApp>, StoreError> {
-        let Some(row) = self
-            .client
-            .query_opt(
-                "select app_id, app_slug, client_id, owner_login, installation_id, private_key
-                   from org_github where org_id = $1",
-                &[&org_id],
-            )
-            .await
-            .map_err(StoreError::Query)?
-        else {
-            return Ok(None);
-        };
-        let private_key =
-            serde_json::from_value(row.get(5)).map_err(|source| StoreError::Sealed {
-                what: format!("the GitHub App key of {org_id}"),
-                source,
-            })?;
-        Ok(Some(GithubApp {
-            app_id: row.get(0),
-            app_slug: row.get(1),
-            client_id: row.get(2),
-            owner_login: row.get(3),
-            installation_id: row.get(4),
-            private_key,
-        }))
-    }
-
-    // ---- task mining's datasets (migrations/029_datasets.sql) ----
-
-    /// Claim the oldest dataset waiting to be mined: one queued, or one whose
-    /// worker's lease lapsed, tried fewer than `max_attempts` times.
-    ///
-    /// An attempt is counted when it is claimed, not when it fails, so that a
-    /// dataset that kills its worker every time cannot do so forever. A last
-    /// attempt that never said how it ended has then left nothing to claim
-    /// the dataset with, so a lapsed lease with no tries left is a failure,
-    /// recorded here.
-    pub async fn claim_dataset(
-        &self,
-        lease: std::time::Duration,
-        max_attempts: i32,
-    ) -> Result<Option<ClaimedDataset>, StoreError> {
-        self.client
-            .execute(
-                "update datasets set status = 'failed', claimed_at = null, finished_at = now(),
-                     error = 'the last of its ' || attempts || ' attempts stopped without finishing'
-                 where status = 'running'
-                   and claimed_at < now() - $1::double precision * interval '1 second'
-                   and attempts >= $2",
-                &[&lease.as_secs_f64(), &max_attempts],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        let row = self
-            .client
-            .query_opt(
-                "update datasets d set status = 'running', claimed_at = now(),
-                     attempts = attempts + 1
-                 from (
-                     select org_id, id from datasets
-                     where (status = 'queued'
-                            or (status = 'running'
-                                and claimed_at < now() - $1::double precision * interval '1 second'))
-                       and attempts < $2
-                     order by created_at
-                     limit 1
-                     for update skip locked
-                 ) due
-                 where d.org_id = due.org_id and d.id = due.id
-                 returning d.org_id, d.id, d.size, d.since, d.until, d.owners, d.attempts, d.claimed_at",
-                &[&lease.as_secs_f64(), &max_attempts],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok(row.map(|row| ClaimedDataset {
-            org_id: row.get(0),
-            id: row.get(1),
-            size: row.get(2),
-            since: row.get(3),
-            until: row.get(4),
-            owners: row.get(5),
-            attempts: row.get(6),
-            claimed_at: row.get(7),
-        }))
-    }
-
-    /// Move the lease on, and add what the batch since the last renewal
-    /// spent. False when the lease had lapsed: another worker may have the
-    /// dataset, and this one stops.
-    pub async fn renew_dataset(
-        &self,
-        dataset: &mut ClaimedDataset,
-        spent_usd: f64,
-    ) -> Result<bool, StoreError> {
-        let row = self
-            .client
-            .query_opt(
-                "update datasets set claimed_at = now(), spent_usd = spent_usd + $4
-                 where org_id = $1 and id = $2 and claimed_at = $3
-                 returning claimed_at",
-                &[
-                    &dataset.org_id,
-                    &dataset.id,
-                    &dataset.claimed_at,
-                    &spent_usd,
-                ],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        match row {
-            Some(row) => {
-                dataset.claimed_at = row.get(0);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-
-    /// Record the question and segmenter the dataset is mined under. Its
-    /// candidates are the ones both name.
-    ///
-    /// When either differs from what an earlier attempt recorded -- the
-    /// organization republished its signals, a deploy brought a new
-    /// segmenter -- what that attempt cut no longer counts, so the sessions it
-    /// finished are done again: labelled under this question (no calls where
-    /// the question is the same) and segmented again. The sample is kept.
-    pub async fn dataset_question(
-        &self,
-        dataset: &ClaimedDataset,
-        fingerprint: &str,
-        segmenter_version: i32,
-    ) -> Result<bool, StoreError> {
-        let row = self
-            .client
-            .query_one(
-                // One snapshot: `before` reads the pair as it was, while the
-                // update writes the new one.
-                "with before as (
-                     select fingerprint, segmenter_version from datasets
-                      where org_id = $1 and id = $2 and claimed_at = $3
-                 ),
-                 recorded as (
-                     update datasets set fingerprint = $4, segmenter_version = $5
-                      where org_id = $1 and id = $2 and claimed_at = $3
-                     returning 1
-                 ),
-                 reopened as (
-                     update dataset_sessions set segmented_at = null
-                      where org_id = $1 and dataset_id = $2
-                        and exists (select 1 from before
-                                     where fingerprint is distinct from $4
-                                        or segmenter_version is distinct from $5)
-                     returning 1
-                 )
-                 select count(*) from recorded",
-                &[
-                    &dataset.org_id,
-                    &dataset.id,
-                    &dataset.claimed_at,
-                    &fingerprint,
-                    &segmenter_version,
-                ],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok(row.get::<_, i64>(0) > 0)
-    }
-
-    /// Up to `limit` sessions for the dataset to label and segment next.
-    ///
-    /// Sessions an earlier attempt picked and did not finish come first.
-    /// Otherwise new ones, at random: rebuilt, started in the dataset's
-    /// window, on its owners' keys when it names any, and not picked before.
-    /// Owner is the person whose key opened the session, as the Sessions tab
-    /// has it.
-    pub async fn pick_dataset_sessions(
-        &self,
-        dataset: &ClaimedDataset,
-        limit: i64,
-    ) -> Result<Vec<String>, StoreError> {
-        let in_hand = self
-            .client
-            .query(
-                "select session_id from dataset_sessions
-                  where org_id = $1 and dataset_id = $2 and segmented_at is null
-                  order by picked_at, session_id
-                  limit $3",
-                &[&dataset.org_id, &dataset.id, &limit],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        if !in_hand.is_empty() {
-            return Ok(in_hand.iter().map(|row| row.get(0)).collect());
-        }
-        let picked = self
-            .client
-            .query(
-                "insert into dataset_sessions (org_id, dataset_id, session_id)
-                 select s.org_id, $2, s.session_id
-                   from sessions s
-                  where s.org_id = $1
-                    and exists (select 1 from session_blobs b
-                                 where b.org_id = s.org_id and b.session_id = s.session_id)
-                    and ($3::timestamptz is null or s.started_at >= $3)
-                    and ($4::timestamptz is null or s.started_at < $4)
-                    and ($5::text[] is null
-                         or exists (select 1 from api_keys k
-                                     where k.id = s.key_id and k.org_id = s.org_id
-                                       and k.user_id = any($5)))
-                    -- The mining model's own sessions, on the Mining key: mining, not a developer.
-                    and not exists (select 1 from org_sandbox m
-                                     where m.org_id = s.org_id and m.mining_key_id = s.key_id)
-                    and not exists (select 1 from dataset_sessions d
-                                     where d.org_id = s.org_id and d.dataset_id = $2
-                                       and d.session_id = s.session_id)
-                  order by random()
-                  limit $6
-                 returning session_id",
-                &[
-                    &dataset.org_id,
-                    &dataset.id,
-                    &dataset.since,
-                    &dataset.until,
-                    &dataset.owners,
-                    &limit,
-                ],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok(picked.iter().map(|row| row.get(0)).collect())
-    }
-
-    /// A session's document, as the rebuild wrote it.
-    pub async fn session_document(
-        &self,
-        org_id: &str,
-        session_id: &str,
-    ) -> Result<Option<crate::session::model::Session>, StoreError> {
-        let Some(row) = self
-            .client
-            .query_opt(
-                "select gz from session_blobs where org_id = $1 and session_id = $2",
-                &[&org_id, &session_id],
-            )
-            .await
-            .map_err(StoreError::Query)?
-        else {
-            return Ok(None);
-        };
-        let gz: Vec<u8> = row.get(0);
-        let document = serde_json::from_reader(flate2::read::GzDecoder::new(gz.as_slice()))
-            .map_err(|source| StoreError::Document {
-                id: session_id.to_string(),
-                source,
-            })?;
-        Ok(Some(document))
-    }
-
-    /// Replace a session's candidates under one question and segmenter with
-    /// `candidates`, in one statement.
-    pub async fn replace_candidates(
-        &self,
-        org_id: &str,
-        session_id: &str,
-        fingerprint: &str,
-        segmenter_version: i32,
-        candidates: &[crate::mine::Candidate],
-    ) -> Result<(), StoreError> {
-        let column = |f: fn(&crate::mine::Candidate) -> String| -> Vec<String> {
-            candidates.iter().map(f).collect()
-        };
-        let agents = column(|c| c.agent_id.clone());
-        let firsts = column(|c| c.first_request_id.clone());
-        let lasts = column(|c| c.last_request_id.clone());
-        let task_types = column(|c| c.task_type.clone());
-        let turns: Vec<i32> = candidates.iter().map(|c| c.turns as i32).collect();
-        let labels: Vec<serde_json::Value> = candidates
-            .iter()
-            .map(|c| serde_json::json!(c.labels))
-            .collect();
-        let prompts: Vec<Option<String>> =
-            candidates.iter().map(|c| c.first_prompt.clone()).collect();
-        // The rows it no longer has go, and the rest are written over: two
-        // sets that do not meet, so one statement can do both.
-        self.client
-            .execute(
-                "with fresh as (
-                     select * from unnest($5::text[], $6::text[], $7::text[], $8::int[],
-                                          $9::text[], $10::jsonb[], $11::text[])
-                         as f(agent_id, first_request_id, last_request_id, turns,
-                              task_type, labels, first_prompt)
-                 ),
-                 gone as (
-                     delete from tr_candidates c
-                      where c.org_id = $1 and c.session_id = $2
-                        and c.fingerprint = $3 and c.segmenter_version = $4
-                        and not exists (select 1 from fresh f
-                                         where f.agent_id = c.agent_id
-                                           and f.first_request_id = c.first_request_id)
-                 )
-                 insert into tr_candidates (org_id, session_id, agent_id, first_request_id,
-                                            last_request_id, turns, task_type, labels,
-                                            first_prompt, fingerprint, segmenter_version)
-                 select $1, $2, agent_id, first_request_id, last_request_id, turns,
-                        task_type, labels, first_prompt, $3, $4
-                   from fresh
-                 on conflict (org_id, session_id, fingerprint, segmenter_version,
-                              agent_id, first_request_id)
-                 do update set last_request_id = excluded.last_request_id,
-                               turns = excluded.turns,
-                               task_type = excluded.task_type,
-                               labels = excluded.labels,
-                               first_prompt = excluded.first_prompt,
-                               created_at = now()",
-                &[
-                    &org_id,
-                    &session_id,
-                    &fingerprint,
-                    &segmenter_version,
-                    &agents,
-                    &firsts,
-                    &lasts,
-                    &turns,
-                    &task_types,
-                    &labels,
-                    &prompts,
-                ],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok(())
-    }
-
-    /// The dataset is done with this session.
-    pub async fn session_segmented(
-        &self,
-        dataset: &ClaimedDataset,
-        session_id: &str,
-    ) -> Result<(), StoreError> {
-        self.client
-            .execute(
-                "update dataset_sessions set segmented_at = now()
-                  where org_id = $1 and dataset_id = $2 and session_id = $3",
-                &[&dataset.org_id, &dataset.id, &session_id],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok(())
-    }
-
-    /// How many candidates the dataset's sessions hold, under its question
-    /// and segmenter.
-    pub async fn dataset_candidates(&self, dataset: &ClaimedDataset) -> Result<i64, StoreError> {
-        let row = self
-            .client
-            .query_one(
-                "select count(*)
-                   from datasets ds
-                   join dataset_sessions d on d.org_id = ds.org_id and d.dataset_id = ds.id
-                   join tr_candidates c on c.org_id = d.org_id and c.session_id = d.session_id
-                                       and c.fingerprint = ds.fingerprint
-                                       and c.segmenter_version = ds.segmenter_version
-                  where ds.org_id = $1 and ds.id = $2",
-                &[&dataset.org_id, &dataset.id],
-            )
-            .await
-            .map_err(StoreError::Query)?;
-        Ok(row.get(0))
-    }
-
-    /// Record what mining the dataset came to, while the lease is still this
-    /// worker's. False when it had lapsed.
-    pub async fn finish_dataset(
-        &self,
-        dataset: &ClaimedDataset,
-        outcome: &DatasetOutcome,
-        max_attempts: i32,
-    ) -> Result<bool, StoreError> {
-        let (status, error): (&str, Option<&str>) = match outcome {
-            DatasetOutcome::Ready => ("ready", None),
-            DatasetOutcome::Refused(reason) => ("failed", Some(reason)),
-            DatasetOutcome::Failed(reason) if dataset.attempts >= max_attempts => {
-                ("failed", Some(reason))
-            }
-            DatasetOutcome::Failed(reason) => ("queued", Some(reason)),
-        };
-        let written = self
-            .client
-            .execute(
-                "update datasets set status = $4, error = $5, claimed_at = null,
-                     finished_at = case when $4 = 'queued' then null else now() end
-                 where org_id = $1 and id = $2 and claimed_at = $3",
-                &[
-                    &dataset.org_id,
-                    &dataset.id,
-                    &dataset.claimed_at,
-                    &status,
-                    &error,
-                ],
-            )
-            .await
-            .map_err(StoreError::Query)?;
         Ok(written > 0)
     }
 }
@@ -3184,6 +2747,44 @@ mod postgres_backed {
         );
     }
 
+    /// Two runs in one organization take turns, so neither's startup sweep
+    /// hands back the rows the other is mid-flight on; another organization's
+    /// run is not held up. The lock is the database's, so it holds across
+    /// processes: task mining asks `router labels` once a session, from any
+    /// number of workers.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn one_classifier_run_holds_an_organization_at_a_time() {
+        let (store, schema) = migrated().await;
+        let url = std::env::var("TUNELOOP_TEST_DATABASE_URL").unwrap();
+        let other = Store::connect(&url).await.unwrap();
+        // Database-wide, unlike the schema: an organization no other test names.
+        let (alpha, beta) = (format!("org_alpha_{schema}"), format!("org_beta_{schema}"));
+
+        store.lock_classifier(&alpha).await.unwrap();
+        let waiting = other.lock_classifier(&alpha);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut waiting)
+                .await
+                .is_err(),
+            "the first run holds it"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.lock_classifier(&beta),
+        )
+        .await
+        .expect("another organization's is free")
+        .unwrap();
+
+        store.unlock_classifier(&alpha).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the second run takes it once the first lets go")
+            .unwrap();
+    }
+
     /// The claim reaches back only as far as it is told to. The queue is every
     /// unlabelled turn ever captured, so an unbounded claim on an occasional
     /// run labels the whole history, oldest first, at full price.
@@ -3801,550 +3402,5 @@ mod postgres_backed {
             signals("failed").await,
             serde_json::json!({ "repo": "acme/api" })
         );
-    }
-
-    // ---- task mining's datasets ----
-
-    async fn dataset_row(
-        store: &Store,
-        org_id: &str,
-        id: &str,
-        since_days: Option<u64>,
-        owners: Option<&[&str]>,
-    ) {
-        let since = since_days
-            .map(|d| std::time::SystemTime::now() - std::time::Duration::from_secs(d * 86_400));
-        let owners: Option<Vec<String>> = owners.map(|o| o.iter().map(|s| s.to_string()).collect());
-        store
-            .client
-            .execute(
-                "insert into datasets (org_id, id, name, created_by, size, since, owners)
-                 values ($1, $2, $2, 'u_owner', 10, $3, $4)",
-                &[&org_id, &id, &since, &owners],
-            )
-            .await
-            .expect("a dataset");
-    }
-
-    async fn key_of(store: &Store, org_id: &str, id: &str, user: &str) {
-        store
-            .client
-            .execute(
-                "insert into api_keys (id, org_id, user_id, name, prefix, hash)
-                 values ($1, $2, $3, $1, $1, $1)",
-                &[&id, &org_id, &user],
-            )
-            .await
-            .expect("a key");
-    }
-
-    /// A session as the rebuild leaves it, `days` old, opened on `key`.
-    /// `doc` is its document; a session without one is still waiting.
-    async fn rebuilt_session(
-        store: &Store,
-        org_id: &str,
-        id: &str,
-        key: &str,
-        days: u64,
-        doc: Option<&crate::session::model::Session>,
-    ) {
-        let started = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
-        store
-            .client
-            .execute(
-                "insert into sessions (org_id, session_id, source, key_id, first_request_at,
-                                       last_request_at, started_at)
-                 values ($1, $2, 'claude-code', $3, $4, $4, $4)",
-                &[&org_id, &id, &key, &started],
-            )
-            .await
-            .expect("a session");
-        let Some(doc) = doc else { return };
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        serde_json::to_writer(&mut gz, doc).unwrap();
-        let gz = gz.finish().unwrap();
-        store
-            .client
-            .execute(
-                "insert into session_blobs (org_id, session_id, gz) values ($1, $2, $3)",
-                &[&org_id, &id, &gz],
-            )
-            .await
-            .expect("its document");
-    }
-
-    fn document(id: &str) -> crate::session::model::Session {
-        crate::session::model::Session {
-            id: format!("claude-code:{id}"),
-            session_id: id.into(),
-            source: "claude-code".into(),
-            provider: "anthropic".into(),
-            project: Default::default(),
-            started_at: None,
-            ended_at: None,
-            models: vec![],
-            tokens: Default::default(),
-            events: vec![],
-            tool_calls: vec![],
-            subagents: None,
-            git: None,
-            raw: crate::session::model::Raw {
-                path: "gateway".into(),
-                content_hash: "h".into(),
-            },
-        }
-    }
-
-    async fn dataset_status(store: &Store, id: &str) -> (String, Option<String>, f64, bool) {
-        let row = store
-            .client
-            .query_one(
-                "select status, error, spent_usd, finished_at is not null from datasets where id = $1",
-                &[&id],
-            )
-            .await
-            .unwrap();
-        (row.get(0), row.get(1), row.get(2), row.get(3))
-    }
-
-    /// One worker has a dataset at a time. A worker whose lease lapsed has
-    /// lost it, and cannot renew it or say how it ended.
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn a_dataset_is_claimed_once_and_a_lapsed_claim_is_taken_over_and_cannot_write() {
-        let (store, _schema) = migrated().await;
-        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
-        let lease = std::time::Duration::from_secs(300);
-
-        let mut first = store
-            .claim_dataset(lease, 3)
-            .await
-            .unwrap()
-            .expect("claimed");
-        assert_eq!(
-            (first.id.as_str(), first.size, first.attempts),
-            ("ds_1", 10, 1)
-        );
-        assert!(
-            store.claim_dataset(lease, 3).await.unwrap().is_none(),
-            "the lease holds"
-        );
-
-        // A lease of nothing has lapsed at once: another worker takes it over.
-        let mut second = store
-            .claim_dataset(std::time::Duration::ZERO, 3)
-            .await
-            .unwrap()
-            .expect("taken over");
-        assert_eq!(second.attempts, 2);
-        assert!(!store.renew_dataset(&mut first, 0.5).await.unwrap());
-        assert!(!store
-            .finish_dataset(&first, &DatasetOutcome::Ready, 3)
-            .await
-            .unwrap());
-
-        assert!(store.renew_dataset(&mut second, 0.25).await.unwrap());
-        assert!(
-            store.renew_dataset(&mut second, 0.5).await.unwrap(),
-            "a renewal moves the lease it holds"
-        );
-        assert!(store
-            .finish_dataset(&second, &DatasetOutcome::Ready, 3)
-            .await
-            .unwrap());
-        assert_eq!(
-            dataset_status(&store, "ds_1").await,
-            ("ready".to_string(), None, 0.75, true)
-        );
-        assert!(
-            store
-                .claim_dataset(std::time::Duration::ZERO, 3)
-                .await
-                .unwrap()
-                .is_none(),
-            "a dataset that is ready is done"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn a_failed_attempt_is_retried_until_its_tries_run_out_and_a_refusal_is_not() {
-        let (store, _schema) = migrated().await;
-        let lease = std::time::Duration::from_secs(300);
-        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
-
-        let claimed = store.claim_dataset(lease, 2).await.unwrap().unwrap();
-        let failed = DatasetOutcome::Failed("connection reset".into());
-        assert!(store.finish_dataset(&claimed, &failed, 2).await.unwrap());
-        assert_eq!(dataset_status(&store, "ds_1").await.0, "queued");
-
-        let again = store.claim_dataset(lease, 2).await.unwrap().unwrap();
-        assert_eq!(again.attempts, 2);
-        assert!(store.finish_dataset(&again, &failed, 2).await.unwrap());
-        assert_eq!(
-            dataset_status(&store, "ds_1").await,
-            (
-                "failed".to_string(),
-                Some("connection reset".to_string()),
-                0.0,
-                true
-            )
-        );
-
-        dataset_row(&store, "org_alpha", "ds_2", None, None).await;
-        let claimed = store.claim_dataset(lease, 2).await.unwrap().unwrap();
-        assert_eq!(claimed.id, "ds_2");
-        let refused = DatasetOutcome::Refused("no classifier is published".into());
-        assert!(store.finish_dataset(&claimed, &refused, 2).await.unwrap());
-        assert_eq!(dataset_status(&store, "ds_2").await.0, "failed");
-    }
-
-    /// A last attempt whose worker never said how it ended -- killed, or cut
-    /// off before `finish_dataset` -- leaves no attempt to claim the dataset
-    /// with. Once its lease lapses it has failed, rather than reading as
-    /// running for good.
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn a_dataset_whose_last_attempt_never_finished_fails_when_its_lease_lapses() {
-        let (store, _schema) = migrated().await;
-        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
-        let lease = std::time::Duration::from_secs(300);
-        let _gone = store
-            .claim_dataset(lease, 1)
-            .await
-            .unwrap()
-            .expect("claimed");
-
-        // Its worker may still be on it while the lease holds.
-        assert!(store.claim_dataset(lease, 1).await.unwrap().is_none());
-        assert_eq!(dataset_status(&store, "ds_1").await.0, "running");
-
-        assert!(store
-            .claim_dataset(std::time::Duration::ZERO, 1)
-            .await
-            .unwrap()
-            .is_none());
-        let (status, error, _, finished) = dataset_status(&store, "ds_1").await;
-        assert_eq!(status, "failed");
-        assert_eq!(
-            error.as_deref(),
-            Some("the last of its 1 attempts stopped without finishing")
-        );
-        assert!(finished);
-    }
-
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn a_dataset_picks_rebuilt_sessions_in_its_window_on_its_owners_keys_once() {
-        let (store, _schema) = migrated().await;
-        org(&store, "org_alpha").await;
-        org(&store, "org_beta").await;
-        key_of(&store, "org_alpha", "k_alice", "u_alice").await;
-        key_of(&store, "org_alpha", "k_bob", "u_bob").await;
-        key_of(&store, "org_beta", "k_beta", "u_alice").await;
-        let doc = document("s");
-        rebuilt_session(&store, "org_alpha", "s_in", "k_alice", 1, Some(&doc)).await;
-        rebuilt_session(&store, "org_alpha", "s_in2", "k_alice", 2, Some(&doc)).await;
-        rebuilt_session(&store, "org_alpha", "s_old", "k_alice", 40, Some(&doc)).await;
-        rebuilt_session(&store, "org_alpha", "s_bob", "k_bob", 1, Some(&doc)).await;
-        rebuilt_session(&store, "org_alpha", "s_waiting", "k_alice", 1, None).await;
-        rebuilt_session(&store, "org_beta", "s_beta", "k_beta", 1, Some(&doc)).await;
-        dataset_row(&store, "org_alpha", "ds_1", Some(30), Some(&["u_alice"])).await;
-        let claimed = store
-            .claim_dataset(std::time::Duration::from_secs(300), 3)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let sorted = |mut v: Vec<String>| {
-            v.sort();
-            v
-        };
-        let picked = sorted(store.pick_dataset_sessions(&claimed, 10).await.unwrap());
-        assert_eq!(picked, ["s_in", "s_in2"]);
-        // Not done with yet, so an attempt that lapsed would pick them up again.
-        let again = sorted(store.pick_dataset_sessions(&claimed, 10).await.unwrap());
-        assert_eq!(again, ["s_in", "s_in2"]);
-        for session in &picked {
-            store.session_segmented(&claimed, session).await.unwrap();
-        }
-        assert!(store
-            .pick_dataset_sessions(&claimed, 10)
-            .await
-            .unwrap()
-            .is_empty());
-    }
-
-    /// The mining model's own calls, on the organization's Mining key, are
-    /// rebuilt into sessions like anyone's (the verifier's are many turns
-    /// long). A dataset never picks them: they are mining, not a developer.
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn a_dataset_never_picks_the_mining_models_own_sessions() {
-        let (store, _schema) = migrated().await;
-        org(&store, "org_alpha").await;
-        key_of(&store, "org_alpha", "k_alice", "u_alice").await;
-        key_of(&store, "org_alpha", "k_mining", "u_alice").await;
-        store
-            .client
-            .execute(
-                "insert into org_sandbox (org_id, provider, mining_model, mining_key_id, updated_by)
-                 values ('org_alpha', 'docker', 'bedrock/claude-opus-5-5', 'k_mining', 'u_alice')",
-                &[],
-            )
-            .await
-            .unwrap();
-        let doc = document("s");
-        rebuilt_session(&store, "org_alpha", "s_dev", "k_alice", 1, Some(&doc)).await;
-        rebuilt_session(&store, "org_alpha", "s_verifier", "k_mining", 1, Some(&doc)).await;
-        dataset_row(&store, "org_alpha", "ds_1", None, Some(&["u_alice"])).await;
-        let claimed = store
-            .claim_dataset(std::time::Duration::from_secs(300), 3)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            store.pick_dataset_sessions(&claimed, 10).await.unwrap(),
-            ["s_dev"]
-        );
-    }
-
-    /// A span the verifier asked for is a task of its own (`tr_fix_spans`,
-    /// migration 035), but not a candidate the segmenter cut: oversampling
-    /// counts only those.
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn a_fix_span_is_not_a_candidate_oversampling_counts() {
-        let (store, _schema) = migrated().await;
-        org(&store, "org_alpha").await;
-        key_of(&store, "org_alpha", "k_alice", "u_alice").await;
-        rebuilt_session(
-            &store,
-            "org_alpha",
-            "s1",
-            "k_alice",
-            1,
-            Some(&document("s1")),
-        )
-        .await;
-        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
-        let claimed = store
-            .claim_dataset(std::time::Duration::from_secs(300), 3)
-            .await
-            .unwrap()
-            .unwrap();
-        store.pick_dataset_sessions(&claimed, 10).await.unwrap();
-        assert!(store.dataset_question(&claimed, "fp", 1).await.unwrap());
-        let candidate = crate::mine::Candidate {
-            agent_id: crate::mine::MAIN.into(),
-            first_request_id: "r1".into(),
-            last_request_id: "r3".into(),
-            turns: 3,
-            task_type: "coding:implement".into(),
-            labels: [("task_type".to_string(), "coding:implement".to_string())].into(),
-            first_prompt: None,
-        };
-        store
-            .replace_candidates("org_alpha", "s1", "fp", 1, &[candidate])
-            .await
-            .unwrap();
-        store
-            .client
-            .execute(
-                "insert into tr_fix_spans (org_id, task_key, session_id, agent_id, first_request_id,
-                                           last_request_id, turns, task_type, labels, fingerprint,
-                                           segmenter_version, derived_from, fix_version, fix_root,
-                                           supersedes)
-                 values ('org_alpha', 'span', 's1', 'main', 'r1', 'r2', 2, 'coding:implement', '{}',
-                         'fp', 1, 'root', 1, 'root', '{}'), ('org_alpha', 'split', 's1', 'main', 'r3',
-                         'r3', 1, 'coding:implement', '{}', 'fp', 1, 'root', 1, 'root', '{}')",
-                &[],
-            )
-            .await
-            .unwrap();
-        assert_eq!(store.dataset_candidates(&claimed).await.unwrap(), 1);
-        let mining: i64 = store
-            .client
-            .query_one("select count(*) from tr_mining_candidates", &[])
-            .await
-            .unwrap()
-            .get(0);
-        assert_eq!(mining, 3, "the claims see the candidate and both spans");
-    }
-
-    /// A dataset's candidates are those of its question and segmenter. A retry
-    /// under another of either cannot count what an earlier attempt cut, so
-    /// the sessions it finished are done again; under the same pair, nothing.
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn a_dataset_mined_under_a_new_question_or_segmenter_does_its_sessions_again() {
-        let (store, _schema) = migrated().await;
-        org(&store, "org_alpha").await;
-        key_of(&store, "org_alpha", "k_alice", "u_alice").await;
-        rebuilt_session(
-            &store,
-            "org_alpha",
-            "s1",
-            "k_alice",
-            1,
-            Some(&document("s1")),
-        )
-        .await;
-        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
-        let claimed = store
-            .claim_dataset(std::time::Duration::from_secs(300), 3)
-            .await
-            .unwrap()
-            .unwrap();
-        let done_again = |fingerprint: &'static str, version: i32| {
-            let (store, claimed) = (&store, &claimed);
-            async move {
-                assert!(store
-                    .dataset_question(claimed, fingerprint, version)
-                    .await
-                    .unwrap());
-                let again = store.pick_dataset_sessions(claimed, 10).await.unwrap();
-                store.session_segmented(claimed, "s1").await.unwrap();
-                again
-            }
-        };
-
-        assert_eq!(done_again("fp1", 1).await, ["s1"], "picked the first time");
-        assert!(
-            done_again("fp1", 1).await.is_empty(),
-            "the same pair: nothing to redo"
-        );
-        assert_eq!(done_again("fp2", 1).await, ["s1"], "a new question");
-        assert_eq!(done_again("fp2", 2).await, ["s1"], "a new segmenter");
-    }
-
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn a_sessions_candidates_are_replaced_whole_and_counted_under_the_datasets_question() {
-        let (store, _schema) = migrated().await;
-        org(&store, "org_alpha").await;
-        key_of(&store, "org_alpha", "k_alice", "u_alice").await;
-        let doc = document("s1");
-        rebuilt_session(&store, "org_alpha", "s1", "k_alice", 1, Some(&doc)).await;
-        dataset_row(&store, "org_alpha", "ds_1", None, None).await;
-        let claimed = store
-            .claim_dataset(std::time::Duration::from_secs(300), 3)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            store.pick_dataset_sessions(&claimed, 10).await.unwrap(),
-            ["s1"]
-        );
-        assert_eq!(
-            store.session_document("org_alpha", "s1").await.unwrap(),
-            Some(doc)
-        );
-        assert_eq!(
-            store.session_document("org_alpha", "nope").await.unwrap(),
-            None
-        );
-
-        let candidate = |first: &str, turns: usize| crate::mine::Candidate {
-            agent_id: crate::mine::MAIN.into(),
-            first_request_id: first.into(),
-            last_request_id: first.into(),
-            turns,
-            task_type: "coding:implement".into(),
-            labels: [("task_type".to_string(), "coding:implement".to_string())].into(),
-            first_prompt: Some("add the endpoint".into()),
-        };
-        store
-            .replace_candidates(
-                "org_alpha",
-                "s1",
-                "fp",
-                1,
-                &[candidate("r1", 2), candidate("r3", 1)],
-            )
-            .await
-            .unwrap();
-        store
-            .replace_candidates("org_alpha", "s1", "fp_other", 1, &[candidate("r1", 1)])
-            .await
-            .unwrap();
-        assert!(store.dataset_question(&claimed, "fp", 1).await.unwrap());
-        assert_eq!(
-            store.dataset_candidates(&claimed).await.unwrap(),
-            2,
-            "another question's candidates are not this dataset's"
-        );
-
-        // Segmented again after the session grew: r3 is gone and r1 longer.
-        store
-            .replace_candidates("org_alpha", "s1", "fp", 1, &[candidate("r1", 3)])
-            .await
-            .unwrap();
-        assert_eq!(store.dataset_candidates(&claimed).await.unwrap(), 1);
-        let row = store
-            .client
-            .query_one(
-                "select turns, labels, first_prompt from tr_candidates
-                  where session_id = 's1' and fingerprint = 'fp'",
-                &[],
-            )
-            .await
-            .unwrap();
-        assert_eq!(row.get::<_, i32>(0), 3);
-        assert_eq!(
-            row.get::<_, serde_json::Value>(1),
-            serde_json::json!({"task_type": "coding:implement"})
-        );
-        assert_eq!(
-            row.get::<_, Option<String>>(2).as_deref(),
-            Some("add the endpoint")
-        );
-    }
-
-    /// The App as the control plane stores it: its key sealed under the
-    /// organization, opened back to what was sealed, and absent for an
-    /// organization that connected none.
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn an_organizations_github_app_reads_back_with_its_key_sealed_under_it() {
-        let (store, _schema) = migrated().await;
-        let key = crate::sealed::ConfigKey::from_hex(&"ab".repeat(32), 1).unwrap();
-        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----\n";
-        let sealed =
-            |plain: &str| serde_json::to_value(key.seal(plain, "org_alpha").unwrap()).unwrap();
-        store
-            .client
-            .execute(
-                "insert into org_github (org_id, app_id, app_slug, client_id, owner_login,
-                                         owner_type, private_key, client_secret, installation_id,
-                                         created_by)
-                 values ('org_alpha', 123, 'tuneloop-acme', 'Iv23liTest', 'acme', 'Organization',
-                         $1, $2, 456, 'u_owner')",
-                &[&sealed(pem), &sealed("client-secret")],
-            )
-            .await
-            .unwrap();
-
-        let app = store
-            .github_app("org_alpha")
-            .await
-            .unwrap()
-            .expect("connected");
-        assert_eq!(
-            (
-                app.app_id,
-                app.app_slug.as_str(),
-                app.client_id.as_str(),
-                app.owner_login.as_str()
-            ),
-            (123, "tuneloop-acme", "Iv23liTest", "acme")
-        );
-        assert_eq!(app.installation_id, Some(456));
-        assert_eq!(key.open(&app.private_key, "org_alpha").unwrap(), pem);
-        assert!(
-            key.open(&app.private_key, "org_beta").is_err(),
-            "sealed under its own organization"
-        );
-        assert!(store.github_app("org_beta").await.unwrap().is_none());
     }
 }

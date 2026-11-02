@@ -20,7 +20,7 @@ def git(d, *a, when=None):
 @pytest.fixture
 def mirrors(tmp_path):
     """`acme/router` with `crates/core/lib.rs` in two commits (days 1 and 3),
-    mirrored as `router mirror` lays it out, beside an unrelated repo."""
+    mirrored as `Mirrors.open` lays it out, beside an unrelated repo."""
     work = tmp_path / "work"
     work.mkdir()
     git(work, "init", "-q", "-b", "main")

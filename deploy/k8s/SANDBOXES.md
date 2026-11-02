@@ -2,7 +2,8 @@
 
 What the mining service's Kubernetes provider needs
 (`mining/src/tuneloop_mining/sandbox/kubernetes.py`; design in
-`docs/session-analytics.md`, E5). The in-cluster objects are in
+`docs/session-analytics.md`, E5), on top of the service's own setup
+([MINING.md](MINING.md)). The in-cluster objects are in
 [`sandboxes.yaml`](sandboxes.yaml); this is what sits outside it, in order.
 
 ## 1. A gVisor node group
@@ -58,14 +59,20 @@ rm -f gvisor.tar.zstd gvisor.tar.zstd.sha512
 
 ## 2. NetworkPolicy enforcement
 
-NetworkPolicy needs the VPC CNI at 1.21 or later, with policies enabled, and
-in strict mode, so a new pod is shut until its policies are in place rather
-than open:
+NetworkPolicy needs the VPC CNI at 1.21 or later, with policies enabled:
 
 ```bash
 aws eks update-addon --cluster-name <cluster> --addon-name vpc-cni \
-  --configuration-values '{"enableNetworkPolicy":"true","env":{"NETWORK_POLICY_ENFORCING_MODE":"strict"}}'
+  --configuration-values '{"enableNetworkPolicy":"true"}'
 ```
+
+**Not strict mode** (`NETWORK_POLICY_ENFORCING_MODE=strict`), though it would
+shut a new sandbox until its policies are in place. Strict mode is
+cluster-wide: every pod in every namespace starts denied and stays so until
+a policy allows its traffic, so CoreDNS, the load balancer controller and
+every pod in `tuneloop` (which has no policies) lose their network as they
+restart. In the default mode a new pod is open until its policies are
+applied.
 
 Then fill in the placeholders in `sandboxes.yaml`'s `egress-to-internet`
 policy (the VPC, pod and service CIDRs; the VPC defaults to 192.168.0.0/16)

@@ -252,7 +252,7 @@ class Document:
         """The main thread's turns. One opens at a developer's message: a
         user message whose request opened a turn (`openings`, the router's
         own reading, as the segmenter's is). A request that placed several
-        messages opened one turn, at the first (`crates/core/src/mine.rs`),
+        messages opened one turn, at the first (`segment.py`),
         and the turn's text is all of them, as the agent read them. What a
         rewind left is not one."""
         by_id = {c.id: [c] for c in self.calls}

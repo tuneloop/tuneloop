@@ -3,11 +3,10 @@
  * `dataset_sessions` and `tr_candidates` (repo-root migrations/029_datasets.sql),
  * and the frozen tasks they hold (`dataset_tasks`, 035_verify_freeze.sql).
  *
- * Creating one queues it. `router mine` claims it, picks sessions from its
- * window, labels them with the organization's own classifier and segments them
- * into candidate tasks (crates/cli/src/mine.rs); the mining service then
- * snapshots, drafts, verifies and freezes them (mining/) until the dataset
- * holds the tasks it asked for. Everything else here reads what those wrote.
+ * Creating one queues it. The mining service (mining/) claims it, picks
+ * sessions from its window, labels them with the organization's own classifier
+ * and segments them into candidate tasks, then snapshots, drafts, verifies and
+ * freezes them until the dataset holds the tasks it asked for. Everything else here reads what those wrote.
  * Every query is scoped by organization as well as by id.
  */
 import type { DB } from './db'
