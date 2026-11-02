@@ -30,7 +30,8 @@ Worktrees are found, not planned: after every step that can make one (EnterWorkt
 `git worktree list` names the new ones, which become checkouts from then on. before.json says which checkout the
 shell is in when the task starts (`task_checkout`); task.json says which one the task's calls changed the most
 (`checkout`), and reference.patch is of that one. A worktree the task itself made is diffed from the commit it was
-made at.
+made at. One removed before the run ends (the developer's cleanup, `git worktree remove`, ExitWorktree) is still a
+checkout: its tree as last seen, read through the repo it was a worktree of, which holds its objects.
 
 The plan (JSON) is the contract with the host's planner. A field marked "recorded" the driver does not read: it is
 there for the host and the logs.
@@ -155,6 +156,8 @@ class Trees:
         self.roots = [r for r in roots if os.path.isdir(os.path.join(r, ".git")) or os.path.isfile(os.path.join(r, ".git"))]
         # A worktree the replay made, by EnterWorktree or a `git worktree add` of its own: its HEAD when found.
         self.made = {}
+        # The checkout whose `git worktree list` named it: its repo, which holds its objects once its folder is gone.
+        self.repo_of = {}
         os.makedirs(IDX, exist_ok=True)
         self.last = {}
 
@@ -169,6 +172,17 @@ class Trees:
                     known.add(os.path.realpath(path))
                     self.roots.append(path)
                     self.made[path] = made_at(path)
+                    self.repo_of[path] = root
+
+    def at(self, root):
+        """Where to run git for checkout `root`: itself, or, once it is gone, the repo it was a worktree of."""
+        while not os.path.isdir(root) and root in self.repo_of:
+            root = self.repo_of[root]
+        return root
+
+    def gone(self):
+        """The checkouts seen in this run whose folders are gone, with their trees as last seen."""
+        return {root: tree for root, tree in self.last.items() if tree and not os.path.isdir(root)}
 
     def holding(self, path):
         """The deepest checkout that holds `path`, or None."""
@@ -187,6 +201,8 @@ class Trees:
         """{checkout: [status and path, …]} since the last call."""
         out = {}
         for root in self.roots:
+            if not os.path.isdir(root):
+                continue  # removed: its last tree stands
             now = self.tree(root)
             before = self.last.get(root)
             if before and now and before != now:
@@ -333,7 +349,7 @@ def new_branches(command):
     branches, so a branch the session made may already be there; it is made at the current commit all the same."""
     command = re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+checkout(?:\s+-[qf]+)*)\s+-b\b", r"\1 -B", command)
     command = re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+switch(?:\s+-[qf]+)*)\s+(?:-c|--create)\b", r"\1 -C", command)
-    return re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+worktree\s+add)\s+-b\b", r"\1 -B", command)
+    return re.sub(r"\b(git(?:\s+-C\s+\S+)?\s+worktree\s+add\b(?:\s+(?!-b\b)[^\s;&|]+)*?)\s+-b\b", r"\1 -B", command)
 
 
 def shell(step, state, faketime):
@@ -594,6 +610,7 @@ def run_steps(plan, steps, state, trees, log, phase, faketime):
                            moved=rec_)
             elif kind == "exit_worktree":
                 if step.get("remove") and os.path.isdir(state["cwd"]):
+                    trees.changed()  # its tree as it is left: the edits since the last command are in nothing else
                     git(state["home"], "worktree", "remove", "--force", state["cwd"])
                 state["cwd"] = state["home"]
                 rec.update(status="ok")
@@ -636,17 +653,24 @@ def changed_names(root, a, b, *flags):
     return [n for n in out.split("\0") if n]
 
 
-def ended(home, names):
+def ended(home, names, removed=None):
     """{rel: text} of the files the task changed, as they ended: what a text
     task's reference is written from. Text files only, each at most
-    ENDED_MAX bytes."""
+    ENDED_MAX bytes. `removed`: (a folder of its repo, its last tree) for a
+    checkout whose folder is gone, read from the tree."""
     out = {}
     for rel in names:
-        try:
-            with open(os.path.join(home, rel), "rb") as f:
-                data = f.read(ENDED_MAX + 1)
-        except OSError:
-            continue
+        if removed:
+            got = subprocess.run(["git", "-C", removed[0], "cat-file", "blob", f"{removed[1]}:{rel}"], capture_output=True)
+            if got.returncode:
+                continue
+            data = got.stdout[:ENDED_MAX + 1]
+        else:
+            try:
+                with open(os.path.join(home, rel), "rb") as f:
+                    data = f.read(ENDED_MAX + 1)
+            except OSError:
+                continue
         if len(data) > ENDED_MAX or b"\0" in data:
             continue
         try:
@@ -691,31 +715,32 @@ def main():
         json.dump({"cwd": state["cwd"], "made": made, "marks": marks, "task_checkout": current,
                    "worktrees": trees.made}, open(os.path.join(OUT, "before.json"), "w"), indent=1)
         return
-    end = {root: trees.tree(root) for root in trees.roots}
+    end = {**trees.gone(), **{root: trees.tree(root) for root in trees.roots}}
     # A worktree the task made starts from the commit it was made at.
-    made = {r: trees.made.get(r) for r in trees.roots if r not in there}
+    made = {r: trees.made.get(r) for r in end if r not in there}
     for root, head in made.items():
-        start[root] = git(root, "rev-parse", f"{head}^{{tree}}").stdout.strip() if head else ""
-    home = task_checkout(plan, start, end)
+        start[root] = git(trees.at(root), "rev-parse", f"{head}^{{tree}}").stdout.strip() if head else ""
+    home = task_checkout(plan, start, end, trees.at)
     if start.get(home) and end.get(home):
         with open(os.path.join(OUT, "reference.patch"), "w") as f:
-            f.write(git(home, "diff", "--binary", "--no-color", "--no-renames", start[home], end[home]).stdout)
-        names = changed_names(home, start[home], end[home], "--diff-filter=d")
-        json.dump(ended(home, names), open(os.path.join(OUT, "ended.json"), "w"))
-    others = {root: changed_names(root, start[root], end[root])
+            f.write(git(trees.at(home), "diff", "--binary", "--no-color", "--no-renames", start[home], end[home]).stdout)
+        names = changed_names(trees.at(home), start[home], end[home], "--diff-filter=d")
+        json.dump(ended(home, names, None if os.path.isdir(home) else (trees.at(home), end[home])),
+                  open(os.path.join(OUT, "ended.json"), "w"))
+    others = {root: changed_names(trees.at(root), start[root], end[root])
               for root in end if root != home and start.get(root) and start[root] != end[root]}
     json.dump({"cwd": state["cwd"], "checkout": home, "made": made, "start": start, "end": end,
                "other_checkouts_changed": others}, open(os.path.join(OUT, "task.json"), "w"), indent=1)
 
 
-def task_checkout(plan, start, end):
+def task_checkout(plan, start, end, at=lambda root: root):
     """The checkout the task worked in: the one its calls changed the most files in (the deeper on a tie, a
     worktree inside its repo), else the one it started in. A worktree can be made by a command the planner never
-    reads, so the run decides, not the plan."""
+    reads, so the run decides, not the plan. `at` is where to run git for one (a removed worktree's repo)."""
     changed = {}
     for root, tree in end.items():
         if start.get(root) and tree and start[root] != tree:
-            changed[root] = len(changed_names(root, start[root], tree))
+            changed[root] = len(changed_names(at(root), start[root], tree))
     return max(changed, key=lambda r: (changed[r], len(r))) if changed else plan["task_checkout"]
 
 if __name__ == "__main__":
