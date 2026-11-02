@@ -2,7 +2,7 @@
 
 Status: **built** (2026-11-02), as four stacked PRs: #107 (the API and the
 progress view), #109 (the datasets list and a dataset's page), #110 (the task
-page), and the blob access after it. Checked against a seeded copy of the dev
+page) and #111 (blob access). Checked against a seeded copy of the dev
 database, not yet against prod's `tds-2`. Part of
 [session-analytics.md](session-analytics.md) E7 (Task Replay).
 
