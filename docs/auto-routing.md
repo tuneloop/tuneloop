@@ -707,6 +707,7 @@ config rather than a default in code:**
 | `harness_thread` | Codex's own turn; *"what it is for — compaction, review, something else — is deliberately not recorded"* | **no rule** |
 | `conversation_summary` | pi's compaction: the conversation as one user message under pi's summarizer system prompt | **no rule** |
 | `away_notification` | Claude Code's away-notification check: a 16k-character system prompt of its own over one message; seen only naming Claude Code's small model, so not routed | **no rule** |
+| `guardian_review` | Codex's auto-review: a thread of its own (`history_initialization: new`) reviewing an action waiting on approval, its tool loop included | **no rule** |
 
 `harness_thread` and `conversation_summary` are left to fall through on purpose, and that is not an
 omission: §8 makes `default_tier` the *safe* tier for "we could not tell", and
