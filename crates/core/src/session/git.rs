@@ -54,24 +54,31 @@ pub struct Checkout {
     pub dirty: Option<bool>,
 }
 
+/// One field of Codex's turn header.
+///
+/// Capture once cut header values at 1024 characters, and Codex's runs
+/// longer: such a header does not parse, but the fields that come early (the
+/// workspaces, the agent's path) are often whole before the cut. One cut
+/// inside the field reads as nothing.
+pub(super) fn codex_metadata(headers: &Value, key: &str) -> Option<Value> {
+    let raw = header(headers, "x-codex-turn-metadata")?;
+    match serde_json::from_str::<Value>(raw) {
+        Ok(metadata) => metadata.get(key).cloned(),
+        Err(_) => {
+            let label = format!("\"{key}\":");
+            raw.find(&label).and_then(|at| {
+                serde_json::Deserializer::from_str(&raw[at + label.len()..])
+                    .into_iter::<Value>()
+                    .next()
+                    .and_then(Result::ok)
+            })
+        }
+    }
+}
+
 /// Each checkout in Codex's turn header.
 pub fn codex_workspaces(headers: &Value) -> Vec<Checkout> {
-    let Some(raw) = header(headers, "x-codex-turn-metadata") else {
-        return Vec::new();
-    };
-    // Capture once cut header values at 1024 characters, and Codex's runs
-    // longer: such a header does not parse, but the workspaces object comes
-    // early and is often whole before the cut.
-    let workspaces = match serde_json::from_str::<Value>(raw) {
-        Ok(metadata) => metadata.get("workspaces").cloned(),
-        Err(_) => raw.find("\"workspaces\":").and_then(|at| {
-            let rest = &raw[at + "\"workspaces\":".len()..];
-            serde_json::Deserializer::from_str(rest)
-                .into_iter::<Value>()
-                .next()
-                .and_then(Result::ok)
-        }),
-    };
+    let workspaces = codex_metadata(headers, "workspaces");
     let Some(workspaces) = workspaces.as_ref().and_then(Value::as_object) else {
         return Vec::new();
     };

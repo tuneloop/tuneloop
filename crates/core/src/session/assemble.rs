@@ -153,6 +153,9 @@ struct Thread {
     /// The conversation the provider keeps that the last reply was in, when
     /// the request for it named one.
     conversation: Option<String>,
+    /// The path Codex names a thread by (`agent_name`: `/root/<task name>`),
+    /// from the first of its requests that states one.
+    path: Option<String>,
 }
 
 impl Thread {
@@ -493,7 +496,12 @@ impl Rebuilder {
         let Some(reply) = decode::reply(turn)? else {
             return Ok(());
         };
-        self.thread(&turn.agent_id).place(turn, request, reply);
+        let thread = self.thread(&turn.agent_id);
+        if thread.path.is_none() {
+            thread.path = git::codex_metadata(&turn.request_headers, "agent_name")
+                .and_then(|path| path.as_str().map(str::to_string));
+        }
+        thread.place(turn, request, reply);
         Ok(())
     }
 
@@ -559,6 +567,11 @@ impl Rebuilder {
             .iter()
             .map(|(_, thread)| thread.first_ask())
             .collect();
+        let paths: Vec<Option<String>> = self
+            .subagents
+            .iter()
+            .map(|(_, thread)| thread.path.clone())
+            .collect();
         let mut events = self.main.events(None);
         let ids: Vec<String> = self.subagents.iter().map(|(id, _)| id.clone()).collect();
         for (id, thread) in self.subagents {
@@ -584,7 +597,7 @@ impl Rebuilder {
 
         let vocabulary = Vocabulary::of(&self.source);
         let tool_calls = tool_calls(vocabulary, &events);
-        let subagents = linked(&ids, &firsts, &tool_calls);
+        let subagents = linked(&ids, &firsts, &paths, &tool_calls);
         let git = git_state(&events, self.git_headers, self.cwd.as_deref());
         let project = git
             .as_ref()
@@ -950,12 +963,20 @@ fn event_of(
 
 /// Each subagent, linked to the call that spawned it.
 ///
-/// By the spawn whose result names the subagent, as each client's does:
-/// Claude Code's `agentId: …`, Codex's `agent_id`, opencode's `sessionID`.
-/// Otherwise by the spawn whose prompt is the subagent's first message, which
-/// two spawns with one prompt can confuse. One call spawns one subagent, from
-/// whichever thread made it: opencode's and Codex's subagents spawn their own.
-fn linked(ids: &[String], firsts: &[Option<String>], calls: &[ToolCall]) -> Vec<SubagentMeta> {
+/// By the spawn whose result names the subagent: Claude Code's `agentId: …`
+/// and opencode's `sessionID` name its id. Codex names its path instead
+/// (`{"task_name":"/root/<name>"}`, the `agent_name` the child states), or
+/// answers `aborted`, and then the spawn's own `task_name` is the path's last
+/// part. Otherwise by the spawn whose prompt is the subagent's first message,
+/// which two spawns with one prompt can confuse; Codex's is encrypted. One
+/// call spawns one subagent, from whichever thread made it: opencode's and
+/// Codex's subagents spawn their own.
+fn linked(
+    ids: &[String],
+    firsts: &[Option<String>],
+    paths: &[Option<String>],
+    calls: &[ToolCall],
+) -> Vec<SubagentMeta> {
     let spawns: Vec<&ToolCall> = calls
         .iter()
         .filter(|call| call.action == CanonicalAction::TaskSpawn)
@@ -963,13 +984,27 @@ fn linked(ids: &[String], firsts: &[Option<String>], calls: &[ToolCall]) -> Vec<
     let mut used: Vec<&str> = Vec::new();
     ids.iter()
         .zip(firsts)
-        .map(|(id, first)| {
+        .zip(paths)
+        .map(|((id, first), path)| {
             let unused = |call: &&&ToolCall| !used.contains(&call.id.as_str());
             let named = |call: &&&ToolCall| {
                 call.result.raw.as_ref().is_some_and(|raw| match raw {
                     Value::String(text) => text.contains(id.as_str()),
                     other => other.to_string().contains(id.as_str()),
                 })
+            };
+            let pathed = |call: &&&ToolCall| {
+                let Some(path) = path else {
+                    return false;
+                };
+                match spawned_path(call) {
+                    Some(named) => named == *path,
+                    None => call
+                        .input
+                        .get("task_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| path.rsplit('/').next() == Some(name)),
+                }
             };
             let prompted = |call: &&&ToolCall| {
                 let prompt = call.input.get("prompt").and_then(Value::as_str);
@@ -979,6 +1014,7 @@ fn linked(ids: &[String], firsts: &[Option<String>], calls: &[ToolCall]) -> Vec<
                 .iter()
                 .filter(unused)
                 .find(named)
+                .or_else(|| spawns.iter().filter(unused).find(pathed))
                 .or_else(|| spawns.iter().filter(unused).find(prompted));
             if let Some(spawn) = spawn {
                 used.push(&spawn.id);
@@ -1000,6 +1036,18 @@ fn linked(ids: &[String], firsts: &[Option<String>], calls: &[ToolCall]) -> Vec<
             }
         })
         .collect()
+}
+
+/// The path a Codex spawn's result names its child by, when it names one.
+fn spawned_path(call: &ToolCall) -> Option<String> {
+    let result = match call.result.raw.as_ref()? {
+        Value::String(text) => serde_json::from_str::<Value>(text).ok()?,
+        other => other.clone(),
+    };
+    result
+        .get("task_name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// How a harness names its tools and says one failed.
@@ -1659,39 +1707,91 @@ mod tests {
         );
     }
 
-    /// Codex names the spawned thread in `spawn_agent`'s result, which is how
-    /// enterprise links the two.
+    /// Codex (0.163 to 0.166, every spawn in prod through 2026-11-02) answers
+    /// `spawn_agent` with the child's path, `{"task_name":"/root/<name>"}`, or
+    /// with `aborted`, and never with its thread. The child states the same
+    /// path as `agent_name` in its turn header, which capture once cut at 1024
+    /// characters (52 of 57 children's first requests); the path comes before
+    /// the cut. The spawn's message is encrypted, so no prompt matches either.
     #[test]
-    fn a_codex_subagent_is_linked_by_the_thread_its_spawn_returned() {
-        let spawn = json!({"type": "function_call", "call_id": "c9", "name": "spawn_agent", "arguments": "{\"task_name\":\"audit_codex\"}"});
-        let spawned = json!({"type": "function_call_output", "call_id": "c9", "output": "{\"agent_id\":\"th_2\"}"});
-        let mut child = codex(
-            500,
-            json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Audit it."}]}]),
-            &[done()],
-            "resp_c",
-        );
-        child.agent_id = Some("th_2".into());
+    fn a_codex_subagent_is_linked_by_the_path_its_spawn_named() {
+        let spawn = |id: &str, name: &str| {
+            json!({"type": "function_call", "call_id": id, "name": "spawn_agent",
+            "arguments": json!({"message": "gAAAAABq47JzP_Un", "task_name": name}).to_string()})
+        };
+        let output = |id: &str, text: &str| json!({"type": "function_call_output", "call_id": id, "output": text});
+        let child = |at: u64, thread: &str, path: &str| {
+            let mut turn = codex(
+                at,
+                json!([{"type": "agent_message", "author": "/root", "recipient": path,
+                        "content": [{"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+                                    {"type": "encrypted_content", "encrypted_content": "gAAAAAB"}]}]),
+                &[done()],
+                &format!("resp_{thread}"),
+            );
+            turn.agent_id = Some(thread.into());
+            turn.request_headers = json!({"x-codex-turn-metadata": format!(
+                "{{\"installation_id\":\"i\",\"session_id\":\"s1\",\"thread_id\":\"{thread}\",\"agent_name\":\"{path}\",\"turn_id\":\"t… [truncated, 1115 chars]"
+            )});
+            turn
+        };
+        let (standards, spec) = (spawn("c1", "standards_pass"), spawn("c2", "spec_pass"));
         let turns = vec![
             codex(
                 0,
                 json!([codex_ask()]),
-                std::slice::from_ref(&spawn),
+                &[standards.clone(), spec.clone()],
                 "resp_1",
             ),
-            child,
+            // The second spawn's child speaks first.
+            child(400, "th_spec", "/root/spec_pass"),
+            child(500, "th_standards", "/root/standards_pass"),
             codex(
                 2_000,
-                json!([codex_ask(), spawn, spawned]),
+                json!([
+                    codex_ask(),
+                    standards,
+                    spec,
+                    output("c1", "{\"task_name\":\"/root/standards_pass\"}"),
+                    output("c2", "aborted")
+                ]),
                 &[done()],
                 "resp_2",
             ),
         ];
         let session = rebuild("codex", "s1", &turns).unwrap();
-        let subagents = session.subagents.as_ref().expect("one subagent");
-        assert_eq!(subagents[0].agent_id, "th_2");
-        assert_eq!(subagents[0].tool_use_id.as_deref(), Some("c9"));
-        assert_eq!(subagents[0].description.as_deref(), Some("audit codex"));
+        let subagents = session.subagents.as_ref().expect("two subagents");
+        let link: Vec<(&str, Option<&str>)> = subagents
+            .iter()
+            .map(|s| (s.agent_id.as_str(), s.tool_use_id.as_deref()))
+            .collect();
+        assert_eq!(
+            link,
+            [("th_spec", Some("c2")), ("th_standards", Some("c1"))],
+            "named by the result where it names one, by the spawn's own task name where it was aborted"
+        );
+        assert_eq!(subagents[0].description.as_deref(), Some("spec pass"));
+    }
+
+    /// Codex's auto-review runs in a thread of its own that no call spawned.
+    /// It is the harness's (`turn.rs`), so it is not one of the session's
+    /// subagents, though prod rows stored before that tag it a developer ask.
+    #[test]
+    fn codexs_auto_review_is_not_a_subagent() {
+        let mut review = codex(
+            500,
+            json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Review the action below."}]}]),
+            &[done()],
+            "resp_g",
+        );
+        review.agent_id = Some("th_g".into());
+        review.turn_kind = Some("user".into());
+        review.request_headers = json!({"x-codex-turn-metadata":
+            "{\"thread_id\":\"th_g\",\"agent_name\":\"/root\",\"subagent_kind\":\"guardian\",\"thread_source\":\"guardian_review\"}"});
+        let turns = vec![codex(0, json!([codex_ask()]), &[done()], "resp_1"), review];
+        let session = rebuild("codex", "s1", &turns).unwrap();
+        assert_eq!(session.subagents, None);
+        assert_eq!(kinds(&session), ["user", "assistant"]);
     }
 
     /// A suggestion that runs a tool continues in a second call, and rows

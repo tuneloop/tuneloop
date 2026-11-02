@@ -43,7 +43,7 @@ use crate::store::SessionOutcome;
 
 /// Bumped whenever the same captured requests would rebuild into a different
 /// session. Stored per session, so a bump rebuilds every one of them.
-pub const PARSE_VERSION: i32 = 6;
+pub const PARSE_VERSION: i32 = 7;
 
 /// One captured request, as the rebuild reads it.
 #[derive(Debug, Clone, Default)]
