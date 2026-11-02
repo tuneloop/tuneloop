@@ -1,7 +1,8 @@
 # Benchmarks UI: the enterprise task pages, ported
 
-Status: **plan, not started** (2026-11-02). Branch `benchmarks-ui`. Part of
-[session-analytics.md](session-analytics.md) E7 (Task Replay).
+Status: **in progress** (2026-11-02): PR 1, the API and the progress view, on
+branch `benchmarks-ui`. Part of [session-analytics.md](session-analytics.md) E7
+(Task Replay).
 
 ## Goal
 
@@ -174,6 +175,16 @@ datasets. `task` alone must work too. In enterprise's order:
     `mining/src/tuneloop_mining/db.py`, around line 766).
   - Move that into a SQL view (a gateway migration, listed in `store.rs`
     `MIGRATIONS`) that both the mining worker and the control plane read.
+  - Built as migration 039: the view `tr_task_progress` gives each dataset
+    task's `stage`, `status`, `ended`, `reasons` and, for a verifier's drop,
+    `dropped_by`. The query needs the worker's snapshot, draft and verify
+    versions and its limits, and a view takes no parameters. So the worker
+    records them in the one-row `tr_mining_versions` as it starts
+    (`db.record_versions`; the migration seeds today's). `close_datasets` reads
+    `ended` from the view; `_PROGRESS` and `ended()` are gone.
+  - One change in behaviour: without a sandbox setup a task now waits, where
+    before an organization with no `org_sandbox` row had no tasks and its ready
+    datasets closed as done.
 - `GET /api/tasks/:id` (new), owners and admins only, as datasets are: the
   `tr_tasks` row, title, datasets holding it, verification findings and
   provenance.
@@ -194,23 +205,18 @@ datasets. `task` alone must work too. In enterprise's order:
 
 Later, with replay: Results, heatmap columns, Leaderboard, Runs, Routing.
 
-## Open decisions (ask the user)
+## Decisions (the user's, 2026-11-02)
 
-1. **Visual style.** Enterprise uses serif headings on a warm background; the
-   control plane uses a sans-serif on white cards. The plan assumes
-   enterprise's structure in the control plane's current look, with any
-   restyle done separately.
-2. **Placeholders.** The plan shows one "No replays yet" line on the task
-   page and leaves Routing, Leaderboard and Runs off the dataset page until
-   runs exist. The alternative is placeholders everywhere.
-3. **Blob access.** Either:
-   - a gateway internal endpoint, `GET /internal/blobs/:key`, scoped to the
-     organization: the gateway holds S3 access, and the control plane
-     already calls its internal API (`packages/config/src/validator.ts`,
-     `TUNELOOP_GATEWAY_URL`);
-   - or S3 read for the control plane's service account.
-
-   The plan assumes the endpoint.
+1. **Visual style.** Enterprise's structure in the control plane's current
+   look (sans-serif on white cards); any restyle is done separately.
+2. **Placeholders.** One "No replays yet" line on the task page. Routing,
+   Leaderboard and Runs stay off the dataset page until runs exist.
+3. **Blob access.** A gateway internal endpoint, `GET /internal/blobs/:key`,
+   behind the same derived bearer as `/internal/config/*`. The control plane
+   asks only for keys its own organization's rows reference.
+4. **Progress view parameters.** A one-row table the worker writes
+   (`tr_mining_versions`), rather than versions hard-coded in the view or a
+   view that ignores them.
 
 ## Verifying it
 

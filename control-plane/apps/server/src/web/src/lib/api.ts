@@ -732,10 +732,41 @@ export interface DatasetListItem {
   drafted: number
   /** Frozen tasks it holds: at most `size`, fewer when it was done short. */
   tasks: number
+  /** Those frozen tasks by type. */
+  byType: Record<string, number>
 }
 
-/** A candidate task: a run of one thread's turns with one `task_type`. */
-export interface DatasetCandidate {
+/** A frozen task a dataset holds. */
+export interface DatasetTask {
+  id: string
+  title: string
+  taskType: string
+  complexity: string | null
+  repo: string
+  sessionId: string
+  /** `main`, or the subagent whose run it is. */
+  agentId: string
+  turns: number | null
+  verdict: string | null
+  frozenAt: string
+}
+
+/** The first stage a task has not done (`tr_task_progress`, migration 039). */
+export type TaskStage = 'snapshot' | 'draft' | 'verify' | 'fix' | 'freeze' | 'frozen'
+/** What came of it there. */
+export type TaskStatus =
+  | 'waiting'
+  | 'running'
+  | 'retrying'
+  | 'gave_up'
+  | 'dropped'
+  | 'out_of_rounds'
+  | 'unchanged'
+  | 'frozen'
+
+/** One of a dataset's tasks in mining: a candidate, or a span a fix made of one, and where it stands. */
+export interface TaskProgress {
+  taskKey: string
   sessionId: string
   agentId: string
   firstRequestId: string
@@ -743,7 +774,24 @@ export interface DatasetCandidate {
   turns: number
   taskType: string
   labels: Record<string, string>
+  origin: 'labels' | 'fix'
   firstPrompt: string | null
+  stage: TaskStage
+  status: TaskStatus
+  ended: boolean
+  /** Why, from the stage it stands at. */
+  reasons: string[]
+  /** A verifier's drop: the failed drop checks and the criteria judged drop. */
+  droppedBy: string[] | null
+  verdictSummary: string | null
+  /** The frozen task, once this dataset holds it. */
+  taskId: string | null
+}
+
+export interface DatasetDetail {
+  dataset: DatasetListItem
+  tasks: DatasetTask[]
+  progress: TaskProgress[]
 }
 
 export interface NewDataset {
@@ -757,8 +805,7 @@ export interface NewDataset {
 
 export const datasets = {
   list: () => api.get<{ datasets: DatasetListItem[] }>('/api/datasets'),
-  get: (id: string) =>
-    api.get<{ dataset: DatasetListItem; candidates: DatasetCandidate[] }>(`/api/datasets/${encodeURIComponent(id)}`),
+  get: (id: string) => api.get<DatasetDetail>(`/api/datasets/${encodeURIComponent(id)}`),
   create: (input: NewDataset) => api.post<{ dataset: DatasetListItem }>('/api/datasets', input),
 }
 

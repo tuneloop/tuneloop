@@ -17,6 +17,7 @@ import { registerGuards } from './auth-hook'
 import { registerAuthRoutes } from './routes/auth'
 import { registerConfigRoutes } from './routes/config'
 import { registerDatasetRoutes } from './routes/datasets'
+import { registerTaskRoutes } from './routes/tasks'
 import { registerGithubRoutes } from './routes/github'
 import { registerInviteRoutes } from './routes/invites'
 import { registerKeyRoutes } from './routes/keys'
@@ -90,6 +91,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
   registerDatasetRoutes(app, { db: deps.db })
+  registerTaskRoutes(app, { db: deps.db })
   registerSandboxRoutes(app, {
     db: deps.db,
     configKey: deps.configKey ?? null,

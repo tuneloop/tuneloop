@@ -489,6 +489,13 @@ def fix_one(conn, job: db.FixJob, settings: Settings, blobs: Blobs, key: ConfigK
         return finish("failed", [f"{type(e).__name__}: {e}"[:500]])
 
 
+def record_versions(conn) -> None:
+    """What this worker's claims take, for where each task stands to be read
+    at (`db.record_versions`)."""
+    db.record_versions(conn, snapshot_version=VERSION, draft_version=DRAFT_VERSION, verify_version=VERIFY_VERSION,
+                       max_rounds=fix.MAX_ROUNDS)
+
+
 class Tidy:
     """What no claim does, now and then, busy or not: each ready dataset, in
     turn, takes the tasks already frozen for another that it holds, and is
@@ -503,8 +510,7 @@ class Tidy:
         if not idle and self.last is not None and self.clock() - self.last < self.every:
             return
         self.last = self.clock()
-        for dataset in db.close_datasets(conn, snapshot_version=VERSION, draft_version=DRAFT_VERSION,
-                                         verify_version=VERIFY_VERSION, max_rounds=fix.MAX_ROUNDS):
+        for dataset in db.close_datasets(conn):
             print(f"dataset {dataset}: done", flush=True)
 
 
@@ -514,6 +520,7 @@ def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = Fa
 
     def loop() -> None:
         conn = db.connect(settings.database_url)
+        record_versions(conn)
         tidy = Tidy()
         while True:
             check_setups(conn, key, settings)

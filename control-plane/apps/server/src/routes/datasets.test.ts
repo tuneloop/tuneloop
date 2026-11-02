@@ -53,6 +53,24 @@ async function chooseSandbox(who: Session) {
   if (res.statusCode !== 200) throw new Error(`choosing a sandbox failed: ${res.statusCode} ${res.body}`)
 }
 
+/** The mining service's task key: the span and the type, hashed (`db.task_key`). */
+function taskKeyOf(session: string, first: string, last: string, type: string, agent = 'main') {
+  return createHash('sha256').update([session, agent, first, last, type].join('|')).digest('hex').slice(0, 24)
+}
+
+/**
+ * A task snapshot's key as the snapshot claim gives it (`db.snapshot_key`): the
+ * span and type, the provider and Modal token (`chooseSandbox`'s), and the
+ * planner's version, which migration 039 seeds `tr_mining_versions` with.
+ */
+function snapshotKey(session: string, first: string, last: string, type: string, provider = 'modal', version = 2) {
+  const token = provider === 'modal' ? 'ak-test' : ''
+  return createHash('sha256')
+    .update([session, 'main', first, last, type, provider, token, String(version)].join('|'))
+    .digest('hex')
+    .slice(0, 24)
+}
+
 function create(who: Session, payload: Record<string, unknown>) {
   return as(h.app, who, { method: 'POST', url: '/api/datasets', payload })
 }
@@ -169,7 +187,7 @@ describe('what a dataset needs first', () => {
 })
 
 describe('reading a dataset', () => {
-  it('shows how far mining got, and the candidates under the question it was labelled with', async () => {
+  it('shows how far mining got, and each candidate under the question it was labelled with', async () => {
     const id = (await create(owner, { name: 'Mined', size: 10 })).json().dataset.id
     await h.db.run(`UPDATE datasets SET status = 'running', fingerprint = 'fp', segmenter_version = 1 WHERE id = $1`, [id])
     await h.db.run(
@@ -194,11 +212,11 @@ describe('reading a dataset', () => {
     expect(res.statusCode).toBe(200)
     const body = res.json()
     expect(body.dataset).toMatchObject({ status: 'running', sessions: 2, segmented: 1, candidates: 2 })
-    expect(body.candidates.map((c: { firstRequestId: string; taskType: string }) => [c.firstRequestId, c.taskType])).toEqual([
+    expect(body.progress.map((c: { firstRequestId: string; taskType: string }) => [c.firstRequestId, c.taskType])).toEqual([
       ['r1', 'coding:implement'],
       ['r2', 'coding:explore'],
     ])
-    expect(body.candidates[0]).toMatchObject({
+    expect(body.progress[0]).toMatchObject({
       sessionId: 's_done',
       agentId: 'main',
       turns: 2,
@@ -265,11 +283,9 @@ describe('what mining made after candidates', () => {
                                    provider, status, version)
          VALUES ($1, $2, 's_down', 'main', $3, $4, $5, $6, $7, 2)
          ON CONFLICT (org_id, key) DO UPDATE SET status = excluded.status`,
-        [owner.orgId, `snap-${provider}-${first}-${last}`, first, last, type, provider, status],
+        [owner.orgId, snapshotKey('s_down', first, last, type, provider), first, last, type, provider, status],
       )
-    // The mining service's task key: the span and the type, hashed.
-    const taskKey = (first: string, last: string, type: string) =>
-      createHash('sha256').update(['s_down', 'main', first, last, type].join('|')).digest('hex').slice(0, 24)
+    const taskKey = (first: string, last: string, type: string) => taskKeyOf('s_down', first, last, type)
     const draft = (first: string, last: string, type: string, status: string) =>
       h.db.run(
         `INSERT INTO tr_draft_jobs (org_id, task_key, draft_version, session_id, agent_id, first_request_id,
@@ -309,6 +325,123 @@ describe('what mining made after candidates', () => {
     expect(await shown()).toEqual([1, 0])
     const listed = (await as(h.app, owner, { method: 'GET', url: '/api/datasets' })).json()
     expect(listed.datasets.find((x: { id: string }) => x.id === id)).not.toHaveProperty('working')
+  })
+})
+
+describe("a dataset's tasks", () => {
+  it('lists the tasks frozen into it, with their titles, and counts them by type', async () => {
+    const id = (await create(owner, { name: 'Held', size: 5 })).json().dataset.id
+    await h.db.run(`UPDATE datasets SET status = 'ready', fingerprint = 'fp_held', segmenter_version = 1 WHERE id = $1`, [id])
+    const freeze = (task: string, first: string, type: string, input: string, verdict: string) =>
+      h.db.run(
+        `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
+                               spec_version, sandbox, host, frozen_by, frozen_at)
+         VALUES ($1, $2, $3, 1, 'h', 's_held', $4, $5, 'acme/api', 1, $6, $7, 'freeze v1', $8)`,
+        [
+          owner.orgId,
+          task,
+          taskKeyOf('s_held', first, first, type),
+          type,
+          JSON.stringify({ task_type: type, complexity: 'routine' }),
+          JSON.stringify({ input, labels: { task_type: type, complexity: 'routine' }, harness: 'claude-code' }),
+          JSON.stringify({
+            source: { session_id: 's_held', agent_id: 'main', first_request_id: first, last_request_id: first, turns: 3 },
+            verification: { verdict },
+          }),
+          task === 'tr-held-a' ? '2026-10-01T00:00:00Z' : '2026-10-02T00:00:00Z',
+        ],
+      )
+    await freeze('tr-held-a', 'h1', 'coding:implement', '\n  Add the users endpoint\nwith paging', 'pass')
+    await freeze('tr-held-b', 'h2', 'coding:explore', 'Where is auth checked?', 'pass')
+    await h.db.run(`INSERT INTO tr_task_titles (org_id, task_id, title, produced_by) VALUES ($1, 'tr-held-b', 'Find the auth check', 'titles v1')`, [
+      owner.orgId,
+    ])
+    for (const task of ['tr-held-a', 'tr-held-b']) {
+      await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, $3)`, [owner.orgId, id, task])
+    }
+
+    const body = (await as(h.app, owner, { method: 'GET', url: `/api/datasets/${id}` })).json()
+    expect(body.tasks).toEqual([
+      {
+        id: 'tr-held-a',
+        title: 'Add the users endpoint',
+        taskType: 'coding:implement',
+        complexity: 'routine',
+        repo: 'acme/api',
+        sessionId: 's_held',
+        agentId: 'main',
+        turns: 3,
+        verdict: 'pass',
+        frozenAt: '2026-10-01T00:00:00.000Z',
+      },
+      expect.objectContaining({ id: 'tr-held-b', title: 'Find the auth check', taskType: 'coding:explore' }),
+    ])
+    const listed = (await as(h.app, owner, { method: 'GET', url: '/api/datasets' }))
+      .json()
+      .datasets.find((d: { id: string }) => d.id === id)
+    expect(listed).toMatchObject({ tasks: 2, byType: { 'coding:implement': 1, 'coding:explore': 1 } })
+  })
+
+  it('says where each candidate stands in mining, and why one stopped', async () => {
+    const id = (await create(owner, { name: 'Standing', size: 5 })).json().dataset.id
+    await h.db.run(`UPDATE datasets SET status = 'ready', fingerprint = 'fp_stand', segmenter_version = 1 WHERE id = $1`, [id])
+    await h.db.run(`INSERT INTO dataset_sessions (org_id, dataset_id, session_id, segmented_at) VALUES ($1, $2, 's_stand', now())`, [
+      owner.orgId,
+      id,
+    ])
+    for (const [first, type] of [
+      ['p1', 'coding:implement'],
+      ['p2', 'coding:explore'],
+      ['p3', 'coding:debug'],
+    ]) {
+      await h.db.run(
+        `INSERT INTO tr_candidates (org_id, session_id, agent_id, first_request_id, last_request_id, turns, task_type,
+                                    labels, first_prompt, fingerprint, segmenter_version)
+         VALUES ($1, 's_stand', 'main', $2, $2, 2, $3, $4, $5, 'fp_stand', 1)`,
+        [owner.orgId, first, type, JSON.stringify({ task_type: type, complexity: 'routine' }), `do ${first}`],
+      )
+    }
+    const snapshot = (first: string, type: string, status: string, reasons: string[]) =>
+      h.db.run(
+        `INSERT INTO tr_snapshots (org_id, key, session_id, agent_id, first_request_id, last_request_id, task_type,
+                                   provider, status, version, reasons)
+         VALUES ($1, $2, 's_stand', 'main', $3, $3, $4, 'modal', $5, 2, $6)`,
+        [owner.orgId, snapshotKey('s_stand', first, first, type), first, type, status, JSON.stringify(reasons)],
+      )
+    await snapshot('p1', 'coding:implement', 'ok', [])
+    await snapshot('p2', 'coding:explore', 'dropped', ['the session recorded no start (rebuilt before parse version 4?)'])
+    await h.db.run(
+      `INSERT INTO tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, repo,
+                             spec_version, sandbox, host, frozen_by)
+       VALUES ($1, 'tr-stand', $2, 1, 'h', 's_stand', 'coding:implement', '{}', 'acme/api', 1, '{}', '{}', 'freeze v1')`,
+      [owner.orgId, taskKeyOf('s_stand', 'p1', 'p1', 'coding:implement')],
+    )
+    await h.db.run(`INSERT INTO dataset_tasks (org_id, dataset_id, task_id) VALUES ($1, $2, 'tr-stand')`, [owner.orgId, id])
+
+    const body = (await as(h.app, admin, { method: 'GET', url: `/api/datasets/${id}` })).json()
+    const stood = (first: string) => body.progress.find((p: { firstRequestId: string }) => p.firstRequestId === first)
+    expect(stood('p1')).toMatchObject({ stage: 'frozen', status: 'frozen', ended: true, taskId: 'tr-stand' })
+    expect(stood('p2')).toEqual({
+      taskKey: taskKeyOf('s_stand', 'p2', 'p2', 'coding:explore'),
+      sessionId: 's_stand',
+      agentId: 'main',
+      firstRequestId: 'p2',
+      lastRequestId: 'p2',
+      turns: 2,
+      taskType: 'coding:explore',
+      labels: { task_type: 'coding:explore', complexity: 'routine' },
+      origin: 'labels',
+      firstPrompt: 'do p2',
+      stage: 'snapshot',
+      status: 'dropped',
+      ended: true,
+      reasons: ['the session recorded no start (rebuilt before parse version 4?)'],
+      droppedBy: null,
+      verdictSummary: null,
+      taskId: null,
+    })
+    expect(stood('p3')).toMatchObject({ stage: 'snapshot', status: 'waiting', ended: false, reasons: [] })
+    expect(body).not.toHaveProperty('candidates')
   })
 })
 

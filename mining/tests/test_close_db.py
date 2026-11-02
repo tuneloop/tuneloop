@@ -13,8 +13,8 @@ pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is n
 
 
 def close(c):
-    return db.close_datasets(c, snapshot_version=SNAPSHOT_VERSION, draft_version=DRAFT, verify_version=VERIFY,
-                             max_rounds=2)
+    db.record_versions(c, snapshot_version=SNAPSHOT_VERSION, draft_version=DRAFT, verify_version=VERIFY, max_rounds=2)
+    return db.close_datasets(c)
 
 
 def status(c):

@@ -24,7 +24,8 @@ import {
   github as githubApi,
   members as membersApi,
   sandbox as sandboxApi,
-  type DatasetCandidate,
+  type DatasetDetail,
+  type TaskProgress,
   type DatasetListItem,
   type DatasetStatus,
   type GithubConnection,
@@ -326,7 +327,7 @@ function NewDataset({ onCancel, onCreated }: { onCancel: () => void; onCreated: 
 }
 
 function DatasetPage({ id, onBack }: { id: string; onBack: () => void }) {
-  const [detail, setDetail] = useState<{ dataset: DatasetListItem; candidates: DatasetCandidate[] } | null>(null)
+  const [detail, setDetail] = useState<DatasetDetail | null>(null)
   const [missing, setMissing] = useState(false)
   const [failure, setFailure] = useState<Error | null>(null)
 
@@ -380,7 +381,7 @@ function DatasetPage({ id, onBack }: { id: string; onBack: () => void }) {
       </div>
     )
   }
-  const { dataset: d, candidates } = detail
+  const { dataset: d, progress: candidates } = detail
   return (
     <div className="flex flex-col gap-4">
       {head}
@@ -410,7 +411,7 @@ function DatasetPage({ id, onBack }: { id: string; onBack: () => void }) {
 }
 
 /** Candidates counted by type, and by complexity when the organization has one. */
-function Breakdown({ candidates }: { candidates: DatasetCandidate[] }) {
+function Breakdown({ candidates }: { candidates: TaskProgress[] }) {
   const levels = [...new Set(candidates.map((c) => c.labels.complexity).filter((x): x is string => Boolean(x)))]
   const types = [...new Set(candidates.map((c) => c.taskType))].sort()
   const count = (type: string, level?: string) =>
@@ -445,7 +446,7 @@ function Breakdown({ candidates }: { candidates: DatasetCandidate[] }) {
   )
 }
 
-function CandidateTable({ candidates }: { candidates: DatasetCandidate[] }) {
+function CandidateTable({ candidates }: { candidates: TaskProgress[] }) {
   return (
     <table className="w-full border-collapse text-[13.5px]">
       <thead>
