@@ -1594,6 +1594,29 @@ mod postgres_backed {
             .expect("publishing");
     }
 
+    /// A dataset row, for a test that needs one to point at. Mining's own
+    /// dataset code moved to `mining/`, and with it the only other caller.
+    async fn dataset_row(
+        store: &Store,
+        org_id: &str,
+        id: &str,
+        since_days: Option<u64>,
+        owners: Option<&[&str]>,
+    ) {
+        let since = since_days
+            .map(|d| std::time::SystemTime::now() - std::time::Duration::from_secs(d * 86_400));
+        let owners: Option<Vec<String>> = owners.map(|o| o.iter().map(|s| s.to_string()).collect());
+        store
+            .client
+            .execute(
+                "insert into datasets (org_id, id, name, created_by, size, since, owners)
+                 values ($1, $2, $2, 'u_owner', 10, $3, $4)",
+                &[&org_id, &id, &since, &owners],
+            )
+            .await
+            .expect("a dataset");
+    }
+
     /// The upgrade as it actually happens: a database that has been running
     /// this gateway, with keys in it, meeting 017-019 for the first time.
     ///
