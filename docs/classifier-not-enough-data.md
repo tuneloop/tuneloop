@@ -32,6 +32,14 @@ Where the build settles what the design left open, or departs from it:
 - **Pin encoding.** A pin with an open recheck is v5; every other pin stays
   v4. During a rolling deploy, the previous build therefore misses only on
   turns being rechecked.
+- **An opener is read as asked.** A deciding turn's last ask is usually its
+  request's last message, but not when the newest user message is harness
+  machinery: the open turn is then an earlier ask with its whole tool loop
+  after it. `classify::extract` reads every deciding turn without the steps,
+  so its prompt is main's plus the reserved value. Only the re-run paths read
+  a turn so far (`extract_so_far`). Measure 1's dry run found this: 6 of 151
+  deciding turns in the local spool would otherwise have carried a median
+  5.5k bytes more, up to 30k, on the request path.
 - **Tool output budget**: 48,000 characters, about 12k tokens. Results share
   it by water-filling: a short one keeps all of it, and a long one keeps its
   start and end. This is a starting value for measure 2.

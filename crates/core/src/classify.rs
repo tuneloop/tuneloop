@@ -64,10 +64,12 @@ pub struct Turn {
     /// labels is the thing the agent went and fetched. Without the results the
     /// re-run would see `gh pr diff 85` and never the diff.
     ///
-    /// Empty on the request that opens a turn, which has done nothing yet, so
-    /// that request's prompt is what it always was. An earlier turn keeps
-    /// only [`Turn::tool_names`] and [`Turn::assistant_text`], as before: its
-    /// chunk has to be the same bytes however many turns follow it.
+    /// Read only by [`extract_so_far`], for a re-run. [`extract`], which every
+    /// deciding turn is read with, leaves it empty, so an opener's prompt is
+    /// what it always was even when tool output follows its last ask. An
+    /// earlier turn keeps only [`Turn::tool_names`] and
+    /// [`Turn::assistant_text`], as before: its chunk has to be the same bytes
+    /// however many turns follow it.
     pub steps: Vec<Step>,
 }
 
@@ -330,6 +332,33 @@ pub fn extract<'a>(
     header: impl Fn(&str) -> Option<&'a str>,
     body: &Value,
 ) -> Option<TurnContext> {
+    extract_with(wire, header, body, false)
+}
+
+/// The turn so far: [`extract`], with what the agent has done since the last
+/// ask ([`Turn::steps`]). For a re-run on a continuation, and for counting
+/// where in its turn a continuation is ([`Turn::rounds`]).
+///
+/// Never for a deciding turn. Its last ask is usually the request's last
+/// message, with nothing after it, but not always: when the newest user
+/// message is harness machinery the extractor finds no ask in, the open turn
+/// is an earlier ask with its whole tool loop after it. Read so far, that loop
+/// would sit in front of a developer's first token, up to the whole output
+/// budget.
+pub fn extract_so_far<'a>(
+    wire: Wire,
+    header: impl Fn(&str) -> Option<&'a str>,
+    body: &Value,
+) -> Option<TurnContext> {
+    extract_with(wire, header, body, true)
+}
+
+fn extract_with<'a>(
+    wire: Wire,
+    header: impl Fn(&str) -> Option<&'a str>,
+    body: &Value,
+    so_far: bool,
+) -> Option<TurnContext> {
     let pieces = match wire {
         Wire::AnthropicMessages => pieces_anthropic(body),
         Wire::OpenaiResponses => pieces_responses(body),
@@ -354,8 +383,8 @@ pub fn extract<'a>(
         if let Some(reference) = turn.reference.as_mut() {
             reference.excerpt = truncate(&reference.excerpt, MAX_REFERENCE);
         }
-        // The open turn's alone; see `Turn::steps`.
-        if index == last {
+        // The open turn's alone, and only read so far; see `Turn::steps`.
+        if so_far && index == last {
             bound_steps(&mut turn.steps);
         } else {
             turn.steps = Vec::new();
@@ -2221,7 +2250,7 @@ mod tests {
                 ]},
             ]},
         ]});
-        let context = anthropic_of(&body).unwrap();
+        let context = extract_so_far(Wire::AnthropicMessages, bare, &body).unwrap();
         assert_eq!(context.turns.len(), 1, "a tool result is still not an ask");
         assert_eq!(context.turns[0].rounds(), 1);
         let prompt = user_prompt(&context);
@@ -2240,6 +2269,36 @@ mod tests {
         assert!(!user_prompt(&opening).contains("[This turn so far]"));
     }
 
+    /// A deciding turn is read as asked, even when tool output follows the
+    /// last ask the extractor found. That happens when the newest user message
+    /// is harness machinery, so the open turn is an earlier ask with its whole
+    /// tool loop after it. The re-run's rendering is for re-runs: on the
+    /// request path it would add up to the whole output budget in front of a
+    /// developer's first token, and change what an opener has always been
+    /// asked (docs/classifier-not-enough-data.md §2).
+    #[test]
+    fn a_deciding_turn_is_read_as_asked() {
+        let body = json!({ "messages": [
+            user("review PR 85"),
+            called("t1", "Bash", json!({ "command": "gh pr diff 85" })),
+            answered("t1", "SECRET-TOOL-OUTPUT"),
+            { "role": "assistant", "content": [{ "type": "text", "text": "Reviewed." }] },
+            { "role": "user", "content": [
+                { "type": "text", "text": "<command-name>/clear</command-name>" },
+            ]},
+        ]});
+
+        let asked = anthropic_of(&body).unwrap();
+        assert!(asked.turns[0].steps.is_empty());
+        let prompt = user_prompt(&asked);
+        assert!(!prompt.contains("[This turn so far]"), "{prompt}");
+        assert!(!prompt.contains("SECRET-TOOL-OUTPUT"), "{prompt}");
+
+        let so_far = extract_so_far(Wire::AnthropicMessages, bare, &body).unwrap();
+        assert_eq!(so_far.turns[0].rounds(), 1);
+        assert!(user_prompt(&so_far).contains("[Result]: SECRET-TOOL-OUTPUT"));
+    }
+
     /// Only the open turn: an earlier turn is context, rendered as it always
     /// was, so its chunk is the same bytes however many turns follow.
     #[test]
@@ -2253,7 +2312,7 @@ mod tests {
             called("t2", "Bash", json!({ "command": "gh pr diff 85" })),
             answered("t2", "diff --git"),
         ]});
-        let context = anthropic_of(&body).unwrap();
+        let context = extract_so_far(Wire::AnthropicMessages, bare, &body).unwrap();
         let prompt = user_prompt(&context);
         assert!(!prompt.contains("SECRET-EARLIER-OUTPUT"), "{prompt}");
         assert!(!prompt.contains("ls spool"), "{prompt}");
@@ -2274,7 +2333,7 @@ mod tests {
             called("t2", "Bash", json!({ "command": "gh pr diff 85" })),
             answered("t2", &long),
         ]});
-        let context = anthropic_of(&body).unwrap();
+        let context = extract_so_far(Wire::AnthropicMessages, bare, &body).unwrap();
         let turn = &context.turns[0];
         assert_eq!(turn.rounds(), 2);
         let results: Vec<&str> = turn
@@ -2315,7 +2374,7 @@ mod tests {
             { "type": "custom_tool_call_output", "call_id": "c3",
               "output": [{ "type": "input_text", "text": "pub struct Pin" }] },
         ]});
-        let context = responses_of(&body).unwrap();
+        let context = extract_so_far(Wire::OpenaiResponses, bare, &body).unwrap();
         let turn = &context.turns[0];
         assert_eq!(turn.rounds(), 2);
         let prompt = user_prompt(&context);

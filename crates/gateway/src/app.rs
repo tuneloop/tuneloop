@@ -1855,7 +1855,7 @@ fn recheck_due<'a>(
 ) -> Option<crate::classifier::RecheckDue> {
     let open = pin?.recheck.as_ref().filter(|open| !open.resolved)?;
     let schedule = org.classifier.as_ref()?.recheck();
-    let context = tuneloop_core::classify::extract(wire, header, parsed?)?;
+    let context = tuneloop_core::classify::extract_so_far(wire, header, parsed?)?;
     let rounds = context.turns.last()?.rounds();
     let attempt = schedule.due(rounds, open.attempts)?;
     Some(crate::classifier::RecheckDue {

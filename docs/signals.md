@@ -166,8 +166,10 @@ used]:`, `[Cumulative tools: …]` — stays ported and fixed, for the reason §
 gives. One addition: on a continuation the **open** turn renders what the agent
 has done so far under `[This turn so far]` (its text, each call with its input,
 each result cut to its start and end inside about 12k tokens of tool output).
-The request that opens a turn has none, so its prompt is unchanged; earlier
-turns render as before. Only a re-run reads a continuation (§8).
+The request that opens a turn is read without it (`classify::extract`), so
+its prompt is unchanged even when tool output follows its last ask, as it does
+when the newest message is harness machinery; earlier turns render as before.
+Only a re-run reads a continuation, so far (`classify::extract_so_far`, §8).
 
 **Load-time checks on the template**, each refusing rather than accepting-and-
 ignoring:

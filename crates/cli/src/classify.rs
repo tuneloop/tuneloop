@@ -148,6 +148,14 @@ pub struct Worker<B: BlobStore> {
     question: Question,
 }
 
+/// How a row's turn is read: an opener as asked, a continuation re-run with
+/// what the agent has done since ([`classify::extract_so_far`]).
+#[derive(Clone, Copy)]
+enum Reading {
+    AsAsked,
+    SoFar,
+}
+
 impl<B: BlobStore> Worker<B> {
     // One more since the classifier took a kind; each is a distinct thing the
     // worker holds, and a struct for them would only rename the list.
@@ -198,7 +206,7 @@ impl<B: BlobStore> Worker<B> {
     }
 
     async fn classify(&self, claimed: &ClaimedTurn, evidence: &mut Evidence) -> Outcome {
-        match self.read(claimed).await {
+        match self.read(claimed, Reading::AsAsked).await {
             Ok(context) => self.ask(&context, evidence).await,
             Err(outcome) => outcome,
         }
@@ -206,7 +214,11 @@ impl<B: BlobStore> Worker<B> {
 
     /// The turn a row's body holds, as the classifier reads it -- or why there
     /// is none.
-    async fn read(&self, claimed: &ClaimedTurn) -> Result<classify::TurnContext, Outcome> {
+    async fn read(
+        &self,
+        claimed: &ClaimedTurn,
+        reading: Reading,
+    ) -> Result<classify::TurnContext, Outcome> {
         let Some(reference) = claimed.blob.as_ref() else {
             return Err(Outcome::NoBody);
         };
@@ -235,11 +247,11 @@ impl<B: BlobStore> Worker<B> {
             return Err(Outcome::NotExtractable);
         };
         let headers = &claimed.headers;
-        classify::extract(
-            wire,
-            |name| headers.get(name).and_then(serde_json::Value::as_str),
-            &body,
-        )
+        let header = |name: &str| headers.get(name).and_then(serde_json::Value::as_str);
+        match reading {
+            Reading::AsAsked => classify::extract(wire, header, &body),
+            Reading::SoFar => classify::extract_so_far(wire, header, &body),
+        }
         .ok_or(Outcome::NotExtractable)
     }
 
@@ -428,7 +440,7 @@ impl<B: BlobStore> Worker<B> {
                     if !routing.lacks_data(&current) {
                         break;
                     }
-                    let Ok(context) = self.read(&continuation.row).await else {
+                    let Ok(context) = self.read(&continuation.row, Reading::SoFar).await else {
                         continue;
                     };
                     let rounds = context.turns.last().map_or(0, |t| t.rounds());
