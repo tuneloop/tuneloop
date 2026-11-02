@@ -620,6 +620,27 @@ Rules:
 /// stay a valid cache prefix.
 pub const DEFAULT_USER_TEMPLATE: &str = "{{conversation}}\n\nClassify the LAST turn only.";
 
+/// What [`crate::signal::NOT_ENOUGH_DATA`] means, as the classifier is told it:
+/// a decision model's choice description, and the tail of
+/// [`NOT_ENOUGH_DATA_LINE`].
+///
+/// The last sentence is the half that matters. Without it the value is an easy
+/// way out of anything merely ambiguous, and an ambiguous ask has to be
+/// labelled from its words as it always was: only a pointer whose contents
+/// decide the answer is short of data.
+pub const NOT_ENOUGH_DATA_MEANING: &str = "the ask points at something (a PR, a ticket, an \
+     issue, a file) whose contents decide this, and they aren't in the conversation yet. Don't \
+     use it when the words are enough.";
+
+/// The one line `{{signals}}` ends with, after every signal's own block.
+///
+/// Rendered inside `{{signals}}` rather than written into the default template,
+/// so an organization with a prompt of its own is told about it too: the schema
+/// offers the value on every `llm` signal whatever the template says.
+pub const NOT_ENOUGH_DATA_LINE: &str = "- not-enough-data (any signal above): the ask points at \
+     something (a PR, a ticket, an issue, a file) whose contents decide this, and they aren't in \
+     the conversation yet. Don't use it when the words are enough.";
+
 const SIGNALS: &str = "{{signals}}";
 const CONVERSATION: &str = "{{conversation}}";
 
@@ -838,7 +859,7 @@ impl Question {
             .signals
             .iter()
             .map(|s| {
-                let longest = s.value_names().map(str::len).max().unwrap_or(0);
+                let longest = s.answers().map(str::len).max().unwrap_or(0);
                 16 + (s.name.len() + longest).div_ceil(2) as u64
             })
             .sum();
@@ -852,7 +873,7 @@ impl Question {
             .map(|s| {
                 (
                     s.name.clone(),
-                    json!({ "type": "string", "enum": s.value_names().collect::<Vec<_>>() }),
+                    json!({ "type": "string", "enum": s.answers().collect::<Vec<_>>() }),
                 )
             })
             .collect();
@@ -963,7 +984,7 @@ impl Question {
         let mut labels = Labels::new();
         for signal in &self.signals {
             let value = value_of(&signal.name).ok_or(ClassifyError::NoToolCall)?;
-            if !signal.value_names().any(|v| v == value) {
+            if !signal.answers().any(|v| v == value) {
                 return Err(ClassifyError::OffEnum {
                     signal: signal.name.clone(),
                     value: value.to_string(),
@@ -1036,7 +1057,10 @@ impl Question {
                             "choices": signal.values.iter().map(|v| json!({
                                 "value": v.name,
                                 "description": if v.description.is_empty() { v.name.as_str() } else { v.description.as_str() },
-                            })).collect::<Vec<_>>(),
+                            })).chain([json!({
+                                "value": crate::signal::NOT_ENOUGH_DATA,
+                                "description": NOT_ENOUGH_DATA_MEANING,
+                            })]).collect::<Vec<_>>(),
                         })
                     })
                     .collect();
@@ -1060,6 +1084,10 @@ impl Question {
                             };
                             (v.name.clone(), json!(description))
                         })
+                        .chain([(
+                            crate::signal::NOT_ENOUGH_DATA.to_string(),
+                            json!(NOT_ENOUGH_DATA_MEANING),
+                        )])
                         .collect();
                     questions.insert(
                         signal.name.clone(),
@@ -1105,12 +1133,17 @@ impl Question {
 ///   - <value>: <value description>      (for each value that has one)
 /// ```
 ///
-/// Blocks are separated by a blank line. The shape is the one the prompt had
-/// before it was a template, which is what lets the seed render byte-for-byte.
+/// Blocks are separated by a blank line, and the last is
+/// [`NOT_ENOUGH_DATA_LINE`]: the answer every block's signal also takes. The
+/// shape is the one the prompt had before it was a template.
 fn render_signals(signals: &[Signal]) -> String {
+    if signals.is_empty() {
+        return String::new();
+    }
     signals
         .iter()
         .map(|signal| render_block(signal, true))
+        .chain([NOT_ENOUGH_DATA_LINE.to_string()])
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -2717,13 +2750,19 @@ mod tests {
         assert_eq!(body["tool_choice"]["type"], "tool");
         assert_eq!(body["tool_choice"]["name"], TOOL_NAME);
         let properties = &body["tools"][0]["input_schema"]["properties"];
+        let then_short = |values: Vec<&str>| {
+            json!(values
+                .into_iter()
+                .chain([crate::signal::NOT_ENOUGH_DATA])
+                .collect::<Vec<_>>())
+        };
         assert_eq!(
             properties["task_type"]["enum"],
-            json!(crate::signal::SEED_TASK_TYPES.map(|(t, _)| t))
+            then_short(crate::signal::SEED_TASK_TYPES.map(|(t, _)| t).to_vec())
         );
         assert_eq!(
             properties["complexity"]["enum"],
-            json!(crate::signal::SEED_COMPLEXITIES.map(|(c, _)| c))
+            then_short(crate::signal::SEED_COMPLEXITIES.map(|(c, _)| c).to_vec())
         );
         // Every field required, so a half-answer is a parse failure rather
         // than a label routed on a combination the model never gave.
@@ -2905,7 +2944,7 @@ mod tests {
         let schema = &body["tools"][0]["input_schema"];
         assert_eq!(
             schema["properties"]["domain"]["enum"],
-            json!(["billing", "search"])
+            json!(["billing", "search", "not-enough-data"])
         );
         assert_eq!(
             schema["required"],
@@ -2919,6 +2958,56 @@ mod tests {
             .system_prompt()
             .contains("- domain: which product area\n  Values: billing, search"));
         assert!(!question.system_prompt().contains("never in the prompt"));
+    }
+
+    /// The reserved answer reaches the model on every path an `llm` signal
+    /// does: the schema's enum, the prompt, a decision model's choices -- and
+    /// it reads back as a label rather than an off-enum refusal.
+    #[test]
+    fn not_enough_data_is_asked_on_every_llm_signal() {
+        use crate::signal::NOT_ENOUGH_DATA;
+        let question = Question::seed();
+        let body = question.invoke_body(&asked(None, &["review PR 85"]));
+        let schema = &body["tools"][0]["input_schema"];
+        for signal in ["task_type", "complexity"] {
+            let values = schema["properties"][signal]["enum"].as_array().unwrap();
+            assert_eq!(values.last(), Some(&json!(NOT_ENOUGH_DATA)), "{signal}");
+        }
+
+        // Described once, after every signal's own block, and with the
+        // sentence that keeps it from absorbing whatever is merely ambiguous.
+        let system = question.system_prompt();
+        assert_eq!(system.matches(NOT_ENOUGH_DATA).count(), 1, "{system}");
+        assert!(system.contains(NOT_ENOUGH_DATA_LINE), "{system}");
+        assert!(NOT_ENOUGH_DATA_LINE.ends_with(NOT_ENOUGH_DATA_MEANING));
+        assert!(NOT_ENOUGH_DATA_MEANING.ends_with("Don't use it when the words are enough."));
+
+        assert_eq!(
+            question.labels_of(&labelled("coding:review", NOT_ENOUGH_DATA)),
+            Ok(Labels::from([
+                ("task_type".to_string(), "coding:review".to_string()),
+                ("complexity".to_string(), NOT_ENOUGH_DATA.to_string()),
+            ]))
+        );
+
+        // A decision model has no system prompt: the choice carries the line.
+        let decisions = question.body_for(
+            &endpoint(Protocol::OpenaiDecisions),
+            &asked(None, &["review PR 85"]),
+        );
+        for q in decisions["questions"].as_array().unwrap() {
+            let last = q["choices"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["value"], json!(NOT_ENOUGH_DATA), "{q}");
+            assert_eq!(last["description"], json!(NOT_ENOUGH_DATA_MEANING), "{q}");
+        }
+        let typesafe = question.body_for(
+            &endpoint(Protocol::TypesafeDecisions),
+            &asked(None, &["review PR 85"]),
+        );
+        assert_eq!(
+            typesafe["questions"]["complexity"]["criteria"][NOT_ENOUGH_DATA],
+            json!(NOT_ENOUGH_DATA_MEANING)
+        );
     }
 
     /// The check that the enums are really gone rather than merely unused: an

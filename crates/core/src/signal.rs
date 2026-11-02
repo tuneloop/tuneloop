@@ -74,7 +74,36 @@ impl Signal {
     pub fn value_names(&self) -> impl Iterator<Item = &str> {
         self.values.iter().map(|v| v.name.as_str())
     }
+
+    /// Every label the classifier may give this signal: the organization's
+    /// values in order, then [`NOT_ENOUGH_DATA`]. Nothing for a `header`
+    /// signal, which is read rather than answered.
+    ///
+    /// This, not [`Signal::value_names`], is the schema's `enum`, what a
+    /// response is checked against, and what a rule's pattern may cover. The
+    /// declared values are the organization's to edit; the reserved one is the
+    /// platform's, so it is appended here rather than stored with them.
+    pub fn answers(&self) -> impl Iterator<Item = &str> {
+        // A header signal has no values: `Signals::check` refuses one with any.
+        self.value_names()
+            .chain(self.is_declared().then_some(NOT_ENOUGH_DATA))
+    }
 }
+
+/// The answer every `llm` signal has besides its own values: the contents
+/// that decide it aren't in the conversation yet.
+///
+/// For a pointer ask -- "review PR 85", "fix TICKET-12" -- the words say little
+/// about the work, and what decides `task_type` and `complexity` is the thing
+/// pointed at. Asked to choose anyway, the classifier picks from the words and
+/// a 2,400-line review was labelled `routine`. With this it can say it was not
+/// told, a rule may route that, and a re-run once the agent has read the
+/// thing can answer (docs/classifier-not-enough-data.md).
+///
+/// Named for its purpose rather than `unknown`, because the classifier model
+/// reads the name too. Reserved: no organization's value may take it, and it is
+/// never one of an organization's stored values, so it cannot be deleted.
+pub const NOT_ENOUGH_DATA: &str = "not-enough-data";
 
 /// An organization's signals, in order.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -325,6 +354,11 @@ pub enum SignalError {
          characters with no `*`, which is the glob character in `match:`"
     )]
     BadValue { signal: String, value: String },
+    #[error(
+        "signal `{signal}` value `{value}` is reserved: every llm signal already answers it, \
+         when the contents that decide the answer aren't in the conversation yet"
+    )]
+    ReservedValue { signal: String, value: String },
     #[error("signal `{signal}` lists value `{value}` twice")]
     DuplicateValue { signal: String, value: String },
     #[error(
@@ -353,6 +387,7 @@ impl SignalError {
             | SignalError::NoClassifier(s) => Some(s),
             SignalError::TooManyValues { signal, .. }
             | SignalError::BadValue { signal, .. }
+            | SignalError::ReservedValue { signal, .. }
             | SignalError::DuplicateValue { signal, .. } => Some(signal),
             SignalError::TooManyLlmSignals { .. } => None,
         }
@@ -406,6 +441,12 @@ impl Signals {
                     for value in &signal.values {
                         if !is_value(&value.name) {
                             return Err(SignalError::BadValue {
+                                signal: signal.name.clone(),
+                                value: value.name.clone(),
+                            });
+                        }
+                        if value.name == NOT_ENOUGH_DATA {
+                            return Err(SignalError::ReservedValue {
                                 signal: signal.name.clone(),
                                 value: value.name.clone(),
                             });
@@ -502,6 +543,34 @@ mod tests {
         let (json, _) = rest.split_once("$seed$").expect("a closing marker");
         let copied: Signals = serde_json::from_str(json).expect("the seed block parses");
         assert_eq!(copied, Signals::seed());
+    }
+
+    /// `not-enough-data` is the platform's, on every `llm` signal: the
+    /// classifier may always answer it, and an organization can neither
+    /// delete it nor define it again.
+    #[test]
+    fn not_enough_data_is_an_answer_every_llm_signal_has_and_none_defines() {
+        for signal in Signals::seed().llm() {
+            let answers: Vec<&str> = signal.answers().collect();
+            let mut expected: Vec<&str> = signal.value_names().collect();
+            expected.push(NOT_ENOUGH_DATA);
+            assert_eq!(answers, expected, "{}", signal.name);
+        }
+        let header = signals("- {name: repo, method: header}");
+        assert_eq!(
+            header.0[0].answers().count(),
+            0,
+            "a header is read, never answered"
+        );
+
+        assert_eq!(
+            signals("- {name: d, method: llm, values: [{name: a}, {name: not-enough-data}]}")
+                .check(),
+            Err(SignalError::ReservedValue {
+                signal: "d".into(),
+                value: NOT_ENOUGH_DATA.into(),
+            })
+        );
     }
 
     #[test]

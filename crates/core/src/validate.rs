@@ -2014,6 +2014,33 @@ mod tests {
         }
     }
 
+    /// `not-enough-data` is the platform's answer on every `llm` signal: a
+    /// rule may name it on a signal that never lists it, and a signal that
+    /// lists it is refused, naming the signal.
+    #[test]
+    fn not_enough_data_is_matchable_and_not_definable() {
+        let mut doc = typed();
+        doc["classifier"] = json!({ "model": "bedrock/claude-opus-5" });
+        doc["routing"]["rules"] =
+            json!([{ "match": { "complexity": ["not-enough-data"] }, "tier": "t3" }]);
+        let report = validate(doc.clone());
+        assert!(report.ok, "{report:?}");
+
+        let mut seed = serde_json::to_value(crate::signal::Signals::seed()).unwrap();
+        seed[1]["values"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "not-enough-data", "description": ""}));
+        doc["signals"] = seed;
+        match refusal(doc) {
+            ValidationError::InvalidSignal { signal, message } => {
+                assert_eq!(signal.as_deref(), Some("complexity"));
+                assert!(message.contains("reserved"), "{message}");
+            }
+            other => panic!("expected InvalidSignal, got {other:?}"),
+        }
+    }
+
     fn sealed_bearer() -> Value {
         json!({ "kind": "bedrock_bearer", "token": { "nonce": "00", "ciphertext": "00" } })
     }

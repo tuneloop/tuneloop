@@ -231,11 +231,13 @@ export interface AutoRouting {
   /** By the model served, grouped under its tier. */
   byModel: Array<{ tier: string; model: string; requests: number; costUsd: number }>
   /**
-   * How each routed request was decided, as three of `route_reason`'s values.
+   * How each routed request was decided, as four of `route_reason`'s values.
    * The rest -- fallbacks, timeouts, a tier that could not take the request --
    * are left out on purpose, so these need not sum to `requests`.
+   * `notEnoughData` is a `noRule` whose rule-read signal came back
+   * `not-enough-data`: the ask pointed at contents not yet read.
    */
-  decisions: { ruleMatched: number; noRule: number; inherited: number }
+  decisions: { ruleMatched: number; noRule: number; notEnoughData: number; inherited: number }
   /**
    * Every label on a request that made a decision, by signal and value.
    *
@@ -323,7 +325,7 @@ function defaultRate(key: keyof (typeof DEFAULT_MODELS)[number]['rates']): strin
 }
 
 /** `route_reason`s that are a decision being made now. */
-const DECIDED = `route_reason IN ('rule_matched', 'no_rule')`
+const DECIDED = `route_reason IN ('rule_matched', 'no_rule', 'not_enough_data')`
 
 const ROUTED = `route_model IS NOT NULL`
 
@@ -336,6 +338,7 @@ export async function autoRouting(db: DB, orgId: string, window: UsageWindow): P
               coalesce(sum(cost_usd), 0)::float8 AS "costUsd",
               count(*) FILTER (WHERE route_reason = 'rule_matched')::int AS "ruleMatched",
               count(*) FILTER (WHERE route_reason = 'no_rule')::int AS "noRule",
+              count(*) FILTER (WHERE route_reason = 'not_enough_data')::int AS "notEnoughData",
               count(*) FILTER (WHERE route_reason = 'inherited')::int AS inherited
          FROM requests WHERE ${SCOPE} AND ${ROUTED}`,
       params(orgId, window),
@@ -413,6 +416,7 @@ export async function autoRouting(db: DB, orgId: string, window: UsageWindow): P
     decisions: {
       ruleMatched: Number(totals?.ruleMatched ?? 0),
       noRule: Number(totals?.noRule ?? 0),
+      notEnoughData: Number(totals?.notEnoughData ?? 0),
       inherited: Number(totals?.inherited ?? 0),
     },
     signals: signals.map((row) => ({

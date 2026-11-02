@@ -535,7 +535,7 @@ export interface UsageAuto {
   byTier: Array<{ tier: string; requests: number; costUsd: number }>
   byModel: Array<{ tier: string; model: string; requests: number; costUsd: number }>
   /** Three of `route_reason`'s values; need not sum to `requests`. */
-  decisions: { ruleMatched: number; noRule: number; inherited: number }
+  decisions: { ruleMatched: number; noRule: number; notEnoughData: number; inherited: number }
   /** Over decisions, not requests. */
   signals: Array<{ signal: string; value: string; decisions: number }>
   /** An estimate; the store's `AutoSavings` says how it is made. */
