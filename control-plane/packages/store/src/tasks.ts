@@ -438,3 +438,26 @@ async function lineOf(db: DB, orgId: string, taskKey: string): Promise<Provenanc
   }
   return steps
 }
+
+/**
+ * The blobs a frozen task's own rows name, which are the only ones the task
+ * page may read: its code reference's patch, and its recorded calls' inputs
+ * and outputs. Null when the organization has no such task.
+ */
+export async function taskBlobDigests(db: DB, orgId: string, id: string): Promise<Set<string> | null> {
+  const row = await db.get<{ host: Record<string, unknown> }>(`SELECT host FROM tr_tasks WHERE org_id = $1 AND id = $2`, [
+    orgId,
+    id,
+  ])
+  if (!row) return null
+  const named = new Set<string>()
+  const add = (x: unknown) => {
+    if (typeof x === 'string' && x) named.add(x)
+  }
+  add(obj(obj(row.host.reference).data).patch_blob)
+  for (const call of list<Record<string, unknown>>(row.host.captured_calls)) {
+    add(call.input_blob)
+    add(call.output_blob)
+  }
+  return named
+}

@@ -8,9 +8,14 @@
  */
 import { createHash } from 'node:crypto'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { as, createHarness, inviteAndAccept, signup, type Harness, type Session } from './harness'
+import { as, createHarness, fakeBlobs, inviteAndAccept, signup, type FakeBlobs, type Harness, type Session } from './harness'
 
 let h: Harness
+let blobs: FakeBlobs
+const PATCH = 'e'.repeat(64)
+const OUTPUT = 'd'.repeat(64)
+/** In the store, but no row of the task names it: the snapshot's own files are. */
+const UNNAMED = 'f'.repeat(64)
 let owner: Session
 let member: Session
 let rival: Session
@@ -186,7 +191,12 @@ async function seedTask(orgId: string) {
 const read = (who: Session, id = 'tr-paging') => as(h.app, who, { method: 'GET', url: `/api/tasks/${id}` })
 
 beforeAll(async () => {
-  h = await createHarness()
+  blobs = fakeBlobs({
+    [PATCH]: 'diff --git a/src/users.ts b/src/users.ts\n+export const LIMIT = 25\n',
+    [OUTPUT]: ' count \n-------\n     3\n',
+    [UNNAMED]: 'a file the snapshot kept',
+  })
+  h = await createHarness({ blobs })
   owner = await signup(h.app, { email: 'owner@tasks.test', orgName: 'Tasks Co' })
   member = await inviteAndAccept(h.app, owner, { email: 'member@tasks.test', role: 'member' })
   rival = await signup(h.app, { email: 'owner@rival-tasks.test', orgName: 'Rival Tasks Co' })
@@ -275,6 +285,45 @@ describe('reading a frozen task', () => {
     })
     expect(provenance[4]).toMatchObject({ version: 1, verdict: 'pass' })
     expect(provenance[5]).toMatchObject({ at: '2026-10-21T04:00:01.000Z', by: 'freeze v1' })
+  })
+})
+
+describe("reading a task's blobs", () => {
+  const blob = (who: Session, digest: string, id = 'tr-paging') =>
+    as(h.app, who, { method: 'GET', url: `/api/tasks/${id}/blobs/${digest}` })
+
+  it('gives its patch and a recorded output as text, from the gateway', async () => {
+    const patch = await blob(owner, PATCH)
+    expect(patch.statusCode).toBe(200)
+    expect(patch.json()).toEqual({
+      text: 'diff --git a/src/users.ts b/src/users.ts\n+export const LIMIT = 25\n',
+      bytes: 66,
+      truncated: false,
+    })
+    expect((await blob(owner, OUTPUT)).json()).toMatchObject({ text: ' count \n-------\n     3\n' })
+  })
+
+  it('gives none the task does not name, even one the store holds, and never asks the store for it', async () => {
+    const asked = blobs.asked.length
+    expect((await blob(owner, UNNAMED)).statusCode).toBe(404)
+    expect((await blob(owner, PATCH, 'tr-nope')).statusCode).toBe(404)
+    expect(blobs.asked.length).toBe(asked)
+  })
+
+  it('a member, and another organization, read none', async () => {
+    expect((await blob(member, PATCH)).statusCode).toBe(404)
+    expect((await blob(rival, PATCH)).statusCode).toBe(404)
+  })
+
+  it('says so when the gateway cannot be read', async () => {
+    blobs.unavailable = true
+    try {
+      const res = await blob(owner, PATCH)
+      expect(res.statusCode).toBe(503)
+      expect(res.json().error).toMatch(/blob store/)
+    } finally {
+      blobs.unavailable = false
+    }
   })
 })
 

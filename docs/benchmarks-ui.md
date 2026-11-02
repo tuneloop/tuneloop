@@ -1,8 +1,10 @@
 # Benchmarks UI: the enterprise task pages, ported
 
-Status: **in progress** (2026-11-02): PR 1, the API and the progress view, on
-branch `benchmarks-ui`. Part of [session-analytics.md](session-analytics.md) E7
-(Task Replay).
+Status: **built** (2026-11-02), as four stacked PRs: #107 (the API and the
+progress view), #109 (the datasets list and a dataset's page), #110 (the task
+page), and the blob access after it. Checked against a seeded copy of the dev
+database, not yet against prod's `tds-2`. Part of
+[session-analytics.md](session-analytics.md) E7 (Task Replay).
 
 ## Goal
 
@@ -201,7 +203,11 @@ datasets. `task` alone must work too. In enterprise's order:
 3. **Task page:** header, Results placeholder, Session (lets the drawer
    render inline with task markers), Reference without the patch, Sandbox,
    Verification, Provenance.
-4. **Blob access:** the code patch (diff viewer) and call outputs.
+4. **Blob access:** the code patch (diff viewer) and call outputs. Built as
+   `GET /internal/blobs/:digest` on the gateway (any sha256, behind the
+   validator's token; the gateway cannot scope by organization) and
+   `GET /api/tasks/:id/blobs/:digest` on the control plane, which serves only
+   digests the task's own rows name.
 
 Later, with replay: Results, heatmap columns, Leaderboard, Runs, Routing.
 
