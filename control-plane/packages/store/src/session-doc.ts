@@ -43,7 +43,13 @@ interface BaseEvent {
 }
 
 export type SessionEvent =
-  | (BaseEvent & { kind: 'user'; text: string; blocks: ContentBlock[] })
+  | (BaseEvent & {
+      kind: 'user'
+      text: string
+      blocks: ContentBlock[]
+      /** The captured request that first carried it (`requests.id`): the gateway's own. */
+      requestId?: string
+    })
   | (BaseEvent & { kind: 'assistant'; model?: string; blocks: ContentBlock[]; usage: TokenUsage; costUsd?: number })
   | (BaseEvent & { kind: 'system'; subtype?: string; text?: string })
 
@@ -112,6 +118,8 @@ export interface TranscriptTool {
 
 export interface TranscriptTurn {
   role: 'user' | 'assistant' | 'system'
+  /** A prompt's: the captured request that first carried it, where a mined task's span starts and ends. */
+  requestId?: string
   ts?: string
   sidechain: boolean
   agentId?: string
@@ -343,7 +351,9 @@ function buildTranscriptCore(session: SessionDoc): {
       if (!text) return
       // Only a real prompt is the intent an edit links back to.
       if (!isSyntheticUser(text)) lastUserIdx = turns.length
-      emit({ role: 'user', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: clip(text, 20000), tools: [] })
+      const turn: TranscriptTurn = { role: 'user', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: clip(text, 20000), tools: [] }
+      if (ev.requestId) turn.requestId = ev.requestId
+      emit(turn)
     } else if (ev.subtype && MARKS.has(ev.subtype)) {
       const turn: TranscriptTurn = { role: 'system', ts: ev.ts, sidechain: ev.isSidechain, agentId: ev.agentId, text: '', tools: [], mark: ev.subtype }
       turns.push(turn)

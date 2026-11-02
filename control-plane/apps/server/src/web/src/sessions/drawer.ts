@@ -291,52 +291,39 @@ function filesHtml(edits: PreparedEdit[], transcript: TranscriptTurn[]): string 
 // ---- The drawer --------------------------------------------------------------
 
 /** Fill the drawer with one session. Returns what undoes it. */
-export function renderSession(opts: DrawerOptions): () => void {
-  const { drawer, body, detail: d } = opts
-  const $ = <T extends Element = HTMLElement>(sel: string) => body.querySelector<T & Element>(sel) as T | null
-  const $$ = <T extends Element = HTMLElement>(sel: string) => Array.from(body.querySelectorAll<T & Element>(sel)) as T[]
-  const byId = (id: string) => document.getElementById(id)
-  const s = d.session
-  const allTurns = d.transcript.turns
+// ---- Transcript blocks ------------------------------------------------------
+
+/** One prompt of a thread: its global turn index, and its text. */
+export type UserTurn = { i: number; text: string }
+/** A turn, by its global index in the transcript. */
+export type Item = { gi: number; t: TranscriptTurn }
+
+/**
+ * What a view of a thread adds to its turns, by global turn index: the task
+ * page's markers (where a mined task starts and ends, and its later prompts).
+ */
+export interface TurnMarks {
+  /** HTML to put before the turn (a divider). */
+  before?: (i: number) => string
+  /** A label over a prompt. */
+  tag?: (i: number) => string
+  /** Classes for the turn's block. */
+  cls?: (i: number) => string
+  /** HTML at the end of a prompt's block. */
+  after?: (i: number) => string
+  /** Prompts of the thread before these turns, so a window of it numbers them as the whole thread does. */
+  promptsBefore?: number
+}
+
+/**
+ * The transcript's blocks, as the drawer draws them: tool calls (their output,
+ * diffs and errors), messages, a subagent's spawning call, and a thread's
+ * turns (`scope`). Every error panel gets an anchor; `scope` collects a
+ * thread's in `errSink`.
+ */
+export function transcriptBlocks(subagents: SubagentInfo[]) {
   const subMeta: Record<string, SubagentInfo> = {}
-  for (const sa of d.transcript.subagents) subMeta[sa.agentId] = sa
-
-  const headTop =
-    '<div class="drawer-head-top"><h2 title="' +
-    esc(s.title || '') +
-    '">' +
-    esc(clipLine(s.title, 120) || '(untitled)') +
-    '</h2><button class="x" type="button" data-close>close</button></div>'
-  const fileCount = d.files
-  const tabs =
-    '<div class="drawer-tabs"><button class="dtab on" type="button" data-dtab="transcript">Transcript</button>' +
-    (fileCount ? '<button class="dtab" type="button" data-dtab="files">Files (' + fileCount + ')</button>' : '') +
-    '<button class="dtab" type="button" data-dtab="summary">Summary</button></div>'
-
-  // Summary: when and cost, as enterprise has them, then what this app knows
-  // that enterprise's facets would have shown.
-  const owner = s.owner ? s.owner.name || s.owner.email : '—'
-  const t = s.tokens
-  let sum = '<div class="kv">'
-  sum += '<span class="k">when</span><span class="num">' + esc(dayOf(s.startedAt)) + '</span>'
-  sum += '<span class="k">cost</span><span class="num">' + usd(s.costUsd) + '</span>'
-  sum += '<span class="k">Owner</span><span>' + esc(owner) + '</span>'
-  sum += '<span class="k">Harness</span><span>' + esc(s.source) + '</span>'
-  sum += '<span class="k">Model</span><span>' + (s.models.length ? s.models.map(esc).join(', ') : '—') + '</span>'
-  sum += '<span class="k">Tool calls</span><span class="num">' + (s.nToolCalls ?? '—') + '</span>'
-  sum +=
-    '<span class="k">Tokens</span><span class="num">' +
-    t.input.toLocaleString() +
-    ' in · ' +
-    t.output.toLocaleString() +
-    ' out · ' +
-    t.cacheRead.toLocaleString() +
-    ' cache read · ' +
-    (t.cacheCreate5m + t.cacheCreate1h).toLocaleString() +
-    ' cache write</span>'
-  sum += '</div>'
-
-  // ---- Transcript: tool blocks, messages, scopes ----
+  for (const sa of subagents) subMeta[sa.agentId] = sa
   const TOOLCAP = 4
   let errSeq = 0
   let errSink: string[] | null = null
@@ -461,30 +448,13 @@ export function renderSession(opts: DrawerOptions): () => void {
     )
   }
 
-  // Scopes: the main thread first, then each subagent as first seen. Every turn
-  // keeps its global index, which its `txt-<i>` anchor is.
-  type Item = { gi: number; t: TranscriptTurn }
-  const scopeOrder = ['main']
-  const scopeItems: Record<string, Item[]> = { main: [] }
-  const scopeOfTurn: Record<number, string> = {}
-  allTurns.forEach((tt, i) => {
-    const key = tt.agentId || 'main'
-    if (!(key in scopeItems)) {
-      scopeItems[key] = []
-      scopeOrder.push(key)
-    }
-    scopeItems[key]!.push({ gi: i, t: tt })
-    scopeOfTurn[i] = key
-  })
-
-  type UserTurn = { i: number; text: string }
   /**
    * One thread's turns. What a rewind left -- `abandoned`, which the server
    * decides from the conversation's ancestry -- is folded away and kept out
    * of the turn count and the outline. The mark says where the branch went
    * back to.
    */
-  function renderScopeBlocks(items: Item[], isSub: boolean): { blocksHtml: string; userTurns: UserTurn[] } {
+  function renderScopeBlocks(items: Item[], isSub: boolean, marks: TurnMarks = {}): { blocksHtml: string; userTurns: UserTurn[] } {
     const blocks: string[] = []
     // An abandoned run being gathered, and how many prompts are in it.
     let left: string[] = []
@@ -511,12 +481,16 @@ export function renderSession(opts: DrawerOptions): () => void {
         blocks.push(html)
       }
     }
-    // Consecutive tool-only turns, shown as one run of calls.
+    // Consecutive tool-only turns, shown as one run of calls; never across a
+    // mark, or between turns the marks class differently.
     let run: TranscriptTool[] = []
     let runOff = false
+    let runCls = ''
     const userTurns: UserTurn[] = []
+    const clsOf = (i: number) => (marks.cls ? ' ' + marks.cls(i) : '')
     const flushRun = () => {
-      if (run.length) put('<div class="turn asst toolrun"><div class="role">Tool calls · ' + run.length + '</div>' + toolsHtml(run) + '</div>', runOff)
+      if (run.length)
+        put('<div class="turn asst toolrun' + runCls + '"><div class="role">Tool calls · ' + run.length + '</div>' + toolsHtml(run) + '</div>', runOff)
       run = []
     }
     const markHtml = (tt: TranscriptTurn) => {
@@ -533,7 +507,11 @@ export function renderSession(opts: DrawerOptions): () => void {
     }
     for (const { gi: i, t: tt } of items) {
       const off = Boolean(tt.abandoned)
-      if (run.length && off !== runOff) flushRun()
+      const cls = clsOf(i)
+      const before = marks.before ? marks.before(i) : ''
+      if (run.length && (off !== runOff || cls !== runCls || before)) flushRun()
+      if (before) put(before, false)
+      if (!run.length) runCls = cls
       runOff = off
       const tools = tt.tools || []
       if (tt.role === 'user') {
@@ -545,16 +523,33 @@ export function renderSession(opts: DrawerOptions): () => void {
           label = who + ' · abandoned'
         } else {
           userTurns.push({ i, text: tt.text })
-          label = who + '<span class="tnum">#' + userTurns.length + '</span>'
+          label = who + '<span class="tnum">#' + (userTurns.length + (marks.promptsBefore ?? 0)) + '</span>'
         }
-        put('<div class="turn user" id="txt-' + i + '"><div class="role">' + label + '</div>' + textBlock(tt.text) + '</div>', off)
+        const tag = marks.tag ? marks.tag(i) : ''
+        put(
+          '<div class="turn user' +
+            cls +
+            '" id="txt-' +
+            i +
+            '">' +
+            (tag ? '<div class="tx-task-tag">' + esc(tag) + '</div>' : '') +
+            '<div class="role">' +
+            label +
+            '</div>' +
+            textBlock(tt.text) +
+            (marks.after ? marks.after(i) : '') +
+            '</div>',
+          off,
+        )
       } else if (tt.role === 'system') {
         flushRun()
         if (tt.mark) put(markHtml(tt), off)
       } else if (tt.text) {
         flushRun()
         put(
-          '<div class="turn asst" id="txt-' +
+          '<div class="turn asst' +
+            cls +
+            '" id="txt-' +
             i +
             '"><div class="role">' +
             (isSub ? 'Subagent' : 'Assistant') +
@@ -582,19 +577,137 @@ export function renderSession(opts: DrawerOptions): () => void {
     return { blocksHtml: blocks.join(''), userTurns }
   }
 
+
+  return {
+    scope(items: Item[], isSub: boolean, sink: string[] | null, marks?: TurnMarks) {
+      errSink = sink
+      const out = renderScopeBlocks(items, isSub, marks)
+      errSink = null
+      return out
+    },
+    errCount: () => errSeq,
+    subMeta,
+  }
+}
+
+/**
+ * Wire a rendered transcript's own controls: more tool calls, a long command,
+ * a tool's output or diff, a long message, an abandoned branch. `changed`
+ * runs after one opens or closes (the drawer's search counts what is shown).
+ */
+export function wireBlocks(root: HTMLElement, changed: () => void = () => {}): void {
+  const all = (sel: string) => Array.from(root.querySelectorAll<HTMLElement>(sel))
+  for (const b of all('.tool-more'))
+    b.onclick = () => {
+      const open = b.previousElementSibling?.classList.toggle('on')
+      const n = Number(b.getAttribute('data-n'))
+      b.textContent = open ? '– show fewer' : '+ ' + n + ' more tool call' + (n > 1 ? 's' : '')
+    }
+  for (const b of all('.tool-cmd-toggle'))
+    b.onclick = (e) => {
+      e.stopPropagation()
+      const on = b.closest('.tool-block-cmd')?.classList.toggle('on')
+      b.innerHTML = on
+        ? '<span class="tool-cmd-arrow" style="transform:rotate(-90deg)">&#9654;</span> collapse'
+        : '<span class="tool-cmd-arrow" style="transform:rotate(90deg)">&#9654;</span> expand'
+      changed()
+    }
+  for (const b of all('.tool-block-body .fc-rows-more'))
+    b.onclick = () => {
+      b.previousElementSibling?.classList.add('on')
+      b.style.display = 'none'
+    }
+  for (const b of all('.tool-out-toggle'))
+    b.onclick = (e) => {
+      e.stopPropagation()
+      const tb = b.closest('.tool-block')?.querySelector('.tool-block-body')
+      if (tb) b.classList.toggle('on', tb.classList.toggle('on'))
+    }
+  for (const b of all('.tx-abandoned-toggle'))
+    b.onclick = () => {
+      const on = b.parentElement?.classList.toggle('on')
+      b.textContent = (b.getAttribute('data-label') || '') + (on ? ' · hide' : ' · show')
+    }
+  for (const b of all('.msg-more'))
+    b.onclick = () => {
+      const on = b.previousElementSibling?.classList.toggle('on')
+      b.textContent = on ? 'Show less ↑' : 'Show more ↓'
+      changed()
+    }
+}
+
+export function renderSession(opts: DrawerOptions): () => void {
+  const { drawer, body, detail: d } = opts
+  const $ = <T extends Element = HTMLElement>(sel: string) => body.querySelector<T & Element>(sel) as T | null
+  const $$ = <T extends Element = HTMLElement>(sel: string) => Array.from(body.querySelectorAll<T & Element>(sel)) as T[]
+  const byId = (id: string) => document.getElementById(id)
+  const s = d.session
+  const allTurns = d.transcript.turns
+
+  const headTop =
+    '<div class="drawer-head-top"><h2 title="' +
+    esc(s.title || '') +
+    '">' +
+    esc(clipLine(s.title, 120) || '(untitled)') +
+    '</h2><button class="x" type="button" data-close>close</button></div>'
+  const fileCount = d.files
+  const tabs =
+    '<div class="drawer-tabs"><button class="dtab on" type="button" data-dtab="transcript">Transcript</button>' +
+    (fileCount ? '<button class="dtab" type="button" data-dtab="files">Files (' + fileCount + ')</button>' : '') +
+    '<button class="dtab" type="button" data-dtab="summary">Summary</button></div>'
+
+  // Summary: when and cost, as enterprise has them, then what this app knows
+  // that enterprise's facets would have shown.
+  const owner = s.owner ? s.owner.name || s.owner.email : '—'
+  const t = s.tokens
+  let sum = '<div class="kv">'
+  sum += '<span class="k">when</span><span class="num">' + esc(dayOf(s.startedAt)) + '</span>'
+  sum += '<span class="k">cost</span><span class="num">' + usd(s.costUsd) + '</span>'
+  sum += '<span class="k">Owner</span><span>' + esc(owner) + '</span>'
+  sum += '<span class="k">Harness</span><span>' + esc(s.source) + '</span>'
+  sum += '<span class="k">Model</span><span>' + (s.models.length ? s.models.map(esc).join(', ') : '—') + '</span>'
+  sum += '<span class="k">Tool calls</span><span class="num">' + (s.nToolCalls ?? '—') + '</span>'
+  sum +=
+    '<span class="k">Tokens</span><span class="num">' +
+    t.input.toLocaleString() +
+    ' in · ' +
+    t.output.toLocaleString() +
+    ' out · ' +
+    t.cacheRead.toLocaleString() +
+    ' cache read · ' +
+    (t.cacheCreate5m + t.cacheCreate1h).toLocaleString() +
+    ' cache write</span>'
+  sum += '</div>'
+
+  const blocks = transcriptBlocks(d.transcript.subagents)
+  const subMeta = blocks.subMeta
+
+  // Scopes: the main thread first, then each subagent as first seen. Every turn
+  // keeps its global index, which its `txt-<i>` anchor is.
+  const scopeOrder = ['main']
+  const scopeItems: Record<string, Item[]> = { main: [] }
+  const scopeOfTurn: Record<number, string> = {}
+  allTurns.forEach((tt, i) => {
+    const key = tt.agentId || 'main'
+    if (!(key in scopeItems)) {
+      scopeItems[key] = []
+      scopeOrder.push(key)
+    }
+    scopeItems[key]!.push({ gi: i, t: tt })
+    scopeOfTurn[i] = key
+  })
+
   type Scope = { key: string; agentType?: string; description?: string; toolUseId?: string; blocksHtml: string; userTurns: UserTurn[]; errIds: string[] }
   const scopes: Scope[] = scopeOrder.map((key) => {
     const errIds: string[] = []
-    errSink = errIds
-    const r = renderScopeBlocks(scopeItems[key]!, key !== 'main')
+    const r = blocks.scope(scopeItems[key]!, key !== 'main', errIds)
     const m: Partial<SubagentInfo> = key === 'main' ? {} : subMeta[key] || {}
     return { key, agentType: m.agentType, description: m.description, toolUseId: m.toolUseId, blocksHtml: r.blocksHtml, userTurns: r.userTurns, errIds }
   })
-  errSink = null
   const scopeByKey: Record<string, Scope> = {}
   for (const sc of scopes) scopeByKey[sc.key] = sc
   const hasSub = scopeOrder.length > 1
-  const errCount = errSeq
+  const errCount = blocks.errCount()
 
   let activeScope = 'main'
   let userTurns = scopeByKey.main!.userTurns
@@ -822,44 +935,9 @@ export function renderSession(opts: DrawerOptions): () => void {
   const closeBtn = $('[data-close]')
   if (closeBtn) closeBtn.onclick = () => opts.onClose()
   for (const b of $$('.dtab')) b.onclick = () => showTab(b.getAttribute('data-dtab') || 'transcript')
-  for (const b of $$('.tool-more'))
-    b.onclick = () => {
-      const open = b.previousElementSibling?.classList.toggle('on')
-      const n = Number(b.getAttribute('data-n'))
-      b.textContent = open ? '– show fewer' : '+ ' + n + ' more tool call' + (n > 1 ? 's' : '')
-    }
-  for (const b of $$('.tool-cmd-toggle'))
-    b.onclick = (e) => {
-      e.stopPropagation()
-      const on = b.closest('.tool-block-cmd')?.classList.toggle('on')
-      b.innerHTML = on
-        ? '<span class="tool-cmd-arrow" style="transform:rotate(-90deg)">&#9654;</span> collapse'
-        : '<span class="tool-cmd-arrow" style="transform:rotate(90deg)">&#9654;</span> expand'
-      refreshSearch()
-    }
-  for (const b of $$('.tool-block-body .fc-rows-more'))
-    b.onclick = () => {
-      b.previousElementSibling?.classList.add('on')
-      b.style.display = 'none'
-    }
-  for (const b of $$('.tool-out-toggle'))
-    b.onclick = (e) => {
-      e.stopPropagation()
-      const tb = b.closest('.tool-block')?.querySelector('.tool-block-body')
-      if (tb) b.classList.toggle('on', tb.classList.toggle('on'))
-    }
-  for (const b of $$('.tx-abandoned-toggle'))
-    b.onclick = () => {
-      const on = b.parentElement?.classList.toggle('on')
-      b.textContent = (b.getAttribute('data-label') || '') + (on ? ' · hide' : ' · show')
-    }
+  const txPane = $('[data-pane="transcript"]')
+  if (txPane) wireBlocks(txPane, () => refreshSearch())
   for (const b of $$('.tx-mark-jump')) b.onclick = () => jumpToTurn(Number(b.getAttribute('data-k')))
-  for (const b of $$('[data-pane="transcript"] .msg-more'))
-    b.onclick = () => {
-      const on = b.previousElementSibling?.classList.toggle('on')
-      b.textContent = on ? 'Show less ↑' : 'Show more ↓'
-      refreshSearch()
-    }
 
   // ---- Navigation: the turn stepper, scroll-spy, outline, error stepper ----
   let curTurn = 0

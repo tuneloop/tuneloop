@@ -12,38 +12,70 @@
  * everyone's sessions. Every page is a URL, and opening one pushes a history
  * entry, so Back returns:
  *
- *   /benchmarks                 the sandbox setup and the datasets
- *   /benchmarks?dataset=<id>    one dataset
+ *   /benchmarks                          the sandbox setup and the datasets
+ *   /benchmarks?dataset=<id>             one dataset
+ *   /benchmarks?task=<tr-id>[&dataset=]  one frozen task (the dataset only for the breadcrumb)
  */
 import { useEffect, useState } from 'react'
-import type { DatasetTask } from '@/lib/api'
 import { DatasetList } from './benchmarks/DatasetList'
 import { DatasetPage } from './benchmarks/DatasetPage'
-import { sessionHref } from './benchmarks/parts'
+import { TaskPage } from './benchmarks/TaskPage'
 
-const datasetOfUrl = () => new URLSearchParams(window.location.search).get('dataset')
+interface Place {
+  dataset: string | null
+  task: string | null
+  /** A section to open the page at; not in the URL. */
+  at?: string
+}
+
+function placeOfUrl(): Place {
+  const q = new URLSearchParams(window.location.search)
+  return { dataset: q.get('dataset'), task: q.get('task') }
+}
+
+function urlOf(p: Place): string {
+  const q = new URLSearchParams()
+  if (p.dataset) q.set('dataset', p.dataset)
+  if (p.task) q.set('task', p.task)
+  const s = q.toString()
+  return s ? `/benchmarks?${s}` : '/benchmarks'
+}
 
 export function Benchmarks() {
-  const [open, setOpen] = useState<string | null>(datasetOfUrl)
+  const [place, setPlace] = useState<Place>(placeOfUrl)
 
   useEffect(() => {
-    const onPop = () => setOpen(datasetOfUrl())
+    const onPop = () => setPlace(placeOfUrl())
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
 
-  function go(id: string | null) {
-    setOpen(id)
-    window.history.pushState({}, '', id ? `/benchmarks?dataset=${encodeURIComponent(id)}` : '/benchmarks')
-    window.scrollTo(0, 0)
+  function go(next: Place) {
+    setPlace(next)
+    window.history.pushState({}, '', urlOf(next))
+    if (!next.at) window.scrollTo(0, 0)
   }
 
-  // A task's own page is the next step; until then a task opens its session.
-  const openTask = (task: DatasetTask) => window.open(sessionHref(task.sessionId), '_blank', 'noopener')
-
-  return open ? (
-    <DatasetPage id={open} onBack={() => go(null)} onOpenTask={openTask} />
-  ) : (
-    <DatasetList onOpen={(id) => go(id)} />
-  )
+  if (place.task) {
+    return (
+      <TaskPage
+        id={place.task}
+        dataset={place.dataset}
+        onBenchmarks={() => go({ dataset: null, task: null })}
+        onDataset={(dataset, at) => go({ dataset, task: null, at })}
+      />
+    )
+  }
+  if (place.dataset) {
+    const dataset = place.dataset
+    return (
+      <DatasetPage
+        id={dataset}
+        at={place.at}
+        onBack={() => go({ dataset: null, task: null })}
+        onOpenTask={(t) => go({ dataset, task: t.id })}
+      />
+    )
+  }
+  return <DatasetList onOpen={(id) => go({ dataset: id, task: null })} />
 }

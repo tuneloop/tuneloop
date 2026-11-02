@@ -186,6 +186,9 @@ async fn main() -> anyhow::Result<()> {
         // to generate, distribute and rotate in step -- and one more thing a
         // deployment can end up running without.
         validator_token,
+        // A second handle on the store the writer fills: the control plane reads
+        // a mined task's blobs through `/internal/blobs/:digest`.
+        blobs: Some(std::sync::Arc::new(open_blob_store().await?)),
     };
 
     // No `bail!` on an empty key set, and that is the zero-organization

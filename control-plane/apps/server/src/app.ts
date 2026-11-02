@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify'
 import fastifyCookie from '@fastify/cookie'
 import fastifyStatic from '@fastify/static'
-import type { MasterKey, Validator } from '@tuneloop/cp-config'
+import type { BlobReader, MasterKey, Validator } from '@tuneloop/cp-config'
 import { githubClient, type DeploymentSandboxProvider, type GithubClient, type PgHandle } from '@tuneloop/cp-store'
 import { registerGuards } from './auth-hook'
 import { registerAuthRoutes } from './routes/auth'
@@ -44,6 +44,8 @@ export interface AppDeps {
    * a 503 -- see `routes/config.ts`.
    */
   configKey?: MasterKey | null
+  /** The gateway's blob store, for a frozen task's patch and recorded outputs. Null without a gateway. */
+  blobs?: BlobReader | null
   /** GitHub's API, for connecting an organization's App. A fake in tests. */
   github?: GithubClient
   /**
@@ -91,7 +93,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerUsageRoutes(app, { db: deps.db })
   registerSessionRoutes(app, { db: deps.db })
   registerDatasetRoutes(app, { db: deps.db })
-  registerTaskRoutes(app, { db: deps.db })
+  registerTaskRoutes(app, { db: deps.db, blobs: deps.blobs ?? null })
   registerSandboxRoutes(app, {
     db: deps.db,
     configKey: deps.configKey ?? null,
