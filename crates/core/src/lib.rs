@@ -20,6 +20,7 @@ pub mod peek;
 pub mod pin;
 pub mod pin_redis;
 pub mod pricing;
+pub mod recheck;
 pub mod record;
 pub mod registry;
 pub mod routing;

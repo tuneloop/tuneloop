@@ -49,6 +49,130 @@ use tuneloop_core::registry::Resolved;
 use tuneloop_core::signal::Labels;
 
 use crate::client::TransportClient;
+use crate::orgs::OrgRuntime;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
+use std::sync::Arc;
+use tuneloop_core::recheck::Recheck;
+
+/// How long a re-run may take (docs/classifier-not-enough-data.md §3).
+///
+/// Not the request path's `timeout_ms`, which is a promise to a developer
+/// waiting for a first token. A re-run waits on nobody: the continuation it
+/// rides is forwarded first, on the pin as it stands. What does wait is that
+/// continuation's capture -- held until this answers, so the labels reach the
+/// pin in the same write as its refresh -- so it is bounded, and generously:
+/// the prompt now carries the open turn's tool output, up to about 12k tokens.
+pub const RECHECK_DEADLINE: Duration = Duration::from_secs(5);
+
+/// A re-run this continuation is due, found by the routing decision and
+/// started once the request has its organization in hand.
+#[derive(Debug, Clone)]
+pub struct RecheckDue {
+    /// The decision the labels are for: [`tuneloop_core::pin::RecheckState::turn`].
+    pub turn: String,
+    pub attempt: u32,
+    /// The last attempt the turn gets, so the recheck closes however it ends.
+    pub last: bool,
+    /// The turn as the classifier will read it, its tool results included.
+    pub context: classify::TurnContext,
+}
+
+/// What a re-run says to the pin: whose decision it is for, which attempt,
+/// and whether every rule-read signal now has an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rerun {
+    pub turn: String,
+    pub attempt: u32,
+    pub last: bool,
+    pub resolved: bool,
+}
+
+/// A re-run in flight beside the continuation it rides.
+///
+/// Cloneable because [`crate::capture::InFlight`] is: the classifier call is a
+/// spawned task, and this is a shared handle on its answer.
+#[derive(Clone)]
+pub struct PendingRecheck {
+    turn: String,
+    attempt: u32,
+    last: bool,
+    answer: Shared<BoxFuture<'static, Option<(Outcome, bool)>>>,
+}
+
+impl std::fmt::Debug for PendingRecheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingRecheck")
+            .field("turn", &self.turn)
+            .field("attempt", &self.attempt)
+            .field("last", &self.last)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingRecheck {
+    /// Start the call now, so it runs while the continuation is upstream.
+    ///
+    /// Whether it resolved is decided here, where the organization's rules are
+    /// in hand: every signal a rule reads has an answer other than
+    /// `not-enough-data`.
+    pub fn start(org: Arc<OrgRuntime>, due: RecheckDue) -> Self {
+        let RecheckDue {
+            turn,
+            attempt,
+            last,
+            context,
+        } = due;
+        let task = tokio::spawn(async move {
+            let classifier = org.classifier.as_ref()?;
+            let outcome = classifier.reclassify(&context).await;
+            let resolved = match (&outcome.labels, &org.routing) {
+                (Some(labels), Some(routing)) => !routing.lacks_data(labels),
+                _ => false,
+            };
+            Some((outcome, resolved))
+        });
+        // A task that panicked answered nothing: the attempt is spent and the
+        // labels stay as they were.
+        let answer = async move { task.await.ok().flatten() }.boxed().shared();
+        Self {
+            turn,
+            attempt,
+            last,
+            answer,
+        }
+    }
+
+    /// One that has already answered, for a test that is about what happens
+    /// next.
+    #[cfg(test)]
+    pub fn answered(rerun: Rerun, outcome: Option<Outcome>) -> Self {
+        let resolved = rerun.resolved;
+        Self {
+            turn: rerun.turn,
+            attempt: rerun.attempt,
+            last: rerun.last,
+            answer: futures_util::future::ready(outcome.map(|o| (o, resolved)))
+                .boxed()
+                .shared(),
+        }
+    }
+
+    /// Wait for the answer: what the pin is told, and the classifier's
+    /// outcome for the row, when there was one.
+    pub async fn finish(self) -> (Rerun, Option<Outcome>) {
+        let answer = self.answer.await;
+        let resolved = answer.as_ref().is_some_and(|(_, resolved)| *resolved);
+        (
+            Rerun {
+                turn: self.turn,
+                attempt: self.attempt,
+                last: self.last,
+                resolved,
+            },
+            answer.map(|(outcome, _)| outcome),
+        )
+    }
+}
 
 /// What one classification produced, however it went.
 ///
@@ -136,6 +260,8 @@ pub struct Classifier {
     deadline: Duration,
     /// What this organization asks: its `llm` signals and its templates.
     question: Question,
+    /// `classifier.recheck`: `None` is no re-runs.
+    recheck: Option<Recheck>,
 }
 
 impl Classifier {
@@ -156,6 +282,7 @@ impl Classifier {
         let endpoint = Endpoint::resolve(kind, model_id, resolved)?;
         Ok(Self {
             question,
+            recheck: None,
             client,
             price_key: endpoint.price_key(resolved),
             endpoint,
@@ -197,12 +324,39 @@ impl Classifier {
             );
         };
 
+        self.ask(&context, self.deadline, started).await
+    }
+
+    /// Label a turn already read, under the re-run's deadline rather than the
+    /// request path's. See [`RECHECK_DEADLINE`].
+    pub async fn reclassify(&self, context: &classify::TurnContext) -> Outcome {
+        self.ask(context, RECHECK_DEADLINE, Instant::now()).await
+    }
+
+    /// Whether, and how, a turn short of data is classified again.
+    pub fn recheck(&self) -> Option<&Recheck> {
+        self.recheck.as_ref()
+    }
+
+    /// The organization's `classifier.recheck`, which `new` does not take so
+    /// that nothing that builds a classifier for one call has to say.
+    pub fn with_recheck(mut self, recheck: Option<Recheck>) -> Self {
+        self.recheck = recheck;
+        self
+    }
+
+    async fn ask(
+        &self,
+        context: &classify::TurnContext,
+        deadline: Duration,
+        started: Instant,
+    ) -> Outcome {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let call = self.endpoint.call(&self.question, &context, now);
+        let call = self.endpoint.call(&self.question, context, now);
 
-        let response = match tokio::time::timeout(self.deadline, self.invoke(call)).await {
+        let response = match tokio::time::timeout(deadline, self.invoke(call)).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
                 return Outcome::failed(
@@ -221,7 +375,7 @@ impl Classifier {
                 return Outcome::failed(
                     &self.model_id,
                     TIMEOUT,
-                    format!("no answer within {}ms", self.deadline.as_millis()),
+                    format!("no answer within {}ms", deadline.as_millis()),
                     started.elapsed(),
                 )
             }

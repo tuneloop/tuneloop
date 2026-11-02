@@ -230,6 +230,7 @@ fn main() {
                     // number that looks answered. Recording it would mean
                     // adding the column to the extract first.
                     context_tokens: None,
+                    recheck: None,
                 },
                 pin_ttl_ms(&anchors),
                 // `message_start`, the clock R0 moved observations to, so the

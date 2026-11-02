@@ -150,6 +150,7 @@ mod redis_backed {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .into(),
             context_tokens: Some(184_320),
+            recheck: None,
         }
     }
 

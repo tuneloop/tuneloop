@@ -39,12 +39,12 @@
 use std::sync::Arc;
 
 use tuneloop_core::cache::{self, CacheScope, PrefixTable};
-use tuneloop_core::pin::{pin_ttl_ms, Pin, PinKey, PinTable};
+use tuneloop_core::pin::{pin_ttl_ms, Pin, PinKey, PinTable, RecheckState};
 use tuneloop_core::record::Usage;
 use tuneloop_core::routing::{PinLookup, Probe};
 use tuneloop_core::turn::{self, Turn};
 
-use crate::capture::Captured;
+use crate::capture::{Captured, PinRecheck};
 
 /// What the router would have decided. Every field lands on the capture
 /// record and is read by nothing else.
@@ -213,6 +213,16 @@ impl RoutingShadow {
                 // How much conversation the provider just read, for the next
                 // turn to be measured against before its own body is parsed.
                 context_tokens: context_tokens(usage),
+                // A turn decided short of data opens a recheck keyed on this
+                // request, so a re-run's answer can tell whether the pin still
+                // holds the decision it was asked about.
+                recheck: matches!(in_flight.recheck, Some(PinRecheck::Open)).then(|| {
+                    RecheckState {
+                        turn: in_flight.id.clone(),
+                        attempts: 0,
+                        resolved: false,
+                    }
+                }),
             };
             if let Err(error) = self
                 .pins
@@ -288,7 +298,28 @@ impl RoutingShadow {
                     context_tokens: context_tokens(usage).or(pin.context_tokens),
                     ..pin.clone()
                 };
-                if let Err(error) = self
+                // A re-run rode this continuation: its labels land in this same
+                // write, and only on the decision it was asked about. If the
+                // developer has asked something new since, that decision's own
+                // write stands and nothing is written here at all -- neither
+                // the stale labels nor the stale refresh.
+                let mut pin = pin;
+                let lands = match &in_flight.recheck {
+                    Some(PinRecheck::Ran(rerun)) => land_rerun(
+                        &mut pin,
+                        rerun,
+                        in_flight
+                            .classified
+                            .as_ref()
+                            .and_then(|o| o.labels.as_ref()),
+                    ),
+                    _ => true,
+                };
+                if !lands {
+                    tracing::info!(
+                        "a re-run answered for a decision this lineage has moved past; dropped"
+                    );
+                } else if let Err(error) = self
                     .pins
                     .write(&key, &pin, pin_ttl_ms(&anchors), captured.observed_at_ms())
                     .await
@@ -362,6 +393,42 @@ impl RoutingShadow {
             },
         }
     }
+}
+
+/// Put a re-run's answer on the pin, if the pin still holds the decision the
+/// re-run was for. Returns whether it does.
+///
+/// The labels go into [`Pin::signals`] beside whatever the decision carried --
+/// a header label is the request's, not the classifier's, and stays. The
+/// recheck then says what is left: resolved, for the next continuation to
+/// decide again on; closed, once the last attempt has reported; or still open.
+/// An attempt that answered nothing still counts, so the schedule moves on.
+fn land_rerun(
+    pin: &mut Pin,
+    rerun: &crate::classifier::Rerun,
+    labels: Option<&tuneloop_core::signal::Labels>,
+) -> bool {
+    let Some(open) = pin.recheck.as_ref().filter(|open| open.turn == rerun.turn) else {
+        return false;
+    };
+    // A retry of a round that already reported: the refresh is still worth
+    // writing, the answer is not news.
+    if rerun.attempt <= open.attempts {
+        return true;
+    }
+    if let Some(labels) = labels {
+        pin.signals.extend(labels.clone());
+    }
+    pin.recheck = if rerun.resolved || !rerun.last {
+        Some(RecheckState {
+            turn: rerun.turn.clone(),
+            attempts: rerun.attempt,
+            resolved: rerun.resolved,
+        })
+    } else {
+        None
+    };
+    true
 }
 
 /// Whether a router would have had anything to say about this request.
@@ -727,6 +794,260 @@ mod tests {
             Some("claude-opus-5"),
             "the pin names the model that actually served the turn's opening"
         );
+    }
+
+    // --- re-runs (docs/classifier-not-enough-data.md §3) --------------------
+
+    fn labels(pairs: &[(&str, &str)]) -> tuneloop_core::signal::Labels {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn answered(labels: tuneloop_core::signal::Labels) -> crate::classifier::Outcome {
+        crate::classifier::Outcome {
+            labels: Some(labels),
+            fingerprint: Some("fp".into()),
+            model: "bedrock-claude-haiku-4-5".into(),
+            status: "ok",
+            error: None,
+            took: std::time::Duration::from_millis(900),
+            input_tokens: 9_000,
+            output_tokens: 30,
+            cost_usd: Some(0.009),
+        }
+    }
+
+    /// The opening of a pointer turn, decided short of data, as the request
+    /// path leaves it: labelled, routed, and asking the writer to open a
+    /// recheck. Returns the pin key, the decision's id and its arrival.
+    async fn short_of_data(
+        shadow: &RoutingShadow,
+        session: &http::HeaderMap,
+    ) -> (PinKey, String, u64) {
+        let mut opening = in_flight_from(&ask("review PR 85"), session);
+        opening.route_model = Some("claude-opus-5".to_string());
+        opening.header_labels = labels(&[("repo", "acme/api")]);
+        opening.classified = Some(answered(labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "not-enough-data"),
+        ])));
+        opening.recheck = Some(PinRecheck::Open);
+        let key = PinKey::new(TENANT, &opening.lineage);
+        let id = opening.id.clone();
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 1_000))
+            .await;
+        (key, id, start)
+    }
+
+    /// A continuation of that turn, carrying a re-run's answer.
+    fn rerun_on(
+        session: &http::HeaderMap,
+        at: u64,
+        rerun: crate::classifier::Rerun,
+        outcome: Option<crate::classifier::Outcome>,
+    ) -> Captured {
+        let mut next = in_flight_from(&tool_result_after("review PR 85"), session);
+        next.received_at_ms = at;
+        next.route_model = Some("claude-opus-5".to_string());
+        next.classified = outcome;
+        next.recheck = Some(PinRecheck::Ran(rerun));
+        exchange(next, 200, 500)
+    }
+
+    #[tokio::test]
+    async fn a_turn_short_of_data_opens_a_recheck_keyed_on_its_decision() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+        let pin = pins.read(&key, start + 1).await.unwrap().expect("pinned");
+        assert_eq!(
+            pin.recheck,
+            Some(RecheckState {
+                turn: id,
+                attempts: 0,
+                resolved: false
+            })
+        );
+        assert_eq!(pin.label("complexity"), Some("not-enough-data"));
+
+        // And a decision with nothing short opens none.
+        let mut plain = in_flight_from(&ask("plan the migration"), &session);
+        plain.received_at_ms = start + 10;
+        shadow
+            .decide(&exchange(plain, 200, 500), &usage(0, 1_000))
+            .await;
+        assert_eq!(
+            pins.read(&key, start + 20).await.unwrap().unwrap().recheck,
+            None
+        );
+    }
+
+    /// The labels land on the pin with the continuation's own refresh, beside
+    /// the header labels the decision carried, and the next continuation finds
+    /// the turn resolved.
+    #[tokio::test]
+    async fn a_rerun_lands_its_labels_on_the_decision_that_asked() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+
+        let resolved = labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "substantial"),
+        ]);
+        let rerun = crate::classifier::Rerun {
+            turn: id.clone(),
+            attempt: 1,
+            last: false,
+            resolved: true,
+        };
+        shadow
+            .decide(
+                &rerun_on(&session, start + 5_000, rerun, Some(answered(resolved))),
+                &usage(1_000, 40_000),
+            )
+            .await;
+
+        let pin = pins
+            .read(&key, start + 6_000)
+            .await
+            .unwrap()
+            .expect("pinned");
+        assert_eq!(pin.label("complexity"), Some("substantial"));
+        assert_eq!(
+            pin.label("repo"),
+            Some("acme/api"),
+            "a header label is not the re-run's"
+        );
+        assert_eq!(pin.model, "claude-opus-5");
+        assert_eq!(
+            pin.context_tokens,
+            Some(41_000),
+            "refreshed in the same write"
+        );
+        assert_eq!(
+            pin.recheck,
+            Some(RecheckState {
+                turn: id,
+                attempts: 1,
+                resolved: true
+            })
+        );
+    }
+
+    /// The developer asked something new while a re-run was out. Its answer is
+    /// about the old turn: it changes nothing, and neither does the stale
+    /// continuation's refresh.
+    #[tokio::test]
+    async fn a_rerun_that_comes_back_after_a_new_ask_changes_nothing() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+
+        let mut fresh = in_flight_from(&ask("now write the changelog"), &session);
+        fresh.received_at_ms = start + 4_000;
+        fresh.route_model = Some("claude-haiku-4-5".to_string());
+        fresh.classified = Some(answered(labels(&[
+            ("task_type", "writing:doc"),
+            ("complexity", "trivial"),
+        ])));
+        shadow
+            .decide(&exchange(fresh, 200, 500), &usage(0, 2_000))
+            .await;
+        let before = pins
+            .read(&key, start + 4_600)
+            .await
+            .unwrap()
+            .expect("pinned");
+
+        let rerun = crate::classifier::Rerun {
+            turn: id,
+            attempt: 1,
+            last: false,
+            resolved: true,
+        };
+        let stale = labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "substantial"),
+        ]);
+        shadow
+            .decide(
+                &rerun_on(&session, start + 5_000, rerun, Some(answered(stale))),
+                &usage(1_000, 40_000),
+            )
+            .await;
+        assert_eq!(
+            pins.read(&key, start + 4_600).await.unwrap(),
+            Some(before),
+            "the new ask's decision stands as it was written"
+        );
+    }
+
+    /// The cap closes the recheck whatever the last attempt said, and an
+    /// attempt that answered nothing still counts.
+    #[tokio::test]
+    async fn the_last_rerun_closes_the_recheck_and_a_silent_one_still_counts() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+
+        let silent = crate::classifier::Rerun {
+            turn: id.clone(),
+            attempt: 1,
+            last: false,
+            resolved: false,
+        };
+        shadow
+            .decide(
+                &rerun_on(&session, start + 5_000, silent, None),
+                &usage(1_000, 0),
+            )
+            .await;
+        let pin = pins
+            .read(&key, start + 5_600)
+            .await
+            .unwrap()
+            .expect("pinned");
+        assert_eq!(pin.label("complexity"), Some("not-enough-data"));
+        assert_eq!(
+            pin.recheck.as_ref().map(|r| (r.attempts, r.resolved)),
+            Some((1, false))
+        );
+
+        let last = crate::classifier::Rerun {
+            turn: id,
+            attempt: 3,
+            last: true,
+            resolved: false,
+        };
+        let still_short = labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "not-enough-data"),
+        ]);
+        shadow
+            .decide(
+                &rerun_on(&session, start + 9_000, last, Some(answered(still_short))),
+                &usage(1_000, 0),
+            )
+            .await;
+        let pin = pins
+            .read(&key, start + 9_600)
+            .await
+            .unwrap()
+            .expect("pinned");
+        assert_eq!(
+            pin.recheck, None,
+            "three attempts and the turn keeps its labels"
+        );
+        assert_eq!(pin.model, "claude-opus-5");
     }
 
     /// A request naming no session keys into one slot per organization, shared

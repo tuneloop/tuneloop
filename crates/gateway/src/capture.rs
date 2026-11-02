@@ -172,10 +172,14 @@ pub struct InFlight {
     /// traffic nothing asks on this path and the shadow's own probe is the
     /// honest counterfactual, exactly as it is for the pin.
     pub warmth_probe: Option<tuneloop_core::routing::Probe>,
-    /// What the request-path classifier produced, when one ran.
+    /// What the request-path classifier produced, when one ran -- or, on a
+    /// continuation a re-run rode, what the re-run produced, off the path and
+    /// so with no `classifier_ms` (it is no part of `dispatch_ms`).
     ///
-    /// `None` is every request that never asked: named traffic, a continuation,
-    /// a harness prompt, a gateway with no `classifier:` section. That absence
+    /// `None` is every request that never asked: named traffic, a continuation
+    /// with no re-run, a harness prompt, a gateway with no `classifier:`
+    /// section. A continuation is never on the offline queue, so a re-run's
+    /// outcome here schedules nothing and unschedules nothing. That absence
     /// is what the offline queue selects on — `classifier_status is null` — so
     /// leaving it unset is not merely tidy, it is what schedules the row for
     /// the worker instead.
@@ -187,6 +191,15 @@ pub struct InFlight {
     /// said, because a header value is a client's *claim* and a rule may route
     /// on it -- the row is where that claim stays auditable.
     pub header_labels: tuneloop_core::signal::Labels,
+    /// What this request leaves the writer to do to a recheck on its pin
+    /// (docs/classifier-not-enough-data.md §3). `None` on nearly every row.
+    pub recheck: Option<PinRecheck>,
+    /// A re-run this continuation is due, found by the routing decision and
+    /// started by `proxy`, which holds the organization it needs.
+    pub recheck_due: Option<crate::classifier::RecheckDue>,
+    /// That re-run, started: [`Capture::submit`] waits for it, then records it
+    /// in `classified` and `recheck`.
+    pub pending_recheck: Option<crate::classifier::PendingRecheck>,
     pub upstream_url: String,
     pub stream: bool,
     /// Which wire shape arrived. Decides how the request body is measured and
@@ -228,6 +241,18 @@ pub struct InFlight {
     /// than only the fields we currently parse, because the point is to find
     /// out what a harness does that we did not think to look for.
     pub request_headers: std::collections::BTreeMap<String, String>,
+}
+
+/// A recheck on this lineage's pin, as one request leaves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinRecheck {
+    /// A deciding turn came back short of data on a signal a rule reads, and
+    /// its organization re-runs: the writer opens a recheck keyed on this
+    /// request.
+    Open,
+    /// A re-run rode this continuation. Its labels land on the pin only while
+    /// it still holds the decision the re-run was for.
+    Ran(crate::classifier::Rerun),
 }
 
 impl InFlight {
@@ -343,6 +368,9 @@ impl InFlight {
             warmth_probe: None,
             classified: None,
             header_labels: Default::default(),
+            recheck: None,
+            recheck_due: None,
+            pending_recheck: None,
             upstream_url: String::new(),
             stream: false,
             wire: Wire::AnthropicMessages,
@@ -590,7 +618,27 @@ pub struct Capture {
 impl Capture {
     /// Hand a finished exchange to the recorder. Never blocks, never fails the
     /// request.
-    pub fn submit(&self, captured: Captured) {
+    ///
+    /// A continuation carrying a re-run is held until the re-run answers,
+    /// which is bounded by [`crate::classifier::RECHECK_DEADLINE`]: the writer
+    /// then refreshes the pin and lands the labels in one write, so the two
+    /// cannot race each other. Holding it costs the capture a little time and
+    /// the request nothing -- the client has its answer.
+    pub fn submit(&self, mut captured: Captured) {
+        if let Some(pending) = captured.in_flight.pending_recheck.take() {
+            let capture = self.clone();
+            tokio::spawn(async move {
+                let (rerun, outcome) = pending.finish().await;
+                captured.in_flight.classified = outcome;
+                captured.in_flight.recheck = Some(PinRecheck::Ran(rerun));
+                capture.send(captured);
+            });
+            return;
+        }
+        self.send(captured);
+    }
+
+    fn send(&self, captured: Captured) {
         if self.tx.try_send(captured).is_err() {
             let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::error!(
@@ -1964,6 +2012,53 @@ mod tests {
         assert!(
             record.client_aborted,
             "no terminal event: a real cancellation"
+        );
+    }
+
+    /// A continuation carrying a re-run is held until the re-run answers, and
+    /// reaches the writer with it: the labels go onto the pin in the same
+    /// write as the continuation's own refresh, and the classifier's call is
+    /// recorded on the row it rode.
+    #[tokio::test]
+    async fn a_capture_waits_for_its_rerun_and_is_recorded_with_it() {
+        use crate::classifier::{PendingRecheck, Rerun};
+        let (capture, mut rx) = for_test();
+        let labels = tuneloop_core::signal::Labels::from([
+            ("task_type".to_string(), "coding:review".to_string()),
+            ("complexity".to_string(), "substantial".to_string()),
+        ]);
+        let rerun = Rerun {
+            turn: "req_decided".into(),
+            attempt: 1,
+            last: false,
+            resolved: true,
+        };
+        let outcome = crate::classifier::Outcome {
+            labels: Some(labels.clone()),
+            fingerprint: Some("fp".into()),
+            model: "bedrock-claude-haiku-4-5".into(),
+            status: "ok",
+            error: None,
+            took: std::time::Duration::from_millis(1_400),
+            input_tokens: 9_000,
+            output_tokens: 30,
+            cost_usd: Some(0.009),
+        };
+        let mut held = captured(false, b"{}");
+        held.in_flight.pending_recheck =
+            Some(PendingRecheck::answered(rerun.clone(), Some(outcome)));
+        capture.submit(held);
+
+        let got = rx.recv().await.expect("submitted once it answered");
+        assert!(got.in_flight.pending_recheck.is_none());
+        assert_eq!(got.in_flight.recheck, Some(PinRecheck::Ran(rerun)));
+        let record = build_record(&got);
+        assert_eq!(record.signals, Some(labels));
+        assert_eq!(record.classifier_status.as_deref(), Some("ok"));
+        assert_eq!(record.classifier_cost_usd, Some(0.009));
+        assert_eq!(
+            record.classifier_ms, None,
+            "off the request path: no part of dispatch_ms"
         );
     }
 

@@ -333,7 +333,8 @@ fn build(
                 deadline,
                 question,
             )
-            .map_err(|e| format!("building the classifier: {e}"))?;
+            .map_err(|e| format!("building the classifier: {e}"))?
+            .with_recheck(configured.recheck);
             // Resolved here rather than on the first request that needs a
             // label, because the alternative is a developer's ask discovering
             // that the classifier provider has no usable credential -- 900ms of
