@@ -19,8 +19,11 @@ def git(d, *a, when=None):
     return subprocess.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True, env=env).stdout.strip()
 
 
-def mirror(tmp_path):
-    """main at day 1 and day 5, and a branch `fix` at day 2 and day 6."""
+def mirror(tmp_path, partial=False):
+    """main at day 1 and day 5, and a branch `fix` at day 2 and day 6.
+
+    `partial`: the mirror as `router mirror` keeps one, a bare partial clone
+    holding no file contents, which it fetches from its origin when asked."""
     work = tmp_path / "work"
     work.mkdir()
     git(work, "init", "-q", "-b", "main")
@@ -38,7 +41,12 @@ def mirror(tmp_path):
         git(work, "commit", "-qm", name, when=DAY(day))
         commits[name] = git(work, "rev-parse", "HEAD")
     bare = tmp_path / "acme" / "r.git"
-    git(tmp_path, "clone", "-q", "--bare", str(work), str(bare))
+    if partial:
+        git(work, "config", "uploadpack.allowFilter", "true")
+        git(work, "config", "uploadpack.allowAnySHA1InWant", "true")
+        git(tmp_path, "clone", "-q", "--mirror", "--filter=blob:none", f"file://{work}", str(bare))
+    else:
+        git(tmp_path, "clone", "-q", "--bare", str(work), str(bare))
     return Mirror(bare, "acme/r"), commits
 
 
@@ -64,6 +72,18 @@ def test_the_checkout_is_the_start_commit_with_history_only_as_of_the_session(tm
         "nothing from after the session started"
     assert (repo / "m1.txt").read_text() == "m1" and not (repo / "f1.txt").exists()
     assert not git(repo, "status", "--porcelain"), "a clean tree at the commit"
+
+
+def test_a_partial_mirror_fetches_the_contents_the_checkout_needs(tmp_path):
+    # Git (2.39.4 on) won't let upload-pack fetch what a partial clone lacks
+    # unless told to: every session snapshot failed so, on the first prod run.
+    m, c = mirror(tmp_path, partial=True)
+    assert git(m.path, "config", "remote.origin.promisor") == "true"
+    untar(image.checkout_tar(start(m, c["m1"]), started=DAY(3)), tmp_path / "out")
+    assert (tmp_path / "out" / "m1.txt").read_text() == "m1"
+    assert not git(tmp_path / "out", "status", "--porcelain")
+    assert image.fill_mirror(m, [c["m1"]]) == 0, "fetched once, then held"
+    assert image.fill_mirror(m, [c["m5"]]) == 1, "only m5.txt is new; the lockfile's contents are m1's"
 
 
 def test_commits_a_replay_needs_later_go_in_as_a_pack(tmp_path):
