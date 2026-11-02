@@ -36,7 +36,7 @@ one repository, and `deploy/deploy.sh` builds and rolls all three.
 | | Image | Built from | Runs |
 |---|---|---|---|
 | data plane | `tuneloop-router` | `Dockerfile` | `tuneloop-gateway`, `router migrate`, and `router classify` as a one-off Job |
-| data plane | `tuneloop-mining` | `mining/Dockerfile`, on the router image of the same commit | the mining service, with that `router` for GitHub tokens and mirrors |
+| data plane | `tuneloop-mining` | `mining/Dockerfile`, on the router image of the same commit | the mining service, with that `router` for labelling turns with each organization's classifier |
 | control plane | `tuneloop-control-plane` | `control-plane/Dockerfile` | the Fastify API + the built SPA, and its own migrator |
 
 Separate because they are separate languages with independent release
