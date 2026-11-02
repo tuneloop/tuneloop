@@ -63,6 +63,9 @@ export interface RoutingInputRow {
   classifierTimeoutMs: number
   /** Null leaves it to the gateway's compiler. See migration 012. */
   useSubscriptionModelsFirst: boolean | null
+  /** Null (both) is no re-runs. See migration 013. */
+  classifierRecheckEvery: number | null
+  classifierRecheckMax: number | null
 }
 
 /**
@@ -201,7 +204,8 @@ export async function updateRouting(db: DB, orgId: string, input: RoutingInputRo
         SET model_id = $2, default_tier = $3, horizon_calls = $4, output_tokens_per_call = $5,
             switch_threshold_usd = $6, health_cooldown_ms = $7, classifier_model = $8,
             classifier_timeout_ms = $9, classifier_kind = $10,
-            use_subscription_models_first = $11, updated_at = now()
+            use_subscription_models_first = $11, classifier_recheck_every = $12,
+            classifier_recheck_max = $13, updated_at = now()
       WHERE org_id = $1`,
     [
       orgId,
@@ -215,6 +219,8 @@ export async function updateRouting(db: DB, orgId: string, input: RoutingInputRo
       input.classifierTimeoutMs,
       input.classifierKind,
       input.useSubscriptionModelsFirst,
+      input.classifierRecheckEvery,
+      input.classifierRecheckMax,
     ],
   )
   if (n > 0) await markForked(db, orgId)

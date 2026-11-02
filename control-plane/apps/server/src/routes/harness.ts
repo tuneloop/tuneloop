@@ -47,6 +47,7 @@ export interface FakeValidator extends Validator {
 
 const VOCABULARY: Vocabulary = {
   method: ['llm', 'header'],
+  reserved_signal_value: 'not-enough-data',
   classifier_defaults: {
     system_prompt: 'You classify user turns.\n\n{{signals}}',
     user_template: '{{conversation}}\n\nClassify the LAST turn only.',

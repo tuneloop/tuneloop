@@ -175,6 +175,8 @@ describe('routing', () => {
     classifierSystemPrompt: null,
     classifierUserTemplate: null,
     useSubscriptionModelsFirst: null,
+    classifierRecheckEvery: null,
+    classifierRecheckMax: null,
   }
 
   it('is absent when the organization has not enabled it', () => {
@@ -312,6 +314,19 @@ describe('routing', () => {
       const compiled = compile(rows({ routing: { ...routing, useSubscriptionModelsFirst: chosen } })) as any
       expect(compiled.routing.use_subscription_models_first).toBe(chosen)
     }
+  })
+
+  // docs/classifier-not-enough-data.md §3. Absent is no re-runs, which is
+  // what every snapshot published before them means.
+  it('writes `recheck` only where the organization turned re-runs on', () => {
+    const named = { ...routing, classifierModel: 'bedrock/claude-haiku-4-5' }
+    const off = compile(rows({ routing: named })) as any
+    expect(off.classifier).not.toHaveProperty('recheck')
+
+    const on = compile(
+      rows({ routing: { ...named, classifierRecheckEvery: 2, classifierRecheckMax: 3 } }),
+    ) as any
+    expect(on.classifier.recheck).toEqual({ every: 2, max: 3 })
   })
 
   it('writes `kind` only for a decision classifier, its one non-default', () => {

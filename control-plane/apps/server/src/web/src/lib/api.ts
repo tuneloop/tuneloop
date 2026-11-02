@@ -176,6 +176,9 @@ export interface Vocabulary {
   /** `llm` and `header`. An organization's signals themselves are its own
    * rows -- the rules editor's chips come from the draft. */
   method: string[]
+  /** The answer every `llm` signal has besides the organization's own values
+   * (`not-enough-data`): a rule may name it, a signal may not list it. */
+  reserved_signal_value: string
   /** What a blank classifier prompt means, to show and to revert to. */
   classifier_defaults: { system_prompt: string; user_template: string }
   wire: string[]
@@ -320,6 +323,10 @@ export interface RoutingRow {
   /** Null is the gateway's default template. */
   classifierSystemPrompt: string | null
   classifierUserTemplate: string | null
+  /** Re-run a turn short of data on every `every`th continuation, at most
+   * `max` times. Null (both) is off. */
+  classifierRecheckEvery: number | null
+  classifierRecheckMax: number | null
 }
 
 export interface VersionRow {

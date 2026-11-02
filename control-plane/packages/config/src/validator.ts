@@ -87,6 +87,9 @@ export interface Vocabulary {
   /** Where a signal's value comes from. An organization's signals themselves
    * are its own rows, not a set the gateway serves -- `docs/signals.md` §11. */
   method: string[]
+  /** The answer every `llm` signal has besides the organization's own values:
+   * offered in the rules editor, listed as reserved on the signals page. */
+  reserved_signal_value: string
   /** What a blank classifier prompt field means, for display and revert. */
   classifier_defaults: { system_prompt: string; user_template: string }
   wire: string[]

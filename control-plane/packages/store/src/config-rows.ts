@@ -104,7 +104,9 @@ export async function readRouting(db: DB, orgId: string): Promise<RoutingRow | n
             classifier_model AS "classifierModel", classifier_timeout_ms AS "classifierTimeoutMs",
             classifier_system_prompt AS "classifierSystemPrompt",
             classifier_user_template AS "classifierUserTemplate",
-            use_subscription_models_first AS "useSubscriptionModelsFirst"
+            use_subscription_models_first AS "useSubscriptionModelsFirst",
+            classifier_recheck_every AS "classifierRecheckEvery",
+            classifier_recheck_max AS "classifierRecheckMax"
        FROM org_routing WHERE org_id = $1`,
     [orgId],
   )

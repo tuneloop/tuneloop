@@ -8319,6 +8319,9 @@ providers:
         // An organization's signals are its own rows now, not a closed set
         // this binary serves (signals.md §11).
         assert!(body.get("task_type").is_none() && body.get("complexity").is_none());
+        // ...but the one answer every `llm` signal has besides its own values
+        // is the platform's, so it is served here.
+        assert_eq!(body["reserved_signal_value"], "not-enough-data");
         assert!(body["classifier_defaults"]["system_prompt"]
             .as_str()
             .is_some_and(|p| p.contains("{{signals}}")));

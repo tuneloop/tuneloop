@@ -736,6 +736,11 @@ pub struct Vocabulary {
     pub harness_prompt: Vec<&'static str>,
     /// Where a signal's value comes from: `llm` or `header`.
     pub method: Vec<&'static str>,
+    /// The answer every `llm` signal has besides the organization's own values
+    /// ([`crate::signal::NOT_ENOUGH_DATA`]). The platform's rather than the
+    /// organization's, so it is served here: the rules editor offers it on
+    /// every `llm` signal, and the signals page lists it as reserved.
+    pub reserved_signal_value: &'static str,
     pub classifier_defaults: ClassifierDefaults,
     pub wire: Vec<&'static str>,
     pub transport: Vec<&'static str>,
@@ -791,6 +796,7 @@ pub fn vocabulary() -> Vocabulary {
             .iter()
             .map(|m| m.as_str())
             .collect(),
+        reserved_signal_value: crate::signal::NOT_ENOUGH_DATA,
         classifier_defaults: ClassifierDefaults {
             system_prompt: crate::classify::DEFAULT_SYSTEM_TEMPLATE,
             user_template: crate::classify::DEFAULT_USER_TEMPLATE,
@@ -1823,6 +1829,19 @@ mod tests {
             let report = validate(json!({ "providers": [provider] }));
             assert!(report.ok, "type `{}` was refused: {report:?}", ty.id);
         }
+
+        // The reserved answer, which the rules editor offers on every `llm`
+        // signal beside the organization's own values: a rule naming it on a
+        // seed signal publishes.
+        assert_eq!(vocabulary.reserved_signal_value, "not-enough-data");
+        let document = with(|d| {
+            routing(d)["rules"] = json!([rule(
+                json!({ "complexity": [vocabulary.reserved_signal_value] }),
+                "t1"
+            )]);
+        });
+        let report = validate(document);
+        assert!(report.ok, "the reserved value was refused: {report:?}");
 
         // The real assertion: every name it offers survives rule validation.
         // A form that offers a label this binary does not know produces a

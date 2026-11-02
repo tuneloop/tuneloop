@@ -390,6 +390,29 @@ describe('routing and the platform template', () => {
     )
   })
 
+  it('refuses `not-enough-data` as a value, which every llm signal already answers', async () => {
+    const res = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/signals',
+      payload: { name: 'domain', method: 'llm', values: [{ value: 'billing' }, { value: 'not-enough-data' }] },
+    })
+    expect(res.statusCode).toBe(400)
+    expect(JSON.stringify(res.json())).toMatch(/reserved/)
+  })
+
+  it('takes a rule on `not-enough-data`, which no signal lists, into the draft', async () => {
+    const rule = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/rules',
+      payload: { tierId: 't1', matches: [{ signalName: 'complexity', patterns: ['not-enough-data'] }] },
+    })
+    expect(rule.statusCode).toBe(201)
+    const state = await draft(ladderOrg)
+    expect(
+      state.compiled.routing.rules.some((r: any) => r.match.complexity?.[0] === 'not-enough-data'),
+    ).toBe(true)
+  })
+
   it('refuses an llm signal with no values, at the form', async () => {
     const res = await as(h.app, ladderOrg, {
       method: 'POST',
@@ -440,6 +463,35 @@ describe('routing and the platform template', () => {
     })
     state = await draft(ladderOrg)
     expect(state.rows.routing.useSubscriptionModelsFirst).toBeNull()
+  })
+
+  // docs/classifier-not-enough-data.md §3: off unless the organization turns
+  // it on, and how often and how many times go together.
+  it('stores re-runs for a turn short of data, and compiles them onto the classifier', async () => {
+    const saved = (await draft(ladderOrg)).rows.routing
+    expect(saved.classifierRecheckEvery).toBeNull()
+    const classified = { ...saved, classifierModel: 'anthropic/claude-haiku-4-5' }
+
+    const on = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/routing',
+      payload: { ...classified, classifierRecheckEvery: 2, classifierRecheckMax: 3 },
+    })
+    expect(on.statusCode).toBe(200)
+    let state = await draft(ladderOrg)
+    expect(state.rows.routing.classifierRecheckMax).toBe(3)
+    expect(state.compiled.classifier.recheck).toEqual({ every: 2, max: 3 })
+
+    const half = await as(h.app, ladderOrg, {
+      method: 'POST',
+      url: '/api/routing',
+      payload: { ...classified, classifierRecheckEvery: 2, classifierRecheckMax: null },
+    })
+    expect(half.statusCode).toBe(400)
+
+    await as(h.app, ladderOrg, { method: 'POST', url: '/api/routing', payload: saved })
+    state = await draft(ladderOrg)
+    expect(state.rows.routing.classifierRecheckEvery).toBeNull()
   })
 })
 

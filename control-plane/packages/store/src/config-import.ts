@@ -69,6 +69,8 @@ export interface ImportedRoutingRows {
   classifierSystemPrompt: string | null
   classifierUserTemplate: string | null
   useSubscriptionModelsFirst: boolean | null
+  classifierRecheckEvery: number | null
+  classifierRecheckMax: number | null
   tiers: Array<{ tierId: string; options: Array<{ model: string }> }>
   rules: Array<{
     tierId: string
@@ -282,8 +284,8 @@ export async function replaceRouting(
        (org_id, model_id, default_tier, horizon_calls, output_tokens_per_call,
         switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms,
         classifier_system_prompt, classifier_user_template, classifier_kind,
-        use_subscription_models_first)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+        use_subscription_models_first, classifier_recheck_every, classifier_recheck_max)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
      ON CONFLICT (org_id) DO UPDATE SET
        model_id = EXCLUDED.model_id,
        default_tier = EXCLUDED.default_tier,
@@ -296,7 +298,9 @@ export async function replaceRouting(
        classifier_system_prompt = EXCLUDED.classifier_system_prompt,
        classifier_user_template = EXCLUDED.classifier_user_template,
        classifier_kind = EXCLUDED.classifier_kind,
-       use_subscription_models_first = EXCLUDED.use_subscription_models_first`,
+       use_subscription_models_first = EXCLUDED.use_subscription_models_first,
+       classifier_recheck_every = EXCLUDED.classifier_recheck_every,
+       classifier_recheck_max = EXCLUDED.classifier_recheck_max`,
     [
       orgId,
       routing.modelId,
@@ -311,6 +315,8 @@ export async function replaceRouting(
       routing.classifierUserTemplate,
       routing.classifierKind,
       routing.useSubscriptionModelsFirst,
+      routing.classifierRecheckEvery,
+      routing.classifierRecheckMax,
     ],
   )
 

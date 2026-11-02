@@ -152,7 +152,11 @@ export function Routing() {
             ))}
           </div>
         ) : (
-          <SignalsView signals={draft.rows.signals} rules={draft.rows.rules} />
+          <SignalsView
+            signals={draft.rows.signals}
+            rules={draft.rows.rules}
+            reserved={vocabulary?.reserved_signal_value ?? null}
+          />
         )}
       </Section>
 
@@ -168,6 +172,8 @@ export function Routing() {
               routing.classifierTimeoutMs,
               routing.classifierSystemPrompt,
               routing.classifierUserTemplate,
+              routing.classifierRecheckEvery,
+              routing.classifierRecheckMax,
               vocabulary !== null,
             ])}
             routing={routing}
@@ -701,7 +707,17 @@ function TiersView({ tiers, defaultTier, reach }: { tiers: TierRow[]; defaultTie
 }
 
 /** Each signal: its kind, its values, and whether any rule reads it. */
-function SignalsView({ signals, rules }: { signals: SignalRow[]; rules: RuleRow[] }) {
+function SignalsView({
+  signals,
+  rules,
+  reserved,
+}: {
+  signals: SignalRow[]
+  rules: RuleRow[]
+  /** The answer every llm signal has besides its own values; null until the
+   * gateway's vocabulary has loaded. */
+  reserved: string | null
+}) {
   if (signals.length === 0) {
     return <p className="border-t border-border px-5 py-4 text-sm text-muted-fg">No signals yet.</p>
   }
@@ -734,6 +750,14 @@ function SignalsView({ signals, rules }: { signals: SignalRow[]; rules: RuleRow[
                     {v.value}
                   </span>
                 ))}
+                {reserved && (
+                  <span
+                    title="Reserved: every llm signal answers it when what decides the answer is not in the conversation yet. Rules may name it; it cannot be edited or removed."
+                    className="rounded-tag border border-dashed border-border px-1.5 font-mono text-[12px] text-muted-fg"
+                  >
+                    {reserved}
+                  </span>
+                )}
               </div>
             ) : (
               <span className="font-mono text-[12.5px] text-muted-fg">x-tuneloop-{signal.name}</span>
@@ -790,6 +814,12 @@ function ClassifierView({ routing, reach, actions }: { routing: RoutingRow; reac
             ),
           ],
           ['Timeout', `${seconds(routing.classifierTimeoutMs)}, then the default tier`],
+          [
+            'Re-runs',
+            routing.classifierRecheckEvery !== null && routing.classifierRecheckMax !== null
+              ? `${routing.classifierRecheckEvery === 1 ? 'Every' : `Every ${ordinal(routing.classifierRecheckEvery)}`} continuation, at most ${routing.classifierRecheckMax}×, while a signal a rule reads is not-enough-data`
+              : 'Off — a turn short of data keeps its first labels',
+          ],
           ['Prompt', modified ? 'Modified from the platform default' : 'Platform default'],
         ]}
       />
@@ -851,8 +881,17 @@ function fullRouting(routing: RoutingRow, changes: Partial<RoutingRow>) {
     classifierModel: routing.classifierModel,
     classifierTimeoutMs: routing.classifierTimeoutMs,
     useSubscriptionModelsFirst: routing.useSubscriptionModelsFirst,
+    classifierRecheckEvery: routing.classifierRecheckEvery,
+    classifierRecheckMax: routing.classifierRecheckMax,
     ...changes,
   }
+}
+
+/** 2nd, 3rd, 4th, 11th... for "every 2nd continuation". */
+function ordinal(n: number): string {
+  const tens = n % 100
+  const suffix = tens >= 11 && tens <= 13 ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' } as Record<number, string>)[n % 10] ?? 'th'
+  return `${n}${suffix}`
 }
 
 /** The settings as the form's inputs hold them: text, whatever the column's type. */
@@ -1332,7 +1371,9 @@ function RuleFields({
           <MatchPicker
             key={signal.id}
             label={signal.name}
-            names={signal.values.map((v) => v.value)}
+            // The organization's values, then the platform's reserved answer:
+            // a rule may route a turn that came back short of data.
+            names={[...signal.values.map((v) => v.value), vocabulary.reserved_signal_value]}
             selected={value.matches[signal.name] ?? []}
             disabled={disabled}
             onChange={(next) => set(signal.name, next)}
@@ -1711,6 +1752,9 @@ function Classifier({
   const [kind, setKind] = useState<ClassifierKind>(routing.classifierKind)
   const [model, setModel] = useState(routing.classifierModel ?? '')
   const [timeoutMs, setTimeoutMs] = useState(String(routing.classifierTimeoutMs))
+  const [rerun, setRerun] = useState(routing.classifierRecheckEvery !== null)
+  const [every, setEvery] = useState(String(routing.classifierRecheckEvery ?? 2))
+  const [atMost, setAtMost] = useState(String(routing.classifierRecheckMax ?? 3))
   // A saved model no longer enabled anywhere stays in the field as typed, and
   // the list says nothing enabled matches it.
   const offered: ModelChoice[] = choices[kind].map((ref) => ({
@@ -1723,7 +1767,10 @@ function Classifier({
   const settingsDirty =
     kind !== routing.classifierKind ||
     model.trim() !== (routing.classifierModel ?? '') ||
-    timeoutMs !== String(routing.classifierTimeoutMs)
+    timeoutMs !== String(routing.classifierTimeoutMs) ||
+    rerun !== (routing.classifierRecheckEvery !== null) ||
+    (rerun &&
+      (every !== String(routing.classifierRecheckEvery) || atMost !== String(routing.classifierRecheckMax)))
   const orNull = (text: string, fallback: string) => (text === fallback ? null : text)
   const prompt: ClassifierPromptBody | null = defaults && {
     systemPrompt: orNull(system, defaults.system_prompt),
@@ -1781,6 +1828,31 @@ function Classifier({
               disabled={!canEdit}
             />
           </Field>
+        </div>
+        <div className="grid gap-4 sm:grid-cols-3">
+          <Field
+            label="Re-run when short of data"
+            hint="When a signal a rule reads comes back not-enough-data (an ask that points at a PR or a ticket), the turn is classified again on its continuations, with what the agent has read, and decided again once it resolves."
+          >
+            <Select
+              value={rerun ? 'on' : 'off'}
+              disabled={!canEdit}
+              onChange={(e) => setRerun(e.target.value === 'on')}
+            >
+              <option value="off">Off</option>
+              <option value="on">On</option>
+            </Select>
+          </Field>
+          {rerun && (
+            <>
+              <Field label="Every Nth continuation">
+                <Input type="number" min={1} value={every} onChange={(e) => setEvery(e.target.value)} disabled={!canEdit} />
+              </Field>
+              <Field label="At most (times)">
+                <Input type="number" min={1} value={atMost} onChange={(e) => setAtMost(e.target.value)} disabled={!canEdit} />
+              </Field>
+            </>
+          )}
         </div>
         {defaults && model.trim() && (
           <>
@@ -1852,6 +1924,8 @@ function Classifier({
                         classifierKind: kind,
                         classifierModel: model.trim() || null,
                         classifierTimeoutMs: Number(timeoutMs),
+                        classifierRecheckEvery: rerun ? Number(every) : null,
+                        classifierRecheckMax: rerun ? Number(atMost) : null,
                       })
                     : undefined,
                   prompt: promptDirty && prompt ? prompt : undefined,

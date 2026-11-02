@@ -155,6 +155,8 @@ const ROUTING: RoutingRow = {
   classifierSystemPrompt: null,
   classifierUserTemplate: null,
   useSubscriptionModelsFirst: null,
+  classifierRecheckEvery: null,
+  classifierRecheckMax: null,
 }
 
 /** A forwarded subscription serving the three models the ladder names. */
@@ -309,6 +311,23 @@ export function snapshotCases(): SnapshotCase[] {
           SIGNALS[1]!,
         ],
         rules: [rule('t3', { task_type: ['strategy'] }, 0), rule('t1', { task_type: ['model_training'] }, 1)],
+      }),
+    ],
+    [
+      'classifier_reruns',
+      'ok',
+      'Re-runs on: a turn short of data is classified again on its continuations, and a rule routes `not-enough-data` meanwhile though no signal lists it.',
+      rows({
+        providers: [anthropic()],
+        ...ladder(),
+        tiers: [tier('t1', ['anthropic/claude-haiku-4-5'], 0), tier('t3', ['anthropic/claude-opus-5'], 1)],
+        routing: {
+          ...ROUTING,
+          classifierModel: 'anthropic/claude-haiku-4-5',
+          classifierRecheckEvery: 2,
+          classifierRecheckMax: 3,
+        },
+        rules: [rule('t3', { complexity: ['not-enough-data'] }, 0)],
       }),
     ],
     [

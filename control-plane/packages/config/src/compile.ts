@@ -120,6 +120,10 @@ export function compile(rows: ConfigRows): CompiledConfig {
       if (routing.classifierUserTemplate !== null) {
         classifier.user_template = routing.classifierUserTemplate
       }
+      // Omitted when off, which is how the gateway reads an absent one.
+      if (routing.classifierRecheckEvery !== null && routing.classifierRecheckMax !== null) {
+        classifier.recheck = { every: routing.classifierRecheckEvery, max: routing.classifierRecheckMax }
+      }
       compiled.classifier = classifier
     }
 
