@@ -44,9 +44,8 @@ spec:
                 secretKeyRef:
                   name: tuneloop-secrets
                   key: DATABASE_URL
-            # Opens an organization's sealed Modal token and Mining key, and
-            # lets `router` open its GitHub App's key and its classifier's
-            # credential.
+            # Opens an organization's sealed Modal token, Mining key and GitHub
+            # App key, and lets `router labels` open its classifier's credential.
             - name: TUNELOOP_CONFIG_KEY
               valueFrom:
                 secretKeyRef:

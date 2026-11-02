@@ -1,11 +1,18 @@
-"""The organization's repo mirrors, from Python.
+"""The organization's repo mirrors (docs/session-analytics.md, E4).
 
-`router mirror --org` keeps them (`crates/cli/src/mirror.rs`): a bare partial
-clone per repo the GitHub App reaches, at `<root>/<org>/<owner>/<name>.git`,
-with no file contents until something asks. Reading a file's contents fetches
-it, so git runs here with an installation token, which `router github-token`
-mints; it is passed the way Rust passes it, as an `Authorization` header in
-the environment, and is never written down.
+A bare partial clone per repo the GitHub App reaches, at
+`<root>/<org>/<owner>/<name>.git` (`git clone --mirror --filter=blob:none`):
+every ref, GitHub's `refs/pull/*` included, and every commit and tree, but a
+file's contents only when something reads them. Resolving a session's start
+reads commits and trees alone; a snapshot fetches the contents its checkout
+needs (`image.fill_mirror`).
+
+Through the `git` command rather than a library: it is what developers'
+machines ran to make the history being read. The installation token
+(`github.py`) reaches git as configuration in the environment, per command,
+so it is never written into a remote URL, a config file or a process's
+arguments. A partial clone fetches the contents it lacks on later commands
+too, which is why every command carries it.
 """
 
 from __future__ import annotations
@@ -62,9 +69,25 @@ class Mirror:
         out = self.git("rev-parse", "--verify", "-q", f"{rev}^{{commit}}").strip()
         return out or None
 
+    def default_branch(self) -> str | None:
+        """The branch the repo's `HEAD` names."""
+        return self.git("symbolic-ref", "--short", "HEAD").strip() or None
+
+    def must(self, *args: str, what: str, cwd: Path | str | None = None) -> str:
+        """Its standard output; an error naming what it was for, with git's
+        own words, when git says no."""
+        r = subprocess.run(["git", "-C", str(cwd or self.path), *args], capture_output=True, text=True, env=self.env())
+        if r.returncode:
+            raise MirrorError(f"git could not {what}: {r.stderr.strip()[-300:]}")
+        return r.stdout
+
+
+class MirrorError(Exception):
+    """A git command a mirror needed failed."""
+
 
 class Mirrors:
-    """An organization's mirrors, as `router mirror` lays them out."""
+    """An organization's mirrors, laid out by `open`."""
 
     def __init__(self, root, org: str, token: str | None = None):
         self.root, self.org, self.token = Path(root), org, token
@@ -83,6 +106,38 @@ class Mirrors:
             if sha := m.full_sha(rev):
                 return m, sha
         return None
+
+    def open(self, full_name: str, url: str) -> Mirror:
+        """The repo's mirror, cloned if it is not here yet and fetched if it
+        is. `full_name` is `owner/name`; `url` is what to clone."""
+        mirror = Mirror(self.root / self.org / f"{full_name}.git", full_name, self.token)
+        if (mirror.path / "HEAD").exists():
+            # The URL again, in case the repo was renamed or moved since.
+            mirror.must("remote", "set-url", "origin", url, what="point the mirror at its repo")
+            mirror.must("fetch", "--prune", "--quiet", "origin", what="fetch the mirror")
+        else:
+            mirror.path.parent.mkdir(parents=True, exist_ok=True)
+            mirror.must("clone", "--mirror", "--filter=blob:none", "--quiet", url, str(mirror.path),
+                        what="clone the mirror", cwd=mirror.path.parent)
+        return mirror
+
+    def sync(self, repos) -> list[tuple]:
+        """Bring the mirrors up to date: each repo (`github.Repo`) cloned if it
+        is new here, fetched if not, and its default branch taken from
+        GitHub's listing, since a fetch moves branches but not which one is
+        the default. One repo that will not clone does not stop the others:
+        each comes back with its error, or None."""
+        out = []
+        for repo in repos:
+            try:
+                mirror = self.open(repo.full_name, repo.clone_url)
+                if not repo.default_branch:
+                    raise MirrorError("no default branch to point the mirror at")
+                mirror.must("symbolic-ref", "HEAD", f"refs/heads/{repo.default_branch}", what="set the default branch")
+                out.append((repo, None))
+            except MirrorError as e:
+                out.append((repo, e))
+        return out
 
     def tip_at(self, mirror: Mirror, branch: str | None, at: float) -> str | None:
         """Where `branch` stood at `at`: its newest first-parent commit by then."""

@@ -220,12 +220,6 @@ pub enum StoreError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("reading {what}: {source}")]
-    Sealed {
-        what: String,
-        #[source]
-        source: serde_json::Error,
-    },
     #[error("reading the document of session {id}: {source}")]
     Document {
         id: String,
@@ -363,20 +357,6 @@ pub enum SessionOutcome {
     Refused(String),
     /// Might not happen again: a blob that would not load. Retried.
     Failed(String),
-}
-
-/// An organization's GitHub App (`org_github`), as `router mine` reads it.
-#[derive(Debug, Clone)]
-pub struct GithubApp {
-    pub app_id: i64,
-    pub app_slug: String,
-    /// The JWT issuer.
-    pub client_id: String,
-    pub owner_login: String,
-    /// Null until GitHub has confirmed the App's installation.
-    pub installation_id: Option<i64>,
-    /// Sealed under the organization's id; open with `ConfigKey::open`.
-    pub private_key: crate::sealed::Sealed,
 }
 
 #[derive(Debug, Clone)]
@@ -1298,37 +1278,6 @@ impl Store {
         }
         .map_err(StoreError::Query)?;
         Ok(written > 0)
-    }
-
-    // ---- an organization's GitHub App (migrations/030_github.sql) ----
-
-    /// The organization's GitHub App, if it has connected one.
-    pub async fn github_app(&self, org_id: &str) -> Result<Option<GithubApp>, StoreError> {
-        let Some(row) = self
-            .client
-            .query_opt(
-                "select app_id, app_slug, client_id, owner_login, installation_id, private_key
-                   from org_github where org_id = $1",
-                &[&org_id],
-            )
-            .await
-            .map_err(StoreError::Query)?
-        else {
-            return Ok(None);
-        };
-        let private_key =
-            serde_json::from_value(row.get(5)).map_err(|source| StoreError::Sealed {
-                what: format!("the GitHub App key of {org_id}"),
-                source,
-            })?;
-        Ok(Some(GithubApp {
-            app_id: row.get(0),
-            app_slug: row.get(1),
-            client_id: row.get(2),
-            owner_login: row.get(3),
-            installation_id: row.get(4),
-            private_key,
-        }))
     }
 }
 
@@ -3218,52 +3167,5 @@ mod postgres_backed {
             signals("failed").await,
             serde_json::json!({ "repo": "acme/api" })
         );
-    }
-
-    /// The App as the control plane stores it: its key sealed under the
-    /// organization, opened back to what was sealed, and absent for an
-    /// organization that connected none.
-    #[tokio::test]
-    #[ignore = "needs a postgres; see the module doc"]
-    async fn an_organizations_github_app_reads_back_with_its_key_sealed_under_it() {
-        let (store, _schema) = migrated().await;
-        let key = crate::sealed::ConfigKey::from_hex(&"ab".repeat(32), 1).unwrap();
-        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----\n";
-        let sealed =
-            |plain: &str| serde_json::to_value(key.seal(plain, "org_alpha").unwrap()).unwrap();
-        store
-            .client
-            .execute(
-                "insert into org_github (org_id, app_id, app_slug, client_id, owner_login,
-                                         owner_type, private_key, client_secret, installation_id,
-                                         created_by)
-                 values ('org_alpha', 123, 'tuneloop-acme', 'Iv23liTest', 'acme', 'Organization',
-                         $1, $2, 456, 'u_owner')",
-                &[&sealed(pem), &sealed("client-secret")],
-            )
-            .await
-            .unwrap();
-
-        let app = store
-            .github_app("org_alpha")
-            .await
-            .unwrap()
-            .expect("connected");
-        assert_eq!(
-            (
-                app.app_id,
-                app.app_slug.as_str(),
-                app.client_id.as_str(),
-                app.owner_login.as_str()
-            ),
-            (123, "tuneloop-acme", "Iv23liTest", "acme")
-        );
-        assert_eq!(app.installation_id, Some(456));
-        assert_eq!(key.open(&app.private_key, "org_alpha").unwrap(), pem);
-        assert!(
-            key.open(&app.private_key, "org_beta").is_err(),
-            "sealed under its own organization"
-        );
-        assert!(store.github_app("org_beta").await.unwrap().is_none());
     }
 }

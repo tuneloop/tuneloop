@@ -426,21 +426,21 @@ unchanged.
     control plane, read for the mining service. Tokens are never stored. The App's
     key signs a 10-minute JWT (RS256, `iss` its client ID), which buys an
     hour's installation token, minted where it is used: Node's crypto in the
-    control plane, `ring` in Rust.
-  - **The mirror** (`crates/cli/src/mirror.rs`, run by hand as `router
-    mirror --org`). The organization's repos come from
+    control plane, `cryptography` in the mining service (`github.py`). A
+    fixture signed by the control plane keeps the two writing the same JWT.
+  - **The mirror** (`mining/src/tuneloop_mining/mirror.py`, synced by the
+    mining service at most every ten minutes, and by hand as `python -m
+    tuneloop_mining mirror --org`). The organization's repos come from
     `GET /installation/repositories`. Each is a bare partial clone
     (`--filter=blob:none`, plus `refs/pull/*`) in the pod's scratch space,
     through the `git` command, with the token passed per command and never
-    written down. Its queries are the ones resolving a starting commit needs:
-    whether a commit exists (and the full hash of a short one), its parents,
-    a branch's tip at a time, whether a file exists at a commit, and which
-    repo holds a commit.
+    written down. Resolving a start reads commits and trees alone; a
+    snapshot fetches the file contents its checkout needs.
   - **Status (2026-10-28): built (PR #87).** Connecting, the setup link,
     installing, and recovering from a stale installation id were run live
-    against a real GitHub organization. The Rust side (`router mirror`: token,
-    repo list, clones) has only run against local `file://` repos. `router
-    mine` doesn't call it yet; it is to fetch per dataset.
+    against a real GitHub organization. The token, repo list and clones were
+    a Rust command (`router mirror`) until 2026-11-02, when they moved to the
+    mining service, their only caller.
   - **When the admin is not a GitHub owner.** GitHub lets an organization's
     owners (and App managers) register an App, and only owners (or repo admins,
     on their own repos) install one; anyone else gets *Request*, which an owner
@@ -471,9 +471,10 @@ Designed 2026-10-29.
   belongs to the gateway: the rebuild (documents and their `git` section) and
   labelling with the router's classifier (`router labels`, which the service
   runs). Segmenting into `tr_candidates` moved to the service on 2026-11-02.
-  The boundary is Postgres plus the blob store. The service gets installation
-  tokens from `router github-token`, and mirrors from `router mirror`, rather
-  than holding a third copy of the App's signing.
+  The boundary is Postgres plus the blob store. The service mints its own
+  installation tokens from the App's key and keeps the mirrors itself (moved
+  from Rust on 2026-11-02, since it was their only caller), so the App's
+  signing is in the control plane and the service.
 - **Snapshots, in three steps.**
   1. *Base image:* system dependencies only (git, Python, Node, zsh,
      faketime), and nothing of ours besides. Ours is published like the
