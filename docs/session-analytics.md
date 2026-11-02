@@ -605,12 +605,18 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     session and reads its labels as JSON. It holds the organization's
     classifier while it labels (an advisory lock, which `router classify`
     takes too), so two workers never hand back each other's rows in flight.
+    A turn's label is its **last** classification: a pointer ask short of
+    data is classified again over its continuations at the organization's
+    `classifier.recheck` schedule, as live routing does, and a continuation a
+    live re-run already answered is not asked again
+    (docs/classifier-not-enough-data.md §5).
   - **The segmenter** (`mining/src/tuneloop_mining/segment.py`, a port of
     the Rust one that cut the same candidates from the local documents): a
     task is a run of a
     thread's turns with one `task_type`, nothing else; there is no `new_task`
     signal. A turn opens at a user message whose `requestId` is a `user` or
-    `subagent` request. An unlabelled turn continues its task, what a rewind
+    `subagent` request. An unlabelled turn continues its task (and
+    `not-enough-data` is no label, never a type of its own), what a rewind
     left (`abandoned`) is skipped, each subagent run is its own task, and
     other signals take their turns' majority. Enterprise's flags and
     pre-draft drops (approval starts, context loads, `other`) are not

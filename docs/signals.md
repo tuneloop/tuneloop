@@ -57,6 +57,24 @@ written: a rule naming `harness_prompt` alongside any signal covers no turn
 there is, because a harness turn is never classified and carries no client
 headers worth routing on.
 
+### The reserved value: `not-enough-data`
+
+Every `llm` signal also answers `not-enough-data`: the ask points at something
+(a PR, a ticket, a file) whose contents decide the answer, and they are not in
+the conversation yet (docs/classifier-not-enough-data.md). It is the
+platform's, not an organization's value:
+
+- it is appended to every `llm` signal's answers (`Signal::answers`), never
+  stored with its values, so it cannot be deleted;
+- a signal value of that name is refused (`SignalError::ReservedValue`), at the
+  control plane's form and at publish;
+- a rule may name it, like any answer: `match: {complexity: [not-enough-data]}`,
+  and the rules editor offers it on every `llm` signal. An unstated signal
+  covers it too, so a rule on it overlaps every rule that leaves that signal
+  open and must be comparable with it (§6);
+- the vocabulary endpoint serves it (`reserved_signal_value`), and the signals
+  page lists it as reserved.
+
 ### The two defaults
 
 Seeded into every organization, and into `system_routing_template`:
@@ -129,6 +147,13 @@ its instructions, and the default template only what holds for any signal. Today
 the four complexity descriptions sitting inline underneath. Those descriptions
 move onto the value rows and render from there.
 
+**The schema's `enum` is the signal's values then `not-enough-data`** (§2), and
+`{{signals}}` ends with one line describing it, after every signal's own block,
+so a custom template is told about it as well. Its last sentence, "Don't use it
+when the words are enough", is the half that keeps it from absorbing every
+merely ambiguous ask. A decision model's choices carry the same line as the
+reserved choice's description.
+
 `{{conversation}}` expands to the assembled turn chunks. **The cache breakpoint
 is not in the template's gift.** The gateway assembles chunks and places
 `cache_control: ephemeral` on the last one, exactly as `invoke_body` does now
@@ -138,7 +163,11 @@ already sits. A hand-written template therefore cannot destroy the
 prefix-reuse property that makes a per-turn classification cheap. The per-turn
 layout *inside* `{{conversation}}` — `=== Turn N ===`, `[User]:`, `[Tools
 used]:`, `[Cumulative tools: …]` — stays ported and fixed, for the reason §4
-gives.
+gives. One addition: on a continuation the **open** turn renders what the agent
+has done so far under `[This turn so far]` (its text, each call with its input,
+each result cut to its start and end inside about 12k tokens of tool output).
+The request that opens a turn has none, so its prompt is unchanged; earlier
+turns render as before. Only a re-run reads a continuation (§8).
 
 **Load-time checks on the template**, each refusing rather than accepting-and-
 ignoring:
@@ -368,6 +397,15 @@ Two conditions, both checkable at publish:
   fallback without a recorded reason makes a working router and a broken one
   look identical.
 
+**Which signals keep a turn unresolved** is the same test, by name: a deciding
+turn whose labels put `not-enough-data` on a signal some rule reads
+(`Routing::lacks_data`) takes the default tier as any unmatched label does,
+recorded as `not_enough_data` rather than `no_rule`, and, with
+`classifier.recheck` set, is classified again on its continuations until that
+signal resolves (docs/classifier-not-enough-data.md). A signal no rule reads
+may stay `not-enough-data`: it decides nothing either way. A rule that *names*
+the value routes the turn meanwhile but does not settle it.
+
 That reason, and the hold that goes with it, is for a turn that carried no
 header label either. A skipped turn whose header label no rule names is
 `no_rule` and targets the default tier, exactly as it would with no classifier
@@ -458,6 +496,21 @@ their Claude Code settings in August is not. So the response grows a `signals`
 object and keeps `task_type` and `predicted_complexity` as top-level aliases,
 which is compatibility on the one surface that genuinely cannot be migrated
 atomically — not the reasoning that was just rejected for the row.
+
+**A turn short of data adds three things** (docs/classifier-not-enough-data.md):
+
+- On the row: `not-enough-data` is an ordinary value in `signals`. A
+  continuation a re-run rode carries the re-run's labels and its classifier
+  columns, but no `classifier_ms`, since it was off the request path. A
+  continuation that decided again on resolved labels carries those labels and
+  `recheck_attempt` (migration 040), the attempt that resolved them.
+- On the pin: an open recheck, written as v5 (`pin.rs`). That is the decision
+  it belongs to, the attempts that have reported, and whether the last one
+  resolved. Every other pin is still v4, so a rolling deploy's previous build
+  misses only on the turns being rechecked.
+- To mining: a turn's label is its last classification under the question
+  (`StoredTurn::label`), which for a pointer ask is the re-run that read what
+  it pointed at.
 
 `x-tuneloop-task-type` stays for the same reason, asserted against the pin by
 `scripts/statusline-check.py:397`. Other signals are published inside `signals`

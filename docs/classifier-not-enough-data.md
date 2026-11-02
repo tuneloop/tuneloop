@@ -1,9 +1,49 @@
 # `not-enough-data`: classifying a turn once its pointer is read
 
-Status: **design agreed, not started** (2026-11-02). Branch
-`classifier-not-enough-data`. It extends [signals.md](signals.md) and
-[auto-routing.md](auto-routing.md); when it ships, fold its outcome into
-those (see "Docs to update").
+Status: **built, not measured** (2026-11-02). Branch
+`classifier-not-enough-data`, one commit per step of "Order of work". It
+extends [signals.md](signals.md) and [auto-routing.md](auto-routing.md), and
+its outcome is folded into those and into session-analytics.md E7. None of
+"Measure first" has run: the reserved value and its prompt line ship on every
+classifier, and re-runs are off until an organization sets
+`classifier.recheck`.
+
+## As built
+
+Where the build settles what the design left open, or departs from it:
+
+- **The count is read from the body, not kept on the pin.** A continuation's
+  place in its turn is the number of tool-result rounds since the ask
+  (`classify::Turn::rounds`). Re-runs come at rounds `every`, `2·every`, … up
+  to `max` (`recheck::Recheck::due`). The pin keeps only the attempts that
+  have reported, so a retried request doesn't ask twice and an attempt that
+  never reported doesn't stop the schedule. `router labels` counts the same
+  way offline, where there is no pin. A counter written by the writer would
+  lag the request path by a response.
+- **The race is closed by holding the capture, not by compare-and-set.** The
+  due continuation is forwarded first, and its re-run starts beside it
+  (`classifier::PendingRecheck`, a 5 s deadline of its own). `Capture::submit`
+  holds that continuation's capture until the re-run answers. The writer, the
+  pin's only writer, then refreshes the pin and lands the labels in one write.
+  The labels apply only while the pin still holds the decision they are for
+  (keyed on that decision's capture id). Otherwise nothing is written, neither
+  the labels nor the stale refresh. The re-run's call is recorded on that
+  continuation's row, with no `classifier_ms`.
+- **Pin encoding.** A pin with an open recheck is v5; every other pin stays
+  v4. During a rolling deploy, the previous build therefore misses only on
+  turns being rechecked.
+- **Tool output budget**: 48,000 characters, about 12k tokens. Results share
+  it by water-filling: a short one keeps all of it, and a long one keeps its
+  start and end. This is a starting value for measure 2.
+- **Re-runs are an organization setting** (`org_routing.classifier_recheck_*`,
+  control-plane migration 013), with a field on the classifier card. It is
+  off by default.
+- **A rule naming `not-enough-data` doesn't stop re-runs.** It routes the turn
+  until the labels resolve; the label it would have had is still unknown.
+- **Mining**: a turn's label is its last classification (`StoredTurn::label`).
+  `Worker::recheck` re-runs offline after the claim loop, and a continuation
+  a live re-run answered counts as its attempt. The segmenter reads
+  `not-enough-data` as no label (SEGMENTER_VERSION 2).
 
 ## The problem
 

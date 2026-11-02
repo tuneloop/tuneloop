@@ -288,6 +288,15 @@ makes (`config.rs:306-309`), and for the same reason: a config edit that
 repoints a provider takes effect, instead of leaving pins aimed at a model
 nobody serves.
 
+**An open recheck rides on the pin** (docs/classifier-not-enough-data.md §3):
+the decision it belongs to (that request's capture id), how many re-runs have
+reported, and whether the last one resolved the turn. A pin carrying one is
+encoded v5; every other pin is still v4. Which continuation is due is counted
+from the body (the open turn's tool-result rounds), not kept in a counter, so a
+lagging writer cannot make two continuations read the same count. A re-run's
+answer lands only while the pin still holds the decision it was for. If the
+developer has asked something new since, that decision's write stands.
+
 **`tier` is not stored** — it is `model` looked up in the tier list. If a config
 edit orphans a pinned model so it belongs to no tier, its rank is undefined and
 the comparison has nothing to compare: treat it as a pin miss.
@@ -478,7 +487,21 @@ optimization if the measurement demands one, and not before.
 | `Harness`, `has_own_lineage()` | route by rules | no | own prefix — one rebuild buys every later call |
 | `Harness`, `!has_own_lineage()` | **inherit** | no | rides the developer's prefix |
 | `Subagent` | decide | **yes** | own lineage, own pin key — §9 |
+| `Continuation`, its turn's labels just resolved by a re-run | **decide** (arbitrated) | **yes** | the turn was short of data; docs/classifier-not-enough-data.md |
 | `Indeterminate` | inherit; `default_tier` if no pin | no | we could not tell; a switch is worse than a guess |
+
+**The one continuation that decides** (2026-11-02). A deciding turn whose
+rule-read signal came back `not-enough-data` (a pointer ask: "review PR 85")
+is classified again on every `every`th continuation, at most `max` times, when
+the organization sets `classifier.recheck`. The re-run is off the request path:
+the continuation is forwarded on the pin as it stands, its capture waits for the
+answer, and the writer lands the labels on the pin in the same write as the
+refresh. The next continuation finds them resolved and decides as a
+developer's ask does, on those labels against the model the turn is running on,
+through `arbitrate`. A climb applies at once, and a drop only where the
+expected value says so. It pins like a decision and closes the recheck, so
+the rest of the turn inherits. Its row carries `recheck_attempt`. The pin
+holds the recheck state; see §3.
 
 The invariant behind the `pins?` column, which §9 derives:
 
@@ -880,6 +903,7 @@ bill rather than an error.
 | pin absent | `default_tier` | `pin_missed` |
 | no session named, and no `header` rule matches | `default_tier`, no classifier, no pin read | `no_session` |
 | no rule matches | target `default_tier`, arbitrated like a matched rule | `no_rule` |
+| …and a signal a rule reads came back `not-enough-data` | the same | `not_enough_data` |
 | target model will not resolve | hold on incumbent | `target_unresolvable` |
 | target provider missing credential | hold on incumbent | `target_unavailable` |
 | body unparseable | inherit (`Indeterminate`) | `indeterminate` |
