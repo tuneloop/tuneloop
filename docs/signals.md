@@ -400,9 +400,8 @@ Two conditions, both checkable at publish:
 **Which signals keep a turn unresolved** is the same test, by name: a deciding
 turn whose labels put `not-enough-data` on a signal some rule reads
 (`Routing::lacks_data`) takes the default tier as any unmatched label does,
-recorded as `not_enough_data` rather than `no_rule`, and, with
-`classifier.recheck` set, is classified again on its continuations until that
-signal resolves (docs/classifier-not-enough-data.md). A signal no rule reads
+recorded as `not_enough_data` rather than `no_rule`, and is classified again
+on its continuations until that signal resolves (docs/classifier-not-enough-data.md). A signal no rule reads
 may stay `not-enough-data`: it decides nothing either way. A rule that *names*
 the value routes the turn meanwhile but does not settle it.
 

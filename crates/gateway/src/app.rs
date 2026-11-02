@@ -1754,14 +1754,11 @@ async fn route_auto(
     };
 
     // Short of data on a signal a rule reads: the turn is classified again on
-    // its continuations, if the organization re-runs at all. The writer opens
-    // the recheck on the pin it writes for this decision.
+    // its continuations. The writer opens the recheck on the pin it writes for
+    // this decision. A re-decision's labels have just resolved, so it opens
+    // none.
     if let Classification::Labelled(labels) = &classification {
-        let reruns = org
-            .classifier
-            .as_ref()
-            .is_some_and(|c| c.recheck().is_some());
-        if reruns && in_flight.recheck.is_none() && routing.lacks_data(labels) {
+        if in_flight.recheck.is_none() && routing.lacks_data(labels) {
             in_flight.recheck = Some(crate::capture::PinRecheck::Open);
         }
     }
@@ -1790,8 +1787,7 @@ fn resolved_recheck(
 
 /// The re-run this continuation is due, if any (docs/classifier-not-enough-data.md
 /// §3): its pin holds a decision taken short of data that no re-run has
-/// resolved, the organization re-runs, and this is the round the schedule
-/// names.
+/// resolved, and this is the round the organization's schedule names.
 ///
 /// The round is counted from the body ([`tuneloop_core::classify::Turn::rounds`]),
 /// so the extraction is the price of asking, and it is paid only on a lineage
@@ -1805,7 +1801,7 @@ fn recheck_due<'a>(
     parsed: Option<&serde_json::Value>,
 ) -> Option<crate::classifier::RecheckDue> {
     let open = pin?.recheck.as_ref().filter(|open| !open.resolved)?;
-    let schedule = org.classifier.as_ref()?.recheck()?;
+    let schedule = org.classifier.as_ref()?.recheck();
     let context = tuneloop_core::classify::extract(wire, header, parsed?)?;
     let rounds = context.turns.last()?.rounds();
     let attempt = schedule.due(rounds, open.attempts)?;
@@ -7203,14 +7199,13 @@ providers:
     // --- re-runs (docs/classifier-not-enough-data.md §3) --------------------
 
     /// A pointer ask labelled short of data on a signal a rule reads asks the
-    /// writer to open a recheck -- when the organization re-runs at all.
+    /// writer to open a recheck. Nothing has to be turned on for it.
     #[tokio::test]
-    async fn a_turn_short_of_data_opens_a_recheck_where_reruns_are_on() {
+    async fn a_turn_short_of_data_opens_a_recheck() {
         let (_, session) = held_on_haiku().await;
         let short = serde_json::json!({"task_type": "not-enough-data", "complexity": "routine"});
 
-        let (classifier, _) = answering_classifier(short.clone()).await;
-        let classifier = classifier.with_recheck(Some(Default::default()));
+        let (classifier, _) = answering_classifier(short).await;
         let (route, _, flight) =
             routed_with(Some(classifier), &ask("review PR 85"), &session).await;
         assert_eq!(route.reason, RouteReason::NotEnoughData);
@@ -7220,15 +7215,10 @@ providers:
         );
         assert_eq!(flight.recheck, Some(crate::capture::PinRecheck::Open));
 
-        let (classifier, _) = answering_classifier(short).await;
-        let (_, _, flight) = routed_with(Some(classifier), &ask("review PR 85"), &session).await;
-        assert_eq!(flight.recheck, None, "no `recheck:`, no re-runs");
-
         let (classifier, _) = answering_classifier(
             serde_json::json!({"task_type": "coding:review", "complexity": "not-enough-data"}),
         )
         .await;
-        let classifier = classifier.with_recheck(Some(Default::default()));
         let (_, _, flight) = routed_with(Some(classifier), &ask("review PR 85"), &session).await;
         assert_eq!(flight.recheck, None, "no rule reads complexity here");
     }
@@ -7295,11 +7285,7 @@ providers:
             },
             tier: "t3".to_string(),
         });
-        let rerunning = || async {
-            silent_classifier(Duration::from_millis(50))
-                .await
-                .with_recheck(Some(Default::default()))
-        };
+        let rerunning = || silent_classifier(Duration::from_millis(50));
 
         let (pins, session) = rechecking(0).await;
         let (route, _, flight) = routed_over(
@@ -7338,17 +7324,6 @@ providers:
             .await;
             assert!(flight.recheck_due.is_none(), "{why}");
         }
-
-        let (pins, session) = rechecking(0).await;
-        let (_, _, flight) = routed_over(
-            &pins,
-            Some(silent_classifier(Duration::from_millis(50)).await),
-            tiers,
-            &rounds_into("review PR 85", 2),
-            &session,
-        )
-        .await;
-        assert!(flight.recheck_due.is_none(), "no `recheck:`, no re-runs");
     }
 
     /// A lineage whose re-run resolved its labels, as the writer leaves it.
@@ -7508,7 +7483,7 @@ providers:
             tier: "t3".to_string(),
         });
         let org = OrgRuntime {
-            classifier: Some(classifier.with_recheck(Some(Default::default()))),
+            classifier: Some(classifier),
             ..org_runtime(Registry::build(providers).unwrap(), Some(tiers))
         };
         let (pins, _) = rechecking(0).await;

@@ -323,8 +323,8 @@ export interface RoutingRow {
   /** Null is the gateway's default template. */
   classifierSystemPrompt: string | null
   classifierUserTemplate: string | null
-  /** Re-run a turn short of data on every `every`th continuation, at most
-   * `max` times. Null (both) is off. */
+  /** A turn short of data is re-run on every `every`th continuation, at most
+   * `max` times -- always. Null is the gateway's own number (2, and 3). */
   classifierRecheckEvery: number | null
   classifierRecheckMax: number | null
 }

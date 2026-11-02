@@ -63,7 +63,7 @@ export interface RoutingInputRow {
   classifierTimeoutMs: number
   /** Null leaves it to the gateway's compiler. See migration 012. */
   useSubscriptionModelsFirst: boolean | null
-  /** Null (both) is no re-runs. See migration 013. */
+  /** Null is the gateway's own number. See migration 013. */
   classifierRecheckEvery: number | null
   classifierRecheckMax: number | null
 }

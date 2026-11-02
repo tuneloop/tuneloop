@@ -212,11 +212,11 @@ const classifierEntry = z
     timeout_ms: z.number().int().min(100).max(60_000).optional(),
     system_prompt: z.string().max(50_000).optional(),
     user_template: z.string().max(10_000).optional(),
-    // `{}` is the gateway's defaults, 2 and 3 (`crates/core/src/recheck.rs`).
+    // What it leaves out stays the gateway's own number (`crates/core/src/recheck.rs`).
     recheck: z
       .object({
-        every: z.number().int().min(1).max(50).default(2),
-        max: z.number().int().min(1).max(10).default(3),
+        every: z.number().int().min(1).max(50).optional(),
+        max: z.number().int().min(1).max(10).optional(),
       })
       .strict()
       .optional(),
@@ -276,7 +276,7 @@ export interface ImportedRouting {
   classifierUserTemplate: string | null
   /** Null when the document does not say. See migration 012. */
   useSubscriptionModelsFirst: boolean | null
-  /** Null (both) is no re-runs. See migration 013. */
+  /** Null is the gateway's own number. See migration 013. */
   classifierRecheckEvery: number | null
   classifierRecheckMax: number | null
   tiers: Array<{ tierId: string; options: Array<{ model: string }> }>

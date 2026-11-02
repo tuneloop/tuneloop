@@ -465,9 +465,9 @@ describe('routing and the platform template', () => {
     expect(state.rows.routing.useSubscriptionModelsFirst).toBeNull()
   })
 
-  // docs/classifier-not-enough-data.md §3: off unless the organization turns
-  // it on, and how often and how many times go together.
-  it('stores re-runs for a turn short of data, and compiles them onto the classifier', async () => {
+  // docs/classifier-not-enough-data.md §3: re-runs are always on, and an
+  // organization only moves the numbers -- either one, or both.
+  it('stores the re-run schedule, and compiles what was changed onto the classifier', async () => {
     const saved = (await draft(ladderOrg)).rows.routing
     expect(saved.classifierRecheckEvery).toBeNull()
     const classified = { ...saved, classifierModel: 'anthropic/claude-haiku-4-5' }
@@ -482,12 +482,14 @@ describe('routing and the platform template', () => {
     expect(state.rows.routing.classifierRecheckMax).toBe(3)
     expect(state.compiled.classifier.recheck).toEqual({ every: 2, max: 3 })
 
-    const half = await as(h.app, ladderOrg, {
+    const one = await as(h.app, ladderOrg, {
       method: 'POST',
       url: '/api/routing',
-      payload: { ...classified, classifierRecheckEvery: 2, classifierRecheckMax: null },
+      payload: { ...classified, classifierRecheckEvery: 4, classifierRecheckMax: null },
     })
-    expect(half.statusCode).toBe(400)
+    expect(one.statusCode).toBe(200)
+    state = await draft(ladderOrg)
+    expect(state.compiled.classifier.recheck).toEqual({ every: 4 })
 
     await as(h.app, ladderOrg, { method: 'POST', url: '/api/routing', payload: saved })
     state = await draft(ladderOrg)

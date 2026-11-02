@@ -316,17 +316,20 @@ describe('routing', () => {
     }
   })
 
-  // docs/classifier-not-enough-data.md §3. Absent is no re-runs, which is
-  // what every snapshot published before them means.
-  it('writes `recheck` only where the organization turned re-runs on', () => {
+  // docs/classifier-not-enough-data.md §3. Re-runs are always on; a null
+  // column is the gateway's own number, so only what was changed is written.
+  it('writes only the parts of `recheck` the organization changed', () => {
     const named = { ...routing, classifierModel: 'bedrock/claude-haiku-4-5' }
-    const off = compile(rows({ routing: named })) as any
-    expect(off.classifier).not.toHaveProperty('recheck')
+    const seeded = compile(rows({ routing: named })) as any
+    expect(seeded.classifier).not.toHaveProperty('recheck')
 
-    const on = compile(
+    const both = compile(
       rows({ routing: { ...named, classifierRecheckEvery: 2, classifierRecheckMax: 3 } }),
     ) as any
-    expect(on.classifier.recheck).toEqual({ every: 2, max: 3 })
+    expect(both.classifier.recheck).toEqual({ every: 2, max: 3 })
+
+    const one = compile(rows({ routing: { ...named, classifierRecheckMax: 5 } })) as any
+    expect(one.classifier.recheck).toEqual({ max: 5 })
   })
 
   it('writes `kind` only for a decision classifier, its one non-default', () => {

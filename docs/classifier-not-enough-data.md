@@ -4,9 +4,9 @@ Status: **built, not measured** (2026-11-02). Branch
 `classifier-not-enough-data`, one commit per step of "Order of work". It
 extends [signals.md](signals.md) and [auto-routing.md](auto-routing.md), and
 its outcome is folded into those and into session-analytics.md E7. None of
-"Measure first" has run: the reserved value and its prompt line ship on every
-classifier, and re-runs are off until an organization sets
-`classifier.recheck`.
+"Measure first" has run. The reserved value, its prompt line and the re-runs
+all ship on every classifier, so measure 1 no longer gates turning re-runs on:
+there is nothing to turn on.
 
 ## As built
 
@@ -35,9 +35,13 @@ Where the build settles what the design left open, or departs from it:
 - **Tool output budget**: 48,000 characters, about 12k tokens. Results share
   it by water-filling: a short one keeps all of it, and a long one keeps its
   start and end. This is a starting value for measure 2.
-- **Re-runs are an organization setting** (`org_routing.classifier_recheck_*`,
-  control-plane migration 013), with a field on the classifier card. It is
-  off by default.
+- **Re-runs are always on** (the user's call, 2026-11-02: no flag an
+  organization has to enable). Nothing existing changes, because only a turn
+  labelled `not-enough-data` is ever re-run. `classifier.recheck: {every, max}`
+  only moves the numbers; absent is every 2nd continuation, at most 3 times.
+  In the control plane each number is a nullable column on `org_routing`
+  (migration 013): null is the gateway's own number, and only what was set
+  is compiled.
 - **A rule naming `not-enough-data` doesn't stop re-runs.** It routes the turn
   until the labels resolve; the label it would have had is still unknown.
 - **Mining**: a turn's label is its last classification (`StoredTurn::label`).

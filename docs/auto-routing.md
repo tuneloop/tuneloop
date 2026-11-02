@@ -492,8 +492,9 @@ optimization if the measurement demands one, and not before.
 
 **The one continuation that decides** (2026-11-02). A deciding turn whose
 rule-read signal came back `not-enough-data` (a pointer ask: "review PR 85")
-is classified again on every `every`th continuation, at most `max` times, when
-the organization sets `classifier.recheck`. The re-run is off the request path:
+is classified again on every `every`th continuation, at most `max` times
+(`classifier.recheck`, every 2nd and at most 3 unless the organization moves
+them). The re-run is off the request path:
 the continuation is forwarded on the pin as it stands, its capture waits for the
 answer, and the writer lands the labels on the pin in the same write as the
 refresh. The next continuation finds them resolved and decides as a

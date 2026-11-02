@@ -260,8 +260,8 @@ pub struct Classifier {
     deadline: Duration,
     /// What this organization asks: its `llm` signals and its templates.
     question: Question,
-    /// `classifier.recheck`: `None` is no re-runs.
-    recheck: Option<Recheck>,
+    /// `classifier.recheck`: when a turn short of data is asked again.
+    recheck: Recheck,
 }
 
 impl Classifier {
@@ -282,7 +282,7 @@ impl Classifier {
         let endpoint = Endpoint::resolve(kind, model_id, resolved)?;
         Ok(Self {
             question,
-            recheck: None,
+            recheck: Recheck::default(),
             client,
             price_key: endpoint.price_key(resolved),
             endpoint,
@@ -333,14 +333,14 @@ impl Classifier {
         self.ask(context, RECHECK_DEADLINE, Instant::now()).await
     }
 
-    /// Whether, and how, a turn short of data is classified again.
-    pub fn recheck(&self) -> Option<&Recheck> {
-        self.recheck.as_ref()
+    /// When a turn short of data is classified again.
+    pub fn recheck(&self) -> &Recheck {
+        &self.recheck
     }
 
     /// The organization's `classifier.recheck`, which `new` does not take so
     /// that nothing that builds a classifier for one call has to say.
-    pub fn with_recheck(mut self, recheck: Option<Recheck>) -> Self {
+    pub fn with_recheck(mut self, recheck: Recheck) -> Self {
         self.recheck = recheck;
         self
     }

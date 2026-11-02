@@ -169,10 +169,10 @@ describe('sections', () => {
     })
   })
 
-  it("reads `classifier.recheck`, `{}` being the gateway's 2 and 3", () => {
+  it('reads `classifier.recheck`, keeping what it leaves out as the gateway default', () => {
     const ladder = { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] }
-    const defaults = plan({ routing: ladder, classifier: { model: 'h', recheck: {} } }).routing
-    expect(defaults).toMatchObject({ classifierRecheckEvery: 2, classifierRecheckMax: 3 })
+    const defaults = plan({ routing: ladder, classifier: { model: 'h', recheck: { max: 2 } } }).routing
+    expect(defaults).toMatchObject({ classifierRecheckEvery: null, classifierRecheckMax: 2 })
     const stated = plan({ routing: ladder, classifier: { model: 'h', recheck: { every: 4, max: 1 } } }).routing
     expect(stated).toMatchObject({ classifierRecheckEvery: 4, classifierRecheckMax: 1 })
     expect(() => plan({ routing: ladder, classifier: { model: 'h', recheck: { every: 0 } } })).toThrow(ImportRefused)

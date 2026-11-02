@@ -582,7 +582,7 @@
     {
       "name": "classifier_reruns",
       "expect": "ok",
-      "note": "Re-runs on: a turn short of data is classified again on its continuations, and a rule routes `not-enough-data` meanwhile though no signal lists it.",
+      "note": "A re-run schedule moved from its default, and a rule routing `not-enough-data` meanwhile though no signal lists it.",
       "compiled": {
         "providers": [
           {
@@ -643,8 +643,7 @@
           "model": "anthropic/claude-haiku-4-5",
           "timeout_ms": 1200,
           "recheck": {
-            "every": 2,
-            "max": 3
+            "every": 3
           }
         },
         "signals": [

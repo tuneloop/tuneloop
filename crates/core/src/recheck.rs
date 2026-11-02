@@ -28,8 +28,9 @@ use std::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 
 /// `classifier.recheck`: how often, and how many times, to classify a turn
-/// that was short of data again. Absent is no re-runs, which is what every
-/// organization had before this existed.
+/// that was short of data again. Always on -- absent is the seed below --
+/// because nothing is re-run but a turn labelled `not-enough-data`, a label
+/// that did not exist before re-runs did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recheck {

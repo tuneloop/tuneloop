@@ -276,12 +276,9 @@ export const routingSchema = z.object({
   classifierTimeoutMs: z.number().int().min(100).max(60_000).default(1_200),
   /** Null leaves it to the gateway's compiler. See migration 012. */
   useSubscriptionModelsFirst: z.boolean().nullable().default(null),
-  /** Null (both) is no re-runs. See migration 013. */
+  /** Null is the gateway's own number (2, and 3). See migration 013. */
   classifierRecheckEvery: z.number().int().min(1).max(50).nullable().default(null),
   classifierRecheckMax: z.number().int().min(1).max(10).nullable().default(null),
-}).refine((r) => (r.classifierRecheckEvery === null) === (r.classifierRecheckMax === null), {
-  message: 'how often and how many times are set together, or neither is',
-  path: ['classifierRecheckMax'],
 })
 
 /**

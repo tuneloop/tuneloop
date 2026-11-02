@@ -122,8 +122,8 @@ async fn label(
 
         // A turn short of data, classified again over its continuations at the
         // organization's own schedule, as its routing would: a dataset slices
-        // where live routing does. No `recheck:`, no re-runs, there or here.
-        let schedule = config.classifier.as_ref().and_then(|c| c.recheck);
+        // where live routing does.
+        let schedule = config.classifier.as_ref().map(|c| c.recheck);
         if let (Some(schedule), Some(routing)) = (schedule, config.routing.as_ref()) {
             let done = worker
                 .recheck(sessions, routing, &schedule, &headers)

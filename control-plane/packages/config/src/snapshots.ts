@@ -316,7 +316,7 @@ export function snapshotCases(): SnapshotCase[] {
     [
       'classifier_reruns',
       'ok',
-      'Re-runs on: a turn short of data is classified again on its continuations, and a rule routes `not-enough-data` meanwhile though no signal lists it.',
+      'A re-run schedule moved from its default, and a rule routing `not-enough-data` meanwhile though no signal lists it.',
       rows({
         providers: [anthropic()],
         ...ladder(),
@@ -324,8 +324,7 @@ export function snapshotCases(): SnapshotCase[] {
         routing: {
           ...ROUTING,
           classifierModel: 'anthropic/claude-haiku-4-5',
-          classifierRecheckEvery: 2,
-          classifierRecheckMax: 3,
+          classifierRecheckEvery: 3,
         },
         rules: [rule('t3', { complexity: ['not-enough-data'] }, 0)],
       }),

@@ -814,12 +814,7 @@ function ClassifierView({ routing, reach, actions }: { routing: RoutingRow; reac
             ),
           ],
           ['Timeout', `${seconds(routing.classifierTimeoutMs)}, then the default tier`],
-          [
-            'Re-runs',
-            routing.classifierRecheckEvery !== null && routing.classifierRecheckMax !== null
-              ? `${routing.classifierRecheckEvery === 1 ? 'Every' : `Every ${ordinal(routing.classifierRecheckEvery)}`} continuation, at most ${routing.classifierRecheckMax}×, while a signal a rule reads is not-enough-data`
-              : 'Off — a turn short of data keeps its first labels',
-          ],
+          ['Re-runs', recheckSummary(routing)],
           ['Prompt', modified ? 'Modified from the platform default' : 'Platform default'],
         ]}
       />
@@ -885,6 +880,18 @@ function fullRouting(routing: RoutingRow, changes: Partial<RoutingRow>) {
     classifierRecheckMax: routing.classifierRecheckMax,
     ...changes,
   }
+}
+
+/** The gateway's own re-run schedule, which a null column leaves in force
+ * (`crates/core/src/recheck.rs`). */
+const RECHECK_DEFAULTS = { every: 2, max: 3 }
+
+/** When a turn short of data is classified again, as the classifier card says it. */
+function recheckSummary(routing: RoutingRow): string {
+  const every = routing.classifierRecheckEvery ?? RECHECK_DEFAULTS.every
+  const max = routing.classifierRecheckMax ?? RECHECK_DEFAULTS.max
+  const seeded = routing.classifierRecheckEvery === null && routing.classifierRecheckMax === null
+  return `${every === 1 ? 'Every' : `Every ${ordinal(every)}`} continuation, at most ${max}×, while a signal a rule reads is not-enough-data${seeded ? ' (default)' : ''}`
 }
 
 /** 2nd, 3rd, 4th, 11th... for "every 2nd continuation". */
@@ -1752,9 +1759,10 @@ function Classifier({
   const [kind, setKind] = useState<ClassifierKind>(routing.classifierKind)
   const [model, setModel] = useState(routing.classifierModel ?? '')
   const [timeoutMs, setTimeoutMs] = useState(String(routing.classifierTimeoutMs))
-  const [rerun, setRerun] = useState(routing.classifierRecheckEvery !== null)
-  const [every, setEvery] = useState(String(routing.classifierRecheckEvery ?? 2))
-  const [atMost, setAtMost] = useState(String(routing.classifierRecheckMax ?? 3))
+  // Blank is the gateway's own number.
+  const [every, setEvery] = useState(routing.classifierRecheckEvery?.toString() ?? '')
+  const [atMost, setAtMost] = useState(routing.classifierRecheckMax?.toString() ?? '')
+  const orDefault = (text: string) => (text.trim() ? Number(text) : null)
   // A saved model no longer enabled anywhere stays in the field as typed, and
   // the list says nothing enabled matches it.
   const offered: ModelChoice[] = choices[kind].map((ref) => ({
@@ -1768,9 +1776,8 @@ function Classifier({
     kind !== routing.classifierKind ||
     model.trim() !== (routing.classifierModel ?? '') ||
     timeoutMs !== String(routing.classifierTimeoutMs) ||
-    rerun !== (routing.classifierRecheckEvery !== null) ||
-    (rerun &&
-      (every !== String(routing.classifierRecheckEvery) || atMost !== String(routing.classifierRecheckMax)))
+    orDefault(every) !== routing.classifierRecheckEvery ||
+    orDefault(atMost) !== routing.classifierRecheckMax
   const orNull = (text: string, fallback: string) => (text === fallback ? null : text)
   const prompt: ClassifierPromptBody | null = defaults && {
     systemPrompt: orNull(system, defaults.system_prompt),
@@ -1831,28 +1838,28 @@ function Classifier({
         </div>
         <div className="grid gap-4 sm:grid-cols-3">
           <Field
-            label="Re-run when short of data"
-            hint="When a signal a rule reads comes back not-enough-data (an ask that points at a PR or a ticket), the turn is classified again on its continuations, with what the agent has read, and decided again once it resolves."
+            label="Re-run every Nth continuation"
+            hint="When a signal a rule reads comes back not-enough-data (an ask that points at a PR or a ticket), the turn is classified again on its continuations, with what the agent has read, and decided again once it resolves. Blank is the default."
           >
-            <Select
-              value={rerun ? 'on' : 'off'}
+            <Input
+              type="number"
+              min={1}
+              placeholder={String(RECHECK_DEFAULTS.every)}
+              value={every}
+              onChange={(e) => setEvery(e.target.value)}
               disabled={!canEdit}
-              onChange={(e) => setRerun(e.target.value === 'on')}
-            >
-              <option value="off">Off</option>
-              <option value="on">On</option>
-            </Select>
+            />
           </Field>
-          {rerun && (
-            <>
-              <Field label="Every Nth continuation">
-                <Input type="number" min={1} value={every} onChange={(e) => setEvery(e.target.value)} disabled={!canEdit} />
-              </Field>
-              <Field label="At most (times)">
-                <Input type="number" min={1} value={atMost} onChange={(e) => setAtMost(e.target.value)} disabled={!canEdit} />
-              </Field>
-            </>
-          )}
+          <Field label="At most (times)" hint="Blank is the default.">
+            <Input
+              type="number"
+              min={1}
+              placeholder={String(RECHECK_DEFAULTS.max)}
+              value={atMost}
+              onChange={(e) => setAtMost(e.target.value)}
+              disabled={!canEdit}
+            />
+          </Field>
         </div>
         {defaults && model.trim() && (
           <>
@@ -1924,8 +1931,8 @@ function Classifier({
                         classifierKind: kind,
                         classifierModel: model.trim() || null,
                         classifierTimeoutMs: Number(timeoutMs),
-                        classifierRecheckEvery: rerun ? Number(every) : null,
-                        classifierRecheckMax: rerun ? Number(atMost) : null,
+                        classifierRecheckEvery: orDefault(every),
+                        classifierRecheckMax: orDefault(atMost),
                       })
                     : undefined,
                   prompt: promptDirty && prompt ? prompt : undefined,

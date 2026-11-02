@@ -154,8 +154,9 @@ export interface RoutingRow {
   /** Null is not chosen: on exactly when a provider forwards the caller's own
    * subscription, decided by the gateway's compiler. See migration 012. */
   useSubscriptionModelsFirst: boolean | null
-  /** Re-run a turn short of data on every `every`th continuation, at most
-   * `max` times; null (both) is no re-runs. See migration 013. */
+  /** A turn short of data is re-run on every `every`th continuation, at most
+   * `max` times -- always. Null is the gateway's own number (2, and 3). See
+   * migration 013. */
   classifierRecheckEvery: number | null
   classifierRecheckMax: number | null
 }
