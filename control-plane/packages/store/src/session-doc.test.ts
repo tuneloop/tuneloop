@@ -68,6 +68,21 @@ describe('turns', () => {
     ])
   })
 
+  it('a prompt says which request first carried it, so a task found by its requests can be placed', () => {
+    const t = buildTranscript(
+      doc([
+        user('add paging', 0, { requestId: 'req_1' } as Partial<SessionEvent>),
+        assistant([{ type: 'text', text: 'Done.' }], 1),
+        user('now the tests', 2),
+      ]),
+    )
+    expect(t.turns.map((x) => [x.role, x.requestId])).toEqual([
+      ['user', 'req_1'],
+      ['assistant', undefined],
+      ['user', undefined],
+    ])
+  })
+
   it('a tool call is shown with its result, and a failed one with its error', () => {
     const t = buildTranscript(
       doc(
