@@ -2279,7 +2279,14 @@ mod postgres_backed {
             )
             .await
             .unwrap();
-        dataset_row(&store, "org_test", "d1", None, None).await;
+        store
+            .client
+            .batch_execute(
+                "insert into datasets (org_id, id, name, created_by, size)
+                     values ('org_test', 'd1', 'd1', 'u_owner', 10)",
+            )
+            .await
+            .expect("a dataset");
         store
             .client
             .batch_execute(
