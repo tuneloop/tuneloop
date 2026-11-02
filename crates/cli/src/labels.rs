@@ -16,7 +16,9 @@
 //! - `signals`: each signal's declared values, in order (none for a header's),
 //!   which a task's majority breaks ties by;
 //! - `sessions`: each session's turns, by the request that opened them, with
-//!   their labels or `null` ([`Store::turn_labels`]);
+//!   their labels or `null` ([`Store::turn_labels`]): a turn's last
+//!   classification, which for a turn short of data may be a re-run on one of
+//!   its continuations ([`crate::classify::Worker::recheck`]);
 //! - `spent_usd`, `labelled`, `failed`: what labelling them did.
 //!
 //! Or `{"refused": reason}` when the organization can't be labelled for: no
@@ -82,9 +84,9 @@ async fn label(
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("version {version} is published but not stored"))?;
-    let signals = Config::from_json(snapshot.compiled.clone())
-        .map_err(|e| anyhow!("its published configuration does not read: {e}"))?
-        .signals();
+    let config = Config::from_json(snapshot.compiled.clone())
+        .map_err(|e| anyhow!("its published configuration does not read: {e}"))?;
+    let signals = config.signals();
     let client = Arc::new(http::Client::new());
     let worker = match crate::build_worker(&snapshot, config_key, store, &client, blobs) {
         Ok(Some(worker)) => worker,
@@ -109,7 +111,6 @@ async fn label(
             pass.failed += done.failed;
             pass.cost_usd += done.cost_usd;
         }
-        store.unlock_classifier(org_id).await?;
 
         // Signals read from a request header: facts about the request, which
         // hold whichever question its turn is asked under.
@@ -118,6 +119,22 @@ async fn label(
             .filter(|signal| signal.method == Method::Header)
             .map(|signal| signal.name.clone())
             .collect();
+
+        // A turn short of data, classified again over its continuations at the
+        // organization's own schedule, as its routing would: a dataset slices
+        // where live routing does. No `recheck:`, no re-runs, there or here.
+        let schedule = config.classifier.as_ref().and_then(|c| c.recheck);
+        if let (Some(schedule), Some(routing)) = (schedule, config.routing.as_ref()) {
+            let done = worker
+                .recheck(sessions, routing, &schedule, &headers)
+                .await?;
+            pass.claimed += done.claimed;
+            pass.labelled += done.labelled;
+            pass.failed += done.failed;
+            pass.cost_usd += done.cost_usd;
+        }
+        store.unlock_classifier(org_id).await?;
+
         for session in sessions {
             let turns = store
                 .turn_labels(org_id, session, worker.fingerprint(), &headers)

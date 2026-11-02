@@ -16,6 +16,11 @@ replaying is the verifier's call, on what drafting builds.
 - **A turn with no label continues the task it falls in**, as routing holds
   its model on an unlabelled turn. Turns before the first labelled one open the
   first task.
+- **`not-enough-data` is not labelled yet**, never a value of its own
+  (docs/classifier-not-enough-data.md §5). A turn's label is its last
+  classification, so a pointer ask is labelled by the re-run that read what it
+  pointed at; one still short after its re-runs is as unlabelled on that
+  signal. As a type it would cut a false task at every pointer.
 - **Each thread is segmented on its own**, so a subagent's run is a task of its
   own, labelled on its brief.
 - **A task's other signals are the majority of its turns'.** A tie goes to the
@@ -32,11 +37,16 @@ from .session import strip_reminders
 
 # Bumped whenever the same session and labels would segment differently.
 # Candidates record it, so a dataset reads only those this version cut. 1 is
-# `crates/core/src/mine.rs`'s, which this is a port of.
-SEGMENTER_VERSION = 1
+# `crates/core/src/mine.rs`'s, which this is a port of; 2 reads
+# `not-enough-data` as no label.
+SEGMENTER_VERSION = 2
 
 # The signal tasks are split on.
 TASK_TYPE = "task_type"
+
+# The answer every `llm` signal has besides its own values: the classifier was
+# not shown what decides it (`crates/core/src/signal.rs`'s `NOT_ENOUGH_DATA`).
+NOT_ENOUGH_DATA = "not-enough-data"
 
 # The main thread's name where a candidate names its thread.
 MAIN = "main"
@@ -94,8 +104,15 @@ def segment(doc: dict, openings: dict[str, Labels | None], signals: dict[str, li
             continue
         opened.add(request)
         agent = e.get("agentId")
-        threads.setdefault(MAIN if agent is None else agent, []).append(_Turn(request, openings[request], e))
+        threads.setdefault(MAIN if agent is None else agent, []).append(_Turn(request, _known(openings[request]), e))
     return [_candidate(agent, task, signals) for agent, turns in threads.items() for task in _runs(turns)]
+
+
+def _known(labels: Labels | None) -> Labels | None:
+    """A turn's labels without any signal still short of data."""
+    if labels is None:
+        return None
+    return {name: value for name, value in labels.items() if value != NOT_ENOUGH_DATA}
 
 
 def _runs(turns: list[_Turn]) -> list[list[_Turn]]:
