@@ -60,7 +60,7 @@ Here, the gateway already sees every model call. So:
 |---|---|---|
 | Server | Fastify, `pg` (`control-plane/apps/server`) | Fastify, `pg` (`apps/server`) |
 | UI | React 19 + Vite (`control-plane/apps/server/src/web`) | Vanilla TS single-page app (`apps/server/src/client`) |
-| Jobs | No queue: workers claim rows with a lease (`router sessions`, `router mine`); `router classify` is a one-off Job | `pg-boss` in Postgres (`apps/worker`) |
+| Jobs | No queue: workers claim rows with a lease (`router sessions`, the mining service); `router classify` is a one-off Job | `pg-boss` in Postgres (`apps/worker`) |
 | Tenancy | Multi-org: `org_id` on users, keys and requests | **Single-tenant: no `org_id` in any migration** |
 | Migrations | Gateway ledger `migrations/` (001–032); control-plane ledger `packages/store/migrations` (001–012) | `packages/store/migrations` (001–045) |
 
@@ -423,7 +423,7 @@ unchanged.
     can be spoofed, so it is checked with the App's own token
     (`GET /app/installations/{id}`) before it is kept.
   - **Storage.** `org_github`, gateway ledger like `api_keys`: written by the
-    control plane, read by `router mine`. Tokens are never stored. The App's
+    control plane, read for the mining service. Tokens are never stored. The App's
     key signs a 10-minute JWT (RS256, `iss` its client ID), which buys an
     hour's installation token, minted where it is used: Node's crypto in the
     control plane, `ring` in Rust.
@@ -463,16 +463,17 @@ Port `eval/taskreplay/mine/snapshot.py` and `snapshot_driver.py`. They are the
 engine for Task Replay (E7) and, later, shell-aware attribution (E6b).
 Designed 2026-10-29.
 
-- **A Python service, `mining/`,** for everything after candidates: snapshot
-  now, then draft's other parts, verify, freeze and agent replay. Enterprise's
+- **A Python service, `mining/`,** for everything after the rebuild:
+  candidates, snapshots, drafts, verify, freeze and agent replay. Enterprise's
   mining and replay code is Python (about 17,000 lines with tests), and our
   session documents are a port of its `Session` model, so its code reads them
-  with small changes. Modal's first-class SDK is Python too. Rust keeps what is
-  already Rust and belongs to the gateway: the rebuild (documents and their
-  `git` section), labelling with the router's classifier, and segmenting into
-  `tr_candidates`. The boundary is Postgres plus the blob store. The service
-  gets installation tokens from `router github token`, and mirrors from
-  `router mirror`, rather than holding a third copy of the App's signing.
+  with small changes. Modal's first-class SDK is Python too. Rust keeps what
+  belongs to the gateway: the rebuild (documents and their `git` section) and
+  labelling with the router's classifier (`router labels`, which the service
+  runs). Segmenting into `tr_candidates` moved to the service on 2026-11-02.
+  The boundary is Postgres plus the blob store. The service gets installation
+  tokens from `router github-token`, and mirrors from `router mirror`, rather
+  than holding a third copy of the App's signing.
 - **Snapshots, in three steps.**
   1. *Base image:* system dependencies only (git, Python, Node, zsh,
      faketime), and nothing of ours besides. Ours is published like the
@@ -584,13 +585,23 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
   - **The Benchmarks tab** (owners and admins): a dataset is a name, a number
     of tasks, a window and whose sessions. Creating one queues a `datasets`
     row (`migrations/029_datasets.sql`).
-  - **`router mine`** (`crates/cli/src/mine.rs`, `deploy/k8s/mine.yaml`)
-    claims it with a lease, as `router sessions` claims a session; there is
-    no job queue. A batch of sessions at a time, it labels their turns with
-    the organization's own classifier (`router classify --sessions`'s path;
-    open decision 5) and segments them, until they hold 2.5 times the tasks
-    asked for, enterprise's oversampling.
-  - **The segmenter** (`crates/core/src/mine.rs`): a task is a run of a
+  - **The mining service claims it** (`mining/src/tuneloop_mining/mine.py`)
+    with a lease, as `router sessions` claims a session; there is no job
+    queue. A batch of sessions at a time, it labels their turns with the
+    organization's own classifier and segments them, until they hold 2.5
+    times the tasks asked for, enterprise's oversampling. The lease is
+    renewed after every session, and the writes that record progress present
+    it. This was a Rust worker, `router mine`, until 2026-11-02.
+  - **Labelling stays the gateway's** (`router labels`,
+    `crates/cli/src/labels.rs`; open decision 5): the published question,
+    prompt, turn reading and sealed credential routing uses, so a task's slice
+    is the one live routing would put it in. The service runs it once a
+    session and reads its labels as JSON. It holds the organization's
+    classifier while it labels (an advisory lock, which `router classify`
+    takes too), so two workers never hand back each other's rows in flight.
+  - **The segmenter** (`mining/src/tuneloop_mining/segment.py`, a port of
+    the Rust one that cut the same candidates from the local documents): a
+    task is a run of a
     thread's turns with one `task_type`, nothing else; there is no `new_task`
     signal. A turn opens at a user message whose `requestId` is a `user` or
     `subagent` request. An unlabelled turn continues its task, what a rewind
@@ -770,8 +781,7 @@ Notes:
    in-cluster sandboxes when one deployment hosts many organizations.
 5. ~~**One turn classifier.**~~ Decided 2026-10-28: `classify-turns.ts` is not
    ported. Task mining labels turns with the router's own classifier, the org's
-   published question and model, over the sessions it picks (`router classify
-   --sessions`), so a task's slice is the one live routing would put it in. A
+   published question and model, over the sessions it picks (`router labels`), so a task's slice is the one live routing would put it in. A
    turn answered under another question (a republish) or none (a live timeout)
    is asked again into `classifications` alone, and its `requests` row keeps
    what routing was told; `Store::turn_labels` reads both. Tasks split only

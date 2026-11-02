@@ -1,8 +1,13 @@
 """The mining worker: `python -m tuneloop_mining snapshot`.
 
-Each pass checks the setups saved since it last looked (the sandbox provider
-answers; the mining model answers on its key), then claims a task to
-snapshot (`db.claim_task`) and takes it through:
+Each pass first claims a dataset the control plane queued (`db.claim_dataset`)
+and mines its candidates (`mine.py`): its sessions labelled by the
+organization's own classifier (`router labels`) and segmented into tasks,
+until the dataset is `ready`.
+
+Then it checks the setups saved since it last looked (the sandbox provider
+answers; the mining model answers on its key), and claims a task of a ready
+dataset to snapshot (`db.claim_task`) and takes it through:
 
   document  the session's stored document, and which of its requests open a
             turn, for the task's span
@@ -54,7 +59,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 
-from . import db, fix, freeze, image, outside, sandbox, snapshot, titles, verify, verify_agent
+from . import db, fix, freeze, image, mine, outside, sandbox, snapshot, titles, verify, verify_agent
 from .blobs import Blobs
 from .curate import CURATE_VERSION, curate, reference_kind
 from .draft import DRAFT_VERSION, Candidate, Snapshot, draft
@@ -509,13 +514,17 @@ class Tidy:
 
 
 def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = False, parallel: int = 1,
-        interval: float = 30.0) -> None:
+        interval: float = 30.0, label: mine.Label | None = None) -> None:
     github = GitHub(settings)
+    label = label or mine.router_labels(settings.router, settings.database_url)
 
     def loop() -> None:
         conn = db.connect(settings.database_url)
         tidy = Tidy()
         while True:
+            ds = db.claim_dataset(conn)
+            if ds is not None:
+                print(mine.mine_one(conn, ds, label), flush=True)
             check_setups(conn, key, settings)
             task = db.claim_task(conn, version=VERSION)
             if task is not None:
@@ -532,7 +541,7 @@ def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = Fa
                 if settings.gateway_url else None
             if fixing is not None:
                 print(fix_one(conn, fixing, settings, blobs, key), flush=True)
-            idle = task is None and job is None and judged is None and fixing is None
+            idle = ds is None and task is None and job is None and judged is None and fixing is None
             tidy(conn, idle)
             if idle:
                 if once:

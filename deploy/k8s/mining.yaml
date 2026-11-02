@@ -1,15 +1,18 @@
 # The mining service (`mining/`, docs/session-analytics.md, E5 and E7): each
-# task of a `ready` dataset snapshotted in a sandbox, after `router mine`
-# segments it, then drafted, asking the organization's mining model through
-# the gateway.
+# dataset the control plane queues labelled with the organization's own
+# classifier (`router labels`, which reads request bodies from the blob store
+# and asks the classifier on its sealed credential) and segmented into tasks;
+# then each task snapshotted in a sandbox, drafted, verified and frozen, asking
+# the organization's mining model through the gateway.
 #
 # Built and rolled by deploy.sh, after the gateway, and only while it holds
 # no claims. Its one-time setup (the image's repository, the `mining`
 # ServiceAccount with S3 access) is in MINING.md; Kubernetes sandboxes need
 # SANDBOXES.md and sandboxes.yaml on top. On Modal, neither.
 #
-# Any number of replicas can run: a snapshot row is its own claim, with a
-# lease. Each runs `--parallel` tasks at once, within each organization's cap.
+# Any number of replicas can run: a dataset or a snapshot row is its own
+# claim, with a lease, and `router labels` takes turns per organization. Each
+# runs `--parallel` claims at once, within each organization's cap.
 #
 # No init container: its tables are the gateway's migrations (033, 034), run
 # by the gateway's init container.
@@ -42,7 +45,8 @@ spec:
                   name: tuneloop-secrets
                   key: DATABASE_URL
             # Opens an organization's sealed Modal token and Mining key, and
-            # lets `router` open its GitHub App's key.
+            # lets `router` open its GitHub App's key and its classifier's
+            # credential.
             - name: TUNELOOP_CONFIG_KEY
               valueFrom:
                 secretKeyRef:

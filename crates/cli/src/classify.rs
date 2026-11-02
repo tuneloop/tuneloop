@@ -28,8 +28,9 @@
 //! the window is a bound on the claim itself: the queue is every unlabelled
 //! turn ever captured, and an unbounded run would start on the oldest.
 //!
-//! **Or the sessions task mining picked** (`--sessions`), however old. Mining
-//! segments on the labels this question gives, so that a task's slice is the
+//! **Or named sessions** (`--sessions`), however old, as task mining labels
+//! the sessions it picks (`router labels`, the same worker). Mining segments
+//! on the labels this question gives, so that a task's slice is the
 //! one live routing would put that turn in. A turn answered under another
 //! question (the org has republished its signals since) or under none (a live
 //! timeout) is asked again. Its row keeps what routing was told, and the new
