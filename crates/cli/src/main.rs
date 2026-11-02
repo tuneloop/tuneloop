@@ -19,14 +19,8 @@ use tuneloop_core::store::{ClassifyScope, Snapshot, Store};
 use tuneloop_core::Config;
 
 mod classify;
-// The App's calls and the repo mirror have no caller until `router mine`
-// resolves tasks' starting commits (docs/session-analytics.md, E7).
-#[allow(dead_code)]
-mod github;
 mod http;
 mod labels;
-#[allow(dead_code)]
-mod mirror;
 mod publish;
 mod sessions;
 
@@ -200,33 +194,6 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
-    /// Bring one organization's repo mirrors up to date through its GitHub
-    /// App, and say what each holds: what `router mine` reads history from.
-    /// See `mirror.rs`.
-    Mirror {
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
-        /// The organization whose GitHub App to use.
-        #[arg(long)]
-        org: String,
-        /// Where the mirrors live.
-        #[arg(long, env = "ROUTER_MIRROR_DIR", default_value = "mirrors")]
-        mirrors: PathBuf,
-        /// Also say which repo holds this commit: a full hash, a short one, or
-        /// a ref.
-        #[arg(long)]
-        commit: Option<String>,
-    },
-    /// Print an installation token for one organization's GitHub App, as
-    /// JSON (`{token, expires_at}`): for the mining service, whose git calls
-    /// fetch from the mirrors. See `github.rs`.
-    GithubToken {
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
-        /// The organization whose GitHub App to use.
-        #[arg(long)]
-        org: String,
-    },
     /// Label one organization's sessions with its own classifier and print
     /// the labels as JSON: what the mining service segments a dataset's
     /// sessions on. With no sessions, only the question. See `labels.rs`.
@@ -365,20 +332,6 @@ async fn main() -> Result<()> {
         return sessions::run(&store, &blobs, &options).await;
     }
 
-    if let Command::Mirror {
-        database_url,
-        org,
-        mirrors,
-        commit,
-    } = &cli.command
-    {
-        return run_mirror(database_url, org, mirrors, commit.as_deref()).await;
-    }
-
-    if let Command::GithubToken { database_url, org } = &cli.command {
-        return run_github_token(database_url, org).await;
-    }
-
     if let Command::Labels {
         database_url,
         blobs,
@@ -469,9 +422,7 @@ async fn main() -> Result<()> {
         | Command::Prune { .. }
         | Command::Classify { .. }
         | Command::Sessions { .. }
-        | Command::Labels { .. }
-        | Command::Mirror { .. }
-        | Command::GithubToken { .. } => {
+        | Command::Labels { .. } => {
             unreachable!("handled above")
         }
     }
@@ -1068,79 +1019,6 @@ fn print_json_or_raw(bytes: &[u8]) {
 /// carry on, because nothing is being served and the only cost of skipping is
 /// that its turns stay unlabelled. Not being able to read the organizations at
 /// all is an error: a one-off that labels nothing should say so.
-/// `router mirror`: one organization's mirrors, synced through its App.
-async fn run_mirror(
-    database_url: &str,
-    org_id: &str,
-    root: &std::path::Path,
-    commit: Option<&str>,
-) -> Result<()> {
-    let config_key = ConfigKey::from_env().with_context(|| {
-        format!("{CONFIG_KEY_ENV} is required: the GitHub App's key is sealed with it")
-    })?;
-    let store = Store::connect(database_url).await?;
-    let app = store
-        .github_app(org_id)
-        .await?
-        .with_context(|| format!("{org_id} has not connected GitHub (Settings → GitHub)"))?;
-    let client = http::Client::new();
-    let github = github::Github::new(&client, &app, &config_key, org_id)?;
-    let token = github.token().await?;
-    let repos = github.repos(&token).await?;
-    println!(
-        "{org_id}: GitHub App `{}` on {} reaches {} repo(s)",
-        app.app_slug,
-        app.owner_login,
-        repos.len()
-    );
-
-    let mirrors = mirror::Mirrors::new(root);
-    let mut ready = Vec::new();
-    for (repo, synced) in mirror::sync(&mirrors, org_id, &repos, Some(&token.token)).await {
-        match synced {
-            Ok(m) => {
-                let branch = m
-                    .default_branch()
-                    .await?
-                    .unwrap_or(repo.default_branch.clone());
-                let tip = m.commit(&branch).await?.unwrap_or_else(|| "(empty)".into());
-                println!(
-                    "  {}  {branch} at {tip}  {}",
-                    repo.full_name,
-                    m.path().display()
-                );
-                ready.push(m);
-            }
-            Err(error) => println!("  {}  not mirrored: {error:#}", repo.full_name),
-        }
-    }
-
-    if let Some(rev) = commit {
-        match mirror::holding(&ready, rev).await? {
-            Some((m, sha)) => println!("{rev} is {sha}, in {}", m.path().display()),
-            None => println!("{rev}: no mirrored repo holds it"),
-        }
-    }
-    Ok(())
-}
-
-async fn run_github_token(database_url: &str, org_id: &str) -> Result<()> {
-    let config_key = ConfigKey::from_env().with_context(|| {
-        format!("{CONFIG_KEY_ENV} is required: the GitHub App's key is sealed with it")
-    })?;
-    let store = Store::connect(database_url).await?;
-    let app = store
-        .github_app(org_id)
-        .await?
-        .with_context(|| format!("{org_id} has not connected GitHub (Settings → GitHub)"))?;
-    let client = http::Client::new();
-    let token = github::Github::new(&client, &app, &config_key, org_id)?
-        .token()
-        .await?;
-    println!("{}", github::token_json(&token));
-    Ok(())
-}
-
 async fn run_classifier(
     database_url: &str,
     blobs: &PathBuf,

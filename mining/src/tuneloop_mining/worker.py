@@ -11,9 +11,9 @@ dataset to snapshot (`db.claim_task`) and takes it through:
 
   document  the session's stored document, and which of its requests open a
             turn, for the task's span
-  start     where the session started, against the organization's mirrors
-            (`router mirror` keeps them; `router github-token` gives git a
-            token for the contents it fetches)
+  start     where the session started, against the organization's mirrors,
+            kept from its GitHub App (`GitHub`), whose installation token
+            git carries for the contents it fetches
   session   the session's snapshot, made once and shared by its tasks
   run       the plan, the commits it needs, both phases, the gates
   rows      the task's snapshot row: its image, starting state and reference
@@ -54,12 +54,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 
-from . import db, fix, freeze, image, mine, outside, sandbox, snapshot, titles, verify, verify_agent
+from . import db, fix, freeze, github, image, mine, outside, sandbox, snapshot, titles, verify, verify_agent
 from .blobs import Blobs
 from .curate import CURATE_VERSION, curate, reference_kind
 from .draft import DRAFT_VERSION, Candidate, Snapshot, draft
@@ -96,36 +95,41 @@ class Settings:
 
 @dataclass
 class GitHub:
-    """Tokens and mirrors, through the router's own CLI: it holds the App's
-    signing, which stays in one language."""
+    """An organization's installation token and repo mirrors, from the App it
+    connected (`github.py`, `mirror.py`), shared by the worker's threads."""
 
     settings: Settings
-    _tokens: dict[str, tuple[str, float]] = field(default_factory=dict)
+    key: ConfigKey | None = None  # opens the App's sealed key
+    http: github.Http = github.send  # GitHub's API
+    _tokens: dict[str, github.Token] = field(default_factory=dict)
     _synced: dict[str, float] = field(default_factory=dict)
-    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _lock: threading.RLock = field(default_factory=threading.RLock)
 
-    def _router(self, *args: str) -> str:
-        env = {**os.environ, "DATABASE_URL": self.settings.database_url, "ROUTER_MIRROR_DIR": self.settings.mirror_dir}
-        r = subprocess.run([self.settings.router, *args], capture_output=True, text=True, env=env, timeout=3600)
-        if r.returncode:
-            raise RuntimeError(f"router {args[0]} failed: {r.stderr.strip()[-300:]}")
-        return r.stdout
+    def _app(self, org: str) -> github.App:
+        with db.connect(self.settings.database_url) as conn:
+            return github.app_for(conn, self.key, org, http=self.http)
 
-    def token(self, org: str) -> str | None:
+    def _token(self, org: str) -> github.Token:
         with self._lock:
             held = self._tokens.get(org)
-            if held and held[1] - time.time() > 600:  # a fetch can take a while
-                return held[0]
-            answer = json.loads(self._router("github-token", "--org", org))
-            expires = unix(answer["expires_at"]) or time.time() + 3000
-            self._tokens[org] = (answer["token"], expires)
-            return answer["token"]
+            if held is None or not held.fresh(600):  # a fetch can take a while
+                held = self._tokens[org] = self._app(org).token()
+            return held
+
+    def token(self, org: str) -> str:
+        return self._token(org).token
 
     def sync(self, org: str) -> None:
+        """Every repo the App reaches, cloned or fetched, at most every
+        `mirror_every_s`. A repo that won't clone is said and left out."""
         with self._lock:
             if time.time() - self._synced.get(org, 0) < self.settings.mirror_every_s:
                 return
-            self._router("mirror", "--org", org)
+            token = self._token(org)
+            repos = self._app(org).repos(token)
+            for repo, error in Mirrors(self.settings.mirror_dir, org, token.token).sync(repos):
+                if error is not None:
+                    print(f"{org} {repo.full_name}: not mirrored: {error}", flush=True)
             self._synced[org] = time.time()
 
 
@@ -515,7 +519,7 @@ class Tidy:
 
 def run(settings: Settings, blobs: Blobs, key: ConfigKey | None, once: bool = False, parallel: int = 1,
         interval: float = 30.0, label: mine.Label | None = None) -> None:
-    github = GitHub(settings)
+    github = GitHub(settings, key)
     label = label or mine.router_labels(settings.router, settings.database_url)
 
     def loop() -> None:
