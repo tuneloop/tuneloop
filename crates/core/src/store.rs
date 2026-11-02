@@ -163,6 +163,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "038_side_call_sessions",
         include_str!("../../../migrations/038_side_call_sessions.sql"),
     ),
+    (
+        "040_recheck_attempt",
+        include_str!("../../../migrations/040_recheck_attempt.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -598,6 +602,8 @@ impl Store {
         all.push(&record.org_id);
         all.push(&remedies_applied);
         all.push(&record.key_id);
+        let recheck_attempt = record.recheck_attempt.map(|attempt| attempt as i32);
+        all.push(&recheck_attempt);
 
         let written =
             self.client
@@ -1338,15 +1344,16 @@ insert into requests (
     classifier_input_tokens, classifier_output_tokens, classifier_cost_usd,
     failover_ms, failover_status,
     -- Appended, not placed beside `key_prefix` where it belongs logically.
-    -- The parameter list below is a 34-element array followed by 35 `push`
+    -- The parameter list below is a 34-element array followed by 36 `push`
     -- calls, so a column inserted anywhere but the end renumbers every
-    -- placeholder after it by hand -- across a `values` list of 69 that are
+    -- placeholder after it by hand -- across a `values` list of 70 that are
     -- matched to their columns by position alone and by nothing the compiler
     -- can check. Append is the one edit that cannot silently shift a value
     -- into the wrong column; every column since has been added here.
     org_id,
     remedies_applied,
-    key_id
+    key_id,
+    recheck_attempt
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -1368,7 +1375,8 @@ insert into requests (
     $65, $66,
     $67,
     $68,
-    $69
+    $69,
+    $70
 )
 on conflict (id) do nothing
 ";
@@ -1409,9 +1417,9 @@ mod tests {
         );
     }
 
-    /// `INSERT` matches values to columns by **position alone**, over 69 of
+    /// `INSERT` matches values to columns by **position alone**, over 70 of
     /// them, with nothing the compiler can check in between: `insert` builds a
-    /// 34-element array and then pushes 35 more, and the statement lists its
+    /// 34-element array and then pushes 36 more, and the statement lists its
     /// columns in a separate string entirely.
     ///
     /// The failure this guards is quiet. A column added in the middle shifts
@@ -1960,6 +1968,25 @@ mod postgres_backed {
             )
             .await
             .expect("queueing a turn");
+    }
+
+    /// 040's column: which re-run a mid-turn re-decision acted on, and null on
+    /// every other row.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_redecision_records_the_attempt_that_resolved_it() {
+        let (store, _schema) = migrated().await;
+        let mut redecided = crate::spool::tests::record("redecided", 1_791_564_306_161);
+        redecided.recheck_attempt = Some(2);
+        let plain = crate::spool::tests::record("plain", 1_791_564_306_162);
+        for record in [&redecided, &plain] {
+            assert!(store.insert(record, None, None).await.expect("inserts"));
+        }
+        let select = "select recheck_attempt from requests where id = $1";
+        for (id, expected) in [("redecided", Some(2)), ("plain", None)] {
+            let row = store.client.query_one(select, &[&id]).await.unwrap();
+            assert_eq!(row.get::<_, Option<i32>>(0), expected, "{id}");
+        }
     }
 
     /// 025's column, written by `insert` from the record: what was applied, in

@@ -1608,19 +1608,29 @@ async fn route_auto(
         );
     }
 
+    // A continuation whose turn a re-run has just resolved decides again
+    // rather than inheriting: §5's one exception (docs/classifier-not-enough-data.md
+    // §4), and the point of re-running at all.
+    let mut redecision: Option<(u32, tuneloop_core::signal::Labels)> = None;
     if turn.inherits() {
         let (lookup, pin) = read_whole_pin(pins, in_flight).await;
         if let Some(tokens) = pin.as_ref().and_then(|pin| pin.context_tokens) {
             demands.sized_at_least(tokens);
         }
         if turn == Turn::Continuation {
-            in_flight.recheck_due = recheck_due(org, pin.as_ref(), wire, header, parsed.as_ref());
+            redecision = resolved_recheck(pin.as_ref());
+            if redecision.is_none() {
+                in_flight.recheck_due =
+                    recheck_due(org, pin.as_ref(), wire, header, parsed.as_ref());
+            }
         }
-        let basis = match turn {
-            Turn::Indeterminate => Basis::Indeterminate(lookup),
-            _ => Basis::Inherited(lookup),
-        };
-        return (routing.resolve(basis, &models, &demands), demands);
+        if redecision.is_none() {
+            let basis = match turn {
+                Turn::Indeterminate => Basis::Indeterminate(lookup),
+                _ => Basis::Inherited(lookup),
+            };
+            return (routing.resolve(basis, &models, &demands), demands);
+        }
     }
 
     // An own-lineage harness call. §2 says *route by rules, do not pin*, and
@@ -1640,7 +1650,9 @@ async fn route_auto(
     }
 
     // What is left is `User | Subagent` -- exactly `Turn::pins()`, and exactly
-    // the turns §3's `{model, task_type}` has somewhere to put a label.
+    // the turns §3's `{model, task_type}` has somewhere to put a label -- and a
+    // continuation deciding again, which asks no classifier: its labels are the
+    // pin's, settled by the re-run that resolved them.
     let lineage = in_flight.lineage.clone();
     let now_ms = in_flight.received_at_ms;
     // Header signals are known now, before any classifier is asked -- which is
@@ -1651,7 +1663,10 @@ async fn route_auto(
     let headers = tuneloop_core::signal::read_headers(&routing.signals, header);
     in_flight.header_labels = headers.clone();
     let skipped = org.classifier.is_some() && !routing.reads_llm_signal();
-    let classifier = org.classifier.as_ref().filter(|_| !skipped);
+    let classifier = org
+        .classifier
+        .as_ref()
+        .filter(|_| !skipped && redecision.is_none());
     let (classified, standing) = tokio::join!(
         classify_turn(classifier, wire, header, parsed.as_ref()),
         incumbent_of(
@@ -1699,6 +1714,14 @@ async fn route_auto(
     }
 
     let classification = match classified {
+        _ if redecision.is_some() => {
+            let (attempt, labels) = redecision.take().expect("checked");
+            in_flight.recheck = Some(crate::capture::PinRecheck::Redecided {
+                attempt,
+                labels: labels.clone(),
+            });
+            Classification::Labelled(labels)
+        }
         Some(outcome) => {
             // Recorded before the branch, so a fall-through is measured rather
             // than inferred from the absence of a label. On a timeout this is
@@ -1738,7 +1761,7 @@ async fn route_auto(
             .classifier
             .as_ref()
             .is_some_and(|c| c.recheck().is_some());
-        if reruns && routing.lacks_data(labels) {
+        if reruns && in_flight.recheck.is_none() && routing.lacks_data(labels) {
             in_flight.recheck = Some(crate::capture::PinRecheck::Open);
         }
     }
@@ -1753,6 +1776,16 @@ async fn route_auto(
         &demands,
     );
     (route, demands)
+}
+
+/// The labels a re-run resolved and no decision has acted on, with the attempt
+/// that resolved them: what a continuation decides again on.
+fn resolved_recheck(
+    pin: Option<&tuneloop_core::pin::Pin>,
+) -> Option<(u32, tuneloop_core::signal::Labels)> {
+    let pin = pin?;
+    let open = pin.recheck.as_ref().filter(|open| open.resolved)?;
+    Some((open.attempts, pin.signals.clone()))
 }
 
 /// The re-run this continuation is due, if any (docs/classifier-not-enough-data.md
@@ -7316,6 +7349,122 @@ providers:
         )
         .await;
         assert!(flight.recheck_due.is_none(), "no `recheck:`, no re-runs");
+    }
+
+    /// A lineage whose re-run resolved its labels, as the writer leaves it.
+    async fn resolved_on(
+        model: &str,
+        resolved: &[(&str, &str)],
+    ) -> (tuneloop_core::pin::LocalPins, HeaderMap) {
+        let mut session = HeaderMap::new();
+        session.insert("x-claude-code-session-id", "sess-a".parse().unwrap());
+        let pins = tuneloop_core::pin::LocalPins::new();
+        let flight = InFlight::begin(TENANT, "k_ab", "tl_ab", "POST", "/v1/messages", &session);
+        pins.write(
+            &PinKey::new(TENANT, &flight.lineage),
+            &tuneloop_core::pin::Pin {
+                model: model.to_string(),
+                signals: resolved
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                context_tokens: None,
+                recheck: Some(tuneloop_core::pin::RecheckState {
+                    turn: "req_decided".to_string(),
+                    attempts: 1,
+                    resolved: true,
+                }),
+            },
+            5 * 60 * 1000,
+            flight.received_at_ms,
+        )
+        .await
+        .unwrap();
+        (pins, session)
+    }
+
+    fn review_goes_to(tier: &str) -> Routing {
+        let mut tiers = branch_tiers();
+        tiers.rules.push(tuneloop_core::routing::Rule {
+            matches: tuneloop_core::routing::Match {
+                signals: [("task_type".to_string(), vec!["coding:review".to_string()])].into(),
+                ..Default::default()
+            },
+            tier: tier.to_string(),
+        });
+        tiers
+    }
+
+    /// **The point of the feature**: the continuation after a re-run resolved
+    /// the turn decides again, as a developer's ask does -- on the resolved
+    /// labels, against the model the turn is running on. A climb applies at
+    /// once.
+    #[tokio::test]
+    async fn the_continuation_after_a_resolved_rerun_decides_again() {
+        let (pins, session) = resolved_on(
+            "claude-haiku-4-5",
+            &[
+                ("task_type", "coding:review"),
+                ("complexity", "substantial"),
+            ],
+        )
+        .await;
+        let (route, pin, flight) = routed_over(
+            &pins,
+            None,
+            review_goes_to("t3"),
+            &rounds_into("review PR 85", 3),
+            &session,
+        )
+        .await;
+        assert_eq!(
+            route.model, "claude-opus-5",
+            "a resolved substantial review climbs"
+        );
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+        assert_eq!(pin, Some(PinLookup::Found("claude-haiku-4-5".to_string())));
+        match &flight.recheck {
+            Some(crate::capture::PinRecheck::Redecided { attempt, labels }) => {
+                assert_eq!(*attempt, 1);
+                assert_eq!(
+                    labels.get("complexity").map(String::as_str),
+                    Some("substantial")
+                );
+            }
+            other => panic!("expected a re-decision, got {other:?}"),
+        }
+        assert!(flight.recheck_due.is_none());
+        assert!(
+            flight.classified.is_none(),
+            "it decides on the pin's labels, asking nothing"
+        );
+    }
+
+    /// Through `arbitrate`, so a drop is a move like any other: against a cold
+    /// incumbent it applies, and the tier the turn was resolved to is where the
+    /// rest of it runs. (Against a warm one it would apply only where the
+    /// expected value says so -- `arbitrate`'s own tests.)
+    #[tokio::test]
+    async fn a_resolved_rerun_may_move_the_turn_down() {
+        let (pins, session) = resolved_on(
+            "claude-opus-5",
+            &[("task_type", "coding:review"), ("complexity", "trivial")],
+        )
+        .await;
+        let (route, _, flight) = routed_over(
+            &pins,
+            None,
+            review_goes_to("t1"),
+            &rounds_into("review PR 85", 3),
+            &session,
+        )
+        .await;
+        assert_eq!(route.model, "claude-haiku-4-5");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+        assert!(matches!(
+            flight.recheck,
+            Some(crate::capture::PinRecheck::Redecided { attempt: 1, .. })
+        ));
     }
 
     /// The whole of it through the router: the due continuation is served at

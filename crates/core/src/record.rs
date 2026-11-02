@@ -978,6 +978,12 @@ pub struct CaptureRecord {
     /// was worth anything, and that ratio is unanswerable if the two collapse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_prefix_tokens: Option<u64>,
+    /// On a continuation that decided again mid-turn: which re-run resolved
+    /// the labels it decided on (docs/classifier-not-enough-data.md §4), so a
+    /// replay can score mid-turn moves apart from ordinary decisions. Null on
+    /// every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_attempt: Option<u32>,
 
     /// What this turn was labelled, when the **request path** labelled it: a
     /// value per signal, keyed by the name the organization gave it.

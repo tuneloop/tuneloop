@@ -253,6 +253,14 @@ pub enum PinRecheck {
     /// A re-run rode this continuation. Its labels land on the pin only while
     /// it still holds the decision the re-run was for.
     Ran(crate::classifier::Rerun),
+    /// This continuation decided again, on labels a re-run resolved
+    /// (docs/classifier-not-enough-data.md §4): the writer writes its
+    /// decision as a deciding turn's, and the row names the attempt.
+    Redecided {
+        attempt: u32,
+        /// What the pin held, which is what the decision was taken on.
+        labels: tuneloop_core::signal::Labels,
+    },
 }
 
 impl InFlight {
@@ -260,7 +268,13 @@ impl InFlight {
     /// classifier answered. `None` when there is neither, so an unlabelled row
     /// stays null rather than becoming `{}`.
     pub fn labels(&self) -> Option<tuneloop_core::signal::Labels> {
-        let mut labels = self.header_labels.clone();
+        // A re-decision's labels are the pin's, which a re-run settled: under
+        // the headers this request sent, as a classifier's answer would be.
+        let mut labels = match &self.recheck {
+            Some(PinRecheck::Redecided { labels, .. }) => labels.clone(),
+            _ => Default::default(),
+        };
+        labels.extend(self.header_labels.clone());
         if let Some(answered) = self.classified.as_ref().and_then(|o| o.labels.as_ref()) {
             labels.extend(answered.clone());
         }
@@ -903,6 +917,9 @@ fn build_record(captured: &Captured) -> CaptureRecord {
     // on a turn §8 skipped, which `router classify` can label later and
     // merges into.
     record.signals = in_flight.labels();
+    if let Some(PinRecheck::Redecided { attempt, .. }) = &in_flight.recheck {
+        record.recheck_attempt = Some(*attempt);
+    }
     if let Some(outcome) = &in_flight.classified {
         record.classifier_fingerprint = outcome.fingerprint.clone();
         record.classifier_status = Some(outcome.status.to_string());
@@ -962,6 +979,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         route_reason: in_flight.route_reason.map(str::to_string),
         predicted_model: in_flight.predicted_model.clone(),
         target_prefix_tokens: in_flight.target_prefix_tokens,
+        recheck_attempt: None,
         upstream_url: in_flight.upstream_url.clone(),
         // True when a conversion rebuilt the body, which is the one case where
         // the request shape and the response shape disagree.
@@ -1203,6 +1221,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         route_reason: in_flight.route_reason.map(str::to_string),
         predicted_model: in_flight.predicted_model.clone(),
         target_prefix_tokens: in_flight.target_prefix_tokens,
+        recheck_attempt: None,
         upstream_url: in_flight.upstream_url.clone(),
         // Bedrock always rewrites: SigV4 signs a hash of the body.
         body_rewritten: true,
@@ -2060,6 +2079,34 @@ mod tests {
             record.classifier_ms, None,
             "off the request path: no part of dispatch_ms"
         );
+    }
+
+    /// The row of a continuation that decided again carries the labels it
+    /// decided on, and which re-run resolved them.
+    #[test]
+    fn a_redecision_row_names_its_labels_and_the_attempt_behind_them() {
+        let labels = tuneloop_core::signal::Labels::from([
+            ("task_type".to_string(), "coding:review".to_string()),
+            ("complexity".to_string(), "substantial".to_string()),
+        ]);
+        let mut row = captured(false, b"{}");
+        row.in_flight.header_labels =
+            tuneloop_core::signal::Labels::from([("repo".to_string(), "acme/api".to_string())]);
+        row.in_flight.recheck = Some(PinRecheck::Redecided {
+            attempt: 2,
+            labels: labels.clone(),
+        });
+        let record = build_record(&row);
+        assert_eq!(record.recheck_attempt, Some(2));
+        let mut expected = labels;
+        expected.insert("repo".to_string(), "acme/api".to_string());
+        assert_eq!(record.signals, Some(expected));
+        assert_eq!(
+            record.classifier_status, None,
+            "nothing was asked on this request"
+        );
+
+        assert_eq!(build_record(&captured(false, b"{}")).recheck_attempt, None);
     }
 
     #[tokio::test]

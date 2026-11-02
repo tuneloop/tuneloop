@@ -184,7 +184,13 @@ impl RoutingShadow {
         // Only a turn that pins writes one, and `pins()` is now
         // `User | Subagent`: a subagent has its own key, so it governs its own
         // continuations instead of leaving every one of them to the default.
-        if read.turn.pins() && !anonymous {
+        //
+        // And a continuation that decided again on labels a re-run resolved
+        // (docs/classifier-not-enough-data.md §4): a decision like theirs, on
+        // the lineage's own key, so it writes like one -- the model it chose
+        // and the labels it chose on, with nothing left to settle.
+        let redecided = matches!(in_flight.recheck, Some(PinRecheck::Redecided { .. }));
+        if (read.turn.pins() || redecided) && !anonymous {
             let pin = Pin {
                 // The gateway model id this request was served on: the routed
                 // model where R2 chose one, and the client's own name
@@ -1048,6 +1054,41 @@ mod tests {
             "three attempts and the turn keeps its labels"
         );
         assert_eq!(pin.model, "claude-opus-5");
+    }
+
+    /// A continuation that decided again on resolved labels writes its
+    /// decision as a deciding turn does: the model it chose, the labels it
+    /// chose on, and the recheck closed.
+    #[tokio::test]
+    async fn a_redecision_is_written_as_a_decision() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, _, start) = short_of_data(&shadow, &session).await;
+
+        let resolved = labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "substantial"),
+        ]);
+        let mut next = in_flight_from(&tool_result_after("review PR 85"), &session);
+        next.received_at_ms = start + 9_000;
+        next.route_model = Some("claude-sonnet-5".to_string());
+        next.recheck = Some(PinRecheck::Redecided {
+            attempt: 1,
+            labels: resolved,
+        });
+        shadow
+            .decide(&exchange(next, 200, 500), &usage(0, 40_000))
+            .await;
+
+        let pin = pins
+            .read(&key, start + 9_600)
+            .await
+            .unwrap()
+            .expect("pinned");
+        assert_eq!(pin.model, "claude-sonnet-5");
+        assert_eq!(pin.label("complexity"), Some("substantial"));
+        assert_eq!(pin.recheck, None, "decided: nothing is left to settle");
     }
 
     /// A request naming no session keys into one slot per organization, shared
