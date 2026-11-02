@@ -736,6 +736,11 @@ pub struct Vocabulary {
     pub harness_prompt: Vec<&'static str>,
     /// Where a signal's value comes from: `llm` or `header`.
     pub method: Vec<&'static str>,
+    /// The answer every `llm` signal has besides the organization's own values
+    /// ([`crate::signal::NOT_ENOUGH_DATA`]). The platform's rather than the
+    /// organization's, so it is served here: the rules editor offers it on
+    /// every `llm` signal, and the signals page lists it as reserved.
+    pub reserved_signal_value: &'static str,
     pub classifier_defaults: ClassifierDefaults,
     pub wire: Vec<&'static str>,
     pub transport: Vec<&'static str>,
@@ -791,6 +796,7 @@ pub fn vocabulary() -> Vocabulary {
             .iter()
             .map(|m| m.as_str())
             .collect(),
+        reserved_signal_value: crate::signal::NOT_ENOUGH_DATA,
         classifier_defaults: ClassifierDefaults {
             system_prompt: crate::classify::DEFAULT_SYSTEM_TEMPLATE,
             user_template: crate::classify::DEFAULT_USER_TEMPLATE,
@@ -1824,6 +1830,19 @@ mod tests {
             assert!(report.ok, "type `{}` was refused: {report:?}", ty.id);
         }
 
+        // The reserved answer, which the rules editor offers on every `llm`
+        // signal beside the organization's own values: a rule naming it on a
+        // seed signal publishes.
+        assert_eq!(vocabulary.reserved_signal_value, "not-enough-data");
+        let document = with(|d| {
+            routing(d)["rules"] = json!([rule(
+                json!({ "complexity": [vocabulary.reserved_signal_value] }),
+                "t1"
+            )]);
+        });
+        let report = validate(document);
+        assert!(report.ok, "the reserved value was refused: {report:?}");
+
         // The real assertion: every name it offers survives rule validation.
         // A form that offers a label this binary does not know produces a
         // configuration that reads as configured and routes nothing.
@@ -2011,6 +2030,33 @@ mod tests {
                 assert!(message.contains("strategy"), "{message}")
             }
             other => panic!("expected UnknownSignalValue, got {other:?}"),
+        }
+    }
+
+    /// `not-enough-data` is the platform's answer on every `llm` signal: a
+    /// rule may name it on a signal that never lists it, and a signal that
+    /// lists it is refused, naming the signal.
+    #[test]
+    fn not_enough_data_is_matchable_and_not_definable() {
+        let mut doc = typed();
+        doc["classifier"] = json!({ "model": "bedrock/claude-opus-5" });
+        doc["routing"]["rules"] =
+            json!([{ "match": { "complexity": ["not-enough-data"] }, "tier": "t3" }]);
+        let report = validate(doc.clone());
+        assert!(report.ok, "{report:?}");
+
+        let mut seed = serde_json::to_value(crate::signal::Signals::seed()).unwrap();
+        seed[1]["values"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "not-enough-data", "description": ""}));
+        doc["signals"] = seed;
+        match refusal(doc) {
+            ValidationError::InvalidSignal { signal, message } => {
+                assert_eq!(signal.as_deref(), Some("complexity"));
+                assert!(message.contains("reserved"), "{message}");
+            }
+            other => panic!("expected InvalidSignal, got {other:?}"),
         }
     }
 

@@ -65,6 +65,8 @@ Reading the transcript:
   - substantial: multi-file, design decisions needed, but bounded
   - open-ended: ambiguous scope, exploratory, will iterate
 
+- not-enough-data (any signal above): the ask points at something (a PR, a ticket, an issue, a file) whose contents decide this, and they aren't in the conversation yet. Don't use it when the words are enough.
+
 Rules:
 1. "yes", "ok", "continue", "looks good" are continuations, not new work: classify them as the work they continue.
 2. For a subagent entry, classify based on the task it was given.

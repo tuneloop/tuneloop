@@ -171,6 +171,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "039_task_progress",
         include_str!("../../../migrations/039_task_progress.sql"),
     ),
+    (
+        "040_recheck_attempt",
+        include_str!("../../../migrations/040_recheck_attempt.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -196,6 +200,23 @@ pub const RECORD_CLASSIFICATION: &str = "update requests set
      classifier_cost_usd = $9,
      classifier_ms = $10
  where id = $1 and classifier_status = 'running'";
+
+/// A re-run's write-back on a continuation (`router labels`, over a turn short
+/// of data): the same columns, on a row nothing has asked about. One a live
+/// re-run already answered keeps what routing was told; the evidence below
+/// still records this answer. Parameters as [`RECORD_CLASSIFICATION`].
+pub const RECORD_RERUN: &str = "update requests set
+     signals = case when $2::jsonb is null then signals
+                    else coalesce(signals, '{}'::jsonb) || $2::jsonb end,
+     classifier_fingerprint = $3,
+     classifier_status = $4,
+     classifier_error = $5,
+     classifier_model = $6,
+     classifier_input_tokens = $7,
+     classifier_output_tokens = $8,
+     classifier_cost_usd = $9,
+     classifier_ms = $10
+ where id = $1 and classifier_status is null and turn_kind = 'continuation'";
 
 /// Append what a classification asked and got back: the summary above is the
 /// latest answer, this is every answer. A re-run after an extractor change is
@@ -282,6 +303,56 @@ pub struct ClaimedTurn {
     pub blob: Option<String>,
     pub path: String,
     pub headers: serde_json::Value,
+}
+
+/// One turn of a session as stored ([`Store::labelled_turns`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredTurn {
+    /// The request that opened it: a developer's ask, or a subagent's spawn.
+    pub opener: String,
+    /// What this question answered on the opener, with its header signals.
+    pub labels: Option<crate::signal::Labels>,
+    /// Its continuations on its own lineage, in order.
+    pub continuations: Vec<StoredContinuation>,
+}
+
+/// A continuation of a stored turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredContinuation {
+    /// What a re-run reads: its body, the route that served it, its headers.
+    pub row: ClaimedTurn,
+    /// What this question answered on it, when it did. Never its header
+    /// values, which every row records whether or not it was asked: those
+    /// are the opener's ([`StoredTurn::labels`]).
+    pub labels: Option<crate::signal::Labels>,
+    /// Whether this question has asked about it at all, answered or not.
+    pub asked: bool,
+}
+
+impl StoredTurn {
+    /// The turn's label: its **last** classification under this question.
+    ///
+    /// The opener's, unless a re-run on a continuation answered since
+    /// (docs/classifier-not-enough-data.md §5): the ask was a pointer, and the
+    /// re-run read what it pointed at. So `not-enough-data` is never what a
+    /// turn ends up labelled while a later answer exists. The opener's header
+    /// signals stay: they are facts about the request, which a re-run does not
+    /// answer.
+    pub fn label(&self) -> Option<crate::signal::Labels> {
+        let latest = self
+            .continuations
+            .iter()
+            .rev()
+            .find_map(|continuation| continuation.labels.as_ref());
+        match latest {
+            None => self.labels.clone(),
+            Some(latest) => {
+                let mut labels = self.labels.clone().unwrap_or_default();
+                labels.extend(latest.clone());
+                Some(labels)
+            }
+        }
+    }
 }
 
 /// Whether the request `requests` names is part of the session it names: a
@@ -606,6 +677,8 @@ impl Store {
         all.push(&record.org_id);
         all.push(&remedies_applied);
         all.push(&record.key_id);
+        let recheck_attempt = record.recheck_attempt.map(|attempt| attempt as i32);
+        all.push(&recheck_attempt);
 
         let written =
             self.client
@@ -754,11 +827,38 @@ impl Store {
         fingerprint: &str,
         headers: &[String],
     ) -> Result<std::collections::BTreeMap<String, Option<crate::signal::Labels>>, StoreError> {
+        Ok(self
+            .labelled_turns(org_id, session_id, fingerprint, headers)
+            .await?
+            .into_iter()
+            .map(|turn| {
+                let label = turn.label();
+                (turn.opener, label)
+            })
+            .collect())
+    }
+
+    /// A session's turns as stored: each request that opened one, with its
+    /// labels under `fingerprint` (and its `headers` signals), and the
+    /// continuations that followed it on its own lineage, in order.
+    ///
+    /// What [`Store::turn_labels`] folds, and what the re-run pass of `router
+    /// labels` walks: a turn short of data is classified again on its
+    /// continuations, and a continuation this question already answered -- a
+    /// live re-run, or an earlier pass -- is not asked again.
+    pub async fn labelled_turns(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        fingerprint: &str,
+        headers: &[String],
+    ) -> Result<Vec<StoredTurn>, StoreError> {
         let rows = self
             .client
             .query(
                 &format!(
-                    "select r.id,
+                    "select r.id, r.agent_id, r.turn_kind, r.request_blob, r.path,
+                            r.record -> 'request_headers',
                             nullif(
                                 coalesce(
                                     case when r.classifier_fingerprint = $3
@@ -770,37 +870,81 @@ impl Store {
                                       order by c.created_at desc, c.id desc
                                       limit 1),
                                     '{{}}'::jsonb)
-                                || coalesce((select jsonb_object_agg(h.key, h.value)
-                                               from jsonb_each(r.signals) h
-                                              where h.key = any($4)),
-                                            '{{}}'::jsonb),
-                                '{{}}'::jsonb)
+                                -- A continuation's labels are this question's
+                                -- answer on it and nothing else: every row
+                                -- records its header values, asked or not, and
+                                -- those are the opener's to give.
+                                - case when r.turn_kind = 'continuation' then $4::text[]
+                                       else '{{}}'::text[] end
+                                || case when r.turn_kind = 'continuation' then '{{}}'::jsonb
+                                        else coalesce((select jsonb_object_agg(h.key, h.value)
+                                                         from jsonb_each(r.signals) h
+                                                        where h.key = any($4)),
+                                                      '{{}}'::jsonb) end,
+                                '{{}}'::jsonb),
+                            (r.classifier_fingerprint = $3
+                                 and r.classifier_status is not null
+                                 and r.classifier_status <> 'running')
+                             or exists (select 1 from classifications c
+                                         where c.request_id = r.id and c.fingerprint = $3)
                        from requests r
                       where r.org_id = $1
                         and r.session_id = $2
                         and {}
-                        and r.turn_kind in ('user', 'subagent')",
+                        and r.turn_kind in ('user', 'subagent', 'continuation')
+                      order by r.received_at, r.id",
                     part_of_its_session("r")
                 ),
                 &[&org_id, &session_id, &fingerprint, &headers],
             )
             .await
             .map_err(StoreError::Query)?;
-        let mut labels = std::collections::BTreeMap::new();
+
+        let mut turns: Vec<StoredTurn> = Vec::new();
+        // The open turn on each lineage, by index into `turns`.
+        let mut open: std::collections::HashMap<Option<String>, usize> =
+            std::collections::HashMap::new();
         for row in &rows {
-            let signals =
-                match row.get::<_, Option<serde_json::Value>>(1) {
+            let id: String = row.get(0);
+            let lineage: Option<String> = row.get(1);
+            let kind: Option<String> = row.get(2);
+            let labels =
+                match row.get::<_, Option<serde_json::Value>>(6) {
                     Some(signals) => Some(serde_json::from_value(signals).map_err(|source| {
                         StoreError::Labels {
-                            id: row.get(0),
+                            id: id.clone(),
                             source,
                         }
                     })?),
                     None => None,
                 };
-            labels.insert(row.get(0), signals);
+            if kind.as_deref() == Some("continuation") {
+                // A continuation before any turn on its lineage continues
+                // nothing this session holds.
+                if let Some(&index) = open.get(&lineage) {
+                    turns[index].continuations.push(StoredContinuation {
+                        row: ClaimedTurn {
+                            id,
+                            blob: row.get(3),
+                            path: row.get(4),
+                            headers: row
+                                .get::<_, Option<serde_json::Value>>(5)
+                                .unwrap_or(serde_json::Value::Null),
+                        },
+                        labels,
+                        asked: row.get(7),
+                    });
+                }
+                continue;
+            }
+            open.insert(lineage, turns.len());
+            turns.push(StoredTurn {
+                opener: id,
+                labels,
+                continuations: Vec::new(),
+            });
         }
-        Ok(labels)
+        Ok(turns)
     }
 
     /// Hand back rows a previous run of *this organization's* worker claimed
@@ -1346,15 +1490,16 @@ insert into requests (
     classifier_input_tokens, classifier_output_tokens, classifier_cost_usd,
     failover_ms, failover_status,
     -- Appended, not placed beside `key_prefix` where it belongs logically.
-    -- The parameter list below is a 34-element array followed by 35 `push`
+    -- The parameter list below is a 34-element array followed by 36 `push`
     -- calls, so a column inserted anywhere but the end renumbers every
-    -- placeholder after it by hand -- across a `values` list of 69 that are
+    -- placeholder after it by hand -- across a `values` list of 70 that are
     -- matched to their columns by position alone and by nothing the compiler
     -- can check. Append is the one edit that cannot silently shift a value
     -- into the wrong column; every column since has been added here.
     org_id,
     remedies_applied,
-    key_id
+    key_id,
+    recheck_attempt
 ) values (
     $1, $2, $3,
     $4, $5, $6, $7, $8, $9,
@@ -1376,7 +1521,8 @@ insert into requests (
     $65, $66,
     $67,
     $68,
-    $69
+    $69,
+    $70
 )
 on conflict (id) do nothing
 ";
@@ -1417,9 +1563,9 @@ mod tests {
         );
     }
 
-    /// `INSERT` matches values to columns by **position alone**, over 69 of
+    /// `INSERT` matches values to columns by **position alone**, over 70 of
     /// them, with nothing the compiler can check in between: `insert` builds a
-    /// 34-element array and then pushes 35 more, and the statement lists its
+    /// 34-element array and then pushes 36 more, and the statement lists its
     /// columns in a separate string entirely.
     ///
     /// The failure this guards is quiet. A column added in the middle shifts
@@ -1945,6 +2091,25 @@ mod postgres_backed {
             )
             .await
             .expect("queueing a turn");
+    }
+
+    /// 040's column: which re-run a mid-turn re-decision acted on, and null on
+    /// every other row.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_redecision_records_the_attempt_that_resolved_it() {
+        let (store, _schema) = migrated().await;
+        let mut redecided = crate::spool::tests::record("redecided", 1_791_564_306_161);
+        redecided.recheck_attempt = Some(2);
+        let plain = crate::spool::tests::record("plain", 1_791_564_306_162);
+        for record in [&redecided, &plain] {
+            assert!(store.insert(record, None, None).await.expect("inserts"));
+        }
+        let select = "select recheck_attempt from requests where id = $1";
+        for (id, expected) in [("redecided", Some(2)), ("plain", None)] {
+            let row = store.client.query_one(select, &[&id]).await.unwrap();
+            assert_eq!(row.get::<_, Option<i32>>(0), expected, "{id}");
+        }
     }
 
     /// 025's column, written by `insert` from the record: what was applied, in
@@ -3109,11 +3274,15 @@ mod postgres_backed {
             .turn_labels("org_alpha", "s1", "fp_now", &[])
             .await
             .expect("reading labels");
+        // `tool_loop` is a continuation, so it is no turn of its own. But this
+        // question answered it -- a re-run -- and a turn's label is its last
+        // classification (docs/classifier-not-enough-data.md §5), so the turn
+        // it continues takes it.
         let expected: std::collections::BTreeMap<String, Option<crate::signal::Labels>> = [
             ("routed", Some("coding:plan")),
             ("asked_again", Some("coding:debug")),
             ("failed_again", None),
-            ("not_asked_again", None),
+            ("not_asked_again", Some("coding:plan")),
         ]
         .into_iter()
         .map(|(id, task_type)| {
@@ -3124,6 +3293,197 @@ mod postgres_backed {
         })
         .collect();
         assert_eq!(labels, expected);
+    }
+
+    /// A turn's label is its last classification under this question: a
+    /// re-run on a continuation, live or offline, replaces what the ask was
+    /// labelled -- `not-enough-data` included -- and only on its own lineage.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_turns_label_is_its_last_classification() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        let continuing = |id: &'static str, agent: Option<&'static str>| {
+            let store = &store;
+            async move {
+                store
+                    .client
+                    .execute(
+                        "update requests set turn_kind = 'continuation', agent_id = $2
+                          where id = $1",
+                        &[&id, &agent],
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        for (id, age) in [
+            ("pointer", 600),
+            ("c1", 500),
+            ("c2", 400),
+            ("spawned", 350),
+            ("sub_c1", 300),
+            ("c3", 250),
+            ("next", 200),
+        ] {
+            queued_in(&store, id, "org_alpha", "s1", age).await;
+        }
+        continuing("c1", None).await;
+        continuing("c2", None).await;
+        continuing("c3", None).await;
+        continuing("sub_c1", Some("thread-2")).await;
+        store
+            .client
+            .execute(
+                "update requests set turn_kind = 'subagent', agent_id = 'thread-2'
+                  where id = 'spawned'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let short =
+            serde_json::json!({"task_type": "coding:review", "complexity": "not-enough-data"});
+        let resolved =
+            serde_json::json!({"task_type": "coding:review", "complexity": "substantial"});
+        answered(&store, "pointer", "ok", Some("fp_now"), Some(short.clone())).await;
+        // c2 was re-run live; c3 offline, under this question too -- but as
+        // evidence only, its row having been asked under another.
+        answered(&store, "c2", "ok", Some("fp_now"), Some(short)).await;
+        answered(
+            &store,
+            "c3",
+            "ok",
+            Some("fp_before"),
+            Some(serde_json::json!({"task_type": "other"})),
+        )
+        .await;
+        evidence(&store, "c3", "fp_now", "ok", Some(resolved)).await;
+        // The subagent's own re-run says nothing about the main thread's turn.
+        answered(
+            &store,
+            "spawned",
+            "ok",
+            Some("fp_now"),
+            Some(serde_json::json!({"task_type": "coding:explore"})),
+        )
+        .await;
+        answered(
+            &store,
+            "sub_c1",
+            "ok",
+            Some("fp_now"),
+            Some(serde_json::json!({"task_type": "coding:debug"})),
+        )
+        .await;
+
+        let labels = store
+            .turn_labels("org_alpha", "s1", "fp_now", &[])
+            .await
+            .unwrap();
+        let task = |id: &str| {
+            labels[id]
+                .as_ref()
+                .and_then(|l| l.get("task_type"))
+                .cloned()
+        };
+        let complexity = |id: &str| {
+            labels[id]
+                .as_ref()
+                .and_then(|l| l.get("complexity"))
+                .cloned()
+        };
+        assert_eq!(complexity("pointer").as_deref(), Some("substantial"));
+        assert_eq!(task("spawned").as_deref(), Some("coding:debug"));
+        assert_eq!(labels["next"], None);
+        assert_eq!(labels.len(), 3, "continuations are not turns: {labels:?}");
+
+        // What the worker re-runs from: each turn's continuations in order,
+        // with whether this question has already asked about them.
+        let turns = store
+            .labelled_turns("org_alpha", "s1", "fp_now", &[])
+            .await
+            .unwrap();
+        let pointer = turns.iter().find(|t| t.opener == "pointer").unwrap();
+        let asked: Vec<(&str, bool)> = pointer
+            .continuations
+            .iter()
+            .map(|c| (c.row.id.as_str(), c.asked))
+            .collect();
+        assert_eq!(asked, [("c1", false), ("c2", true), ("c3", true)]);
+        assert_eq!(pointer.continuations[0].row.path, "/v1/messages");
+    }
+
+    /// Every row records its header signals, asked or not. A continuation
+    /// carrying one and never classified is no answer: the turn's label is
+    /// still the re-run that resolved it, with the opener's header values.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_header_only_continuation_does_not_hide_the_rerun_that_resolved_its_turn() {
+        let (store, _schema) = migrated().await;
+        org(&store, "org_alpha").await;
+        for (id, age) in [("pointer", 600), ("c1", 500), ("c2", 400)] {
+            queued_in(&store, id, "org_alpha", "s1", age).await;
+        }
+        store
+            .client
+            .execute(
+                "update requests set turn_kind = 'continuation' where id in ('c1', 'c2')",
+                &[],
+            )
+            .await
+            .unwrap();
+        answered(
+            &store,
+            "pointer",
+            "ok",
+            Some("fp_now"),
+            Some(serde_json::json!({
+                "task_type": "coding:review", "complexity": "not-enough-data", "repo": "acme/api"
+            })),
+        )
+        .await;
+        answered(
+            &store,
+            "c1",
+            "ok",
+            Some("fp_now"),
+            Some(serde_json::json!({
+                "task_type": "coding:review", "complexity": "substantial", "repo": "acme/api"
+            })),
+        )
+        .await;
+        // Never asked: the header value is all its row holds.
+        store
+            .client
+            .execute(
+                "update requests set classifier_status = null, classifier_fingerprint = null,
+                     signals = '{\"repo\": \"acme/api\"}'::jsonb
+                 where id = 'c2'",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let headers = ["repo".to_string()];
+        let labels = store
+            .turn_labels("org_alpha", "s1", "fp_now", &headers)
+            .await
+            .unwrap();
+        let pointer = labels["pointer"].as_ref().expect("labelled");
+        assert_eq!(
+            pointer.get("complexity").map(String::as_str),
+            Some("substantial")
+        );
+        assert_eq!(pointer.get("repo").map(String::as_str), Some("acme/api"));
+
+        let turns = store
+            .labelled_turns("org_alpha", "s1", "fp_now", &headers)
+            .await
+            .unwrap();
+        let c2 = &turns[0].continuations[1];
+        assert_eq!(c2.row.id, "c2");
+        assert_eq!(c2.labels, None, "no answer, only a header value");
+        assert!(!c2.asked);
     }
 
     /// A header signal's value is a fact about the request, not an answer to a

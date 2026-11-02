@@ -480,6 +480,12 @@ describe('where auto sent traffic, and how it decided', () => {
       costUsd: 1.0, costBasis: 'billed',
       signals: { task_type: 'coding:plan', complexity: 'substantial' },
     })
+    // A pointer ask: classified, short of the contents that decide it.
+    await capture({
+      orgId: org, receivedAt: t(3.5), ...opus, routeReason: 'not_enough_data',
+      costUsd: 0.4, costBasis: 'billed',
+      signals: { task_type: 'coding:review', complexity: 'not-enough-data' },
+    })
     // Inherited, and labelled afterwards by the queue worker: a label, but
     // not a decision.
     await capture({
@@ -501,8 +507,8 @@ describe('where auto sent traffic, and how it decided', () => {
 
   it('counts routed traffic only, and sums its cost whatever the basis', async () => {
     const { auto } = (await usage(owner, AUTO)).json()
-    expect(auto.requests).toBe(6)
-    expect(auto.costUsd).toBeCloseTo(2.1, 9)
+    expect(auto.requests).toBe(7)
+    expect(auto.costUsd).toBeCloseTo(2.5, 9)
   })
 
   it('shares it out by tier and by model', async () => {
@@ -510,19 +516,19 @@ describe('where auto sent traffic, and how it decided', () => {
     expect(auto.byTier).toEqual([
       { tier: 't1', requests: 3, costUsd: expect.closeTo(0.3, 9) },
       { tier: 't2', requests: 1, costUsd: expect.closeTo(0.3, 9) },
-      { tier: 't3', requests: 2, costUsd: expect.closeTo(1.5, 9) },
+      { tier: 't3', requests: 3, costUsd: expect.closeTo(1.9, 9) },
     ])
     expect(auto.byModel).toEqual([
       { tier: 't1', model: 'claude-haiku-4-5', requests: 3, costUsd: expect.closeTo(0.3, 9) },
       { tier: 't2', model: 'claude-sonnet-5', requests: 1, costUsd: expect.closeTo(0.3, 9) },
-      { tier: 't3', model: 'claude-opus-5', requests: 2, costUsd: expect.closeTo(1.5, 9) },
+      { tier: 't3', model: 'claude-opus-5', requests: 3, costUsd: expect.closeTo(1.9, 9) },
     ])
   })
 
   it('says how each request was decided', async () => {
     const { auto } = (await usage(owner, AUTO)).json()
     // The fallback is in none of them.
-    expect(auto.decisions).toEqual({ ruleMatched: 1, noRule: 1, inherited: 3 })
+    expect(auto.decisions).toEqual({ ruleMatched: 1, noRule: 1, notEnoughData: 1, inherited: 3 })
   })
 
   it('distributes signals over decisions, not requests', async () => {
@@ -530,10 +536,12 @@ describe('where auto sent traffic, and how it decided', () => {
     // label -- when the worker wrote one -- would count a decision twice.
     const { auto } = (await usage(owner, AUTO)).json()
     expect(auto.signals).toEqual([
+      { signal: 'complexity', value: 'not-enough-data', decisions: 1 },
       { signal: 'complexity', value: 'substantial', decisions: 1 },
       { signal: 'complexity', value: 'trivial', decisions: 1 },
       { signal: 'task_type', value: 'coding:explore', decisions: 1 },
       { signal: 'task_type', value: 'coding:plan', decisions: 1 },
+      { signal: 'task_type', value: 'coding:review', decisions: 1 },
     ])
   })
 })

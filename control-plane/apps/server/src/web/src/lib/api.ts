@@ -176,6 +176,9 @@ export interface Vocabulary {
   /** `llm` and `header`. An organization's signals themselves are its own
    * rows -- the rules editor's chips come from the draft. */
   method: string[]
+  /** The answer every `llm` signal has besides the organization's own values
+   * (`not-enough-data`): a rule may name it, a signal may not list it. */
+  reserved_signal_value: string
   /** What a blank classifier prompt means, to show and to revert to. */
   classifier_defaults: { system_prompt: string; user_template: string }
   wire: string[]
@@ -320,6 +323,10 @@ export interface RoutingRow {
   /** Null is the gateway's default template. */
   classifierSystemPrompt: string | null
   classifierUserTemplate: string | null
+  /** A turn short of data is re-run on every `every`th continuation, at most
+   * `max` times -- always. Null is the gateway's own number (2, and 3). */
+  classifierRecheckEvery: number | null
+  classifierRecheckMax: number | null
 }
 
 export interface VersionRow {
@@ -535,7 +542,7 @@ export interface UsageAuto {
   byTier: Array<{ tier: string; requests: number; costUsd: number }>
   byModel: Array<{ tier: string; model: string; requests: number; costUsd: number }>
   /** Three of `route_reason`'s values; need not sum to `requests`. */
-  decisions: { ruleMatched: number; noRule: number; inherited: number }
+  decisions: { ruleMatched: number; noRule: number; notEnoughData: number; inherited: number }
   /** Over decisions, not requests. */
   signals: Array<{ signal: string; value: string; decisions: number }>
   /** An estimate; the store's `AutoSavings` says how it is made. */

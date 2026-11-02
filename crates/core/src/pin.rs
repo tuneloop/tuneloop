@@ -111,6 +111,30 @@ pub struct Pin {
     /// summarised away. The one-way part of the ratchet is [`Pin::model`] —
     /// the size is free to fall.
     pub context_tokens: Option<u64>,
+    /// The turn this decision was taken for is short of data, and is being
+    /// classified again on its continuations (docs/classifier-not-enough-data.md
+    /// §3). `None` on every other pin, which is nearly all of them.
+    ///
+    /// On the pin because the pin is per lineage and shared across replicas:
+    /// whichever gateway serves the next continuation sees it.
+    pub recheck: Option<RecheckState>,
+}
+
+/// An open recheck: which decision it belongs to, and how far it has got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecheckState {
+    /// The request that took the decision -- its capture id. A re-run's labels
+    /// land only while the pin still holds this decision, so one that comes
+    /// back after the developer has asked something new cannot relabel the new
+    /// ask's turn.
+    pub turn: String,
+    /// The highest attempt that has reported, answered or not. See
+    /// [`crate::recheck::Recheck::due`].
+    pub attempts: u32,
+    /// The last re-run answered every rule-read signal, and no decision has
+    /// acted on it yet: the next continuation decides again on
+    /// [`Pin::signals`], which now holds those labels.
+    pub resolved: bool,
 }
 
 impl Pin {
@@ -175,6 +199,57 @@ pub trait PinTable: Send + Sync {
         ttl_ms: u64,
         now_ms: u64,
     ) -> Result<(), TableError>;
+
+    /// [`Self::read`], with what [`Self::replace`] compares against.
+    async fn read_stored(&self, key: &PinKey, now_ms: u64) -> Result<Option<Stored>, TableError>;
+
+    /// Write `pin` in place of `expected`, to expire at `expires_at_ms`, only
+    /// if the key still holds exactly the value that was read. `Ok(false)`
+    /// when anything was written since, or it expired; nothing is written.
+    ///
+    /// For a write that changes a decision someone else may be changing at the
+    /// same moment: a continuation's refresh, and the labels a re-run brings
+    /// back (docs/classifier-not-enough-data.md §3). Two gateways' writers can
+    /// each read a pin and write it back; with a plain [`Self::write`], the
+    /// second undoes the first, whether that first was a sibling's refresh, a
+    /// re-run's labels, or the developer's next decision. A decision itself is
+    /// still [`Self::write`]: it is the newest thing the lineage asked.
+    async fn replace(
+        &self,
+        key: &PinKey,
+        expected: &Stored,
+        pin: &Pin,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, TableError>;
+}
+
+/// A pin as one read found it, for [`PinTable::replace`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub pin: Pin,
+    /// When it expires: a write that keeps the pin's lifetime passes it back.
+    pub expires_at_ms: u64,
+    /// The value exactly as stored, which is what `replace` compares. Two
+    /// writes of the same pin at different moments differ here, by expiry.
+    value: String,
+}
+
+impl Stored {
+    /// Read off a stored value, or `None` for anything [`decode`] misses on.
+    pub(crate) fn of(value: String, now_ms: u64) -> Option<Self> {
+        let (pin, expires_at_ms) = decode_expiring(&value, now_ms)?;
+        Some(Self {
+            pin,
+            expires_at_ms,
+            value,
+        })
+    }
+
+    /// The value `replace` compares against.
+    pub(crate) fn value(&self) -> &str {
+        &self.value
+    }
 }
 
 /// How long a decision taken on this request should hold.
@@ -229,19 +304,41 @@ const MIN_PIN_TTL_MS: u64 = 5 * 60 * 1000;
 /// Both directions land on `PinMissed` and re-decide, which is exactly what this
 /// module says an unreadable value must do. Any future field takes a new tag for
 /// the same reason.
+///
+/// # v5: an open recheck
+///
+/// A pin with an open [`RecheckState`] is written as v5: the v4 value, then
+/// `:{turn_len}:{turn}:{attempts}:{0|1}`. Every other pin is still written as
+/// v4, so during a rolling deploy the previous build misses only on the turns
+/// being rechecked -- a turn short of data on an organization that turned
+/// re-runs on -- rather than on every lineage at once. This build reads both.
 pub(crate) fn encode(pin: &Pin, expires_at_ms: u64) -> String {
     let size = pin
         .context_tokens
         .map(|n| n.to_string())
         .unwrap_or_default();
+    let version = if pin.recheck.is_some() {
+        VERSION_RECHECK
+    } else {
+        VERSION
+    };
     let mut value = format!(
-        "{VERSION}:{expires_at_ms}:{}:{}:{size}:{}",
+        "{version}:{expires_at_ms}:{}:{}:{size}:{}",
         pin.model.len(),
         pin.model,
         pin.signals.len()
     );
     for (name, label) in &pin.signals {
         value.push_str(&format!(":{}:{name}:{}:{label}", name.len(), label.len()));
+    }
+    if let Some(recheck) = &pin.recheck {
+        value.push_str(&format!(
+            ":{}:{}:{}:{}",
+            recheck.turn.len(),
+            recheck.turn,
+            recheck.attempts,
+            u8::from(recheck.resolved)
+        ));
     }
     value
 }
@@ -251,6 +348,9 @@ pub(crate) fn encode(pin: &Pin, expires_at_ms: u64) -> String {
 /// misreading — see [`encode`].
 const VERSION: &str = "v4";
 
+/// v4 with an open recheck after the pairs. See [`encode`].
+const VERSION_RECHECK: &str = "v5";
+
 /// The inverse, returning `None` for anything this cannot read.
 ///
 /// A value we cannot parse is treated as a **miss**, not as a pin to some
@@ -259,9 +359,19 @@ const VERSION: &str = "v4";
 /// covers a rolling deploy, which is the realistic way two spellings coexist —
 /// and see [`encode`] for why that needs a version tag to actually hold.
 pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
-    let rest = value.strip_prefix(VERSION)?.strip_prefix(':')?;
+    decode_expiring(value, now_ms).map(|(pin, _)| pin)
+}
+
+/// [`decode`], with the expiry the value carries.
+fn decode_expiring(value: &str, now_ms: u64) -> Option<(Pin, u64)> {
+    let (rechecking, rest) = match value.strip_prefix(VERSION) {
+        Some(rest) => (false, rest),
+        None => (true, value.strip_prefix(VERSION_RECHECK)?),
+    };
+    let rest = rest.strip_prefix(':')?;
     let (expires, rest) = rest.split_once(':')?;
-    if now_ms >= expires.parse::<u64>().ok()? {
+    let expires_at_ms = expires.parse::<u64>().ok()?;
+    if now_ms >= expires_at_ms {
         return None;
     }
 
@@ -305,8 +415,9 @@ pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
     };
     let (count, mut rest) = number(rest);
     let count: usize = count.parse().ok()?;
-    // The pairs follow the count's separator; with none, nothing may.
-    if count == 0 && value.ends_with(':') {
+    // The pairs follow the count's separator; with none, nothing may -- on
+    // v4. On v5 the recheck follows it instead.
+    if count == 0 && !rechecking && value.ends_with(':') {
         return None;
     }
     let mut signals = Labels::new();
@@ -325,6 +436,29 @@ pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
         }
         rest = after;
     }
+    let recheck = if rechecking {
+        // With no pairs, `rest` is already past the count's separator.
+        let after = if count == 0 { rest } else { sep(rest)? };
+        let (turn, after) = take(after)?;
+        let (attempts, after) = number(sep(after)?);
+        let (resolved, after) = number(after);
+        if turn.is_empty() || !after.is_empty() {
+            return None;
+        }
+        rest = "";
+        Some(RecheckState {
+            turn: turn.to_string(),
+            attempts: attempts.parse().ok()?,
+            resolved: match resolved {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            },
+        })
+    } else {
+        None
+    };
+
     // Consumed exactly. A leftover tail is a value this build does not
     // understand, and v3's greedy tail is the history of what reading one
     // anyway costs.
@@ -332,11 +466,15 @@ pub(crate) fn decode(value: &str, now_ms: u64) -> Option<Pin> {
         return None;
     }
 
-    Some(Pin {
-        model: model.to_string(),
-        signals,
-        context_tokens,
-    })
+    Some((
+        Pin {
+            model: model.to_string(),
+            signals,
+            context_tokens,
+            recheck,
+        },
+        expires_at_ms,
+    ))
 }
 
 /// The pins one gateway has written, in memory.
@@ -372,6 +510,32 @@ impl PinStore {
         self.entries.retain(|_, (_, expires)| *expires > now_ms);
         self.entries
             .insert(key.clone(), (encode(pin, expires_at_ms), expires_at_ms));
+    }
+
+    pub fn read_stored(&self, key: &PinKey, now_ms: u64) -> Option<Stored> {
+        self.entries
+            .get(key)
+            .and_then(|(value, _)| Stored::of(value.clone(), now_ms))
+    }
+
+    /// See [`PinTable::replace`].
+    pub fn replace(
+        &mut self,
+        key: &PinKey,
+        expected: &Stored,
+        pin: &Pin,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> bool {
+        let holds = self
+            .entries
+            .get(key)
+            .is_some_and(|(value, expires)| value == expected.value() && *expires > now_ms);
+        if !holds || expires_at_ms <= now_ms {
+            return false;
+        }
+        self.write(key, pin, expires_at_ms - now_ms, now_ms);
+        true
     }
 
     /// How many lineages currently hold a decision. For the replay's report.
@@ -432,6 +596,23 @@ impl PinTable for LocalPins {
         self.lock().write(key, pin, ttl_ms, now_ms);
         Ok(())
     }
+
+    async fn read_stored(&self, key: &PinKey, now_ms: u64) -> Result<Option<Stored>, TableError> {
+        Ok(self.lock().read_stored(key, now_ms))
+    }
+
+    async fn replace(
+        &self,
+        key: &PinKey,
+        expected: &Stored,
+        pin: &Pin,
+        expires_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, TableError> {
+        Ok(self
+            .lock()
+            .replace(key, expected, pin, expires_at_ms, now_ms))
+    }
 }
 
 #[cfg(test)]
@@ -466,7 +647,72 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             context_tokens: size,
+            recheck: None,
         }
+    }
+
+    /// A conditional write lands only over the value it read: once anything
+    /// else has written the key, it writes nothing and says so. And it keeps
+    /// the expiry it is given, so a write that is not a refresh can leave the
+    /// pin's lifetime alone.
+    #[tokio::test]
+    async fn a_replace_lands_only_over_the_value_it_read() {
+        let pins = LocalPins::new();
+        let key = key("sess-a", None);
+        pins.write(&key, &pin("bedrock-claude-opus-5"), 10 * MINUTE, 0)
+            .await
+            .unwrap();
+        let read = pins.read_stored(&key, 1).await.unwrap().expect("pinned");
+        assert_eq!(read.pin, pin("bedrock-claude-opus-5"));
+        assert_eq!(read.expires_at_ms, 10 * MINUTE);
+
+        // Another writer gets there first.
+        pins.write(&key, &pin("bedrock-claude-haiku-4-5"), 10 * MINUTE, 2)
+            .await
+            .unwrap();
+        let landed = pins
+            .replace(
+                &key,
+                &read,
+                &pin("bedrock-claude-sonnet-5"),
+                read.expires_at_ms,
+                3,
+            )
+            .await
+            .unwrap();
+        assert!(!landed);
+        assert_eq!(
+            pins.read(&key, 4).await.unwrap(),
+            Some(pin("bedrock-claude-haiku-4-5")),
+            "the other writer's pin stands"
+        );
+
+        let again = pins.read_stored(&key, 5).await.unwrap().expect("pinned");
+        assert!(pins
+            .replace(
+                &key,
+                &again,
+                &pin("bedrock-claude-sonnet-5"),
+                again.expires_at_ms,
+                6
+            )
+            .await
+            .unwrap());
+        let now = pins.read_stored(&key, 7).await.unwrap().expect("pinned");
+        assert_eq!(now.pin, pin("bedrock-claude-sonnet-5"));
+        assert_eq!(now.expires_at_ms, again.expires_at_ms, "its lifetime kept");
+
+        // Nothing to replace once it has expired.
+        assert!(!pins
+            .replace(
+                &key,
+                &now,
+                &pin("bedrock-claude-opus-5"),
+                20 * MINUTE,
+                10 * MINUTE + 2
+            )
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -585,6 +831,48 @@ mod tests {
         let encoded = encode(&pin, 1_757_000_300_000);
         assert_eq!(decode(&encoded, 1_757_000_000_000), Some(pin.clone()));
         assert_eq!(pin.label("task_type"), Some("coding:plan"));
+    }
+
+    /// A turn short of data carries its recheck on the pin, where every
+    /// replica sees it. Only such a pin takes the new tag: one with nothing
+    /// open is still exactly what the previous build reads.
+    #[test]
+    fn an_open_recheck_round_trips_and_only_it_takes_the_new_tag() {
+        let mut open = labelled(
+            "bedrock-claude-opus-5",
+            &[
+                ("task_type", "coding:review"),
+                ("complexity", "not-enough-data"),
+            ],
+            Some(1_000),
+        );
+        assert!(encode(&open, 100).starts_with("v4:"));
+        open.recheck = Some(RecheckState {
+            turn: "req:with:colons".into(),
+            attempts: 2,
+            resolved: true,
+        });
+        let encoded = encode(&open, 100);
+        assert!(encoded.starts_with("v5:"), "{encoded}");
+        assert_eq!(decode(&encoded, 0), Some(open.clone()));
+
+        let bare = Pin {
+            model: "m".into(),
+            recheck: Some(RecheckState {
+                turn: "r1".into(),
+                attempts: 0,
+                resolved: false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(decode(&encode(&bare, 100), 0), Some(bare));
+
+        // Consumed exactly, as v4 is: a tail this build does not know, or a
+        // recheck under a tag that has none, is a miss.
+        assert_eq!(decode(&format!("{encoded}:x"), 0), None);
+        assert_eq!(decode(&encoded.replacen("v5", "v4", 1), 0), None);
+        let resolved_as_two = format!("{}:2", encoded.strip_suffix(":1").expect("resolved last"));
+        assert_eq!(decode(&resolved_as_two, 0), None);
     }
 
     #[test]

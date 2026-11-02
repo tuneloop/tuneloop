@@ -48,6 +48,7 @@
  */
 import { z } from 'zod'
 import type { BareAliasFallback } from './rows'
+import { RESERVED_SIGNAL_VALUE } from './schema'
 import type { Vocabulary } from './validator'
 
 /**
@@ -159,7 +160,12 @@ const signalEntry = z
       .array(
         z
           .object({
-            name: z.string().trim().min(1).max(64),
+            name: z
+              .string()
+              .trim()
+              .min(1)
+              .max(64)
+              .refine((v) => v !== RESERVED_SIGNAL_VALUE, `\`${RESERVED_SIGNAL_VALUE}\` is reserved`),
             description: z.string().max(500).optional(),
           })
           .strict(),
@@ -206,6 +212,14 @@ const classifierEntry = z
     timeout_ms: z.number().int().min(100).max(60_000).optional(),
     system_prompt: z.string().max(50_000).optional(),
     user_template: z.string().max(10_000).optional(),
+    // What it leaves out stays the gateway's own number (`crates/core/src/recheck.rs`).
+    recheck: z
+      .object({
+        every: z.number().int().min(1).max(50).optional(),
+        max: z.number().int().min(1).max(10).optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
 
@@ -262,6 +276,9 @@ export interface ImportedRouting {
   classifierUserTemplate: string | null
   /** Null when the document does not say. See migration 012. */
   useSubscriptionModelsFirst: boolean | null
+  /** Null is the gateway's own number. See migration 013. */
+  classifierRecheckEvery: number | null
+  classifierRecheckMax: number | null
   tiers: Array<{ tierId: string; options: Array<{ model: string }> }>
   rules: Array<{
     tierId: string
@@ -491,6 +508,8 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
         classifierSystemPrompt: doc.classifier?.system_prompt ?? null,
         classifierUserTemplate: doc.classifier?.user_template ?? null,
         useSubscriptionModelsFirst: ladder!.use_subscription_models_first ?? null,
+        classifierRecheckEvery: doc.classifier?.recheck?.every ?? null,
+        classifierRecheckMax: doc.classifier?.recheck?.max ?? null,
         tiers: ladder!.tiers.map((tier) => ({
           tierId: tier.id,
           options: tier.options.map((option) => ({ model: option.model })),

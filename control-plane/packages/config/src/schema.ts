@@ -201,6 +201,15 @@ export function ruleSchema(vocabulary: Vocabulary) {
     })
 }
 
+/**
+ * The answer every `llm` signal has besides the organization's own values:
+ * the classifier was not shown what decides it (docs/classifier-not-enough-data.md).
+ * The platform's, so an organization may name it in a rule and never list it
+ * as a value. The gateway refuses one at publish too; this says so at the form.
+ * The editor reads the same name from the vocabulary (`reserved_signal_value`).
+ */
+export const RESERVED_SIGNAL_VALUE = 'not-enough-data'
+
 export const signalSchema = z
   .object({
     name: signalName,
@@ -214,7 +223,11 @@ export const signalSchema = z
             .trim()
             .min(1)
             .max(64)
-            .refine((v) => !v.includes('*'), '`*` is the glob character in a rule'),
+            .refine((v) => !v.includes('*'), '`*` is the glob character in a rule')
+            .refine(
+              (v) => v !== RESERVED_SIGNAL_VALUE,
+              `\`${RESERVED_SIGNAL_VALUE}\` is reserved: every llm signal already answers it, when what decides the answer is not in the conversation yet`,
+            ),
           description: z.string().max(500).default(''),
         }),
       )
@@ -263,6 +276,9 @@ export const routingSchema = z.object({
   classifierTimeoutMs: z.number().int().min(100).max(60_000).default(1_200),
   /** Null leaves it to the gateway's compiler. See migration 012. */
   useSubscriptionModelsFirst: z.boolean().nullable().default(null),
+  /** Null is the gateway's own number (2, and 3). See migration 013. */
+  classifierRecheckEvery: z.number().int().min(1).max(50).nullable().default(null),
+  classifierRecheckMax: z.number().int().min(1).max(10).nullable().default(null),
 })
 
 /**

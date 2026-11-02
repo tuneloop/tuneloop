@@ -12,6 +12,7 @@ import type { Vocabulary } from './validator'
 
 const vocabulary: Vocabulary = {
   method: ['llm', 'header'],
+  reserved_signal_value: 'not-enough-data',
   classifier_defaults: { system_prompt: '{{signals}}', user_template: '{{conversation}}' },
   harness_prompt: ['security_monitor', 'conversation_title'],
   wire: ['anthropic_messages', 'openai_responses', 'openai_chat_completions'],
@@ -163,7 +164,18 @@ describe('sections', () => {
     expect(routing).toMatchObject({
       classifierModel: 'bedrock-claude-haiku-4-5',
       classifierTimeoutMs: 1200,
+      classifierRecheckEvery: null,
+      classifierRecheckMax: null,
     })
+  })
+
+  it('reads `classifier.recheck`, keeping what it leaves out as the gateway default', () => {
+    const ladder = { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] }
+    const defaults = plan({ routing: ladder, classifier: { model: 'h', recheck: { max: 2 } } }).routing
+    expect(defaults).toMatchObject({ classifierRecheckEvery: null, classifierRecheckMax: 2 })
+    const stated = plan({ routing: ladder, classifier: { model: 'h', recheck: { every: 4, max: 1 } } }).routing
+    expect(stated).toMatchObject({ classifierRecheckEvery: 4, classifierRecheckMax: 1 })
+    expect(() => plan({ routing: ladder, classifier: { model: 'h', recheck: { every: 0 } } })).toThrow(ImportRefused)
   })
 
   it('reads hand-written aliases, and replaces them only when the document has the section', () => {
@@ -296,6 +308,17 @@ describe('routing', () => {
     ])
     expect(routing!.classifierUserTemplate).toBe('{{conversation}}')
     expect(routing!.classifierSystemPrompt).toBeNull()
+  })
+
+  it('refuses a signal value the platform reserves', () => {
+    const ladder = { model_id: 'auto', default_tier: 't1', tiers: [{ id: 't1', options: [{ model: 'm' }] }] }
+    expect(() =>
+      plan({
+        signals: [{ name: 'domain', method: 'llm', values: [{ name: 'billing' }, { name: 'not-enough-data' }] }],
+        routing: ladder,
+        classifier: { model: 'h' },
+      }),
+    ).toThrow(ImportRefused)
   })
 
   it('refuses `signals:` with no ladder to use them', () => {

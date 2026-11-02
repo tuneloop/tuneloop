@@ -59,6 +59,18 @@ def test_an_unlabelled_turn_continues_its_task_and_those_before_any_label_open_t
     assert spans(got) == [("main", "r0", "r2", 3, "coding:plan"), ("main", "r3", "r3", 1, "coding:debug")]
 
 
+def test_not_enough_data_is_not_labelled_yet_never_a_type_of_its_own():
+    """A pointer ask still short of data after its re-runs: it continues the
+    task it falls in, as an unlabelled turn does, and counts toward no
+    majority. A type of its own would cut a false task at every pointer."""
+    s = session(says("plan the migration", "r1"), says("review PR 85", "r2"), says("ok, apply it", "r3"))
+    got = segment(s, {"r1": labelled("coding:plan", "not-enough-data"),
+                      "r2": labelled("not-enough-data", "not-enough-data"),
+                      "r3": labelled("coding:plan", "substantial")}, SIGNALS)
+    assert spans(got) == [("main", "r1", "r3", 3, "coding:plan")]
+    assert got[0].labels["complexity"] == "substantial"
+
+
 def test_what_a_rewind_left_is_not_segmented():
     s = session(says("add the endpoint", "r1"), says("explain the cache instead", "r2", abandoned=True),
                 says("and its test", "r3"))

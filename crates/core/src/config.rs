@@ -762,6 +762,12 @@ pub struct Classifier {
     /// [`crate::classify::DEFAULT_USER_TEMPLATE`].
     #[serde(default)]
     pub user_template: Option<String>,
+    /// When to classify a turn short of data again on its continuations
+    /// ([`crate::recheck`]). Always on: absent is the seeded schedule, every
+    /// 2nd continuation and at most 3 times, and this moves only the numbers.
+    /// Only a turn labelled `not-enough-data` is ever re-run.
+    #[serde(default)]
+    pub recheck: crate::recheck::Recheck,
 }
 
 /// The top of §4's 700–1200ms budget for a Haiku classification, which is the
@@ -1385,6 +1391,7 @@ mod tests {
                 timeout_ms: 1_200,
                 system_prompt: None,
                 user_template: None,
+                recheck: Default::default(),
             })
         );
     }
@@ -1415,6 +1422,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stated.classifier.unwrap().timeout_ms, 400);
+    }
+
+    /// Re-runs are what a classifier does, not something an organization
+    /// turns on: absent is the seeded schedule, and `recheck:` only moves its
+    /// numbers. Nothing that existed before changes, because only a turn
+    /// labelled `not-enough-data` is ever re-run.
+    #[test]
+    fn classifier_reruns_are_on_at_a_seeded_schedule() {
+        let with = |classifier: &str| {
+            Config::from_yaml(&format!("{classifier}{}", sample()), "test")
+                .map(|config| config.classifier.unwrap().recheck)
+        };
+        assert_eq!(
+            with("classifier:\n  model: bedrock-claude-haiku-4-5\n").unwrap(),
+            crate::recheck::Recheck::default()
+        );
+        let stated =
+            with("classifier:\n  model: bedrock-claude-haiku-4-5\n  recheck: {every: 3}\n")
+                .unwrap();
+        assert_eq!((stated.every.get(), stated.max.get()), (3, 3));
+        assert!(
+            with("classifier:\n  model: bedrock-claude-haiku-4-5\n  recheck: {every: 0}\n")
+                .is_err()
+        );
     }
 
     // ---- A realistic configuration -------------------------------------

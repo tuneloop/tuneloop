@@ -314,6 +314,11 @@ function AutoRouting({ auto }: { auto: UsageAuto }) {
             <Tile label="Rule matched" value={compact(d.ruleMatched)} sub="a routing rule picked the tier" />
             <Tile label="No rule matched" value={compact(d.noRule)} sub="classified, sent to the default tier" />
             <Tile
+              label="Not enough data"
+              value={compact(d.notEnoughData)}
+              sub="the ask pointed at something not yet read; sent to the default tier"
+            />
+            <Tile
               label="Inherited"
               value={compact(d.inherited)}
               sub={`${percent(d.inherited, auto.requests)} of requests reused the session's decision`}

@@ -39,12 +39,12 @@
 use std::sync::Arc;
 
 use tuneloop_core::cache::{self, CacheScope, PrefixTable};
-use tuneloop_core::pin::{pin_ttl_ms, Pin, PinKey, PinTable};
+use tuneloop_core::pin::{pin_ttl_ms, Pin, PinKey, PinTable, RecheckState};
 use tuneloop_core::record::Usage;
 use tuneloop_core::routing::{PinLookup, Probe};
 use tuneloop_core::turn::{self, Turn};
 
-use crate::capture::Captured;
+use crate::capture::{Captured, PinRecheck};
 
 /// What the router would have decided. Every field lands on the capture
 /// record and is read by nothing else.
@@ -98,6 +98,7 @@ impl RoutingShadow {
     /// zero in every replay, and no bug in the table at all.
     pub async fn decide(&self, captured: &Captured, usage: &Usage) -> ShadowDecision {
         if !carries_a_decision(captured) {
+            self.land_after_failure(captured).await;
             return ShadowDecision::default();
         }
         let in_flight = &captured.in_flight;
@@ -184,7 +185,13 @@ impl RoutingShadow {
         // Only a turn that pins writes one, and `pins()` is now
         // `User | Subagent`: a subagent has its own key, so it governs its own
         // continuations instead of leaving every one of them to the default.
-        if read.turn.pins() && !anonymous {
+        //
+        // And a continuation that decided again on labels a re-run resolved
+        // (docs/classifier-not-enough-data.md §4): a decision like theirs, on
+        // the lineage's own key, so it writes like one -- the model it chose
+        // and the labels it chose on, with nothing left to settle.
+        let redecided = matches!(in_flight.recheck, Some(PinRecheck::Redecided { .. }));
+        if (read.turn.pins() || redecided) && !anonymous {
             let pin = Pin {
                 // The gateway model id this request was served on: the routed
                 // model where R2 chose one, and the client's own name
@@ -213,6 +220,16 @@ impl RoutingShadow {
                 // How much conversation the provider just read, for the next
                 // turn to be measured against before its own body is parsed.
                 context_tokens: context_tokens(usage),
+                // A turn decided short of data opens a recheck keyed on this
+                // request, so a re-run's answer can tell whether the pin still
+                // holds the decision it was asked about.
+                recheck: matches!(in_flight.recheck, Some(PinRecheck::Open)).then(|| {
+                    RecheckState {
+                        turn: in_flight.id.clone(),
+                        attempts: 0,
+                        resolved: false,
+                    }
+                }),
             };
             if let Err(error) = self
                 .pins
@@ -242,7 +259,7 @@ impl RoutingShadow {
             // reads a prefix of its own, so it is no evidence the developer's
             // cache is live. Letting the security monitor refresh would keep a
             // decision alive on a conversation that had gone quiet.
-            if let Some(pin) = existing.as_ref().and_then(Option::as_ref) {
+            if existing.as_ref().is_some_and(Option::is_some) {
                 // Refreshed onto the model this gateway *decided*, not onto the
                 // one the pin named. On every ordinary turn those are the same
                 // string -- the decision came from the pin -- and the two cases
@@ -272,7 +289,7 @@ impl RoutingShadow {
                 // That is `pins()`'s exclusion, and it must hold on the refresh
                 // path too. Same rule as `mark_health`: an observation about a
                 // model the client chose is not evidence this router may act on.
-                let pin = Pin {
+                let refresh = |pin: &Pin| Pin {
                     model: in_flight
                         .route_model
                         .clone()
@@ -288,12 +305,34 @@ impl RoutingShadow {
                     context_tokens: context_tokens(usage).or(pin.context_tokens),
                     ..pin.clone()
                 };
-                if let Err(error) = self
-                    .pins
-                    .write(&key, &pin, pin_ttl_ms(&anchors), captured.observed_at_ms())
-                    .await
-                {
-                    tracing::warn!(%error, "pin table unavailable on refresh; decision may expire early");
+                let now_ms = captured.observed_at_ms();
+                let lifetime = Lifetime::Renew(pin_ttl_ms(&anchors));
+                match &in_flight.recheck {
+                    // A re-run rode this continuation: its labels land in this
+                    // same write, and only on the decision it was asked about.
+                    // If the developer has asked something new since, that
+                    // decision's own write stands and nothing is written here
+                    // at all -- neither the stale labels nor the stale refresh.
+                    Some(PinRecheck::Ran(rerun)) => {
+                        let labels = in_flight
+                            .classified
+                            .as_ref()
+                            .and_then(|o| o.labels.as_ref());
+                        self.change(&key, now_ms, lifetime, LANDING_TRIES, |current| {
+                            let mut pin = refresh(current);
+                            land_rerun(&mut pin, rerun, labels).then_some(pin)
+                        })
+                        .await;
+                    }
+                    // A plain refresh tries once. If anything was written since
+                    // this read, it was a sibling's refresh, a re-run's labels or
+                    // a new decision; the first already renewed the pin, and the
+                    // other two must not be undone by a write that never saw
+                    // them.
+                    _ => {
+                        self.change(&key, now_ms, lifetime, 1, |current| Some(refresh(current)))
+                            .await;
+                    }
                 }
             }
         }
@@ -362,6 +401,138 @@ impl RoutingShadow {
             },
         }
     }
+}
+
+/// Put a re-run's answer on the pin, if the pin still holds the decision the
+/// re-run was for. Returns whether it does.
+///
+/// The labels go into [`Pin::signals`] beside whatever the decision carried --
+/// a header label is the request's, not the classifier's, and stays. The
+/// recheck then says what is left: resolved, for the next continuation to
+/// decide again on; closed, once the last attempt has reported; or still open.
+/// An attempt that answered nothing still counts, so the schedule moves on.
+/// How long a changed pin lives: renewed by a continuation that inherited it,
+/// or kept as it was by a write that is not evidence the conversation is live.
+#[derive(Clone, Copy)]
+enum Lifetime {
+    Renew(u64),
+    Keep,
+}
+
+/// How many times a re-run's labels are tried against a pin someone else keeps
+/// writing. Each conflict is a write that landed between one read and its
+/// write, milliseconds apart, so a third is already unlikely; past it the labels
+/// are dropped, and the next due round asks again.
+const LANDING_TRIES: usize = 3;
+
+impl RoutingShadow {
+    /// Change the pin as it stands now, through [`PinTable::replace`], so that
+    /// nothing written since this read is undone. `change` says what to write
+    /// over the current pin, or `None` for nothing. On a conflict the pin is
+    /// read and changed again, up to `tries` times.
+    async fn change(
+        &self,
+        key: &PinKey,
+        now_ms: u64,
+        lifetime: Lifetime,
+        tries: usize,
+        change: impl Fn(&Pin) -> Option<Pin>,
+    ) {
+        for _ in 0..tries {
+            let stored = match self.pins.read_stored(key, now_ms).await {
+                Ok(Some(stored)) => stored,
+                // Expired, or never there: nothing to change, and a refresh
+                // must not bring a decision back.
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "pin table unavailable on refresh; decision may expire early");
+                    return;
+                }
+            };
+            let Some(pin) = change(&stored.pin) else {
+                tracing::info!(
+                    "a re-run answered for a decision this lineage has moved past; dropped"
+                );
+                return;
+            };
+            let expires_at_ms = match lifetime {
+                Lifetime::Renew(ttl_ms) => now_ms.saturating_add(ttl_ms),
+                Lifetime::Keep => stored.expires_at_ms,
+            };
+            match self
+                .pins
+                .replace(key, &stored, &pin, expires_at_ms, now_ms)
+                .await
+            {
+                Ok(true) => return,
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, "pin table unavailable on refresh; decision may expire early");
+                    return;
+                }
+            }
+        }
+        tracing::info!("the pin kept changing under this write; dropped");
+    }
+
+    /// A re-run that answered on a request that failed. Its labels and its
+    /// attempt still land, or the client's retry of the same round would pay
+    /// for the same question again. Nothing else changes: a failed request is
+    /// no evidence the conversation is live, so the pin keeps its model, its
+    /// size and its lifetime.
+    async fn land_after_failure(&self, captured: &Captured) {
+        let in_flight = &captured.in_flight;
+        let Some(PinRecheck::Ran(rerun)) = &in_flight.recheck else {
+            return;
+        };
+        if in_flight.lineage.is_anonymous() {
+            return;
+        }
+        let key = PinKey::new(&in_flight.org_id, &in_flight.lineage);
+        let labels = in_flight
+            .classified
+            .as_ref()
+            .and_then(|o| o.labels.as_ref());
+        self.change(
+            &key,
+            captured.observed_at_ms(),
+            Lifetime::Keep,
+            LANDING_TRIES,
+            |current| {
+                let mut pin = current.clone();
+                land_rerun(&mut pin, rerun, labels).then_some(pin)
+            },
+        )
+        .await;
+    }
+}
+
+fn land_rerun(
+    pin: &mut Pin,
+    rerun: &crate::classifier::Rerun,
+    labels: Option<&tuneloop_core::signal::Labels>,
+) -> bool {
+    let Some(open) = pin.recheck.as_ref().filter(|open| open.turn == rerun.turn) else {
+        return false;
+    };
+    // A retry of a round that already reported: the refresh is still worth
+    // writing, the answer is not news.
+    if rerun.attempt <= open.attempts {
+        return true;
+    }
+    if let Some(labels) = labels {
+        pin.signals.extend(labels.clone());
+    }
+    pin.recheck = if rerun.resolved || !rerun.last {
+        Some(RecheckState {
+            turn: rerun.turn.clone(),
+            attempts: rerun.attempt,
+            resolved: rerun.resolved,
+        })
+    } else {
+        None
+    };
+    true
 }
 
 /// Whether a router would have had anything to say about this request.
@@ -727,6 +898,500 @@ mod tests {
             Some("claude-opus-5"),
             "the pin names the model that actually served the turn's opening"
         );
+    }
+
+    // --- re-runs (docs/classifier-not-enough-data.md §3) --------------------
+
+    fn labels(pairs: &[(&str, &str)]) -> tuneloop_core::signal::Labels {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn answered(labels: tuneloop_core::signal::Labels) -> crate::classifier::Outcome {
+        crate::classifier::Outcome {
+            labels: Some(labels),
+            fingerprint: Some("fp".into()),
+            model: "bedrock-claude-haiku-4-5".into(),
+            status: "ok",
+            error: None,
+            took: std::time::Duration::from_millis(900),
+            input_tokens: 9_000,
+            output_tokens: 30,
+            cost_usd: Some(0.009),
+        }
+    }
+
+    /// The opening of a pointer turn, decided short of data, as the request
+    /// path leaves it: labelled, routed, and asking the writer to open a
+    /// recheck. Returns the pin key, the decision's id and its arrival.
+    async fn short_of_data(
+        shadow: &RoutingShadow,
+        session: &http::HeaderMap,
+    ) -> (PinKey, String, u64) {
+        let mut opening = in_flight_from(&ask("review PR 85"), session);
+        opening.route_model = Some("claude-opus-5".to_string());
+        opening.header_labels = labels(&[("repo", "acme/api")]);
+        opening.classified = Some(answered(labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "not-enough-data"),
+        ])));
+        opening.recheck = Some(PinRecheck::Open);
+        let key = PinKey::new(TENANT, &opening.lineage);
+        let id = opening.id.clone();
+        let start = opening.received_at_ms;
+        shadow
+            .decide(&exchange(opening, 200, 500), &usage(0, 1_000))
+            .await;
+        (key, id, start)
+    }
+
+    /// A continuation of that turn, carrying a re-run's answer.
+    fn rerun_on(
+        session: &http::HeaderMap,
+        at: u64,
+        rerun: crate::classifier::Rerun,
+        outcome: Option<crate::classifier::Outcome>,
+    ) -> Captured {
+        let mut next = in_flight_from(&tool_result_after("review PR 85"), session);
+        next.received_at_ms = at;
+        next.route_model = Some("claude-opus-5".to_string());
+        next.classified = outcome;
+        next.recheck = Some(PinRecheck::Ran(rerun));
+        exchange(next, 200, 500)
+    }
+
+    #[tokio::test]
+    async fn a_turn_short_of_data_opens_a_recheck_keyed_on_its_decision() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+        let pin = pins.read(&key, start + 1).await.unwrap().expect("pinned");
+        assert_eq!(
+            pin.recheck,
+            Some(RecheckState {
+                turn: id,
+                attempts: 0,
+                resolved: false
+            })
+        );
+        assert_eq!(pin.label("complexity"), Some("not-enough-data"));
+
+        // And a decision with nothing short opens none.
+        let mut plain = in_flight_from(&ask("plan the migration"), &session);
+        plain.received_at_ms = start + 10;
+        shadow
+            .decide(&exchange(plain, 200, 500), &usage(0, 1_000))
+            .await;
+        assert_eq!(
+            pins.read(&key, start + 20).await.unwrap().unwrap().recheck,
+            None
+        );
+    }
+
+    /// The labels land on the pin with the continuation's own refresh, beside
+    /// the header labels the decision carried, and the next continuation finds
+    /// the turn resolved.
+    #[tokio::test]
+    async fn a_rerun_lands_its_labels_on_the_decision_that_asked() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+
+        let resolved = labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "substantial"),
+        ]);
+        let rerun = crate::classifier::Rerun {
+            turn: id.clone(),
+            attempt: 1,
+            last: false,
+            resolved: true,
+        };
+        shadow
+            .decide(
+                &rerun_on(&session, start + 5_000, rerun, Some(answered(resolved))),
+                &usage(1_000, 40_000),
+            )
+            .await;
+
+        let pin = pins
+            .read(&key, start + 6_000)
+            .await
+            .unwrap()
+            .expect("pinned");
+        assert_eq!(pin.label("complexity"), Some("substantial"));
+        assert_eq!(
+            pin.label("repo"),
+            Some("acme/api"),
+            "a header label is not the re-run's"
+        );
+        assert_eq!(pin.model, "claude-opus-5");
+        assert_eq!(
+            pin.context_tokens,
+            Some(41_000),
+            "refreshed in the same write"
+        );
+        assert_eq!(
+            pin.recheck,
+            Some(RecheckState {
+                turn: id,
+                attempts: 1,
+                resolved: true
+            })
+        );
+    }
+
+    /// The developer asked something new while a re-run was out. Its answer is
+    /// about the old turn: it changes nothing, and neither does the stale
+    /// continuation's refresh.
+    #[tokio::test]
+    async fn a_rerun_that_comes_back_after_a_new_ask_changes_nothing() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+
+        let mut fresh = in_flight_from(&ask("now write the changelog"), &session);
+        fresh.received_at_ms = start + 4_000;
+        fresh.route_model = Some("claude-haiku-4-5".to_string());
+        fresh.classified = Some(answered(labels(&[
+            ("task_type", "writing:doc"),
+            ("complexity", "trivial"),
+        ])));
+        shadow
+            .decide(&exchange(fresh, 200, 500), &usage(0, 2_000))
+            .await;
+        let before = pins
+            .read(&key, start + 4_600)
+            .await
+            .unwrap()
+            .expect("pinned");
+
+        let rerun = crate::classifier::Rerun {
+            turn: id,
+            attempt: 1,
+            last: false,
+            resolved: true,
+        };
+        let stale = labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "substantial"),
+        ]);
+        shadow
+            .decide(
+                &rerun_on(&session, start + 5_000, rerun, Some(answered(stale))),
+                &usage(1_000, 40_000),
+            )
+            .await;
+        assert_eq!(
+            pins.read(&key, start + 4_600).await.unwrap(),
+            Some(before),
+            "the new ask's decision stands as it was written"
+        );
+    }
+
+    /// The cap closes the recheck whatever the last attempt said, and an
+    /// attempt that answered nothing still counts.
+    #[tokio::test]
+    async fn the_last_rerun_closes_the_recheck_and_a_silent_one_still_counts() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+
+        let silent = crate::classifier::Rerun {
+            turn: id.clone(),
+            attempt: 1,
+            last: false,
+            resolved: false,
+        };
+        shadow
+            .decide(
+                &rerun_on(&session, start + 5_000, silent, None),
+                &usage(1_000, 0),
+            )
+            .await;
+        let pin = pins
+            .read(&key, start + 5_600)
+            .await
+            .unwrap()
+            .expect("pinned");
+        assert_eq!(pin.label("complexity"), Some("not-enough-data"));
+        assert_eq!(
+            pin.recheck.as_ref().map(|r| (r.attempts, r.resolved)),
+            Some((1, false))
+        );
+
+        let last = crate::classifier::Rerun {
+            turn: id,
+            attempt: 3,
+            last: true,
+            resolved: false,
+        };
+        let still_short = labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "not-enough-data"),
+        ]);
+        shadow
+            .decide(
+                &rerun_on(&session, start + 9_000, last, Some(answered(still_short))),
+                &usage(1_000, 0),
+            )
+            .await;
+        let pin = pins
+            .read(&key, start + 9_600)
+            .await
+            .unwrap()
+            .expect("pinned");
+        assert_eq!(
+            pin.recheck, None,
+            "three attempts and the turn keeps its labels"
+        );
+        assert_eq!(pin.model, "claude-opus-5");
+    }
+
+    /// A pin table another gateway writes into at the worst moment: once
+    /// armed, the next write of any kind first lands `competing`, between this
+    /// writer's read and its write.
+    #[derive(Default)]
+    struct Interleaved {
+        inner: LocalPins,
+        competing: std::sync::Mutex<Option<(Pin, u64)>>,
+    }
+
+    impl Interleaved {
+        fn arm(&self, pin: Pin, now_ms: u64) {
+            *self.competing.lock().unwrap() = Some((pin, now_ms));
+        }
+
+        async fn land_competing(&self, key: &PinKey) {
+            let competing = self.competing.lock().unwrap().take();
+            if let Some((pin, now_ms)) = competing {
+                self.inner
+                    .write(key, &pin, 10 * 60 * 1000, now_ms)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PinTable for Interleaved {
+        async fn read(
+            &self,
+            key: &PinKey,
+            now_ms: u64,
+        ) -> Result<Option<Pin>, tuneloop_core::cache::TableError> {
+            self.inner.read(key, now_ms).await
+        }
+        async fn write(
+            &self,
+            key: &PinKey,
+            pin: &Pin,
+            ttl_ms: u64,
+            now_ms: u64,
+        ) -> Result<(), tuneloop_core::cache::TableError> {
+            self.land_competing(key).await;
+            self.inner.write(key, pin, ttl_ms, now_ms).await
+        }
+        async fn read_stored(
+            &self,
+            key: &PinKey,
+            now_ms: u64,
+        ) -> Result<Option<tuneloop_core::pin::Stored>, tuneloop_core::cache::TableError> {
+            self.inner.read_stored(key, now_ms).await
+        }
+        async fn replace(
+            &self,
+            key: &PinKey,
+            expected: &tuneloop_core::pin::Stored,
+            pin: &Pin,
+            expires_at_ms: u64,
+            now_ms: u64,
+        ) -> Result<bool, tuneloop_core::cache::TableError> {
+            self.land_competing(key).await;
+            self.inner
+                .replace(key, expected, pin, expires_at_ms, now_ms)
+                .await
+        }
+    }
+
+    fn resolved_review() -> tuneloop_core::signal::Labels {
+        labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "substantial"),
+        ])
+    }
+
+    /// The developer's next decision lands from another gateway between this
+    /// writer reading the pin and writing it back. The re-run's labels are
+    /// about the turn before it, so they are dropped, and the new decision
+    /// stands as written.
+    #[tokio::test]
+    async fn a_rerun_landing_never_undoes_a_decision_written_under_it() {
+        let pins = Arc::new(Interleaved::default());
+        let shadow = RoutingShadow::new(Arc::new(LocalTable::default()), pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+
+        let newer = Pin {
+            model: "claude-haiku-4-5".to_string(),
+            signals: labels(&[("task_type", "writing:doc"), ("complexity", "trivial")]),
+            context_tokens: Some(2_000),
+            recheck: None,
+        };
+        pins.arm(newer.clone(), start + 5_200);
+        let rerun = crate::classifier::Rerun {
+            turn: id,
+            attempt: 1,
+            last: false,
+            resolved: true,
+        };
+        shadow
+            .decide(
+                &rerun_on(
+                    &session,
+                    start + 5_000,
+                    rerun,
+                    Some(answered(resolved_review())),
+                ),
+                &usage(1_000, 40_000),
+            )
+            .await;
+        assert_eq!(pins.read(&key, start + 6_000).await.unwrap(), Some(newer));
+    }
+
+    /// The other way round: a re-run's labels land from another gateway while
+    /// a sibling continuation's refresh is between its read and its write.
+    /// The refresh read the pin before the labels, so it is dropped rather
+    /// than written over them.
+    #[tokio::test]
+    async fn a_refresh_never_undoes_labels_landed_under_it() {
+        let pins = Arc::new(Interleaved::default());
+        let shadow = RoutingShadow::new(Arc::new(LocalTable::default()), pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+
+        let mut landed = pins.read(&key, start + 1).await.unwrap().expect("pinned");
+        landed.signals.extend(resolved_review());
+        landed.recheck = Some(RecheckState {
+            turn: id.clone(),
+            attempts: 1,
+            resolved: true,
+        });
+        pins.arm(landed.clone(), start + 5_200);
+
+        let mut sibling = in_flight_from(&tool_result_after("review PR 85"), &session);
+        sibling.received_at_ms = start + 5_000;
+        sibling.route_model = Some("claude-opus-5".to_string());
+        shadow
+            .decide(&exchange(sibling, 200, 500), &usage(1_000, 40_000))
+            .await;
+
+        let pin = pins
+            .read(&key, start + 6_000)
+            .await
+            .unwrap()
+            .expect("pinned");
+        assert_eq!(pin.label("complexity"), Some("substantial"));
+        assert_eq!(
+            pin.recheck,
+            Some(RecheckState {
+                turn: id,
+                attempts: 1,
+                resolved: true
+            })
+        );
+    }
+
+    /// The request a re-run rode came back 503, and the re-run answered. Its
+    /// labels and its attempt still land, or the client's retry of the same
+    /// round would pay for the same question again. Nothing else is written:
+    /// a failed request is no evidence the conversation is live, so the pin's
+    /// model, size and lifetime stay as they were.
+    #[tokio::test]
+    async fn a_rerun_that_answered_lands_though_its_request_failed() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, id, start) = short_of_data(&shadow, &session).await;
+        let before = pins
+            .read_stored(&key, start + 1)
+            .await
+            .unwrap()
+            .expect("pinned");
+
+        let rerun = crate::classifier::Rerun {
+            turn: id.clone(),
+            attempt: 1,
+            last: false,
+            resolved: true,
+        };
+        let mut failed = rerun_on(
+            &session,
+            start + 5_000,
+            rerun,
+            Some(answered(resolved_review())),
+        );
+        failed.status = 503;
+        shadow.decide(&failed, &usage(0, 0)).await;
+
+        let after = pins
+            .read_stored(&key, start + 6_000)
+            .await
+            .unwrap()
+            .expect("pinned");
+        assert_eq!(after.pin.label("complexity"), Some("substantial"));
+        assert_eq!(
+            after.pin.recheck,
+            Some(RecheckState {
+                turn: id,
+                attempts: 1,
+                resolved: true
+            })
+        );
+        assert_eq!(after.pin.model, before.pin.model);
+        assert_eq!(after.pin.context_tokens, before.pin.context_tokens);
+        assert_eq!(after.expires_at_ms, before.expires_at_ms, "not refreshed");
+    }
+
+    /// A continuation that decided again on resolved labels writes its
+    /// decision as a deciding turn does: the model it chose, the labels it
+    /// chose on, and the recheck closed.
+    #[tokio::test]
+    async fn a_redecision_is_written_as_a_decision() {
+        let pins = Arc::new(LocalPins::new());
+        let shadow = shadow_over(pins.clone());
+        let session = headers(&[("x-claude-code-session-id", "sess-a")]);
+        let (key, _, start) = short_of_data(&shadow, &session).await;
+
+        let resolved = labels(&[
+            ("task_type", "coding:review"),
+            ("complexity", "substantial"),
+        ]);
+        let mut next = in_flight_from(&tool_result_after("review PR 85"), &session);
+        next.received_at_ms = start + 9_000;
+        next.route_model = Some("claude-sonnet-5".to_string());
+        next.recheck = Some(PinRecheck::Redecided {
+            attempt: 1,
+            labels: resolved,
+        });
+        shadow
+            .decide(&exchange(next, 200, 500), &usage(0, 40_000))
+            .await;
+
+        let pin = pins
+            .read(&key, start + 9_600)
+            .await
+            .unwrap()
+            .expect("pinned");
+        assert_eq!(pin.model, "claude-sonnet-5");
+        assert_eq!(pin.label("complexity"), Some("substantial"));
+        assert_eq!(pin.recheck, None, "decided: nothing is left to settle");
     }
 
     /// A request naming no session keys into one slot per organization, shared
@@ -1248,6 +1913,24 @@ mod tests {
                 _: u64,
                 _: u64,
             ) -> Result<(), tuneloop_core::cache::TableError> {
+                Err(tuneloop_core::cache::TableError("no route to host".into()))
+            }
+            async fn read_stored(
+                &self,
+                _: &PinKey,
+                _: u64,
+            ) -> Result<Option<tuneloop_core::pin::Stored>, tuneloop_core::cache::TableError>
+            {
+                Err(tuneloop_core::cache::TableError("no route to host".into()))
+            }
+            async fn replace(
+                &self,
+                _: &PinKey,
+                _: &tuneloop_core::pin::Stored,
+                _: &Pin,
+                _: u64,
+                _: u64,
+            ) -> Result<bool, tuneloop_core::cache::TableError> {
                 Err(tuneloop_core::cache::TableError("no route to host".into()))
             }
         }

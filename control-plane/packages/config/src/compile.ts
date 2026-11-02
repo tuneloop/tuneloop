@@ -120,6 +120,13 @@ export function compile(rows: ConfigRows): CompiledConfig {
       if (routing.classifierUserTemplate !== null) {
         classifier.user_template = routing.classifierUserTemplate
       }
+      // Re-runs are always on. Only the numbers the organization changed are
+      // written; the gateway fills in its own for the rest, so an untouched
+      // row follows the gateway's defaults if they move.
+      const recheck: Record<string, number> = {}
+      if (routing.classifierRecheckEvery !== null) recheck.every = routing.classifierRecheckEvery
+      if (routing.classifierRecheckMax !== null) recheck.max = routing.classifierRecheckMax
+      if (Object.keys(recheck).length > 0) classifier.recheck = recheck
       compiled.classifier = classifier
     }
 

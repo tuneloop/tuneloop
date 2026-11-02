@@ -402,7 +402,7 @@ impl<'a> Coverage<'a> {
         if signal.is_declared() {
             Coverage::Values(
                 signal
-                    .value_names()
+                    .answers()
                     .filter(|v| stated.is_empty() || stated.iter().any(|p| covers(p, v)))
                     .collect(),
             )
@@ -690,6 +690,16 @@ pub enum RouteReason {
     /// ([`Routing::use_subscription_models_first`]). `predicted_model` is what
     /// the rules' tier would have served.
     SubscriptionFirst,
+    /// Classified, and a signal some rule reads came back `not-enough-data`
+    /// with no rule naming it: the ask pointed at something whose contents
+    /// decide the label, and they were not in the conversation yet. Its target
+    /// is the default tier, arbitrated exactly like [`RouteReason::NoRule`]'s.
+    ///
+    /// A reason of its own so these turns can be counted apart from the
+    /// labels an organization simply wrote no rule for: they are the turns a
+    /// re-run on a later continuation exists to settle
+    /// (docs/classifier-not-enough-data.md).
+    NotEnoughData,
 }
 
 impl RouteReason {
@@ -707,6 +717,7 @@ impl RouteReason {
             RouteReason::DefaultTier
                 | RouteReason::RuleMatched
                 | RouteReason::NoRule
+                | RouteReason::NotEnoughData
                 | RouteReason::NoSession
                 | RouteReason::ClassifierSkipped
                 | RouteReason::Inherited
@@ -733,15 +744,17 @@ impl RouteReason {
             RouteReason::TierIncapable => "tier_incapable",
             RouteReason::FellBackInTier => "fell_back_in_tier",
             RouteReason::SubscriptionFirst => "subscription_first",
+            RouteReason::NotEnoughData => "not_enough_data",
         }
     }
 
     /// Every reason, so that "are they all distinct" is a test rather than a
     /// hope and a report can enumerate the column.
-    pub const ALL: [RouteReason; 17] = [
+    pub const ALL: [RouteReason; 18] = [
         RouteReason::DefaultTier,
         RouteReason::RuleMatched,
         RouteReason::NoRule,
+        RouteReason::NotEnoughData,
         RouteReason::Inherited,
         RouteReason::PinMissed,
         RouteReason::PinUnavailable,
@@ -1293,12 +1306,12 @@ impl Routing {
                     // for a glob -- and the same failure either way: a rule
                     // that looks configured, matches nothing and routes
                     // nothing. A header signal declares nothing to ask.
-                    if signal.is_declared() && !signal.value_names().any(|v| covers(name, v)) {
+                    if signal.is_declared() && !signal.answers().any(|v| covers(name, v)) {
                         return Err(RoutingError::UnknownSignalValue {
                             index,
                             signal: signal_name.clone(),
                             name: name.clone(),
-                            known: names(signal.value_names()),
+                            known: names(signal.answers()),
                         });
                     }
                 }
@@ -1377,6 +1390,33 @@ impl Routing {
         self.rules.iter().any(|rule| {
             rule.matches.signals.iter().any(|(name, patterns)| {
                 !patterns.is_empty() && self.signals.get(name).is_some_and(Signal::is_declared)
+            })
+        })
+    }
+
+    /// Whether a signal some rule reads came back
+    /// [`crate::signal::NOT_ENOUGH_DATA`]: the turn a re-run exists for.
+    ///
+    /// Only a rule-read signal counts, the same test [`Routing::reads_llm_signal`]
+    /// makes for skipping the classifier: a signal nothing routes on decides
+    /// nothing whether it is known or not, so not knowing it is no reason to
+    /// ask again. A rule that *names* the answer does not settle it. It says
+    /// where such a turn runs until the contents arrive, and the label it
+    /// would have had is still unknown.
+    pub fn lacks_data(&self, labels: &Labels) -> bool {
+        self.rule_read_llm_signals().any(|signal| {
+            labels.get(signal).map(String::as_str) == Some(crate::signal::NOT_ENOUGH_DATA)
+        })
+    }
+
+    /// The `llm` signals at least one rule states, by name.
+    fn rule_read_llm_signals(&self) -> impl Iterator<Item = &str> {
+        self.signals.llm().map(|s| s.name.as_str()).filter(|name| {
+            self.rules.iter().any(|rule| {
+                rule.matches
+                    .signals
+                    .get(*name)
+                    .is_some_and(|patterns| !patterns.is_empty())
             })
         })
     }
@@ -1553,7 +1593,19 @@ impl Routing {
             }
         };
 
-        let (target, matched) = self.by_rules(labels.as_ref(), None, models, demands);
+        let (mut target, matched) = self.by_rules(labels.as_ref(), None, models, demands);
+        // The default tier for a label no rule names, as for any unmatched
+        // label -- recorded apart when the label was a rule-read signal's
+        // `not-enough-data`. Only where the rules' own answer was `no_rule`: a
+        // fallback within the default tier keeps the reason that says so.
+        if !matched
+            && target.reason == RouteReason::NoRule
+            && labels
+                .as_ref()
+                .is_some_and(|labels| self.lacks_data(labels))
+        {
+            target.reason = RouteReason::NotEnoughData;
+        }
         if !matched && labels.is_none() {
             // **Nothing was labelled, so nothing is asking us to move** -- §8's
             // rule that unknown defaults to hold. A labelled turn that no rule
@@ -4331,6 +4383,104 @@ tiers:
         );
         assert_eq!(unlabelled.model, "bedrock-claude-haiku-4-5");
         assert_eq!(unlabelled.reason, RouteReason::DefaultTier);
+    }
+
+    /// A rule-read signal the classifier could not answer from the ask goes
+    /// where any unmatched label goes, and the row says which of the two it
+    /// was: these turns are the ones a re-run exists for.
+    #[test]
+    fn a_turn_short_of_data_takes_the_default_tier_and_says_so() {
+        use crate::signal::NOT_ENOUGH_DATA;
+        let routing = routing(TIERS);
+        let route = routing.resolve(asked(NOT_ENOUGH_DATA, Incumbent::None), &priced, &nothing());
+        assert_eq!(route.tier, "t3", "the default tier is the safe tier");
+        assert_eq!(route.reason, RouteReason::NotEnoughData);
+        assert_eq!(route.reason.as_str(), "not_enough_data");
+
+        // No rule in TIERS reads `complexity`, so not knowing it decides
+        // nothing: the turn is an ordinary unmatched label, or a matched one.
+        let unread = routing.resolve(
+            asked_at("coding:debug", NOT_ENOUGH_DATA, Incumbent::None),
+            &priced,
+            &nothing(),
+        );
+        assert_eq!(unread.reason, RouteReason::NoRule);
+        let matched = routing.resolve(
+            asked_at("coding:plan", NOT_ENOUGH_DATA, Incumbent::None),
+            &priced,
+            &nothing(),
+        );
+        assert_eq!(matched.reason, RouteReason::RuleMatched);
+
+        let labels = |task: &str, complexity: &str| {
+            Labels::from([
+                ("task_type".to_string(), task.to_string()),
+                ("complexity".to_string(), complexity.to_string()),
+            ])
+        };
+        assert!(routing.lacks_data(&labels(NOT_ENOUGH_DATA, "routine")));
+        assert!(!routing.lacks_data(&labels("coding:debug", NOT_ENOUGH_DATA)));
+        assert!(!routing.lacks_data(&labels("coding:debug", "routine")));
+    }
+
+    /// A rule may name it, like any value the classifier can answer -- and an
+    /// unstated signal covers it too, so a rule on it overlaps every rule that
+    /// leaves that signal open.
+    #[test]
+    fn a_rule_may_name_not_enough_data() {
+        let named = routing(
+            r#"
+model_id: tuneloop-auto
+default_tier: t3
+tiers:
+  - id: t1
+    options: [{model: bedrock-claude-haiku-4-5}]
+  - id: t2
+    options: [{model: bedrock-claude-sonnet-5}]
+  - id: t3
+    options: [{model: bedrock-claude-opus-5}]
+rules:
+  - match: {complexity: [trivial]}
+    tier: t1
+  - match: {complexity: [not-enough-data]}
+    tier: t2
+"#,
+        );
+        let route = named.resolve(
+            asked_at("coding:review", "not-enough-data", Incumbent::None),
+            &priced,
+            &nothing(),
+        );
+        assert_eq!(route.tier, "t2");
+        assert_eq!(route.reason, RouteReason::RuleMatched);
+        assert!(
+            named.lacks_data(&Labels::from([(
+                "complexity".to_string(),
+                "not-enough-data".to_string()
+            )])),
+            "a rule naming it says where the turn runs meanwhile, not what it is"
+        );
+
+        let error = check_error(
+            r#"
+model_id: tuneloop-auto
+default_tier: t3
+tiers:
+  - id: t1
+    options: [{model: bedrock-claude-haiku-4-5}]
+  - id: t3
+    options: [{model: bedrock-claude-opus-5}]
+rules:
+  - match: {task_type: [coding:review]}
+    tier: t1
+  - match: {complexity: [not-enough-data]}
+    tier: t3
+"#,
+        );
+        assert!(
+            matches!(error, RoutingError::AmbiguousRules { .. }),
+            "a review short of data is covered by both: {error:?}"
+        );
     }
 
     /// The other half: on a ladder whose default is not its top tier, a label
