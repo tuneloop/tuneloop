@@ -740,7 +740,7 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        environment agent and the grader. The candidate needs a model inside its
        sandbox, so egress to the gateway on a key of its own. Then a
        seeded-defect run of the verifier (enterprise's "Evaluating the
-       pipeline").
+       pipeline"). Planned in [task-replay.md](task-replay.md).
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.
