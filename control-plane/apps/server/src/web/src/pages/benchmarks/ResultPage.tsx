@@ -6,10 +6,11 @@
  * environment bore on the run, the analysis); the replay as one timeline (each
  * message the user sent, what the candidate did, where the environment
  * answered a call, the simulated user's decision after each run); the changes;
- * each agent run, and the settings. The judge's comparisons come with judging.
+ * each agent run, and the settings; the judge's comparisons with other sides
+ * on the same task, each from this side's view.
  */
 import { useEffect, useRef, useState } from 'react'
-import { ApiError, cells as cellsApi, type CellCheck, type CellResult, type TaskBlob } from '@/lib/api'
+import { ApiError, cells as cellsApi, type CellCheck, type CellComparison, type CellResult, type TaskBlob } from '@/lib/api'
 import { Alert } from '@/components/ui/misc'
 import { renderMd } from '@/sessions/markdown'
 import { transcriptBlocks, wireBlocks, type TurnMarks } from '@/sessions/drawer'
@@ -17,6 +18,7 @@ import { decisionHtml, envBadges, replayTimeline, type EnvEntry, type SimDecisio
 import '@/sessions/sessions.css'
 import { cn } from '@/lib/utils'
 import { DiffView } from './DiffView'
+import { SideName } from './Judging'
 import { HARNESS_NAMES } from './RunDialog'
 import {
   OnThisPage,
@@ -126,6 +128,7 @@ export function ResultPage({
         <OnThisPage
           sections={[
             ['bmGrade', 'Grade'],
+            ...(r.comparisons.length ? ([['bmJudge', 'Judge']] as Array<[string, string]>) : []),
             ['bmReplay', 'Replay'],
             ['bmChanges', 'Changes'],
             ['bmRuns', 'Runs and settings'],
@@ -165,6 +168,12 @@ export function ResultPage({
       >
         <Grade grade={grade} checks={r.checks} />
       </Section>
+
+      {r.comparisons.length ? (
+        <Section id="bmJudge" title="Judge" sub={plural(r.comparisons.length, 'comparison')}>
+          <Comparisons list={r.comparisons} />
+        </Section>
+      ) : null}
 
       <Section id="bmReplay" title="Replay" sub={replaySub(d)}>
         <Replay cell={r} />
@@ -439,6 +448,75 @@ function Counted({ name, items }: { name: string; items: Any[] }) {
         </table>
       </TableCard>
     </div>
+  )
+}
+
+// ---- The judge ---------------------------------------------------------------
+
+/** The judge's preference, from this side's view. */
+const PREF: Record<string, [string, 'good' | 'mid' | 'bad' | 'none']> = {
+  clearly: ['clearly better', 'good'],
+  slightly: ['slightly better', 'good'],
+  tie: ['tie', 'none'],
+  slightly_other: ['slightly worse', 'mid'],
+  clearly_other: ['clearly worse', 'bad'],
+}
+
+function Comparisons({ list }: { list: CellComparison[] }) {
+  return (
+    <TableCard>
+      <table className="w-full border-collapse text-[13px]">
+        <thead>
+          <tr>
+            <th className={th}>Against</th>
+            <th className={th}>This one</th>
+            <th className={th}>Judge</th>
+            <th className={th}>Why</th>
+          </tr>
+        </thead>
+        <tbody>
+          {list.map((c) => {
+            const [text, tone] = PREF[c.preference ?? ''] ?? ['—', 'none' as const]
+            return (
+              <tr key={c.id} className="align-top [&:last-child>td]:border-b-0">
+                <td className={td}>
+                  <SideName side={c.other} />
+                </td>
+                <td className={td}>
+                  <span title={`this result was ${c.side} in the judge’s reading`}>
+                    <Pill tone={tone}>{text}</Pill>
+                  </span>
+                </td>
+                <td className={cn(td, 'font-mono text-[12px]')}>{c.judgeModel}</td>
+                <td className={td}>
+                  <details>
+                    <summary className="cursor-pointer">
+                      {(c.analysis ?? '').slice(0, 220)}
+                      {(c.analysis ?? '').length > 220 ? '…' : ''}
+                    </summary>
+                    <div className="mt-1.5 flex flex-col gap-1.5">
+                      <Prose text={c.analysis ?? ''} />
+                      {Object.entries(c.criteria ?? {}).map(([k, v]) => (
+                        <div key={k} className="text-[12.5px]">
+                          <b>{words(k)}</b>
+                          {v.preference ? (
+                            <span className="text-muted-fg">
+                              {' '}
+                              ({v.preference === 'tie' ? 'tie' : v.preference === c.side ? 'this one' : 'the other'})
+                            </span>
+                          ) : null}
+                          : {v.evidence}
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </TableCard>
   )
 }
 

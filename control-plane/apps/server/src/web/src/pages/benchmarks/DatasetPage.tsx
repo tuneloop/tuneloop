@@ -1,23 +1,25 @@
 /**
  * One dataset (enterprise's `replay/datasets.ts` `paintDataset`, in the
- * control plane's look): its header with "Run models", then Composition and
- * Tasks over its frozen tasks, its Runs, then Mining, ours alone. Routing and
- * the leaderboard come with judging (docs/task-replay.md §11), above
- * Composition as in enterprise; the Tasks table takes a column per model then,
- * on its right. The page is read again while mining or a run is live.
+ * control plane's look): its header with "Run models" and, once sides are
+ * rated, the verdict beneath; then Routing, Quality vs. cost and the
+ * Leaderboard (docs/task-replay.md §11); Composition and Tasks over its frozen
+ * tasks, the Tasks table a heatmap with a score column per side; its Runs; then
+ * Mining, ours alone. The page is read again while mining or a run is live.
  *
- * A complexity filter in the header keeps Composition and Tasks to one
- * complexity; a chip in Composition keeps Tasks to one type, or one type and
- * complexity. Mining is every task's, unfiltered.
+ * A complexity filter in the header keeps the chart, the leaderboard,
+ * Composition and Tasks to one complexity; a chip in Composition keeps Tasks to
+ * one type, or one type and complexity. Routing and Mining are every task's.
  */
 import { useEffect, useState } from 'react'
-import { ApiError, datasets as datasetsApi, type DatasetDetail, type DatasetTask } from '@/lib/api'
+import { ApiError, datasets as datasetsApi, type DatasetDetail, type DatasetReplay, type DatasetTask } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Chip } from '@/components/ui/chip'
 import { Alert } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { cn } from '@/lib/utils'
 import { Spent, busy, mining, progress } from './DatasetList'
+import { Leaderboard, QualityCost, RoutingSection, Verdict, heat, judged, view, type RouteSettings, type View } from './Judging'
+import { shortNames } from './sides'
 import { MiningSection } from './Mining'
 import { RunDialog } from './RunDialog'
 import { RunsTable, liveRun } from './Runs'
@@ -72,6 +74,7 @@ export function DatasetPage({
   const [cx, setCx] = useState('')
   const [filter, setFilter] = useState<Filter>(NONE)
   const [running, setRunning] = useState(false)
+  const [route, setRoute] = useState<Partial<RouteSettings>>({})
   // Bumped to read the page again now, after a run is started, cancelled or resumed.
   const [reads, setReads] = useState(0)
 
@@ -130,7 +133,10 @@ export function DatasetPage({
     )
   }
 
-  const { dataset: d, tasks, progress: standing, runs } = detail
+  const { dataset: d, tasks, progress: standing, runs, replay } = detail
+  const v = view(replay, cx)
+  const rated = v.sides.length > 0
+  const names = sideNames(replay)
   const liveRuns = runs.filter(liveRun)
   const levels = [...new Set(tasks.map((t) => t.complexity).filter((c): c is string => Boolean(c)))].sort(
     complexityOrder,
@@ -159,6 +165,7 @@ export function DatasetPage({
                 {liveRuns.reduce((n, r) => n + r.cells, 0)} cells
               </button>
             ) : null,
+            rated ? plural(v.sides.length, 'model') : null,
             <>
               <Spent d={d} /> spent
             </>,
@@ -167,8 +174,16 @@ export function DatasetPage({
           ]}
         />
         {mining(d.status) ? <div className="text-[12.5px] text-muted-fg">{progress(d)}</div> : null}
+        {rated ? <Verdict rows={replay.routing} settings={route} names={names} /> : null}
         <OnThisPage
           sections={[
+            ...(rated
+              ? ([
+                  ['bmRouting', 'Routing'],
+                  ['bmQuality', 'Quality vs. cost'],
+                  ['bmLeaderboard', 'Leaderboard'],
+                ] as Array<[string, string]>)
+              : []),
             ['bmComposition', 'Composition'],
             ['bmTasks', 'Tasks'],
             ['bmRuns', 'Runs'],
@@ -197,6 +212,24 @@ export function DatasetPage({
       {failure && !transient(failure) ? <Alert>{failure.message}</Alert> : null}
       {d.error ? <Alert>{d.status === 'failed' ? d.error : `Retrying after: ${d.error}`}</Alert> : null}
 
+      {rated ? (
+        <>
+          <Section
+            id="bmRouting"
+            title="Routing"
+            sub={replay.routing.length ? plural(judged(replay.routing, route).routes.length, 'rule') : undefined}
+          >
+            <RoutingSection rows={replay.routing} settings={route} onSettings={setRoute} names={names} />
+          </Section>
+          <Section id="bmQuality" title="Quality vs. cost" sub="up and left is better">
+            <QualityCost v={v} />
+          </Section>
+          <Section id="bmLeaderboard" title="Leaderboard" sub="sortable · click a header">
+            <Leaderboard v={v} />
+          </Section>
+        </>
+      ) : null}
+
       <Section id="bmComposition" title="Composition" sub={tasks.length ? 'frozen tasks, by type and complexity' : undefined}>
         {inCx.length ? (
           <Composition tasks={inCx} filter={filter} onFilter={setFilter} />
@@ -219,11 +252,13 @@ export function DatasetPage({
               </button>
             </>
           ) : inCx.length ? (
-            'frozen, oldest first'
+            rated ? 'each side’s own score · click one to open it' : 'frozen, oldest first'
           ) : undefined
         }
       >
-        {shown.length ? <TaskTable tasks={shown} onOpen={onOpenTask} /> : null}
+        {shown.length ? (
+          <TaskTable tasks={shown} onOpen={onOpenTask} v={v} scores={replay.scores} onResult={onOpenResult} />
+        ) : null}
       </Section>
 
       <Section id="bmRuns" title="Runs" sub={runs.length ? 'newest first' : undefined}>
@@ -291,11 +326,33 @@ function Composition({
   )
 }
 
+/** Each side's short name, for the verdict and the rules: the model's own, and its harness where one model runs in two. */
+function sideNames(replay: DatasetReplay): Map<string, string> {
+  const keys = [...new Set(replay.routing.flatMap((r) => [r.baseline, r.candidate]))]
+  return shortNames(keys)
+}
+
 /**
- * One row per frozen task; a row opens it. Per-model score columns attach on
- * the right once replays exist (enterprise's heatmap).
+ * One row per frozen task; a row opens it. Once sides are rated, a score
+ * column per side on the right (enterprise's heatmap): its latest graded cell's
+ * own score, the best in the row boxed, and a click opens that result.
  */
-function TaskTable({ tasks, onOpen }: { tasks: DatasetTask[]; onOpen: (t: DatasetTask) => void }) {
+function TaskTable({
+  tasks,
+  onOpen,
+  v,
+  scores,
+  onResult,
+}: {
+  tasks: DatasetTask[]
+  onOpen: (t: DatasetTask) => void
+  v: View
+  scores: DatasetReplay['scores']
+  onResult: (cell: string, task: string) => void
+}) {
+  const names = shortNames(v.sides)
+  // A heatmap keeps to the task and its scores; the rest of a task is on its page.
+  const heatmap = v.sides.length > 0
   return (
     <TableCard>
       <table className="w-full border-collapse text-[13.5px]">
@@ -304,10 +361,22 @@ function TaskTable({ tasks, onOpen }: { tasks: DatasetTask[]; onOpen: (t: Datase
             <th className={th}>Task</th>
             <th className={th}>Type</th>
             <th className={th}>Complexity</th>
-            <th className={th}>Repo</th>
-            <th className={th}>Span</th>
-            <th className={th}>Verdict</th>
-            <th className={th}>Frozen</th>
+            {heatmap ? null : (
+              <>
+                <th className={th}>Repo</th>
+                <th className={th}>Span</th>
+                <th className={th}>Verdict</th>
+                <th className={th}>Frozen</th>
+              </>
+            )}
+            {v.sides.map((s) => (
+              <th key={s} className={cn(th, 'text-center')} title={s}>
+                <span className="inline-flex items-center gap-1 normal-case tracking-normal">
+                  <span className="inline-block h-2 w-2 rounded-full" style={{ background: v.colors.get(s) }} />
+                  {names.get(s)}
+                </span>
+              </th>
+            ))}
           </tr>
         </thead>
         <tbody>
@@ -330,14 +399,42 @@ function TaskTable({ tasks, onOpen }: { tasks: DatasetTask[]; onOpen: (t: Datase
                 <TypeChip type={t.taskType} />
               </td>
               <td className={td}>{t.complexity ? <Tag>{t.complexity}</Tag> : <span className="text-subtle">—</span>}</td>
-              <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>{t.repo}</td>
-              <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>
-                {t.agentId !== 'main' ? 'a subagent’s run' : t.turns !== null ? plural(t.turns, 'turn') : '—'}
-              </td>
-              <td className={td}>
-                {t.verdict ? <Pill tone={t.verdict === 'pass' ? 'good' : 'mid'}>{t.verdict}</Pill> : null}
-              </td>
-              <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>{day(t.frozenAt)}</td>
+              {heatmap ? null : (
+                <>
+                  <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>{t.repo}</td>
+                  <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>
+                    {t.agentId !== 'main' ? 'a subagent’s run' : t.turns !== null ? plural(t.turns, 'turn') : '—'}
+                  </td>
+                  <td className={td}>
+                    {t.verdict ? <Pill tone={t.verdict === 'pass' ? 'good' : 'mid'}>{t.verdict}</Pill> : null}
+                  </td>
+                  <td className={cn(td, 'whitespace-nowrap text-[12.5px] text-muted-fg')}>{day(t.frozenAt)}</td>
+                </>
+              )}
+              {v.sides.map((s) => {
+                const got = scores[t.id]?.[s]
+                const best = Math.max(...v.sides.map((x) => scores[t.id]?.[x]?.score ?? -1))
+                return (
+                  <td
+                    key={s}
+                    className={cn(td, 'text-center font-mono text-[12.5px]', got && 'hover:underline')}
+                    style={got ? { background: heat(got.score) } : undefined}
+                    onClick={(e) => {
+                      if (!got) return
+                      e.stopPropagation()
+                      onResult(got.cellId, t.id)
+                    }}
+                  >
+                    {got ? (
+                      <span className={cn('inline-block min-w-[30px] rounded px-1', got.score === best && 'ring-1 ring-fg')}>
+                        {Math.round(got.score * 100)}
+                      </span>
+                    ) : (
+                      <span className="text-subtle">—</span>
+                    )}
+                  </td>
+                )
+              })}
             </tr>
           ))}
         </tbody>

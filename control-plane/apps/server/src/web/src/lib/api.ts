@@ -11,6 +11,9 @@
  * story here and a future move to a different origin should fail loudly at
  * this line rather than quietly at the server.
  */
+
+import type { Headline, RoutingEvidence } from './replay-rules'
+export type { Headline, RoutingEvidence, Slice } from './replay-rules'
 export interface FieldProblem {
   path: string
   message: string
@@ -743,6 +746,8 @@ export interface DatasetListItem {
   tasks: number
   /** Those frozen tasks by type. */
   byType: Record<string, number>
+  /** Its task replays: the sides with a graded cell on its tasks, what its runs spent, and its routing headline. */
+  replay: { sides: string[]; spentUsd: number; headline: Headline | null }
 }
 
 /** A frozen task a dataset holds. */
@@ -805,6 +810,8 @@ export interface DatasetDetail {
   progress: TaskProgress[]
   /** Task replay runs started on it, newest first. */
   runs: ReplayRun[]
+  /** Its ratings, routing evidence, each side's stats and each task's latest scores. */
+  replay: DatasetReplay
 }
 
 export interface NewDataset {
@@ -951,6 +958,56 @@ export interface CellResult extends TaskResult {
   checks: CellCheck[]
   detail: Record<string, unknown>
   blobs: string[]
+  /** The judge's verdicts on it against other sides. */
+  comparisons: CellComparison[]
+}
+
+/** One judge's verdict on a cell, from its side: this cell was A or B, and the judge preferred it clearly, slightly,
+ *  not at all (`tie`), or the other (`slightly_other`, `clearly_other`). */
+export interface CellComparison {
+  id: string
+  other: string
+  otherCellId: string
+  side: 'A' | 'B'
+  preference: string | null
+  criteria: Record<string, { preference: string | null; evidence: string | null }> | null
+  analysis: string | null
+  judgeModel: string
+}
+
+// A side is a model in a harness, keyed `<harness>/<model>`.
+
+/** A side's rating in one metric and scope: Elo with its 90% interval, its judged record, and its cells' mean score. */
+export interface SideRating {
+  elo: number
+  low: number | null
+  high: number | null
+  wins: number
+  ties: number
+  losses: number
+  score?: number | null
+}
+
+/** {metric: {scope: {side: rating}}}: metrics pairwise, per-cell, combined; scopes overall, a type, `complexity:<c>`. */
+export type Ratings = Record<string, Record<string, Record<string, SideRating>>>
+
+/** A side's own numbers over its latest graded cell per task. */
+export interface SideStat {
+  side: string
+  model: string
+  harness: Harness
+  tasks: number
+  meanScore: number | null
+  costPerTask: number | null
+  secondsPerTask: number | null
+}
+
+export interface DatasetReplay {
+  ratings: Ratings
+  routing: RoutingEvidence[]
+  stats: { overall: SideStat[]; byComplexity: Record<string, SideStat[]> }
+  /** Each task's latest graded cell per side. */
+  scores: Record<string, Record<string, { score: number; cellId: string }>>
 }
 
 export const cells = {

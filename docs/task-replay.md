@@ -7,9 +7,13 @@ relay, streams in the providers, the environment agent, its hook and the MCP
 stub, text history, the simulated user, `router session-doc`, task prep, the
 verifier phase, harness layers, the cell and `python -m tuneloop_mining
 replay`. **Step 3 built** there too: Claude Code grades each cell in its
-sandbox, and the task page's Results and the result page show it. A cell ran
-end to end, graded, with real Claude Code on Docker against a stub gateway;
-not yet on Modal, nor against a real gateway. Gaps left in step 2 are listed
+sandbox, and the task page's Results and the result page show it. **Step 4
+built** there too: judging, ratings and routing evidence, the judge panel
+setting, and the dataset page's verdict, Routing, Quality vs. cost,
+Leaderboard and heatmap, with the list's headline. A cell ran end to end,
+graded, with real Claude Code on Docker against a stub gateway; the judge has
+not yet run with real Claude Code, and nothing has run on Modal or against a
+real gateway. Gaps left in step 2 are listed
 under it in §12. The sidecar was
 dropped on 2026-11-04 (§14). Part of
 [session-analytics.md](session-analytics.md) E7 (its next step 4). It follows
@@ -859,10 +863,34 @@ One PR each:
      `/api/replay-cells/:id/transcript`, built as the Sessions viewer builds
      one. Checked in a browser on a seeded clone, through the real gateway's
      blob store. The Judge section comes with step 4.
-4. **Judging, ratings and routing.**
-   - Comparisons and their claims, `rate`, `routing.refresh`.
-   - The dataset page's Routing, Quality vs. cost, Leaderboard and heatmap,
-     and the list's headline.
+4. **Judging, ratings and routing.** *Built.*
+   - Comparisons and their claims, `rate`, `routing.refresh`
+     (`replay/pairwise.py`, `routing.py`, `judging.py`). When a run's cells
+     have all ended it is judging: the pairs among the latest graded cells on
+     its dataset's tasks are queued, A, B and the judge drawn as enterprise
+     drew them. When none is left it is done, and each dataset holding its
+     tasks and the `all` pool are rated. Each of these moves is claimed by the
+     update that makes it.
+   - A side is a model in a harness (`<harness>/<model>`) everywhere: ratings,
+     routing evidence, the pages.
+   - The judge panel setting (`org_sandbox.judges`), in the Benchmarks setup.
+   - The dataset page's verdict, Routing, Quality vs. cost, Leaderboard and
+     heatmap, the list's headline, Models and replay spend, and the result
+     page's Judge section. The rules are enterprise's `shared/replay.ts`,
+     ported with its tests to `packages/store/src/replay-rules.ts`, which the
+     web app bundles.
+
+   Checked: against fakes and a real Postgres; the ratings and routing
+   evidence computed by `judging.rate` on a seeded clone, and the pages read
+   in a browser. Left out of step 4, to come:
+   - **The judge has not run with real Claude Code.** The grader's Docker
+     test proved `--json-schema` through the relay; the judge's worktrees
+     (`pairwise.prepare`) ran only against a fake sandbox.
+   - **The Run models dialog's cost tiles** still show Cells and Cost; the
+     Agents, Grading and Judging split (enterprise's `estimate`) is not
+     ported.
+   - **A run cancelled while judging** keeps its queued comparisons, unjudged,
+     and its pools are not rated again until another run ends.
 5. **Codex, opencode and pi.** Their adapters, the opencode plugin and the
    pi extension, and the harness picker.
 6. **Deploy.**
