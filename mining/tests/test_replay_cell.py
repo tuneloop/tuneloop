@@ -1,0 +1,308 @@
+"""One cell end to end (docs/task-replay.md §5), against a real Postgres
+(TUNELOOP_TEST_DATABASE_URL) with fake sandboxes, a fake relay that also
+writes the gateway's capture, and fake models for the simulated user."""
+
+import gzip
+import hashlib
+import json
+import os
+import uuid
+from pathlib import Path
+
+import psycopg
+import pytest
+
+from tuneloop_mining.llm import Answer, Usage
+from tuneloop_mining.replay import cell as cell_mod
+from tuneloop_mining.replay import db, harness
+from tuneloop_mining.sandbox.base import Exec, Recorded
+
+URL = os.environ.get("TUNELOOP_TEST_DATABASE_URL")
+pytestmark = pytest.mark.skipif(not URL, reason="TUNELOOP_TEST_DATABASE_URL is not set")
+MIGRATIONS = sorted((Path(__file__).parents[2] / "migrations").glob("*.sql"))
+HOME = "/Users/dev/app"
+
+
+@pytest.fixture
+def conn():
+    schema = f"cell_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(URL, autocommit=True) as admin:
+        admin.execute(f"create schema {schema}")
+        try:
+            with psycopg.connect(URL, autocommit=True, options=f"-c search_path={schema}") as c:
+                for m in MIGRATIONS:
+                    c.execute(m.read_text())
+                yield c
+        finally:
+            admin.execute(f"drop schema {schema} cascade")
+
+
+class Blobs:
+    def __init__(self):
+        self.held = {}
+
+    def put(self, data: bytes) -> str:
+        sha = hashlib.sha256(data).hexdigest()
+        self.held[sha] = data
+        return sha
+
+    def get(self, sha: str) -> bytes | None:
+        return self.held.get(sha)
+
+
+def result_stream(session: str, reply: str) -> str:
+    return "\n".join(json.dumps(e) for e in [
+        {"type": "system", "subtype": "init", "session_id": session},
+        {"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": session}])
+
+
+class CellSandbox(Recorded):
+    """The cell's sandbox: the harness's command answers as Claude Code would, and each run's model calls go
+    through the relay and land in the gateway's capture."""
+
+    def __init__(self, test, **kw):
+        super().__init__(**kw)
+        self.test = test
+
+    def exec(self, command, *, timeout, env=None):
+        if "claude -p" in command:
+            self.commands.append(command)
+            self.envs.append(env)
+            return self.test.harness_run(command)
+        return super().exec(command, timeout=timeout, env=env)
+
+
+class Provider:
+    name = "docker"
+
+    def __init__(self, test):
+        self.test, self.started = test, []
+
+    def start(self, image, *, network=False, limits=None, labels=None):
+        sb = Recorded(answers=[("claude --version", Exec(0, "2.1.318", ""))]) if network else CellSandbox(
+            self.test, answers=[("ls -1A", Exec(0, 'package-lock.json\npackage.json\n---TR-PACKAGE-JSON---\n'
+                                                      '{"scripts": {"test": "jest"}}', ""))])
+        if not network:
+            sb.files["/logs/verifier/<tar>"] = b""
+        self.started.append((image, network, sb))
+        return sb
+
+
+class Relay:
+    def __init__(self, test, tag, environment, key):
+        self.test, self.tag, self.environment, self.key = test, tag, environment, key
+        self.calls, self.closed = [], False
+
+    def close(self):
+        self.closed = True
+
+
+class SimModel:
+    """The simulated user: sends the developer's next message once, then ends."""
+
+    def __init__(self, test, headers):
+        self.test, self.headers = test, headers
+
+    def structured(self, system, context, prompt, tool, **kw):
+        self.test.asked.append((self.headers["x-tuneloop-replay-cell"], tool["name"]))
+        if tool["name"] == "waiting":
+            return Answer({"waiting": False, "why": "done"}, Usage())
+        if tool["name"] == "next_step":
+            return Answer({"action": "send", "message": "use option 2", "why": "fits"}, Usage())
+        return Answer({"decision": "no_access", "why": "-"}, Usage())
+
+
+class Harness:
+    def __init__(self, conn, blobs, cancel_after=None):
+        self.conn, self.blobs, self.cancel_after = conn, blobs, cancel_after
+        self.runs, self.asked, self.relay, self.provider = 0, [], None, Provider(self)
+
+    def harness_run(self, command):
+        self.runs += 1
+        part = self.relay.tag()
+        self.relay.calls.append({"part": part, "path": "/v1/messages", "model": "m", "status": 200})
+        self.conn.execute(
+            "insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+            "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+            "session_id, cost_usd, record) values (%s, 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', "
+            "true, 200, 1, 'gateway', 1, 1, 'cand-sess', 0.5, %s)",
+            (f"req-{self.runs}", json.dumps({"request_headers": {"x-tuneloop-replay-cell": part}})))
+        if self.cancel_after and self.runs >= self.cancel_after:
+            self.conn.execute("update replay_runs set status = 'cancelled'")
+        return Exec(0, result_stream("sess-1", f"reply {self.runs}"), "")
+
+    def context(self):
+        def open_relay(sb, url, key, tag, environment):
+            self.relay = Relay(self, tag, environment, key)
+            return self.relay
+
+        def document_of(org, session):
+            events = []
+            for i in range(self.runs):
+                events += [{"kind": "user", "text": f"message {i}", "blocks": [{"type": "text", "text": f"message {i}"}],
+                            "isSidechain": False},
+                           {"kind": "assistant", "blocks": [{"type": "text", "text": f"reply {i + 1}"}],
+                            "isSidechain": False}]
+            return {"sessionId": session, "events": events, "toolCalls": []}
+
+        return cell_mod.Context(conn=self.conn, blobs=self.blobs, gateway_url="http://gateway",
+                                provider_of=lambda setup: self.provider, mining_key_of=lambda setup: "tl_sk_mining",
+                                document_of=document_of, open_relay=open_relay,
+                                model_of=lambda url, key, model, headers: SimModel(self, headers),
+                                sleep=lambda s: None)
+
+
+def seed(conn, blobs, harness_name="claude-code", provider="docker"):
+    conn.execute("insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
+                 "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u')")
+    conn.execute("insert into datasets (org_id, id, name, created_by, size, status) values ('o1', 'd1', 'd', 'u', 1, 'done')")
+    history = {"events": [{"kind": "user", "text": "set up the project", "blocks": [], "isSidechain": False},
+                          {"kind": "assistant", "blocks": [{"type": "text", "text": "Done."}], "isSidechain": False}]}
+    session = {"events": [
+        {"kind": "user", "text": "set up the project", "requestId": "r0", "ts": "2026-10-01T10:00:00Z", "blocks": []},
+        {"kind": "assistant", "blocks": [{"type": "text", "text": "Done."}]},
+        {"kind": "user", "text": "add a parser", "requestId": "r1", "ts": "2026-10-01T11:00:00Z", "blocks": []},
+        {"kind": "assistant", "blocks": [{"type": "text", "text": "Two ways."}]},
+        {"kind": "user", "text": "use option 2", "requestId": "r2", "ts": "2026-10-01T11:05:00Z", "blocks": []},
+    ], "toolCalls": []}
+    sandbox = {"snapshot": {"provider": provider, "ref": "img-task", "key": "sk"}, "input": "add a parser",
+               "cwd": HOME, "checkouts": [{"path": HOME, "repo": "acme/app", "base": "abc"}], "started": 1790000000,
+               "history": {"blob": blobs.put(json.dumps(history).encode())}}
+    host = {"source": {"first_request_id": "r1", "last_request_id": "r2"},
+            "replay": [{"request_id": "r2", "user": "use option 2", "replying_to": "Two ways.", "answers": []}],
+            "session": {"blob": blobs.put(json.dumps(session).encode())}, "captured_calls": []}
+    conn.execute("insert into tr_tasks (org_id, id, task_key, draft_version, spec_hash, session_id, task_type, labels, "
+                 "repo, spec_version, sandbox, host, frozen_by) values ('o1', 'tr-1', 'k', 1, 'h', 's', "
+                 "'coding:implement', '{}', 'acme/app', 1, %s, %s, 'freeze v1')", (json.dumps(sandbox), json.dumps(host)))
+    settings = {"effort": "high", "parallel": 2, "grader": "g", "simulator": "bedrock/sim", "environment": "bedrock/env"}
+    conn.execute("insert into replay_runs (org_id, id, dataset_id, label, harness, models, settings, cells, created_by) "
+                 "values ('o1', 'run_1', 'd1', 'l', %s, '{bedrock/claude-sonnet-5-5}', %s, 1, 'u')",
+                 (harness_name, json.dumps(settings)))
+    conn.execute("insert into replay_cells (org_id, id, run_id, task_id, model, harness) "
+                 "values ('o1', 'cell_1', 'run_1', 'tr-1', 'bedrock/claude-sonnet-5-5', %s)", (harness_name,))
+    return db.claim_cell(conn)
+
+
+def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_of_it(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs)
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.stopped_reason, out.error) == ("ok", "the simulated user ended", None)
+
+    (layer_image, layer_net, layer_sb), (cell_image, cell_net, sb) = h.provider.started
+    assert (layer_image, layer_net) == ("img-task", True), "the harness layer is made on the task's snapshot"
+    assert harness.CLAUDE_CODE.install in layer_sb.commands
+    assert (cell_image, cell_net) == ("recorded-1", False), "the cell starts from the layer, with no network"
+    assert conn.execute("select status, ref from replay_images").fetchone() == ("ok", "recorded-1")
+
+    assert sb.files[harness.MESSAGE].startswith(b"[Current time: "), "the session's own time, not today's"
+    runs = [c for c in sb.commands if "claude -p" in c]
+    assert len(runs) == 2
+    assert "--resume" not in runs[0] and "--resume sess-1" in runs[1]
+    assert "--effort high" in runs[0] and "--model bedrock/claude-sonnet-5-5" in runs[0]
+    claude_env = next(e for c, e in zip(sb.commands, sb.envs) if "claude -p" in c)
+    assert claude_env["HOME"] == "/Users/dev" and claude_env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8081"
+    assert f"{harness.CLAUDE_CONFIG}/settings.json" in sb.files and "/tr/hook.py" in sb.files
+    assert any(c.startswith("bash /tr/verify.sh") for c in sb.commands), "the verifier phase ran"
+    assert h.relay.closed and layer_sb.closed and sb.closed
+
+    assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
+    assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]
+    assert ("cell_1/simulator", "next_step") in h.asked and ("cell_1/simulator", "waiting") in h.asked
+    assert out.detail["candidate_sessions"] == ["cand-sess"]
+    assert json.loads(gzip.decompress(blobs.get(out.blobs["transcript"])))["sessionId"] == "cand-sess"
+    assert b"set up the project" in blobs.get(out.blobs["history"])
+    assert conn.execute("select test_cmd from replay_task_prep").fetchone() == ("npm test --silent",)
+
+
+def test_the_first_message_carries_the_history_above_the_tasks_own(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs)
+    sent = []
+    real = CellSandbox.put
+
+    def put(self, path, data, mode=0o644):
+        if path == harness.MESSAGE:
+            sent.append(data.decode())
+        real(self, path, data, mode)
+
+    CellSandbox.put = put
+    try:
+        cell_mod.run(h.context(), claimed)
+    finally:
+        CellSandbox.put = real
+    assert "<transcript>" in sent[0] and "set up the project" in sent[0] and sent[0].endswith("add a parser")
+    assert "<transcript>" not in sent[1] and sent[1].endswith("use option 2")
+
+
+def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, cancel_after=1)
+    out = cell_mod.run(h.context(), claimed)
+    assert (out.status, out.stopped_reason) == ("cancelled", "the run was cancelled")
+    assert len(out.detail["runs"]) == 1
+
+
+def test_a_harness_not_built_yet_and_a_task_frozen_on_another_provider_are_errors(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs, harness_name="codex")
+    out = cell_mod.run(Harness(conn, blobs).context(), claimed)
+    assert out.status == "error" and "codex" in out.error
+
+
+def test_a_task_frozen_on_another_provider_is_an_error(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs, provider="modal")
+    out = cell_mod.run(Harness(conn, blobs).context(), claimed)
+    assert out.status == "error" and "frozen on modal" in out.error
+
+
+def test_a_cell_waits_while_another_worker_makes_its_harness_layer(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    conn.execute("insert into replay_images (org_id, snapshot_key, bundle, provider, status, claimed_at, attempts) "
+                 "values ('o1', 'sk', %s, 'docker', 'running', now(), 1)", (cell_mod.layer.bundle(),))
+    out = cell_mod.run(Harness(conn, blobs).context(), claimed)
+    assert out.status == "waiting"
+
+
+from tuneloop_mining.replay import loop  # noqa: E402
+
+
+def outcome(status, **kw):
+    return cell_mod.Outcome(status, **kw)
+
+
+def test_a_cells_outcome_is_written_with_its_costs_as_the_gateway_priced_them(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    conn.execute("insert into requests (id, org_id, turn_kind, received_at, key_prefix, provider_id, upstream, "
+                 "model_upstream, path, stream, status, duration_ms, usage_source, request_bytes, response_bytes, "
+                 "cost_usd, record) values ('q1', 'o1', 'user', now(), 'k', 'p', 'u', 'm', '/v1/messages', true, 200, 1, "
+                 "'gateway', 1, 1, 0.75, %s)", (json.dumps({"request_headers": {"x-tuneloop-replay-cell": "cell_1/agent-1"}}),))
+    line = loop.replay_one(Harness(conn, blobs).context(), claimed,
+                           runner=lambda ctx, c: outcome("ok", stopped_reason="the simulated user ended",
+                                                         detail={"runs": [1]}, blobs={"transcript": "sha"}))
+    assert "ok" in line
+    row = conn.execute("select status, stopped_reason, agent_cost_usd, detail, blobs, score from replay_cells").fetchone()
+    assert row[:3] == ("ok", "the simulated user ended", 0.75)
+    assert (row[3], row[4], row[5]) == ({"runs": [1]}, {"transcript": "sha"}, None), "ungraded until the grader"
+    assert loop.close(conn) == [("o1", "run_1")]
+    assert conn.execute("select status from replay_runs").fetchone() == ("done",)
+
+
+def test_a_cell_waiting_on_its_layer_is_handed_back_and_one_that_crashed_is_an_error(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    loop.replay_one(Harness(conn, blobs).context(), claimed, runner=lambda ctx, c: outcome("waiting", error="layer"))
+    assert conn.execute("select status, attempts from replay_cells").fetchone() == ("queued", 0)
+    again = db.claim_cell(conn)
+
+    def crash(ctx, c):
+        raise RuntimeError("boom")
+
+    loop.replay_one(Harness(conn, blobs).context(), again, runner=crash)
+    assert conn.execute("select status, error from replay_cells").fetchone() == ("error", "RuntimeError: boom")

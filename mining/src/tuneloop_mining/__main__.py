@@ -1,4 +1,6 @@
-"""`python -m tuneloop_mining snapshot [--once] [--parallel N]`; `busy`:
+"""`python -m tuneloop_mining snapshot [--once] [--parallel N]`; `replay
+[--once] [--parallel N]`: run the cells of task replay runs
+(docs/task-replay.md); `busy`:
 whether any step's claim is held, which deploy.sh asks before it restarts the
 service; and `mirror --org ORG [--commit REV]`: one organization's repo
 mirrors brought up to date by hand, and what each holds.
@@ -65,6 +67,10 @@ def main() -> None:
     p.add_argument("--once", action="store_true", help="snapshot what is waiting, then exit")
     p.add_argument("--parallel", type=int, default=2, help="tasks at once in this process")
     p.add_argument("--interval", type=float, default=30.0, help="seconds between looks when there is nothing to do")
+    r = sub.add_parser("replay", help="run the cells of task replay runs, and keep doing it")
+    r.add_argument("--once", action="store_true", help="run what is waiting, then exit")
+    r.add_argument("--parallel", type=int, default=2, help="cells at once in this process")
+    r.add_argument("--interval", type=float, default=30.0, help="seconds between looks when there is nothing to do")
     sub.add_parser("busy", help=f"say what is in flight; exit {BUSY} while anything is, 0 when idle")
     m = sub.add_parser("mirror", help="bring one organization's repo mirrors up to date now, and say what each holds")
     m.add_argument("--org", required=True, help="the organization whose GitHub App to use")
@@ -77,6 +83,12 @@ def main() -> None:
     key = ConfigKey.from_env() if os.environ.get("TUNELOOP_CONFIG_KEY") else None
     if args.cmd == "mirror":
         print("\n".join(mirror(worker.Settings.from_env(), key, args.org, args.commit)), flush=True)
+        return
+    if args.cmd == "replay":
+        from .replay import loop
+
+        loop.run(worker.Settings.from_env(), blobs.from_env(), key, once=args.once, parallel=args.parallel,
+                 interval=args.interval)
         return
     worker.run(worker.Settings.from_env(), blobs.from_env(), key, once=args.once, parallel=args.parallel,
                interval=args.interval)
