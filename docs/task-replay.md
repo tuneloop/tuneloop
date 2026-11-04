@@ -320,9 +320,22 @@ offered.
   harness version means a new bundle version, so a new layer per task; no
   session or task snapshot is made again. This is enterprise's per-task image
   cache, made with the providers' own snapshots.
+- **The model's window.** Before it starts a sandbox, the cell reads the
+  gateway's `GET /v1/models` on the Mining key: the list a developer's harness
+  reads.
+  - A model not on the list is an error: the gateway doesn't serve it to the
+    organization.
+  - The gateway lists a model whose catalog entry is `context_1m` as
+    `<id>[1m]`. That id is the only way Claude Code learns of a window over
+    200,000 tokens behind a gateway, so Claude Code is given it, as a developer
+    picking the model from `/model` would be. Claude Code strips the suffix
+    before a request leaves; checked with 2.1.318 in the Docker test.
+  - The window is the one the model declares (`max_input_tokens`, which the
+    listing carries when the catalog declares it); else a million tokens for
+    an id listed as `[1m]`; else 200,000, which is what Claude Code assumes for
+    an id it doesn't know.
 - **History** is text for every harness, placed above the first message
-  (`history.text_history`), cut to the model's window from the published
-  configuration.
+  (`history.text_history`), cut to 80% of the model's window.
 - **Time stamp.** Each message starts with the session's own time at that
   point (`stamped`). Enterprise took that time from its `turns` table; here
   it comes from the timestamp of the session document's event for that
@@ -354,10 +367,16 @@ Three things change:
   share one process; each keeps its own state.
 - Its model is asked through the gateway (`llm.Model`, tagged as the cell's
   `environment` part) rather than a Bedrock or OpenAI client.
-- When a decision needs the source of a script a recorded call ran, the worker
-  reads it from the sandbox. Enterprise's freeze stored those scripts with the
-  recorded call (`scripts`); ours doesn't. A script the candidate's own command
-  runs, the hook sends with the request, as in enterprise.
+- A recorded call that ran a script the session wrote itself (with Write,
+  Edit or a heredoc) carries that script's source as it stood when the call
+  ran. Freeze saves the sources, as enterprise's did (`outside.script_sources`;
+  `scripts` on each recorded call, redacted blobs). The agent reads the hosts
+  and paths in a script as what its call reached, and compares a candidate's
+  script with the recorded one before answering from the recording. The
+  sandbox can't stand in for this: it holds the checkout at the task's start,
+  and these scripts were mostly written later or outside it. A script the
+  candidate's own command runs, the hook sends with the request, as in
+  enterprise.
 
 ### 5.4 The simulated user
 
@@ -536,7 +555,7 @@ enterprise's `eval/taskreplay/`.
 | `layer.py` | `replay/image.py`'s harness install | Harness layers, claimed and cached |
 | `task.py` | `replay/task.py` | Reads our halves (§9); `from_draft` dropped |
 | `prep.py` | `cell._baseline`, `image.placeholders`, `image.frozen_test_command`, `task.mcp_tools` | Cached per task |
-| `env_agent.py` | `replay/env_agent.py` | One `Environment` per cell, in the worker; model through `llm.Model`; scripts read from the sandbox |
+| `env_agent.py` | `replay/env_agent.py` | One `Environment` per cell, in the worker; model through `llm.Model` |
 | `simulator.py` | the same | Renders our session documents, cut by request id; the re-run from the candidate's rebuilt session; `llm.Model` |
 | `history.py` | `replay/history.py` | Only `text_history` and `text_first_message` |
 | `grader.py`, `rubrics.py` | the same | A worker loop instead of `claude -p` or Codex; inputs rendered from the rebuilt session; `codex_mount` and `hide_codex` dropped |
@@ -568,8 +587,9 @@ enterprise's `eval/taskreplay/`.
 
 ## 9. What a frozen task lacks
 
-Enterprise's cell reads a few fields our freeze doesn't write. None of them
-needs `tr_tasks` to change, so tasks frozen today stay valid.
+Enterprise's cell reads a few fields our freeze doesn't write. Only one,
+`scripts`, needed freeze to change (freeze v2); the tasks frozen before it are
+to be deleted rather than replayed without them.
 
 | Enterprise reads | Ours has | Plan |
 |---|---|---|
@@ -579,7 +599,7 @@ needs `tr_tasks` to change, so tasks frozen today stay valid.
 | `sandbox.test_cmd` | Nothing | Prep: toolchain's test half, run against the checkout in the sandbox. |
 | `sandbox.checkouts[]` with `task_checkout`, `commit`, `kind`, `created_by_task` | `{path, repo, base}` | The task's own checkout comes from the task snapshot's state (the driver's `task_checkout`). |
 | `host.simulator` (rendered blobs) | `host.session.blob` | Rendered at prep and cached. |
-| `host.captured_calls[].scripts` | Nothing | Read from main when a decision needs it. |
+| `host.captured_calls[].scripts` | The same, since freeze v2 | Freeze saves them from the session's own writes (§5.3). |
 | `/tr/mcp.json`, `/tr/placeholders.json` (in the image) | Nothing | Written by the cell from the recorded calls. |
 | The `taskreplay_tasks` mirror: `ground_truth`, `instruction`, `spec.gt_git` | `host.reference`, `sandbox.input`, `task_type` | Read directly. |
 | `turns` (turn times) | The session document's events | Read from the document. |
@@ -766,6 +786,9 @@ One PR each:
    - Harness layers, prep and the verifier phase. *Built.*
    - Cost from `requests`, outputs to blobs. *Built.*
    - The `replay` loop and its claims. *Built.*
+   - A recorded call's scripts, saved by freeze (v2). *Built.*
+   - The model's window from the gateway's listing, and `[1m]` for Claude
+     Code; the listing carries a declared `max_input_tokens`. *Built.*
    - Cells finish ungraded.
 
    Checked: every piece against fakes and a real Postgres, and one cell end
@@ -773,18 +796,15 @@ One PR each:
    layer installs Claude Code 2.1.318 from npm, and Claude Code runs as root in
    a sandbox with no network, through the relay, against a stub gateway on the
    host that only the worker reaches, over two agent runs, the second
-   resuming the first. Left out of step 2, to come:
+   resuming the first, given a `[1m]` id and sending the bare one. Left out
+   of step 2, to come:
    - **Stand-ins** (`image.placeholders`): empty files of a recorded size for
      files the recordings read that the sandbox lacks. Enterprise derived them
      from `host.missing`, which our freeze doesn't write; the hook gets an
      empty list until it does.
-   - **A recorded call's scripts:** the environment agent judges a recorded
-     call by the hosts and paths its script names, and enterprise froze
-     those scripts with the call. Ours aren't read yet. A script the
-     candidate's own command runs, the hook sends, as in enterprise.
-   - **The model's window** comes from its id (`[1m]` is a million tokens,
-     anything else 200,000), as enterprise's did, not from the published
-     configuration.
+   - **Deploy order:** the gateway before the `replay` worker. Against an
+     older gateway the listing carries no declared window, so a model that
+     declares one would get 200,000 or a million instead.
    - **Not yet run:** on Modal (loopback under `block_network`, an exec held
      open for an hour), against a real gateway and model, or by the
      `replay` Deployment, which comes with step 6.

@@ -5,6 +5,8 @@ adapter per harness. Claude Code's is enterprise's `cell.agent_flags` and
 An adapter says:
   install  how its harness layer installs it, at its pinned version
   check    a command that fails when it isn't installed
+  model_id the id it is given for the candidate, from the gateway's listing
+           of the organization's models
   files    the files it needs in the sandbox, besides the hook and the MCP stub
   env      its environment: pointed at the relay on loopback, with a
            placeholder key (the worker adds the real one) and every model it
@@ -46,6 +48,12 @@ class ClaudeCode:
     name = "claude-code"
     install = f"npm install -g --no-audit --no-fund @anthropic-ai/claude-code@{CLAUDE_CODE_VERSION}"
     check = "claude --version"
+
+    def model_id(self, model: str, listed: dict) -> str:
+        """`<id>[1m]` when the gateway lists the model so, as a developer's Claude Code would pick it from /model:
+        the only way Claude Code learns a window over 200,000 behind a gateway. It strips the suffix before the
+        request leaves, and so does the gateway."""
+        return f"{model}[1m]" if f"{model}[1m]" in listed else model
 
     def files(self, mcp_tools: dict[str, list[str]]) -> dict[str, bytes]:
         hooks = {"hooks": {

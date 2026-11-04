@@ -54,8 +54,9 @@ def gateway():
 
         def do_GET(self):
             sent.append({"method": "GET", "path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}})
-            self._send(200, "application/json", json.dumps({"data": [
-                {"id": "bedrock/claude-sonnet-5-5", "type": "model", "display_name": "Sonnet"}], "has_more": False}).encode())
+            self._send(200, "application/json", json.dumps({"data": [  # a 1M model, as the gateway lists one
+                {"id": "bedrock/claude-sonnet-5-5[1m]", "type": "model", "display_name": "Sonnet"}],
+                "has_more": False}).encode())
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("content-length") or 0))
@@ -137,5 +138,10 @@ def _replay(conn, gateway, provider, blobs, claimed):  # noqa: F811
     parts = {s["headers"]["x-tuneloop-replay-cell"] for s in calls}
     assert parts == {"cell_1/agent-1", "cell_1/agent-2"}
     models = {json.loads(s["body"]).get("model") for s in calls if not s["path"].endswith("count_tokens")}
-    assert models == {"bedrock/claude-sonnet-5-5"}, "every model Claude Code picks is the candidate"
+    assert models == {"bedrock/claude-sonnet-5-5"}, "every model Claude Code picks is the candidate, `[1m]` stripped"
+    assert out.detail["settings"]["model_id"] == "bedrock/claude-sonnet-5-5[1m]"
+    assert out.detail["settings"]["window"] == 1_000_000
+    listing = [s for s in sent if s["method"] == "GET" and "x-tuneloop-replay-cell" not in s["headers"]]
+    assert listing and listing[0]["headers"]["x-tuneloop-key"] == "tl_sk_mining", "the worker's own look, on the key"
+    print("betas:", sorted({s["headers"].get("anthropic-beta", "") for s in calls}))
     assert db.prep(conn, "o1", "tr-1", cell_mod.PREP_VERSION) is not None

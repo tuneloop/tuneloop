@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+import requests
+
 from .. import db as mining_db
 from ..llm import Model
 from ..messages import ModelError
@@ -46,13 +48,33 @@ SANDBOX_S = 3 * 3600
 COMPACT_AT = 0.8  # a text history's share of the candidate's window
 CAPTURE_WAIT_S = 60  # for the gateway's capture to hold an agent run's calls
 ENV_LOG_CLIP = 1500
+DEFAULT_WINDOW = 200_000  # Claude Code's own for an id it doesn't know, and the gateway declares nothing
+LONG_WINDOW = 1_000_000  # an id the gateway lists as `[1m]`
 _HERE = Path(__file__).resolve().parent
+
+
+def gateway_listing(gateway_url: str, key: str) -> dict[str, dict]:
+    """The models the key's organization serves, by id, as the gateway's `GET /v1/models` lists them: a model with
+    a million-token window as `<id>[1m]`, and its declared window, when it declares one, as `max_input_tokens`."""
+    r = requests.get(f"{gateway_url.rstrip('/')}/v1/models", headers={"x-tuneloop-key": key}, timeout=30)
+    r.raise_for_status()
+    return {e["id"]: e for e in r.json().get("data") or [] if isinstance(e, dict) and isinstance(e.get("id"), str)}
+
+
+def window_of(model: str, listed: dict[str, dict]) -> int | None:
+    """The candidate's window in tokens, as the gateway lists it: the one it declares, else a million for an id
+    listed as `[1m]`, else 200,000. None when the gateway serves no such model."""
+    bare, long = listed.get(model), listed.get(f"{model}[1m]")
+    if bare is None and long is None:
+        return None
+    declared = (bare or {}).get("max_input_tokens") or (long or {}).get("max_input_tokens")
+    return int(declared) if declared else LONG_WINDOW if long is not None else DEFAULT_WINDOW
 
 
 @dataclass
 class Context:
     """What a cell needs from the worker: its database, blob store and settings, and how it reaches a provider,
-    the relay, the gateway's rebuild of a session, and a model."""
+    the relay, the gateway's rebuild of a session, its model listing, and a model."""
     conn: object
     blobs: object
     gateway_url: str
@@ -61,8 +83,17 @@ class Context:
     document_of: Callable  # (org_id, session_id) -> the session's rebuilt document, or None
     open_relay: Callable = relay.open_in
     model_of: Callable | None = None  # (gateway_url, key, model, headers) -> Model
+    listing_of: Callable = gateway_listing  # (gateway_url, key) -> {id: entry}
     clock: Callable[[], float] = time.time
     sleep: Callable[[float], None] = time.sleep
+
+
+@dataclass
+class Candidate:
+    """The candidate as its harness is given it: the id (Claude Code's carries `[1m]` when the gateway lists the
+    model so; the gateway strips it again) and its window in tokens, which sizes the history."""
+    model_id: str
+    window: int
 
 
 @dataclass
@@ -72,10 +103,6 @@ class Outcome:
     error: str | None = None
     detail: dict = field(default_factory=dict)
     blobs: dict = field(default_factory=dict)
-
-
-def model_window(model: str) -> int:
-    return 1_000_000 if model.endswith("[1m]") else 200_000
 
 
 def stamped(message: str, when: float | None) -> str:
@@ -130,18 +157,26 @@ def run(ctx: Context, cell: db.Cell) -> Outcome:
     if snapshot.get("provider") != setup.provider:
         return Outcome("error", error=f"the task was frozen on {snapshot.get('provider')} sandboxes, and the "
                                       f"organization now runs {setup.provider}")
+    key = ctx.mining_key_of(setup)
+    try:
+        listed = ctx.listing_of(ctx.gateway_url, key)
+    except (requests.RequestException, ValueError) as e:
+        return Outcome("error", error=f"the gateway's model listing: {type(e).__name__}: {e}"[:500])
+    window = window_of(cell.model, listed)
+    if window is None:
+        return Outcome("error", error=f"the gateway does not serve {cell.model} to this organization")
     provider: Provider = ctx.provider_of(setup)
     state, ref = layer.ensure(conn, provider, cell.org_id, snapshot)
     if state == "wait":
         return Outcome("waiting", error="its harness layer is being made")
     if state != "ok":
         return Outcome("error", error=f"its harness layer could not be made: {ref}")
-    key = ctx.mining_key_of(setup)
     sb = provider.start(ref, network=False, limits=Limits(cpu=2, memory_mb=8192, timeout_s=SANDBOX_S),
                         labels={"tuneloop.dev/org": cell.org_id, "tuneloop.dev/kind": "replay-cell"})
     out = Outcome("ok")
+    candidate = Candidate(adapter.model_id(cell.model, listed), window)
     try:
-        _replay(ctx, cell, task, adapter, sb, key, out)
+        _replay(ctx, cell, task, adapter, candidate, sb, key, out)
     except (SandboxError, relay.RelayError, OSError) as e:
         out.status, out.error = "error", f"{type(e).__name__}: {e}"[:500]
     finally:
@@ -150,7 +185,8 @@ def run(ctx: Context, cell: db.Cell) -> Outcome:
     return out
 
 
-def _replay(ctx: Context, cell: db.Cell, task: task_mod.ReplayTask, adapter, sb, key: str, out: Outcome) -> None:
+def _replay(ctx: Context, cell: db.Cell, task: task_mod.ReplayTask, adapter, candidate: Candidate, sb, key: str,
+            out: Outcome) -> None:
     conn, settings, model = ctx.conn, cell.settings, cell.model
     home, cwd = task.home, task.sandbox.get("cwd") or task.home or "/"
     dev_home = home_of(cwd)
@@ -163,6 +199,7 @@ def _replay(ctx: Context, cell: db.Cell, task: task_mod.ReplayTask, adapter, sb,
         db.keep_prep(conn, cell.org_id, task.id, PREP_VERSION, test_cmd=made[0], baseline=made[1])
     test_cmd, baseline = made
     out.detail["settings"] = {"harness": cell.harness, "effort": settings.get("effort"), "history_mode": "text",
+                              "model_id": candidate.model_id, "window": candidate.window,
                               "support_models": {r: settings.get(r) for r in ("simulator", "environment", "grader")},
                               "baseline": baseline is not None, "test_cmd": test_cmd}
     if baseline is not None:
@@ -187,7 +224,7 @@ def _replay(ctx: Context, cell: db.Cell, task: task_mod.ReplayTask, adapter, sb,
 
     link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/agent-{n}", env.dispatch)
     try:
-        _runs(ctx, cell, task, adapter, sb, link, env, cwd, dev_home, out, set_part)
+        _runs(ctx, cell, task, adapter, candidate, sb, link, env, cwd, dev_home, out, set_part)
     finally:
         link.close()
         out.detail["models_called"] = sorted({c["model"] for c in link.calls if c.get("model")})
@@ -204,7 +241,8 @@ def _replay(ctx: Context, cell: db.Cell, task: task_mod.ReplayTask, adapter, sb,
             out.blobs[f"verifier/{name}"] = ctx.blobs.put(data)
 
 
-def _runs(ctx: Context, cell, task, adapter, sb, link, env, cwd, dev_home, out: Outcome, set_part) -> None:
+def _runs(ctx: Context, cell, task, adapter, candidate: Candidate, sb, link, env, cwd, dev_home, out: Outcome,
+          set_part) -> None:
     conn, settings = ctx.conn, cell.settings
     key = link.key
     sim = _model(ctx, key, settings.get("simulator") or cell.model, cell, "simulator")
@@ -222,7 +260,7 @@ def _runs(ctx: Context, cell, task, adapter, sb, link, env, cwd, dev_home, out: 
 
     # The first message: the task's own, with the session before it as text above it.
     slice_ = _json_blob(ctx, (task.sandbox.get("history") or {}).get("blob"))
-    budget = int(model_window(cell.model) * COMPACT_AT * history.CHARS_PER_TOKEN)
+    budget = int(candidate.window * COMPACT_AT * history.CHARS_PER_TOKEN)
     first_message = task.sandbox.get("input") or ""
     if slice_:
         text, stats = history.text_history(slice_, budget)
@@ -230,7 +268,7 @@ def _runs(ctx: Context, cell, task, adapter, sb, link, env, cwd, dev_home, out: 
         out.blobs["history"] = ctx.blobs.put(text.encode())
         first_message = history.text_first_message(text, first_message)
 
-    env_vars = {**adapter.env(cell.model), **({"HOME": dev_home} if dev_home else {})}
+    env_vars = {**adapter.env(candidate.model_id), **({"HOME": dev_home} if dev_home else {})}
     started, t0 = task.sandbox.get("started"), ctx.clock()
     clock = (started, t0)  # the session's time at the message sent last, and ours then
     runs, decisions, sent, session_id = [], [], [], None
@@ -244,8 +282,8 @@ def _runs(ctx: Context, cell, task, adapter, sb, link, env, cwd, dev_home, out: 
         sb.put(harness.MESSAGE, stamped(message, when).encode())
         limit = int(min(RUN_TIMEOUT_S, max(60, SANDBOX_S - (ctx.clock() - t0) - 900)))
         t1 = ctx.clock()
-        got = sb.exec(adapter.command(cell.model, effort=settings.get("effort"), session=session_id, limit=limit,
-                                      cwd=cwd), timeout=limit + 60, env=env_vars)
+        got = sb.exec(adapter.command(candidate.model_id, effort=settings.get("effort"), session=session_id,
+                                      limit=limit, cwd=cwd), timeout=limit + 60, env=env_vars)
         result = adapter.parse(got.stdout)
         session_id = result.session or session_id
         out.blobs[f"runs/{n}"] = ctx.blobs.put(got.stdout.encode())

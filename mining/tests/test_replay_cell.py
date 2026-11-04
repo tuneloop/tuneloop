@@ -112,10 +112,15 @@ class SimModel:
         return Answer({"decision": "no_access", "why": "-"}, Usage())
 
 
+MODEL = "bedrock/claude-sonnet-5-5"
+
+
 class Harness:
-    def __init__(self, conn, blobs, cancel_after=None):
+    def __init__(self, conn, blobs, cancel_after=None, listed=None):
         self.conn, self.blobs, self.cancel_after = conn, blobs, cancel_after
         self.runs, self.asked, self.relay, self.provider = 0, [], None, Provider(self)
+        self.listed = {MODEL: {"id": MODEL}} if listed is None else listed  # the gateway's GET /v1/models, by id
+        self.listing_asked = []
 
     def harness_run(self, command):
         self.runs += 1
@@ -145,11 +150,15 @@ class Harness:
                             "isSidechain": False}]
             return {"sessionId": session, "events": events, "toolCalls": []}
 
+        def listing_of(url, key):
+            self.listing_asked.append((url, key))
+            return self.listed
+
         return cell_mod.Context(conn=self.conn, blobs=self.blobs, gateway_url="http://gateway",
                                 provider_of=lambda setup: self.provider, mining_key_of=lambda setup: "tl_sk_mining",
                                 document_of=document_of, open_relay=open_relay,
                                 model_of=lambda url, key, model, headers: SimModel(self, headers),
-                                sleep=lambda s: None)
+                                listing_of=listing_of, sleep=lambda s: None)
 
 
 def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-task"):
@@ -200,7 +209,8 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
     runs = [c for c in sb.commands if "claude -p" in c]
     assert len(runs) == 2
     assert "--resume" not in runs[0] and "--resume sess-1" in runs[1]
-    assert "--effort high" in runs[0] and "--model bedrock/claude-sonnet-5-5" in runs[0]
+    assert "--effort high" in runs[0] and "--model bedrock/claude-sonnet-5-5 " in runs[0]
+    assert out.detail["settings"]["window"] == 200_000, "a model the gateway lists bare, declaring nothing"
     claude_env = next(e for c, e in zip(sb.commands, sb.envs) if "claude -p" in c)
     assert claude_env["HOME"] == "/Users/dev" and claude_env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8081"
     assert f"{harness.CLAUDE_CONFIG}/settings.json" in sb.files and "/tr/hook.py" in sb.files
@@ -235,6 +245,46 @@ def test_the_first_message_carries_the_history_above_the_tasks_own(conn):
         CellSandbox.put = real
     assert "<transcript>" in sent[0] and "set up the project" in sent[0] and sent[0].endswith("add a parser")
     assert "<transcript>" not in sent[1] and sent[1].endswith("use option 2")
+
+
+def _claude(sb) -> tuple[str, dict]:
+    return next((c, e) for c, e in zip(sb.commands, sb.envs) if "claude -p" in c)
+
+
+def test_a_model_the_gateway_lists_with_a_million_tokens_is_given_to_claude_code_so(conn):
+    """The gateway lists a 1M model as `<id>[1m]`, which is how a developer's Claude Code learns its window: the
+    candidate's gets the same id, and its history is cut to a million tokens."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, listed={f"{MODEL}[1m]": {"id": f"{MODEL}[1m]"}})
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "ok", out.error
+    assert h.listing_asked == [("http://gateway", "tl_sk_mining")], "on the Mining key"
+    command, env = _claude(h.provider.started[-1][2])
+    assert f"--model '{MODEL}[1m]' " in command
+    assert {env[v] for v in ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")} == \
+        {f"{MODEL}[1m]"}
+    assert out.detail["settings"]["window"] == 1_000_000
+    assert out.detail["history"]["budget"] == int(1_000_000 * cell_mod.COMPACT_AT * 3)
+
+
+def test_a_declared_window_sizes_the_history(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, listed={MODEL: {"id": MODEL, "max_input_tokens": 131072}})
+    out = cell_mod.run(h.context(), claimed)
+    assert f"--model {MODEL} " in _claude(h.provider.started[-1][2])[0]
+    assert out.detail["settings"]["window"] == 131072
+    assert out.detail["history"]["budget"] == int(131072 * cell_mod.COMPACT_AT * 3)
+
+
+def test_a_model_the_gateway_does_not_serve_is_an_error_before_any_sandbox(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = Harness(conn, blobs, listed={"bedrock/other": {"id": "bedrock/other"}})
+    out = cell_mod.run(h.context(), claimed)
+    assert out.status == "error" and MODEL in out.error and "serve" in out.error
+    assert h.provider.started == []
 
 
 def test_a_cancel_seen_after_an_agent_run_stops_the_cell(conn):

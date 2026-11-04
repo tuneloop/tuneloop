@@ -421,14 +421,17 @@ async fn healthz(State(state): State<AppState>) -> Response {
 /// Anthropic and OpenAI disagree about the shape of this response and share the
 /// path, so we emit a superset: each entry carries both vocabularies and each
 /// client reads the half it understands.
+///
+/// An entry whose model declares its window carries it as `max_input_tokens`.
+/// Claude Code ignores it and reads the window from the id (`[1m]`); task
+/// replay reads it to size the history it gives a candidate.
 async fn models(key: ApiKey) -> Response {
-    let entries: Vec<_> = key
-        .org
-        .registry
+    let registry = &key.org.registry;
+    let entries: Vec<_> = registry
         .advertised_models()
         .into_iter()
         .map(|id| {
-            serde_json::json!({
+            let mut entry = serde_json::json!({
                 "id": id,
                 "type": "model",
                 "object": "model",
@@ -436,7 +439,11 @@ async fn models(key: ApiKey) -> Response {
                 "created": 0,
                 "created_at": "1970-01-01T00:00:00Z",
                 "owned_by": "tuneloop-router",
-            })
+            });
+            if let Some(window) = registry.capabilities(&id).max_input_tokens {
+                entry["max_input_tokens"] = window.into();
+            }
+            entry
         })
         .collect();
 
@@ -9224,6 +9231,45 @@ providers:
             "alpha must not be able to see, let alone reach, beta's models: {alpha:?}"
         );
         assert_eq!(beta, vec!["glm-5.3".to_string()]);
+    }
+
+    /// The listing says how much a model holds when its config declares it, so
+    /// a caller sizing its own context (task replay's history) needn't guess;
+    /// a model that declares nothing says nothing, rather than a number we
+    /// don't know.
+    #[tokio::test]
+    async fn a_listed_model_carries_its_window_when_it_declares_one() {
+        let orgs = Orgs::default();
+        orgs.set(
+            "org_alpha",
+            crate::orgs::OrgState::Live(Arc::new(org_runtime(windowed_registry(), None))),
+        );
+        let app = router(AppState {
+            orgs,
+            pins: Arc::new(tuneloop_core::pin::LocalPins::new()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: two_org_keys(),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+        let listing = models_via(app, ALPHA_KEY).await;
+        let entry = |id: &str| {
+            listing["data"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .find(|e| e["id"] == id)
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} is listed: {listing}"))
+        };
+        assert_eq!(entry("claude-haiku-4-5")["max_input_tokens"], 20000);
+        assert!(
+            entry("claude-opus-5").get("max_input_tokens").is_none(),
+            "undeclared is unknown, not a default: {listing}"
+        );
     }
 
     #[tokio::test]
