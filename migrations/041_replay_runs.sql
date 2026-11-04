@@ -4,8 +4,9 @@
 -- Gateway ledger, as the other mining tables are: the control plane creates a
 -- run and its cells from the Benchmarks tab, and the mining service (`mining/`,
 -- Python) claims each cell with a lease and writes what came of it. There is no
--- queue: the cells a run is created with are its queue. The tables that judge,
--- rate and cache arrive with the steps that use them.
+-- queue: the cells a run is created with are its queue, and the comparisons
+-- queued when its cells end are its judging's. Ratings and routing evidence
+-- are recomputed from them once a run's judging ends.
 
 -- A run: the models picked for one dataset, in one harness, with the settings
 -- they ran with. Models missing the same tasks share a run, so a run's cells
@@ -129,3 +130,89 @@ create table if not exists replay_env_cache (
     created_at timestamptz not null default now(),
     primary key (org_id, task_id, key)
 );
+
+-- One judge's verdict on two cells of a task (docs/task-replay.md §6): which
+-- side did the task better, per criterion and overall. A side is a model in a
+-- harness (`<harness>/<model>`). Queued when a run's cells have all ended,
+-- between the latest graded cells on its dataset's tasks, whichever run made
+-- them, and claimed with a lease as a cell is. Which side is A is drawn per
+-- pair; so is its judge, from the organization's panel.
+create table if not exists replay_comparisons (
+    org_id        text        not null,
+    id            text        not null,
+    -- The run whose judging asked for it.
+    run_id        text        not null,
+    task_id       text        not null,
+    cell_a        text        not null,
+    cell_b        text        not null,
+    side_a        text        not null,
+    side_b        text        not null,
+    judge_model   text        not null,
+    -- The judge's prompt for the rubric, hashed: a changed rule starts new comparisons.
+    judge_version text        not null,
+    rubric        text,
+    status        text        not null default 'queued'
+                  check (status in ('queued', 'running', 'ok', 'error', 'cancelled')),
+    -- A_clearly | A_slightly | tie | B_slightly | B_clearly
+    preference    text,
+    -- `{criterion: {preference, evidence}}`, and the judge's few sentences on what decided it.
+    criteria      jsonb,
+    analysis      text,
+    error         text,
+    -- Summed from `requests` by the header the judge's calls carry.
+    cost_usd      numeric,
+    turns         integer,
+    -- What it keeps in the blob store, by name: `{session, judge}`.
+    blobs         jsonb       not null default '{}',
+    attempts      integer     not null default 0,
+    claimed_at    timestamptz,
+    created_at    timestamptz not null default now(),
+    finished_at   timestamptz,
+    primary key (org_id, id),
+    unique (org_id, cell_a, cell_b, judge_model, judge_version),
+    foreign key (org_id, run_id) references replay_runs (org_id, id) on delete cascade
+);
+create index if not exists replay_comparisons_live on replay_comparisons (org_id, run_id) where status in ('queued', 'running');
+create index if not exists replay_comparisons_cells on replay_comparisons (org_id, cell_a, cell_b);
+
+-- A pool's ratings (`pairwise.rate`), appended to: readers take the latest row
+-- per (pool, metric, scope). A pool is `dataset:<id>` or `all`; a metric is
+-- pairwise, per-cell or combined; a scope is overall, a task type, or
+-- `complexity:<level>`.
+create table if not exists replay_ratings (
+    org_id      text        not null,
+    pool        text        not null,
+    metric      text        not null,
+    scope       text        not null,
+    -- `{side: {elo, low, high, wins, ties, losses, score?}}`
+    ratings     jsonb       not null,
+    comparisons integer     not null,
+    tasks       integer     not null,
+    method      jsonb       not null,
+    computed_at timestamptz not null default now()
+);
+create index if not exists replay_ratings_latest on replay_ratings (org_id, pool, metric, scope, computed_at desc);
+
+-- A pool's routing evidence (`routing.evidence`), replaced whole each time:
+-- per slice of task type, complexity and repo, and per two sides, how far the
+-- cheaper (candidate) is behind the dearer (baseline), its spread over
+-- resampled tasks, and what each costs per task.
+create table if not exists replay_routing (
+    org_id      text        not null,
+    pool        text        not null,
+    slice       jsonb       not null,
+    baseline    text        not null,
+    candidate   text        not null,
+    tasks       integer     not null,
+    gap         real        not null,
+    quantiles   jsonb       not null,
+    parts       jsonb       not null,
+    cost        jsonb       not null,
+    method      jsonb       not null,
+    computed_at timestamptz not null default now()
+);
+create index if not exists replay_routing_pool on replay_routing (org_id, pool);
+
+-- The organization's judge panel: the gateway models a comparison's judge is
+-- drawn from. Null or empty: the mining model alone.
+alter table org_sandbox add column if not exists judges text[];

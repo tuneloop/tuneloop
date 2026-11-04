@@ -3,9 +3,12 @@
 A loop of its own, beside `snapshot`, with its own threads, so a cell that
 holds a thread for an hour never stalls mining. Each pass claims a cell
 (`db.claim_cell`), runs it (`cell.run`) and writes what came of it, with its
-costs summed from the gateway's requests; and closes the runs whose cells
-have all ended. A cell waiting on another worker's harness layer is handed
-back without spending an attempt.
+costs summed from the gateway's requests; with no cell waiting, it claims a
+comparison and judges it (`judging.judge_one`). Then it moves runs along:
+those whose cells have all ended to judging, and those with nothing left to
+judge to done, their pools rated (`judging.close`). A cell or comparison
+waiting on another worker's harness layer is handed back without spending an
+attempt.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import time
 from .. import db as mining_db
 from ..sealed import ConfigKey
 from . import cell as cell_mod
-from . import db
+from . import db, judging, routing
 
 
 def replay_one(ctx: cell_mod.Context, claimed: db.Cell, runner=cell_mod.run) -> str:
@@ -42,8 +45,8 @@ def replay_one(ctx: cell_mod.Context, claimed: db.Cell, runner=cell_mod.run) -> 
         + ("" if written else ", but its lease lapsed first")
 
 
-def close(conn) -> list[tuple[str, str]]:
-    return db.close_runs(conn)
+def close(conn, boot: int = routing.BOOT) -> dict[str, list[tuple[str, str]]]:
+    return judging.close(conn, boot=boot)
 
 
 def context(conn, settings, blobs, key: ConfigKey | None) -> cell_mod.Context:
@@ -71,8 +74,13 @@ def run(settings, blobs, key: ConfigKey | None, once: bool = False, parallel: in
             claimed = db.claim_cell(conn)
             if claimed is not None:
                 print(replay_one(ctx, claimed), flush=True)
-            for org, run_id in close(conn):
-                print(f"run {org} {run_id}: done", flush=True)
+            else:
+                claimed = db.claim_comparison(conn)
+                if claimed is not None:
+                    print(judging.judge_one(ctx, claimed), flush=True)
+            for state, runs in close(conn).items():
+                for org, run_id in runs:
+                    print(f"run {org} {run_id}: {state}", flush=True)
             if claimed is None:
                 if once:
                     return

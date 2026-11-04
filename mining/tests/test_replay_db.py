@@ -105,14 +105,17 @@ def test_a_cell_that_keeps_dying_stops_being_taken_over(conn):
     assert db.claim_cell(conn) is None
 
 
-def test_a_run_whose_cells_have_all_ended_is_done_and_a_cancelled_one_stays_cancelled(conn):
+def test_a_run_whose_cells_have_all_ended_is_judged_next_and_a_cancelled_one_stays_cancelled(conn):
     seed(conn, cells=2)
     seed(conn, run="run_2", cells=1, status="cancelled")
     a, b = db.claim_cell(conn), db.claim_cell(conn)
     db.finish_cell(conn, a, status="ok", seconds=1.0)
-    assert db.close_runs(conn) == []
+    assert db.start_judging(conn) == []
     db.finish_cell(conn, b, status="error", seconds=1.0, error="sandbox died")
-    assert db.close_runs(conn) == [("o1", "run_1")]
+    assert [(r.org_id, r.id) for r in db.start_judging(conn)] == [("o1", "run_1")]
+    assert db.start_judging(conn) == [], "moved once: the update is the claim"
+    assert [(r.org_id, r.id) for r in db.finish_judging(conn)] == [("o1", "run_1")], "nothing queued to judge"
+    assert db.finish_judging(conn) == []
     assert conn.execute("select id, status, finished_at is not null from replay_runs order by id").fetchall() == [
         ("run_1", "done", True), ("run_2", "cancelled", False)]
 

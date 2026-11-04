@@ -273,21 +273,24 @@ def inputs(read: Read, task: ReplayTask, doc: dict | None, sent: list[str], repl
 
 # --- the run -----------------------------------------------------------------------------
 
-def env(model_id: str) -> dict[str, str]:
-    """Claude Code's, through the relay, every model it picks pinned to the grader's, with a config dir of its
-    own: none of the candidate's hook, settings or MCP servers."""
-    out = {**harness.CLAUDE_CODE.env(model_id), "CLAUDE_CONFIG_DIR": f"{DIR}/.claude"}
+def env(model_id: str, folder: str = DIR) -> dict[str, str]:
+    """Claude Code's, through the relay, every model it picks pinned to the grader's (or the judge's), with a config
+    dir of its own: none of the candidate's hook, settings or MCP servers."""
+    out = {**harness.CLAUDE_CODE.env(model_id), "CLAUDE_CONFIG_DIR": f"{folder}/.claude"}
     out.pop("TR_ENV_URL", None)
     return out
 
 
-def command(model_id: str) -> str:
+def command(model_id: str, *, folder: str = DIR, prompt: str = PROMPT, system: str = SYSTEM, budget: float = BUDGET,
+            timeout: int = TIMEOUT_S) -> str:
+    """One read-only Claude Code run over `folder`, answering in the shape of `folder`/schema.json: the grader's, and
+    the pairwise judge's (`pairwise.run`)."""
     q = shlex.quote
-    return (f"mkdir -p {DIR}/.claude && cd {DIR} && timeout -k 10 {TIMEOUT_S} claude -p {q(PROMPT)} --model {q(model_id)} "
-            f"--effort {EFFORT} --output-format stream-json --verbose --json-schema \"$(cat {DIR}/schema.json)\" "
-            f"--append-system-prompt {q(SYSTEM)} --allowedTools Read Grep Glob Bash "
-            "--disallowedTools Edit Write NotebookEdit WebFetch WebSearch Task Agent "
-            f"--strict-mcp-config --no-session-persistence --max-budget-usd {BUDGET}")
+    return (f"mkdir -p {folder}/.claude && cd {folder} && timeout -k 10 {timeout} claude -p {q(prompt)} "
+            f"--model {q(model_id)} --effort {EFFORT} --output-format stream-json --verbose "
+            f"--json-schema \"$(cat {folder}/schema.json)\" --append-system-prompt {q(system)} "
+            "--allowedTools Read Grep Glob Bash --disallowedTools Edit Write NotebookEdit WebFetch WebSearch Task Agent "
+            f"--strict-mcp-config --no-session-persistence --max-budget-usd {budget}")
 
 
 def parse(stdout: str, code: int | None, stderr: str) -> dict:

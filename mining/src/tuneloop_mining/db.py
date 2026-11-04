@@ -77,7 +77,9 @@ _SANDBOXES = """(
   + (select count(*) from replay_images i where i.org_id = d.org_id and i.status = 'running'
        and i.claimed_at > now() - interval '1 hour')
   + (select count(*) from replay_cells x where x.org_id = d.org_id and x.status = 'running'
-       and x.claimed_at > now() - interval '45 minutes'))"""
+       and x.claimed_at > now() - interval '45 minutes')
+  + (select count(*) from replay_comparisons j where j.org_id = d.org_id and j.status = 'running'
+       and j.claimed_at > now() - interval '1 hour'))"""
 
 _CLAIM = """
 with next as (
@@ -385,10 +387,11 @@ class Setup:
     mining_model: str | None = None  # a gateway model id
     mining_key: dict | None = None  # the gateway key it is asked on, sealed
     modal_registry_secret: str | None = None  # a Secret's name in the organization's Modal workspace
+    judges: list[str] | None = None  # task replay's judge panel (gateway model ids); none: the mining model alone
 
 
 _SETUP = ("select org_id, provider, modal_token_id, modal_token_secret, base_image, max_sandboxes, mining_model, "
-          "mining_key, modal_registry_secret from org_sandbox")
+          "mining_key, modal_registry_secret, judges from org_sandbox")
 
 
 def setup(conn: psycopg.Connection, org_id: str) -> Setup | None:

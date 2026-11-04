@@ -430,7 +430,8 @@ def test_a_cells_outcome_is_written_with_its_costs_as_the_gateway_priced_them(co
     assert row[:3] == ("ok", "the simulated user ended", 0.75)
     assert (row[3], row[4]) == ({"runs": [1]}, {"transcript": "sha"})
     assert (round(row[5], 3), row[6], row[7]) == (0.9, "resolved", checks)
-    assert loop.close(conn) == [("o1", "run_1")]
+    assert loop.close(conn, boot=10) == {"judging": [("o1", "run_1")], "done": [("o1", "run_1")]}, \
+        "one model: nothing to judge, so rated and done at once"
     assert conn.execute("select status from replay_runs").fetchone() == ("done",)
 
 
