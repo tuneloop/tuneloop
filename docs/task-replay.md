@@ -2,11 +2,14 @@
 
 Status (2026-11-04): **step 1 of §12 built** on branch `replay-runs`
 (migration 041, starting, cancelling and resuming runs, the Run models dialog
-and the Runs section). **Step 2 under way** there: the relay, streams in the
-providers, the environment agent, its hook and the MCP stub, text history, the
-simulated user and `router session-doc` are built; prep, the verifier phase,
-the Claude Code adapter and harness layers, and the cell loop are not. The
-sidecar was dropped on 2026-11-04 (§14). Part of
+and the Runs section). **Step 2 built** there too, on Claude Code: the
+relay, streams in the providers, the environment agent, its hook and the MCP
+stub, text history, the simulated user, `router session-doc`, task prep, the
+verifier phase, harness layers, the cell and `python -m tuneloop_mining
+replay`; cells finish ungraded. A cell ran end to end with real Claude Code
+on Docker against a stub gateway; not yet on Modal, nor against a real
+gateway. Gaps left in step 2 are listed under it in §12. The sidecar was
+dropped on 2026-11-04 (§14). Part of
 [session-analytics.md](session-analytics.md) E7 (its next step 4). It follows
 [benchmarks-ui.md](benchmarks-ui.md), which built the Benchmarks pages with
 "No replays yet" where results go.
@@ -759,11 +762,32 @@ One PR each:
    - The environment agent in the worker, `hook.py` and the MCP stub.
      *Built.*
    - The simulated user and text history. *Built.*
-   - `router session-doc`. *Built.* The transcript from capture.
-   - Harness layers, prep and the verifier phase.
-   - Cost from `requests`, outputs to blobs.
-   - The `replay` loop and its claims.
+   - `router session-doc`, and the transcript from capture. *Built.*
+   - Harness layers, prep and the verifier phase. *Built.*
+   - Cost from `requests`, outputs to blobs. *Built.*
+   - The `replay` loop and its claims. *Built.*
    - Cells finish ungraded.
+
+   Checked: every piece against fakes and a real Postgres, and one cell end
+   to end on a real Docker daemon (`test_replay_cell_docker.py`): the harness
+   layer installs Claude Code 2.1.318 from npm, and Claude Code runs as root in
+   a sandbox with no network, through the relay, against a stub gateway on the
+   host that only the worker reaches, over two agent runs, the second
+   resuming the first. Left out of step 2, to come:
+   - **Stand-ins** (`image.placeholders`): empty files of a recorded size for
+     files the recordings read that the sandbox lacks. Enterprise derived them
+     from `host.missing`, which our freeze doesn't write; the hook gets an
+     empty list until it does.
+   - **A recorded call's scripts:** the environment agent judges a recorded
+     call by the hosts and paths its script names, and enterprise froze
+     those scripts with the call. Ours aren't read yet. A script the
+     candidate's own command runs, the hook sends, as in enterprise.
+   - **The model's window** comes from its id (`[1m]` is a million tokens,
+     anything else 200,000), as enterprise's did, not from the published
+     configuration.
+   - **Not yet run:** on Modal (loopback under `block_network`, an exec held
+     open for an hour), against a real gateway and model, or by the
+     `replay` Deployment, which comes with step 6.
 3. **The grader and the result page.**
    - The grader loop, the rubrics and the scoring.
    - The task page's Results section and the result page.
