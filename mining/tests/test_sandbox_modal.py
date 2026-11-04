@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_sandbox_fakes import tar_of
-from tuneloop_mining.sandbox.base import Exec, Limits, SandboxError
+from tuneloop_mining.sandbox.base import Exec, Limits, SandboxError, Sidecar
 from tuneloop_mining.sandbox.modal import ModalProvider
 
 
@@ -57,13 +57,76 @@ class FakeProcess:
         return self._code
 
 
+class FakeStreamProcess:
+    """A held-open exec: a local subprocess on pipes, as Modal's binary ContainerProcess reads."""
+
+    def __init__(self, sdk, argv):
+        self.sdk = sdk
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.stdin = SimpleNamespace(write=self._write, drain=self._drain, write_eof=self._eof)
+        self.stdout = iter(lambda: self.proc.stdout.read1(65536), b"")
+
+    def _write(self, data):
+        self.sdk.record("StreamWriter.write", (None, data), {})
+        self.proc.stdin.write(data)
+
+    def _drain(self):
+        self.sdk.record("StreamWriter.drain", (None,), {})
+        if not self.proc.stdin.closed:  # Modal drains after write_eof, to send it
+            self.proc.stdin.flush()
+
+    def _eof(self):
+        self.sdk.record("StreamWriter.write_eof", (None,), {})
+        self.proc.stdin.close()
+
+
+class FakeContainerExec:
+    """What exec is on a sandbox and on a sidecar: bash on this machine, or a stream when asked for bytes."""
+
+    def __init__(self, sdk, name):
+        self.sdk, self.name = sdk, name
+
+    def exec(self, *args, **kw):
+        self.sdk.record(f"{self.name}.exec", (self, *args), kw)
+        if kw.get("text") is False:
+            return FakeStreamProcess(self.sdk, list(args))
+        if self.sdk.timeout_next:
+            self.sdk.timeout_next = False
+            return FakeProcess("partial", "", -1)
+        p = subprocess.run(list(args), capture_output=True, text=True, env={**os.environ, **(kw.get("env") or {})},
+                           cwd=kw.get("workdir"))
+        return FakeProcess(p.stdout, p.stderr, p.returncode)
+
+
+class FakeSidecar(FakeContainerExec):
+    def __init__(self, sdk):
+        super().__init__(sdk, "SidecarContainer")
+        self.filesystem = SimpleNamespace(write_bytes=self._write, read_bytes=lambda p: open(p, "rb").read())
+
+    def _write(self, data, remote_path):
+        self.sdk.record("SandboxFilesystem.write_bytes", (None, data, remote_path), {})
+        os.makedirs(os.path.dirname(remote_path), exist_ok=True)
+        with open(remote_path, "wb") as f:
+            f.write(data)
+
+
 class FakeSandbox:
     def __init__(self, sdk):
         self.sdk = sdk
         self.filesystem = SimpleNamespace(write_bytes=self._write, read_bytes=self._read)
         self.terminated = 0
+        self.sidecars = []
+        self._experimental_sidecars = SimpleNamespace(create=self._sidecar)
+
+    def _sidecar(self, *args, **kw):
+        self.sdk.record("SidecarManager.create", (None, *args), kw)
+        self.sidecars.append(FakeSidecar(self.sdk))
+        return self.sidecars[-1]
 
     def exec(self, *args, **kw):
+        if kw.get("text") is False:
+            self.sdk.record("Sandbox.exec", (self, *args), kw)
+            return FakeStreamProcess(self.sdk, list(args))
         self.sdk.record("Sandbox.exec", (self, *args), kw)
         if self.sdk.timeout_next:
             self.sdk.timeout_next = False
@@ -115,13 +178,19 @@ class FakeSDK:
         self.App = SimpleNamespace(lookup=lambda *a, **kw: self.record("App.lookup", a, kw) or self.app)
         self.Image = SimpleNamespace(
             from_id=lambda *a, **kw: self.record("Image.from_id", (None, *a), kw) or SimpleNamespace(id=a[0]),
-            from_registry=lambda *a, **kw: self.record("Image.from_registry", a, kw) or SimpleNamespace(tag=a[0]))
+            from_registry=lambda *a, **kw: self.record("Image.from_registry", a, kw) or self._registry_image(a[0]))
+        self.stream_type = SimpleNamespace(StreamType=SimpleNamespace(DEVNULL="devnull", PIPE="pipe"))
         self.Sandbox = SimpleNamespace(create=self._create)
         self.Secret = SimpleNamespace(
             from_name=lambda *a, **kw: self.record("Secret.from_name", a, kw) or FakeSecret(self, a[0]))
 
     def record(self, name, args, kw):
         self.calls.append((name, args, kw))
+
+    def _registry_image(self, tag):
+        image = SimpleNamespace(tag=tag)
+        image.build = lambda *a, **kw: self.record("Image.build", (image, *a), kw) or SimpleNamespace(built=tag)
+        return image
 
     def named(self, name):
         return [(a, kw) for n, a, kw in self.calls if n == name]
@@ -157,7 +226,9 @@ def test_start_creates_a_sandbox_in_the_app(provider, sdk):
     assert sdk.named("Secret.from_name") == []
     (args, kw), (_, kw_net) = sdk.named("Sandbox.create")
     assert args == ("sleep", "infinity")
-    assert kw == {"app": sdk.app, "image": SimpleNamespace(tag="debian:12"), "block_network": True,
+    image = kw.pop("image")
+    assert image.tag == "debian:12"
+    assert kw == {"app": sdk.app, "block_network": True,
                   "cpu": 1.5, "memory": 2048, "timeout": 900, "tags": {"org": "o"}, "client": sdk.client}
     assert kw_net["block_network"] is False and kw_net["image"] == SimpleNamespace(id="im-abc")
 
@@ -250,6 +321,17 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
     sb.snapshot()
     sb.close()
     provider.check()
+    side = provider.start("debian:12", sidecar=Sidecar("python:3.12-slim"))
+    side.exec("true", timeout=5, container="sidecar")
+    side.put(f"{tmp_path}/s/f", b"x", container="sidecar")
+    stream = side.stream(["cat"])
+    stream.send(b"x")
+    stream.close()
+    list(stream.chunks())
+    side.close()
+
+    from modal.io_streams import StreamWriter
+    from modal.sandbox.sandbox import SidecarContainer, SidecarManager
 
     real = {
         "Client.from_credentials": modal.Client.from_credentials, "Client.hello": modal.Client.hello,
@@ -260,7 +342,54 @@ def test_every_call_fits_the_installed_sdk(sdk, tmp_path):
         "SandboxFilesystem.write_bytes": SandboxFilesystem.write_bytes,
         "SandboxFilesystem.read_bytes": SandboxFilesystem.read_bytes,
         "Secret.from_name": modal.Secret.from_name, "Secret.hydrate": modal.Secret.hydrate,
+        "Image.build": modal.Image.build, "SidecarManager.create": SidecarManager.create,
+        "SidecarContainer.exec": SidecarContainer.exec, "StreamWriter.write": StreamWriter.write,
+        "StreamWriter.drain": StreamWriter.drain, "StreamWriter.write_eof": StreamWriter.write_eof,
     }
     assert {name for name, _, _ in sdk.calls} == set(real)
     for name, args, kw in sdk.calls:
         inspect.signature(real[name]).bind(*args, **kw)  # TypeError on a name the SDK doesn't take
+
+
+def test_a_sidecar_runs_beside_main_and_neither_reaches_anything_else(provider, sdk):
+    sb = provider.start("im-task", sidecar=Sidecar("python:3.12-slim"), limits=Limits(timeout_s=600))
+    (_, kw), = sdk.named("Sandbox.create")
+    # Not `block_network`: a container with it has no address, and main could not reach its sidecar.
+    assert kw["block_network"] is False and kw["outbound_cidr_allowlist"] == []
+    (args, side_kw), = sdk.named("SidecarManager.create")
+    assert args[1:] == ("sleep", "infinity")
+    assert side_kw == {"name": "env", "image": SimpleNamespace(built="python:3.12-slim"), "outbound_cidr_allowlist": []}
+    assert sdk.named("Image.build")[0][0][1] is sdk.app, "a sidecar's image is built first, as Modal requires"
+    assert sb.sidecar_host == "env"
+
+
+def test_a_sidecar_image_is_built_once(provider, sdk):
+    provider.start("im-a", sidecar=Sidecar("python:3.12-slim"))
+    provider.start("im-b", sidecar=Sidecar("python:3.12-slim"))
+    assert len(sdk.named("Image.build")) == 1
+
+
+def test_calls_go_to_the_container_asked_for(provider, sdk, tmp_path):
+    sb = provider.start("im-task", sidecar=Sidecar("python:3.12-slim"))
+    assert sb.exec("echo side", timeout=5, container="sidecar").stdout == "side\n"
+    sb.put(f"{tmp_path}/side/f.json", b"{}", container="sidecar")
+    assert [a[1:] for a, _ in sdk.named("SidecarContainer.exec")][0][:2] == ("bash", "-c")
+    assert sdk.named("Sandbox.exec") == []
+    with pytest.raises(SandboxError):
+        provider.start("im-other").exec("true", timeout=5, container="sidecar")
+
+
+def test_a_stream_is_a_binary_exec_held_open_whose_stdin_closes_it(provider, sdk):
+    sb = provider.start("im-task", sidecar=Sidecar("python:3.12-slim"))
+    s = sb.stream(["cat"])
+    (_, kw), = sdk.named("SidecarContainer.exec")
+    assert kw["text"] is False and kw["stderr"] == "devnull"
+    s.send(b"hello ")
+    s.send(b"world")
+    s.close()
+    assert b"".join(s.chunks()) == b"hello world"
+
+
+def test_a_sidecar_with_a_network_of_its_own_is_refused(provider, sdk):
+    with pytest.raises(SandboxError, match="network"):
+        provider.start("im-task", network=True, sidecar=Sidecar("python:3.12-slim"))

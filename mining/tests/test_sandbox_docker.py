@@ -9,15 +9,13 @@ import docker
 import pytest
 
 from test_sandbox_fakes import docker_answers, tar_of
-from tuneloop_mining.sandbox.base import Exec, Limits, SandboxError
-from tuneloop_mining.sandbox.docker import DockerProvider
+from tuneloop_mining.sandbox.base import Exec, Limits, SandboxError, Sidecar
+from tuneloop_mining.sandbox.docker import DockerProvider, demux
 
 
 class FakeContainer:
-    id = "c0ffee"
-
-    def __init__(self, fake):
-        self.fake = fake
+    def __init__(self, fake, id="c0ffee"):
+        self.fake, self.id = fake, id
         self.image = SimpleNamespace(attrs={"Config": {"Entrypoint": None, "Cmd": ["bash"]}})
         self.execs, self.archives, self.commits, self.removes = [], [], [], 0
 
@@ -50,11 +48,16 @@ class FakeDocker:
 
     def __init__(self):
         self.container = FakeContainer(self)
+        self.sidecar = FakeContainer(self, id="51dec4r")
         self.runs, self.timeouts, self.closed = [], [], 0
         self.now, self.exec_takes = 100.0, 1.0
         self.exit_code, self.output = 0, (b"hi\n", None)
         self.archive, self.auto_removed, self.down = b"", False, False
-        self.containers = SimpleNamespace(run=self._run, get=lambda cid: self.container)
+        self.containers = SimpleNamespace(
+            run=self._run, get=lambda cid: self.sidecar if cid == self.sidecar.id else self.container)
+        self.networks_made, self.networks_removed = [], []
+        self.networks = SimpleNamespace(create=self._network)
+        self.api = SimpleNamespace(create_endpoint_config=lambda **kw: {"endpoint": kw})
 
     def connect(self, timeout):
         if self.down:
@@ -66,7 +69,11 @@ class FakeDocker:
         self.runs.append((image, kw))
         if image == "nope":
             raise docker.errors.ImageNotFound("pull access denied")
-        return self.container
+        return self.sidecar if image == "sidecar:1" else self.container
+
+    def _network(self, name, **kw):
+        self.networks_made.append((name, kw))
+        return SimpleNamespace(name=name, remove=lambda: self.networks_removed.append(name))
 
     def ping(self):
         return True
@@ -217,3 +224,90 @@ def test_round_trip_on_a_real_daemon(real):
         if again:
             again.close()
             docker.from_env().images.remove(image, force=True)
+
+
+def test_a_sidecar_shares_an_internal_network_with_main_and_nothing_else(provider, fake):
+    sb = provider.start("task:1", sidecar=Sidecar("sidecar:1"), limits=Limits(timeout_s=600))
+    (net, net_kw), = fake.networks_made
+    assert net.startswith("tuneloop-cell-")
+    assert net_kw == {"driver": "bridge", "internal": True}, "an internal network has no route out"
+    (_, main), (image, side) = fake.runs
+    assert main["network"] == net and "network_mode" not in main
+    assert image == "sidecar:1"
+    assert side["network"] == net
+    assert side["networking_config"] == {net: {"endpoint": {"aliases": ["env"]}}}
+    assert (side["entrypoint"], side["command"]) == (["sleep"], ["infinity"])
+    assert side["auto_remove"] and side["detach"]
+    assert sb.sidecar_host == "env"
+
+
+def test_calls_reach_the_container_asked_for(provider, fake):
+    sb = provider.start("task:1", sidecar=Sidecar("sidecar:1"))
+    sb.exec("echo main", timeout=10)
+    sb.exec("echo side", timeout=10, container="sidecar")
+    sb.put("/tr/env/task.json", b"{}", container="sidecar")
+    assert [c[0][-1] for c in fake.container.execs] == ["echo main"]
+    assert "echo side" in fake.sidecar.execs[0][0][-1]
+    assert fake.sidecar.archives[0][0] == "/tr/env"
+
+
+def test_closing_a_sandbox_with_a_sidecar_removes_both_and_their_network(provider, fake):
+    sb = provider.start("task:1", sidecar=Sidecar("sidecar:1"))
+    sb.close()
+    sb.close()
+    assert fake.container.removes == 1 and fake.sidecar.removes == 1
+    assert fake.networks_removed == [fake.networks_made[0][0]]
+
+
+def test_a_sandbox_without_a_sidecar_has_none(provider, fake):
+    sb = provider.start("task:1")
+    assert sb.sidecar_host is None
+    with pytest.raises(SandboxError):
+        sb.exec("true", timeout=1, container="sidecar")
+
+
+def test_a_sidecar_with_a_network_of_its_own_is_refused(provider, fake):
+    with pytest.raises(SandboxError, match="network"):
+        provider.start("task:1", network=True, sidecar=Sidecar("sidecar:1"))
+    assert not fake.runs
+
+
+def test_a_failed_sidecar_takes_main_and_the_network_down_with_it(provider, fake):
+    with pytest.raises(SandboxError):
+        provider.start("task:1", sidecar=Sidecar("nope"))
+    assert fake.container.removes == 1
+    assert fake.networks_removed == [fake.networks_made[0][0]]
+
+
+def test_dockers_multiplexed_output_comes_back_as_stdout_alone():
+    def frame(kind, data):
+        return bytes([kind, 0, 0, 0]) + len(data).to_bytes(4, "big") + data
+
+    wire = frame(1, b"hello ") + frame(2, b"noise") + frame(1, b"world")
+    for size in (1, 5, len(wire)):
+        parts = [wire[i:i + size] for i in range(0, len(wire), size)]
+        assert b"".join(demux(iter(parts))) == b"hello world"
+
+
+@pytest.mark.docker
+def test_main_reaches_its_sidecar_and_nothing_else_and_a_stream_round_trips(real):
+    sb = real.start("debian:bookworm-slim", sidecar=Sidecar("debian:bookworm-slim"),
+                    limits=Limits(cpu=1, memory_mb=512, timeout_s=300))
+    try:
+        assert sb.exec("getent hosts env", timeout=10).code == 0, "main resolves its sidecar"
+        assert sb.exec("getent hosts example.com", timeout=10).code != 0, "and nothing outside"
+        assert sb.exec("getent hosts example.com", timeout=10, container="sidecar").code != 0
+        sb.put("/srv/side.txt", b"side\n", container="sidecar")
+        assert sb.exec("cat /srv/side.txt", timeout=10, container="sidecar").stdout == "side\n"
+        assert sb.exec("test -e /srv/side.txt", timeout=10).code != 0, "the sidecar's files are its own"
+
+        s = sb.stream(["cat"])
+        s.send(b"ping\n")
+        got = b""
+        chunks = s.chunks()
+        while got != b"ping\n":
+            got += next(chunks)
+        s.close()
+        assert b"".join(chunks) == b"", "closing its stdin ends it"
+    finally:
+        sb.close()

@@ -40,9 +40,9 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 
-from .base import Exec, Limits, Provider, Sandbox, SandboxError
+from .base import Exec, Limits, Provider, Sandbox, SandboxError, Sidecar, Stream
 
-__all__ = ["Exec", "Limits", "Provider", "Sandbox", "SandboxError", "provider_for"]
+__all__ = ["Exec", "Limits", "Provider", "Sandbox", "SandboxError", "Sidecar", "Stream", "provider_for"]
 
 NAMES = ("docker", "kubernetes", "modal")
 
