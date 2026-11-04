@@ -80,11 +80,14 @@ class Refused(ModelError):
 
 class Model:
     def __init__(self, gateway_url: str, key: str, model: str, dataset: str | None = None, timeout: float = 900,
-                 retries: int = 2, backoff: float = 2.0):
+                 retries: int = 2, backoff: float = 2.0, headers: dict[str, str] | None = None):
+        """`headers` go on every call besides the key's: a replay's
+        `x-tuneloop-synthetic` and the part of a cell it is for
+        (docs/task-replay.md §7). They never replace the key."""
         self.url = gateway_url.rstrip("/") + "/v1/messages"
         self.model, self.timeout, self.retries, self.backoff = model, timeout, retries, backoff
-        self.headers = {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json",
-                        **({"x-tuneloop-dataset": dataset} if dataset else {})}
+        self.headers = {**(headers or {}), "x-api-key": key, "anthropic-version": "2023-06-01",
+                        "content-type": "application/json", **({"x-tuneloop-dataset": dataset} if dataset else {})}
         self.session = requests.Session()
 
     def structured(self, system: str, context: list[str], prompt: str, tool: dict, *, effort: str = "medium",
