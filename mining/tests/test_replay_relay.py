@@ -1,18 +1,16 @@
-"""The relay (docs/task-replay.md §5.1): a cell's model calls go from the
-sandbox to the gateway through the worker, over one exec stream held open into
-the sidecar.
+"""The relay (docs/task-replay.md §5.1): what a cell's sandbox asks of the
+world goes to the worker over one exec stream held open into it. The
+harness's model calls go on to the gateway; the hook's and the MCP stub's go
+to the cell's environment agent, in the worker.
 
-The sidecar's half (`relay_server`) runs here as a real subprocess on pipes,
+The sandbox's half (`relay_server`) runs here as a real subprocess on pipes,
 as it runs under a provider's exec; the worker's half (`Relay`) forwards to a
 local server that answers as the gateway does."""
 
 import json
-import os
-import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,7 +19,7 @@ import pytest
 import requests
 
 from tuneloop_mining.replay import frames
-from tuneloop_mining.replay.relay import PipeStream, Relay
+from tuneloop_mining.replay.relay import PipeStream, Relay, RelayError
 
 KEY = "tl_sk_mining"
 
@@ -91,38 +89,39 @@ def gateway():
     server.shutdown()
 
 
-@pytest.fixture
-def short_dir():
-    """A folder for a Unix socket: macOS caps a socket's path at 104 bytes, which pytest's own folders pass."""
-    path = tempfile.mkdtemp(dir="/tmp", prefix="relay-")
-    yield path
-    shutil.rmtree(path, ignore_errors=True)
-
-
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
 
-@pytest.fixture
-def relayed(gateway, short_dir):
-    """The sidecar's relay server as a subprocess, and the worker's relay forwarding its calls to `gateway`."""
-    url, sent, release, next_part = gateway
-    port, sock = free_port(), os.path.join(short_dir, "relay.sock")
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "tuneloop_mining.replay.relay_server", "--host", "127.0.0.1", "--port", str(port),
-         "--socket", sock],
+def serve(port: int, env_port: int) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-m", "tuneloop_mining.replay.relay_server", "--port", str(port), "--env-port", str(env_port)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
-    parts = {"harness": "cell_1/agent-1", "environment": "cell_1/environment"}
-    relay = Relay(PipeStream(proc), url, KEY, tag=lambda source: parts[source], heartbeat_s=0.2)
-    relay.start()
-    deadline = time.time() + 10
-    while not os.path.exists(sock) and time.time() < deadline:
-        time.sleep(0.02)
-    yield {"base": f"http://127.0.0.1:{port}", "socket": sock, "sent": sent, "release": release,
-           "next_part": next_part, "relay": relay, "parts": parts, "proc": proc}
+
+
+@pytest.fixture
+def relayed(gateway):
+    """The sandbox's relay server as a subprocess, and the worker's relay forwarding its calls: the harness's to
+    `gateway`, the environment's to a fake environment agent that keeps what it was asked."""
+    url, sent, release, next_part = gateway
+    port, env_port = free_port(), free_port()
+    proc = serve(port, env_port)
+    asked = []
+
+    def environment(method, path, body):
+        asked.append((method, path, json.loads(body or b"{}")))
+        if path == "/decide":
+            return 200, {"decision": "respond", "stdout": "rows", "stderr": "", "exit_code": 0}
+        return 404, {"error": "no such route"}
+
+    part = {"harness": "cell_1/agent-1"}
+    relay = Relay(PipeStream(proc), url, KEY, tag=lambda: part["harness"], environment=environment,
+                  heartbeat_s=0.2).start()
+    yield {"base": f"http://127.0.0.1:{port}", "env": f"http://127.0.0.1:{env_port}", "sent": sent,
+           "release": release, "next_part": next_part, "relay": relay, "part": part, "proc": proc, "asked": asked}
     relay.close()
     proc.kill()
     proc.wait()
@@ -135,30 +134,6 @@ def post_harness(base, path, body, headers=None, **kw):
         except requests.ConnectionError:
             time.sleep(0.05)
     raise AssertionError("the relay server never listened")
-
-
-def post_socket(path: str, url_path: str, body: bytes) -> tuple[int, bytes]:
-    """A request over the sidecar's Unix socket, as the environment agent makes it."""
-    with socket.socket(socket.AF_UNIX) as s:
-        s.connect(path)
-        s.sendall(b"POST %s HTTP/1.1\r\nhost: relay\r\ncontent-type: application/json\r\ncontent-length: %d\r\n"
-                  b"connection: close\r\n\r\n%s" % (url_path.encode(), len(body), body))
-        data = b""
-        while chunk := s.recv(65536):
-            data += chunk
-    head, _, rest = data.partition(b"\r\n\r\n")
-    return int(head.split()[1]), dechunk(rest)
-
-
-def dechunk(data: bytes) -> bytes:
-    out = b""
-    while data:
-        size, _, data = data.partition(b"\r\n")
-        n = int(size, 16)
-        if n == 0:
-            break
-        out, data = out + data[:n], data[n + 2:]
-    return out
 
 
 def test_a_harness_call_reaches_the_gateway_on_the_mining_key_marked_as_a_replay_cell(relayed):
@@ -182,8 +157,8 @@ def test_a_harness_call_reaches_the_gateway_on_the_mining_key_marked_as_a_replay
     assert "x-api-key" not in h and "authorization" not in h, "the sandbox's placeholders never reach the gateway"
     assert h["x-claude-code-session-id"] == "sess-1", "session headers pass through"
     assert h["anthropic-version"] == "2023-06-01"
-    assert relayed["relay"].calls[0]["source"] == "harness"
     assert relayed["relay"].calls[0]["model"] == "bedrock/claude-opus-5-5"
+    assert relayed["relay"].calls[0]["part"] == "cell_1/agent-1"
 
 
 def test_a_stream_reaches_the_harness_as_it_arrives(relayed):
@@ -220,19 +195,25 @@ def test_one_connection_carries_one_call_after_another(relayed):
     assert len(relayed["sent"]) == 6
 
 
-def test_the_environment_agents_calls_come_through_its_own_socket_tagged_as_its_own(relayed):
-    post_harness(relayed["base"], "/v1/messages", b"{}")  # the server is up
-    status, body = post_socket(relayed["socket"], "/v1/messages", b'{"model": "m"}')
-    assert status == 200 and body.startswith(b"event: one")
-    env = [s for s in relayed["sent"] if s["headers"]["x-tuneloop-replay-cell"] == "cell_1/environment"]
-    assert len(env) == 1
-    assert env[0]["headers"]["x-tuneloop-synthetic"] == "replay"
-    assert [c["source"] for c in relayed["relay"].calls] == ["harness", "environment"]
+def test_the_hooks_calls_go_to_the_environment_agent_and_never_to_the_gateway(relayed):
+    r = post_harness(relayed["env"], "/decide", json.dumps({"command": "psql -c 'select 1'"}).encode())
+    assert r.status_code == 200
+    assert r.json() == {"decision": "respond", "stdout": "rows", "stderr": "", "exit_code": 0}
+    assert relayed["asked"] == [("POST", "/decide", {"command": "psql -c 'select 1'"})]
+    assert relayed["sent"] == []
+
+
+def test_a_model_call_on_the_environments_port_is_never_a_model_call(relayed):
+    """The candidate can reach both ports. A call to the gateway goes on the harness's alone, tagged as its own, so
+    its spend is never anyone else's."""
+    r = post_harness(relayed["env"], "/v1/messages", b'{"model": "m"}')
+    assert r.status_code == 404
+    assert relayed["sent"] == []
 
 
 def test_the_tag_is_read_when_each_call_arrives(relayed):
     post_harness(relayed["base"], "/v1/messages", b"{}")
-    relayed["parts"]["harness"] = "cell_1/agent-2"
+    relayed["part"]["harness"] = "cell_1/agent-2"
     post_harness(relayed["base"], "/v1/messages", b"{}")
     assert [s["headers"]["x-tuneloop-replay-cell"] for s in relayed["sent"]] == ["cell_1/agent-1", "cell_1/agent-2"]
 
@@ -244,15 +225,10 @@ def test_a_refusal_from_the_gateway_reaches_the_harness_as_it_was(relayed):
     assert r.json()["error"]["type"] == "rate_limit_error"
 
 
-def test_a_gateway_that_cannot_be_reached_is_a_502(short_dir):
-    port, sock = free_port(), os.path.join(short_dir, "relay.sock")
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "tuneloop_mining.replay.relay_server", "--host", "127.0.0.1", "--port", str(port),
-         "--socket", sock],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
-    relay = Relay(PipeStream(proc), f"http://127.0.0.1:{free_port()}", KEY, tag=lambda s: "cell_1/agent-1")
-    relay.start()
+def test_a_gateway_that_cannot_be_reached_is_a_502():
+    port = free_port()
+    proc = serve(port, free_port())
+    relay = Relay(PipeStream(proc), f"http://127.0.0.1:{free_port()}", KEY, tag=lambda: "cell_1/agent-1").start()
     try:
         r = post_harness(f"http://127.0.0.1:{port}", "/v1/messages", b"{}")
         assert r.status_code == 502
@@ -275,3 +251,27 @@ def test_closing_the_relay_ends_the_server(relayed):
     post_harness(relayed["base"], "/v1/messages", b"{}")
     relayed["relay"].close()
     assert relayed["proc"].wait(10) == 0, "the server exits when its stream closes"
+
+
+def test_the_relay_is_ready_once_both_ports_listen():
+    port, env_port = free_port(), free_port()
+    proc = serve(port, env_port)
+    relay = Relay(PipeStream(proc), "http://127.0.0.1:1", KEY, tag=lambda: "c/agent-1").start()
+    try:
+        for p in (port, env_port):  # start() returned: nothing to wait for
+            socket.create_connection(("127.0.0.1", p), timeout=1).close()
+    finally:
+        relay.close()
+        proc.kill()
+        proc.wait()
+
+
+def test_a_relay_that_never_says_it_is_ready_is_an_error():
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE)
+    try:
+        with pytest.raises(RelayError):
+            Relay(PipeStream(proc), "http://127.0.0.1:1", KEY, tag=lambda: "c/agent-1", ready_s=0.5).start()
+    finally:
+        proc.kill()
+        proc.wait()

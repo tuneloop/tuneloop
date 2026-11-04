@@ -1,14 +1,17 @@
 """
-The environment agent (docs/task-replay.md §5.3): a small HTTP service in a replay cell's sidecar. Enterprise's
+The environment agent (docs/task-replay.md §5.3): what a replay cell's outside calls get back. Enterprise's
 `eval/taskreplay/replay/env_agent.py`, ported; its rules, prompts and decisions are unchanged. What changed:
 
-  - it serves from the standard library (`server`), as everything in the sidecar does;
-  - its model is the run's environment model, named in the task file, asked through the relay's Unix socket
-    (`RELAY_SOCKET`) as a Messages call: the worker sends it on to the gateway on the organization's key, so the
-    sidecar holds no key and reaches nothing itself, and the gateway translates for whatever wire the model speaks;
+  - it runs in the worker, one `Environment` per cell, where enterprise ran an HTTP service in a sidecar. The
+    hook and the MCP stub reach it through the relay (`relay.py`): they call the relay server's environment
+    port on loopback in the sandbox, and the worker hands each request to `Environment.dispatch`. So the
+    recordings, the cache and the model never enter the sandbox, as the sidecar kept them out of the
+    candidate's container;
+  - its model is the run's environment model, asked through the gateway (`llm.Model`, tagged as the cell's
+    environment part), which translates for whatever wire the model speaks;
   - it prices nothing: a cell's costs are summed from the gateway's own records of its calls (§7).
 
-The hook in the main container asks it what a shell command should do:
+The hook in the candidate's container asks it what a shell command should do:
 
   POST /decide {"command": "...", "cwd": "...", "scripts", "paths", "stand_ins", "home"}
     -> {"decision": "run"}                                    the command stays local: run it
@@ -30,8 +33,8 @@ and the MCP stub (mcp_stub.py) what an MCP or web tool call returns:
     -> {"text": "...", "is_error": false}                    a recorded result
     -> {"text": REFUSAL_TOOL, "is_error": true}              no access (or a related call's result after its note)
 
-It holds the task's recorded outside calls (written by the worker to TASK before it starts, with the decisions
-earlier runs of the task made under this VERSION), which the main container cannot see.
+It holds the task's recorded outside calls (`task.recordings`, with the decisions earlier runs of the task made
+under this VERSION), which the candidate cannot see.
 
 A model is asked only where a recording could answer. Each request, and each recorded call, reaches some targets: a
 database, GitHub, a web host, a cloud or cluster tool, Jira, a package registry, an MCP server, a web search, a file
@@ -49,30 +52,20 @@ worker), so the same request gets the same answer for every candidate.
 
 from __future__ import annotations
 
-import argparse
 import hashlib
-import http.client
 import json
 import os
 import re
 import shlex
-import socket
 import threading
-import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from .. import reach
-from ..messages import ModelError, read_stream
+from ..messages import ModelError
 
 VERSION = 2  # the rules and the prompt: a decision cached under another version is not reused
-TASK = Path(os.environ.get("TR_ENV_TASK") or "/tr/env/task.json")
-# Where the relay takes the environment agent's own model calls (relay_server's --socket).
-RELAY_SOCKET = os.environ.get("TR_RELAY_SOCKET") or "/run/tuneloop/relay.sock"
 # matching a rewritten request to a recording, and rebuilding its output, needs care
 EFFORT = "medium"
-ASKS = 3  # model calls per decision, at most
 CLIP = 30_000  # characters of each recorded output shown to the model
 
 # programs that only look at a file (name, size, date), never its content: on a stand-in they run as they are
@@ -299,41 +292,14 @@ TOOL = {"name": "decide", "description": "Decide what the agent's command prints
         "stdout": {"type": "string"}, "stderr": {"type": "string"}, "exit_code": {"type": "integer"},
         "why": {"type": "string"}}}}
 
-_primed = False
-_cache: dict[str, dict] = {}
-_lock = threading.Lock()
-_log: list[dict] = []
-_task_data: dict | None = None
-_targets: list[set[str]] | None = None
 
 
-def _task() -> dict:
-    global _task_data
-    if _task_data is None:
-        for _ in range(60):  # the host writes it just after the sidecar starts
-            if TASK.exists():
-                _task_data = json.loads(TASK.read_text())
-                return _task_data
-            time.sleep(0.5)
-        return {"calls": []}
-    return _task_data
 
 
-def _calls() -> list[dict]:
-    return _task().get("calls") or []
 
 
-def _recorded_targets() -> list[set[str]]:
-    """Each recorded call's targets (computed once)."""
-    global _targets
-    if _targets is None:
-        t = _task()
-        _targets = [recorded_targets(c, t.get("home"), t.get("checkouts") or []) for c in t.get("calls") or []]
-    return _targets
 
 
-def _all_recorded() -> set[str]:
-    return set().union(*_recorded_targets()) if _recorded_targets() else set()
 
 
 def _sources(scripts: dict | None) -> str:
@@ -355,65 +321,10 @@ def _recordings(calls: list[dict]) -> str:
     return "Recorded calls from the original session:\n\n" + ("\n\n".join(shown) or "(none)")
 
 
-class _UnixConnection(http.client.HTTPConnection):
-    """HTTP over the relay's Unix socket."""
-
-    def __init__(self, path: str, timeout: float):
-        super().__init__("relay", timeout=timeout)
-        self._path = path
-
-    def connect(self) -> None:
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self._path)
 
 
-def _post(body: dict) -> tuple[int, bytes, object]:
-    """(status, error body, reply): a Messages call through the relay, its stream read back into the reply."""
-    conn = _UnixConnection(RELAY_SOCKET, timeout=1800)
-    try:
-        conn.request("POST", "/v1/messages", body=json.dumps(body).encode(),
-                     headers={"content-type": "application/json", "anthropic-version": "2023-06-01"})
-        r = conn.getresponse()
-        if r.status != 200:
-            return r.status, r.read(), None
-        lines = (line.decode("utf-8").rstrip("\r\n") for line in iter(r.readline, b""))
-        return 200, b"", read_stream(lines)
-    finally:
-        conn.close()
 
 
-def _ask(command: str, cwd: str, calls: list[dict], system: str = SYSTEM, asked: str | None = None) -> dict:
-    """The model's decision. `asked`: what the agent did, when it is not a shell command (a tool call)."""
-    prompt = (asked or f"The agent ran, in {cwd}:\n$ {command}") + "\n\nCall decide."
-    task = _task()
-    body = {"model": task.get("model") or os.environ.get("TR_ENV_MODEL") or "", "max_tokens": 32000,
-            "tools": [TOOL], "tool_choice": {"type": "auto"}, "stream": True,
-            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-            "messages": [{"role": "user", "content": [  # the recordings are the same for every decision: cached
-                {"type": "text", "text": _recordings(calls), "cache_control": {"type": "ephemeral"}},
-                {"type": "text", "text": prompt}]}],
-            "output_config": {"effort": task.get("effort") or EFFORT}}
-    why = "no decision from the model"
-    for _ in range(ASKS):
-        try:
-            status, error, reply = _post(body)
-        except (OSError, http.client.HTTPException, ModelError, ValueError) as e:
-            why = f"no decision from the model: {type(e).__name__}: {e}"
-            continue
-        if status != 200:
-            if status == 400 and b"effort" in error and "output_config" in body:  # a model without effort
-                body.pop("output_config")
-                continue
-            why = f"no decision from the model: the gateway answered {status}"
-            continue
-        use = next((b for b in reply.blocks if b.get("type") == "tool_use" and b.get("name") == TOOL["name"]
-                    and not b.get("cut")), None)
-        if use:
-            return dict(use.get("input") or {})
-        if reply.stop_reason == "max_tokens":
-            body["max_tokens"] *= 2
-    return {"decision": "no_access", "why": why}
 
 
 def what_ran(call: dict) -> str:
@@ -446,18 +357,8 @@ def _refused(out: dict, message: str = REFUSAL) -> dict:
     return {**out, "stdout": "", "stderr": message, "exit_code": 1} if out.get("decision") == "no_access" else out
 
 
-def _loaded() -> None:
-    """Take in the decisions earlier runs of this task made, once."""
-    global _primed
-    if not _primed:
-        with _lock:
-            for key, out in (_task().get("cache") or {}).items():
-                _cache.setdefault(key, out)
-            _primed = True
 
 
-def ping() -> dict:
-    return {"ok": True, "task": TASK.exists()}
 
 
 def reads_stand_in(command: str, stand_ins: list[str]) -> bool:
@@ -475,58 +376,8 @@ def _key(*parts) -> str:
     return hashlib.sha256("\n".join([f"v{VERSION}", *[json.dumps(p, sort_keys=True) for p in parts]]).encode()).hexdigest()
 
 
-def _settle(command: str, cwd: str, scripts: dict, paths: dict[str, bool], stand_ins: list[str], home: str | None) -> dict:
-    """A shell command's decision: by rule where no model is needed, else the model's (cached)."""
-    calls = _calls()
-    exact = next((i for i, c in enumerate(calls) if c.get("shell", True) and c.get("kind") != "local"
-                  and str(c.get("input") or "").strip() == command.strip()), None)
-    if exact is not None:
-        return {**_played(calls[exact], "the same command was recorded"), "recorded": [exact]}
-    checkouts = _task().get("checkouts") or []
-    targets, outside = request_targets(command, scripts, paths, stand_ins, home or _task().get("home"), checkouts)
-    hits = shared(targets, _all_recorded())
-    stand_in_read = reads_stand_in(command, stand_ins)
-    if not hits and not stand_in_read:
-        if outside:
-            return {"decision": "no_access", "rule": True, "why": f"nothing recorded reaches {', '.join(sorted(targets))}"}
-        return {"decision": "run", "rule": True,
-                "why": f"nothing recorded reaches {', '.join(sorted(targets))}; it runs" if targets else "local"}
-    key = _key(cwd, command, scripts)
-    with _lock:
-        if key in _cache:
-            return {**_cache[key], "key": key, "cached": True}
-    asked = (f"The agent ran, in {cwd}:\n$ {command}{_sources(scripts)}"
-             + ("\n\nPaths it names, and whether each exists in the sandbox:\n"
-                + "\n".join(f"{p}: {'exists' if ok else 'missing'}" for p, ok in paths.items()) if paths else "")
-             + ("\n\nStand-ins it names (data in the original environment; here empty files of the same size and "
-                "date):\n" + "\n".join(stand_ins) if stand_ins else ""))
-    out = _ask(command, cwd, calls, asked=asked)
-    if out.get("decision") == "related":
-        out = _related(out, calls)
-    if out.get("decision") == "run" and stand_in_read:
-        out = {**out, "decision": "no_access", "why": f"a read of a stand-in never runs ({out.get('why', '')})"}
-    if out.get("decision") == "no_access" and not outside and not stand_in_read:
-        # a script or file read nothing recorded answers: it runs, and fails on its own where it reaches
-        # what the sandbox lacks (no network, no such database or file), as it would offline
-        out = {"decision": "run", "why": f"nothing recorded answers it; it runs ({out.get('why', '')})"}
-    out.setdefault("exit_code", 0 if out.get("decision") == "respond" else 1)
-    out = {**_refused(out), "key": key}
-    with _lock:
-        _cache[key] = {k: v for k, v in out.items() if k != "key"}
-    return out
 
 
-def decide(req: dict) -> dict:
-    command, cwd = req.get("command") or "", req.get("cwd") or "/"
-    scripts, paths = req.get("scripts") or {}, req.get("paths") or {}
-    stand_ins = [str(p) for p in req.get("stand_ins") or []]
-    _loaded()
-    out = _refused(_settle(command, cwd, scripts, paths, stand_ins, req.get("home")))
-    with _lock:
-        _log.append({"command": command, "cwd": cwd, **out, "tool_use_id": req.get("tool_use_id")})
-    # the hook knows three answers: a related one prints like a played-back one
-    wire = "respond" if out["decision"] == "related" else out["decision"]
-    return {"decision": wire, **{k: out[k] for k in ("stdout", "stderr", "exit_code") if k in out}}
 
 
 def read_command(path: str, offset=None, limit=None) -> str:
@@ -537,165 +388,218 @@ def read_command(path: str, offset=None, limit=None) -> str:
     return f"sed -n '{first},{first + count - 1 if count else '$'}p' {shlex.quote(path)}"
 
 
-def read(req: dict) -> dict:
-    """A Read of a file the sandbox lacks, or of a stand-in: decided as the shell read of the same lines, so it gets
-    the answer a `cat` or `sed -n` of them would (the same targets, rules, cache and model). A read the session's own
-    failed fails here too, as Read does without the file."""
-    path, offset, limit = str(req.get("file_path") or ""), req.get("offset"), req.get("limit")
-    try:
-        command = read_command(path, offset, limit)
-    except (TypeError, ValueError):
-        return {"decision": "run"}
-    stand_ins = [path] if req.get("stand_in") else []
-    _loaded()
-    out = _settle(command, "/", {}, {path: bool(req.get("exists"))}, stand_ins, req.get("home"))
-    if out["decision"] == "respond" and out.get("exit_code"):
-        out = {**out, "decision": "no_access" if stand_ins else "run", "why": f"the read failed ({out.get('why', '')})"}
-    if out["decision"] == "related":
-        out = _related(out, _calls(), tool=True)
-    out = _refused(out, REFUSAL_TOOL)
-    with _lock:
-        _log.append({"command": f"Read {path}", "cwd": "/", **out, "read": command, "tool_use_id": req.get("tool_use_id")})
-    shown = {"respond": "stdout", "related": "stdout", "no_access": "stderr"}.get(out["decision"])
-    return {"decision": out["decision"], **({"text": out.get(shown) or ""} if shown else {})}
+class Environment:
+    """One cell's environment agent: its task's recordings, the decisions cached for it, and what it decided."""
 
+    def __init__(self, task: dict, model=None):
+        """`task`: {calls (`task.recordings`), cache (earlier runs' decisions), home, checkouts}; `model`: the
+        run's environment model (`llm.Model`), tagged as the cell's environment part."""
+        self._task_data = task
+        self.model = model
+        self.cache: dict[str, dict] = {}
+        self.log: list[dict] = []
+        self._targets: list[set[str]] | None = None
+        self._primed = False
+        self._lock = threading.Lock()
 
-def page(url: str, prompt: str | None) -> int | None:
-    """The recorded call that fetched this URL, as a fetch of it gets back: a fetch with the same prompt, else the
-    session's last fetch of it, else a command that read nothing but that page (curl or wget, no pipe)."""
-    target, calls = norm_url(url), _calls()
-    fetches = [i for i, c in enumerate(calls) if c.get("kind") == "web" and _web(c.get("tool") or "") == "fetch"
-               and norm_url(str(_args(c.get("input")).get("url") or "")) == target]
-    same = [i for i in fetches if (_args(calls[i].get("input")).get("prompt") or "") == (prompt or "")]
-    if same or fetches:
-        return (same or fetches)[-1]
-    for i, c in enumerate(calls):
-        raw = str(c.get("input") or "")
-        if c.get("shell", True) and c.get("kind") != "local" and len(reach.segments(raw)) == 1 and not reach.substitutions(raw):
-            hits = reach.binaries(raw)
-            urls = _URL.findall(raw)
-            to_file = re.search(r"\s(-o|-O|--output|--remote-name|--output-document)\b", raw)  # its output is not the page
-            if hits and hits[0][0] in ("curl", "wget") and len(urls) == 1 and norm_url(urls[0]) == target and not to_file:
-                return i
-    return None
+    def _task(self) -> dict:
+        return self._task_data
 
+    def _ask(self, command: str, cwd: str, calls: list[dict], system: str = SYSTEM, asked: str | None = None) -> dict:
+        """The model's decision. `asked`: what the agent did, when it is not a shell command (a tool call)."""
+        prompt = (asked or f"The agent ran, in {cwd}:\n$ {command}") + "\n\nCall decide."
+        if self.model is None:
+            return {"decision": "no_access", "why": "no environment model"}
+        try:  # the recordings are the same for every decision: cached
+            return dict(self.model.structured(system, [_recordings(calls)], prompt, TOOL, effort=EFFORT).data)
+        except ModelError as e:
+            return {"decision": "no_access", "why": f"no decision from the model: {e}"}
 
-def _tool_settle(server: str, tool: str, args: dict) -> dict:
-    """A tool call's decision: a recorded answer or a refusal by rule where no model is needed, else the model's."""
-    calls = _calls()
-    asked = f"{server}.{tool} {json.dumps(args, sort_keys=True)}"
-    offer, note = ["respond", "related", "no_access"], ""
-    if server == "web" and tool == "fetch":
-        url = str(args.get("url") or "")
-        hit = page(url, args.get("prompt"))
-        if hit is not None:
-            return {**_played(calls[hit], "a recorded call read this page"), "recorded": [hit]}
-        host = _hosts([url])
-        if not shared(host, _all_recorded()):
-            return {"decision": "no_access", "rule": True, "why": f"nothing recorded reaches {', '.join(host) or url}"}
-        offer, note = ["related", "no_access"], "\n\nNo recorded call read this URL."
-    elif server == "web" and tool == "search":
-        searches = [i for i, c in enumerate(calls) if c.get("kind") == "web" and _web(c.get("tool") or "") == "search"]
-        if not searches:
-            return {"decision": "no_access", "rule": True, "why": "no search was recorded"}
-        query = " ".join(str(args.get("query") or "").lower().split())
-        same = [i for i in searches if " ".join(str(_args(calls[i].get("input")).get("query") or "").lower().split()) == query]
-        if same:
-            return {**_played(calls[same[-1]], "the same search was recorded"), "recorded": [same[-1]]}
-    else:
-        same = [i for i, c in enumerate(calls) if c.get("kind") == f"mcp:{server}" and c.get("tool") == tool
-                and _args(c.get("input")) == args]
-        if same:
-            return {**_played(calls[same[-1]], "the same call was recorded"), "recorded": [same[-1]]}
-        if not shared(_mcp(server), _all_recorded()):  # its recorded calls were all writes, never played back
-            return {"decision": "no_access", "rule": True, "why": f"nothing recorded reaches {server}"}
-    key = _key("tool", asked)
-    with _lock:
-        if key in _cache:
-            return {**_cache[key], "key": key, "cached": True}
-    out = _ask(asked, "", calls, system=SYSTEM_TOOL,
-               asked=f"The agent called the tool `{tool}` of `{server}` with:\n{json.dumps(args, indent=1)}{note}"
-                     f"\n\nDecide with one of: {', '.join(offer)}.")
-    if out.get("decision") not in offer:  # run means nothing for a tool, and a fetch of a page never read is not rebuilt
-        out = {**out, "decision": "no_access", "why": f"{out.get('decision')} is not offered here ({out.get('why', '')})"}
-    if out.get("decision") == "related":
-        out = _related(out, calls, tool=True)
-    out = {**_refused(out, REFUSAL_TOOL), "key": key}
-    with _lock:
-        _cache[key] = {k: v for k, v in out.items() if k != "key"}
-    return out
+    def dispatch(self, method: str, path: str, body: bytes) -> tuple[int, dict]:
+        """A request from the hook or the MCP stub, as the relay hands it over."""
+        route = {"/decide": self.decide, "/read": self.read, "/call": self.call}.get(path)
+        if method != "POST" or route is None:
+            return 404, {"error": "no such route"}
+        try:
+            req = json.loads(body or b"{}")
+        except ValueError:
+            return 400, {"error": "the request is not JSON"}
+        if not isinstance(req, dict):
+            return 400, {"error": "the request is not a JSON object"}
+        return 200, route(req)
 
+    def decisions(self) -> dict[str, dict]:
+        """Every decision the model made, by key, for the task's cache."""
+        with self._lock:
+            return dict(self.cache)
 
-def call(req: dict) -> dict:
-    server, tool, args = req.get("server") or "", req.get("tool") or "", req.get("arguments") or {}
-    _loaded()
-    out = _tool_settle(server, tool, args)
-    if out["decision"] == "no_access":
-        out = {**out, "stdout": "", "stderr": REFUSAL_TOOL}
-    with _lock:
-        _log.append({"command": f"{server}.{tool} {json.dumps(args, sort_keys=True)}", "tool": True, **out})
-    shown = out["decision"] in ("respond", "related")
-    return {"text": (out.get("stdout") if shown else out.get("stderr")) or "",
-            "is_error": out["decision"] != "respond" or bool(out.get("exit_code"))}
+    def _calls(self) -> list[dict]:
+        return self._task().get("calls") or []
 
+    def _recorded_targets(self) -> list[set[str]]:
+        """Each recorded call's targets (computed once)."""
+        if self._targets is None:
+            t = self._task()
+            self._targets = [recorded_targets(c, t.get("home"), t.get("checkouts") or []) for c in t.get("calls") or []]
+        return self._targets
 
-def log() -> list[dict]:
-    """Every decision, for the host to collect after the run (the agent can read it too, but only its own requests)."""
-    return _log
+    def _all_recorded(self) -> set[str]:
+        return set().union(*self._recorded_targets()) if self._recorded_targets() else set()
 
+    def _loaded(self) -> None:
+        """Take in the decisions earlier runs of this task made, once."""
+        if not self._primed:
+            with self._lock:
+                for key, out in (self._task().get("cache") or {}).items():
+                    self.cache.setdefault(key, out)
+                self._primed = True
 
-ROUTES = {("GET", "/ping"): lambda _: ping(), ("GET", "/log"): lambda _: log(), ("POST", "/decide"): decide,
-          ("POST", "/read"): read, ("POST", "/call"): call}
+    def _settle(self, command: str, cwd: str, scripts: dict, paths: dict[str, bool], stand_ins: list[str], home: str | None) -> dict:
+        """A shell command's decision: by rule where no model is needed, else the model's (cached)."""
+        calls = self._calls()
+        exact = next((i for i, c in enumerate(calls) if c.get("shell", True) and c.get("kind") != "local"
+                      and str(c.get("input") or "").strip() == command.strip()), None)
+        if exact is not None:
+            return {**_played(calls[exact], "the same command was recorded"), "recorded": [exact]}
+        checkouts = self._task().get("checkouts") or []
+        targets, outside = request_targets(command, scripts, paths, stand_ins, home or self._task().get("home"), checkouts)
+        hits = shared(targets, self._all_recorded())
+        stand_in_read = reads_stand_in(command, stand_ins)
+        if not hits and not stand_in_read:
+            if outside:
+                return {"decision": "no_access", "rule": True, "why": f"nothing recorded reaches {', '.join(sorted(targets))}"}
+            return {"decision": "run", "rule": True,
+                    "why": f"nothing recorded reaches {', '.join(sorted(targets))}; it runs" if targets else "local"}
+        key = _key(cwd, command, scripts)
+        with self._lock:
+            if key in self.cache:
+                return {**self.cache[key], "key": key, "cached": True}
+        asked = (f"The agent ran, in {cwd}:\n$ {command}{_sources(scripts)}"
+                 + ("\n\nPaths it names, and whether each exists in the sandbox:\n"
+                    + "\n".join(f"{p}: {'exists' if ok else 'missing'}" for p, ok in paths.items()) if paths else "")
+                 + ("\n\nStand-ins it names (data in the original environment; here empty files of the same size and "
+                    "date):\n" + "\n".join(stand_ins) if stand_ins else ""))
+        out = self._ask(command, cwd, calls, asked=asked)
+        if out.get("decision") == "related":
+            out = _related(out, calls)
+        if out.get("decision") == "run" and stand_in_read:
+            out = {**out, "decision": "no_access", "why": f"a read of a stand-in never runs ({out.get('why', '')})"}
+        if out.get("decision") == "no_access" and not outside and not stand_in_read:
+            # a script or file read nothing recorded answers: it runs, and fails on its own where it reaches
+            # what the sandbox lacks (no network, no such database or file), as it would offline
+            out = {"decision": "run", "why": f"nothing recorded answers it; it runs ({out.get('why', '')})"}
+        out.setdefault("exit_code", 0 if out.get("decision") == "respond" else 1)
+        out = {**_refused(out), "key": key}
+        with self._lock:
+            self.cache[key] = {k: v for k, v in out.items() if k != "key"}
+        return out
 
+    def decide(self, req: dict) -> dict:
+        command, cwd = req.get("command") or "", req.get("cwd") or "/"
+        scripts, paths = req.get("scripts") or {}, req.get("paths") or {}
+        stand_ins = [str(p) for p in req.get("stand_ins") or []]
+        self._loaded()
+        out = _refused(self._settle(command, cwd, scripts, paths, stand_ins, req.get("home")))
+        with self._lock:
+            self.log.append({"command": command, "cwd": cwd, **out, "tool_use_id": req.get("tool_use_id")})
+        # the hook knows three answers: a related one prints like a played-back one
+        wire = "respond" if out["decision"] == "related" else out["decision"]
+        return {"decision": wire, **{k: out[k] for k in ("stdout", "stderr", "exit_code") if k in out}}
 
-class _Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+    def read(self, req: dict) -> dict:
+        """A Read of a file the sandbox lacks, or of a stand-in: decided as the shell read of the same lines, so it gets
+        the answer a `cat` or `sed -n` of them would (the same targets, rules, cache and model). A read the session's own
+        failed fails here too, as Read does without the file."""
+        path, offset, limit = str(req.get("file_path") or ""), req.get("offset"), req.get("limit")
+        try:
+            command = read_command(path, offset, limit)
+        except (TypeError, ValueError):
+            return {"decision": "run"}
+        stand_ins = [path] if req.get("stand_in") else []
+        self._loaded()
+        out = self._settle(command, "/", {}, {path: bool(req.get("exists"))}, stand_ins, req.get("home"))
+        if out["decision"] == "respond" and out.get("exit_code"):
+            out = {**out, "decision": "no_access" if stand_ins else "run", "why": f"the read failed ({out.get('why', '')})"}
+        if out["decision"] == "related":
+            out = _related(out, self._calls(), tool=True)
+        out = _refused(out, REFUSAL_TOOL)
+        with self._lock:
+            self.log.append({"command": f"Read {path}", "cwd": "/", **out, "read": command, "tool_use_id": req.get("tool_use_id")})
+        shown = {"respond": "stdout", "related": "stdout", "no_access": "stderr"}.get(out["decision"])
+        return {"decision": out["decision"], **({"text": out.get(shown) or ""} if shown else {})}
 
-    def _answer(self, method: str) -> None:
-        route = ROUTES.get((method, self.path.split("?", 1)[0]))
-        if route is None:
-            return self._send(404, {"error": "no such route"})
-        req = {}
-        if method == "POST":
-            try:
-                req = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
-            except ValueError:
-                return self._send(400, {"error": "the request is not JSON"})
-            if not isinstance(req, dict):
-                return self._send(400, {"error": "the request is not a JSON object"})
-        self._send(200, route(req))
+    def page(self, url: str, prompt: str | None) -> int | None:
+        """The recorded call that fetched this URL, as a fetch of it gets back: a fetch with the same prompt, else the
+        session's last fetch of it, else a command that read nothing but that page (curl or wget, no pipe)."""
+        target, calls = norm_url(url), self._calls()
+        fetches = [i for i, c in enumerate(calls) if c.get("kind") == "web" and _web(c.get("tool") or "") == "fetch"
+                   and norm_url(str(_args(c.get("input")).get("url") or "")) == target]
+        same = [i for i in fetches if (_args(calls[i].get("input")).get("prompt") or "") == (prompt or "")]
+        if same or fetches:
+            return (same or fetches)[-1]
+        for i, c in enumerate(calls):
+            raw = str(c.get("input") or "")
+            if c.get("shell", True) and c.get("kind") != "local" and len(reach.segments(raw)) == 1 and not reach.substitutions(raw):
+                hits = reach.binaries(raw)
+                urls = _URL.findall(raw)
+                to_file = re.search(r"\s(-o|-O|--output|--remote-name|--output-document)\b", raw)  # its output is not the page
+                if hits and hits[0][0] in ("curl", "wget") and len(urls) == 1 and norm_url(urls[0]) == target and not to_file:
+                    return i
+        return None
 
-    def _send(self, status: int, body) -> None:
-        data = json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+    def _tool_settle(self, server: str, tool: str, args: dict) -> dict:
+        """A tool call's decision: a recorded answer or a refusal by rule where no model is needed, else the model's."""
+        calls = self._calls()
+        asked = f"{server}.{tool} {json.dumps(args, sort_keys=True)}"
+        offer, note = ["respond", "related", "no_access"], ""
+        if server == "web" and tool == "fetch":
+            url = str(args.get("url") or "")
+            hit = self.page(url, args.get("prompt"))
+            if hit is not None:
+                return {**_played(calls[hit], "a recorded call read this page"), "recorded": [hit]}
+            host = _hosts([url])
+            if not shared(host, self._all_recorded()):
+                return {"decision": "no_access", "rule": True, "why": f"nothing recorded reaches {', '.join(host) or url}"}
+            offer, note = ["related", "no_access"], "\n\nNo recorded call read this URL."
+        elif server == "web" and tool == "search":
+            searches = [i for i, c in enumerate(calls) if c.get("kind") == "web" and _web(c.get("tool") or "") == "search"]
+            if not searches:
+                return {"decision": "no_access", "rule": True, "why": "no search was recorded"}
+            query = " ".join(str(args.get("query") or "").lower().split())
+            same = [i for i in searches if " ".join(str(_args(calls[i].get("input")).get("query") or "").lower().split()) == query]
+            if same:
+                return {**_played(calls[same[-1]], "the same search was recorded"), "recorded": [same[-1]]}
+        else:
+            same = [i for i, c in enumerate(calls) if c.get("kind") == f"mcp:{server}" and c.get("tool") == tool
+                    and _args(c.get("input")) == args]
+            if same:
+                return {**_played(calls[same[-1]], "the same call was recorded"), "recorded": [same[-1]]}
+            if not shared(_mcp(server), self._all_recorded()):  # its recorded calls were all writes, never played back
+                return {"decision": "no_access", "rule": True, "why": f"nothing recorded reaches {server}"}
+        key = _key("tool", asked)
+        with self._lock:
+            if key in self.cache:
+                return {**self.cache[key], "key": key, "cached": True}
+        out = self._ask(asked, "", calls, system=SYSTEM_TOOL,
+                        asked=f"The agent called the tool `{tool}` of `{server}` with:\n{json.dumps(args, indent=1)}{note}"
+                              f"\n\nDecide with one of: {', '.join(offer)}.")
+        if out.get("decision") not in offer:  # run means nothing for a tool, and a fetch of a page never read is not rebuilt
+            out = {**out, "decision": "no_access", "why": f"{out.get('decision')} is not offered here ({out.get('why', '')})"}
+        if out.get("decision") == "related":
+            out = _related(out, calls, tool=True)
+        out = {**_refused(out, REFUSAL_TOOL), "key": key}
+        with self._lock:
+            self.cache[key] = {k: v for k, v in out.items() if k != "key"}
+        return out
 
-    def do_GET(self):
-        self._answer("GET")
-
-    def do_POST(self):
-        self._answer("POST")
-
-    def log_message(self, *a):
-        pass
-
-
-def server(host: str = "0.0.0.0", port: int = 8080) -> ThreadingHTTPServer:
-    httpd = ThreadingHTTPServer((host, port), _Handler)
-    httpd.daemon_threads = True
-    return httpd
-
-
-def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(description="The environment agent of a replay cell's sidecar.")
-    p.add_argument("--host", default="0.0.0.0")
-    p.add_argument("--port", type=int, default=8080)
-    args = p.parse_args(argv)
-    server(args.host, args.port).serve_forever()
-
-
-if __name__ == "__main__":
-    main()
+    def call(self, req: dict) -> dict:
+        server, tool, args = req.get("server") or "", req.get("tool") or "", req.get("arguments") or {}
+        self._loaded()
+        out = self._tool_settle(server, tool, args)
+        if out["decision"] == "no_access":
+            out = {**out, "stdout": "", "stderr": REFUSAL_TOOL}
+        with self._lock:
+            self.log.append({"command": f"{server}.{tool} {json.dumps(args, sort_keys=True)}", "tool": True, **out})
+        shown = out["decision"] in ("respond", "related")
+        return {"text": (out.get("stdout") if shown else out.get("stderr")) or "",
+                "is_error": out["decision"] != "respond" or bool(out.get("exit_code"))}

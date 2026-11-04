@@ -1,6 +1,7 @@
-"""The relay end to end on a real Docker daemon (`-m docker`): a call from a
-sandbox that can reach nothing reaches a gateway only the worker can reach,
-through the relay server in its sidecar (docs/task-replay.md §5.1, §13)."""
+"""The relay end to end on a real Docker daemon (`-m docker`): from a sandbox
+with no network at all, the harness's model call reaches a gateway only the
+worker can reach, and the hook's call reaches the cell's environment agent in
+the worker (docs/task-replay.md §5.1, §13)."""
 
 import json
 import threading
@@ -9,12 +10,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from test_sandbox_fakes import docker_answers
-from tuneloop_mining.replay import sidecar
-from tuneloop_mining.replay.relay import Relay
+from tuneloop_mining.replay import relay
 from tuneloop_mining.sandbox.base import Limits
 from tuneloop_mining.sandbox.docker import DockerProvider
 
-IMAGE = "ghcr.io/tuneloop/sandbox:1"  # the base image: Python and curl, as a cell's main and sidecar
+IMAGE = "ghcr.io/tuneloop/sandbox:1"  # the base image: Python and curl, as a cell's sandbox has
 pytestmark = pytest.mark.docker
 
 
@@ -46,40 +46,38 @@ def gateway():
 
 
 @pytest.fixture
-def cell():
+def sandbox():
     if not docker_answers():
         pytest.skip("`docker version` did not answer within 5 seconds")
-    sb = DockerProvider().start(IMAGE, sidecar=sidecar.spec(IMAGE), limits=Limits(cpu=1, memory_mb=1024, timeout_s=600))
+    sb = DockerProvider().start(IMAGE, limits=Limits(cpu=1, memory_mb=1024, timeout_s=600))
     yield sb
     sb.close()
 
 
-def test_a_call_from_a_sandbox_that_reaches_nothing_gets_to_a_gateway_only_the_worker_reaches(gateway, cell):
+def test_a_sandbox_with_no_network_reaches_the_gateway_and_its_environment_through_the_worker(gateway, sandbox):
     url, port, sent = gateway
-    sidecar.install(cell)
-    stream = sidecar.open_relay(cell)
-    relay = Relay(stream, url, "tl_sk_mining", tag={"harness": "cell_9/agent-1", "environment": "cell_9/environment"}
-                  .__getitem__).start()
+    asked = []
+
+    def environment(method, path, body):
+        asked.append((path, json.loads(body)))
+        return 200, {"decision": "run"}
+
+    r = relay.open_in(sandbox, url, "tl_sk_mining", tag=lambda: "cell_9/agent-1", environment=environment)
     try:
-        base = sidecar.relay_url(cell)
-        r = cell.exec(f"curl -sS -N -X POST {base}/v1/messages -H 'x-api-key: placeholder' "
-                      "-H 'content-type: application/json' -d '{\"model\": \"m\"}'", timeout=60)
-        assert r.code == 0, r.stderr
-        assert r.stdout == "event: message_start\ndata: {}\n\n"
+        got = sandbox.exec(f"curl -sS -N -X POST {relay.HARNESS_URL}/v1/messages -H 'x-api-key: placeholder' "
+                           "-H 'content-type: application/json' -d '{\"model\": \"m\"}'", timeout=60)
+        assert got.code == 0, got.stderr
+        assert got.stdout == "event: message_start\ndata: {}\n\n"
         assert sent[0]["headers"]["x-tuneloop-key"] == "tl_sk_mining"
         assert sent[0]["headers"]["x-tuneloop-replay-cell"] == "cell_9/agent-1"
-        assert json.loads(sent[0]["body"]) == {"model": "m"}
 
-        # The environment agent's socket, from inside the sidecar.
-        r = cell.exec(f"curl -sS --unix-socket {sidecar.RELAY_SOCKET} -X POST http://relay/v1/messages -d '{{}}'",
-                      timeout=60, container="sidecar")
-        assert r.code == 0, r.stderr
-        assert sent[1]["headers"]["x-tuneloop-replay-cell"] == "cell_9/environment"
+        got = sandbox.exec(f"curl -sS -X POST {relay.ENV_URL}/decide -d '{{\"command\": \"ls\"}}'", timeout=60)
+        assert json.loads(got.stdout) == {"decision": "run"}
+        assert asked == [("/decide", {"command": "ls"})]
 
-        # Neither container reaches the gateway itself, or anything else.
-        for container in ("main", "sidecar"):
-            for target in (f"http://host.docker.internal:{port}/", "https://example.com/"):
-                assert cell.exec(f"curl -sS -m 5 {target}", timeout=30, container=container).code != 0
-        assert len(sent) == 2
+        # Nothing else is reachable: not the gateway itself, not the internet.
+        for target in (f"http://host.docker.internal:{port}/", "https://example.com/"):
+            assert sandbox.exec(f"curl -sS -m 5 {target}", timeout=30).code != 0
+        assert len(sent) == 1
     finally:
-        relay.close()
+        r.close()

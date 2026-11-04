@@ -1,41 +1,56 @@
 """The worker's half of the relay (docs/task-replay.md §5.1).
 
-For the life of a cell the worker holds an exec open into the sidecar, running
-`relay_server`. Every model call made in the sandbox arrives on it as a frame
-(`frames.py`); the worker sends it to the gateway at its own URL, which no
-sandbox needs to reach, and streams the answer back the same way.
+For the life of a cell the worker holds an exec open into the candidate's own
+container, running `relay_server`. What the sandbox asks of the world arrives
+on it as a frame (`frames.py`), by the listener it came in on:
 
-What a call carries to the gateway is decided here, never by the sandbox:
+  harness      a model call: sent to the gateway at the worker's own URL,
+               which no sandbox needs to reach, and its answer streamed back
+  environment  the hook's or the MCP stub's (`/decide`, `/read`, `/call`):
+               answered by the cell's environment agent, here in the worker,
+               which holds the recordings the sandbox never sees
+
+What a model call carries to the gateway is decided here, never by the sandbox:
   - the organization's Mining key, as `x-tuneloop-key`; the sandbox's own
     credentials (placeholders) are dropped, and so is every `x-tuneloop-*`
     header it sent;
   - `x-tuneloop-synthetic: replay` (docs/synthetic-traffic.md);
-  - `x-tuneloop-replay-cell: <cell>/<part>`, from `tag`, by the listener the
-    call came in on: `harness` or `environment`. Read as each call arrives,
-    so the cell can move it on from one agent run to the next.
+  - `x-tuneloop-replay-cell: <cell>/agent-<n>`, from `tag`, read as each call
+    arrives, so the cell moves it on from one agent run to the next.
 Everything else passes through: the harness's session headers too, so the
-gateway sees the candidate's session as it sees any.
+gateway sees the candidate's session as it sees any. A model call is only ever
+the harness's: one on the environment's port is refused, so the candidate's
+spend is always its own.
 
-The stream is the provider's: anything with `send(bytes)`, `chunks()` (an
-iterator of bytes, ending when the stream does) and `close()`. `PipeStream`
-is one over a local subprocess's pipes.
+The stream is the provider's (`sandbox.Stream`). `open_in` puts the relay
+server into a sandbox (two stdlib files, nothing else of the worker's), holds
+it open and waits for it; `PipeStream` is a stream over a local subprocess's
+pipes.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
+import tarfile
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Protocol
+from pathlib import Path
 
 import requests
 
 from . import frames
 
 SYNTHETIC = "replay"
+# Where the relay server's code goes in the sandbox, and where it listens, on loopback.
+CODE = "/tr/relay"
+HARNESS_PORT, ENV_PORT = 8081, 8080
+HARNESS_URL, ENV_URL = f"http://127.0.0.1:{HARNESS_PORT}", f"http://127.0.0.1:{ENV_PORT}"
+_PACKAGE = Path(__file__).resolve().parent.parent  # tuneloop_mining/
 HEARTBEAT_S = 15.0
+READY_S = 60.0
 READ = 64 * 1024
 # Not passed on: hop-by-hop, and how the body was framed, which `requests` decides again.
 HOP = {"host", "connection", "keep-alive", "transfer-encoding", "content-length", "proxy-connection",
@@ -45,13 +60,35 @@ CREDENTIALS = {"authorization", "x-api-key", "api-key"}
 # Not passed back: hop-by-hop, and an encoding `read1` has already undone.
 HOP_BACK = {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding"}
 
+# (method, path, body) -> (status, JSON body): the cell's environment agent.
+Environment = Callable[[str, str, bytes], tuple[int, object]]
 
-class Stream(Protocol):
-    def send(self, data: bytes) -> None: ...
 
-    def chunks(self) -> Iterator[bytes]: ...
+class RelayError(Exception):
+    """The relay never came up in the sandbox."""
 
-    def close(self) -> None: ...
+
+def code_tar() -> bytes:
+    """The relay server and its frames, as the package they import from: all the sandbox gets of the worker."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as t:
+        for rel, data in (("tuneloop_mining/__init__.py", b""), ("tuneloop_mining/replay/__init__.py", b""),
+                          ("tuneloop_mining/replay/frames.py", (_PACKAGE / "replay" / "frames.py").read_bytes()),
+                          ("tuneloop_mining/replay/relay_server.py",
+                           (_PACKAGE / "replay" / "relay_server.py").read_bytes())):
+            info = tarfile.TarInfo(rel)
+            info.size, info.mode = len(data), 0o644
+            t.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def open_in(sb, gateway_url: str, key: str, tag: Callable[[], str], environment: Environment | None,
+            **kw) -> Relay:
+    """The relay, running in the sandbox's own container and ready: its two ports listen on loopback."""
+    sb.put_tar(CODE, code_tar())
+    stream = sb.stream(["env", f"PYTHONPATH={CODE}", "python3", "-u", "-m", "tuneloop_mining.replay.relay_server",
+                        "--port", str(HARNESS_PORT), "--env-port", str(ENV_PORT)])
+    return Relay(stream, gateway_url, key, tag, environment=environment, **kw).start()
 
 
 class PipeStream:
@@ -76,13 +113,16 @@ class PipeStream:
 
 
 class Relay:
-    def __init__(self, stream: Stream, gateway_url: str, key: str, tag: Callable[[str], str], *,
-                 workers: int = 32, heartbeat_s: float = HEARTBEAT_S, timeout: float = 1800):
+    def __init__(self, stream, gateway_url: str, key: str, tag: Callable[[], str], *,
+                 environment: Environment | None = None, workers: int = 32, heartbeat_s: float = HEARTBEAT_S,
+                 ready_s: float = READY_S, timeout: float = 1800):
         self.stream, self.gateway, self.key, self.tag = stream, gateway_url.rstrip("/"), key, tag
-        self.heartbeat_s, self.timeout = heartbeat_s, timeout
-        # Each call relayed: its source, part, path, model and status, for the cell's record.
+        self.environment = environment
+        self.heartbeat_s, self.ready_s, self.timeout = heartbeat_s, ready_s, timeout
+        # Each model call relayed: its part, path, model and status, for the cell's record.
         self.calls: list[dict] = []
         self.broken: str | None = None  # why the stream ended, when it ended under the cell
+        self._ready = threading.Event()
         self._send_lock = threading.Lock()
         self._cancelled: set[int] = set()
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="relay")
@@ -91,10 +131,14 @@ class Relay:
         self._threads: list[threading.Thread] = []
 
     def start(self) -> Relay:
+        """Read the stream, and return once the relay server says both its ports listen."""
         for target in (self._read, self._beat):
             t = threading.Thread(target=target, daemon=True)
             t.start()
             self._threads.append(t)
+        if not self._ready.wait(self.ready_s):
+            self.close()
+            raise RelayError(self.broken or f"the relay did not come up in the sandbox within {self.ready_s:g}s")
         return self
 
     def close(self) -> None:
@@ -119,9 +163,11 @@ class Relay:
                 for header, body in reader.feed(chunk):
                     kind = header.get("t")
                     if kind == "req":
-                        self._pool.submit(self._forward, header, body)
+                        self._pool.submit(self._handle, header, body)
                     elif kind == "cancel":
                         self._cancelled.add(header.get("id"))
+                    elif kind == "ready":
+                        self._ready.set()
         except (OSError, ValueError, frames.FrameError) as e:
             self.broken = f"{type(e).__name__}: {e}"
         if not self._stop.is_set() and self.broken is None:
@@ -135,12 +181,34 @@ class Relay:
                 self.broken = f"{type(e).__name__}: {e}"
                 return
 
-    # -- one call ------------------------------------------------------------------
+    def _handle(self, header: dict, body: bytes) -> None:
+        if header.get("src") == "environment":
+            self._answer(header, body)
+        else:
+            self._forward(header, body)
+
+    # -- the environment's ---------------------------------------------------------
+
+    def _answer(self, header: dict, body: bytes) -> None:
+        rid, method, path = header["id"], header.get("method") or "POST", (header.get("path") or "/").split("?")[0]
+        if self.environment is None or path.startswith("/v1/"):
+            status, reply = 404, {"error": "no such route"}
+        else:
+            try:
+                status, reply = self.environment(method, path, body)
+            except Exception as e:  # a decision that broke is a refusal for this call, not a dead cell
+                status, reply = 500, {"error": f"{type(e).__name__}: {e}"}
+        data = json.dumps(reply).encode()
+        self._send({"t": "head", "id": rid, "status": status, "headers": [["content-type", "application/json"]]})
+        self._send({"t": "data", "id": rid}, data)
+        self._send({"t": "end", "id": rid})
+
+    # -- the harness's model calls -------------------------------------------------
 
     def _forward(self, header: dict, body: bytes) -> None:
-        rid, source = header["id"], header.get("src") or "harness"
-        part = self.tag(source)
-        call = {"source": source, "part": part, "path": header.get("path"), "model": _model(body), "status": None}
+        rid = header["id"]
+        part = self.tag()
+        call = {"part": part, "path": header.get("path"), "model": _model(body), "status": None}
         self.calls.append(call)
         headers = {k: v for k, v in header.get("headers") or []
                    if k.lower() not in HOP and k.lower() not in CREDENTIALS and not k.lower().startswith("x-tuneloop-")}

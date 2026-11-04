@@ -87,17 +87,10 @@ class EnvironmentGate(unittest.TestCase):
     (code, files the sandbox lacks), all without a model."""
 
     def setUp(self):
-        from tuneloop_mining.replay import env_agent
-        self.env = env_agent
         self.asked: list[str] = []
         self.reply: dict = {"decision": "no_access", "why": "nothing", "cost_usd": 0.01}
-        self.saved = env_agent._ask, env_agent._task_data, env_agent._targets, dict(env_agent._cache)
-        env_agent._ask = lambda command, cwd, calls, system=None, asked=None: (self.asked.append(asked or command), dict(self.reply))[1]
-
-    def tearDown(self):
-        self.env._ask, self.env._task_data, self.env._targets, cache = self.saved
-        self.env._cache.clear()
-        self.env._cache.update(cache)
+        self.env = env_agent.Environment({"calls": []})
+        self.env._ask = lambda command, cwd, calls, system=None, asked=None: (self.asked.append(asked or command), dict(self.reply))[1]
 
     def task(self, *calls, home="/Users/dev", checkouts=("/Users/dev/app",)):
         self.env._task_data = {"calls": list(calls), "cache": {}, "home": home, "checkouts": list(checkouts)}
@@ -108,7 +101,7 @@ class EnvironmentGate(unittest.TestCase):
 
     def test_a_heredocs_body_is_text_not_programs(self):
         commit = 'git add -A && git commit -m "$(cat <<\'EOF\'\nRun docker and curl https://api.github.com\nEOF\n)"'
-        self.assertEqual(self.env.request_targets(commit, {}, {}, [], None, []), (set(), False))
+        self.assertEqual(env_agent.request_targets(commit, {}, {}, [], None, []), (set(), False))
         self.task(rec("python3 - <<'EOF'\nimport json\nprint(1)\nEOF", kind="local-db-read", tool="python3"))
         self.assertEqual(self.shell("python3 - <<'EOF'\nimport os\nprint(2)\nEOF")["decision"], "run")
         self.assertEqual(self.asked, [])
@@ -144,9 +137,9 @@ class EnvironmentGate(unittest.TestCase):
         self.task(rec("gh pr view 3", "t"), rec("sqlite3 ~/.local/share/oc/oc.db .tables", kind="local-db-read", tool="sqlite3"))
         for command in ("gh --version 2>&1", "which gh; gh help", "find ~/.local -name '*oc*'"):
             self.assertEqual(self.shell(command, paths={"/Users/dev/.local": False})["decision"], "run", command)
-        self.assertEqual(self.env.request_targets('node -e "// a comment\nconsole.log(1)"', {}, {"//": False}, [], None, []),
+        self.assertEqual(env_agent.request_targets('node -e "// a comment\nconsole.log(1)"', {}, {"//": False}, [], None, []),
                          (set(), False))
-        self.assertEqual(self.env._PATH.findall('grep -rn "/v1/metrics" src; cat /tmp/x/y ~/.a/b'), ["/tmp/x/y", "~/.a/b"])
+        self.assertEqual(env_agent._PATH.findall('grep -rn "/v1/metrics" src; cat /tmp/x/y ~/.a/b'), ["/tmp/x/y", "~/.a/b"])
         self.assertEqual(self.asked, [])
 
     def test_a_command_recorded_word_for_word_is_played_back_as_it_was(self):
@@ -167,7 +160,7 @@ class EnvironmentGate(unittest.TestCase):
         self.assertEqual(out["stdout"], "This command cannot be run here. Ran instead: gh pr diff 22\n" + long)
         self.assertEqual(out["exit_code"], 1)
         self.assertNotIn("record", out["stdout"].split("\n", 1)[0].lower())
-        self.assertEqual(self.env._log[-1]["decision"], "related")
+        self.assertEqual(self.env.log[-1]["decision"], "related")
         self.reply = {"decision": "related", "recorded": [7], "why": "?", "cost_usd": 0.0}
         self.assertEqual(self.shell("gh pr checks 22")["decision"], "no_access")  # naming no recorded call
 
@@ -199,8 +192,8 @@ class EnvironmentGate(unittest.TestCase):
 
     def test_a_read_of_a_file_the_sandbox_lacks_is_decided_as_the_shell_read_of_its_lines(self):
         f = "/Users/dev/src/lib/x.py"
-        self.assertEqual([self.env.read_command(f), self.env.read_command(f, limit=20), self.env.read_command(f, 10, 5),
-                          self.env.read_command(f, offset=30)],
+        self.assertEqual([env_agent.read_command(f), env_agent.read_command(f, limit=20), env_agent.read_command(f, 10, 5),
+                          env_agent.read_command(f, offset=30)],
                          [f"cat {f}", f"head -n 20 {f}", f"sed -n '10,14p' {f}", f"sed -n '30,$p' {f}"])
         self.task(rec("sed -n '1,40p' ~/src/lib/x.py", "line 1", kind="outside-files", tool="sed"))
         read = lambda **r: self.env.read({"file_path": f, "exists": False, "tool_use_id": "toolu_1", **r})  # noqa: E731
@@ -209,7 +202,7 @@ class EnvironmentGate(unittest.TestCase):
         self.reply = {"decision": "respond", "stdout": "line 10\nline 11\n", "exit_code": 0, "why": "w", "cost_usd": 0.01}
         self.assertEqual(read(offset=10, limit=2), {"decision": "respond", "text": "line 10\nline 11\n"})
         self.assertIn(f"$ sed -n '10,11p' {f}", self.asked[-1])
-        self.assertEqual({k: self.env._log[-1].get(k) for k in ("command", "read", "decision", "tool_use_id")},
+        self.assertEqual({k: self.env.log[-1].get(k) for k in ("command", "read", "decision", "tool_use_id")},
                          {"command": f"Read {f}", "read": f"sed -n '10,11p' {f}", "decision": "respond", "tool_use_id": "toolu_1"})
         self.reply = {"decision": "respond", "stdout": "", "stderr": "No such file", "exit_code": 1, "why": "w", "cost_usd": 0.01}
         self.assertEqual(read(limit=3)["decision"], "run")  # the session's own read of it failed
@@ -219,10 +212,10 @@ class EnvironmentGate(unittest.TestCase):
         stand_in = "/Users/dev/.tuneloop/tuneloop.sqlite"
         self.reply = {"decision": "run", "why": "w", "cost_usd": 0.01}
         self.assertEqual(self.env.read({"file_path": stand_in, "exists": True, "stand_in": True}),
-                         {"decision": "no_access", "text": self.env.REFUSAL_TOOL})  # an empty stand-in is never shown
+                         {"decision": "no_access", "text": env_agent.REFUSAL_TOOL})  # an empty stand-in is never shown
 
     def test_a_decision_is_cached_under_its_version(self):
-        self.assertNotEqual(self.env._key("/", "gh pr view 3", {}), hashlib.sha256(b"/\ngh pr view 3\n{}").hexdigest())
+        self.assertNotEqual(env_agent._key("/", "gh pr view 3", {}), hashlib.sha256(b"/\ngh pr view 3\n{}").hexdigest())
         self.task(rec("gh pr view 3 --json title", "t"))
         self.shell("gh pr view 3 --json body")
         self.assertEqual(self.shell("gh pr view 3 --json body").get("cached"), True)
@@ -330,142 +323,77 @@ class Recordings(unittest.TestCase):
 
 
 
-# What is ours: the model through the relay's socket, and the server in the stdlib.
+# What is ours: one agent per cell in the worker, its model through the gateway, its requests from the relay.
 
-import os  # noqa: E402
-import shutil  # noqa: E402
-import threading  # noqa: E402
-import urllib.request  # noqa: E402
-from http.server import BaseHTTPRequestHandler  # noqa: E402
-from socketserver import ThreadingUnixStreamServer  # noqa: E402
+from tuneloop_mining.llm import Answer, Usage  # noqa: E402
+from tuneloop_mining.messages import ModelError  # noqa: E402
 
 
-def decide_stream(decision: dict) -> bytes:
-    """The gateway's stream of a reply that calls `decide`."""
-    raw = json.dumps(decision)
-    events = [
-        {"type": "message_start", "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}},
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t", "name": "decide",
-                                                                        "input": {}}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": raw}},
-        {"type": "content_block_stop", "index": 0},
-        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}},
-    ]
-    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+class FakeModel:
+    def __init__(self, data=None, fail=False):
+        self.data, self.fail, self.seen = data, fail, []
+
+    def structured(self, system, context, prompt, tool, **kw):
+        self.seen.append({"system": system, "context": context, "prompt": prompt, "tool": tool, **kw})
+        if self.fail:
+            raise ModelError("the gateway answered 503")
+        return Answer(dict(self.data), Usage())
 
 
-class UnixHTTPServer(ThreadingUnixStreamServer):
-    daemon_threads = True
-
-    def get_request(self):
-        request, _ = super().get_request()
-        return request, ("relay", 0)
-
-
-class ThroughTheRelay(unittest.TestCase):
-    """The environment agent asks its model on the relay's Unix socket, which the worker answers through the
-    gateway: the sidecar holds no key and reaches nothing itself."""
-
-    def setUp(self):
-        self.dir = tempfile.mkdtemp(dir="/tmp", prefix="env-")  # macOS caps a socket's path at 104 bytes
-        self.sock = os.path.join(self.dir, "relay.sock")
-        self.sent, self.replies = [], []
-        test = self
-
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-                test.sent.append({"path": self.path, "body": body})
-                status, data = test.replies.pop(0)
-                self.send_response(status)
-                self.send_header("content-type", "text/event-stream" if status == 200 else "application/json")
-                self.send_header("content-length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def log_message(self, *a):
-                pass
-
-        self.server = UnixHTTPServer(self.sock, Handler)
-        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-        self.saved = env_agent.RELAY_SOCKET, env_agent._task_data
-        env_agent.RELAY_SOCKET = self.sock
-        env_agent._task_data = {"calls": [], "model": "bedrock/claude-opus-5-5", "effort": "medium"}
-
-    def tearDown(self):
-        env_agent.RELAY_SOCKET, env_agent._task_data = self.saved
-        self.server.shutdown()
-        self.server.server_close()
-        shutil.rmtree(self.dir, ignore_errors=True)
-
-    def test_a_decision_is_the_models_call_of_decide(self):
-        self.replies.append((200, decide_stream({"decision": "respond", "stdout": "rows", "exit_code": 0, "why": "w"})))
-        out = env_agent._ask("psql -c 'select 1'", "/app", [rec("psql -c 'select 1'", "1", kind="db", tool="psql")])
+class Model(unittest.TestCase):
+    def test_a_decision_is_the_models_call_of_decide_with_the_recordings_cached_ahead_of_it(self):
+        m = FakeModel({"decision": "respond", "stdout": "rows", "exit_code": 0, "why": "w"})
+        env = env_agent.Environment({"calls": []}, model=m)
+        out = env._ask("psql -c 'select 1'", "/app", [rec("psql -c 'select 1'", "1", kind="db", tool="psql")])
         self.assertEqual((out["decision"], out["stdout"]), ("respond", "rows"))
-        req = self.sent[0]
-        self.assertEqual(req["path"], "/v1/messages")
-        self.assertEqual(req["body"]["model"], "bedrock/claude-opus-5-5")
-        self.assertEqual([t["name"] for t in req["body"]["tools"]], ["decide"])
-        self.assertEqual(req["body"]["output_config"], {"effort": "medium"})
-        self.assertTrue(req["body"]["stream"])
-        recordings = req["body"]["messages"][0]["content"][0]
-        self.assertIn("psql -c 'select 1'", recordings["text"])
-        self.assertIn("cache_control", recordings, "the recordings are the same for every decision: cached")
-
-    def test_a_model_that_takes_no_effort_is_asked_without_it(self):
-        error = json.dumps({"type": "error", "error": {"message": "output_config.effort: not supported"}}).encode()
-        self.replies += [(400, error), (200, decide_stream({"decision": "run", "why": "local"}))]
-        self.assertEqual(env_agent._ask("ls", "/", [])["decision"], "run")
-        self.assertNotIn("output_config", self.sent[1]["body"])
+        seen = m.seen[0]
+        self.assertEqual(seen["tool"]["name"], "decide")
+        self.assertEqual(seen["effort"], "medium")
+        self.assertEqual(len(seen["context"]), 1)
+        self.assertIn("psql -c 'select 1'", seen["context"][0])
+        self.assertIn("$ psql -c 'select 1'", seen["prompt"])
 
     def test_no_answer_from_the_model_is_a_refusal(self):
-        self.replies += [(500, b'{"error": {"message": "boom"}}')] * 3
-        out = env_agent._ask("gh pr view 1", "/", [])
-        self.assertEqual(out["decision"], "no_access")
+        env = env_agent.Environment({"calls": []}, model=FakeModel(fail=True))
+        self.assertEqual(env._ask("gh pr view 1", "/", [])["decision"], "no_access")
+        self.assertEqual(env_agent.Environment({"calls": []})._ask("gh pr view 1", "/", [])["decision"], "no_access")
 
 
-class Server(unittest.TestCase):
-    """The agent's HTTP endpoints, as the hook and the MCP stub reach them."""
+class Dispatch(unittest.TestCase):
+    """What the relay hands over from the hook and the MCP stub."""
 
     def setUp(self):
-        self.saved = env_agent._task_data, env_agent._targets, dict(env_agent._cache), list(env_agent._log)
-        env_agent._task_data = {"calls": [rec("gh pr view 3", "title: x")], "cache": {}, "home": "/Users/dev",
-                                "checkouts": ["/Users/dev/app"]}
-        env_agent._targets = None
-        self.httpd = env_agent.server("127.0.0.1", 0)
-        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-        self.base = f"http://127.0.0.1:{self.httpd.server_port}"
+        self.env = env_agent.Environment({"calls": [rec("gh pr view 3", "title: x")], "cache": {}, "home": "/Users/dev",
+                                          "checkouts": ["/Users/dev/app"]})
 
-    def tearDown(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        env_agent._task_data, env_agent._targets, cache, log = self.saved
-        env_agent._cache.clear()
-        env_agent._cache.update(cache)
-        env_agent._log[:] = log
+    def test_the_hooks_and_the_stubs_requests_are_answered_and_logged(self):
+        body = json.dumps({"command": "gh pr view 3", "cwd": "/Users/dev/app"}).encode()
+        self.assertEqual(self.env.dispatch("POST", "/decide", body),
+                         (200, {"decision": "respond", "stdout": "title: x", "stderr": "", "exit_code": 0}))
+        call = json.dumps({"server": "web", "tool": "search", "arguments": {"query": "q"}}).encode()
+        self.assertEqual(self.env.dispatch("POST", "/call", call),
+                         (200, {"text": env_agent.REFUSAL_TOOL, "is_error": True}))
+        self.assertEqual([e["decision"] for e in self.env.log], ["respond", "no_access"])
 
-    def post(self, path, body):
-        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
-        return json.loads(urllib.request.urlopen(req, timeout=10).read())
+    def test_what_is_not_a_request_of_its_own_is_refused_not_a_crash(self):
+        self.assertEqual(self.env.dispatch("POST", "/decide", b"not json")[0], 400)
+        self.assertEqual(self.env.dispatch("POST", "/decide", b"[1]")[0], 400)
+        self.assertEqual(self.env.dispatch("POST", "/log", b"{}")[0], 404)
+        self.assertEqual(self.env.dispatch("GET", "/decide", b"")[0], 404)
 
-    def test_it_answers_the_hook_the_stub_and_the_worker(self):
-        self.assertEqual(json.loads(urllib.request.urlopen(self.base + "/ping", timeout=10).read())["ok"], True)
-        self.assertEqual(self.post("/decide", {"command": "gh pr view 3", "cwd": "/Users/dev/app"}),
-                         {"decision": "respond", "stdout": "title: x", "stderr": "", "exit_code": 0})
-        self.assertEqual(self.post("/call", {"server": "web", "tool": "search", "arguments": {"query": "q"}}),
-                         {"text": env_agent.REFUSAL_TOOL, "is_error": True})
-        log = json.loads(urllib.request.urlopen(self.base + "/log", timeout=10).read())
-        self.assertEqual([e["decision"] for e in log[-2:]], ["respond", "no_access"])
+    def test_two_cells_keep_their_own_decisions(self):
+        other = env_agent.Environment({"calls": [], "cache": {}, "home": "/Users/dev", "checkouts": []})
+        self.env.decide({"command": "gh pr view 3", "cwd": "/Users/dev/app"})
+        self.assertEqual(other.log, [])
+        self.assertEqual(other.decide({"command": "gh pr view 3", "cwd": "/Users/dev/app"})["decision"], "no_access")
 
-    def test_a_request_it_cannot_read_is_a_400_not_a_crash(self):
-        req = urllib.request.Request(self.base + "/decide", data=b"not json", headers={"Content-Type": "application/json"})
-        with self.assertRaises(urllib.error.HTTPError) as e:
-            urllib.request.urlopen(req, timeout=10)
-        self.assertEqual(e.exception.code, 400)
-        self.assertEqual(self.post("/decide", {"command": "true", "cwd": "/"})["decision"], "run")
+    def test_earlier_runs_decisions_are_taken_in_and_new_ones_kept_for_the_task(self):
+        key = env_agent._key("/Users/dev/app", "gh pr view 3 --json body", {})
+        cached = {"decision": "respond", "stdout": "body: y", "stderr": "", "exit_code": 0, "why": "earlier"}
+        env = env_agent.Environment({"calls": [rec("gh pr view 3 --json title", "t")], "cache": {key: cached},
+                                     "home": "/Users/dev", "checkouts": ["/Users/dev/app"]})
+        self.assertEqual(env.decide({"command": "gh pr view 3 --json body", "cwd": "/Users/dev/app"})["stdout"], "body: y")
+        self.assertEqual(env.decisions(), {key: cached})
 
 
 class Home(unittest.TestCase):

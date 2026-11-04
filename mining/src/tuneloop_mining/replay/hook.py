@@ -2,8 +2,9 @@
 """
 PreToolUse hook (Bash and Read), installed in the replay sandbox's Claude Code settings (docs/task-replay.md §5.2).
 Enterprise's `eval/taskreplay/replay/hook.py`, ported unchanged but for where the environment agent is
-(`TR_ENV_URL`, the sidecar's `http://env:8080` by default). It asks
-the environment agent (the `env` sidecar) what a Bash command should do, and either leaves
+(`TR_ENV_URL`: the relay server's environment port on loopback, `http://127.0.0.1:8080`, by default), which the
+worker answers from the cell's environment agent. It asks
+the environment agent (in the worker, through the relay) what a Bash command should do, and either leaves
 it alone or rewrites it to print what the agent should see:
 
   respond    the recorded output, printed inline (no response file ever sits in the sandbox)
@@ -31,7 +32,7 @@ import sys
 import time
 import urllib.request
 
-BASE = os.environ.get("TR_ENV_URL", "http://env:8080").rstrip("/")
+BASE = os.environ.get("TR_ENV_URL", "http://127.0.0.1:8080").rstrip("/")
 ENV = BASE + "/decide"
 READ = BASE + "/read"
 REFUSAL = "This command cannot be run. Try something else."  # env_agent.REFUSAL: a refusal never says more

@@ -1,12 +1,13 @@
 """
 Enterprise's `eval/taskreplay/replay/mcp_stub.py`, ported unchanged but for where the environment agent is
-(`TR_ENV_URL`, the sidecar's `http://env:8080` by default).
+(`TR_ENV_URL`: the relay server's environment port on loopback, `http://127.0.0.1:8080`, by default), which the
+worker answers from the cell's environment agent.
 
 A stdio MCP server in the replay sandbox, standing in for one of the session's MCP
 servers, or for the web (`web`: fetch and search, as the native WebFetch/WebSearch
 are off). It offers the tools the session called on that server, by their own names
-(from /tr/mcp.json), and forwards every call to the environment agent in the `env`
-sidecar, which answers from the recordings or says the service is unreachable.
+(from /tr/mcp.json), and forwards every call to the environment agent, through the
+relay, which answers from the recordings or says the service is unreachable.
 
   python3 /tr/mcp_stub.py <server>
 
@@ -18,7 +19,7 @@ import os
 import sys
 import urllib.request
 
-ENV = os.environ.get("TR_ENV_URL", "http://env:8080").rstrip("/") + "/call"
+ENV = os.environ.get("TR_ENV_URL", "http://127.0.0.1:8080").rstrip("/") + "/call"
 WEB = [
     {"name": "fetch", "description": "Fetch a URL and return its content, or what the prompt asks of it.",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "prompt": {"type": "string"}},
@@ -45,7 +46,7 @@ def call(server: str, tool: str, arguments: dict) -> dict:
         req = urllib.request.Request(ENV, data=body, headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=600) as r:
             out = json.loads(r.read())
-    except Exception:  # the sidecar is down: the service is unreachable, as it would be offline
+    except Exception:  # the relay is down: the service is unreachable, as it would be offline
         out = {"text": "This call cannot be made. Try something else.", "is_error": True}  # env_agent.REFUSAL_TOOL
     return {"content": [{"type": "text", "text": out.get("text") or ""}], "isError": bool(out.get("is_error"))}
 

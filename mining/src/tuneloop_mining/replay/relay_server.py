@@ -1,24 +1,28 @@
-"""The sidecar's half of the relay (docs/task-replay.md §5.1):
-`python -m tuneloop_mining.replay.relay_server`, started by the worker
-through the provider's exec and held open for the life of a cell.
+"""The sandbox's half of the relay (docs/task-replay.md §5.1):
+`python3 -m tuneloop_mining.replay.relay_server`, started by the worker in
+the candidate's own container through the provider's exec, and held open for
+the life of a cell.
 
-Neither of a cell's containers reaches anything outside the sandbox. The
-harness's model calls come here instead, over HTTP, and so do the environment
-agent's. Each becomes a frame on stdout (`frames.py`), which the worker reads,
-sends to the gateway and answers on stdin, part by part, so a streamed answer
-streams.
+The sandbox has no network. What it asks of the world comes here instead,
+over HTTP on loopback, and each request becomes a frame on stdout
+(`frames.py`), which the worker reads and answers on stdin, part by part, so
+a streamed answer streams.
 
 Two listeners, and the one a call came in on is its source:
-  --port    TCP, for the harness: main reaches the sidecar there (`env:8081`)
-  --socket  a Unix socket in the sidecar's own filesystem, for the environment
-            agent. Main can't open it on any provider; on Kubernetes a second
-            port wouldn't do, since a pod's containers share loopback.
+  --port      the harness's model calls (`ANTHROPIC_BASE_URL` and the like),
+              which the worker sends on to the gateway
+  --env-port  the hook's and the MCP stub's (`/decide`, `/read`, `/call`),
+              which the worker answers from the cell's environment agent
+The worker decides what each source may ask for: a model call on the
+environment's port is refused, so the candidate's spend is always its own.
 
-HTTP/1.1 with keep-alive. A request's body is read whole (Content-Length or
-chunked); a response goes back chunked. The server exits when its stdin
-closes: the worker is gone, and so is every caller's model.
+Once both listen, a `ready` frame says so. HTTP/1.1 with keep-alive. A
+request's body is read whole (Content-Length or chunked); a response goes
+back chunked. The server exits when its stdin closes: the worker is gone,
+and so is every caller's model.
 
-Stdlib only, so it runs in any sidecar image with Python.
+Stdlib only, on the image's python3: nothing of the worker's is in the
+sandbox but this file and `frames.py`.
 """
 
 from __future__ import annotations
@@ -27,7 +31,6 @@ import argparse
 import asyncio
 import itertools
 import json
-import os
 import sys
 import threading
 from http import HTTPStatus
@@ -189,15 +192,13 @@ async def read_request(reader: asyncio.StreamReader):
     return method, path, [h for h in headers if h[0].lower() not in HOP], body, keep
 
 
-async def serve(host: str, port: int, socket_path: str | None) -> None:
+async def serve(host: str, port: int, env_port: int) -> None:
     server = Server(sys.stdout.buffer)
     server.loop = asyncio.get_running_loop()
     threading.Thread(target=server.read_stdin, args=(sys.stdin.buffer,), daemon=True).start()
-    listeners = [await asyncio.start_server(server.serving("harness"), host, port)]
-    if socket_path:
-        if os.path.exists(socket_path):
-            os.unlink(socket_path)
-        listeners.append(await asyncio.start_unix_server(server.serving("environment"), socket_path))
+    listeners = [await asyncio.start_server(server.serving("harness"), host, port),
+                 await asyncio.start_server(server.serving("environment"), host, env_port)]
+    server.send({"t": "ready"})
     beat = asyncio.create_task(server.heartbeat())
     await server.closed.wait()
     beat.cancel()
@@ -207,13 +208,11 @@ async def serve(host: str, port: int, socket_path: str | None) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8081)
-    p.add_argument("--socket", default="/run/tuneloop/relay.sock")
+    p.add_argument("--env-port", type=int, default=8080)
     args = p.parse_args(argv)
-    if args.socket:
-        os.makedirs(os.path.dirname(args.socket) or ".", exist_ok=True)
-    asyncio.run(serve(args.host, args.port, args.socket))
+    asyncio.run(serve(args.host, args.port, args.env_port))
 
 
 if __name__ == "__main__":

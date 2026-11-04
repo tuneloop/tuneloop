@@ -51,7 +51,7 @@ from importlib import resources
 from typing import Any, BinaryIO, Callable
 
 from . import deadline
-from .base import Container, Exec, Limits, SandboxError, Sidecar
+from .base import Exec, Limits, SandboxError
 from .layer import build_layer, parse_listing
 from .registry import Snapshots
 
@@ -136,11 +136,7 @@ class KubernetesProvider:
         }
 
     def start(self, image: str, *, network: bool = False, limits: Limits = Limits(),
-              labels: dict[str, str] | None = None, sidecar: Sidecar | None = None) -> KubernetesSandbox:
-        if sidecar is not None:
-            # A second container in the pod, reached on 127.0.0.1 (docs/task-replay.md §5.1); not built while
-            # the Kubernetes path is shelved.
-            raise SandboxError("task replay's sidecars are not built for Kubernetes sandboxes yet: use Modal or Docker")
+              labels: dict[str, str] | None = None) -> KubernetesSandbox:
         from kubernetes import client
 
         pinned = self.snapshots.ensure(image)
@@ -197,27 +193,19 @@ class KubernetesProvider:
 
 
 class KubernetesSandbox:
-    sidecar_host = None  # sidecars are not built here
-
     def __init__(self, provider: KubernetesProvider, pod: str, image: str):
         self._provider, self.pod, self.image = provider, pod, image
         self._closed = False
 
-    @staticmethod
-    def _main(container: Container) -> None:
-        if container != "main":
-            raise SandboxError("this sandbox has no sidecar")
-
-    def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None,
-             container: Container = "main") -> Exec:
-        self._main(container)
+    def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None) -> Exec:
         return self._run(deadline.argv(command, timeout, env), timeout)
 
-    def stream(self, argv: list[str], *, container: Container = "sidecar"):
-        raise SandboxError("streams are not built for Kubernetes sandboxes yet")
+    def stream(self, argv: list[str]):
+        # The exec websocket `_run` already uses, held open with stdin: not built while the Kubernetes path is
+        # shelved (docs/task-replay.md §5.1).
+        raise SandboxError("task replay's streams are not built for Kubernetes sandboxes yet: use Modal or Docker")
 
-    def put(self, path: str, data: bytes, mode: int = 0o644, *, container: Container = "main") -> None:
-        self._main(container)
+    def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
         directory, name = posixpath.split(path)
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as t:
@@ -226,14 +214,12 @@ class KubernetesSandbox:
             t.addfile(info, io.BytesIO(data))
         self.put_tar(directory, buf.getvalue())
 
-    def put_tar(self, directory: str, tar: bytes, *, container: Container = "main") -> None:
-        self._main(container)
+    def put_tar(self, directory: str, tar: bytes) -> None:
         part = self._scratch_file("in")
         self._upload(part, tar)
         self._sh('mkdir -p "$1" && tar -x -f "$2" -C "$1"; s=$?; rm -f "$2"; exit $s', directory, part)
 
-    def get_tar(self, directory: str, *, container: Container = "main") -> bytes:
-        self._main(container)
+    def get_tar(self, directory: str) -> bytes:
         part = self._scratch_file("out")
         try:
             self._sh('mkdir -p "$(dirname "$2")" && tar -c -f "$2" -C "$1" .', directory, part)

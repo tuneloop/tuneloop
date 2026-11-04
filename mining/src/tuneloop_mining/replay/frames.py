@@ -1,5 +1,5 @@
-"""The relay's frames (docs/task-replay.md §5.1): what the sidecar's relay
-server and the worker send each other over one exec stream.
+"""The relay's frames (docs/task-replay.md §5.1): what the relay server in a
+cell's sandbox and the worker send each other over one exec stream.
 
 A frame is a header and a body, each length-prefixed:
 
@@ -8,10 +8,12 @@ A frame is a header and a body, each length-prefixed:
 Lengths are big-endian. The body is raw, so a request or a chunk of a
 response crosses as it is, with no encoding to inflate it. The kinds:
 
-  sidecar → worker
-    req     {id, src, method, path, headers: [[name, value], …]}, body: the request's
+  sandbox → worker
+    ready   {}: both listeners are up
+    req     {id, src, method, path, headers: [[name, value], …]}, body: the request's;
+            src is the listener it came in on, `harness` or `environment`
     cancel  {id}: the caller hung up
-  worker → sidecar
+  worker → sandbox
     head    {id, status, headers}
     data    {id}, body: the next part of the response
     end     {id}
@@ -19,7 +21,7 @@ response crosses as it is, with no encoding to inflate it. The kinds:
   either way
     ping    {}: the stream is alive
 
-Stdlib only: the sidecar's relay server imports it too.
+Stdlib only: the relay server imports it too, in the sandbox.
 """
 
 from __future__ import annotations

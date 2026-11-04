@@ -11,23 +11,17 @@ new reference. References are the provider's own and opaque to everyone else:
                a snapshot is `snapshot_filesystem`, kept with no expiry
 
 A sandbox runs as root, from the image's filesystem, with no network unless
-`network` is asked for. Commands run through `bash -c`.
-
-A sandbox may have a sidecar (docs/task-replay.md §5.1): a second container
-from an image of its own, which the sandbox's own container (`main`) reaches
-at `sidecar_host` and nothing else does. Neither reaches anything outside the
-sandbox. Every call that touches a container takes `container`, `main` unless
-said; `stream` holds a command open, its stdin and stdout piped to the caller,
-which is how the worker carries a cell's model calls.
+`network` is asked for. Commands run through `bash -c`. `stream` holds a
+command open, its stdin and stdout piped to the caller, over the provider's
+own exec channel, so it works in a sandbox with no network: that is how a
+replay cell's model calls reach the worker (docs/task-replay.md §5.1).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from collections.abc import Iterator
-from typing import Literal, Protocol
-
-Container = Literal["main", "sidecar"]
+from typing import Protocol
 
 
 @dataclass(frozen=True)
@@ -43,16 +37,6 @@ class Exec:
     code: int | None  # None: it timed out
     stdout: str
     stderr: str
-
-
-@dataclass(frozen=True)
-class Sidecar:
-    """A second container beside a sandbox's own. It runs `command` (idle by
-    default: what it serves is started in it later, by exec or stream), and
-    the sandbox's own container reaches it by `name`."""
-    image: str
-    command: tuple[str, ...] = ("sleep", "infinity")
-    name: str = "env"
 
 
 class Stream(Protocol):
@@ -72,27 +56,23 @@ class SandboxError(Exception):
 
 
 class Sandbox(Protocol):
-    # Where `main` reaches the sidecar; None when it has none.
-    sidecar_host: str | None
-
-    def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None,
-             container: Container = "main") -> Exec:
+    def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None) -> Exec:
         """`bash -c command`, as root, from `/`."""
         ...
 
-    def put(self, path: str, data: bytes, mode: int = 0o644, *, container: Container = "main") -> None:
+    def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
         """Write a file, making its folders."""
         ...
 
-    def put_tar(self, directory: str, tar: bytes, *, container: Container = "main") -> None:
+    def put_tar(self, directory: str, tar: bytes) -> None:
         """Unpack a tar into `directory`, making it."""
         ...
 
-    def get_tar(self, directory: str, *, container: Container = "main") -> bytes:
+    def get_tar(self, directory: str) -> bytes:
         """A tar of `directory`'s contents, paths relative to it."""
         ...
 
-    def stream(self, argv: list[str], *, container: Container = "sidecar") -> Stream:
+    def stream(self, argv: list[str]) -> Stream:
         """`argv` held open, its stdin and stdout piped to the caller, its
         stderr dropped. It lives until it exits or the stream is closed."""
         ...
@@ -111,10 +91,9 @@ class Provider(Protocol):
     name: str
 
     def start(self, image: str, *, network: bool = False, limits: Limits = Limits(),
-              labels: dict[str, str] | None = None, sidecar: Sidecar | None = None) -> Sandbox:
+              labels: dict[str, str] | None = None) -> Sandbox:
         """A sandbox from `image`: a registry reference, or one of this
-        provider's own snapshots. With a sidecar it has no network of its own:
-        `network` must be False."""
+        provider's own snapshots."""
         ...
 
     def check(self) -> None:
@@ -126,39 +105,32 @@ class Provider(Protocol):
 @dataclass
 class Recorded:
     """A fake sandbox for tests of the code above providers: commands answer
-    from `answers` (first match by substring), files land in `files`. What
-    touched the sidecar is keyed `sidecar:<…>`. A stream is `streams`'s next,
-    as given."""
+    from `answers` (first match by substring), files land in `files`. A
+    stream is `streams`'s next, as given."""
 
     answers: list[tuple[str, Exec]] = field(default_factory=list)
     files: dict[str, bytes] = field(default_factory=dict)
     commands: list[str] = field(default_factory=list)
     streams: list = field(default_factory=list)
-    opened: list[tuple[str, list[str]]] = field(default_factory=list)
+    opened: list[list[str]] = field(default_factory=list)
     snapshots: int = 0
     closed: bool = False
-    sidecar_host: str | None = "env"
 
-    @staticmethod
-    def _key(container: Container, key: str) -> str:
-        return key if container == "main" else f"{container}:{key}"
-
-    def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None,
-             container: Container = "main") -> Exec:
-        self.commands.append(self._key(container, command))
+    def exec(self, command: str, *, timeout: int, env: dict[str, str] | None = None) -> Exec:
+        self.commands.append(command)
         return next((e for key, e in self.answers if key in command), Exec(0, "", ""))
 
-    def put(self, path: str, data: bytes, mode: int = 0o644, *, container: Container = "main") -> None:
-        self.files[self._key(container, path)] = data
+    def put(self, path: str, data: bytes, mode: int = 0o644) -> None:
+        self.files[path] = data
 
-    def put_tar(self, directory: str, tar: bytes, *, container: Container = "main") -> None:
-        self.files[self._key(container, directory.rstrip("/") + "/<tar>")] = tar
+    def put_tar(self, directory: str, tar: bytes) -> None:
+        self.files[directory.rstrip("/") + "/<tar>"] = tar
 
-    def get_tar(self, directory: str, *, container: Container = "main") -> bytes:
-        return self.files.get(self._key(container, directory.rstrip("/") + "/<tar>"), b"")
+    def get_tar(self, directory: str) -> bytes:
+        return self.files.get(directory.rstrip("/") + "/<tar>", b"")
 
-    def stream(self, argv: list[str], *, container: Container = "sidecar") -> Stream:
-        self.opened.append((container, list(argv)))
+    def stream(self, argv: list[str]) -> Stream:
+        self.opened.append(list(argv))
         return self.streams.pop(0)
 
     def snapshot(self) -> str:
