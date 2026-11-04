@@ -59,6 +59,7 @@ correct rather than broken: there is no seeded org and no single-tenant mode.
 |---|---|---|
 | `REDIS_URL` | unset | Shared prefix/pin tables. Unset is right for one process; **set and unreachable is fatal**, because the alternative is a silently worse cache hit rate |
 | `ROUTER_SPOOL_DIR` | `spool` | The durable buffer in front of the writer |
+| `ROUTER_SPOOL_KEEP` | `0` | Drained spool day-files to keep. The gateway deletes the rest once they're past a 6-hour grace after midnight UTC, because S3 and Postgres already hold them. Raise it to keep a local spool for debugging |
 | `ROUTER_BLOB_DIR` | `blobs` | Where compressed bodies go, without S3 |
 
 ### 4. The control plane

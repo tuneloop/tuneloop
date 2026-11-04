@@ -58,6 +58,33 @@ impl Checkpoint {
             self.offsets.insert(name.to_string(), offset);
         }
     }
+
+    /// Drop a deleted file's offset. If a late frame re-creates the file, it
+    /// starts at 0 and a stale offset would skip it for good.
+    fn forget(&mut self, file: &Path) {
+        if let Some(name) = file.file_name().and_then(|n| n.to_str()) {
+            self.offsets.remove(name);
+        }
+    }
+}
+
+/// How long after midnight UTC yesterday's day-file stays protected.
+///
+/// A frame goes into the file of the day its request was *received* (see
+/// `Spool::append`), so a stream that starts at 23:58 appends to yesterday's
+/// file after midnight. If that file has been deleted, the frame is lost: it
+/// goes either into the spool's still-open handle on the deleted file or into a
+/// fresh file the checkpoint has a stale offset for. The gateway sets no total
+/// request timeout, so no grace is a hard bound. Six hours is far past any one
+/// model call, and [`reclaim_drained`] forgets offsets so a re-created file
+/// still drains.
+pub const RECLAIM_GRACE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// The earliest day-file a reclaim at `now_ms` must leave alone. It and every
+/// later file are protected.
+pub fn protected_from(now_ms: u64) -> String {
+    let cutoff = now_ms.saturating_sub(RECLAIM_GRACE.as_millis() as u64);
+    format!("{}.tlr", crate::time::date_of(cutoff))
 }
 
 /// Spool day-files that have been durably written and can be removed.
@@ -69,12 +96,13 @@ impl Checkpoint {
 /// blob store zstds them — the write-ahead log runs several times the size of
 /// what it is backing up.
 ///
-/// Two files are never offered, whatever the checkpoint says: today's, because
-/// the gateway is still appending to it, and the most recent `keep` drained
-/// days, which exist to rebuild Postgres from if it is ever lost.
+/// Two kinds of file are never offered, whatever the checkpoint says. One is
+/// the protected day and every day after it, because the gateway may still be
+/// appending to them (see [`RECLAIM_GRACE`]). The other is the most recent
+/// `keep` drained days, which exist to rebuild Postgres from if it is ever lost.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Reclaimable {
-    /// Fully drained and older than the grace window.
+    /// Fully drained, older than the protected day, and past the `keep` newest.
     pub files: Vec<PathBuf>,
     pub bytes: u64,
     /// Drained, but held back as insurance.
@@ -99,12 +127,27 @@ pub struct Writer<B: BlobStore> {
     checkpoint: Checkpoint,
 }
 
-/// Which spool files are safe to delete.
+/// Which spool files are safe to delete, by the checkpoint on disk.
 ///
-/// `today` is the day-file the gateway is currently appending to, named rather
-/// than derived so a caller can reason about a fixed clock in a test.
-pub fn reclaimable(spool_dir: &Path, today: &str, keep: usize) -> std::io::Result<Reclaimable> {
-    let checkpoint = Checkpoint::load(spool_dir);
+/// `protect_from` is the earliest day-file to keep: today's, or
+/// [`protected_from`] for a caller racing a live gateway. It's named rather
+/// than derived so a test can reason about a fixed clock. Day names sort
+/// chronologically, so any file whose name sorts at or after it is kept,
+/// including one dated ahead of this clock.
+pub fn reclaimable(
+    spool_dir: &Path,
+    protect_from: &str,
+    keep: usize,
+) -> std::io::Result<Reclaimable> {
+    offer(spool_dir, &Checkpoint::load(spool_dir), protect_from, keep)
+}
+
+fn offer(
+    spool_dir: &Path,
+    checkpoint: &Checkpoint,
+    protect_from: &str,
+    keep: usize,
+) -> std::io::Result<Reclaimable> {
     let spool = Spool::open(spool_dir)?;
 
     let mut drained: Vec<(PathBuf, u64)> = Vec::new();
@@ -116,7 +159,7 @@ pub fn reclaimable(spool_dir: &Path, today: &str, keep: usize) -> std::io::Resul
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
-        if name == today {
+        if name.as_str() >= protect_from {
             continue;
         }
         let size = std::fs::metadata(&path)?.len();
@@ -130,7 +173,7 @@ pub fn reclaimable(spool_dir: &Path, today: &str, keep: usize) -> std::io::Resul
         }
     }
 
-    // Newest first, so the grace window keeps the most useful ones.
+    // Newest first, so `keep` holds back the most useful ones.
     drained.sort_by(|a, b| b.0.cmp(&a.0));
     report.retained = drained.len().min(keep);
     for (path, size) in drained.into_iter().skip(keep) {
@@ -138,6 +181,28 @@ pub fn reclaimable(spool_dir: &Path, today: &str, keep: usize) -> std::io::Resul
         report.files.push(path);
     }
     report.files.sort();
+    Ok(report)
+}
+
+/// Delete what `checkpoint` says is drained, and forget those files' offsets.
+///
+/// For the process that owns the checkpoint. It works from the in-memory copy
+/// and saves it, so a later save can't write the deleted offsets back.
+pub fn reclaim_drained(
+    spool_dir: &Path,
+    checkpoint: &mut Checkpoint,
+    protect_from: &str,
+    keep: usize,
+) -> std::io::Result<Reclaimable> {
+    let report = offer(spool_dir, checkpoint, protect_from, keep)?;
+    if report.files.is_empty() {
+        return Ok(report);
+    }
+    reclaim(&report)?;
+    for file in &report.files {
+        checkpoint.forget(file);
+    }
+    checkpoint.save(spool_dir)?;
     Ok(report)
 }
 
@@ -172,6 +237,12 @@ impl<B: BlobStore> Writer<B> {
 
     pub fn checkpoint(&self) -> &Checkpoint {
         &self.checkpoint
+    }
+
+    /// Delete drained day-files older than the protected day, keeping the
+    /// newest `keep` of them. See [`reclaim_drained`].
+    pub fn reclaim(&mut self, protect_from: &str, keep: usize) -> std::io::Result<Reclaimable> {
+        reclaim_drained(&self.spool_dir, &mut self.checkpoint, protect_from, keep)
     }
 
     /// Read everything not yet written, and write it.
@@ -347,6 +418,69 @@ mod tests {
             "undrained must survive"
         );
         assert!(dir.join("2026-09-08.tlr").exists(), "today must survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_day_file_from_the_protected_one_on_is_kept() {
+        let dir = temp_dir("protected");
+        let mut checkpoint = Checkpoint::default();
+        for (name, bytes) in [
+            ("2026-09-05.tlr", 100),
+            ("2026-09-06.tlr", 200),
+            ("2026-09-07.tlr", 300),
+        ] {
+            std::fs::write(dir.join(name), vec![b'x'; bytes]).unwrap();
+            checkpoint.set(&dir.join(name), bytes as u64);
+        }
+        checkpoint.save(&dir).unwrap();
+
+        // Inside the grace window after midnight on 09-07, the protected day
+        // is still 09-06: a stream received on 09-06 can still be appending.
+        let report = reclaimable(&dir, "2026-09-06.tlr", 0).unwrap();
+        assert_eq!(
+            report.files,
+            vec![dir.join("2026-09-05.tlr")],
+            "09-06 is inside the grace window and 09-07 is today"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yesterday_stays_protected_through_the_grace_window() {
+        const MIDNIGHT_NOV_5: u64 = 1_793_836_800_000;
+        let grace = RECLAIM_GRACE.as_millis() as u64;
+
+        assert_eq!(protected_from(MIDNIGHT_NOV_5 - 1), "2026-11-04.tlr");
+        assert_eq!(
+            protected_from(MIDNIGHT_NOV_5 + 30 * 60 * 1000),
+            "2026-11-04.tlr",
+            "half an hour past midnight, yesterday's streams may still be landing"
+        );
+        assert_eq!(protected_from(MIDNIGHT_NOV_5 + grace - 1), "2026-11-04.tlr");
+        assert_eq!(protected_from(MIDNIGHT_NOV_5 + grace), "2026-11-05.tlr");
+    }
+
+    #[test]
+    fn a_reclaimed_file_leaves_no_offset_behind() {
+        let dir = temp_dir("forget");
+        std::fs::write(dir.join("2026-09-05.tlr"), vec![b'x'; 100]).unwrap();
+        let mut checkpoint = Checkpoint::default();
+        checkpoint.set(&dir.join("2026-09-05.tlr"), 100);
+        checkpoint.save(&dir).unwrap();
+
+        let report = reclaim_drained(&dir, &mut checkpoint, "2026-09-08.tlr", 0).unwrap();
+        assert_eq!(report.files, vec![dir.join("2026-09-05.tlr")]);
+        assert!(!dir.join("2026-09-05.tlr").exists());
+
+        // A request longer than the grace window re-creates the file. Its
+        // first frame is at offset 0, and a stale offset of 100 would skip it.
+        assert_eq!(checkpoint.offset_for(&dir.join("2026-09-05.tlr")), 0);
+        assert_eq!(
+            Checkpoint::load(&dir).offset_for(&dir.join("2026-09-05.tlr")),
+            0,
+            "and not on disk either, or a restart brings the stale offset back"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

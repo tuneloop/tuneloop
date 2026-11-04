@@ -142,6 +142,16 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // A drained day-file is a second, uncompressed copy of what S3 and Postgres
+    // hold, so it's deleted once it's past the grace window. Keeping some is
+    // for a spool that's also a local debugging corpus.
+    let spool_keep: usize = match std::env::var("ROUTER_SPOOL_KEEP") {
+        Ok(value) => value
+            .parse()
+            .with_context(|| format!("ROUTER_SPOOL_KEEP must be a whole number, got {value:?}"))?,
+        Err(_) => 0,
+    };
+
     let blobs = open_blob_store().await?;
     let mut writer = Writer::new(&spool_dir, blobs, store);
     tokio::spawn(async move {
@@ -157,6 +167,18 @@ async fn main() -> anyhow::Result<()> {
                 // The checkpoint did not advance past the failure, so the next
                 // pass retries it. Nothing is lost meanwhile.
                 Err(error) => tracing::error!(%error, "drain failed; will retry"),
+            }
+            // Safe after a failed drain too: only files the checkpoint says are
+            // fully written are offered.
+            let protect_from = tuneloop_core::writer::protected_from(capture::now_ms());
+            match writer.reclaim(&protect_from, spool_keep) {
+                Ok(report) if !report.files.is_empty() => tracing::info!(
+                    files = report.files.len(),
+                    bytes = report.bytes,
+                    "reclaimed drained spool files"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::error!(%error, "spool reclaim failed; will retry"),
             }
             tokio::time::sleep(DRAIN_INTERVAL).await;
         }
