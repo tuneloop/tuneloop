@@ -43,6 +43,31 @@ class RemoteGit(unittest.TestCase):
         self.assertEqual([r["input"] for r in got], ["gh pr view 3"])
 
 
+class FrozenScripts(unittest.TestCase):
+    def test_a_frozen_calls_script_reaches_the_environment_agent_with_the_hosts_inside_it(self):
+        """Freeze keeps the script a recorded call ran; the cell reads it back; the hosts in its source are what the
+        recording reached, though its command names none."""
+        from tuneloop_mining import freeze
+        from tuneloop_mining.blobs import LocalBlobs
+        from tuneloop_mining.session import Document
+        from tuneloop_mining.spec import CapturedCall
+
+        doc = {"sessionId": "s1", "source": "claude-code", "project": {"cwd": "/Users/dev/app"}, "events": [],
+               "toolCalls": [{"id": "w1", "name": "Write", "action": "file_write",
+                              "input": {"file_path": "/Users/dev/app/probe.py",
+                                        "content": "import requests\nprint(requests.get('https://api.stripe.com/v1/charges'))\n"},
+                              "result": {"raw": "ok"}},
+                             {"id": "p1", "name": "Bash", "action": "shell", "input": {"command": "python3 probe.py"},
+                              "result": {"raw": "<Response [200]>"}}]}
+        with tempfile.TemporaryDirectory() as d:
+            blobs = LocalBlobs(Path(d))
+            calls = freeze.recorded_calls([CapturedCall("p1", 1, True, "http", "python3", False, False, False,
+                                                        "python3 probe.py", 17, "")], Document(doc), blobs)
+            [rec] = task_mod.recordings(blobs.get, task_mod.ReplayTask("tr-x", {"checkouts": []}, {"captured_calls": calls}))
+        self.assertIn("api.stripe.com", rec["scripts"]["/Users/dev/app/probe.py"])
+        self.assertIn("host:api.stripe.com", env_agent.recorded_targets(rec, "/Users/dev", ["/Users/dev/app"]))
+
+
 
 
 class StandIns(unittest.TestCase):

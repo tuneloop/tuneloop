@@ -33,10 +33,11 @@ import json
 from dataclasses import asdict
 
 from . import rules
+from .outside import script_sources
 from .session import Document, unix
 from .spec import SPEC_VERSION, CapturedCall, TaskSpec
 
-VERSION = 1
+VERSION = 2  # 2: a recorded call keeps the sources of the scripts it ran
 INLINE = 4000  # a call's input up to this many characters stays in the row; a longer one is a blob
 _KEPT = ("sessionId", "source", "project", "startedAt", "git")  # what the document says that isn't a sum of it
 
@@ -109,8 +110,10 @@ def session_slice(raw: dict, last_request_id: str, openings: set[str]) -> dict:
 
 def recorded_calls(calls: list[CapturedCall], doc: Document, blobs) -> list[dict]:
     """The captured calls with their whole inputs and outputs, redacted: the
-    environment agent's material."""
+    environment agent's material. A call that ran a script the session wrote
+    keeps that script's source as it stood then (`scripts`: {path: blob})."""
     by_id = {c.id: c for c in doc.calls}
+    sources = script_sources(doc.calls, doc.project.get("cwd") or "/")
     out = []
     for c in calls:
         call = by_id.get(c.tool_id)
@@ -119,7 +122,9 @@ def recorded_calls(calls: list[CapturedCall], doc: Document, blobs) -> list[dict
         out.append({**asdict(c), "input": text if len(text) <= INLINE else None,
                     "input_blob": blobs.put(text.encode()) if len(text) > INLINE else None,
                     "output_blob": blobs.put(rules.redact(result).encode()) if call else None,
-                    "output_chars": len(result), "found": call is not None})
+                    "output_chars": len(result), "found": call is not None,
+                    "scripts": {p: blobs.put(rules.redact(src).encode())
+                                for p, src in sources.get(c.tool_id, {}).items()}})
     return out
 
 
