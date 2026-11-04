@@ -14,6 +14,14 @@ spec:
         app: gateway
     spec:
       serviceAccountName: gateway
+      # How long a rolling deploy gives the old pod to finish what is open. The
+      # preStop pause runs first, then SIGTERM. The gateway refuses new
+      # connections, waits for open requests, flushes captured traces, and
+      # drains the spool to S3 and Postgres before exiting. Agent streams run up
+      # to about ten minutes, so this is 15s of pause, ten minutes of streams,
+      # and room for the drain. Anything still open at the end is SIGKILLed. It
+      # matches the ALB deregistration delay on the Ingress below.
+      terminationGracePeriodSeconds: 720
       initContainers:
         - name: migrate
           image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
@@ -29,6 +37,13 @@ spec:
           image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
           ports:
             - containerPort: 4318
+          lifecycle:
+            # Time for the ALB and the Service to stop sending this pod new
+            # requests before SIGTERM closes its listener. Without it, a request
+            # routed in that gap is refused. AWS's EKS guide suggests 10s.
+            preStop:
+              sleep:
+                seconds: 15
           env:
             - name: ROUTER_BIND
               value: "0.0.0.0:4318"
@@ -149,6 +164,12 @@ metadata:
     # session as `session_id`: dropping it would make every pi session
     # anonymous, which nothing reports.
     alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=600
+    # A draining target keeps its open requests only until this delay runs out,
+    # and then the ALB drops them. The default is 300s, which would cut a stream
+    # the old pod is still finishing during a deploy. 720 matches the pod's
+    # terminationGracePeriodSeconds. A target with nothing open deregisters at
+    # once, so this costs nothing when there are no long streams.
+    alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=720
 spec:
   ingressClassName: alb
   rules:

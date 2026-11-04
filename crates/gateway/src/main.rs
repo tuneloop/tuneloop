@@ -34,6 +34,13 @@ const DEFAULT_BLOB_DIR: &str = "blobs";
 const DRAIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a publish or a revocation takes to reach this process.
 const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long shutdown waits, after the last connection closes, for the capture
+/// queue to empty into the spool. A continuation holding a re-run is queued
+/// within `RECHECK_DEADLINE`.
+const CAPTURE_FLUSH_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(classifier::RECHECK_DEADLINE.as_secs() + 5);
+/// How long the last drain pass may take before the process exits anyway.
+const FINAL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -117,7 +124,7 @@ async fn main() -> anyhow::Result<()> {
     let spool_dir =
         std::env::var("ROUTER_SPOOL_DIR").unwrap_or_else(|_| DEFAULT_SPOOL_DIR.to_string());
     let health = Arc::new(LocalHealth::new());
-    let (capture, _writer) = capture::start(
+    let (capture, capture_task) = capture::start(
         &spool_dir,
         prefix_table.clone(),
         pin_table.clone(),
@@ -154,33 +161,24 @@ async fn main() -> anyhow::Result<()> {
 
     let blobs = open_blob_store().await?;
     let mut writer = Writer::new(&spool_dir, blobs, store);
-    tokio::spawn(async move {
+    let (last_pass, mut last_pass_due) = tokio::sync::oneshot::channel::<()>();
+    let drainer = tokio::spawn(async move {
         loop {
-            match writer.drain_once().await {
-                Ok(report) if report.read > 0 => tracing::info!(
-                    read = report.read,
-                    written = report.written,
-                    duplicates = report.duplicates,
-                    "drained"
-                ),
-                Ok(_) => {}
-                // The checkpoint did not advance past the failure, so the next
-                // pass retries it. Nothing is lost meanwhile.
-                Err(error) => tracing::error!(%error, "drain failed; will retry"),
+            drain_pass(&mut writer, spool_keep).await;
+            tokio::select! {
+                _ = tokio::time::sleep(DRAIN_INTERVAL) => {}
+                // Shutdown has flushed the capture queue into the spool, so one
+                // more pass writes everything this process captured.
+                _ = &mut last_pass_due => {
+                    if !drain_pass(&mut writer, spool_keep).await {
+                        tracing::error!(
+                            "final drain failed: what is still in the spool is lost if the \
+                             spool directory goes with the pod"
+                        );
+                    }
+                    return;
+                }
             }
-            // Safe after a failed drain too: only files the checkpoint says are
-            // fully written are offered.
-            let protect_from = tuneloop_core::writer::protected_from(capture::now_ms());
-            match writer.reclaim(&protect_from, spool_keep) {
-                Ok(report) if !report.files.is_empty() => tracing::info!(
-                    files = report.files.len(),
-                    bytes = report.bytes,
-                    "reclaimed drained spool files"
-                ),
-                Ok(_) => {}
-                Err(error) => tracing::error!(%error, "spool reclaim failed; will retry"),
-            }
-            tokio::time::sleep(DRAIN_INTERVAL).await;
         }
     });
 
@@ -224,11 +222,97 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {bind}"))?;
 
+    // Installed before serving, so a signal that arrives early isn't the
+    // default action, which kills the process mid-stream.
+    let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing the SIGTERM handler")?;
+
     tracing::info!(%bind, "tuneloop-router listening");
     axum::serve(listener, app::router(state))
+        .with_graceful_shutdown(shutdown_signal(terminate))
         .await
         .context("serving")?;
+
+    // Every capture handle lived in the router's state, so the queue closes
+    // once the last open request has submitted its trace.
+    tracing::info!("connections closed; flushing captured traces");
+    if tokio::time::timeout(CAPTURE_FLUSH_DEADLINE, capture_task)
+        .await
+        .is_err()
+    {
+        tracing::error!(
+            deadline = ?CAPTURE_FLUSH_DEADLINE,
+            "capture queue still open; draining what reached the spool"
+        );
+    }
+    let _ = last_pass.send(());
+    if tokio::time::timeout(FINAL_DRAIN_DEADLINE, drainer)
+        .await
+        .is_err()
+    {
+        tracing::error!(deadline = ?FINAL_DRAIN_DEADLINE, "final drain still running; exiting");
+    }
+    tracing::info!("shut down");
     Ok(())
+}
+
+/// Resolves on the first SIGTERM or SIGINT, which starts a graceful shutdown.
+///
+/// Kubernetes sends SIGTERM once the replacement pod is ready and the
+/// `preStop` pause is over; a developer sends SIGINT. Shutdown then waits for
+/// open requests, and an agent's stream can run for minutes, so a second
+/// signal exits at once.
+async fn shutdown_signal(mut terminate: tokio::signal::unix::Signal) {
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    tracing::info!("shutting down: refusing new connections, waiting for open requests");
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        tracing::warn!("second signal: exiting without waiting for open requests");
+        std::process::exit(1);
+    });
+}
+
+/// One drain of the spool into the blob store and Postgres, then a reclaim of
+/// drained day-files. Returns whether the drain succeeded.
+async fn drain_pass(writer: &mut Writer<AnyBlobStore>, keep: usize) -> bool {
+    let drained = match writer.drain_once().await {
+        Ok(report) => {
+            if report.read > 0 {
+                tracing::info!(
+                    read = report.read,
+                    written = report.written,
+                    duplicates = report.duplicates,
+                    "drained"
+                );
+            }
+            true
+        }
+        // The checkpoint did not advance past the failure, so the next pass
+        // retries it. Nothing is lost meanwhile.
+        Err(error) => {
+            tracing::error!(%error, "drain failed; will retry");
+            false
+        }
+    };
+    // Safe after a failed drain too: only files the checkpoint says are fully
+    // written are offered.
+    let protect_from = tuneloop_core::writer::protected_from(capture::now_ms());
+    match writer.reclaim(&protect_from, keep) {
+        Ok(report) if !report.files.is_empty() => tracing::info!(
+            files = report.files.len(),
+            bytes = report.bytes,
+            "reclaimed drained spool files"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::error!(%error, "spool reclaim failed; will retry"),
+    }
+    drained
 }
 
 /// `REDIS_URL` selects the shared prefix table; otherwise this pod's own.
