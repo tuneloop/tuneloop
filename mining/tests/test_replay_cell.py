@@ -152,7 +152,7 @@ class Harness:
                                 sleep=lambda s: None)
 
 
-def seed(conn, blobs, harness_name="claude-code", provider="docker"):
+def seed(conn, blobs, harness_name="claude-code", provider="docker", ref="img-task"):
     conn.execute("insert into org_sandbox (org_id, provider, max_sandboxes, mining_model, mining_key, updated_by) "
                  "values ('o1', 'docker', 4, 'bedrock/claude-opus-5-5', '{\"sealed\": true}', 'u')")
     conn.execute("insert into datasets (org_id, id, name, created_by, size, status) values ('o1', 'd1', 'd', 'u', 1, 'done')")
@@ -165,7 +165,7 @@ def seed(conn, blobs, harness_name="claude-code", provider="docker"):
         {"kind": "assistant", "blocks": [{"type": "text", "text": "Two ways."}]},
         {"kind": "user", "text": "use option 2", "requestId": "r2", "ts": "2026-10-01T11:05:00Z", "blocks": []},
     ], "toolCalls": []}
-    sandbox = {"snapshot": {"provider": provider, "ref": "img-task", "key": "sk"}, "input": "add a parser",
+    sandbox = {"snapshot": {"provider": provider, "ref": ref, "key": "sk"}, "input": "add a parser",
                "cwd": HOME, "checkouts": [{"path": HOME, "repo": "acme/app", "base": "abc"}], "started": 1790000000,
                "history": {"blob": blobs.put(json.dumps(history).encode())}}
     host = {"source": {"first_request_id": "r1", "last_request_id": "r2"},
