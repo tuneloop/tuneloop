@@ -247,6 +247,12 @@ ticket (a loose regex). In the 40 sampled:
   the ask, then re-run at the same N and K over the turn's continuations.
   Datasets must slice where live routing would (task-mining decisions,
   2026-10-28).
+  - **Except which signals keep a turn open** (changed 2026-11-04,
+    dataset-builder.md decision 5). Live routing re-runs only while a signal
+    some rule reads is short. `router labels` re-runs while any `llm` signal
+    is, and does so for an organization with no routing too. Mining splits
+    on `task_type` and filters datasets on every label, whatever the rules
+    read.
   - Put the schedule and the rendering in `crates/core`, so the gateway and
     `router labels` share them, as they already share the classifier.
 - **Related open decision** (asked 2026-11-02, not yet answered): whether a

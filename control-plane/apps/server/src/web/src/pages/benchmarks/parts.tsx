@@ -11,6 +11,9 @@ import { cn } from '@/lib/utils'
 /** How often a page whose dataset is still being made is read again. */
 export const POLL_MS = 4000
 
+/** Candidates mined per task asked for, in a dataset's first round (mining/src/tuneloop_mining/mine.py). */
+export const OVERSAMPLE = 2.5
+
 /**
  * A failure worth trying again: the server unreachable or failing, as across a
  * deploy, rather than refusing. A refusal (signed out, not permitted) will say
@@ -93,6 +96,33 @@ export function day(iso: string | null | undefined): string {
   if (!iso) return ''
   const d = new Date(iso)
   return isNaN(d.getTime()) ? '' : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+}
+
+/**
+ * When a dataset's sessions started, in words. `until` is exclusive, so the
+ * last day named is the one before it.
+ */
+export function rangeText(since: string | null, until: string | null): string {
+  const last = until ? day(new Date(Date.parse(until) - 1).toISOString()) : ''
+  if (since && until) return `sessions from ${day(since)} to ${last}`
+  if (since) return `sessions from ${day(since)}`
+  if (until) return `sessions to ${last}`
+  return 'sessions from any time'
+}
+
+/** A dataset's filters, a chip per signal: "type: Plan, Debug". */
+export function FilterChips({ filters }: { filters: Record<string, string[]> | null }) {
+  if (!filters) return null
+  return (
+    <>
+      {Object.entries(filters).map(([name, values]) => (
+        <Tag key={name} className="border-primary bg-tint-success text-primary">
+          {name === 'task_type' ? 'type' : name.replace(/_/g, ' ')}:{' '}
+          {(name === 'task_type' ? values.map(typeName) : values).join(', ')}
+        </Tag>
+      ))}
+    </>
+  )
 }
 
 export const money = (x: number) => (x > 0 && x < 0.01 ? '<$0.01' : `$${x.toFixed(2)}`)

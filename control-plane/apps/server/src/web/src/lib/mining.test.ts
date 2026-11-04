@@ -23,6 +23,7 @@ function task(over: Partial<TaskProgress>): TaskProgress {
     droppedBy: null,
     verdictSummary: null,
     taskId: null,
+    reused: false,
     ...over,
   }
 }

@@ -18,6 +18,7 @@ import { cn } from '@/lib/utils'
 import { Spent, busy, mining, progress } from './DatasetList'
 import { MiningSection } from './Mining'
 import {
+  FilterChips,
   OnThisPage,
   POLL_MS,
   PageHead,
@@ -33,6 +34,7 @@ import {
   day,
   jumpTo,
   plural,
+  rangeText,
   td,
   th,
   transient,
@@ -129,10 +131,18 @@ export function DatasetPage({
         <PageHead
           trail={trail}
           title={d.name}
-          chips={<StatusBadge status={d.status} />}
+          chips={
+            <>
+              <StatusBadge status={d.status} />
+              <FilterChips filters={d.filters} />
+            </>
+          }
           facts={[
             `${d.tasks} of ${d.size} tasks frozen`,
-            plural(d.sessions, 'session'),
+            d.reused ? `${d.reused} reused` : null,
+            rangeText(d.since, d.until),
+            d.sessions || mining(d.status) ? plural(d.sessions, 'session') : null,
+            d.round > 1 ? `round ${d.round}` : null,
             <>
               <Spent d={d} /> spent
             </>,
@@ -169,6 +179,11 @@ export function DatasetPage({
       </div>
       {failure && !transient(failure) ? <Alert>{failure.message}</Alert> : null}
       {d.error ? <Alert>{d.status === 'failed' ? d.error : `Retrying after: ${d.error}`}</Alert> : null}
+      {d.shortReason ? (
+        <Alert tone="info">
+          Done with {plural(d.tasks, 'task')} of {d.size}: {d.shortReason}.
+        </Alert>
+      ) : null}
 
       <Section id="bmComposition" title="Composition" sub={tasks.length ? 'frozen tasks, by type and complexity' : undefined}>
         {inCx.length ? (

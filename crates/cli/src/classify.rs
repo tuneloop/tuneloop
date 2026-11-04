@@ -55,7 +55,7 @@ use tuneloop_core::classify::{self, Question};
 use tuneloop_core::config::Wire;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::registry::Resolved;
-use tuneloop_core::signal::Labels;
+use tuneloop_core::signal::{Labels, NOT_ENOUGH_DATA};
 use tuneloop_core::store::{ClaimedTurn, ClassifyScope, Store};
 
 /// Rows claimed per pass. Small, because a smaller batch means an interrupted
@@ -146,6 +146,14 @@ pub struct Worker<B: BlobStore> {
     model_id: String,
     /// What this organization asks: its `llm` signals and its templates.
     question: Question,
+}
+
+/// Whether any of `signals` came back [`NOT_ENOUGH_DATA`]: a turn
+/// [`Worker::recheck`] asks again.
+fn short_on_any(labels: &Labels, signals: &[String]) -> bool {
+    signals
+        .iter()
+        .any(|signal| labels.get(signal).map(String::as_str) == Some(NOT_ENOUGH_DATA))
 }
 
 /// How a row's turn is read: an opener as asked, a continuation re-run with
@@ -404,22 +412,25 @@ impl<B: BlobStore> Worker<B> {
     }
 
     /// Classify the turns of these sessions that came back short of data
-    /// again, on their continuations, as live routing does
+    /// again, on their continuations, with live routing's procedure
     /// (docs/classifier-not-enough-data.md §5).
     ///
-    /// The same procedure, so a dataset slices where routing would: a turn
-    /// whose rule-read signal is `not-enough-data` is asked again on every
-    /// `every`th continuation, counted from each body's rounds, at most `max`
-    /// times, until it resolves. A continuation this question has already
-    /// answered -- a live re-run, or an earlier pass -- is not asked again:
-    /// its answer counts as the attempt it was. A turn's label is then its
-    /// last classification ([`tuneloop_core::store::StoredTurn::label`]).
+    /// A turn with any of `signals` at `not-enough-data` is asked again on
+    /// every `every`th continuation, counted from each body's rounds, at most
+    /// `max` times, until none of them is. A continuation this question has
+    /// already answered -- a live re-run, or an earlier pass -- is not asked
+    /// again: its answer counts as the attempt it was. A turn's label is then
+    /// its last classification ([`tuneloop_core::store::StoredTurn::label`]).
+    ///
+    /// Which signals is the caller's: `router labels` passes every `llm`
+    /// signal (`labels::reruns`), where live routing asks again only for one a
+    /// rule reads.
     ///
     /// Run after the claim loop, so every opener has its label.
     pub async fn recheck(
         &self,
         sessions: &[String],
-        routing: &tuneloop_core::routing::Routing,
+        signals: &[String],
         schedule: &tuneloop_core::recheck::Recheck,
         headers: &[String],
     ) -> Result<Pass> {
@@ -437,7 +448,7 @@ impl<B: BlobStore> Worker<B> {
                 };
                 let mut attempts = 0;
                 for continuation in &turn.continuations {
-                    if !routing.lacks_data(&current) {
+                    if !short_on_any(&current, signals) {
                         break;
                     }
                     let Ok(context) = self.read(&continuation.row, Reading::SoFar).await else {
@@ -700,19 +711,25 @@ mod tests {
         serde_json::json!({"model": "tuneloop-auto", "messages": messages}).to_string()
     }
 
-    fn routing() -> tuneloop_core::routing::Routing {
-        let routing: tuneloop_core::routing::Routing = serde_yaml::from_str(
-            "model_id: tuneloop-auto\ndefault_tier: t1\ntiers: [{id: t1, options: [{model: m}]}]\n\
-             rules: [{match: {task_type: [coding:review]}, tier: t1}]\n",
-        )
-        .unwrap();
-        routing.check().unwrap();
-        routing
+    /// The seeded `llm` signals, every one of which a turn is asked again for.
+    fn every_signal() -> Vec<String> {
+        vec!["task_type".to_string(), "complexity".to_string()]
     }
 
-    /// A session whose opening ask was labelled short of data, with `count`
-    /// continuations after it, and a worker asking `answers`.
+    /// A session whose opening ask was labelled short of data on `task_type`,
+    /// with `count` continuations after it, and a worker asking `answers`.
     async fn short_of_data(
+        count: usize,
+        answers: Vec<serde_json::Value>,
+    ) -> (Arc<Store>, Worker<LocalFs>, Arc<AtomicUsize>) {
+        let opener = serde_json::json!({"task_type": "not-enough-data", "complexity": "routine"});
+        opened_as(opener, count, answers).await
+    }
+
+    /// A session whose opening ask was labelled `opener`, with `count`
+    /// continuations after it, and a worker asking `answers`.
+    async fn opened_as(
+        opener: serde_json::Value,
         count: usize,
         answers: Vec<serde_json::Value>,
     ) -> (Arc<Store>, Worker<LocalFs>, Arc<AtomicUsize>) {
@@ -755,9 +772,8 @@ mod tests {
             .client()
             .execute(
                 "update requests set classifier_status = 'ok', classifier_fingerprint = $1,
-                     signals = '{\"task_type\": \"not-enough-data\", \"complexity\": \"routine\"}'
-                  where id = 'pointer'",
-                &[&worker.fingerprint()],
+                     signals = $2 where id = 'pointer'",
+                &[&worker.fingerprint(), &opener],
             )
             .await
             .unwrap();
@@ -785,7 +801,12 @@ mod tests {
             serde_json::json!({"task_type": "coding:review", "complexity": "substantial"});
         let (store, worker, calls) = short_of_data(5, vec![resolved]).await;
         let pass = worker
-            .recheck(&["s1".to_string()], &routing(), &Default::default(), &[])
+            .recheck(
+                &["s1".to_string()],
+                &every_signal(),
+                &Default::default(),
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -812,7 +833,12 @@ mod tests {
 
         // A second pass finds it resolved and asks nothing.
         worker
-            .recheck(&["s1".to_string()], &routing(), &Default::default(), &[])
+            .recheck(
+                &["s1".to_string()],
+                &every_signal(),
+                &Default::default(),
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -836,7 +862,12 @@ mod tests {
             .await
             .unwrap();
         worker
-            .recheck(&["s1".to_string()], &routing(), &Default::default(), &[])
+            .recheck(
+                &["s1".to_string()],
+                &every_signal(),
+                &Default::default(),
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "c4 and c6; c2 was live");
@@ -850,5 +881,45 @@ mod tests {
         ] {
             assert_eq!(status_of(&store, id).await.is_some(), asked, "{id}");
         }
+    }
+
+    /// A turn short of data only on `complexity`, in an organization whose
+    /// one rule reads `task_type`, is asked again when `router labels` labels
+    /// it for mining (`labels::reruns`). Live routing would leave it: a
+    /// signal nothing routes on changes no route. Mining splits and filters
+    /// tasks on every label (docs/dataset-builder.md, decision 5).
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_turn_short_on_a_signal_no_rule_reads_is_asked_again_for_mining() {
+        let config = tuneloop_core::config::Config::from_yaml(
+            "providers: []\nclassifier: {model: anthropic/claude-haiku-4-5}\nrouting:\n  \
+             model_id: tuneloop-auto\n  default_tier: t1\n  \
+             tiers: [{id: t1, options: [{model: m}]}]\n  \
+             rules: [{match: {task_type: [coding:review]}, tier: t1}]\n",
+            "test",
+        )
+        .unwrap();
+        let (schedule, short) = crate::labels::reruns(&config).expect("a classifier asks again");
+        let opener =
+            serde_json::json!({"task_type": "coding:review", "complexity": "not-enough-data"});
+        let answer = serde_json::json!({"task_type": "coding:review", "complexity": "substantial"});
+        let (store, worker, calls) = opened_as(opener, 5, vec![answer]).await;
+
+        worker
+            .recheck(&["s1".to_string()], &short, &schedule, &[])
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "c2 is the first re-run");
+        let labels = store
+            .turn_labels("org_alpha", "s1", worker.fingerprint(), &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            labels["pointer"]
+                .as_ref()
+                .and_then(|l| l.get("complexity"))
+                .map(String::as_str),
+            Some("substantial")
+        );
     }
 }

@@ -716,12 +716,21 @@ export const sessions = {
 
 export type DatasetStatus = 'queued' | 'running' | 'ready' | 'done' | 'failed'
 
+/** Each signal a dataset filters on, and the values a task's label for it must be one of. */
+export type DatasetFilters = Record<string, string[]>
+
 export interface DatasetListItem {
   id: string
   name: string
-  /** Tasks asked for. Mining stops once its sessions hold 2.5 times as many candidates. */
+  /** Tasks asked for: reused, and mined for the rest. */
   size: number
   status: DatasetStatus
+  /** What its tasks' labels must be; null for every task. */
+  filters: DatasetFilters | null
+  /** Its mining round: a dataset short once its tasks have all ended is mined again. */
+  round: number
+  /** Why it was done short of its size. */
+  shortReason: string | null
   error: string | null
   /** What labelling its sessions cost, on the organization's classifier. */
   spentUsd: number
@@ -730,8 +739,10 @@ export interface DatasetListItem {
   createdAt: string
   finishedAt: string | null
   createdBy: { id: string; name: string | null; email: string } | null
+  /** The range its sessions started in; null at either end is open. */
   since: string | null
   until: string | null
+  /** Whose sessions, for a dataset made before the builder dropped it. */
   owners: string[] | null
   sessions: number
   segmented: number
@@ -741,6 +752,8 @@ export interface DatasetListItem {
   drafted: number
   /** Frozen tasks it holds: at most `size`, fewer when it was done short. */
   tasks: number
+  /** Those it reused, frozen for another dataset or before it was made. */
+  reused: number
   /** Those frozen tasks by type. */
   byType: Record<string, number>
 }
@@ -795,6 +808,8 @@ export interface TaskProgress {
   verdictSummary: string | null
   /** The frozen task, once this dataset holds it. */
   taskId: string | null
+  /** Reused: frozen for another dataset or before this one was made. */
+  reused: boolean
 }
 
 export interface DatasetDetail {
@@ -806,16 +821,49 @@ export interface DatasetDetail {
 export interface NewDataset {
   name: string
   size: number
-  /** Sessions started in the last this many days; all of them when absent. */
-  days?: number
-  /** Only sessions run on these people's keys; everyone's when absent. */
-  owners?: string[]
+  /** Sessions started at or after this instant (ISO); open when absent. */
+  since?: string
+  /** Sessions started before this instant (ISO); open when absent. */
+  until?: string
+  filters?: DatasetFilters
+  /** Frozen tasks to hold from the start, from its pool. */
+  tasks?: string[]
+}
+
+/** A frozen task a dataset being made could reuse. */
+export interface PoolTask {
+  id: string
+  title: string
+  taskType: string
+  labels: Record<string, string>
+  repo: string
+  sessionId: string
+  startedAt: string
+}
+
+/** A published signal a dataset can filter on: an `llm` one with its declared values. */
+export interface PoolSignal {
+  name: string
+  method: 'llm' | 'header'
+  values: string[]
+}
+
+/** What a dataset being made is built from (`GET /api/datasets/pool`). */
+export interface DatasetPool {
+  tasks: PoolTask[]
+  signals: PoolSignal[]
+  /** Sessions in the range mining could pick that no dataset has picked yet. */
+  unmined: number
 }
 
 export const datasets = {
   list: () => api.get<{ datasets: DatasetListItem[] }>('/api/datasets'),
   get: (id: string) => api.get<DatasetDetail>(`/api/datasets/${encodeURIComponent(id)}`),
   create: (input: NewDataset) => api.post<{ dataset: DatasetListItem }>('/api/datasets', input),
+  pool: (range: { since?: string; until?: string } = {}) => {
+    const query = new URLSearchParams(Object.entries(range).filter((e): e is [string, string] => !!e[1]))
+    return api.get<DatasetPool>(`/api/datasets/pool${query.size ? `?${query}` : ''}`)
+  },
 }
 
 // ---- Frozen tasks -------------------------------------------------------------

@@ -179,6 +179,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "041_synthetic_sessions",
         include_str!("../../../migrations/041_synthetic_sessions.sql"),
     ),
+    (
+        "042_dataset_filters",
+        include_str!("../../../migrations/042_dataset_filters.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the

@@ -616,7 +616,9 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     data is classified again over its continuations at the organization's
     `classifier.recheck` schedule, as live routing does, and a continuation a
     live re-run already answered is not asked again
-    (docs/classifier-not-enough-data.md §5).
+    (docs/classifier-not-enough-data.md §5). Unlike live routing, it asks
+    again for every `llm` signal, whether or not a rule reads it and whether
+    or not the organization routes (dataset-builder.md, decision 5).
   - **The segmenter** (`mining/src/tuneloop_mining/segment.py`, a port of
     the Rust one that cut the same candidates from the local documents): a
     task is a run of a
@@ -747,6 +749,11 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        sandbox, so egress to the gateway on a key of its own. Then a
        seeded-defect run of the verifier (enterprise's "Evaluating the
        pipeline").
+    5. **The dataset builder** ([dataset-builder.md](dataset-builder.md),
+       built 2026-11-04 on branch `dataset-builder`): datasets filtered by
+       signals and a range, filled first from frozen tasks that match and
+       then by mining only matching candidates, in top-up rounds until
+       full.
 - **Exit:**
   - Tasks mined from gateway capture pass the existing gates: the
     starting-state gate and the commit gate.

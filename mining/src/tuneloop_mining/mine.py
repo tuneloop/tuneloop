@@ -4,16 +4,20 @@
 A dataset is created in the control plane as a `queued` row. A worker claims
 it (`db.claim_dataset`) and works through it a few sessions at a time:
 
-1. pick sessions in the dataset's window and of its owners
-   (`db.pick_dataset_sessions`);
+1. pick sessions in the dataset's range (`db.pick_dataset_sessions`), those
+   already cut with a candidate its filters take first;
 2. label their turns with the organization's own classifier, so a task's
    slice is the one live routing would put it in;
 3. segment each into candidate tasks (`segment.py`).
 
-It stops once the dataset's sessions hold `OVERSAMPLE` times as many
-candidates as the tasks it asked for, or there are no sessions left to pick,
-and the dataset is `ready`. Drafting and verifying come later and drop
-candidates, which is why it mines more than it was asked for.
+It mines only for the tasks the dataset still lacks: some may be reused,
+frozen for another dataset. It stops once its sessions hold enough open
+candidates that its filters take -- `oversample` times the shortfall -- or
+there are no sessions left to pick, and the dataset is `ready`. Drafting and
+verifying come later and drop candidates, which is why it mines more than it
+was asked for. A dataset still short once its tasks have all ended is mined
+again, a round at a time (`db.close_datasets`), and a later round oversamples
+by what the earlier ones yielded (docs/dataset-builder.md).
 
 **The classifier stays the gateway's.** Labelling is `router labels`: the
 same question, prompt, turn reading and credential the gateway's routing uses,
@@ -41,6 +45,7 @@ from .segment import SEGMENTER_VERSION, TASK_TYPE, segment
 
 BATCH = 5  # sessions picked at a time
 OVERSAMPLE = 2.5  # candidates mined per task asked for: enterprise's oversampling
+MAX_OVERSAMPLE = 10.0  # the most a later round asks for, however little the earlier ones yielded
 
 
 class Refused(Exception):
@@ -79,6 +84,18 @@ def router_labels(router: str, database_url: str) -> Label:
     return label
 
 
+def oversample(round: int, frozen: int, ended: int) -> float:
+    """Candidates to mine per task still wanted. The first round takes
+    enterprise's `OVERSAMPLE`. A later one takes what the dataset's own mining
+    yielded: one over the share of its ended candidates that froze, held
+    between `OVERSAMPLE` and `MAX_OVERSAMPLE`, and the most when none froze."""
+    if round <= 1 or ended == 0:
+        return OVERSAMPLE
+    if frozen == 0:
+        return MAX_OVERSAMPLE
+    return min(MAX_OVERSAMPLE, max(OVERSAMPLE, ended / frozen))
+
+
 def mine_one(conn, ds: db.Dataset, label: Label) -> str:
     """Mine one claimed dataset's candidates. A log line."""
     name = f"dataset {ds.org_id} {ds.id}"
@@ -101,8 +118,11 @@ def _mine(conn, ds: db.Dataset, label: Label) -> tuple[str, str | None]:
         raise Refused(f"its signals have no `{TASK_TYPE}` to split tasks on")
     if not db.dataset_question(conn, ds, question.fingerprint, SEGMENTER_VERSION):
         return "lost", None
-    enough = math.ceil(ds.size * OVERSAMPLE)
-    while db.dataset_candidates(conn, ds) < enough:
+    need = ds.size - db.held(conn, ds)
+    if need <= 0:
+        return "ready", None
+    enough = math.ceil(need * oversample(ds.round, *db.mined_yield(conn, ds)))
+    while db.open_candidates(conn, ds) < enough:
         batch = db.pick_dataset_sessions(conn, ds, BATCH)
         if not batch:
             break
