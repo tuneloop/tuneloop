@@ -373,6 +373,69 @@ recognised and kept out of routing decisions.
 
 ---
 
+## Marking traffic that isn't developer work
+
+A benchmark replay, an eval run or a test harness sends real requests through
+the gateway, but it isn't a developer at work. Say so with one header:
+
+```
+x-tuneloop-synthetic: <reason>
+```
+
+The reason is a short word such as `replay`, `eval` or `test`. Any non-empty
+value marks the request, and a session is marked once any of its requests
+carries it. A marked session is still routed, priced and counted on Usage, and
+still listed on Sessions. It's left out of analysis of developer work: it is
+never mined into a benchmark dataset, and PR and ticket attribution will skip
+it too.
+
+Send it on every request, as a static header:
+
+- **Claude Code:** add it to the custom headers, comma-separated. These reach
+  subagents and Claude Code's side calls too:
+
+  ```bash
+  export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>, x-tuneloop-synthetic: replay"
+  ```
+
+- **Codex:** `http_headers` in the provider block, beside what's already there:
+
+  ```toml
+  [model_providers.tuneloop]
+  # name, base_url, … as above
+  http_headers = { "x-tuneloop-synthetic" = "replay" }
+  ```
+
+  Not `env_http_headers`: that maps a header to an environment variable, and
+  the Codex app-server daemon never sees the terminal's environment.
+
+- **opencode:** `headers` in the provider's `options`:
+
+  ```jsonc
+  "options": {
+    "baseURL": "https://gateway-int.tuneloop.io/v1",
+    "apiKey": "{env:TUNELOOP_API_KEY}",
+    "headers": { "x-tuneloop-synthetic": "replay" }
+  }
+  ```
+
+- **pi:** `headers` on the provider in `models.json`:
+
+  ```json
+  "tuneloop": {
+    "baseUrl": "https://gateway-int.tuneloop.io",
+    "headers": { "x-tuneloop-synthetic": "replay" },
+    …
+  }
+  ```
+
+- **A pipeline running one of these in a container:** set it in the
+  container's environment or config, the same way.
+
+The mining service marks its own calls `x-tuneloop-synthetic: mining`.
+
+---
+
 ## Seeing what served, from any other client
 
 Codex, opencode and anything else pointed at the gateway have no statusline, so

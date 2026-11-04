@@ -1,7 +1,8 @@
 # Synthetic traffic: keeping it out of analysis
 
-Status: design agreed 2026-11-04, not built. This document is the brief for
-the session that builds it.
+Status: design agreed and built 2026-11-04 (migration 041). Still to do
+elsewhere: the Sessions badge (control plane) and the enterprise pipeline's
+header.
 
 ## Why
 

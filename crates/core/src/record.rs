@@ -287,6 +287,26 @@ fn redact_value(name: &str, value: &str) -> String {
     }
 }
 
+/// The header a client marks traffic that isn't developer work with: a
+/// replay, an eval, the mining model's own calls (docs/synthetic-traffic.md).
+///
+/// It describes the traffic, not a policy. What a marked session stays out of
+/// is the gateway's to decide, so an analysis added later inherits it without
+/// any client changing.
+pub const SYNTHETIC_HEADER: &str = "x-tuneloop-synthetic";
+
+/// The most of a synthetic reason that is kept, in characters. The value only
+/// says why a session is left out; nothing branches on it.
+pub const SYNTHETIC_REASON_CHARS: usize = 64;
+
+/// The reason a request's [`SYNTHETIC_HEADER`] gives, from its stored
+/// headers: trimmed and cut to [`SYNTHETIC_REASON_CHARS`]. Any non-empty
+/// value marks the request; an empty one doesn't.
+pub fn synthetic_reason(headers: &BTreeMap<String, String>) -> Option<String> {
+    let reason = headers.get(SYNTHETIC_HEADER)?.trim();
+    (!reason.is_empty()).then(|| reason.chars().take(SYNTHETIC_REASON_CHARS).collect())
+}
+
 /// Build the stored header map from whatever the transport hands us.
 ///
 /// Takes name/value pairs rather than an `http::HeaderMap` so the policy stays
@@ -864,6 +884,14 @@ pub struct CaptureRecord {
     pub harness_version: Option<String>,
     pub session_id: Option<String>,
     pub agent_id: Option<String>,
+    /// Why this request isn't developer work, as its client declared it in
+    /// `x-tuneloop-synthetic` ([`synthetic_reason`]). `None` for developer
+    /// work, and for a frame spooled before the gateway read the header.
+    ///
+    /// On the record so the session upsert can mark the session from it, the
+    /// way it takes `harness` and `key_id` from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthetic: Option<String>,
     pub betas: Vec<String>,
 
     pub shape: Shape,

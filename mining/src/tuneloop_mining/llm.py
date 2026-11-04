@@ -9,7 +9,9 @@ control plane minted for that admin ("Mining"), so the gateway resolves the
 model, holds the provider's credential, translates to whatever wire the model
 speaks, and prices and records each call like any other. Every call carries
 its dataset in `x-tuneloop-dataset`: a dataset's spend is summed from
-`requests` by it, not computed here.
+`requests` by it, not computed here. And every call says it isn't developer
+work, `x-tuneloop-synthetic: mining` (docs/synthetic-traffic.md), so the
+sessions the gateway rebuilds from mining's calls are never mined.
 
 One shape of call, `structured`: a system prompt, context blocks (what other
 calls repeat, such as a session's rendering, cached), the per-call prompt, and
@@ -84,6 +86,7 @@ class Model:
         self.url = gateway_url.rstrip("/") + "/v1/messages"
         self.model, self.timeout, self.retries, self.backoff = model, timeout, retries, backoff
         self.headers = {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json",
+                        "x-tuneloop-synthetic": "mining",
                         **({"x-tuneloop-dataset": dataset} if dataset else {})}
         self.session = requests.Session()
 

@@ -86,6 +86,7 @@ def test_an_answer_is_the_tool_calls_input_asked_on_the_mining_key_for_the_datas
     assert req["path"] == "/v1/messages"
     assert req["headers"]["x-api-key"] == "tl_sk_mining"
     assert req["headers"]["x-tuneloop-dataset"] == "d1"
+    assert req["headers"]["x-tuneloop-synthetic"] == "mining", "mining's own sessions are no developer's"
     assert req["headers"]["anthropic-version"] == "2023-06-01"
     body = req["body"]
     assert body["model"] == "bedrock/claude-opus-5-5"
@@ -167,6 +168,7 @@ def test_the_setup_check_asks_once_with_no_dataset(gateway):
     replies.append(stream(("text", "OK"), stop="end_turn"))
     model(url, dataset=None).ping()
     assert "x-tuneloop-dataset" not in sent[0]["headers"]
+    assert sent[0]["headers"]["x-tuneloop-synthetic"] == "mining"
     assert sent[0]["body"]["max_tokens"] <= 16
 
 

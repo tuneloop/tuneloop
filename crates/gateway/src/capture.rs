@@ -34,7 +34,8 @@ use tuneloop_core::pin::PinTable;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::record::{
     anthropic_limits_from, harness_from_user_agent, new_id, recovers_at_ms, redact_headers,
-    summarize_anthropic_sse, CaptureRecord, Shape, StreamSummary, Usage, UsageSource,
+    summarize_anthropic_sse, synthetic_reason, CaptureRecord, Shape, StreamSummary, Usage,
+    UsageSource,
 };
 use tuneloop_core::spool::Spool;
 
@@ -1010,6 +1011,7 @@ fn assemble(captured: &Captured) -> CaptureRecord {
         harness_version: in_flight.harness_version.clone(),
         session_id: in_flight.lineage.session_id.clone(),
         agent_id: in_flight.lineage.agent_id.clone(),
+        synthetic: synthetic_reason(&in_flight.request_headers),
         betas: in_flight.betas.clone(),
         shape,
         request_headers: in_flight.request_headers.clone(),
@@ -1253,6 +1255,7 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
         harness_version: in_flight.harness_version.clone(),
         session_id: in_flight.lineage.session_id.clone(),
         agent_id: in_flight.lineage.agent_id.clone(),
+        synthetic: synthetic_reason(&in_flight.request_headers),
         betas: in_flight.betas.clone(),
         shape,
         request_headers: in_flight.request_headers.clone(),
@@ -1919,6 +1922,46 @@ mod tests {
                 Some("k_test"),
                 "event_stream={event_stream}"
             );
+        }
+    }
+
+    /// `x-tuneloop-synthetic` marks the record with its reason, whichever
+    /// builder the response shape takes it through: trimmed and cut to 64
+    /// characters, since it is only shown. A value that says nothing marks
+    /// nothing (docs/synthetic-traffic.md).
+    #[test]
+    fn the_synthetic_reason_reaches_the_record_trimmed_and_cut() {
+        let long = "r".repeat(100);
+        let cases: [(Option<&str>, Option<&str>); 5] = [
+            (Some("replay"), Some("replay")),
+            (Some("  eval \t"), Some("eval")),
+            (Some(long.as_str()), Some(&long[..64])),
+            (Some(""), None),
+            (None, None),
+        ];
+        for (sent, kept) in cases {
+            let sent_headers: Vec<(&str, &str)> = sent
+                .map(|v| ("x-tuneloop-synthetic", v))
+                .into_iter()
+                .collect();
+            let begun = InFlight::begin(
+                TENANT,
+                "k_test",
+                "tl_sk_abcdef",
+                "POST",
+                "/v1/messages",
+                &headers(&sent_headers),
+            );
+            for event_stream in [false, true] {
+                let mut c = captured(false, br#"{"id":"msg_2","stop_reason":"end_turn"}"#);
+                c.in_flight.event_stream = event_stream;
+                c.in_flight.request_headers = begun.request_headers.clone();
+                assert_eq!(
+                    build_record(&c).synthetic.as_deref(),
+                    kept,
+                    "sent={sent:?} event_stream={event_stream}"
+                );
+            }
         }
     }
 
