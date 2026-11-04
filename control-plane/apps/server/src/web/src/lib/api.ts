@@ -758,6 +758,8 @@ export interface DatasetTask {
   turns: number | null
   verdict: string | null
   frozenAt: string
+  /** Models and harnesses with a cell for it done or on its way, from any run. */
+  taken: Taken[]
 }
 
 /** The first stage a task has not done (`tr_task_progress`, migration 039). */
@@ -801,6 +803,8 @@ export interface DatasetDetail {
   dataset: DatasetListItem
   tasks: DatasetTask[]
   progress: TaskProgress[]
+  /** Task replay runs started on it, newest first. */
+  runs: ReplayRun[]
 }
 
 export interface NewDataset {
@@ -816,6 +820,78 @@ export const datasets = {
   list: () => api.get<{ datasets: DatasetListItem[] }>('/api/datasets'),
   get: (id: string) => api.get<DatasetDetail>(`/api/datasets/${encodeURIComponent(id)}`),
   create: (input: NewDataset) => api.post<{ dataset: DatasetListItem }>('/api/datasets', input),
+}
+
+// ---- Task replay runs -----------------------------------------------------------
+// The server's `packages/store/src/replay.ts` (docs/task-replay.md §4).
+
+export type Harness = 'claude-code' | 'codex' | 'opencode' | 'pi'
+export type Effort = 'low' | 'medium' | 'high'
+export type RunStatus = 'queued' | 'running' | 'judging' | 'done' | 'failed' | 'cancelled'
+
+export interface Taken {
+  model: string
+  harness: Harness
+}
+
+export interface RunSettings {
+  effort: Effort | null
+  parallel: number
+  grader: string
+  simulator: string
+  environment: string
+}
+
+export interface ReplayRun {
+  id: string
+  label: string
+  status: RunStatus
+  harness: Harness
+  models: string[]
+  settings: RunSettings
+  force: boolean
+  cells: number
+  done: number
+  failed: number
+  spentUsd: number
+  error: string | null
+  createdAt: string
+  startedAt: string | null
+  finishedAt: string | null
+  createdBy: { id: string; name: string | null; email: string } | null
+  failures: Array<{ cellId: string; taskId: string; title: string; model: string; reason: string }>
+}
+
+export interface RunOptions {
+  harnesses: Harness[]
+  models: string[]
+  defaults: {
+    harness: Harness
+    parallel: number
+    support: Pick<RunSettings, 'grader' | 'simulator' | 'environment'> | null
+  }
+  unready: string | null
+}
+
+export interface NewRuns {
+  harness: Harness
+  models: string[]
+  effort?: Effort | null
+  parallel?: number
+  support?: Partial<Pick<RunSettings, 'grader' | 'simulator' | 'environment'>>
+  force?: boolean
+  label?: string
+}
+
+export const runs = {
+  options: (dataset: string) => api.get<RunOptions>(`/api/datasets/${encodeURIComponent(dataset)}/run-options`),
+  start: (dataset: string, input: NewRuns) =>
+    api.post<{ runs: Array<{ id: string; tasks: number; models: string[] }> }>(
+      `/api/datasets/${encodeURIComponent(dataset)}/runs`,
+      input,
+    ),
+  cancel: (run: string) => api.post<{ run: ReplayRun }>(`/api/replay-runs/${encodeURIComponent(run)}/cancel`),
+  resume: (run: string) => api.post<{ run: ReplayRun }>(`/api/replay-runs/${encodeURIComponent(run)}/resume`),
 }
 
 // ---- Frozen tasks -------------------------------------------------------------

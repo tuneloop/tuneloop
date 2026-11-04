@@ -175,6 +175,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "040_recheck_attempt",
         include_str!("../../../migrations/040_recheck_attempt.sql"),
     ),
+    (
+        "041_replay_runs",
+        include_str!("../../../migrations/041_replay_runs.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the

@@ -373,6 +373,7 @@ describe("a dataset's tasks", () => {
         turns: 3,
         verdict: 'pass',
         frozenAt: '2026-10-01T00:00:00.000Z',
+        taken: [],
       },
       expect.objectContaining({ id: 'tr-held-b', title: 'Find the auth check', taskType: 'coding:explore' }),
     ])

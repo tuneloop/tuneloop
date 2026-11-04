@@ -13,6 +13,7 @@
  */
 import type { DB } from './db'
 import { newDatasetId } from './ids'
+import { runsOf, takenOf, type ReplayRun, type Taken } from './replay'
 import { TASK_TITLE } from './tasks'
 
 /** `ready`: its candidates are cut and its tasks being made; `done`: it holds them, or all it could. */
@@ -75,6 +76,8 @@ export interface DatasetTask {
   /** The verifier's verdict on the version frozen: `pass`. */
   verdict: string | null
   frozenAt: string
+  /** The models and harnesses with a cell for it done or on its way, from any run (enterprise's `taken`). */
+  taken: Taken[]
 }
 
 /** The first stage a task has not done (`tr_task_progress.stage`). */
@@ -125,6 +128,8 @@ export interface DatasetDetail {
   dataset: DatasetListItem
   tasks: DatasetTask[]
   progress: TaskProgress[]
+  /** The task replay runs started on it, newest first. */
+  runs: ReplayRun[]
 }
 
 export interface NewDataset {
@@ -253,7 +258,7 @@ export async function loadDataset(db: DB, orgId: string, id: string): Promise<Da
     [orgId, id],
   )
   if (!row) return null
-  const tasks = await db.all<DatasetTask & { frozenAt: Date }>(
+  const tasks = await db.all<Omit<DatasetTask, 'taken' | 'frozenAt'> & { frozenAt: Date }>(
     `SELECT t.id, ${TASK_TITLE} AS title, t.task_type AS "taskType", t.labels ->> 'complexity' AS complexity, t.repo,
             t.session_id AS "sessionId", coalesce(t.host -> 'source' ->> 'agent_id', 'main') AS "agentId",
             (t.host -> 'source' ->> 'turns')::int AS turns, t.host -> 'verification' ->> 'verdict' AS verdict,
@@ -282,10 +287,12 @@ export async function loadDataset(db: DB, orgId: string, id: string): Promise<Da
       ORDER BY s.started_at DESC NULLS LAST, p.session_id, p.agent_id <> 'main', p.first_request_id, p.task_key`,
     [orgId, id],
   )
+  const [runs, taken] = await Promise.all([runsOf(db, orgId, id), takenOf(db, orgId, id)])
   return {
     dataset: item(row),
-    tasks: tasks.map((t) => ({ ...t, frozenAt: new Date(t.frozenAt).toISOString() })),
+    tasks: tasks.map((t) => ({ ...t, frozenAt: new Date(t.frozenAt).toISOString(), taken: taken.get(t.id) ?? [] })),
     progress,
+    runs,
   }
 }
 

@@ -1,9 +1,10 @@
 /**
  * One dataset (enterprise's `replay/datasets.ts` `paintDataset`, in the
- * control plane's look): its header, then Composition and Tasks over its
- * frozen tasks, then Mining, ours alone. Routing, the leaderboard and runs
- * come with replay, Routing above Composition as in enterprise; the Tasks
- * table takes a column per model then, on its right.
+ * control plane's look): its header with "Run models", then Composition and
+ * Tasks over its frozen tasks, its Runs, then Mining, ours alone. Routing and
+ * the leaderboard come with judging (docs/task-replay.md §11), above
+ * Composition as in enterprise; the Tasks table takes a column per model then,
+ * on its right. The page is read again while mining or a run is live.
  *
  * A complexity filter in the header keeps Composition and Tasks to one
  * complexity; a chip in Composition keeps Tasks to one type, or one type and
@@ -11,12 +12,15 @@
  */
 import { useEffect, useState } from 'react'
 import { ApiError, datasets as datasetsApi, type DatasetDetail, type DatasetTask } from '@/lib/api'
+import { Button } from '@/components/ui/button'
 import { Chip } from '@/components/ui/chip'
 import { Alert } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { cn } from '@/lib/utils'
 import { Spent, busy, mining, progress } from './DatasetList'
 import { MiningSection } from './Mining'
+import { RunDialog } from './RunDialog'
+import { RunsTable, liveRun } from './Runs'
 import {
   OnThisPage,
   POLL_MS,
@@ -64,15 +68,13 @@ export function DatasetPage({
   const [failure, setFailure] = useState<Error | null>(null)
   const [cx, setCx] = useState('')
   const [filter, setFilter] = useState<Filter>(NONE)
+  const [running, setRunning] = useState(false)
+  // Bumped to read the page again now, after a run is started, cancelled or resumed.
+  const [reads, setReads] = useState(0)
 
   useEffect(() => {
     let live = true
     let timer: number | undefined
-    setDetail(null)
-    setMissing(false)
-    setFailure(null)
-    setCx('')
-    setFilter(NONE)
     const load = () =>
       datasetsApi
         .get(id)
@@ -80,7 +82,7 @@ export function DatasetPage({
           if (!live) return
           setDetail(d)
           setFailure(null)
-          if (busy(d.dataset)) timer = window.setTimeout(load, POLL_MS)
+          if (busy(d.dataset) || d.runs.some(liveRun)) timer = window.setTimeout(load, POLL_MS)
         })
         .catch((e) => {
           if (!live) return
@@ -93,6 +95,15 @@ export function DatasetPage({
       live = false
       window.clearTimeout(timer)
     }
+  }, [id, reads])
+
+  // A different dataset starts from nothing.
+  useEffect(() => {
+    setDetail(null)
+    setMissing(false)
+    setFailure(null)
+    setCx('')
+    setFilter(NONE)
   }, [id])
 
   // Open at a section once the page is there to scroll in.
@@ -116,7 +127,8 @@ export function DatasetPage({
     )
   }
 
-  const { dataset: d, tasks, progress: standing } = detail
+  const { dataset: d, tasks, progress: standing, runs } = detail
+  const liveRuns = runs.filter(liveRun)
   const levels = [...new Set(tasks.map((t) => t.complexity).filter((c): c is string => Boolean(c)))].sort(
     complexityOrder,
   )
@@ -130,9 +142,20 @@ export function DatasetPage({
           trail={trail}
           title={d.name}
           chips={<StatusBadge status={d.status} />}
+          actions={
+            <Button size="sm" disabled={!tasks.length} onClick={() => setRunning(true)}>
+              Run models
+            </Button>
+          }
           facts={[
             `${d.tasks} of ${d.size} tasks frozen`,
             plural(d.sessions, 'session'),
+            liveRuns.length ? (
+              <button type="button" className="text-primary hover:underline" onClick={() => jumpTo('bmRuns')}>
+                {plural(liveRuns.length, 'run')} live · {liveRuns.reduce((n, r) => n + r.done, 0)}/
+                {liveRuns.reduce((n, r) => n + r.cells, 0)} cells
+              </button>
+            ) : null,
             <>
               <Spent d={d} /> spent
             </>,
@@ -145,6 +168,7 @@ export function DatasetPage({
           sections={[
             ['bmComposition', 'Composition'],
             ['bmTasks', 'Tasks'],
+            ['bmRuns', 'Runs'],
             ['bmMining', 'Mining'],
           ]}
           right={
@@ -199,7 +223,24 @@ export function DatasetPage({
         {shown.length ? <TaskTable tasks={shown} onOpen={onOpenTask} /> : null}
       </Section>
 
+      <Section id="bmRuns" title="Runs" sub={runs.length ? 'newest first' : undefined}>
+        <RunsTable runs={runs} onChanged={() => setReads((n) => n + 1)} />
+      </Section>
+
       <MiningSection progress={standing} />
+      {running ? (
+        <RunDialog
+          datasetId={d.id}
+          datasetName={d.name}
+          tasks={tasks}
+          onClose={() => setRunning(false)}
+          onStarted={() => {
+            setRunning(false)
+            setReads((n) => n + 1)
+            window.setTimeout(() => jumpTo('bmRuns'), 300)
+          }}
+        />
+      ) : null}
     </div>
   )
 }

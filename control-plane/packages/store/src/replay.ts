@@ -1,0 +1,416 @@
+/**
+ * Task replay's runs (docs/task-replay.md §4), in the gateway's `replay_runs`
+ * and `replay_cells` (repo-root migrations/041_replay_runs.sql).
+ *
+ * A run is started on a dataset, for a harness and some models. Each model gets
+ * a cell for every task of the dataset it has no ok, queued or running cell for
+ * in that harness, in any run: a task two datasets hold runs once. Models
+ * missing the same tasks share a run. A port of enterprise's `store.missing`
+ * and `createRun` (`packages/store/src/replay.ts`, `task-replay.ts`), with the
+ * harness as part of a cell.
+ *
+ * Nothing runs here. The cells a run is created with are its queue: the mining
+ * service claims each with a lease and writes what came of it. Cancelling stops
+ * what hasn't started; resuming queues again what didn't finish, and what
+ * finished ungraded. Every query is scoped by organization as well as by id.
+ */
+import type { DB } from './db'
+import type { DatasetPerson } from './datasets'
+import { newCellId, newRunId } from './ids'
+import { miningModels, sandboxSetup } from './sandbox'
+import { TASK_TITLE } from './tasks'
+
+/** The harnesses a candidate runs in. */
+export const HARNESSES = ['claude-code', 'codex', 'opencode', 'pi'] as const
+export type Harness = (typeof HARNESSES)[number]
+
+/** Reasoning effort a run may ask for; none is the model's own. */
+export const EFFORTS = ['low', 'medium', 'high'] as const
+export type Effort = (typeof EFFORTS)[number]
+
+export type RunStatus = 'queued' | 'running' | 'judging' | 'done' | 'failed' | 'cancelled'
+
+/** At most this many cells in one run, as enterprise caps it. */
+export const MAX_CELLS = 1000
+/** Cells one run may run at once. The organization's `max_sandboxes` caps every run together. */
+export const MAX_PARALLEL = 32
+
+const LIVE: RunStatus[] = ['queued', 'running', 'judging']
+/** A cell counts as done, or on its way, for a model that would run its task again. */
+const TAKEN = `('ok', 'queued', 'running')`
+
+export interface RunSettings {
+  effort: Effort | null
+  /** Cells it runs at once. */
+  parallel: number
+  /** The support agents' gateway models. */
+  grader: string
+  simulator: string
+  environment: string
+}
+
+export interface RunFailure {
+  cellId: string
+  taskId: string
+  title: string
+  model: string
+  reason: string
+}
+
+export interface ReplayRun {
+  id: string
+  label: string
+  status: RunStatus
+  harness: Harness
+  models: string[]
+  settings: RunSettings
+  force: boolean
+  /** Cells it was created with, those that came out ok, and those that failed. */
+  cells: number
+  done: number
+  failed: number
+  /** What its cells cost so far: the candidates', the grading's and the replay agents'. */
+  spentUsd: number
+  error: string | null
+  createdAt: string
+  startedAt: string | null
+  finishedAt: string | null
+  createdBy: DatasetPerson | null
+  failures: RunFailure[]
+}
+
+/** A model and harness with a cell on a task, done or on its way. */
+export interface Taken {
+  model: string
+  harness: Harness
+}
+
+export interface NewRuns {
+  harness: Harness
+  models: string[]
+  effort: Effort | null
+  /** Cells each run runs at once; the organization's `max_sandboxes` when absent. */
+  parallel: number | null
+  /** Each support agent's model; the organization's mining model when absent. */
+  support: Partial<Pick<RunSettings, 'grader' | 'simulator' | 'environment'>>
+  force: boolean
+  /** The runs' label; the dataset's name and today's date when absent. */
+  label: string | null
+  createdBy: string
+}
+
+/** The runs started: each one's models, and how many tasks they run. */
+export interface StartedRun {
+  id: string
+  tasks: number
+  models: string[]
+}
+
+/** Why runs could not be started: a 400 for what was asked, a 409 for what the organization must do first. */
+export class RunRefused extends Error {
+  constructor(
+    readonly status: 400 | 409,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'RunRefused'
+  }
+}
+
+/** What a run can be started with, and what must be done before one can. */
+export interface RunOptions {
+  harnesses: readonly Harness[]
+  /** The published models that hold a credential, as the mining model is picked from. */
+  models: string[]
+  defaults: { harness: Harness; parallel: number; support: Pick<RunSettings, 'grader' | 'simulator' | 'environment'> | null }
+  /** The sentence that says what to do first; null when a run can start. */
+  unready: string | null
+}
+
+const NO_SETUP = 'Choose how sandboxes run, and the mining model, on the Benchmarks tab before running models.'
+const NO_MINING_MODEL = 'Choose the mining model on the Benchmarks tab before running models: replays call models on its key.'
+const NO_TASKS = 'This dataset has no frozen tasks yet: models run once mining freezes some.'
+
+async function unreadyFor(db: DB, orgId: string, datasetId: string) {
+  const setup = await sandboxSetup(db, orgId)
+  if (!setup) return { setup, why: NO_SETUP }
+  if (!setup.miningModel || !setup.hasMiningKey) return { setup, why: NO_MINING_MODEL }
+  const tasks = await db.get<{ n: number }>(
+    `SELECT count(*)::int AS n FROM dataset_tasks WHERE org_id = $1 AND dataset_id = $2`,
+    [orgId, datasetId],
+  )
+  return { setup, why: tasks?.n ? null : NO_TASKS }
+}
+
+export async function runOptions(db: DB, orgId: string, datasetId: string): Promise<RunOptions> {
+  const [{ setup, why }, models] = await Promise.all([unreadyFor(db, orgId, datasetId), miningModels(db, orgId)])
+  const m = setup?.miningModel ?? null
+  return {
+    harnesses: HARNESSES,
+    models,
+    defaults: {
+      harness: 'claude-code',
+      parallel: Math.min(setup?.maxSandboxes ?? 4, MAX_PARALLEL),
+      support: m ? { grader: m, simulator: m, environment: m } : null,
+    },
+    unready: why,
+  }
+}
+
+const today = () => new Date().toISOString().slice(0, 10)
+
+/**
+ * Start runs on a dataset (which the caller has found in the organization).
+ * Throws `RunRefused` when nothing can run, or something asked for can't.
+ */
+export async function startRuns(db: DB, orgId: string, datasetId: string, input: NewRuns): Promise<StartedRun[]> {
+  return db.tx(async (tx) => {
+    // One start at a time per organization, so two can't both find a task missing.
+    await tx.run(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`replay-runs:${orgId}`])
+    const { setup, why } = await unreadyFor(tx, orgId, datasetId)
+    if (why) throw new RunRefused(409, why)
+    const served = new Set(await miningModels(tx, orgId))
+    const unserved = input.models.filter((m) => !served.has(m))
+    if (unserved.length) {
+      throw new RunRefused(400, `not a model this organization’s published configuration serves: ${unserved.join(', ')}`)
+    }
+    const m = setup!.miningModel!
+    const support = {
+      grader: input.support.grader ?? m,
+      simulator: input.support.simulator ?? m,
+      environment: input.support.environment ?? m,
+    }
+    for (const [role, model] of Object.entries(support)) {
+      if (!served.has(model)) throw new RunRefused(400, `the ${role}'s model is not one this organization serves: ${model}`)
+    }
+    const settings: RunSettings = {
+      effort: input.effort,
+      parallel: input.parallel ?? Math.min(setup!.maxSandboxes, MAX_PARALLEL),
+      ...support,
+    }
+
+    const tasks = (
+      await tx.all<{ taskId: string }>(
+        `SELECT task_id AS "taskId" FROM dataset_tasks WHERE org_id = $1 AND dataset_id = $2 ORDER BY added_at, task_id`,
+        [orgId, datasetId],
+      )
+    ).map((r) => r.taskId)
+    const taken = new Set(
+      input.force
+        ? []
+        : (
+            await tx.all<{ taskId: string; model: string }>(
+              `SELECT DISTINCT task_id AS "taskId", model FROM replay_cells
+                WHERE org_id = $1 AND harness = $2 AND model = ANY($3) AND task_id = ANY($4) AND status IN ${TAKEN}`,
+              [orgId, input.harness, input.models, tasks],
+            )
+          ).map((r) => `${r.model}\n${r.taskId}`),
+    )
+
+    // Models missing the same tasks share a run.
+    const groups = new Map<string, { tasks: string[]; models: string[] }>()
+    for (const model of input.models) {
+      const missing = tasks.filter((t) => !taken.has(`${model}\n${t}`))
+      if (!missing.length) continue
+      const key = missing.join('\n')
+      const group = groups.get(key) ?? { tasks: missing, models: [] }
+      group.models.push(model)
+      groups.set(key, group)
+    }
+    if (!groups.size) {
+      throw new RunRefused(
+        400,
+        `every model picked already has a cell for every task in ${input.harness}; re-run existing cells to run them again`,
+      )
+    }
+    for (const g of groups.values()) {
+      if (g.tasks.length * g.models.length > MAX_CELLS) {
+        throw new RunRefused(400, `a run is at most ${MAX_CELLS} cells; pick fewer models`)
+      }
+    }
+
+    const name = (await tx.get<{ name: string }>(`SELECT name FROM datasets WHERE org_id = $1 AND id = $2`, [orgId, datasetId]))!
+      .name
+    const label = input.label ?? `${name} · ${today()}`
+    const started: StartedRun[] = []
+    for (const g of groups.values()) {
+      const id = newRunId()
+      await tx.run(
+        `INSERT INTO replay_runs (org_id, id, dataset_id, label, harness, models, settings, force, cells, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [orgId, id, datasetId, label, input.harness, g.models, JSON.stringify(settings), input.force,
+         g.tasks.length * g.models.length, input.createdBy],
+      )
+      const cells = g.tasks.flatMap((task) => g.models.map((model) => ({ id: newCellId(), task, model })))
+      await tx.run(
+        `INSERT INTO replay_cells (org_id, id, run_id, task_id, model, harness)
+         SELECT $1, c.id, $2, c.task, c.model, $3
+           FROM unnest($4::text[], $5::text[], $6::text[]) AS c(id, task, model)`,
+        [orgId, id, input.harness, cells.map((c) => c.id), cells.map((c) => c.task), cells.map((c) => c.model)],
+      )
+      started.push({ id, tasks: g.tasks.length, models: g.models })
+    }
+    return started
+  })
+}
+
+/** Why a run could not be cancelled or resumed. */
+export type RunUnchanged = 'missing' | 'not-live' | 'live' | 'nothing-left'
+
+/** Cancel a live run, and its cells not yet started. A running cell stops after its current agent run. */
+export async function cancelRun(db: DB, orgId: string, runId: string): Promise<ReplayRun | RunUnchanged> {
+  return db.tx(async (tx) => {
+    const done = await tx.run(
+      `UPDATE replay_runs SET status = 'cancelled', finished_at = now()
+        WHERE org_id = $1 AND id = $2 AND status = ANY($3)`,
+      [orgId, runId, LIVE],
+    )
+    if (!done) return (await runExists(tx, orgId, runId)) ? 'not-live' : 'missing'
+    await tx.run(
+      `UPDATE replay_cells SET status = 'cancelled', finished_at = now()
+        WHERE org_id = $1 AND run_id = $2 AND status = 'queued'`,
+      [orgId, runId],
+    )
+    return (await loadRun(tx, orgId, runId))!
+  })
+}
+
+/**
+ * Queue again a run that ended with cells that didn't finish: those that
+ * failed, were cancelled, or came out ungraded. A running cell is left to its
+ * worker. Enterprise's `resumeRun`.
+ */
+export async function resumeRun(db: DB, orgId: string, runId: string): Promise<ReplayRun | RunUnchanged> {
+  return db.tx(async (tx) => {
+    const run = await tx.get<{ status: RunStatus }>(
+      `SELECT status FROM replay_runs WHERE org_id = $1 AND id = $2 FOR UPDATE`,
+      [orgId, runId],
+    )
+    if (!run) return 'missing'
+    if (LIVE.includes(run.status)) return 'live'
+    const redone = await tx.run(
+      `UPDATE replay_cells
+          SET status = 'queued', error = NULL, attempts = 0, claimed_at = NULL, started_at = NULL, finished_at = NULL
+        WHERE org_id = $1 AND run_id = $2
+          AND (status IN ('error', 'cancelled') OR (status = 'ok' AND score IS NULL))`,
+      [orgId, runId],
+    )
+    if (!redone) return 'nothing-left'
+    await tx.run(
+      `UPDATE replay_runs SET status = 'queued', error = NULL, finished_at = NULL WHERE org_id = $1 AND id = $2`,
+      [orgId, runId],
+    )
+    return (await loadRun(tx, orgId, runId))!
+  })
+}
+
+async function runExists(db: DB, orgId: string, runId: string): Promise<boolean> {
+  return Boolean(await db.get(`SELECT 1 FROM replay_runs WHERE org_id = $1 AND id = $2`, [orgId, runId]))
+}
+
+interface RunRow {
+  id: string
+  label: string
+  status: RunStatus
+  harness: Harness
+  models: string[]
+  settings: RunSettings
+  force: boolean
+  cells: number
+  done: number
+  failed: number
+  spentUsd: string | number
+  error: string | null
+  createdAt: Date
+  startedAt: Date | null
+  finishedAt: Date | null
+  creatorId: string | null
+  creatorName: string | null
+  creatorEmail: string | null
+}
+
+const RUN_COLUMNS = `r.id, r.label, r.status, r.harness, r.models, r.settings, r.force, r.cells,
+  (SELECT count(*) FROM replay_cells c WHERE c.org_id = r.org_id AND c.run_id = r.id AND c.status = 'ok')::int AS done,
+  (SELECT count(*) FROM replay_cells c WHERE c.org_id = r.org_id AND c.run_id = r.id AND c.status = 'error')::int AS failed,
+  (SELECT coalesce(sum(coalesce(c.agent_cost_usd, 0) + coalesce(c.grade_cost_usd, 0) + coalesce(c.replay_cost_usd, 0)), 0)
+     FROM replay_cells c WHERE c.org_id = r.org_id AND c.run_id = r.id) AS "spentUsd",
+  r.error, r.created_at AS "createdAt", r.started_at AS "startedAt", r.finished_at AS "finishedAt",
+  u.id AS "creatorId", u.name AS "creatorName", u.email AS "creatorEmail"`
+const RUN_CREATOR = `LEFT JOIN users u ON u.id = r.created_by AND u.org_id = r.org_id`
+
+const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
+
+function shownRun(row: RunRow, failures: RunFailure[]): ReplayRun {
+  return {
+    id: row.id,
+    label: row.label,
+    status: row.status,
+    harness: row.harness,
+    models: row.models,
+    settings: row.settings,
+    force: row.force,
+    cells: row.cells,
+    done: row.done,
+    failed: row.failed,
+    spentUsd: Number(row.spentUsd),
+    error: row.error,
+    createdAt: new Date(row.createdAt).toISOString(),
+    startedAt: iso(row.startedAt),
+    finishedAt: iso(row.finishedAt),
+    createdBy:
+      row.creatorId && row.creatorEmail ? { id: row.creatorId, name: row.creatorName, email: row.creatorEmail } : null,
+    failures,
+  }
+}
+
+async function failuresOf(db: DB, orgId: string, runIds: string[]): Promise<Map<string, RunFailure[]>> {
+  const rows = await db.all<RunFailure & { runId: string }>(
+    `SELECT c.run_id AS "runId", c.id AS "cellId", c.task_id AS "taskId", ${TASK_TITLE} AS title, c.model,
+            coalesce(c.error, c.stopped_reason, 'failed') AS reason
+       FROM replay_cells c
+       LEFT JOIN tr_tasks t ON t.org_id = c.org_id AND t.id = c.task_id
+       LEFT JOIN tr_task_titles tt ON tt.org_id = c.org_id AND tt.task_id = c.task_id
+      WHERE c.org_id = $1 AND c.run_id = ANY($2) AND c.status = 'error'
+      ORDER BY c.finished_at NULLS LAST, c.id`,
+    [orgId, runIds],
+  )
+  const out = new Map<string, RunFailure[]>()
+  for (const { runId, ...failure } of rows) out.set(runId, [...(out.get(runId) ?? []), failure])
+  return out
+}
+
+/** One run; null when the organization has none by that id. */
+export async function loadRun(db: DB, orgId: string, runId: string): Promise<ReplayRun | null> {
+  const row = await db.get<RunRow>(`SELECT ${RUN_COLUMNS} FROM replay_runs r ${RUN_CREATOR} WHERE r.org_id = $1 AND r.id = $2`, [
+    orgId,
+    runId,
+  ])
+  if (!row) return null
+  return shownRun(row, (await failuresOf(db, orgId, [row.id])).get(row.id) ?? [])
+}
+
+/** The runs started on a dataset, newest first. */
+export async function runsOf(db: DB, orgId: string, datasetId: string): Promise<ReplayRun[]> {
+  const rows = await db.all<RunRow>(
+    `SELECT ${RUN_COLUMNS} FROM replay_runs r ${RUN_CREATOR}
+      WHERE r.org_id = $1 AND r.dataset_id = $2 ORDER BY r.created_at DESC, r.id`,
+    [orgId, datasetId],
+  )
+  const failures = await failuresOf(db, orgId, rows.map((r) => r.id))
+  return rows.map((r) => shownRun(r, failures.get(r.id) ?? []))
+}
+
+/** Each of a dataset's tasks' models and harnesses with a cell done or on its way, from any run. */
+export async function takenOf(db: DB, orgId: string, datasetId: string): Promise<Map<string, Taken[]>> {
+  const rows = await db.all<Taken & { taskId: string }>(
+    `SELECT DISTINCT c.task_id AS "taskId", c.model, c.harness
+       FROM dataset_tasks x
+       JOIN replay_cells c ON c.org_id = x.org_id AND c.task_id = x.task_id
+      WHERE x.org_id = $1 AND x.dataset_id = $2 AND c.status IN ${TAKEN}
+      ORDER BY c.model, c.harness`,
+    [orgId, datasetId],
+  )
+  const out = new Map<string, Taken[]>()
+  for (const { taskId, ...taken } of rows) out.set(taskId, [...(out.get(taskId) ?? []), taken])
+  return out
+}

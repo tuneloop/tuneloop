@@ -1,6 +1,8 @@
 # Task replay: running frozen tasks against models
 
-Status (2026-11-04): **planned**, nothing built. Part of
+Status (2026-11-04): **step 1 of §12 built** on branch `replay-runs`
+(migration 041, starting, cancelling and resuming runs, the Run models dialog
+and the Runs section); the rest planned. Part of
 [session-analytics.md](session-analytics.md) E7 (its next step 4). It follows
 [benchmarks-ui.md](benchmarks-ui.md), which built the Benchmarks pages with
 "No replays yet" where results go.
@@ -512,9 +514,13 @@ settles, since the capture writer is asynchronous. Capture drops records when
 its queue fills (session-analytics open decision 7), so a cost can come out
 low. Sandbox compute isn't counted, as in enterprise.
 
-**Replay traffic isn't a developer's sessions.** Dataset picks already skip
-the Mining key's sessions. Also check whether shadow classification asks the
-classifier about named-model requests; if it does, skip the Mining key there.
+**Replay traffic isn't a developer's sessions.** Every call a run makes
+also carries `x-tuneloop-synthetic: replay` (docs/synthetic-traffic.md, on
+branch `synthetic-traffic`): the relay adds it to the candidate's and the
+environment agent's calls, and `llm.py` to the worker's own. Session picks
+read that mark, not the key, once that design is built. Routing and
+classification still apply to it, as they must for a replay to measure
+anything.
 
 ## 8. Module map
 
@@ -859,5 +865,3 @@ assumes it:
 - Codex: that its `PreToolUse` `updatedInput` rewrites its shell command,
   and whether hooks need a feature flag.
 - That the pinned harness packages install and run in the layer.
-- Whether shadow classification asks the classifier about named-model
-  requests.

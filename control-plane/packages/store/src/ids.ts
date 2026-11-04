@@ -41,6 +41,16 @@ export function newDatasetId(): string {
   return `ds_${token32(16)}`
 }
 
+/** A task replay run (docs/task-replay.md §4). */
+export function newRunId(): string {
+  return `run_${token32(16)}`
+}
+
+/** One task run by one model in one harness. */
+export function newCellId(): string {
+  return `cell_${token32(16)}`
+}
+
 /**
  * A configuration row's id. The prefix names the table it belongs to, which is
  * the whole reason these are strings: a `prv_` in a log line or an error is
