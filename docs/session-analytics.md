@@ -401,6 +401,10 @@ unchanged.
   - Until E6 it counts only explicit links: sessions that opened the PR,
     touched the ticket, or were linked by hand.
   - Don't publish the number before E6. Inferred links will change it.
+- **Synthetic sessions are left out** (`docs/synthetic-traffic.md`). PR and
+  ticket linkage, cost per artifact and E6's line attribution skip a session
+  marked `sessions.synthetic`, since a replay's spend charged to a PR is wrong.
+  Spend and usage still count it.
 - **Exit:**
   - A session that runs `gh pr create` shows that PR in Artifacts, charged
     with that session's block spend.
@@ -683,7 +687,9 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     **through the gateway** on a "Mining" key minted for the admin who saved
     it, each call tagged with its dataset (`x-tuneloop-dataset`). So the
     gateway prices it, and a dataset's model spend is summed from `requests`.
-    A dataset never picks the Mining key's own sessions. For a ready dataset,
+    A dataset never picks a session marked synthetic (`sessions.synthetic`,
+    `docs/synthetic-traffic.md`), and the mining model's calls mark their own
+    (`x-tuneloop-synthetic: mining`). For a ready dataset,
     the Benchmarks tab shows how many candidates have their snapshot and their
     draft and how many tasks are frozen, and refreshes until it is done.
   - **Verify, fix and freeze** (`mining/`, built 2026-10-29; migration 035).

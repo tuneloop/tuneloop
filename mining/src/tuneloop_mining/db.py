@@ -270,8 +270,9 @@ select s.org_id, %(id)s, s.session_id
    and (%(until)s::timestamptz is null or s.started_at < %(until)s)
    and (%(owners)s::text[] is null
         or exists (select 1 from api_keys k where k.id = s.key_id and k.org_id = s.org_id and k.user_id = any(%(owners)s)))
-   -- The mining model's own sessions, on the Mining key: mining, not a developer.
-   and not exists (select 1 from org_sandbox m where m.org_id = s.org_id and m.mining_key_id = s.key_id)
+   -- Not developer work, as its client said (docs/synthetic-traffic.md): a replay, or the
+   -- mining model's own calls, which say so themselves (`llm.Model`).
+   and s.synthetic is null
    and not exists (select 1 from dataset_sessions d
                     where d.org_id = s.org_id and d.dataset_id = %(id)s and d.session_id = s.session_id)
  order by random()
@@ -285,8 +286,9 @@ def pick_dataset_sessions(conn: psycopg.Connection, ds: Dataset, limit: int) -> 
 
     Sessions an earlier attempt picked and did not finish come first.
     Otherwise new ones, at random: rebuilt, started in the dataset's window,
-    on its owners' keys when it names any, and not picked before. Owner is the
-    person whose key opened the session, as the Sessions tab has it."""
+    on its owners' keys when it names any, not marked synthetic, and not picked
+    before. Owner is the person whose key opened the session, as the Sessions
+    tab has it."""
     in_hand = conn.execute("select session_id from dataset_sessions where org_id = %s and dataset_id = %s "
                            "and segmented_at is null order by picked_at, session_id limit %s",
                            (ds.org_id, ds.id, limit)).fetchall()

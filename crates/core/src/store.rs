@@ -175,6 +175,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "040_recheck_attempt",
         include_str!("../../../migrations/040_recheck_attempt.sql"),
     ),
+    (
+        "041_synthetic_sessions",
+        include_str!("../../../migrations/041_synthetic_sessions.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
@@ -1196,17 +1200,24 @@ impl Store {
         //
         // A side call is offered as a row only when the session has one, so
         // that it reaches the conflict and its update, never an insert.
+        //
+        // A session is synthetic once any of its requests says so
+        // (docs/synthetic-traffic.md), so the first reason stays: a request
+        // without the header doesn't clear it, and the rebuild never writes
+        // it.
         self.client
             .execute(
                 "insert into sessions
-                     (org_id, session_id, source, key_id, first_request_at, last_request_at, captures)
-                 select $1, $2, $3, $4, $5, $5, 1
+                     (org_id, session_id, source, key_id, first_request_at, last_request_at, captures,
+                      synthetic)
+                 select $1, $2, $3, $4, $5, $5, 1, $7
                   where not $6
                      or exists (select 1 from sessions where org_id = $1 and session_id = $2)
                  on conflict (org_id, session_id) do update set
                      captures = sessions.captures + 1,
                      first_request_at = least(sessions.first_request_at, excluded.first_request_at),
                      last_request_at = greatest(sessions.last_request_at, excluded.last_request_at),
+                     synthetic = coalesce(sessions.synthetic, excluded.synthetic),
                      rebuild_attempts = 0
                  where sessions.key_id is null
                     or excluded.key_id is null
@@ -1223,6 +1234,7 @@ impl Store {
                     &record.key_id,
                     &at,
                     &side_call,
+                    &record.synthetic,
                 ],
             )
             .await
@@ -1674,11 +1686,16 @@ mod postgres_backed {
             .expect("TUNELOOP_TEST_DATABASE_URL must name a database for these tests");
         let store = Store::connect(&url).await.expect("connecting");
 
+        // The clock alone doesn't separate two tests started at once: macOS
+        // reads it to the microsecond, so both get the same name and one
+        // fails to create its schema. The counter does.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let schema = format!("t{unique}_{:x}", std::process::id());
+        let schema = format!("t{unique}_{:x}_{seq}", std::process::id());
         store
             .client
             .batch_execute(&format!(
@@ -2390,6 +2407,90 @@ mod postgres_backed {
         assert_eq!(captures_of(&store, "s1").await, Some(2));
         insert(&store, on("alices", "k_alice2")).await;
         assert_eq!(captures_of(&store, "s1").await, Some(3));
+    }
+
+    /// `record`, marked as a client marks traffic that isn't developer work.
+    fn marked(mut record: CaptureRecord, reason: &str) -> CaptureRecord {
+        record.synthetic = Some(reason.into());
+        record
+    }
+
+    /// The session's synthetic reason; `None` when it is unmarked or has no
+    /// row.
+    async fn synthetic_of(store: &Store, session: &str) -> Option<String> {
+        store
+            .client
+            .query_opt(
+                "select synthetic from sessions where org_id = 'org_test' and session_id = $1",
+                &[&session],
+            )
+            .await
+            .unwrap()
+            .and_then(|row| row.get(0))
+    }
+
+    /// docs/synthetic-traffic.md: a session is synthetic once any of its
+    /// requests says so, and a later request can't take that back -- not one
+    /// without the header, and not one giving another reason.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_session_is_synthetic_once_any_request_says_so() {
+        let (store, _schema) = migrated().await;
+        insert(&store, in_session("a1", "s_late", 7200)).await;
+        assert_eq!(synthetic_of(&store, "s_late").await, None);
+        insert(&store, marked(in_session("a2", "s_late", 7100), "replay")).await;
+        assert_eq!(
+            synthetic_of(&store, "s_late").await.as_deref(),
+            Some("replay")
+        );
+
+        insert(&store, marked(in_session("b1", "s_first", 7200), "replay")).await;
+        insert(&store, in_session("b2", "s_first", 7100)).await;
+        insert(&store, marked(in_session("b3", "s_first", 7000), "eval")).await;
+        assert_eq!(
+            synthetic_of(&store, "s_first").await.as_deref(),
+            Some("replay"),
+            "unmarked and re-marked requests leave the first reason"
+        );
+        assert_eq!(captures_of(&store, "s_first").await, Some(3));
+
+        insert(&store, in_session("c1", "s_dev", 7200)).await;
+        assert_eq!(synthetic_of(&store, "s_dev").await, None);
+    }
+
+    /// The mark is set at capture, so a rebuild, which writes everything
+    /// else on the row, can't drop it.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_rebuild_leaves_the_synthetic_mark_alone() {
+        let (store, _schema) = migrated().await;
+        insert(&store, marked(in_session("r1", "s1", 7200), "replay")).await;
+        let claimed = store.claim_sessions(&claim()).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(store
+            .finish_session(&claimed[0], 1, &rebuilt())
+            .await
+            .unwrap());
+        assert_eq!(synthetic_of(&store, "s1").await.as_deref(), Some("replay"));
+    }
+
+    /// A side call only ever updates a session that is already open, and that
+    /// update marks it too.
+    #[tokio::test]
+    #[ignore = "needs a postgres; see the module doc"]
+    async fn a_side_call_marks_the_session_it_counts_toward() {
+        let (store, _schema) = migrated().await;
+        insert(&store, in_session("ask", "s1", 7200)).await;
+        insert(
+            &store,
+            marked(
+                side_call("title", "s1", 7100, "conversation_title"),
+                "replay",
+            ),
+        )
+        .await;
+        assert_eq!(captures_of(&store, "s1").await, Some(2));
+        assert_eq!(synthetic_of(&store, "s1").await.as_deref(), Some("replay"));
     }
 
     /// 038: the sessions a side call opened before the capture writer stopped

@@ -431,15 +431,21 @@ def main():
             "and quotes no dollar figure, though stdin offered one",
             "12.34" not in line and "$" not in line, "{!r}".format(line))]
 
-        # CONNECT.md:25's two-header form, which a key-parsing script gets
-        # wrong. The script replays the whole string as headers instead.
-        two_header = dict(documented)
-        two_header["ANTHROPIC_CUSTOM_HEADERS"] = (
-            "x-tuneloop-key: " + KEY + ", x-tuneloop-repo: router")
-        code, line = statusline(two_header, tempfile.mkdtemp(prefix="tlr-sl-two-"))
-        failures += [not check(
-            "the two-header form works unchanged", code == 0 and served in line,
-            "exit {} -> {!r}".format(code, line))]
+        # CONNECT.md's two-header form, one header per line as Claude Code
+        # reads the variable, which a key-parsing script gets wrong. The script
+        # replays the whole string as headers instead. The comma-separated list
+        # CONNECT.md used to show still works here too.
+        for name, headers in [
+            ("the two-header form works unchanged",
+             "x-tuneloop-key: " + KEY + "\nx-tuneloop-repo: router"),
+            ("a comma-separated list still works",
+             "x-tuneloop-key: " + KEY + ", x-tuneloop-repo: router"),
+        ]:
+            two_header = dict(documented)
+            two_header["ANTHROPIC_CUSTOM_HEADERS"] = headers
+            code, line = statusline(two_header, tempfile.mkdtemp(prefix="tlr-sl-two-"))
+            failures += [not check(name, code == 0 and served in line,
+                                   "exit {} -> {!r}".format(code, line))]
 
         # The `Authorization: Bearer` fallback, which is what
         # `.claude.env.example` sets.

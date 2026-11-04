@@ -21,10 +21,13 @@ export ANTHROPIC_MODEL=tuneloop-auto
 
 Optional, and only useful if you want per-repo numbers. Claude Code sends no
 header naming your working directory, so the gateway cannot know it unless you
-say so. Add `x-tuneloop-repo` alongside the key — separate headers with a comma:
+say so. Add `x-tuneloop-repo` alongside the key, on a line of its own. Claude
+Code reads one header per line, so a comma-separated list arrives as one
+`x-tuneloop-key` holding the rest of the string, and the gateway refuses the key:
 
 ```bash
-export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>, x-tuneloop-repo: $(basename "$PWD")"
+export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>
+x-tuneloop-repo: $(basename "$PWD")"
 ```
 
 Codex needs nothing here: it already sends the repo path, its latest commit and
@@ -71,7 +74,7 @@ Then in `~/.claude/settings.json`:
 
 **No new environment variable.** The script reuses the `ANTHROPIC_BASE_URL` and
 `ANTHROPIC_CUSTOM_HEADERS` you already exported above, replaying the header
-string verbatim — so the two-header `x-tuneloop-repo` form works unchanged, and
+string verbatim — so an `x-tuneloop-repo` line works unchanged, and
 the key is never parsed out into a variable that could leak into a trace or a
 `set -x`. It needs `jq` or `python3` on your `PATH`; most machines have one.
 
@@ -370,6 +373,71 @@ pi -p "next prompt" -c        # continue the last session headlessly
 
 pi has no subagents. Its compaction calls ("summarize this conversation") are
 recognised and kept out of routing decisions.
+
+---
+
+## Marking traffic that isn't developer work
+
+A benchmark replay, an eval run or a test harness sends real requests through
+the gateway, but it isn't a developer at work. Say so with one header:
+
+```
+x-tuneloop-synthetic: <reason>
+```
+
+The reason is a short word such as `replay`, `eval` or `test`. Any non-empty
+value marks the request, and a session is marked once any of its requests
+carries it. A marked session is still routed, priced and counted on Usage, and
+still listed on Sessions. It's left out of analysis of developer work: it is
+never mined into a benchmark dataset, and PR and ticket attribution will skip
+it too.
+
+Send it on every request, as a static header:
+
+- **Claude Code:** add it to the custom headers, one header per line (not
+  comma-separated: see [above](#telling-the-gateway-which-repo-you-are-in)).
+  These reach subagents and Claude Code's side calls too:
+
+  ```bash
+  export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>
+  x-tuneloop-synthetic: replay"
+  ```
+
+- **Codex:** `http_headers` in the provider block, beside what's already there:
+
+  ```toml
+  [model_providers.tuneloop]
+  # name, base_url, … as above
+  http_headers = { "x-tuneloop-synthetic" = "replay" }
+  ```
+
+  Not `env_http_headers`: that maps a header to an environment variable, and
+  the Codex app-server daemon never sees the terminal's environment.
+
+- **opencode:** `headers` in the provider's `options`:
+
+  ```jsonc
+  "options": {
+    "baseURL": "https://gateway-int.tuneloop.io/v1",
+    "apiKey": "{env:TUNELOOP_API_KEY}",
+    "headers": { "x-tuneloop-synthetic": "replay" }
+  }
+  ```
+
+- **pi:** `headers` on the provider in `models.json`:
+
+  ```json
+  "tuneloop": {
+    "baseUrl": "https://gateway-int.tuneloop.io",
+    "headers": { "x-tuneloop-synthetic": "replay" },
+    …
+  }
+  ```
+
+- **A pipeline running one of these in a container:** set it in the
+  container's environment or config, the same way.
+
+The mining service marks its own calls `x-tuneloop-synthetic: mining`.
 
 ---
 
